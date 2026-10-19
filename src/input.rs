@@ -23,6 +23,8 @@ pub enum Action {
     SwapPrev,
     // Toggle fullscreen for the focused window
     ToggleFullscreen,
+    // Toggle the focused window between tiling and floating
+    ToggleFloat,
     // Exit compositor
     Quit,
 }

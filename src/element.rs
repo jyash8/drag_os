@@ -388,24 +388,79 @@ pub fn create_statusbar_element(
     )
 }
 
-pub fn create_terminal_button_element(
+pub fn create_terminal_button_elements(
     _renderer: &GlesRenderer,
     output_size: Size<i32, Logical>,
-) -> SolidColorRenderElement {
+) -> Vec<MyRenderElement> {
     let height = 30;
     let y = output_size.h - height;
-    // ponytail: solid fill, see statusbar element.
-    let buf = SolidColorBuffer::new(
-        (90, 20),
+    let bx = 10;
+    let by = y + 5;
+    let bw = 90;
+    let bh = 20;
+    let mut elems: Vec<MyRenderElement> = Vec::new();
+
+    // Button background
+    let bg_buf = SolidColorBuffer::new(
+        Size::from((bw, bh)),
         Color32F::new(69.0 / 255.0, 71.0 / 255.0, 90.0 / 255.0, 1.0),
     );
-    SolidColorRenderElement::from_buffer(
-        &buf,
-        (10, y + 5),
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &bg_buf,
+        (bx, by),
         (1.0, 1.0),
         1.0,
         Kind::Unspecified,
-    )
+    )));
+
+    // Terminal window body
+    let bw2 = 12i32;
+    let bh2 = 12i32;
+    let ix = bx + (bw - bw2) / 2;
+    let iy = by + (bh - bh2) / 2;
+    let body_buf = SolidColorBuffer::new(
+        Size::from((bw2, bh2)),
+        Color32F::new(30.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0, 1.0),
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &body_buf,
+        (ix, iy),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
+
+    // Screen content
+    let sw = 10i32;
+    let sh = 10i32;
+    let screen_buf = SolidColorBuffer::new(
+        Size::from((sw, sh)),
+        Color32F::new(205.0 / 255.0, 214.0 / 255.0, 244.0 / 255.0, 1.0),
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &screen_buf,
+        (ix + 1, iy + 1),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
+
+    // Prompt / cursor line
+    let pw = 5i32;
+    let ph = 1i32;
+    let prompt_buf = SolidColorBuffer::new(
+        Size::from((pw, ph)),
+        Color32F::new(205.0 / 255.0, 214.0 / 255.0, 244.0 / 255.0, 1.0),
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &prompt_buf,
+        (ix + 4, iy + bh2 - 1),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
+
+    elems
 }
 
 // Atlas for rendering simple text (time and labels)

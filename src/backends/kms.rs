@@ -801,6 +801,13 @@ pub fn run_kms(
                                     ));
                                 }
 
+                                // 8b. Float/Tile toggle (Super + Space)
+                                if raw == keysyms::KEY_space
+                                    && state.config.workspace_modifier == modifiers
+                                {
+                                    return FilterResult::Intercept(Action::ToggleFloat);
+                                }
+
                                 // 8. App Launcher (Super + A -> fuzzel)
                                 if (raw == keysyms::KEY_a || raw == keysyms::KEY_A)
                                     && state.config.workspace_modifier == modifiers
@@ -865,6 +872,17 @@ pub fn run_kms(
                             }
                             Action::ToggleFullscreen => {
                                 data.state.workspaces.toggle_fullscreen(&mut data.state.space);
+                            }
+                            Action::ToggleFloat => {
+                                if let Some(window) =
+                                    data.state.workspaces.get_active_window()
+                                {
+                                    data.state.workspaces.toggle_float(
+                                        data.state.workspaces.active(),
+                                        &window,
+                                        &mut data.state.space,
+                                    );
+                                }
                             }
                             Action::FocusNext => {
                                 if let Some(w) = data.state.workspaces.focus_next() {
@@ -1643,15 +1661,15 @@ pub fn run_kms(
                 // (previously pushed last) sat behind the wallpaper.
                 {
                     let output_size: Size<i32, Logical> = (primary_output_size.w, primary_output_size.h).into();
-                    if let Some(btn_label) = crate::element::create_button_label_element(&mut renderer, output_size, "Terminal") {
-                        elements.push(MyRenderElement::from(btn_label));
+                    // Terminal button: a small drawn icon (no text label).
+                    for elem in crate::element::create_terminal_button_elements(&mut renderer, output_size) {
+                        elements.push(elem);
                     }
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
                     let time_str = format!("{:02}:{:02}:{:02}", (now / 3600) % 24, (now / 60) % 60, now % 60);
                     if let Some(clock_element) = crate::element::create_clock_element(&mut renderer, output_size, &time_str) {
                         elements.push(MyRenderElement::from(clock_element));
                     }
-                    elements.push(MyRenderElement::from(crate::element::create_terminal_button_element(&renderer, output_size)));
                     elements.push(MyRenderElement::from(crate::element::create_statusbar_element(&renderer, output_size)));
                 }
 

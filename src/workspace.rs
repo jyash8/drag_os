@@ -316,6 +316,61 @@ impl Workspaces {
         }
     }
 
+    /// Move the focused window between the tiling list and the floating list.
+    /// When newly floating, center it on the output; when newly tiled, let the
+    /// next `refresh_geometry` lay it out with dwindle.
+    pub fn toggle_float(&mut self, workspace: usize, window: &Window, space: &mut Space<Window>) {
+        let ws = &mut self.workspaces[workspace];
+        let output_geo = space.outputs().next().and_then(|o| space.output_geometry(o));
+
+        let was_tiling = ws.windows.iter().position(|w| w == window).is_some();
+
+        if was_tiling {
+            let pos = ws.windows.iter().position(|w| w == window).unwrap();
+            let win = ws.windows.remove(pos);
+            let loc = if let Some(geo) = output_geo {
+                let win_size = win.geometry().size;
+                let x = geo.loc.x + (geo.size.w - win_size.w.max(300)) / 2;
+                let y = geo.loc.y + (geo.size.h - win_size.h.max(200)) / 2;
+                (x.max(0), y.max(0))
+            } else {
+                (100, 100)
+            };
+            space.unmap_elem(&win);
+            space.map_element(win.clone(), loc, true);
+            ws.floating_windows.push(win);
+        } else {
+            let pos = ws.floating_windows.iter().position(|w| w == window).unwrap();
+            let win = ws.floating_windows.remove(pos);
+            ws.windows.push(win);
+        }
+
+        // Keep focus on this window if it still exists; otherwise fall back to 0.
+        let total_tiling = ws.windows.len();
+        let total = total_tiling + ws.floating_windows.len();
+        let mut idx: Option<usize> = None;
+        for (i, w) in ws.windows.iter().enumerate() {
+            if w == window {
+                idx = Some(i);
+                break;
+            }
+        }
+        if idx.is_none() {
+            for (i, w) in ws.floating_windows.iter().enumerate() {
+                if w == window {
+                    idx = Some(total_tiling + i);
+                    break;
+                }
+            }
+        }
+        ws.active_window = if total == 0 {
+            None
+        } else {
+            Some(idx.unwrap_or(0).min(total - 1))
+        };
+        self.refresh_geometry(space);
+    }
+
     pub fn move_window(&mut self, workspace: usize, space: &mut Space<Window>) {
         if let Some(active_window) = self.workspaces[self.active_workspace].active_window {
             let total_tiling = self.workspaces[self.active_workspace].windows.len();
@@ -400,6 +455,12 @@ impl Workspaces {
                 )
             }
         };
+
+        // Reserve room for the compositor-drawn status bar so tiled windows
+        // never render underneath it (the status bar is a compositor overlay,
+        // not a layer surface, so it does not shrink `non_exclusive_zone`).
+        const STATUS_BAR_HEIGHT: i32 = 30;
+        let output_height = output_height.saturating_sub(STATUS_BAR_HEIGHT);
 
         let ws = &mut self.workspaces[self.active_workspace];
 
