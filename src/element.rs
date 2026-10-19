@@ -5,13 +5,14 @@ use std::time::Duration;
 use std::{collections::BTreeMap, io::Read};
 
 use smithay::backend::renderer::element::AsRenderElements;
+use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::gles::element::PixelShaderElement;
-use smithay::backend::renderer::{ImportAll, RendererSuper};
+use smithay::backend::renderer::{Color32F, ImportAll, RendererSuper};
 use smithay::render_elements;
 use smithay::utils::{Clock, Monotonic, Physical, Point, Scale};
 use smithay::{
@@ -220,7 +221,6 @@ where
         match image::open(&resolved_path) {
             Ok(loaded) => {
                 let img = loaded.to_rgba8();
-                // ponytail: downscale large JPEG (3000x2000 -> 1280x800) before GLES import; large import = black 0xff000000
                 if img.width() != 1280 || img.height() != 800 {
                     let resized = image::imageops::resize(&img, 1280, 800, image::imageops::FilterType::Triangle);
                     image::RgbaImage::from_raw(1280, 800, resized.into_raw()).unwrap()
@@ -229,18 +229,40 @@ where
                 }
             }
             Err(err) => {
-                eprintln!("Failed to open wallpaper {:?}: {}. Using fallback wallpaper.", resolved_path, err);
-                // ponytail: fallback solid mocha if file missing
-                image::RgbaImage::from_pixel(1280, 800, image::Rgba([30, 30, 46, 255]))
+                eprintln!("Failed to open wallpaper {:?}: {}. Using embedded wallpaper.", resolved_path, err);
+                match image::load_from_memory(DEFAULT_WALLPAPER_BYTES) {
+                    Ok(img) => {
+                        let img = img.to_rgba8();
+                        let resized = image::imageops::resize(&img, 1280, 800, image::imageops::FilterType::Triangle);
+                        image::RgbaImage::from_raw(1280, 800, resized.into_raw()).unwrap()
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to load embedded wallpaper: {:?}. Using solid fallback.", e);
+                        image::RgbaImage::from_pixel(1280, 800, image::Rgba([30, 30, 46, 255]))
+                    }
+                }
             }
         }
     } else {
-        // ponytail: no path -> solid mocha (already 1280x800)
-        image::RgbaImage::from_pixel(1280, 800, image::Rgba([30, 30, 46, 255]))
+        match image::load_from_memory(DEFAULT_WALLPAPER_BYTES) {
+            Ok(img) => {
+                let img = img.to_rgba8();
+                let resized = image::imageops::resize(&img, 1280, 800, image::imageops::FilterType::Triangle);
+                image::RgbaImage::from_raw(1280, 800, resized.into_raw()).unwrap()
+            }
+            Err(e) => {
+                eprintln!("Failed to load embedded wallpaper: {:?}. Using solid fallback.", e);
+                image::RgbaImage::from_pixel(1280, 800, image::Rgba([30, 30, 46, 255]))
+            }
+        }
     };
 
     let size: Size<i32, Buffer> = (img.width() as i32, img.height() as i32).into();
-    println!("[wallpaper] Loading wallpaper: {}x{}", size.w, size.h);
+    println!("[wallpaper] Loading wallpaper: {}x{} img {:?}", size.w, size.h, size);
+    // Force flush for debugcon visibility
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     let texture = match renderer.import_memory(
         img.as_raw().as_slice(),
         Fourcc::Abgr8888,
@@ -248,14 +270,50 @@ where
         false,
     ) {
         Ok(t) => {
-            println!("[wallpaper] Successfully imported wallpaper texture into OpenGL!");
+            println!("[wallpaper] Successfully imported wallpaper texture into OpenGL! (Abgr8888)");
+            let _ = std::io::stdout().flush();
             t
         }
         Err(e) => {
-            eprintln!("[wallpaper] import failed {:?}, falling back to clear", e);
-            return None;
+            eprintln!("[wallpaper] Abgr8888 import failed {:?}, trying Argb8888", e);
+            let _ = std::io::stderr().flush();
+            match renderer.import_memory(
+                img.as_raw().as_slice(),
+                Fourcc::Argb8888,
+                (size.w, size.h).into(),
+                false,
+            ) {
+                Ok(t2) => {
+                    println!("[wallpaper] Successfully imported with Argb8888 fallback");
+                    let _ = std::io::stdout().flush();
+                    t2
+                }
+                Err(e2) => {
+                    eprintln!("[wallpaper] Argb8888 also failed {:?}, trying Xrgb8888 for virgl", e2);
+                    let _ = std::io::stderr().flush();
+                    match renderer.import_memory(
+                        img.as_raw().as_slice(),
+                        Fourcc::Xrgb8888,
+                        (size.w, size.h).into(),
+                        false,
+                    ) {
+                        Ok(t3) => {
+                            println!("[wallpaper] Successfully imported with Xrgb8888 (virgl)");
+                            let _ = std::io::stdout().flush();
+                            t3
+                        }
+                        Err(e3) => {
+                            eprintln!("[wallpaper] import failed {:?} / {:?} / {:?}, falling back to clear", e, e2, e3);
+                            let _ = std::io::stderr().flush();
+                            return None;
+                        }
+                    }
+                }
+            }
         }
     };
+
+    drop(img);
 
     let buffer = TextureBuffer::from_texture(
         renderer,
@@ -307,6 +365,311 @@ pub fn create_wallpaper_element<T: Texture + Clone + 'static>(
     )
 }
 
+pub fn create_statusbar_element(
+    _renderer: &GlesRenderer,
+    output_size: Size<i32, Logical>,
+) -> SolidColorRenderElement {
+    let width = output_size.w;
+    let height = 30;
+    let y = output_size.h - height;
+    // ponytail: solid fill via the stock solid-color element, not the custom
+    // BorderShader program — truly opaque as intended (the shader's
+    // thickness hack lands near 50% alpha) and one less moving part.
+    let buf = SolidColorBuffer::new(
+        (width, height),
+        Color32F::new(30.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0),
+    );
+    SolidColorRenderElement::from_buffer(
+        &buf,
+        (0, y),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )
+}
+
+pub fn create_terminal_button_element(
+    _renderer: &GlesRenderer,
+    output_size: Size<i32, Logical>,
+) -> SolidColorRenderElement {
+    let height = 30;
+    let y = output_size.h - height;
+    // ponytail: solid fill, see statusbar element.
+    let buf = SolidColorBuffer::new(
+        (90, 20),
+        Color32F::new(69.0 / 255.0, 71.0 / 255.0, 90.0 / 255.0, 1.0),
+    );
+    SolidColorRenderElement::from_buffer(
+        &buf,
+        (10, y + 5),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )
+}
+
+// Atlas for rendering simple text (time and labels)
+const FONT_ATLAS: &[u8] = include_bytes!("assets/termfont.bin");
+
+struct FontAtlas {
+    lo: u16,
+    cell_w: usize,
+    cell_h: usize,
+    off: usize,
+}
+
+impl FontAtlas {
+    fn parse() -> Self {
+        let rd = |o: usize| u16::from_le_bytes([FONT_ATLAS[o], FONT_ATLAS[o + 1]]) as usize;
+        assert!(&FONT_ATLAS[0..4] == b"TFNT", "bad termfont magic");
+        Self { lo: rd(4) as u16, cell_w: rd(8), cell_h: rd(10), off: 12 }
+    }
+
+    fn glyph(&self, ch: u8) -> &[u8] {
+        let idx = (ch as usize).saturating_sub(self.lo as usize);
+        let stride = 4 + self.cell_w * self.cell_h;
+        let o = self.off + idx * stride;
+        if o + 4 + self.cell_w * self.cell_h <= FONT_ATLAS.len() {
+            &FONT_ATLAS[o + 4..o + 4 + self.cell_w * self.cell_h]
+        } else {
+            &[]
+        }
+    }
+}
+
+pub fn render_text_to_texture<R>(
+    renderer: &mut R,
+    text: &str,
+    fg_color: (u8, u8, u8),
+    bg_color: (u8, u8, u8, u8),
+) -> Option<(TextureBuffer<<R as RendererSuper>::TextureId>, Size<i32, Logical>)>
+where
+    R: Renderer + ImportMem,
+{
+    let atlas = FontAtlas::parse();
+    let text_bytes = text.as_bytes();
+    let width = (text_bytes.len() * atlas.cell_w) as i32;
+    let height = atlas.cell_h as i32;
+
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+
+    // Background fill
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            pixels[idx] = bg_color.0;     // R
+            pixels[idx + 1] = bg_color.1; // G
+            pixels[idx + 2] = bg_color.2; // B
+            pixels[idx + 3] = bg_color.3; // A
+        }
+    }
+
+    // Render characters
+    for (i, &ch) in text_bytes.iter().enumerate() {
+        let glyph = atlas.glyph(ch);
+        if glyph.len() != atlas.cell_w * atlas.cell_h {
+            continue;
+        }
+        let gx = (i * atlas.cell_w) as i32;
+        for gy in 0..atlas.cell_h as i32 {
+            for fx in 0..atlas.cell_w as i32 {
+                let a = glyph[(gy as usize) * atlas.cell_w + fx as usize] as u32;
+                if a > 0 {
+                    let px = gx + fx;
+                    let py = gy;
+                    let idx = ((py * width + px) * 4) as usize;
+
+                    let bg_a = pixels[idx + 3] as u32;
+                    let out_a = (a + bg_a * (255 - a) / 255).min(255);
+
+                    let r = ((fg_color.0 as u32 * a + pixels[idx] as u32 * (255 - a)) / 255).min(255) as u8;
+                    let g = ((fg_color.1 as u32 * a + pixels[idx + 1] as u32 * (255 - a)) / 255).min(255) as u8;
+                    let b = ((fg_color.2 as u32 * a + pixels[idx + 2] as u32 * (255 - a)) / 255).min(255) as u8;
+
+                    pixels[idx] = r;
+                    pixels[idx + 1] = g;
+                    pixels[idx + 2] = b;
+                    pixels[idx + 3] = out_a as u8;
+                }
+            }
+        }
+    }
+
+    let texture = renderer
+        .import_memory(
+            &pixels,
+            Fourcc::Abgr8888,
+            (width, height).into(),
+            false,
+        )
+        .ok()?;
+
+    let buffer = TextureBuffer::from_texture(
+        renderer,
+        texture,
+        1,
+        Transform::Normal,
+        None,
+    );
+
+    Some((buffer, Size::from((width, height))))
+}
+
+pub fn create_clock_element<R>(
+    renderer: &mut R,
+    output_size: Size<i32, Logical>,
+    time_str: &str,
+) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
+where
+    R: Renderer + ImportMem,
+    <R as RendererSuper>::TextureId: Clone,
+{
+    let (buffer, size) = render_text_to_texture(
+        renderer,
+        time_str,
+        (205, 214, 244), // Catppuccin text color
+        (30, 30, 46, 0),  // Transparent background
+    )?;
+
+    let x = output_size.w - size.w - 15;
+    let y = output_size.h - 30 + (30 - size.h) / 2;
+
+    Some(TextureRenderElement::from_texture_buffer(
+        (x as f64, y as f64),
+        &buffer,
+        None,
+        None,
+        Some(size),
+        Kind::Unspecified,
+    ))
+}
+
+pub fn create_titlebar_elements(
+    renderer: &mut GlesRenderer,
+    x: i32,
+    y: i32,
+    w: i32,
+    title: &str,
+) -> Vec<MyRenderElement> {
+    let h = 30;
+    let mut elems: Vec<MyRenderElement> = Vec::new();
+
+    // Title bar background (dark catppuccin surface)
+    let buf = SolidColorBuffer::new(
+        Size::from((w as i32, h as i32)),
+        Color32F::new(30.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0),
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &buf,
+        (x, y),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
+
+    // Close button: red square on the right side of the title bar
+    let btn_w = 30;
+    let btn_x = x + w - btn_w;
+    let btn_buf = SolidColorBuffer::new(
+        Size::from((btn_w as i32, h as i32)),
+        Color32F::new(203.0 / 255.0, 49.0 / 255.0, 49.0 / 255.0, 1.0), // catppuccin red
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &btn_buf,
+        (btn_x, y),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
+
+    // Close button "X" glyph
+    if let Some((tex_buf, tex_size)) = render_text_to_texture(
+        renderer,
+        "✕",
+        (255, 255, 255),
+        (0, 0, 0, 0),
+    ) {
+        let tx = btn_x + (btn_w - tex_size.w) / 2;
+        let ty = y + (h - tex_size.h) / 2;
+        elems.push(MyRenderElement::from(
+            TextureRenderElement::from_texture_buffer(
+                (tx as f64, ty as f64),
+                &tex_buf,
+                None,
+                None,
+                Some(tex_size),
+                Kind::Unspecified,
+            ),
+        ));
+    }
+
+    // Window title text (left side, with padding)
+    if !title.is_empty() {
+        if let Some((tex_buf, tex_size)) = render_text_to_texture(
+            renderer,
+            title,
+            (205, 214, 244), // catppuccin text
+            (0, 0, 0, 0),
+        ) {
+            let tx = x + 10;
+            let ty = y + (h - tex_size.h) / 2;
+            elems.push(MyRenderElement::from(
+                TextureRenderElement::from_texture_buffer(
+                    (tx as f64, ty as f64),
+                    &tex_buf,
+                    None,
+                    None,
+                    Some(tex_size),
+                    Kind::Unspecified,
+                ),
+            ));
+        }
+    }
+
+    elems
+}
+
+// Window decoration hit-testing state.
+#[derive(Debug, Clone)]
+pub struct WindowDecoration {
+    pub titlebar_rect: (i32, i32, i32, i32), // x, y, w, h
+    pub close_btn_rect: (i32, i32, i32, i32), // x, y, w, h
+    pub window: smithay::desktop::Window,
+}
+
+pub fn create_button_label_element<R>(
+    renderer: &mut R,
+    output_size: Size<i32, Logical>,
+    label: &str,
+) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
+where
+    R: Renderer + ImportMem,
+    <R as RendererSuper>::TextureId: Clone,
+{
+    let (buffer, size) = render_text_to_texture(
+        renderer,
+        label,
+        (205, 214, 244), // Catppuccin text color
+        (69, 71, 90, 0),  // Transparent background
+    )?;
+
+    let x = 10 + (90 - size.w) / 2;
+    let y = output_size.h - 30 + (30 - size.h) / 2;
+
+    Some(TextureRenderElement::from_texture_buffer(
+        (x as f64, y as f64),
+        &buffer,
+        None,
+        None,
+        Some(size),
+        Kind::Unspecified,
+    ))
+}
+
 use smithay::backend::renderer::element::Wrap;
 
 // Combine all render element types into one.
@@ -318,4 +681,5 @@ render_elements! {
     Window=Wrap<WaylandSurfaceRenderElement<GlesRenderer>>,
     Pixel=PixelShaderElement,
     Texture=TextureRenderElement<GlesTexture>,
+    Solid=SolidColorRenderElement,
 }

@@ -1,0 +1,18 @@
+# mywima configuration file
+
+border_thickness = 2
+border_gap = 10
+active_border = 0xFF55FF55
+inactive_border = 0xFF444444
+
+# Supported modifiers: "Ctrl", "Alt", "Shift", "CapsLock", "Logo", "NumLock"
+workspace_modifier = ["Logo"]
+workspace_move_window_modifier = ["Logo", "Shift"]
+
+# Terminal / program to spawn with 't' keybinding
+terminal = "foot"
+
+# Background wallpaper
+wallpaper = "~/Pictures/Wallpapers/random_wallpaper.jpg"
+
+autostart = []

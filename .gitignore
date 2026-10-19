@@ -1,0 +1,7 @@
+/target
+# Built binaries (also copied to the repo root during local experiments)
+/mywima
+/mywima_orig
+/foot
+# Scratch
+/debug_check.rs
