@@ -37,17 +37,57 @@ extern "C" fn crash_handler(sig: i32, _info: *mut libc::siginfo_t, _ctx: *mut li
             MAX_FRAMES as libc::c_int,
         )
         .max(0) as usize;
-        eprintln!(
-            "[mywima] fatal signal {} (main at 0x{:x})",
-            sig,
-            main as usize
-        );
+        // No allocation, no formatting machinery: the fault that brought us
+        // here is often *inside* the allocator (a broken heap while the
+        // dynamic loader is relocating), and an `eprintln!` would deadlock on
+        // the very heap that is broken. The message goes into a stack buffer
+        // and out with a raw write(2).
+        let mut buf = [0u8; 1024];
+        let mut len = 0usize;
+        let put = |s: &str, buf: &mut [u8; 1024], len: &mut usize| {
+            let b = s.as_bytes();
+            let take = b.len().min(buf.len() - *len);
+            buf[*len..*len + take].copy_from_slice(&b[..take]);
+            *len += take;
+        };
+        let mut hex = |mut v: usize, buf: &mut [u8; 1024], len: &mut usize| {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut tmp = [0u8; 16];
+            let mut i = 0;
+            if v == 0 {
+                tmp[0] = b'0';
+                i = 1;
+            }
+            while v > 0 && i < 16 {
+                tmp[i] = HEX[v & 0xf];
+                v >>= 4;
+                i += 1;
+            }
+            while i > 0 {
+                i -= 1;
+                if *len < buf.len() {
+                    buf[*len] = tmp[i];
+                    *len += 1;
+                }
+            }
+        };
+        put("[mywima] fatal signal ", &mut buf, &mut len);
+        hex(sig as usize, &mut buf, &mut len);
+        put(" (main at 0x", &mut buf, &mut len);
+        hex(main as usize, &mut buf, &mut len);
+        put(")\n", &mut buf, &mut len);
         for (i, f) in frames.iter().take(n).enumerate() {
-            eprintln!("[mywima] #{i:02} 0x{:x}", *f as usize);
+            put("[mywima] #", &mut buf, &mut len);
+            hex(i, &mut buf, &mut len);
+            put(" 0x", &mut buf, &mut len);
+            hex(*f as usize, &mut buf, &mut len);
+            put("\n", &mut buf, &mut len);
         }
-        let _ = std::io::stderr().flush();
+        libc::write(2, buf.as_ptr() as *const libc::c_void, len);
     }
-    std::process::exit(128 + sig);
+    // Leave without the exit() path: the allocator may be broken, and dying
+    // on the signal is what we want anyway.
+    unsafe { libc::_exit(128 + sig) }
 }
 
 unsafe fn install_crash_handler() {
