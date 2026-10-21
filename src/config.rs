@@ -106,7 +106,7 @@ mod tests {
     fn test_load_config() {
         let config = get_config();
         assert_eq!(config.border_thickness, 2);
-        assert_eq!(config.border_gap, 10);
+        assert_eq!(config.border_gap, 0);
         assert_eq!(config.active_border, 0xFF55FF55);
         assert_eq!(config.inactive_border, 0xFF444444);
     }

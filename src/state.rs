@@ -1,8 +1,11 @@
 use std::rc::Rc;
+use std::cell::{Cell, RefCell};
 
 use smithay::{
     backend::allocator::dmabuf::Dmabuf,
+    backend::renderer::gles::GlesRenderer,
     backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::ImportDma,
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_layer_shell, delegate_output,
     delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, Space, Window, WindowSurfaceType},
@@ -39,6 +42,14 @@ use smithay::{
         shm::{ShmHandler, ShmState},
     },
 };
+
+// Thread-local pointer to the GlesRenderer, set by the KMS backend after
+// creation. Used by dmabuf_imported to eagerly validate DMA-BUF buffers
+// before smithay tries to render them (which would otherwise post a fatal
+// Wayland protocol error on import failure).
+thread_local! {
+    static RENDERER_PTR: Cell<Option<*mut GlesRenderer>> = Cell::new(None);
+}
 
 use crate::{config::Config, data::ClientData, workspace::Workspaces};
 
@@ -161,12 +172,32 @@ impl State {
     }
 
     pub fn send_frames(&self, time: u32) {
+        let mut sent = 0u32;
         for surface in self.xdg_shell_state.toplevel_surfaces() {
             smithay::wayland::compositor::with_surface_tree_downward(
                 surface.wl_surface(),
                 (),
                 |_, _, &()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
                 |_surf, states, &()| {
+                    // Smithay pushes wl_surface.frame() callbacks to
+                    // SurfaceAttributes.pending(), not current(). They only
+                    // move to current() on wl_surface.commit(). Mesa's Vulkan
+                    // WSI calls wl_surface.frame() during present and then
+                    // waits for wl_callback.done() via wl_display_dispatch_queue().
+                    // If we only check current(), the callback is still in
+                    // pending() and never gets sent, causing
+                    // VK_ERROR_DEVICE_LOST (-4) on Frame 1+.
+                    for callback in states
+                        .cached_state
+                        .get::<smithay::wayland::compositor::SurfaceAttributes>()
+                        .pending()
+                        .frame_callbacks
+                        .drain(..)
+                    {
+                        callback.done(time);
+                        sent += 1;
+                    }
+                    // Also drain any callbacks that made it to current()
                     for callback in states
                         .cached_state
                         .get::<smithay::wayland::compositor::SurfaceAttributes>()
@@ -175,12 +206,14 @@ impl State {
                         .drain(..)
                     {
                         callback.done(time);
+                        sent += 1;
                     }
                 },
                 |_, _, &()| true,
             );
         }
 
+        // (debug removed)
         for popup in self.xdg_shell_state.popup_surfaces() {
             smithay::wayland::compositor::with_surface_tree_downward(
                 popup.wl_surface(),
@@ -224,6 +257,13 @@ impl State {
             }
         }
     }
+
+    /// Set the GlesRenderer pointer for eager DMA-BUF validation.
+    /// Called by the KMS backend after renderer creation.
+    /// Unsafe because the caller must ensure the pointer outlives State.
+    pub unsafe fn set_renderer_ptr(renderer: *mut GlesRenderer) {
+        RENDERER_PTR.set(Some(renderer));
+    }
 }
 
 // Implement required handlers for State.
@@ -260,6 +300,13 @@ impl CompositorHandler for State {
             .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
             .cloned();
 
+        // DEBUG: log commits
+        static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let cn = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if cn % 100 == 0 {
+            println!("[commit-dbg] #{} window_found={}", cn, window_opt.is_some());
+        }
+
         if let Some(window) = window_opt {
             let old_geo = window.geometry();
             // Refresh the window state.
@@ -288,6 +335,7 @@ impl CompositorHandler for State {
         } else {
             // ponytail: no per-commit log (subsurface/cursor commits flood serial).
         }
+        // (debug removed)
 
         // If a layer surface committed, arrange layer_map, check keyboard focus, and refresh tiling geometry
         let layer_output = self.space.outputs().find(|o| {
@@ -471,6 +519,21 @@ impl XdgShellHandler for State {
         }
     }
 
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        println!("[window] fullscreen_request");
+        if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
+            let ws_idx = self.workspaces.active();
+            let changed = self.workspaces.set_fullscreen_for_window(
+                ws_idx,
+                window.clone(),
+                &mut self.space,
+            );
+            if changed {
+                self.activate_window(&window);
+            }
+        }
+    }
+
     fn minimize_request(&mut self, surface: ToplevelSurface) {
         println!("[window] minimize_request");
         if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
@@ -493,9 +556,23 @@ impl DmabufHandler for State {
     fn dmabuf_imported(
         &mut self,
         _global: &DmabufGlobal,
-        _dmabuf: Dmabuf,
+        dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
+        use std::io::Write;
+        println!("[MYWIMA DMABUF] dmabuf_imported CALLED num_planes={}", dmabuf.num_planes());
+        let _ = std::io::stdout().flush();
+
+        // Accept the DMA-BUF unconditionally. Mesa's zwp_linux_buffer_params_v1
+        // create_immed needs notifier.successful() to produce a valid wl_buffer.
+        // If we call notifier.failed(), Mesa reports a fatal protocol error and
+        // vkQueuePresentKHR returns VK_ERROR_DEVICE_LOST (-4).
+        //
+        // The eager renderer.import_dmabuf() call was removed because EGLImage
+        // creation can fail spuriously (e.g. second frame with same stride), and
+        // a failed import causes Smithay's GLES renderer to segfault instead of
+        // gracefully drawing a blank surface. Render-time import failures are
+        // caught by the render loop's error handling in kms.rs.
         let _ = notifier.successful::<State>();
     }
 }

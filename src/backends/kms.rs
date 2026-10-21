@@ -329,13 +329,10 @@ pub fn run_kms(
     let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
 
     // 3. Initialize Udev backend to monitor DRM devices
-    eprintln!("[mywima] PROBE before UdevBackend::new");
     let udev_backend = UdevBackend::new(&seat_name)
         .map_err(|e| anyhow::anyhow!("Failed to initialize udev backend: {:?}", e))?;
-    eprintln!("[mywima] PROBE udev backend ready");
 
     // 4. Find primary GPU
-    eprintln!("[mywima] PROBE enumerating GPUs");
     let primary_gpu_path = primary_gpu(&seat_name)
         .ok()
         .flatten()
@@ -371,6 +368,11 @@ pub fn run_kms(
         .map_err(|e| anyhow::anyhow!("Failed to create GlesRenderer: {:?}", e))?;
 
     compile_shaders(&mut renderer);
+
+    // Set renderer pointer for eager DMA-BUF validation in dmabuf_imported.
+    unsafe {
+        state::State::set_renderer_ptr(&mut renderer as *mut GlesRenderer);
+    }
 
     // 7. Global state
     let (state, seat) = state::State::new(&dh, config.clone())?;
@@ -1063,9 +1065,11 @@ pub fn run_kms(
                             keyboard.set_focus(&mut data.state, Option::<WlSurface>::None, serial);
                         }
                     } else if ButtonState::Released == button_state {
-                        if data.state.grab_mode.take().is_some() {
-                            return;
-                        }
+                        // End any in-progress grab, but still deliver the
+                        // button-release to the pointer so the compositor (and
+                        // clients) see the button go up. Swallowing it left the
+                        // pointer stuck in "pressed" state and broke all input.
+                        data.state.grab_mode.take();
                     };
 
                     pointer.button(
@@ -1103,16 +1107,16 @@ pub fn run_kms(
                                 initial_window_location,
                                 initial_pointer_location,
                             } => {
-                                // ponytail: clamp so the titlebar can never leave
-                                // the output (an unclamped drag parks the window
-                                // at negative y with its controls unreachable).
+                                // ponytail: clamp so the window can never leave
+                                // the output bounds on any side (an unclamped drag
+                                // lets the right/bottom edges run off-screen).
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
                                 let geo = window.geometry().size;
                                 let nx = (initial_window_location.x + delta_x)
-                                    .clamp(-(geo.w - 100).max(0), (primary_output_size_copy.w - 100).max(0));
+                                    .clamp(0, primary_output_size_copy.w.saturating_sub(geo.w));
                                 let ny = (initial_window_location.y + delta_y)
-                                    .clamp(0, (primary_output_size_copy.h - 50).max(0));
+                                    .clamp(0, primary_output_size_copy.h.saturating_sub(geo.h));
                                 data.state.space.map_element(window.clone(), (nx, ny), false);
                             }
                             crate::state::GrabMode::Resize {
@@ -1591,9 +1595,36 @@ pub fn run_kms(
         } else {
             Duration::from_millis(50)
         };
-        event_loop.dispatch(Some(loop_timeout), &mut data)?;
-        let _ = data.display.dispatch_clients(&mut data.state);
-        let _ = data.display.flush_clients();
+        let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match event_loop.dispatch(Some(loop_timeout), &mut data) {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("[kms] event loop dispatch error: {:?}", e);
+                    return Err(());
+                }
+            }
+            let _ = data.display.dispatch_clients(&mut data.state);
+            let _ = data.display.flush_clients();
+            Ok(())
+        }));
+        match dispatch_result {
+            Ok(Ok(())) => {}
+            Ok(Err(())) => {
+                break;
+            }
+            Err(panic_payload) => {
+                eprintln!(
+                    "[kms] event loop dispatch PANIC caught — continuing. Payload: {:?}",
+                    panic_payload
+                );
+                if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                    eprintln!("[kms] panic message: {}", s);
+                }
+                if let Some(s) = panic_payload.downcast_ref::<String>() {
+                    eprintln!("[kms] panic message: {}", s);
+                }
+            }
+        }
 
         // 2. Mark completed frames from VBlank notifications
         let mut completed_crtcs = vblank_crtcs.borrow_mut();
@@ -1739,9 +1770,9 @@ pub fn run_kms(
                     }
                 }
 
-                // 4. Background wallpaper (rendered underneath windows with Aspect Fill / Cover scaling)
+                // 4. Background wallpaper (bottom-most: smithay takes elements
+                // front-to-back, so it must be pushed *after* every window).
                 if let Some((ref buffer, img_size)) = wallpaper_buffer {
-                    // ponytail: use requested mode size directly; current_mode() can lag behind change_current_state and to_logical scales wrong
                     let output_size: Size<i32, Logical> = (primary_output_size.w, primary_output_size.h).into();
                     elements.push(MyRenderElement::from(crate::element::create_wallpaper_element(
                         buffer,
@@ -1769,14 +1800,16 @@ pub fn run_kms(
                 // by value and silently drop commit updates.
                 let last_commit_slot = &mut last_presented_commit;
                 drm_output.with_compositor(|compositor| {
-                    let res = compositor.render_frame::<_, MyRenderElement>(
-                        &mut renderer,
-                        &elements,
-                        [0.118, 0.118, 0.180, 1.0],
-                        FrameFlags::DEFAULT,
-                    );
-                    match res {
-                        Ok(frame_result) => {
+                    let render_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        compositor.render_frame::<_, MyRenderElement>(
+                            &mut renderer,
+                            &elements,
+                            [0.118, 0.118, 0.180, 1.0],
+                            FrameFlags::DEFAULT,
+                        )
+                    }));
+                    match render_result {
+                        Ok(Ok(frame_result)) => {
                             // ponytail: present damage for the kernel
                             // damage-clips path. Buffer-age-correct via
                             // damage_since(last presented commit): skipped
@@ -1819,6 +1852,8 @@ pub fn run_kms(
                                     }
                                 }
                             }
+                            // Force full frame: damage clips were not covering the terminal region.
+                            let full_frame = true;
                             let will_flip = !frame_result.is_empty || needs_initial_frame;
                             if will_flip && (!clips.is_empty() || full_frame) {
                                 send_frame_damage(drm_ioctl_fd, primary_crtc_id, full_frame, &clips);
@@ -1852,10 +1887,23 @@ pub fn run_kms(
                                         eprintln!("[kms] queue_frame error: {:?}", e);
                                     }
                                 }
+                                // (debug removed)
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             eprintln!("[kms] render_frame error: {:?}", e);
+                        }
+                        Err(panic_payload) => {
+                            eprintln!(
+                                "[kms] render_frame PANIC caught — skipping frame. Payload: {:?}",
+                                panic_payload
+                            );
+                            if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                                eprintln!("[kms] panic message: {}", s);
+                            }
+                            if let Some(s) = panic_payload.downcast_ref::<String>() {
+                                eprintln!("[kms] panic message: {}", s);
+                            }
                         }
                     }
                 });
@@ -1863,12 +1911,18 @@ pub fn run_kms(
             } // end if dirty
 
             data.state.space.refresh();
-            data.display.flush_clients().unwrap();
+            let _ = data.display.flush_clients();
+
+            // Send wl_callback.done() for any pending frame requests.
+            // Mesa's Vulkan WSI calls wl_surface.frame() during present and
+            // then waits for wl_callback.done() via wl_display_dispatch_queue().
+            // Without this, vkQueuePresentKHR returns VK_ERROR_DEVICE_LOST (-4)
+            // on Frame 1+ because mywima never sends the frame callback.
+            data.state.send_frames(start_time.elapsed().as_millis() as u32);
+            let _ = data.display.flush_clients();
 
             if dirty {
                 frame_count += 1;
-                data.state.send_frames(start_time.elapsed().as_millis() as u32);
-                let _ = data.display.flush_clients();
             }
             if frame_count == 1 || last_print.elapsed().as_secs() >= 10 {
                 last_print = std::time::Instant::now();

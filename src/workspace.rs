@@ -203,6 +203,85 @@ impl Workspaces {
         }
     }
 
+    /// Set fullscreen for a specific window requested by the client.
+    /// Returns true if the fullscreen state changed.
+    pub fn set_fullscreen_for_window(
+        &mut self,
+        workspace: usize,
+        window: Window,
+        space: &mut Space<Window>,
+    ) -> bool {
+        let ws = &mut self.workspaces[workspace];
+        if ws.fullscreen_window.as_ref() == Some(&window) {
+            return false; // already fullscreen
+        }
+        // Exit any existing fullscreen
+        if let Some(fs_win) = ws.fullscreen_window.take() {
+            if let Some(toplevel) = fs_win.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                });
+                toplevel.send_configure();
+            }
+        }
+        // Enter fullscreen for the requested window.
+        //
+        // The size MUST be set in the same pending state as the Fullscreen
+        // flag, i.e. before the first send_configure(). If the client instead
+        // first sees `configure(<old tiled size>, [FULLSCREEN])` and only
+        // then `configure(<output size>, [FULLSCREEN])`, SDL3 derives its
+        // Wayland buffer scale from `fullscreen_mode.w / requested_logical_w`
+        // on the *first* configure (625 -> 1280/625 = 2) and never revisits it
+        // once the size matches, leaving a 1280x800 buffer displayed at
+        // 640x400. Clients are entitled to treat every configure as the
+        // current truth; a fullscreen configure that still carries the tiled
+        // size is simply wrong.
+        ws.fullscreen_window = Some(window.clone());
+        let fullscreen_size = space
+            .outputs()
+            .next()
+            .and_then(|output| space.output_geometry(output))
+            .map(|geometry| geometry.size);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Fullscreen);
+                if let Some(size) = fullscreen_size {
+                    state.size = Some(size);
+                }
+            });
+            toplevel.send_configure();
+        }
+        self.refresh_geometry(space);
+        true
+    }
+
+    /// Exit fullscreen for the given window if it is the current fullscreen window.
+    pub fn exit_fullscreen_for_window(
+        &mut self,
+        workspace: usize,
+        window: &Window,
+        space: &mut Space<Window>,
+    ) -> bool {
+        let ws = &mut self.workspaces[workspace];
+        if ws.fullscreen_window.as_ref() != Some(window) {
+            return false; // not the fullscreen window
+        }
+        ws.fullscreen_window = None;
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            });
+            toplevel.send_configure();
+        }
+        self.refresh_geometry(space);
+        true
+    }
+
+    /// Get the current fullscreen window for a workspace, if any.
+    pub fn get_fullscreen_window(&self, workspace: usize) -> Option<Window> {
+        self.workspaces[workspace].fullscreen_window.clone()
+    }
+
     pub fn close_active_window(&mut self) {
         if let Some(window) = self.get_active_window() {
             if let Some(toplevel) = window.toplevel() {
@@ -460,6 +539,7 @@ impl Workspaces {
         // never render underneath it (the status bar is a compositor overlay,
         // not a layer surface, so it does not shrink `non_exclusive_zone`).
         const STATUS_BAR_HEIGHT: i32 = 30;
+        let output_y = output_y + STATUS_BAR_HEIGHT;
         let output_height = output_height.saturating_sub(STATUS_BAR_HEIGHT);
 
         let ws = &mut self.workspaces[self.active_workspace];

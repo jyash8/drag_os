@@ -252,6 +252,8 @@ struct State {
     shm_pool: Option<wl_shm_pool::WlShmPool>,
     shm_fd: Option<OwnedFd>,
     current_buffer: Option<wl_buffer::WlBuffer>,
+    pending_destroy: Option<wl_buffer::WlBuffer>,
+    buffer_released: bool,
     pool_size: usize,
 }
 
@@ -259,7 +261,17 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State { fn event(
 impl Dispatch<wl_compositor::WlCompositor, ()> for State { fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: <wl_compositor::WlCompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<wl_shm::WlShm, ()> for State { fn event(_: &mut Self, _: &wl_shm::WlShm, _: <wl_shm::WlShm as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<wl_shm_pool::WlShmPool, ()> for State { fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: <wl_shm_pool::WlShmPool as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
-impl Dispatch<wl_buffer::WlBuffer, ()> for State { fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: <wl_buffer::WlBuffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
+    fn event(state: &mut Self, _: &wl_buffer::WlBuffer, event: <wl_buffer::WlBuffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_buffer::Event::Release = event {
+            state.buffer_released = true;
+            // Destroy the pending-destroy buffer now that the compositor is done with it
+            if let Some(old) = state.pending_destroy.take() {
+                old.destroy();
+            }
+        }
+    }
+}
 impl Dispatch<wl_seat::WlSeat, ()> for State { fn event(_: &mut Self, _: &wl_seat::WlSeat, _: <wl_seat::WlSeat as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<wl_surface::WlSurface, ()> for State { fn event(_: &mut Self, _: &wl_surface::WlSurface, _: <wl_surface::WlSurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State { fn event(_: &mut Self, _: &xdg_wm_base::XdgWmBase, _: <xdg_wm_base::XdgWmBase as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
@@ -272,8 +284,8 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
             if !state.configured {
                 state.configured = true;
                 // Resize term to current window size
-                let cols = (state.win_w as usize / 13).max(1);
-                let rows = ((state.win_h as usize).saturating_sub(HEADER_H as usize) / 28).max(1);
+                let cols = (state.win_w as usize / state.atlas.cell_w).max(1);
+                let rows = ((state.win_h as usize).saturating_sub(state.atlas.cell_h) / state.atlas.cell_h).max(1);
                 state.term.resize(alacritty_terminal::term::test::TermSize::new(cols, rows));
                 state.draw(qh);
                 let _ = conn.flush();
@@ -294,7 +306,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                     state.win_w = width;
                     state.win_h = height;
                     let cols = (width as usize / 13).max(1);
-                    let rows = ((height as usize).saturating_sub(HEADER_H as usize) / 28).max(1);
+                    let rows = ((height as usize).saturating_sub(28) / 28).max(1);
                     state.term.resize(alacritty_terminal::term::test::TermSize::new(cols, rows));
         
                     let _ = conn.flush();
@@ -394,6 +406,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 
 impl State {
     fn draw(&mut self, qh: &QueueHandle<Self>) {
+        // Don't draw if the previous buffer hasn't been released by the compositor
+        if !self.buffer_released {
+            return;
+        }
+
         let (shm, surface) = match (self.shm.clone(), self.surface.clone()) {
             (Some(a), Some(b)) => (a, b),
             _ => { serial_print!("[foot] draw() missing state objects!\n"); return; }
@@ -408,6 +425,9 @@ impl State {
         let pool_needs_create = self.shm_pool.is_none() || self.pool_size != size;
         if pool_needs_create {
             // Drop old buffer and pool
+            if let Some(b) = self.pending_destroy.take() {
+                b.destroy();
+            }
             self.current_buffer.take();
             self.shm_pool.take();
             self.shm_fd.take();
@@ -493,12 +513,22 @@ impl State {
         }
 
         let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, ());
-        self.current_buffer.take(); // destroy old buffer
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
+
+        // Move old buffer to pending_destroy; it will be destroyed on release event
+        if let Some(old) = self.current_buffer.take() {
+            self.pending_destroy = Some(old);
+        }
         self.current_buffer = Some(buffer);
 
+        // Mark buffer as not released until we get the wl_buffer::release event
+        self.buffer_released = false;
+
+        // NOTE: Do NOT munmap here! The compositor reads from SHM memory
+        // asynchronously after surface.commit(). We keep the mapping alive
+        // and reuse it for the next frame since we reuse the same SHM pool.
     }
 }
 
@@ -568,10 +598,12 @@ fn main() {
             Ok(w) => w,
             Err(e) => { serial_print!("foot: missing xdg_wm_base: {e}\n"); std::process::exit(1); }
         };
-        let _seat: wl_seat::WlSeat = match globals.bind(&qh, 7..=7, ()) {
+        let seat: wl_seat::WlSeat = match globals.bind(&qh, 7..=7, ()) {
             Ok(s) => s,
             Err(e) => { serial_print!("foot: no wl_seat: {e}\n"); std::process::exit(1); }
         };
+        let keyboard = seat.get_keyboard(&qh, ());
+        let pointer = seat.get_pointer(&qh, ());
 
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -591,9 +623,9 @@ fn main() {
             toplevel: Some(toplevel),
             is_maximized: false,
             pointer_in: false,
-            seat: None,
-            keyboard: None,
-            pointer: None,
+            seat: Some(seat),
+            keyboard: Some(keyboard),
+            pointer: Some(pointer),
             ptr_x: 0.0,
             ptr_y: 0.0,
             shift: false,
@@ -608,12 +640,15 @@ fn main() {
             shm_pool: None,
             shm_fd: None,
             current_buffer: None,
+            pending_destroy: None,
+            buffer_released: true,
             pool_size: 0,
         };
 
         let wl_fd = conn.backend().poll_fd().as_raw_fd();
         let pty_fd = state.master.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
         let mut buf = [0u8; 4096];
+        let mut pty_dirty = false;
 
         loop {
             let _ = conn.flush();
@@ -657,6 +692,7 @@ fn main() {
                     if r <= 0 { break; }
                     state.processor.advance(&mut state.term, &buf[..r as usize]);
                     serial_print!("[foot] pty read {} bytes: {:?}\n", r, String::from_utf8_lossy(&buf[..r as usize]));
+                    pty_dirty = true;
                     // Print first row of terminal
                     let content = state.term.renderable_content();
                     let mut row0 = String::new();
@@ -669,10 +705,11 @@ fn main() {
                 }
             }
 
-            // Draw if configured
+            // Draw if configured (don't wait for buffer release - mywima may not send it)
             if state.configured {
                 state.draw(&qh);
                 let _ = conn.flush();
+                state.buffer_released = false;
             }
         }
     }
