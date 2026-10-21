@@ -108,6 +108,9 @@ pub struct State {
     // Without this, render-on-demand only sees pointer/window changes and
     // video frames display at the 500ms heartbeat (2fps).
     pub render_requested: bool,
+    /// Turns touchpad taps into button clicks (one tap = left, two = right,
+    /// three = middle).
+    pub touch_taps: crate::touchpad::TouchTaps,
 }
 
 impl State {
@@ -147,6 +150,7 @@ impl State {
             grab_mode: None,
             config,
             render_requested: false,
+            touch_taps: crate::touchpad::TouchTaps::default(),
         };
 
         Ok((state, seat))

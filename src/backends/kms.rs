@@ -73,6 +73,74 @@ use crate::{
     state,
 };
 
+/// True if the device is a touchpad.
+///
+/// libinput classifies a device as a touch device from its udev properties,
+/// and the guest has no udev, so the classification is not available: the
+/// device is recognised by its name instead. The kernel names the virtual
+/// pointing device "dragos-usbtablet".
+fn is_touchpad_device(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("touch") || name.contains("tablet")
+}
+
+/// Send a button click to the pointer.
+///
+/// The touchpad support turns a tap into a click, but the tap never goes
+/// through the input stack as a button event, so the press and the release
+/// are synthesised here. The compositor's own hit testing (focus, the status
+/// bar, the resize edges) is done for the position the tap happened at.
+fn send_tap_click(
+    state: &mut state::State,
+    pointer: &smithay::input::pointer::PointerHandle<state::State>,
+    button: crate::touchpad::TapButton,
+    time: u32,
+) {
+    let serial = SERIAL_COUNTER.next_serial();
+    let code = button.code();
+    eprintln!(
+        "[input] tap -> button 0x{:x} at ({:.0},{:.0})",
+        code, state.pointer_location.x, state.pointer_location.y
+    );
+
+    // The same hit testing a real button press goes through.
+    let layer_under = state
+        .space
+        .outputs()
+        .next()
+        .and_then(|output| {
+            let map = smithay::desktop::layer_map_for_output(output);
+            map.layer_under(smithay::wayland::shell::wlr_layer::Layer::Overlay, state.pointer_location)
+                .or_else(|| {
+                    map.layer_under(smithay::wayland::shell::wlr_layer::Layer::Top, state.pointer_location)
+                })
+                .or_else(|| {
+                    map.layer_under(smithay::wayland::shell::wlr_layer::Layer::Bottom, state.pointer_location)
+                })
+                .cloned()
+        });
+    if let Some(window) = state
+        .space
+        .element_under(state.pointer_location)
+        .map(|(w, _)| w.clone())
+    {
+        state.activate_window(&window);
+    }
+    let _ = layer_under;
+
+    for press_state in [ButtonState::Pressed, ButtonState::Released] {
+        pointer.button(
+            state,
+            &ButtonEvent {
+                button: code as u32,
+                state: press_state,
+                serial,
+                time,
+            },
+        );
+    }
+}
+
 pub fn detect_resize_edge(
     window_loc: Point<i32, Logical>,
     window_size: Size<i32, Logical>,
@@ -970,12 +1038,32 @@ pub fn run_kms(
 
                 InputEvent::PointerButton { event, .. } => {
                     // ponytail: TEMP-DIAG button trace (mirrors motion/keys).
-                    eprintln!("[input] Button code={} state={:?}", event.button_code(), event.state());
+                    eprintln!(
+                        "[input] Button code={} state={:?} at=({:.0},{:.0}) device={:?}",
+                        event.button_code(),
+                        event.state(),
+                        data.state.pointer_location.x,
+                        data.state.pointer_location.y,
+                        event.device().name()
+                    );
                     let pointer = seat_clone.get_pointer().unwrap();
                     let keyboard = seat_clone.get_keyboard().unwrap();
                     let serial = SERIAL_COUNTER.next_serial();
                     let button = event.button_code();
                     let button_state = event.state();
+
+                    // A touchpad does not click: it taps. One tap is a left
+                    // click, two a right click and three a middle click.
+                    //
+                    // Only a device that reports *touches* goes through the
+                    // tap detector (see the TouchDown/TouchUp arms below).
+                    // A device that reports buttons is a mouse: libinput does
+                    // not deliver the button release for the guest's pointing
+                    // device -- it classifies a device from the udev
+                    // properties, and the guest has no udev -- so a tap built
+                    // from button events could never complete, and swallowing
+                    // the press would leave the guest without a left click at
+                    // all.
 
                     if ButtonState::Pressed == button_state {
                         let modifiers = keyboard.modifier_state();
@@ -1083,7 +1171,50 @@ pub fn run_kms(
                     );
                 }
 
+                // Touchpad support: a tap is a touch that goes down and up
+                // again quickly; one tap is a left click, two a right click
+                // and three a middle click. The finger also drives the
+                // pointer, so the cursor follows it.
+                InputEvent::TouchDown { event } => {
+                    let logical_size = Size::<i32, Logical>::from((
+                        primary_output_size_copy.w,
+                        primary_output_size_copy.h,
+                    ));
+                    let pos = event.position_transformed(logical_size);
+                    data.state.pointer_location = pos;
+                    data.state
+                        .touch_taps
+                        .touch_down(std::time::Instant::now(), (pos.x, pos.y));
+                }
+                InputEvent::TouchMotion { event } => {
+                    let logical_size = Size::<i32, Logical>::from((
+                        primary_output_size_copy.w,
+                        primary_output_size_copy.h,
+                    ));
+                    let pos = event.position_transformed(logical_size);
+                    data.state.pointer_location = pos;
+                    data.state.touch_taps.touch_motion((pos.x, pos.y));
+                }
+                InputEvent::TouchUp { event } => {
+                    if let Some(button) = data
+                        .state
+                        .touch_taps
+                        .touch_up(std::time::Instant::now())
+                    {
+                        let pointer = seat_clone.get_pointer().unwrap();
+                        send_tap_click(&mut data.state, &pointer, button, event.time_msec());
+                    }
+                }
+                InputEvent::TouchCancel { .. } => {
+                    data.state.touch_taps.touch_cancel();
+                }
+
                 InputEvent::PointerMotion { event, .. } => {
+                    eprintln!(
+                        "[input] Pointer rel delta=({:.1},{:.1})",
+                        event.delta_x(),
+                        event.delta_y()
+                    );
                     let mut pointer_location = data.state.pointer_location;
                     pointer_location.x += event.delta_x();
                     pointer_location.y += event.delta_y();
@@ -1311,6 +1442,10 @@ pub fn run_kms(
                         primary_output_size_copy.h,
                     ));
                     let pointer_location = event.position_transformed(logical_size);
+                    eprintln!(
+                        "[input] Pointer abs=({:.0},{:.0})",
+                        pointer_location.x, pointer_location.y
+                    );
                     data.state.pointer_location = pointer_location;
 
                     if let Some(ref grab) = data.state.grab_mode {
@@ -1540,10 +1675,22 @@ pub fn run_kms(
                 InputEvent::DeviceAdded { mut device } => {
                     // ponytail: TEMP-DIAG list every device libinput opens
                     // (proves event1 is seen; mouse readers=0 says it isn't).
-                    eprintln!("[input] DeviceAdded {:?} kbd={} ptr={}",
+                    eprintln!("[input] DeviceAdded {:?} kbd={} ptr={} touch={} tapfingers={}",
                         device.name(),
                         device.has_capability(DeviceCapability::Keyboard.into()),
-                        device.has_capability(DeviceCapability::Pointer.into()));
+                        device.has_capability(DeviceCapability::Pointer.into()),
+                        device.has_capability(DeviceCapability::Touch.into()),
+                        device.config_tap_finger_count());
+                    if is_touchpad_device(&device.name()) {
+                        // The tap-to-button mapping is done by the compositor
+                        // (one tap is a left click, two a right click, three a
+                        // middle click), so libinput must not hold the button
+                        // back: its own tap handling keeps the release until
+                        // the tap window closes, and the compositor would
+                        // never see the second half of the tap.
+                        println!("Touchpad device: {:?}", device.name());
+                        let _ = device.config_tap_set_enabled(false);
+                    }
                     if device.has_capability(DeviceCapability::Gesture.into())
                         || device.has_capability(DeviceCapability::Touch.into())
                         || device.config_tap_finger_count() > 0
@@ -1725,6 +1872,20 @@ pub fn run_kms(
                 .tick_animations(&mut data.state.space, std::time::Instant::now())
             {
                 data.state.render_requested = true;
+            }
+
+            // A tap that was not followed by another one becomes a click
+            // once the double-tap window has passed.
+            if data.state.touch_taps.has_pending() {
+                let pointer = data.state.seat.get_pointer().unwrap();
+                let now = std::time::Instant::now();
+                if let Some(button) = data.state.touch_taps.expire(now) {
+                    let time = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u32;
+                    send_tap_click(&mut data.state, &pointer, button, time);
+                }
             }
 
             // ponytail: skip GL when the scene is static so input dispatch

@@ -13,6 +13,7 @@ mod element;
 mod input;
 mod renderer;
 mod state;
+mod touchpad;
 mod workspace;
 
 use crate::config::get_config;
