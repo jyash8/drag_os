@@ -271,6 +271,12 @@ struct State {
     /// next one deadlocks after the very first frame (the terminal freezes
     /// with its initial prompt and never updates again).
     frame_pending: bool,
+    /// When the pending frame callback was requested. The compositor sends
+    /// the callback when it has presented the frame, which only happens when
+    /// it flips the page -- and it only flips when something changed. A
+    /// terminal that waits for that callback would wait for a frame that may
+    /// never come, so the wait is bounded.
+    frame_requested_at: Option<std::time::Instant>,
     pool_size: usize,
 }
 
@@ -306,6 +312,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
             // The compositor is done with the frame we submitted: it is now
             // safe to overwrite the shared SHM mapping.
             state.frame_pending = false;
+            state.frame_requested_at = None;
         }
     }
 }
@@ -449,8 +456,19 @@ impl State {
         // releases a buffer when the client commits a replacement for it, so
         // gating on the release of the *current* buffer deadlocks after the
         // first frame.
+        //
+        // The wait is bounded: the compositor only presents a frame when
+        // something changed, so a callback can be a long time coming. A
+        // terminal that redraws a few milliseconds early can tear, which is
+        // invisible on text; a terminal that does not redraw at all is
+        // broken.
+        const FRAME_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
         if self.frame_pending {
-            return;
+            let waited = self.frame_requested_at.map(|at| at.elapsed()).unwrap_or_default();
+            if waited < FRAME_ACK_TIMEOUT {
+                return;
+            }
+            self.frame_pending = false;
         }
 
         let (shm, surface) = match (self.shm.clone(), self.surface.clone()) {
@@ -592,6 +610,7 @@ impl State {
         // point at which it is safe to touch the SHM mapping again.
         let _frame_cb = surface.frame(qh, ());
         self.frame_pending = true;
+        self.frame_requested_at = Some(std::time::Instant::now());
         surface.commit();
 
         // Move old buffer to pending_destroy; it will be destroyed when its
@@ -718,6 +737,7 @@ fn main() {
             current_buffer: None,
             pending_destroy: Vec::new(),
             frame_pending: false,
+            frame_requested_at: None,
             pool_size: 0,
         };
 
