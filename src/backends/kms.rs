@@ -1632,6 +1632,13 @@ pub fn run_kms(
     // rendering only when the displayed second actually changes halves idle
     // presents vs the old blind 500ms timer and its tear opportunities).
     let mut last_second = 0u64;
+    // The rasterised title text of every window. Rasterising text is
+    // expensive and a title hardly ever changes, so the rasterisation is
+    // cached and only re-done when the title does.
+    let mut title_texts: std::collections::HashMap<smithay::desktop::Window, crate::element::TitleText> =
+        std::collections::HashMap::new();
+    // The rasterised clock text.
+    let mut clock_text: Option<crate::element::ClockText> = None;
     // ponytail: commit counter of the last PRESENTED frame, for
     // damage_since(). Only advanced on successful queue_frame; skipped
     // frames accumulate automatically. None initially => first damage is full.
@@ -1709,6 +1716,17 @@ pub fn run_kms(
                 data.state.render_requested = true;
             }
 
+            // Advance the window animations (a window moving or resizing to
+            // its new place). While one is running the scene changes every
+            // frame, so a frame has to be drawn even if nothing was committed.
+            if data
+                .state
+                .workspaces
+                .tick_animations(&mut data.state.space, std::time::Instant::now())
+            {
+                data.state.render_requested = true;
+            }
+
             // ponytail: skip GL when the scene is static so input dispatch
             // runs at ~1kHz instead of the render rate; the clock second
             // tick is the only time-based trigger. Client commits set
@@ -1731,6 +1749,10 @@ pub fn run_kms(
                 last_count = count;
                 last_status = data.state.cursor_status.clone();
                 last_second = second;
+                // Drop the cached title texts of windows that are gone.
+                if title_texts.len() != count {
+                    title_texts.retain(|w, _| data.state.space.elements().any(|e| *e == *w));
+                }
             for (_crtc, (output, drm_output)) in drm_outputs.iter_mut() {
                 pointer_element.set_current_delay(&data.state.clock);
                 pointer_element.set_status(data.state.cursor_status.clone());
@@ -1761,7 +1783,15 @@ pub fn run_kms(
                     }
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
                     let time_str = format!("{:02}:{:02}:{:02}", (now / 3600) % 24, (now / 60) % 60, now % 60);
-                    if let Some(clock_element) = crate::element::create_clock_element(&mut renderer, output_size, &time_str) {
+                    // The clock text is rasterised once a second, not once
+                    // per frame.
+                    let clock = clock_text.get_or_insert_with(|| {
+                        crate::element::ClockText::build(&time_str, None)
+                    });
+                    if clock.time != time_str {
+                        *clock = crate::element::ClockText::build(&time_str, Some(clock));
+                    }
+                    if let Some(clock_element) = crate::element::create_clock_element_from_text(&mut renderer, clock, output_size) {
                         elements.push(MyRenderElement::from(clock_element));
                     }
                     elements.push(MyRenderElement::from(crate::element::create_statusbar_element(&renderer, output_size)));
@@ -1820,12 +1850,22 @@ pub fn run_kms(
                         let mut tb_y = (loc.y - 30).clamp(0, output_logical.h.saturating_sub(30));
                         // Keep titlebar within horizontal screen bounds.
                         let w = w.min(output_logical.w - tb_x);
+                        // The title text is rasterised once and reused: it
+                        // hardly ever changes, and rasterising it for every
+                        // window on every frame was one of the biggest
+                        // per-frame costs.
+                        let entry = title_texts
+                            .entry(window.clone())
+                            .or_insert_with(|| crate::element::TitleText::build(&title, None));
+                        if entry.title != title {
+                            *entry = crate::element::TitleText::build(&title, Some(entry));
+                        }
                         for dec in crate::element::create_titlebar_elements(
                             &mut renderer,
                             tb_x,
                             tb_y,
                             w,
-                            &title,
+                            entry,
                         ) {
                             elements.push(dec);
                             space_count += 1;

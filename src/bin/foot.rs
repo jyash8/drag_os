@@ -251,8 +251,15 @@ struct State {
     // memfd + pool + DSO-cache entry on every frame draw.
     shm_pool: Option<wl_shm_pool::WlShmPool>,
     shm_fd: Option<OwnedFd>,
+    /// The mapping of the pool. It is kept for the whole session: the pool
+    /// only ever grows, so the mapping never has to be re-created.
+    shm_ptr: Option<*mut libc::c_void>,
     current_buffer: Option<wl_buffer::WlBuffer>,
-    pending_destroy: Option<wl_buffer::WlBuffer>,
+    /// The buffers that have been replaced but whose release the compositor
+    /// has not sent yet. Each one is destroyed when its own release event
+    /// arrives; keeping only one of them would leak the others (and with it
+    /// the pages the compositor has mapped for them).
+    pending_destroy: Vec<wl_buffer::WlBuffer>,
     /// Set once a frame callback has been requested and cleared when the
     /// compositor answers it. The compositor sends `wl_callback.done` once it
     /// has finished rendering the frame, which is the only reliable "you may
@@ -272,11 +279,23 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for State { fn event(_: &mut Self
 impl Dispatch<wl_shm::WlShm, ()> for State { fn event(_: &mut Self, _: &wl_shm::WlShm, _: <wl_shm::WlShm as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<wl_shm_pool::WlShmPool, ()> for State { fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: <wl_shm_pool::WlShmPool as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<wl_buffer::WlBuffer, ()> for State {
-    fn event(state: &mut Self, _: &wl_buffer::WlBuffer, event: <wl_buffer::WlBuffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, buffer: &wl_buffer::WlBuffer, event: <wl_buffer::WlBuffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let wl_buffer::Event::Release = event {
-            // Destroy the pending-destroy buffer now that the compositor is done with it
-            if let Some(old) = state.pending_destroy.take() {
-                old.destroy();
+            // This buffer is free again. Destroy it if we were waiting for its
+            // release -- and only that one: the compositor releases the
+            // buffers one by one, and dropping the others here would leak
+            // them (the compositor keeps their pages mapped).
+            let mut done = Vec::new();
+            state.pending_destroy.retain(|b| {
+                if b == buffer {
+                    done.push(b.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for b in done {
+                b.destroy();
             }
         }
     }
@@ -443,35 +462,65 @@ impl State {
         let stride = w * 4;
         let size = (stride * h) as usize;
 
-        // Create or reuse persistent SHM pool (avoids allocating a new memfd +
-        // wl_shm_pool per frame, which leaked DSO-cache entries).
-        let pool_needs_create = self.shm_pool.is_none() || self.pool_size != size;
-        if pool_needs_create {
-            // Drop old buffer and pool
-            if let Some(b) = self.pending_destroy.take() {
-                b.destroy();
+        // One persistent SHM pool for the whole session, big enough for the
+        // largest frame drawn so far.
+        //
+        // The pool is *not* recreated when the window changes size: a new
+        // pool means a new file, which means a new inode, which means the
+        // compositor has to map a brand new set of pages for every frame.
+        // That is expensive on a virtual machine (the copy out of guest
+        // memory dominates) and it churns the kernel's file-backed page
+        // cache hard enough to trip a kernel bug. A pool that only ever
+        // grows keeps the same mapping for the whole session.
+        if self.shm_pool.is_none() || self.pool_size < size {
+            let capacity = self.pool_size.max(size);
+            // Drop the old mapping; the pool's own file keeps the pages
+            // alive for the compositor.
+            if let Some(ptr) = self.shm_ptr.take() {
+                unsafe { libc::munmap(ptr, self.pool_size); }
             }
+            // The old pool and its buffers go away with it.
             self.current_buffer.take();
             self.shm_pool.take();
             self.shm_fd.take();
+            self.pending_destroy.clear();
 
-            let fd = match create_shm_file(size) {
+            let fd = match create_shm_file(capacity) {
                 Some(f) => f,
                 None => { serial_print!("[foot] draw: no shm backing\n"); return; }
             };
-            let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+            let pool = shm.create_pool(fd.as_fd(), capacity as i32, qh, ());
 
             self.shm_fd = Some(fd);
             self.shm_pool = Some(pool);
-            self.pool_size = size;
+            self.pool_size = capacity;
         }
 
         let pool = self.shm_pool.as_ref().unwrap();
 
         // mmap the (persistent) pool memory. Same fd every frame → same pages,
         // cheap page-fault hit path after the first frame.
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, self.shm_fd.as_ref().unwrap().as_raw_fd(), 0) };
-        if ptr == libc::MAP_FAILED { serial_print!("[foot] draw: mmap failed\n"); return; }
+        let ptr = match self.shm_ptr {
+            Some(p) => p,
+            None => {
+                let p = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        self.pool_size,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        self.shm_fd.as_ref().unwrap().as_raw_fd(),
+                        0,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    serial_print!("[foot] draw: mmap failed\n");
+                    return;
+                }
+                self.shm_ptr = Some(p);
+                p
+            }
+        };
         let pixels = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, (w * h) as usize) };
 
         // background
@@ -545,9 +594,10 @@ impl State {
         self.frame_pending = true;
         surface.commit();
 
-        // Move old buffer to pending_destroy; it will be destroyed on release event
+        // Move old buffer to pending_destroy; it will be destroyed when its
+        // own release event arrives.
         if let Some(old) = self.current_buffer.take() {
-            self.pending_destroy = Some(old);
+            self.pending_destroy.push(old);
         }
         self.current_buffer = Some(buffer);
 
@@ -664,8 +714,9 @@ fn main() {
             atlas: Atlas::parse(),
             shm_pool: None,
             shm_fd: None,
+            shm_ptr: None,
             current_buffer: None,
-            pending_destroy: None,
+            pending_destroy: Vec::new(),
             frame_pending: false,
             pool_size: 0,
         };
@@ -723,7 +774,6 @@ fn main() {
                     state.term.resize(alacritty_terminal::term::test::TermSize::new(cols, rows));
                     state.cols = cols;
                     state.rows = rows;
-
                 }
             }
 
@@ -746,9 +796,7 @@ fn main() {
                 }
             }
 
-            // Draw if configured. `draw()` itself paces on the compositor's
-            // frame callback, so calling it every iteration is safe: it
-            // simply does nothing until the previous frame has been rendered.
+            // Draw if configured.
             if state.configured {
                 state.draw(&qh);
                 let _ = conn.flush();

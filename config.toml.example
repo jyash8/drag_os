@@ -5,6 +5,11 @@ border_gap = 10
 active_border = 0xFF55FF55
 inactive_border = 0xFF444444
 
+# How long a window takes to move and resize to its new place when the layout
+# changes (tiling, floating, a window appearing or disappearing), in
+# milliseconds. Set it to 0 to switch the animation off.
+animation_duration_ms = 180
+
 # Supported modifiers: "Ctrl", "Alt", "Shift", "CapsLock", "Logo", "NumLock"
 workspace_modifier = ["Logo"]
 workspace_move_window_modifier = ["Logo", "Shift"]

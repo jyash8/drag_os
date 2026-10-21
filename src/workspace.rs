@@ -109,6 +109,42 @@ fn record_floating_pos(positions: &mut Vec<(Window, (i32, i32))>, window: &Windo
     }
 }
 
+/// The geometry of a window on the output: where it is and how big it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl WindowRect {
+    fn lerp(&self, other: &WindowRect, t: f32) -> WindowRect {
+        let l = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
+        WindowRect {
+            x: l(self.x, other.x),
+            y: l(self.y, other.y),
+            w: l(self.w, other.w),
+            h: l(self.h, other.h),
+        }
+    }
+}
+
+/// An in-flight geometry animation: the window is moving (and resizing) from
+/// `from` to `to`.
+struct WindowAnim {
+    from: WindowRect,
+    to: WindowRect,
+    start: std::time::Instant,
+}
+
+/// Ease-out cubic: fast at first, settling gently. Used for the window
+/// animations so they do not look mechanical.
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 struct Workspace {
     windows: Vec<Window>,
     floating_windows: Vec<Window>,
@@ -117,6 +153,19 @@ struct Workspace {
     /// `Space::unmap_elem` discards their location, so it has to be remembered
     /// here or the window can never be put back where the user left it.
     floating_positions: Vec<(Window, (i32, i32))>,
+    /// The geometry every window is *currently* drawn at. It is the
+    /// interpolated value while an animation is running and the final value
+    /// once it has finished.
+    layout: Vec<(Window, WindowRect)>,
+    /// The geometry the layout *wants* every window to have. When this
+    /// changes, the window is animated from its current geometry to the new
+    /// one.
+    target_layout: Vec<(Window, WindowRect)>,
+    /// The animations currently in flight.
+    animations: Vec<(Window, WindowAnim)>,
+    /// The size each client was last told to use, so a configure is only
+    /// sent when the size actually changes.
+    configured: Vec<(Window, (i32, i32))>,
     active_window: Option<usize>,
     fullscreen_window: Option<Window>,
     maximized_window: Option<Window>,
@@ -129,6 +178,10 @@ impl Workspace {
             windows: Vec::new(),
             floating_windows: Vec::new(),
             floating_positions: Vec::new(),
+            layout: Vec::new(),
+            target_layout: Vec::new(),
+            animations: Vec::new(),
+            configured: Vec::new(),
             active_window: None,
             fullscreen_window: None,
             maximized_window: None,
@@ -689,10 +742,6 @@ impl Workspaces {
             .windows
             .iter()
             .position(|w| w == window);
-        eprintln!(
-            "[window] refloat: fixed_size={} tiled_index={:?}",
-            fixed, pos
-        );
         if !fixed {
             return false;
         }
@@ -810,6 +859,9 @@ impl Workspaces {
             .map(|w| (w.clone(), self.floating_pos(ws_index, w)))
             .collect();
 
+        // The geometry the layout wants every window to have.
+        let mut target: Vec<(Window, WindowRect)> = Vec::new();
+
         {
             let ws = &mut self.workspaces[ws_index];
 
@@ -827,6 +879,9 @@ impl Workspaces {
                     toplevel.send_configure();
                 }
                 space.map_element(fs_win.clone(), (0, 0), false);
+                ws.animations.clear();
+                ws.layout.clear();
+                ws.target_layout.clear();
                 return;
             }
 
@@ -844,6 +899,9 @@ impl Workspaces {
                     toplevel.send_configure();
                 }
                 space.map_element(max_win.clone(), (output_x, output_y), false);
+                ws.animations.clear();
+                ws.layout.clear();
+                ws.target_layout.clear();
                 return;
             }
 
@@ -859,14 +917,6 @@ impl Workspaces {
                 // anything else, ending up overflowing its tile.
                 let (width, height) = clamp_size_to_client(window, width, height);
 
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.with_pending_state(|state| {
-                        state.size = Some((width, height).into());
-                    });
-                    // configure event due to state change
-                    toplevel.send_configure();
-                }
-
                 // The tile is what we *ask* for, but the client owns the real
                 // surface size and is free to ignore the configure. Clamp the
                 // position to the client's actual size so such a window cannot
@@ -877,7 +927,15 @@ impl Workspaces {
                 let x = x.clamp(output_x, max_x);
                 let y = y.clamp(output_y, max_y);
 
-                space.map_element(window.clone(), (x, y), false);
+                target.push((
+                    window.clone(),
+                    WindowRect {
+                        x,
+                        y,
+                        w: width,
+                        h: height,
+                    },
+                ));
             }
         }
 
@@ -893,8 +951,161 @@ impl Workspaces {
             let max_y = (output_y + output_height - size.h).max(output_y);
             let x = loc.0.clamp(output_x, max_x);
             let y = loc.1.clamp(output_y, max_y);
-            space.map_element(window, (x, y), true);
+            target.push((
+                window.clone(),
+                WindowRect {
+                    x,
+                    y,
+                    w: size.w,
+                    h: size.h,
+                },
+            ));
         }
+
+        self.set_target_layout(ws_index, target, space);
+    }
+
+    /// Record the geometry the layout wants and start an animation for every
+    /// window whose geometry changed.
+    fn set_target_layout(
+        &mut self,
+        ws_index: usize,
+        target: Vec<(Window, WindowRect)>,
+        space: &mut Space<Window>,
+    ) {
+        let now = std::time::Instant::now();
+        let animate = self.config.animation_duration_ms > 0;
+        let ws = &mut self.workspaces[ws_index];
+
+        // Windows that are gone.
+        ws.layout.retain(|(w, _)| target.iter().any(|(t, _)| t == w));
+        ws.animations.retain(|(w, _)| target.iter().any(|(t, _)| t == w));
+        ws.configured.retain(|(w, _)| target.iter().any(|(t, _)| t == w));
+
+        for (window, rect) in target {
+            let old_target = ws
+                .target_layout
+                .iter()
+                .find(|(w, _)| *w == window)
+                .map(|(_, r)| *r);
+            let current = ws
+                .layout
+                .iter()
+                .find(|(w, _)| *w == window)
+                .map(|(_, r)| *r);
+
+            // The target only changed -> animate towards it.
+            if animate && old_target != Some(rect) {
+                if let Some(from) = current {
+                    if from != rect {
+                        ws.animations.retain(|(w, _)| *w != window);
+                        ws.animations.push((
+                            window.clone(),
+                            WindowAnim {
+                                from,
+                                to: rect,
+                                start: now,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            // Update the target and the current geometry.
+            match ws.target_layout.iter_mut().find(|(w, _)| *w == window) {
+                Some(entry) => entry.1 = rect,
+                None => ws.target_layout.push((window.clone(), rect)),
+            }
+            if current.is_none() {
+                // A window that has just appeared has no animation: it shows
+                // up at its final place.
+                ws.layout.push((window.clone(), rect));
+            } else if !animate {
+                // Animations are switched off: jump straight to the target.
+                match ws.layout.iter_mut().find(|(w, _)| *w == window) {
+                    Some(entry) => entry.1 = rect,
+                    None => ws.layout.push((window.clone(), rect)),
+                }
+            }
+        }
+
+        // Windows that are no longer part of the layout.
+        ws.target_layout.retain(|(w, _)| ws.layout.iter().any(|(l, _)| l == w));
+
+        self.apply_layout(ws_index, space);
+    }
+
+    /// Map every window into the space at the geometry it is currently drawn
+    /// at, and tell the client what size it should have.
+    ///
+    /// The windows are mapped in the same order the layout has always used
+    /// (tiled windows first, floating windows on top) so that the stacking
+    /// order does not change while an animation runs.
+    fn apply_layout(&mut self, ws_index: usize, space: &mut Space<Window>) {
+        let ws = &self.workspaces[ws_index];
+        let floating: Vec<Window> = ws.floating_windows.clone();
+        let layout: Vec<(Window, WindowRect)> = ws.layout.clone();
+        let mut configured: Vec<(Window, (i32, i32))> = ws.configured.clone();
+
+        for (window, rect) in layout {
+            let is_floating = floating.iter().any(|w| *w == window);
+            space.map_element(window.clone(), (rect.x, rect.y), is_floating);
+            if is_floating {
+                // A floating window keeps the size its client chose: the
+                // compositor only moves it.
+                continue;
+            }
+            // Only tell the client about a size it does not know yet.
+            let known = configured
+                .iter()
+                .find(|(w, _)| *w == window)
+                .map(|(_, s)| *s);
+            if known == Some((rect.w, rect.h)) {
+                continue;
+            }
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((rect.w, rect.h).into());
+                });
+                toplevel.send_configure();
+            }
+            match configured.iter_mut().find(|(w, _)| *w == window) {
+                Some(entry) => entry.1 = (rect.w, rect.h),
+                None => configured.push((window.clone(), (rect.w, rect.h))),
+            }
+        }
+        self.workspaces[ws_index].configured = configured;
+    }
+
+    /// Advance the running window animations.
+    ///
+    /// Returns true when something moved, so the caller knows it has to draw
+    /// another frame.
+    pub fn tick_animations(&mut self, space: &mut Space<Window>, now: std::time::Instant) -> bool {
+        let ws_index = self.active_workspace;
+        if self.workspaces[ws_index].animations.is_empty() {
+            return false;
+        }
+        let duration = std::time::Duration::from_millis(self.config.animation_duration_ms as u64);
+        let secs = duration.as_secs_f32().max(0.0001);
+
+        let ws = &mut self.workspaces[ws_index];
+        let mut finished = Vec::new();
+        for (window, anim) in ws.animations.iter_mut() {
+            let t = (now.saturating_duration_since(anim.start).as_secs_f32() / secs).min(1.0);
+            let rect = anim.from.lerp(&anim.to, ease_out_cubic(t));
+            match ws.layout.iter_mut().find(|(w, _)| *w == *window) {
+                Some(entry) => entry.1 = rect,
+                None => ws.layout.push((window.clone(), rect)),
+            }
+            if t >= 1.0 {
+                finished.push(window.clone());
+            }
+        }
+        ws.animations.retain(|(w, _)| !finished.contains(w));
+
+        self.apply_layout(ws_index, space);
+        true
     }
 
     pub fn render_elements(

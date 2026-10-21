@@ -70,10 +70,21 @@ pub struct Config {
     pub binds: std::collections::HashMap<String, String>,
     #[serde(default = "default_autostart")]
     pub autostart: Vec<String>,
+    /// How long a window takes to move (and resize) to its new place when
+    /// the layout changes, in milliseconds. Set it to 0 to switch the
+    /// animations off.
+    #[serde(default = "default_animation_duration_ms")]
+    pub animation_duration_ms: u32,
 }
 
 fn default_border_radius() -> i32 {
     8
+}
+
+/// The default length of a window animation. Short enough to feel
+/// responsive, long enough to see what happened.
+fn default_animation_duration_ms() -> u32 {
+    180
 }
 
 fn default_terminal() -> String {
