@@ -5,7 +5,11 @@ use smithay::{
     desktop::{Space, Window},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
     utils::IsAlive,
-    wayland::shell::xdg::ToplevelSurface,
+    wayland::{
+        compositor::with_states,
+        shell::xdg::{SurfaceCachedState, ToplevelSurface},
+    },
+    utils::{Logical, Rectangle, Size},
 };
 
 use crate::{config::Config, element::MyRenderElement, renderer::BorderShader};
@@ -14,9 +18,105 @@ pub fn is_dialog(window: &Window) -> bool {
     window.toplevel().map_or(false, |t| t.parent().is_some())
 }
 
+/// The size bounds the client declared with `xdg_toplevel.set_min_size` and
+/// `set_max_size`. A value of 0 on an axis means "this axis is not
+/// constrained".
+pub fn client_size_bounds(window: &Window) -> (Size<i32, Logical>, Size<i32, Logical>) {
+    let Some(toplevel) = window.toplevel() else {
+        return (Size::from((0, 0)), Size::from((0, 0)));
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        // The client sends set_min_size/set_max_size as double-buffered
+        // requests; the pending copy holds the newest value, the current copy
+        // the last committed one. Prefer pending, fall back to current.
+        let pending = cached.pending();
+        (pending.min_size, pending.max_size)
+    })
+}
+
+/// Clamp a size the compositor wants to configure to the bounds the client
+/// declared. A fixed-size client (min == max) must not be resized by the
+/// compositor, so the tile it is given has to match what it asked for.
+fn clamp_size_to_client(window: &Window, width: i32, height: i32) -> (i32, i32) {
+    let (min, max) = client_size_bounds(window);
+    let mut w = width;
+    let mut h = height;
+    if min.w > 0 {
+        w = w.max(min.w);
+    }
+    if max.w > 0 {
+        w = w.min(max.w);
+    }
+    if min.h > 0 {
+        h = h.max(min.h);
+    }
+    if max.h > 0 {
+        h = h.min(max.h);
+    }
+    (w, h)
+}
+
+/// A client declares "I do not want to be resized" by asking for a fixed size:
+/// `xdg_toplevel.set_min_size(w, h)` and `set_max_size(w, h)` with the same
+/// non-zero value on both axes. xdg-shell has no dedicated "resizable" boolean,
+/// so this min == max convention is the signal every other compositor
+/// (sway, Hyprland, mutter) uses.
+///
+/// Such windows float by default: tiling them would have the compositor
+/// configure a size the client has explicitly refused to take, and the client
+/// would then keep its own (different) size, overflowing the tile.
+pub fn is_fixed_size(window: &Window) -> bool {
+    let (min, max) = client_size_bounds(window);
+    let fixed_x = min.w > 0 && max.w > 0 && min.w == max.w;
+    let fixed_y = min.h > 0 && max.h > 0 && min.h == max.h;
+    fixed_x && fixed_y
+}
+
+/// True when the window should be floated rather than tiled: either it is a
+/// dialog (it has a parent toplevel) or the client told us it has a fixed
+/// size and therefore must not be resized.
+pub fn should_float(window: &Window) -> bool {
+    is_dialog(window) || is_fixed_size(window)
+}
+
+/// Centre a floating window on the output without letting it hang off the
+/// screen: the window is kept fully inside the output when it fits, and is
+/// pinned to the output's top-left corner when it is larger than the output.
+///
+/// The old code only clamped the position to `>= 0`, which meant a window
+/// wider than the output was centred on a negative coordinate and its right
+/// half was drawn off-screen.
+pub fn center_on_output(
+    output_geo: &Rectangle<i32, Logical>,
+    win_size: Size<i32, Logical>,
+) -> (i32, i32) {
+    let max_x = (output_geo.loc.x + output_geo.size.w - win_size.w).max(output_geo.loc.x);
+    let max_y = (output_geo.loc.y + output_geo.size.h - win_size.h).max(output_geo.loc.y);
+
+    let x = (output_geo.loc.x + (output_geo.size.w - win_size.w) / 2).clamp(output_geo.loc.x, max_x);
+    let y = (output_geo.loc.y + (output_geo.size.h - win_size.h) / 2).clamp(output_geo.loc.y, max_y);
+    (x, y)
+}
+
+/// Remember where a floating window lives, so it can be put back after being
+/// unmapped (a fullscreen/maximized window unmaps everything else).
+fn record_floating_pos(positions: &mut Vec<(Window, (i32, i32))>, window: &Window, loc: (i32, i32)) {
+    if let Some(entry) = positions.iter_mut().find(|(w, _)| w == window) {
+        entry.1 = loc;
+    } else {
+        positions.push((window.clone(), loc));
+    }
+}
+
 struct Workspace {
     windows: Vec<Window>,
     floating_windows: Vec<Window>,
+    /// Last known on-screen position of each floating window. Floating windows
+    /// are unmapped when a fullscreen/maximized window takes over, and
+    /// `Space::unmap_elem` discards their location, so it has to be remembered
+    /// here or the window can never be put back where the user left it.
+    floating_positions: Vec<(Window, (i32, i32))>,
     active_window: Option<usize>,
     fullscreen_window: Option<Window>,
     maximized_window: Option<Window>,
@@ -28,6 +128,7 @@ impl Workspace {
         Self {
             windows: Vec::new(),
             floating_windows: Vec::new(),
+            floating_positions: Vec::new(),
             active_window: None,
             fullscreen_window: None,
             maximized_window: None,
@@ -44,6 +145,15 @@ pub struct Workspaces {
 }
 
 impl Workspaces {
+    fn floating_pos(&self, workspace: usize, window: &Window) -> (i32, i32) {
+        self.workspaces[workspace]
+            .floating_positions
+            .iter()
+            .find(|(w, _)| w == window)
+            .map(|(_, loc)| *loc)
+            .unwrap_or((0, 0))
+    }
+
     pub fn new(config: Rc<Config>) -> Self {
         Self {
             config,
@@ -373,19 +483,32 @@ impl Workspaces {
     }
 
     pub fn insert_window(&mut self, workspace: usize, window: Window, space: &mut Space<Window>) {
-        if is_dialog(&window) {
+        let float_it = should_float(&window);
+        // eprintln! (not println!): the compositor's stdout is a serial
+        // device, which is block-buffered, so a trace line can sit in the
+        // buffer for a long time.
+        eprintln!(
+            "[window] place: {} (dialog={} fixed_size={})",
+            if float_it { "floating" } else { "tiled" },
+            is_dialog(&window),
+            is_fixed_size(&window),
+        );
+        if float_it {
             self.workspaces[workspace].floating_windows.push(window.clone());
             self.set_active_window(workspace, window.clone());
 
             let output_geo = space.outputs().next().and_then(|o| space.output_geometry(o));
             let win_size = window.geometry().size;
             let loc = if let Some(geo) = output_geo {
-                let x = geo.loc.x + (geo.size.w - win_size.w.max(300)) / 2;
-                let y = geo.loc.y + (geo.size.h - win_size.h.max(200)) / 2;
-                (x.max(0), y.max(0))
+                center_on_output(&geo, win_size)
             } else {
                 (100, 100)
             };
+            record_floating_pos(
+                &mut self.workspaces[workspace].floating_positions,
+                &window,
+                loc,
+            );
 
             space.map_element(window, loc, true);
         } else {
@@ -408,15 +531,13 @@ impl Workspaces {
             let pos = ws.windows.iter().position(|w| w == window).unwrap();
             let win = ws.windows.remove(pos);
             let loc = if let Some(geo) = output_geo {
-                let win_size = win.geometry().size;
-                let x = geo.loc.x + (geo.size.w - win_size.w.max(300)) / 2;
-                let y = geo.loc.y + (geo.size.h - win_size.h.max(200)) / 2;
-                (x.max(0), y.max(0))
+                center_on_output(&geo, win.geometry().size)
             } else {
                 (100, 100)
             };
             space.unmap_elem(&win);
             space.map_element(win.clone(), loc, true);
+            record_floating_pos(&mut ws.floating_positions, &win, loc);
             ws.floating_windows.push(win);
         } else {
             let pos = ws.floating_windows.iter().position(|w| w == window).unwrap();
@@ -475,10 +596,145 @@ impl Workspaces {
         }
     }
 
+    /// Drop a window from the workspace bookkeeping.
+    ///
+    /// `toplevel_destroyed` fires on an explicit `xdg_toplevel.destroy`, and
+    /// at that point the `wl_surface` is usually *still alive* — the client
+    /// may keep it around. Two consequences:
+    ///
+    /// * the `alive()`-based sweep in `remove_dead_windows` keeps the dead
+    ///   window in the list, so the active-window index still points at it and
+    ///   `get_active_window()` hands it back;
+    /// * `activate_window()` then moves the keyboard focus to that dead
+    ///   surface. The client never receives `wl_keyboard.enter` (the surface
+    ///   is gone) and therefore never receives any key events — which looks
+    ///   exactly like a terminal that has stopped reacting to the keyboard.
+    ///
+    /// So the window is removed explicitly here.
+    pub fn remove_window(&mut self, window: &Window) {
+        for ws in self.workspaces.iter_mut() {
+            ws.windows.retain(|w| w != window);
+            ws.floating_windows.retain(|w| w != window);
+            ws.floating_positions.retain(|(w, _)| w != window);
+            ws.minimized_windows.retain(|w| w != window);
+            if ws.fullscreen_window.as_ref() == Some(window) {
+                ws.fullscreen_window = None;
+            }
+            if ws.maximized_window.as_ref() == Some(window) {
+                ws.maximized_window = None;
+            }
+            let total = ws.windows.len() + ws.floating_windows.len();
+            if total == 0 {
+                ws.active_window = None;
+            } else if let Some(idx) = ws.active_window {
+                if idx >= total {
+                    ws.active_window = Some(total - 1);
+                }
+            } else {
+                ws.active_window = Some(0);
+            }
+        }
+    }
+
+    /// Re-place a floating window once its real size is known.
+    ///
+    /// A client commits an empty surface first (to get the initial
+    /// configure) and only attaches its buffer afterwards, so at placement
+    /// time the window's size is still 0x0. Centring on a 0x0 window puts
+    /// its top-left corner in the middle of the output; when the real size
+    /// arrives the window then hangs off the right/bottom edge. So the
+    /// window is re-centred as soon as its size becomes known.
+    pub fn recenter_floating(
+        &mut self,
+        workspace: usize,
+        window: &Window,
+        space: &mut Space<Window>,
+    ) -> bool {
+        if !self.workspaces[workspace]
+            .floating_windows
+            .iter()
+            .any(|w| w == window)
+        {
+            return false;
+        }
+        let size = window.geometry().size;
+        if size.w <= 0 || size.h <= 0 {
+            return false;
+        }
+        let Some(geo) = space.outputs().next().and_then(|o| space.output_geometry(o)) else {
+            return false;
+        };
+        let loc = center_on_output(&geo, size);
+        record_floating_pos(&mut self.workspaces[workspace].floating_positions, window, loc);
+        space.map_element(window.clone(), loc, true);
+        true
+    }
+
+    /// Re-evaluate whether a tiled window should actually float.
+    ///
+    /// Clients send `xdg_toplevel.set_min_size`/`set_max_size` *after*
+    /// `get_toplevel`, i.e. after the compositor has already created the
+    /// toplevel and decided how to place it. The decision therefore has to be
+    /// revisited once the window is actually mapped.
+    ///
+    /// Returns true when the window was moved to the floating list.
+    pub fn refloat_if_fixed_size(
+        &mut self,
+        workspace: usize,
+        window: &Window,
+        space: &mut Space<Window>,
+    ) -> bool {
+        let fixed = is_fixed_size(window);
+        let pos = self.workspaces[workspace]
+            .windows
+            .iter()
+            .position(|w| w == window);
+        eprintln!(
+            "[window] refloat: fixed_size={} tiled_index={:?}",
+            fixed, pos
+        );
+        if !fixed {
+            return false;
+        }
+        let Some(pos) = pos else {
+            return false;
+        };
+
+        let ws = &mut self.workspaces[workspace];
+        let win = ws.windows.remove(pos);
+        let output_geo = space.outputs().next().and_then(|o| space.output_geometry(o));
+        let loc = if let Some(geo) = output_geo {
+            center_on_output(&geo, win.geometry().size)
+        } else {
+            (100, 100)
+        };
+        space.unmap_elem(&win);
+        space.map_element(win.clone(), loc, true);
+        record_floating_pos(&mut ws.floating_positions, &win, loc);
+        ws.floating_windows.push(win);
+        true
+    }
+
+    /// True when the active workspace still points at a fullscreen or
+    /// maximized window whose client is gone.
+    ///
+    /// `XdgShellHandler::toplevel_destroyed` only fires on an explicit
+    /// `xdg_toplevel.destroy` request. When a client dies some other way
+    /// (crash, SIGKILL) the compositor never hears about it, so the
+    /// fullscreen window would keep the whole screen reserved and every other
+    /// window would stay unmapped. The render loop polls this and re-runs
+    /// `refresh_geometry` to recover.
+    pub fn has_dead_special_window(&self) -> bool {
+        let ws = &self.workspaces[self.active_workspace];
+        ws.fullscreen_window.as_ref().is_some_and(|w| !w.alive())
+            || ws.maximized_window.as_ref().is_some_and(|w| !w.alive())
+    }
+
     pub fn remove_dead_windows(&mut self) {
         self.workspaces.iter_mut().for_each(|ws| {
             ws.windows.retain(|w| w.alive());
             ws.floating_windows.retain(|w| w.alive());
+            ws.floating_positions.retain(|(w, _)| w.alive());
             if let Some(ref fs_win) = ws.fullscreen_window {
                 if !fs_win.alive() {
                     ws.fullscreen_window = None;
@@ -542,60 +798,102 @@ impl Workspaces {
         let output_y = output_y + STATUS_BAR_HEIGHT;
         let output_height = output_height.saturating_sub(STATUS_BAR_HEIGHT);
 
-        let ws = &mut self.workspaces[self.active_workspace];
-
-        // If there is an active fullscreen window, map ONLY the fullscreen window across the entire output
-        if let Some(ref fs_win) = ws.fullscreen_window {
-            for window in ws.windows.iter().chain(ws.floating_windows.iter()) {
-                if window != fs_win {
-                    space.unmap_elem(window);
-                }
-            }
-            if let Some(toplevel) = fs_win.toplevel() {
-                toplevel.with_pending_state(|state| {
-                    state.size = Some((output_geometry.size.w, output_geometry.size.h).into());
-                });
-                toplevel.send_configure();
-            }
-            space.map_element(fs_win.clone(), (0, 0), false);
-            return;
-        }
-
-        // If there is an active maximized window, map it over the usable output geometry
-        if let Some(ref max_win) = ws.maximized_window {
-            for window in ws.windows.iter().chain(ws.floating_windows.iter()) {
-                if window != max_win {
-                    space.unmap_elem(window);
-                }
-            }
-            if let Some(toplevel) = max_win.toplevel() {
-                toplevel.with_pending_state(|state| {
-                    state.size = Some((output_width, output_height).into());
-                });
-                toplevel.send_configure();
-            }
-            space.map_element(max_win.clone(), (output_x, output_y), false);
-            return;
-        }
-
+        let ws_index = self.active_workspace;
         let gap = self.config.border_gap;
 
-        let windows = &mut ws.windows;
-        let count = windows.len();
-        let rects = compute_dwindle_layout(output_x, output_y, output_width, output_height, gap, count);
+        // Snapshot the floating windows and their remembered positions up
+        // front: the code below needs `&mut self.workspaces[ws_index]`, and a
+        // closure over `self` would conflict with that borrow.
+        let floating: Vec<(Window, (i32, i32))> = self.workspaces[ws_index]
+            .floating_windows
+            .iter()
+            .map(|w| (w.clone(), self.floating_pos(ws_index, w)))
+            .collect();
 
-        for (i, window) in windows.iter().enumerate() {
-            let (x, y, width, height) = rects[i];
+        {
+            let ws = &mut self.workspaces[ws_index];
 
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.with_pending_state(|state| {
-                    state.size = Some((width, height).into());
-                });
-                // configure event due to state change
-                toplevel.send_configure();
+            // If there is an active fullscreen window, map ONLY the fullscreen window across the entire output
+            if let Some(ref fs_win) = ws.fullscreen_window {
+                for window in ws.windows.iter().chain(ws.floating_windows.iter()) {
+                    if window != fs_win {
+                        space.unmap_elem(window);
+                    }
+                }
+                if let Some(toplevel) = fs_win.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.size = Some((output_geometry.size.w, output_geometry.size.h).into());
+                    });
+                    toplevel.send_configure();
+                }
+                space.map_element(fs_win.clone(), (0, 0), false);
+                return;
             }
 
-            space.map_element(window.clone(), (x, y), false);
+            // If there is an active maximized window, map it over the usable output geometry
+            if let Some(ref max_win) = ws.maximized_window {
+                for window in ws.windows.iter().chain(ws.floating_windows.iter()) {
+                    if window != max_win {
+                        space.unmap_elem(window);
+                    }
+                }
+                if let Some(toplevel) = max_win.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.size = Some((output_width, output_height).into());
+                    });
+                    toplevel.send_configure();
+                }
+                space.map_element(max_win.clone(), (output_x, output_y), false);
+                return;
+            }
+
+            let count = ws.windows.len();
+            let rects =
+                compute_dwindle_layout(output_x, output_y, output_width, output_height, gap, count);
+
+            for (i, window) in ws.windows.iter().enumerate() {
+                let (x, y, width, height) = rects[i];
+
+                // Never configure a size the client refused: a fixed-size
+                // client asked for exactly one size and would ignore
+                // anything else, ending up overflowing its tile.
+                let (width, height) = clamp_size_to_client(window, width, height);
+
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.size = Some((width, height).into());
+                    });
+                    // configure event due to state change
+                    toplevel.send_configure();
+                }
+
+                // The tile is what we *ask* for, but the client owns the real
+                // surface size and is free to ignore the configure. Clamp the
+                // position to the client's actual size so such a window cannot
+                // spill past the right/bottom edge of the output.
+                let win_size = window.geometry().size;
+                let max_x = (output_x + output_width - win_size.w).max(output_x);
+                let max_y = (output_y + output_height - win_size.h).max(output_y);
+                let x = x.clamp(output_x, max_x);
+                let y = y.clamp(output_y, max_y);
+
+                space.map_element(window.clone(), (x, y), false);
+            }
+        }
+
+        // Floating windows are unmapped when a fullscreen/maximized window
+        // takes over the screen. `Space::unmap_elem` throws their location
+        // away, so they have to be re-mapped explicitly here — otherwise they
+        // stay invisible forever once the fullscreen window goes away.
+        for (window, loc) in floating {
+            // Keep the window fully on the output: the client owns the real
+            // surface size and may have changed it since we placed it.
+            let size = window.geometry().size;
+            let max_x = (output_x + output_width - size.w).max(output_x);
+            let max_y = (output_y + output_height - size.h).max(output_y);
+            let x = loc.0.clamp(output_x, max_x);
+            let y = loc.1.clamp(output_y, max_y);
+            space.map_element(window, (x, y), true);
         }
     }
 

@@ -328,7 +328,21 @@ impl CompositorHandler for State {
             }
 
             if old_geo.size.w == 0 || old_geo.size.h == 0 {
-                self.workspaces.refresh_geometry(&mut self.space);
+                // The client may have declared a fixed size after the toplevel
+                // was created; such a window must float, not tile.
+                let ws_index = self.workspaces.active();
+                if !self
+                    .workspaces
+                    .refloat_if_fixed_size(ws_index, &window, &mut self.space)
+                {
+                    self.workspaces.refresh_geometry(&mut self.space);
+                }
+                // The window's size was unknown when it was placed (the client
+                // commits an empty surface before it attaches its buffer), so
+                // a floating window is re-centred now that the real size is
+                // known — otherwise it hangs off the right/bottom edge.
+                self.workspaces
+                    .recenter_floating(ws_index, &window, &mut self.space);
                 println!("[state-commit] window geometry updated from 0x0, refreshed workspace geometry!");
                 self.activate_window(&window.clone());
             }
@@ -428,9 +442,17 @@ impl XdgShellHandler for State {
         self.activate_window(&window);
     }
 
-    fn toplevel_destroyed(&mut self, _: ToplevelSurface) {
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         // ponytail: lifecycle trace
         println!("[window] destroyed");
+        // The client destroyed this toplevel. The `wl_surface` can outlive
+        // the `xdg_toplevel`, so the window is still "alive" here and the
+        // dead-window sweep would keep it in the workspace — with the
+        // keyboard focus still pointing at it. Remove it explicitly, then
+        // re-map and re-focus whatever is left.
+        if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
+            self.workspaces.remove_window(&window);
+        }
         self.workspaces.refresh_geometry(&mut self.space);
 
         if let Some(w) = self.workspaces.get_active_window() {

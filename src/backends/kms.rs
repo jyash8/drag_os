@@ -1126,8 +1126,16 @@ pub fn run_kms(
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
-                                let new_w = (initial_window_size.w + delta_x).max(100);
-                                let new_h = (initial_window_size.h + delta_y).max(100);
+                                // Keep the window inside the output: an
+                                // unbounded resize lets the user drag a window
+                                // past the right/bottom edge, where it is
+                                // drawn off-screen.
+                                let new_w = (initial_window_size.w + delta_x)
+                                    .max(100)
+                                    .min(primary_output_size_copy.w);
+                                let new_h = (initial_window_size.h + delta_y)
+                                    .max(100)
+                                    .min(primary_output_size_copy.h);
                                 if let Some(toplevel) = window.toplevel() {
                                     toplevel.with_pending_state(|s| {
                                         s.size = Some((new_w, new_h).into());
@@ -1145,59 +1153,77 @@ pub fn run_kms(
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
 
-                                let mut new_x = initial_window_location.x;
-                                let mut new_y = initial_window_location.y;
+                                // Resize in terms of the *fixed* edge: dragging
+                                // the left/top edge keeps the right/bottom edge
+                                // where it was. Every moving edge is clamped
+                                // against the output bounds and against the
+                                // 100px minimum size, so an edge resize can
+                                // never push a window off-screen.
+                                let out_w = primary_output_size_copy.w;
+                                let out_h = primary_output_size_copy.h;
+                                let x0 = initial_window_location.x;
+                                let y0 = initial_window_location.y;
+                                let right = x0 + initial_window_size.w;
+                                let bottom = y0 + initial_window_size.h;
+
+                                let move_left = |d: i32| (x0 + d).clamp(0, (right - 100).max(0));
+                                let move_right = |d: i32| {
+                                    let lo = (x0 + 100).min(out_w);
+                                    (right - d).clamp(lo, out_w)
+                                };
+                                let move_top = |d: i32| (y0 + d).clamp(0, (bottom - 100).max(0));
+                                let move_bottom = |d: i32| {
+                                    let lo = (y0 + 100).min(out_h);
+                                    (bottom - d).clamp(lo, out_h)
+                                };
+
+                                let mut new_x = x0;
+                                let mut new_y = y0;
                                 let mut new_w = initial_window_size.w;
                                 let mut new_h = initial_window_size.h;
 
                                 match edge {
                                     crate::state::ResizeEdge::Right => {
-                                        new_w = (initial_window_size.w + delta_x).max(100);
+                                        new_w = move_right(delta_x);
                                     }
                                     crate::state::ResizeEdge::Left => {
-                                        let clamped = delta_x.min(initial_window_size.w - 100);
-                                        new_x = initial_window_location.x + clamped;
-                                        new_w = initial_window_size.w - clamped;
+                                        new_x = move_left(delta_x);
+                                        new_w = right - new_x;
                                     }
                                     crate::state::ResizeEdge::Bottom => {
-                                        new_h = (initial_window_size.h + delta_y).max(100);
+                                        new_h = move_bottom(delta_y);
                                     }
                                     crate::state::ResizeEdge::Top => {
-                                        let clamped = delta_y.min(initial_window_size.h - 100);
-                                        new_y = initial_window_location.y + clamped;
-                                        new_h = initial_window_size.h - clamped;
+                                        new_y = move_top(delta_y);
+                                        new_h = bottom - new_y;
                                     }
                                     crate::state::ResizeEdge::BottomRight => {
-                                        new_w = (initial_window_size.w + delta_x).max(100);
-                                        new_h = (initial_window_size.h + delta_y).max(100);
+                                        new_w = move_right(delta_x);
+                                        new_h = move_bottom(delta_y);
                                     }
                                     crate::state::ResizeEdge::BottomLeft => {
-                                        let clamped = delta_x.min(initial_window_size.w - 100);
-                                        new_x = initial_window_location.x + clamped;
-                                        new_w = initial_window_size.w - clamped;
-                                        new_h = (initial_window_size.h + delta_y).max(100);
+                                        new_x = move_left(delta_x);
+                                        new_w = right - new_x;
+                                        new_h = move_bottom(delta_y);
                                     }
                                     crate::state::ResizeEdge::TopRight => {
-                                        new_w = (initial_window_size.w + delta_x).max(100);
-                                        let clamped = delta_y.min(initial_window_size.h - 100);
-                                        new_y = initial_window_location.y + clamped;
-                                        new_h = initial_window_size.h - clamped;
+                                        new_w = move_right(delta_x);
+                                        new_y = move_top(delta_y);
+                                        new_h = bottom - new_y;
                                     }
                                     crate::state::ResizeEdge::TopLeft => {
-                                        let clamped_x = delta_x.min(initial_window_size.w - 100);
-                                        new_x = initial_window_location.x + clamped_x;
-                                        new_w = initial_window_size.w - clamped_x;
-                                        let clamped_y = delta_y.min(initial_window_size.h - 100);
-                                        new_y = initial_window_location.y + clamped_y;
-                                        new_h = initial_window_size.h - clamped_y;
+                                        new_x = move_left(delta_x);
+                                        new_w = right - new_x;
+                                        new_y = move_top(delta_y);
+                                        new_h = bottom - new_y;
                                     }
                                 }
 
-                                // ponytail: keep resized windows on-output (see Move clamp).
-                                let (new_x, new_y) = (
-                                    new_x.clamp(-(new_w - 100).max(0), (primary_output_size_copy.w - 100).max(0)),
-                                    new_y.clamp(0, (primary_output_size_copy.h - 50).max(0)),
-                                );
+                                // Final safety net: the whole window has to
+                                // stay inside the output.
+                                new_x = new_x.clamp(0, (out_w - new_w).max(0));
+                                new_y = new_y.clamp(0, (out_h - new_h).max(0));
+
                                 data.state.space.map_element(window.clone(), (new_x, new_y), false);
                                 if let Some(toplevel) = window.toplevel() {
                                     toplevel.with_pending_state(|s| {
@@ -1299,9 +1325,9 @@ pub fn run_kms(
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
                                 let geo = window.geometry().size;
                                 let nx = (initial_window_location.x + delta_x)
-                                    .clamp(-(geo.w - 100).max(0), (primary_output_size_copy.w - 100).max(0));
+                                    .clamp(0, primary_output_size_copy.w.saturating_sub(geo.w));
                                 let ny = (initial_window_location.y + delta_y)
-                                    .clamp(0, (primary_output_size_copy.h - 50).max(0));
+                                    .clamp(0, primary_output_size_copy.h.saturating_sub(geo.h));
                                 data.state.space.map_element(window.clone(), (nx, ny), false);
                             }
                             crate::state::GrabMode::Resize {
@@ -1311,8 +1337,16 @@ pub fn run_kms(
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
-                                let new_w = (initial_window_size.w + delta_x).max(100);
-                                let new_h = (initial_window_size.h + delta_y).max(100);
+                                // Keep the window inside the output: an
+                                // unbounded resize lets the user drag a window
+                                // past the right/bottom edge, where it is
+                                // drawn off-screen.
+                                let new_w = (initial_window_size.w + delta_x)
+                                    .max(100)
+                                    .min(primary_output_size_copy.w);
+                                let new_h = (initial_window_size.h + delta_y)
+                                    .max(100)
+                                    .min(primary_output_size_copy.h);
                                 if let Some(toplevel) = window.toplevel() {
                                     toplevel.with_pending_state(|s| {
                                         s.size = Some((new_w, new_h).into());
@@ -1330,59 +1364,77 @@ pub fn run_kms(
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
 
-                                let mut new_x = initial_window_location.x;
-                                let mut new_y = initial_window_location.y;
+                                // Resize in terms of the *fixed* edge: dragging
+                                // the left/top edge keeps the right/bottom edge
+                                // where it was. Every moving edge is clamped
+                                // against the output bounds and against the
+                                // 100px minimum size, so an edge resize can
+                                // never push a window off-screen.
+                                let out_w = primary_output_size_copy.w;
+                                let out_h = primary_output_size_copy.h;
+                                let x0 = initial_window_location.x;
+                                let y0 = initial_window_location.y;
+                                let right = x0 + initial_window_size.w;
+                                let bottom = y0 + initial_window_size.h;
+
+                                let move_left = |d: i32| (x0 + d).clamp(0, (right - 100).max(0));
+                                let move_right = |d: i32| {
+                                    let lo = (x0 + 100).min(out_w);
+                                    (right - d).clamp(lo, out_w)
+                                };
+                                let move_top = |d: i32| (y0 + d).clamp(0, (bottom - 100).max(0));
+                                let move_bottom = |d: i32| {
+                                    let lo = (y0 + 100).min(out_h);
+                                    (bottom - d).clamp(lo, out_h)
+                                };
+
+                                let mut new_x = x0;
+                                let mut new_y = y0;
                                 let mut new_w = initial_window_size.w;
                                 let mut new_h = initial_window_size.h;
 
                                 match edge {
                                     crate::state::ResizeEdge::Right => {
-                                        new_w = (initial_window_size.w + delta_x).max(100);
+                                        new_w = move_right(delta_x);
                                     }
                                     crate::state::ResizeEdge::Left => {
-                                        let clamped = delta_x.min(initial_window_size.w - 100);
-                                        new_x = initial_window_location.x + clamped;
-                                        new_w = initial_window_size.w - clamped;
+                                        new_x = move_left(delta_x);
+                                        new_w = right - new_x;
                                     }
                                     crate::state::ResizeEdge::Bottom => {
-                                        new_h = (initial_window_size.h + delta_y).max(100);
+                                        new_h = move_bottom(delta_y);
                                     }
                                     crate::state::ResizeEdge::Top => {
-                                        let clamped = delta_y.min(initial_window_size.h - 100);
-                                        new_y = initial_window_location.y + clamped;
-                                        new_h = initial_window_size.h - clamped;
+                                        new_y = move_top(delta_y);
+                                        new_h = bottom - new_y;
                                     }
                                     crate::state::ResizeEdge::BottomRight => {
-                                        new_w = (initial_window_size.w + delta_x).max(100);
-                                        new_h = (initial_window_size.h + delta_y).max(100);
+                                        new_w = move_right(delta_x);
+                                        new_h = move_bottom(delta_y);
                                     }
                                     crate::state::ResizeEdge::BottomLeft => {
-                                        let clamped = delta_x.min(initial_window_size.w - 100);
-                                        new_x = initial_window_location.x + clamped;
-                                        new_w = initial_window_size.w - clamped;
-                                        new_h = (initial_window_size.h + delta_y).max(100);
+                                        new_x = move_left(delta_x);
+                                        new_w = right - new_x;
+                                        new_h = move_bottom(delta_y);
                                     }
                                     crate::state::ResizeEdge::TopRight => {
-                                        new_w = (initial_window_size.w + delta_x).max(100);
-                                        let clamped = delta_y.min(initial_window_size.h - 100);
-                                        new_y = initial_window_location.y + clamped;
-                                        new_h = initial_window_size.h - clamped;
+                                        new_w = move_right(delta_x);
+                                        new_y = move_top(delta_y);
+                                        new_h = bottom - new_y;
                                     }
                                     crate::state::ResizeEdge::TopLeft => {
-                                        let clamped_x = delta_x.min(initial_window_size.w - 100);
-                                        new_x = initial_window_location.x + clamped_x;
-                                        new_w = initial_window_size.w - clamped_x;
-                                        let clamped_y = delta_y.min(initial_window_size.h - 100);
-                                        new_y = initial_window_location.y + clamped_y;
-                                        new_h = initial_window_size.h - clamped_y;
+                                        new_x = move_left(delta_x);
+                                        new_w = right - new_x;
+                                        new_y = move_top(delta_y);
+                                        new_h = bottom - new_y;
                                     }
                                 }
 
-                                // ponytail: keep resized windows on-output (see Move clamp).
-                                let (new_x, new_y) = (
-                                    new_x.clamp(-(new_w - 100).max(0), (primary_output_size_copy.w - 100).max(0)),
-                                    new_y.clamp(0, (primary_output_size_copy.h - 50).max(0)),
-                                );
+                                // Final safety net: the whole window has to
+                                // stay inside the output.
+                                new_x = new_x.clamp(0, (out_w - new_w).max(0));
+                                new_y = new_y.clamp(0, (out_h - new_h).max(0));
+
                                 data.state.space.map_element(window.clone(), (new_x, new_y), false);
                                 if let Some(toplevel) = window.toplevel() {
                                     toplevel.with_pending_state(|s| {
@@ -1646,6 +1698,17 @@ pub fn run_kms(
 
         // 4. Render frame if session is active
         if !session_paused.load(Ordering::SeqCst) {
+            // Recover from a fullscreen/maximized window whose client died
+            // without a clean `xdg_toplevel.destroy` (crash, SIGKILL). The
+            // compositor never hears about the death, so the fullscreen
+            // window would keep the whole screen reserved and every other
+            // window would stay unmapped — a blank screen. Re-running
+            // refresh_geometry drops the dead window and re-maps the rest.
+            if data.state.workspaces.has_dead_special_window() {
+                data.state.workspaces.refresh_geometry(&mut data.state.space);
+                data.state.render_requested = true;
+            }
+
             // ponytail: skip GL when the scene is static so input dispatch
             // runs at ~1kHz instead of the render rate; the clock second
             // tick is the only time-based trigger. Client commits set
