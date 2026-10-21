@@ -774,6 +774,9 @@ fn main() {
                     state.term.resize(alacritty_terminal::term::test::TermSize::new(cols, rows));
                     state.cols = cols;
                     state.rows = rows;
+                    // The terminal was just re-laid out: its content has to be
+                    // redrawn even if the shell produced no output.
+                    pty_dirty = true;
                 }
             }
 
@@ -796,8 +799,13 @@ fn main() {
                 }
             }
 
-            // Draw if configured.
-            if state.configured {
+            // Draw only when something changed. Redrawing on every iteration
+            // would mean uploading a full frame buffer to the compositor
+            // sixty times a second for a terminal that has not changed --
+            // which is pure overhead on a virtual machine, where the copy
+            // out of guest memory is the expensive part.
+            if state.configured && pty_dirty {
+                pty_dirty = false;
                 state.draw(&qh);
                 let _ = conn.flush();
             }

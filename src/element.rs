@@ -492,6 +492,106 @@ impl FontAtlas {
     }
 }
 
+/// The rasterised pixels of a piece of text.
+///
+/// The *rasterisation* is the expensive part (a font lookup and a blend per
+/// pixel); the upload to the GPU is a memcpy. So the pixels are cached and
+/// re-uploaded for every frame.
+///
+/// The GPU texture itself must NOT be cached: the renderer owns it and may
+/// evict it, which leaves the cached handle pointing at freed memory and
+/// crashes the compositor the next time it is used.
+pub struct RasterText {
+    pub text: String,
+    pub pixels: Vec<u8>,
+    pub size: Size<i32, Logical>,
+}
+
+impl RasterText {
+    pub fn rasterize(text: &str, fg_color: (u8, u8, u8), bg_color: (u8, u8, u8, u8)) -> Option<RasterText> {
+        let atlas = FontAtlas::parse();
+        let text_bytes = text.as_bytes();
+        let width = (text_bytes.len() * atlas.cell_w) as i32;
+        let height = atlas.cell_h as i32;
+
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+
+        // Background fill
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                pixels[idx] = bg_color.0;     // R
+                pixels[idx + 1] = bg_color.1; // G
+                pixels[idx + 2] = bg_color.2; // B
+                pixels[idx + 3] = bg_color.3; // A
+            }
+        }
+
+        // Render characters
+        for (i, &ch) in text_bytes.iter().enumerate() {
+            let glyph = atlas.glyph(ch);
+            if glyph.len() != atlas.cell_w * atlas.cell_h {
+                continue;
+            }
+            let gx = (i * atlas.cell_w) as i32;
+            for gy in 0..atlas.cell_h as i32 {
+                for fx in 0..atlas.cell_w as i32 {
+                    let a = glyph[(gy as usize) * atlas.cell_w + fx as usize] as u32;
+                    if a > 0 {
+                        let px = gx + fx;
+                        let py = gy;
+                        let idx = ((py * width + px) * 4) as usize;
+
+                        let bg_a = pixels[idx + 3] as u32;
+                        let out_a = (a + bg_a * (255 - a) / 255).min(255);
+
+                        let r = ((fg_color.0 as u32 * a + pixels[idx] as u32 * (255 - a)) / 255).min(255) as u8;
+                        let g = ((fg_color.1 as u32 * a + pixels[idx + 1] as u32 * (255 - a)) / 255).min(255) as u8;
+                        let b = ((fg_color.2 as u32 * a + pixels[idx + 2] as u32 * (255 - a)) / 255).min(255) as u8;
+
+                        pixels[idx] = r;
+                        pixels[idx + 1] = g;
+                        pixels[idx + 2] = b;
+                        pixels[idx + 3] = out_a as u8;
+                    }
+                }
+            }
+        }
+
+        Some(RasterText {
+            text: text.to_string(),
+            pixels,
+            size: Size::from((width, height)),
+        })
+    }
+
+    /// Upload the pixels and wrap them in a texture buffer.
+    pub fn upload<R>(&self, renderer: &mut R) -> Option<TextureBuffer<<R as RendererSuper>::TextureId>>
+    where
+        R: Renderer + ImportMem,
+    {
+        let texture = renderer
+            .import_memory(
+                &self.pixels,
+                Fourcc::Abgr8888,
+                (self.size.w, self.size.h).into(),
+                false,
+            )
+            .ok()?;
+        Some(TextureBuffer::from_texture(
+            renderer,
+            texture,
+            1,
+            Transform::Normal,
+            None,
+        ))
+    }
+}
+
 pub fn render_text_to_texture<R>(
     renderer: &mut R,
     text: &str,
@@ -501,77 +601,9 @@ pub fn render_text_to_texture<R>(
 where
     R: Renderer + ImportMem,
 {
-    let atlas = FontAtlas::parse();
-    let text_bytes = text.as_bytes();
-    let width = (text_bytes.len() * atlas.cell_w) as i32;
-    let height = atlas.cell_h as i32;
-
-    if width == 0 || height == 0 {
-        return None;
-    }
-
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-
-    // Background fill
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            pixels[idx] = bg_color.0;     // R
-            pixels[idx + 1] = bg_color.1; // G
-            pixels[idx + 2] = bg_color.2; // B
-            pixels[idx + 3] = bg_color.3; // A
-        }
-    }
-
-    // Render characters
-    for (i, &ch) in text_bytes.iter().enumerate() {
-        let glyph = atlas.glyph(ch);
-        if glyph.len() != atlas.cell_w * atlas.cell_h {
-            continue;
-        }
-        let gx = (i * atlas.cell_w) as i32;
-        for gy in 0..atlas.cell_h as i32 {
-            for fx in 0..atlas.cell_w as i32 {
-                let a = glyph[(gy as usize) * atlas.cell_w + fx as usize] as u32;
-                if a > 0 {
-                    let px = gx + fx;
-                    let py = gy;
-                    let idx = ((py * width + px) * 4) as usize;
-
-                    let bg_a = pixels[idx + 3] as u32;
-                    let out_a = (a + bg_a * (255 - a) / 255).min(255);
-
-                    let r = ((fg_color.0 as u32 * a + pixels[idx] as u32 * (255 - a)) / 255).min(255) as u8;
-                    let g = ((fg_color.1 as u32 * a + pixels[idx + 1] as u32 * (255 - a)) / 255).min(255) as u8;
-                    let b = ((fg_color.2 as u32 * a + pixels[idx + 2] as u32 * (255 - a)) / 255).min(255) as u8;
-
-                    pixels[idx] = r;
-                    pixels[idx + 1] = g;
-                    pixels[idx + 2] = b;
-                    pixels[idx + 3] = out_a as u8;
-                }
-            }
-        }
-    }
-
-    let texture = renderer
-        .import_memory(
-            &pixels,
-            Fourcc::Abgr8888,
-            (width, height).into(),
-            false,
-        )
-        .ok()?;
-
-    let buffer = TextureBuffer::from_texture(
-        renderer,
-        texture,
-        1,
-        Transform::Normal,
-        None,
-    );
-
-    Some((buffer, Size::from((width, height))))
+    let raster = RasterText::rasterize(text, fg_color, bg_color)?;
+    let buffer = raster.upload(renderer)?;
+    Some((buffer, raster.size))
 }
 
 pub fn create_clock_element<R>(
@@ -603,12 +635,116 @@ where
     ))
 }
 
+/// The rasterised clock text.
+///
+/// The clock only changes once a second, so the rasterisation is cached and
+/// only the upload is repeated. The GPU texture is *not* cached: the
+/// renderer owns it and may evict it, which would leave a dangling handle.
+pub struct ClockText {
+    pub time: String,
+    pub raster: Option<RasterText>,
+}
+
+impl ClockText {
+    pub fn build(time: &str, cached: Option<&ClockText>) -> ClockText {
+        if let Some(c) = cached {
+            if c.time == time {
+                return ClockText {
+                    time: c.time.clone(),
+                    raster: c.raster.as_ref().map(|r| RasterText {
+                        text: r.text.clone(),
+                        pixels: r.pixels.clone(),
+                        size: r.size,
+                    }),
+                };
+            }
+        }
+        ClockText {
+            time: time.to_string(),
+            raster: RasterText::rasterize(time, (205, 214, 244), (30, 30, 46, 0)),
+        }
+    }
+}
+
+pub fn create_clock_element_from_text<R>(
+    renderer: &mut R,
+    text: &ClockText,
+    output_size: Size<i32, Logical>,
+) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
+where
+    R: Renderer + ImportMem,
+    <R as RendererSuper>::TextureId: Clone,
+{
+    let raster = text.raster.as_ref()?;
+    let buffer = raster.upload(renderer)?;
+    let size = raster.size;
+    let x = output_size.w - size.w - 15;
+    let y = output_size.h - 30 + (30 - size.h) / 2;
+    Some(TextureRenderElement::from_texture_buffer(
+        (x as f64, y as f64),
+        &buffer,
+        None,
+        None,
+        Some(size),
+        Kind::Unspecified,
+    ))
+}
+
+/// The rasterised text of a window title bar.
+///
+/// Rasterising text is expensive -- a font lookup and a blend per pixel --
+/// and the title of a window hardly ever changes, so the *rasterisation* is
+/// cached and only the (cheap) upload to the GPU is repeated for every
+/// frame. The compositor draws a title bar for every window on every frame,
+/// so re-rasterising the title and the close-button glyph each time was one
+/// of the biggest per-frame costs.
+pub struct TitleText {
+    pub title: String,
+    pub title_raster: Option<RasterText>,
+    pub close_raster: Option<RasterText>,
+}
+
+impl TitleText {
+    /// Rasterise the title and the close-button glyph. `cached` is reused
+    /// when it already holds the same title.
+    pub fn build(title: &str, cached: Option<&TitleText>) -> TitleText {
+        if let Some(c) = cached {
+            if c.title == title {
+                return TitleText {
+                    title: c.title.clone(),
+                    title_raster: c.title_raster.as_ref().map(clone_raster),
+                    close_raster: c.close_raster.as_ref().map(clone_raster),
+                };
+            }
+        }
+        let title_raster = if title.is_empty() {
+            None
+        } else {
+            RasterText::rasterize(title, (205, 214, 244), (0, 0, 0, 0))
+        };
+        let close_raster = RasterText::rasterize("\u{2715}", (255, 255, 255), (0, 0, 0, 0));
+        TitleText {
+            title: title.to_string(),
+            title_raster,
+            close_raster,
+        }
+    }
+}
+
+fn clone_raster(r: &RasterText) -> RasterText {
+    RasterText {
+        text: r.text.clone(),
+        pixels: r.pixels.clone(),
+        size: r.size,
+    }
+}
+
 pub fn create_titlebar_elements(
     renderer: &mut GlesRenderer,
     x: i32,
     y: i32,
     w: i32,
-    title: &str,
+    text: &TitleText,
 ) -> Vec<MyRenderElement> {
     let h = 30;
     let mut elems: Vec<MyRenderElement> = Vec::new();
@@ -642,40 +778,34 @@ pub fn create_titlebar_elements(
     )));
 
     // Close button "X" glyph
-    if let Some((tex_buf, tex_size)) = render_text_to_texture(
-        renderer,
-        "✕",
-        (255, 255, 255),
-        (0, 0, 0, 0),
-    ) {
-        let tx = btn_x + (btn_w - tex_size.w) / 2;
-        let ty = y + (h - tex_size.h) / 2;
-        elems.push(MyRenderElement::from(
-            TextureRenderElement::from_texture_buffer(
-                (tx as f64, ty as f64),
-                &tex_buf,
-                None,
-                None,
-                Some(tex_size),
-                Kind::Unspecified,
-            ),
-        ));
+    if let Some(raster) = text.close_raster.as_ref() {
+        if let Some(buf) = raster.upload(renderer) {
+            let tex_size = raster.size;
+            let tx = btn_x + (btn_w - tex_size.w) / 2;
+            let ty = y + (h - tex_size.h) / 2;
+            elems.push(MyRenderElement::from(
+                TextureRenderElement::from_texture_buffer(
+                    (tx as f64, ty as f64),
+                    &buf,
+                    None,
+                    None,
+                    Some(tex_size),
+                    Kind::Unspecified,
+                ),
+            ));
+        }
     }
 
     // Window title text (left side, with padding)
-    if !title.is_empty() {
-        if let Some((tex_buf, tex_size)) = render_text_to_texture(
-            renderer,
-            title,
-            (205, 214, 244), // catppuccin text
-            (0, 0, 0, 0),
-        ) {
+    if let Some(raster) = text.title_raster.as_ref() {
+        if let Some(buf) = raster.upload(renderer) {
+            let tex_size = raster.size;
             let tx = x + 10;
             let ty = y + (h - tex_size.h) / 2;
             elems.push(MyRenderElement::from(
                 TextureRenderElement::from_texture_buffer(
                     (tx as f64, ty as f64),
-                    &tex_buf,
+                    &buf,
                     None,
                     None,
                     Some(tex_size),
