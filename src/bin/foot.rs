@@ -16,8 +16,8 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
     globals::{registry_queue_init, GlobalList, GlobalListContents},
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -253,7 +253,17 @@ struct State {
     shm_fd: Option<OwnedFd>,
     current_buffer: Option<wl_buffer::WlBuffer>,
     pending_destroy: Option<wl_buffer::WlBuffer>,
-    buffer_released: bool,
+    /// Set once a frame callback has been requested and cleared when the
+    /// compositor answers it. The compositor sends `wl_callback.done` once it
+    /// has finished rendering the frame, which is the only reliable "you may
+    /// redraw now" signal.
+    ///
+    /// The `wl_buffer.release` event cannot be used for this: the compositor
+    /// only releases a buffer when the client commits a *replacement* for it,
+    /// so waiting for the release of the current buffer before drawing the
+    /// next one deadlocks after the very first frame (the terminal freezes
+    /// with its initial prompt and never updates again).
+    frame_pending: bool,
     pool_size: usize,
 }
 
@@ -264,11 +274,19 @@ impl Dispatch<wl_shm_pool::WlShmPool, ()> for State { fn event(_: &mut Self, _: 
 impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(state: &mut Self, _: &wl_buffer::WlBuffer, event: <wl_buffer::WlBuffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let wl_buffer::Event::Release = event {
-            state.buffer_released = true;
             // Destroy the pending-destroy buffer now that the compositor is done with it
             if let Some(old) = state.pending_destroy.take() {
                 old.destroy();
             }
+        }
+    }
+}
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(state: &mut Self, _: &wl_callback::WlCallback, event: <wl_callback::WlCallback as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_callback::Event::Done { .. } = event {
+            // The compositor is done with the frame we submitted: it is now
+            // safe to overwrite the shared SHM mapping.
+            state.frame_pending = false;
         }
     }
 }
@@ -406,8 +424,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 
 impl State {
     fn draw(&mut self, qh: &QueueHandle<Self>) {
-        // Don't draw if the previous buffer hasn't been released by the compositor
-        if !self.buffer_released {
+        // Wait for the compositor to acknowledge the previous frame before
+        // overwriting the shared SHM mapping. The acknowledgement is the
+        // frame callback, not the buffer release: the compositor only
+        // releases a buffer when the client commits a replacement for it, so
+        // gating on the release of the *current* buffer deadlocks after the
+        // first frame.
+        if self.frame_pending {
             return;
         }
 
@@ -515,6 +538,11 @@ impl State {
         let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, ());
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, w, h);
+        // Ask the compositor to tell us when it is done with this frame. The
+        // callback is sent after the frame has been rendered, which is the
+        // point at which it is safe to touch the SHM mapping again.
+        let _frame_cb = surface.frame(qh, ());
+        self.frame_pending = true;
         surface.commit();
 
         // Move old buffer to pending_destroy; it will be destroyed on release event
@@ -522,9 +550,6 @@ impl State {
             self.pending_destroy = Some(old);
         }
         self.current_buffer = Some(buffer);
-
-        // Mark buffer as not released until we get the wl_buffer::release event
-        self.buffer_released = false;
 
         // NOTE: Do NOT munmap here! The compositor reads from SHM memory
         // asynchronously after surface.commit(). We keep the mapping alive
@@ -641,7 +666,7 @@ fn main() {
             shm_fd: None,
             current_buffer: None,
             pending_destroy: None,
-            buffer_released: true,
+            frame_pending: false,
             pool_size: 0,
         };
 
@@ -662,9 +687,25 @@ fn main() {
 
             if let Some(guard) = read_guard {
                 if pfds[0].revents & libc::POLLIN != 0 {
-                    if let Err(e) = guard.read() {
-                        serial_print!("[foot] wayland read error: {e}\n");
-                        break;
+                    match guard.read() {
+                        Ok(_) => {}
+                        // `WouldBlock` is not an error: it means the socket
+                        // had no data after all (the readability was a
+                        // spurious wakeup). Treating it as fatal made the
+                        // terminal quit on the first idle poll, destroy its
+                        // toplevel and leave the screen blank — which looked
+                        // exactly like "the terminal hid and stopped
+                        // reacting to the keyboard".
+                        Err(e)
+                            if matches!(
+                                &e,
+                                wayland_client::backend::WaylandError::Io(io)
+                                    if io.kind() == std::io::ErrorKind::WouldBlock
+                            ) => {}
+                        Err(e) => {
+                            serial_print!("[foot] wayland read error: {e}\n");
+                            break;
+                        }
                     }
                 }
             }
@@ -705,11 +746,12 @@ fn main() {
                 }
             }
 
-            // Draw if configured (don't wait for buffer release - mywima may not send it)
+            // Draw if configured. `draw()` itself paces on the compositor's
+            // frame callback, so calling it every iteration is safe: it
+            // simply does nothing until the previous frame has been rendered.
             if state.configured {
                 state.draw(&qh);
                 let _ = conn.flush();
-                state.buffer_released = false;
             }
         }
     }
