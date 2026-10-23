@@ -1176,51 +1176,64 @@ pub fn compute_dwindle_layout(
         )];
     }
 
-    // Hyprland-style master-stack layout: the master (first) window occupies
-    // the left 50% of the output, and every other window ("slaves") stacks
-    // vertically in the right 50%. A single window takes the whole output,
-    // and empty workspaces short-circuit above.
     let mut rects = Vec::with_capacity(count);
-
-    if count == 1 {
-        return vec![(
-            output_x + gap,
-            output_y + gap,
-            (output_w - 2 * gap).max(100),
-            (output_h - 2 * gap).max(100),
-        )];
-    }
+    let mut curr_x = output_x;
+    let mut curr_y = output_y;
+    let mut curr_w = output_w;
+    let mut curr_h = output_h;
 
     let half_gap = gap / 2;
-    let master_width = (output_w / 2).max(100);
 
-    // Master on the left.
-    rects.push((
-        output_x + gap,
-        output_y + gap,
-        (master_width - gap - half_gap).max(100),
-        (output_h - 2 * gap).max(100),
-    ));
+    for i in 0..count {
+        if i == count - 1 {
+            let x = curr_x + if curr_x == output_x { gap } else { half_gap };
+            let y = curr_y + if curr_y == output_y { gap } else { half_gap };
+            let right_margin = if (curr_x + curr_w) >= (output_x + output_w - 1) {
+                gap
+            } else {
+                half_gap
+            };
+            let bottom_margin = if (curr_y + curr_h) >= (output_y + output_h - 1) {
+                gap
+            } else {
+                half_gap
+            };
+            let w = (curr_w - (x - curr_x) - right_margin).max(100);
+            let h = (curr_h - (y - curr_y) - bottom_margin).max(100);
+            rects.push((x, y, w, h));
+        } else if curr_w >= curr_h {
+            // Horizontal split: Left gets window i, Right is remaining subcell
+            let split_w = curr_w / 2;
+            let x = curr_x + if curr_x == output_x { gap } else { half_gap };
+            let y = curr_y + if curr_y == output_y { gap } else { half_gap };
+            let bottom_margin = if (curr_y + curr_h) >= (output_y + output_h - 1) {
+                gap
+            } else {
+                half_gap
+            };
+            let w = (split_w - (x - curr_x) - half_gap).max(100);
+            let h = (curr_h - (y - curr_y) - bottom_margin).max(100);
+            rects.push((x, y, w, h));
 
-    // Slaves stacking vertically on the right.
-    let slave_count = count - 1;
-    let slave_x = output_x + master_width;
-    let slave_w = output_w - master_width - gap;
-
-    for i in 0..slave_count {
-        let slot_h = output_h / slave_count as i32;
-        let mut y = output_y + i as i32 * slot_h;
-        if i == 0 {
-            y += gap;
+            curr_x += split_w;
+            curr_w -= split_w;
         } else {
-            y += half_gap;
-        }
-        let bottom_margin = if i == slave_count - 1 { gap } else { half_gap };
-        let h = (slot_h - (y - (output_y + i as i32 * slot_h)) - bottom_margin).max(100);
-        let x = slave_x + half_gap;
-        let w = (slave_w - half_gap - gap).max(100);
+            // Vertical split: Top gets window i, Bottom is remaining subcell
+            let split_h = curr_h / 2;
+            let x = curr_x + if curr_x == output_x { gap } else { half_gap };
+            let y = curr_y + if curr_y == output_y { gap } else { half_gap };
+            let right_margin = if (curr_x + curr_w) >= (output_x + output_w - 1) {
+                gap
+            } else {
+                half_gap
+            };
+            let w = (curr_w - (x - curr_x) - right_margin).max(100);
+            let h = (split_h - (y - curr_y) - half_gap).max(100);
+            rects.push((x, y, w, h));
 
-        rects.push((x, y, w, h));
+            curr_y += split_h;
+            curr_h -= split_h;
+        }
     }
 
     rects
@@ -1241,10 +1254,10 @@ mod tests {
     fn test_dwindle_layout_two_windows() {
         let rects = compute_dwindle_layout(0, 0, 1920, 1080, 10, 2);
         assert_eq!(rects.len(), 2);
-        // master on left
         assert_eq!(rects[0].0, 10);
-        // slaves on right (master takes half)
-        assert!(rects[1].0 > 900);
+        assert_eq!(rects[0].1, 10);
+        assert_eq!(rects[1].0, 965);
+        assert_eq!(rects[1].1, 10);
     }
 
     #[test]
