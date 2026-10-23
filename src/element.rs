@@ -510,8 +510,14 @@ pub struct RasterText {
 impl RasterText {
     pub fn rasterize(text: &str, fg_color: (u8, u8, u8), bg_color: (u8, u8, u8, u8)) -> Option<RasterText> {
         let atlas = FontAtlas::parse();
-        let text_bytes = text.as_bytes();
-        let width = (text_bytes.len() * atlas.cell_w) as i32;
+        // Render one glyph per *character*, not per byte: multi-byte UTF-8
+        // (em-dash, en-dash, maths etc.) must not advance the cursor by a
+        // byte cell (which leaves narrow/zero-width glyphs and corrupts the
+        // bounding box). Glyphs are indexed by their low code unit; anything
+        // outside the font (glyph returns empty) is rendered as a space, so the
+        // width always matches the number of glyphs we know how to draw.
+        let chars: Vec<char> = text.chars().collect();
+        let width = (chars.len() * atlas.cell_w) as i32;
         let height = atlas.cell_h as i32;
 
         if width == 0 || height == 0 {
@@ -520,7 +526,7 @@ impl RasterText {
 
         let mut pixels = vec![0u8; (width * height * 4) as usize];
 
-        // Background fill
+        // Background fill (transparent by default for titlebar text).
         for y in 0..height {
             for x in 0..width {
                 let idx = ((y * width + x) * 4) as usize;
@@ -532,8 +538,13 @@ impl RasterText {
         }
 
         // Render characters
-        for (i, &ch) in text_bytes.iter().enumerate() {
-            let glyph = atlas.glyph(ch);
+        for (i, &ch) in chars.iter().enumerate() {
+            let glyph = atlas.glyph(ch as u8);
+            if glyph.len() != atlas.cell_w * atlas.cell_h {
+                continue;
+            }
+            let gx = (i * atlas.cell_w) as i32;
+            let glyph = atlas.glyph(ch as u8);
             if glyph.len() != atlas.cell_w * atlas.cell_h {
                 continue;
             }
@@ -622,8 +633,8 @@ where
         (30, 30, 46, 0),  // Transparent background
     )?;
 
-    let x = output_size.w - size.w - 15;
-    let y = output_size.h - 30 + (30 - size.h) / 2;
+    let x = (output_size.w - size.w - 15).clamp(0, output_size.w);
+    let y = (output_size.h - 30 + (30 - size.h) / 2).clamp(0, output_size.h);
 
     Some(TextureRenderElement::from_texture_buffer(
         (x as f64, y as f64),
@@ -678,8 +689,8 @@ where
     let raster = text.raster.as_ref()?;
     let buffer = raster.upload(renderer)?;
     let size = raster.size;
-    let x = output_size.w - size.w - 15;
-    let y = output_size.h - 30 + (30 - size.h) / 2;
+    let x = (output_size.w - size.w - 15).clamp(0, output_size.w);
+    let y = (output_size.h - 30 + (30 - size.h) / 2).clamp(0, output_size.h);
     Some(TextureRenderElement::from_texture_buffer(
         (x as f64, y as f64),
         &buffer,
@@ -717,10 +728,20 @@ impl TitleText {
                 };
             }
         }
-        let title_raster = if title.is_empty() {
+        // Sanitise the title to a subset the bitmap font actually
+        // contains: a glyph whose byte index falls outside the font returns an
+        // empty slice, which the raster skipped, leaving a blank gap but
+        // more importantly mis-aligning the whole RasterText bounding box with
+        // the visible glyphs. Replace anything non-ASCII with a space (so the
+        // width we compute always matches the cells we draw) rather than
+        // dropping it mid-string.
+        let safe_title: String = title.chars().map(|c| {
+            if c.is_ascii_graphic() || c == ' ' { c } else { ' ' }
+        }).collect();
+        let title_raster = if safe_title.is_empty() {
             None
         } else {
-            RasterText::rasterize(title, (205, 214, 244), (0, 0, 0, 0))
+            RasterText::rasterize(&safe_title, (205, 214, 244), (0, 0, 0, 0))
         };
         let close_raster = RasterText::rasterize("\u{2715}", (255, 255, 255), (0, 0, 0, 0));
         TitleText {
