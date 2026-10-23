@@ -7,6 +7,7 @@ use smithay::reexports::{
 use smithay::wayland::socket::ListeningSocketSource;
 
 mod backends;
+mod channel;
 mod config;
 mod data;
 mod element;
@@ -153,6 +154,10 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => eprintln!("[wayland] insert_client failed: {e}"),
             }
         })?;
+
+    // Compositor channel (Phase 2 of xdg-desktop-portal plan) on a
+    // secondary Unix socket for portals to reach the compositor.
+    channel::start_channel();
 
     let config = Rc::new(get_config());
 
