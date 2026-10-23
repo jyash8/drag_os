@@ -919,11 +919,15 @@ impl Workspaces {
 
                 // The tile is what we *ask* for, but the client owns the real
                 // surface size and is free to ignore the configure. Clamp the
-                // position to the client's actual size so such a window cannot
-                // spill past the right/bottom edge of the output.
-                let win_size = window.geometry().size;
-                let max_x = (output_x + output_width - win_size.w).max(output_x);
-                let max_y = (output_y + output_height - win_size.h).max(output_y);
+                // position to *this tile's* requested size rather than the
+                // client's current surface size: using the client's buffer
+                // size here made a small/vibrant client drift across tiles
+                // (each tile thought to start at x+client_w even when the
+                // tile itself only covers x..x+tile_w), which is exactly the
+                // "windows reported wrong size / small black rectangle" that
+                // a dwindle-split shows.
+                let max_x = (output_x + output_width - width).max(output_x);
+                let max_y = (output_y + output_height - height).max(output_y);
                 let x = x.clamp(output_x, max_x);
                 let y = y.clamp(output_y, max_y);
 
