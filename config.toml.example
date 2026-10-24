@@ -15,9 +15,9 @@ workspace_modifier = ["Logo"]
 workspace_move_window_modifier = ["Logo", "Shift"]
 
 # Terminal / program to spawn with 't' keybinding
-terminal = "foot"
+terminal = "kitty"
 
 # Background wallpaper
 wallpaper = "~/Pictures/Wallpapers/random_wallpaper.jpg"
 
-autostart = []
+autostart = ["kitty"]
