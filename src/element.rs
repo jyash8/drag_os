@@ -544,11 +544,6 @@ impl RasterText {
                 continue;
             }
             let gx = (i * atlas.cell_w) as i32;
-            let glyph = atlas.glyph(ch as u8);
-            if glyph.len() != atlas.cell_w * atlas.cell_h {
-                continue;
-            }
-            let gx = (i * atlas.cell_w) as i32;
             for gy in 0..atlas.cell_h as i32 {
                 for fx in 0..atlas.cell_w as i32 {
                     let a = glyph[(gy as usize) * atlas.cell_w + fx as usize] as u32;
