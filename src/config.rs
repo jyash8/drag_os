@@ -55,6 +55,7 @@ pub struct Config {
     pub border_thickness: i32,
     #[serde(default = "default_border_radius")]
     pub border_radius: i32,
+    #[serde(default = "default_border_gap")]
     pub border_gap: i32,
     pub active_border: u32,
     pub inactive_border: u32,
@@ -79,6 +80,10 @@ pub struct Config {
 
 fn default_border_radius() -> i32 {
     8
+}
+
+fn default_border_gap() -> i32 {
+    10
 }
 
 /// The default length of a window animation. Short enough to feel
@@ -117,7 +122,7 @@ mod tests {
     fn test_load_config() {
         let config = get_config();
         assert_eq!(config.border_thickness, 2);
-        assert_eq!(config.border_gap, 0);
+        assert_eq!(config.border_gap, 10);
         assert_eq!(config.active_border, 0xFF55FF55);
         assert_eq!(config.inactive_border, 0xFF444444);
     }

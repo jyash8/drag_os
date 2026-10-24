@@ -575,6 +575,143 @@ impl Workspaces {
         }
     }
 
+    pub fn focus_direction(&mut self, dir: crate::input::Direction, space: &Space<Window>) -> Option<Window> {
+        let ws = &mut self.workspaces[self.active_workspace];
+        if ws.fullscreen_window.is_some() {
+            return ws.fullscreen_window.clone();
+        }
+        let current_win = match ws.active_window {
+            Some(idx) => {
+                if idx < ws.windows.len() {
+                    ws.windows.get(idx).cloned()
+                } else {
+                    ws.floating_windows.get(idx - ws.windows.len()).cloned()
+                }
+            }
+            None => return None,
+        }?;
+
+        let current_loc = space.element_location(&current_win)?;
+        let current_size = current_win.geometry().size;
+        let c_cx = current_loc.x as f64 + current_size.w as f64 / 2.0;
+        let c_cy = current_loc.y as f64 + current_size.h as f64 / 2.0;
+
+        let mut best_target: Option<(usize, Window)> = None;
+        let mut best_score = f64::MAX;
+
+        let all_windows: Vec<(usize, Window)> = ws.windows.iter().enumerate()
+            .chain(ws.floating_windows.iter().enumerate().map(|(i, w)| (i + ws.windows.len(), w)))
+            .map(|(i, w)| (i, w.clone()))
+            .collect();
+
+        for (idx, win) in all_windows {
+            if win == current_win {
+                continue;
+            }
+            if let Some(loc) = space.element_location(&win) {
+                let size = win.geometry().size;
+                let cx = loc.x as f64 + size.w as f64 / 2.0;
+                let cy = loc.y as f64 + size.h as f64 / 2.0;
+                let dx = cx - c_cx;
+                let dy = cy - c_cy;
+
+                let matches = match dir {
+                    crate::input::Direction::Left => dx < -1.0,
+                    crate::input::Direction::Right => dx > 1.0,
+                    crate::input::Direction::Up => dy < -1.0,
+                    crate::input::Direction::Down => dy > 1.0,
+                };
+
+                if matches {
+                    // Primary axis distance weighted heavily against secondary axis divergence
+                    let score = match dir {
+                        crate::input::Direction::Left | crate::input::Direction::Right => {
+                            dx.abs() + 2.0 * dy.abs()
+                        }
+                        crate::input::Direction::Up | crate::input::Direction::Down => {
+                            dy.abs() + 2.0 * dx.abs()
+                        }
+                    };
+                    if score < best_score {
+                        best_score = score;
+                        best_target = Some((idx, win));
+                    }
+                }
+            }
+        }
+
+        if let Some((idx, win)) = best_target {
+            ws.active_window = Some(idx);
+            Some(win)
+        } else {
+            None
+        }
+    }
+
+    pub fn swap_direction(&mut self, dir: crate::input::Direction, space: &mut Space<Window>) {
+        let ws = &mut self.workspaces[self.active_workspace];
+        if ws.fullscreen_window.is_some() || ws.windows.len() <= 1 {
+            return;
+        }
+        let current_idx = match ws.active_window {
+            Some(idx) if idx < ws.windows.len() => idx,
+            _ => return,
+        };
+        let current_win = ws.windows[current_idx].clone();
+
+        let current_loc = match space.element_location(&current_win) {
+            Some(loc) => loc,
+            None => return,
+        };
+        let current_size = current_win.geometry().size;
+        let c_cx = current_loc.x as f64 + current_size.w as f64 / 2.0;
+        let c_cy = current_loc.y as f64 + current_size.h as f64 / 2.0;
+
+        let mut best_target: Option<usize> = None;
+        let mut best_score = f64::MAX;
+
+        for (idx, win) in ws.windows.iter().enumerate() {
+            if idx == current_idx {
+                continue;
+            }
+            if let Some(loc) = space.element_location(win) {
+                let size = win.geometry().size;
+                let cx = loc.x as f64 + size.w as f64 / 2.0;
+                let cy = loc.y as f64 + size.h as f64 / 2.0;
+                let dx = cx - c_cx;
+                let dy = cy - c_cy;
+
+                let matches = match dir {
+                    crate::input::Direction::Left => dx < -1.0,
+                    crate::input::Direction::Right => dx > 1.0,
+                    crate::input::Direction::Up => dy < -1.0,
+                    crate::input::Direction::Down => dy > 1.0,
+                };
+
+                if matches {
+                    let score = match dir {
+                        crate::input::Direction::Left | crate::input::Direction::Right => {
+                            dx.abs() + 2.0 * dy.abs()
+                        }
+                        crate::input::Direction::Up | crate::input::Direction::Down => {
+                            dy.abs() + 2.0 * dx.abs()
+                        }
+                    };
+                    if score < best_score {
+                        best_score = score;
+                        best_target = Some(idx);
+                    }
+                }
+            }
+        }
+
+        if let Some(target_idx) = best_target {
+            ws.windows.swap(current_idx, target_idx);
+            ws.active_window = Some(target_idx);
+            self.refresh_geometry(space);
+        }
+    }
+
     pub fn insert_window(&mut self, workspace: usize, window: Window, space: &mut Space<Window>) {
         let float_it = should_float(&window);
         // eprintln! (not println!): the compositor's stdout is a serial

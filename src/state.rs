@@ -80,6 +80,7 @@ pub enum GrabMode {
         window: Window,
         initial_window_size: Size<i32, Logical>,
         initial_pointer_location: Point<f64, Logical>,
+        was_tiled: bool,
     },
     EdgeResize {
         window: Window,
@@ -87,6 +88,7 @@ pub enum GrabMode {
         initial_window_location: Point<i32, Logical>,
         initial_window_size: Size<i32, Logical>,
         initial_pointer_location: Point<f64, Logical>,
+        was_tiled: bool,
     },
 }
 
@@ -536,6 +538,7 @@ impl XdgShellHandler for State {
         println!("[window] resize_request edge={:?}", edge);
         if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
             self.activate_window(&window);
+            let was_tiled = self.workspaces.is_window_tiled(&window);
             if let Some(loc) = self.space.element_location(&window) {
                 let size = window.geometry().size;
                 self.grab_mode = Some(GrabMode::EdgeResize {
@@ -544,6 +547,7 @@ impl XdgShellHandler for State {
                     initial_window_location: loc,
                     initial_window_size: size,
                     initial_pointer_location: self.pointer_location,
+                    was_tiled,
                 });
             }
         }

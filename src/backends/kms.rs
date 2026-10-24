@@ -146,6 +146,7 @@ pub fn detect_resize_edge(
     window_size: Size<i32, Logical>,
     pointer_pos: Point<f64, Logical>,
     border_margin: i32,
+    screen_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
 ) -> Option<crate::state::ResizeEdge> {
     let x = pointer_pos.x as i32;
     let y = pointer_pos.y as i32;
@@ -163,10 +164,26 @@ pub fn detect_resize_edge(
         return None;
     }
 
-    let on_left = x <= wx + border_margin;
-    let on_right = x >= wx + ww - border_margin;
-    let on_top = y <= wy + border_margin;
-    let on_bottom = y >= wy + wh - border_margin;
+    let mut on_left = x <= wx + border_margin;
+    let mut on_right = x >= wx + ww - border_margin;
+    let mut on_top = y <= wy + border_margin;
+    let mut on_bottom = y >= wy + wh - border_margin;
+
+    if let Some(bounds) = screen_bounds {
+        let screen_thresh = border_margin * 2 + 10;
+        if wx <= bounds.loc.x + screen_thresh {
+            on_left = false;
+        }
+        if (wx + ww) >= (bounds.loc.x + bounds.size.w - screen_thresh) {
+            on_right = false;
+        }
+        if wy <= bounds.loc.y + screen_thresh {
+            on_top = false;
+        }
+        if (wy + wh) >= (bounds.loc.y + bounds.size.h - screen_thresh) {
+            on_bottom = false;
+        }
+    }
 
     match (on_top, on_bottom, on_left, on_right) {
         (true, _, true, _) => Some(crate::state::ResizeEdge::TopLeft),
@@ -746,8 +763,8 @@ pub fn run_kms(
                             let keysym = handle.modified_sym();
 
                             if press_state == KeyState::Pressed {
-                                if let Some(cmd) = crate::input::find_custom_bind(&state.config.binds, modifiers, keysym) {
-                                    return FilterResult::Intercept(Action::Spawn(cmd));
+                                if let Some(action) = crate::input::find_custom_action(&state.config.binds, modifiers, keysym) {
+                                    return FilterResult::Intercept(action);
                                 }
 
                                 let raw = keysym.raw();
@@ -964,6 +981,11 @@ pub fn run_kms(
                                     data.state.activate_window(&w);
                                 }
                             }
+                            Action::FocusDirection(dir) => {
+                                if let Some(w) = data.state.workspaces.focus_direction(dir, &data.state.space) {
+                                    data.state.activate_window(&w);
+                                }
+                            }
                             Action::SwapNext => {
                                 data.state.workspaces.swap_next(&mut data.state.space);
                                 if let Some(w) = data.state.workspaces.get_active_window() {
@@ -972,6 +994,12 @@ pub fn run_kms(
                             }
                             Action::SwapPrev => {
                                 data.state.workspaces.swap_prev(&mut data.state.space);
+                                if let Some(w) = data.state.workspaces.get_active_window() {
+                                    data.state.activate_window(&w);
+                                }
+                            }
+                            Action::SwapDirection(dir) => {
+                                data.state.workspaces.swap_direction(dir, &mut data.state.space);
                                 if let Some(w) = data.state.workspaces.get_active_window() {
                                     data.state.activate_window(&w);
                                 }
@@ -1152,16 +1180,22 @@ pub fn run_kms(
                         } else if let Some((window, loc)) = under {
                             data.state.activate_window(&window);
 
+                            let screen_bounds = data.state.space.outputs().next().and_then(|o| data.state.space.output_geometry(o)).map(|mut geo| {
+                                geo.size.h = geo.size.h.saturating_sub(30);
+                                geo
+                            });
                             let edge = detect_resize_edge(
                                 loc,
                                 window.geometry().size,
                                 data.state.pointer_location,
                                 8,
+                                screen_bounds,
                             );
 
                             // 1. Direct Edge Click Resize (button == 0x110 = Left Click)
                             if let Some(edge) = edge {
                                 if button == 0x110 {
+                                    let was_tiled = data.state.workspaces.is_window_tiled(&window);
                                     let geo = window.geometry();
                                     data.state.grab_mode = Some(crate::state::GrabMode::EdgeResize {
                                         window,
@@ -1169,6 +1203,7 @@ pub fn run_kms(
                                         initial_window_location: loc,
                                         initial_window_size: geo.size,
                                         initial_pointer_location: data.state.pointer_location,
+                                        was_tiled,
                                     });
                                     return;
                                 }
@@ -1189,11 +1224,13 @@ pub fn run_kms(
                                 }
                                 // Super + Right Button (0x111 / 273): Resize Grab
                                 if button == 0x111 {
+                                    let was_tiled = data.state.workspaces.is_window_tiled(&window);
                                     let geo = window.geometry();
                                     data.state.grab_mode = Some(crate::state::GrabMode::Resize {
                                         window,
                                         initial_window_size: geo.size,
                                         initial_pointer_location: data.state.pointer_location,
+                                        was_tiled,
                                     });
                                     return;
                                 }
@@ -1213,18 +1250,23 @@ pub fn run_kms(
                         // clients) see the button go up. Swallowing it left the
                         // pointer stuck in "pressed" state and broke all input.
                         if let Some(grab) = data.state.grab_mode.take() {
-                            if let crate::state::GrabMode::Move { window, was_tiled, .. } = grab {
-                                if was_tiled {
-                                    // Snap back to tiled layout on drag release
-                                    data.state.workspaces.refresh_geometry(&mut data.state.space);
-                                    data.state.render_requested = true;
-                                } else {
-                                    if let Some(loc) = data.state.space.element_location(&window) {
+                            match grab {
+                                crate::state::GrabMode::Move { window, was_tiled, .. } => {
+                                    if was_tiled {
+                                        data.state.workspaces.refresh_geometry(&mut data.state.space);
+                                        data.state.render_requested = true;
+                                    } else if let Some(loc) = data.state.space.element_location(&window) {
                                         data.state.workspaces.record_floating_pos(
                                             data.state.workspaces.active(),
                                             &window,
                                             (loc.x, loc.y),
                                         );
+                                    }
+                                }
+                                crate::state::GrabMode::Resize { was_tiled, .. } | crate::state::GrabMode::EdgeResize { was_tiled, .. } => {
+                                    if was_tiled {
+                                        data.state.workspaces.refresh_geometry(&mut data.state.space);
+                                        data.state.render_requested = true;
                                     }
                                 }
                             }
@@ -1326,6 +1368,7 @@ pub fn run_kms(
                                 window,
                                 initial_window_size,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
@@ -1352,6 +1395,7 @@ pub fn run_kms(
                                 initial_window_location,
                                 initial_window_size,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
@@ -1456,7 +1500,11 @@ pub fn run_kms(
 
                     // Update cursor icon if hovering over window resize edge
                     if let Some((ref window, loc)) = element_with_location {
-                        if let Some(edge) = detect_resize_edge(loc, window.geometry().size, pointer_location, 8) {
+                        let screen_bounds = data.state.space.outputs().next().and_then(|o| data.state.space.output_geometry(o)).map(|mut geo| {
+                            geo.size.h = geo.size.h.saturating_sub(30);
+                            geo
+                        });
+                        if let Some(edge) = detect_resize_edge(loc, window.geometry().size, pointer_location, 8, screen_bounds) {
                             data.state.cursor_status = CursorImageStatus::Named(cursor_for_edge(edge));
                         } else {
                             data.state.cursor_status = CursorImageStatus::Named(CursorIcon::Default);
@@ -1542,6 +1590,7 @@ pub fn run_kms(
                                 window,
                                 initial_window_size,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
@@ -1568,6 +1617,7 @@ pub fn run_kms(
                                 initial_window_location,
                                 initial_window_size,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
@@ -1672,7 +1722,11 @@ pub fn run_kms(
 
                     // Update cursor icon if hovering over window resize edge
                     if let Some((ref window, loc)) = element_with_location {
-                        if let Some(edge) = detect_resize_edge(loc, window.geometry().size, pointer_location, 8) {
+                        let screen_bounds = data.state.space.outputs().next().and_then(|o| data.state.space.output_geometry(o)).map(|mut geo| {
+                            geo.size.h = geo.size.h.saturating_sub(30);
+                            geo
+                        });
+                        if let Some(edge) = detect_resize_edge(loc, window.geometry().size, pointer_location, 8, screen_bounds) {
                             data.state.cursor_status = CursorImageStatus::Named(cursor_for_edge(edge));
                         } else {
                             data.state.cursor_status = CursorImageStatus::Named(CursorIcon::Default);
