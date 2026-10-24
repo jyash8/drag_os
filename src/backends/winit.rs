@@ -11,6 +11,7 @@ use smithay::{
             element::AsRenderElements,
             gles::{GlesRenderer, GlesTexture},
         },
+
         winit::{self, WinitEvent},
     },
     desktop::WindowSurfaceType,
@@ -213,6 +214,9 @@ pub fn run_winit(
 
     let wallpaper_buffer = element::load_wallpaper(backend.renderer(), config.wallpaper.as_deref(), size);
     println!("Wallpaper ready, entering while loop...");
+
+    // Clock text rasterised once per second, cached across frames.
+    let mut clock_text: Option<crate::element::ClockText> = None;
 
     backend.window().request_redraw();
 
@@ -819,7 +823,7 @@ pub fn run_winit(
         let age = backend.buffer_age().unwrap_or(0);
 
         let render_damage = {
-            let (renderer, mut framebuffer) = backend.bind().unwrap();
+            let (mut renderer, mut framebuffer) = backend.bind().unwrap();
 
             pointer_element.set_current_delay(&data.state.clock);
             pointer_element.set_status(data.state.cursor_status.clone());
@@ -830,15 +834,25 @@ pub fn run_winit(
 
             let mut elements = Vec::<MyRenderElement>::new();
 
-            // 1. Pointer element (topmost)
+            // 1. Pointer element (topmost) — draw at 1.0 since cursor_pos is
+            // already physical pixels and the texture is physical-sized.
             elements.extend(pointer_element.render_elements::<MyRenderElement>(
                 renderer,
                 cursor_pos_scaled,
-                scale,
+                smithay::utils::Scale::from(1.0),
                 1.0,
             ));
 
-            // 2. Window borders from active workspace (skip CSD clients)
+            // 2. Chrome: terminal button, status bar.
+            {
+                let output_size: Size<i32, Logical> = (size.w, size.h).into();
+                for elem in crate::element::create_terminal_button_elements(&mut renderer, output_size) {
+                    elements.push(elem);
+                }
+                elements.push(MyRenderElement::from(crate::element::create_statusbar_element(&renderer, output_size)));
+            }
+
+            // 3. Window borders from active workspace (skip CSD clients)
             elements.extend(
                 data.state
                     .workspaces
