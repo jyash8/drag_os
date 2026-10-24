@@ -11,6 +11,7 @@ use smithay::{
     },
     utils::{Logical, Rectangle, Size},
 };
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::{config::Config, element::MyRenderElement, renderer::BorderShader};
 
@@ -223,6 +224,14 @@ impl Workspaces {
     pub fn is_workspace_empty(&self, workspace: usize) -> bool {
         self.workspaces[workspace].windows.is_empty()
             && self.workspaces[workspace].floating_windows.is_empty()
+    }
+
+    /// Returns true if the window is in the tiling list (not floating).
+    pub fn is_window_tiled(&self, window: &Window) -> bool {
+        self.workspaces[self.active_workspace]
+            .windows
+            .iter()
+            .any(|w| w == window)
     }
 
     #[allow(dead_code)]
@@ -949,13 +958,13 @@ impl Workspaces {
         // away, so they have to be re-mapped explicitly here — otherwise they
         // stay invisible forever once the fullscreen window goes away.
         for (window, loc) in floating {
-            // Keep the window fully on the output: the client owns the real
-            // surface size and may have changed it since we placed it.
+            // Floating windows may go under the status bar: clamp only to the
+            // full output geometry, not the usable area.
             let size = window.geometry().size;
-            let max_x = (output_x + output_width - size.w).max(output_x);
-            let max_y = (output_y + output_height - size.h).max(output_y);
-            let x = loc.0.clamp(output_x, max_x);
-            let y = loc.1.clamp(output_y, max_y);
+            let max_x = (output_x + output_width).max(output_x);
+            let max_y = (output_y + output_height + STATUS_BAR_HEIGHT).max(output_y);
+            let x = loc.0.clamp(output_x, max_x.saturating_sub(size.w));
+            let y = loc.1.clamp(output_y, max_y.saturating_sub(size.h));
             target.push((
                 window.clone(),
                 WindowRect {
@@ -1130,6 +1139,7 @@ impl Workspaces {
         &self,
         space: &Space<Window>,
         renderer: &GlesRenderer,
+        csd_windows: &std::collections::HashSet<WlSurface>,
     ) -> Vec<MyRenderElement> {
         let ws = &self.workspaces[self.active_workspace];
         if ws.fullscreen_window.is_some() {
@@ -1148,6 +1158,12 @@ impl Workspaces {
             .filter(|w| !w.geometry().is_empty())
             .enumerate()
         {
+            // Skip server-side border for clients that requested CSD.
+            if let Some(toplevel) = window.toplevel() {
+                if csd_windows.contains(toplevel.wl_surface()) {
+                    continue;
+                }
+            }
             if let Some(mut geo) = space.element_geometry(window) {
                 let thickness_i32 = border_thickness as i32;
                 geo.size += (thickness_i32 * 2, thickness_i32 * 2).into();

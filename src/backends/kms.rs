@@ -1125,10 +1125,12 @@ pub fn run_kms(
                             if is_super_held {
                                 // Super + Left Button (0x110 / 272): Move Grab
                                 if button == 0x110 {
+                                    let was_tiled = data.state.workspaces.is_window_tiled(&window);
                                     data.state.grab_mode = Some(crate::state::GrabMode::Move {
                                         window,
                                         initial_window_location: loc,
                                         initial_pointer_location: data.state.pointer_location,
+                                        was_tiled,
                                     });
                                     return;
                                 }
@@ -1157,8 +1159,18 @@ pub fn run_kms(
                         // button-release to the pointer so the compositor (and
                         // clients) see the button go up. Swallowing it left the
                         // pointer stuck in "pressed" state and broke all input.
-                        data.state.grab_mode.take();
-                    };
+                        if let Some(grab) = data.state.grab_mode.take() {
+                            if let crate::state::GrabMode::Move { window, was_tiled, .. } = grab {
+                                if was_tiled {
+                                    data.state.workspaces.toggle_float(
+                                        data.state.workspaces.active(),
+                                        &window,
+                                        &mut data.state.space,
+                                    );
+                                }
+                            }
+                        }
+                    }
 
                     pointer.button(
                         &mut data.state,
@@ -1237,6 +1249,7 @@ pub fn run_kms(
                                 window,
                                 initial_window_location,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 // ponytail: clamp so the window can never leave
                                 // the output bounds on any side (an unclamped drag
@@ -1454,6 +1467,7 @@ pub fn run_kms(
                                 window,
                                 initial_window_location,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 // ponytail: same output clamping as relative motion.
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;

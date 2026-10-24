@@ -106,12 +106,22 @@ pub fn run_winit(
 
     let mut data = data::Data { display, state };
 
+    // Host window is 640x360 logical, rendered at 2x scale => 1280x720 effective
+    // resolution for mywima's compositor.
+    let window_size = smithay::reexports::winit::dpi::LogicalSize::new(640.0, 360.0);
+    let scale: f64 = 2.0;
+    let effective_size = smithay::reexports::winit::dpi::LogicalSize::new(
+        window_size.w * scale,
+        window_size.h * scale,
+    );
+
     // Use winit with OpenGL ES 2.0 renderer and VSync enabled
     let (mut backend, mut winit) = winit::init_from_attributes_with_gl_attr::<GlesRenderer>(
         smithay::reexports::winit::window::WindowAttributes::default()
-            .with_inner_size(smithay::reexports::winit::dpi::LogicalSize::new(1280.0, 800.0))
+            .with_inner_size(window_size)
             .with_title("mywima")
-            .with_visible(true),
+            .with_visible(true)
+            .with_resizable(false),
         smithay::backend::egl::context::GlAttributes {
             version: (3, 0),
             profile: None,
@@ -124,9 +134,14 @@ pub fn run_winit(
     // Compile shaders that the renderer uses to draw borders around windows.
     compile_shaders(backend.renderer());
 
-    // Get size of winit window.
-    let size = backend.window_size();
-    println!("Winit window created successfully with size: {:?}", size);
+    // Get size of winit window (host window, 640x360).
+    let host_size = backend.window_size();
+    // Effective compositor resolution is host size * scale (1280x720).
+    let size = smithay::utils::Size::from((effective_size.w as i32, effective_size.h as i32));
+    println!(
+        "Winit window created with host size {:?}, scale {}x, effective size {:?}",
+        host_size, scale, size
+    );
 
     // Hide host OS mouse cursor so only the compositor's pointer is displayed
     backend.window().set_cursor_visible(false);
@@ -146,7 +161,7 @@ pub fn run_winit(
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        None,
+        Some(scale),
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
@@ -521,10 +536,12 @@ pub fn run_winit(
                             if is_super_held {
                                 // Super + Left Button (0x110): Move Grab
                                 if button == 0x110 {
+                                    let was_tiled = data.state.workspaces.is_window_tiled(&window);
                                     data.state.grab_mode = Some(crate::state::GrabMode::Move {
                                         window,
                                         initial_window_location: loc,
                                         initial_pointer_location: data.state.pointer_location,
+                                        was_tiled,
                                     });
                                     return;
                                 }
@@ -549,7 +566,17 @@ pub fn run_winit(
                             keyboard.set_focus(&mut data.state, Option::<WlSurface>::None, serial);
                         }
                     } else if button_state == ButtonState::Released {
-                        if data.state.grab_mode.take().is_some() {
+                        if let Some(grab) = data.state.grab_mode.take() {
+                            if let crate::state::GrabMode::Move { window, was_tiled, .. } = grab {
+                                if was_tiled {
+                                    // Hyprland behavior: dragging a tiled window makes it float.
+                                    data.state.workspaces.toggle_float(
+                                        data.state.workspaces.active(),
+                                        &window,
+                                        &mut data.state.space,
+                                    );
+                                }
+                            }
                             return;
                         }
                     }
@@ -577,6 +604,7 @@ pub fn run_winit(
                                 window,
                                 initial_window_location,
                                 initial_pointer_location,
+                                was_tiled: _,
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
@@ -801,11 +829,15 @@ pub fn run_winit(
                 1.0,
             ));
 
-            // 2. Window borders from active workspace
+            // 2. Window borders from active workspace (skip CSD clients)
             elements.extend(
                 data.state
                     .workspaces
-                    .render_elements(&data.state.space, renderer),
+                    .render_elements(
+                        &data.state.space,
+                        renderer,
+                        &data.state.csd_windows,
+                    ),
             );
 
             // 3. Space windows and Layer-shell surfaces (Overlay, Top, Windows, Bottom, Background)

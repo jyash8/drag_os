@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::cell::{Cell, RefCell};
 
@@ -7,7 +8,7 @@ use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     backend::renderer::ImportDma,
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_seat, delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, Space, Window, WindowSurfaceType},
     input::{
         SeatHandler, SeatState,
@@ -15,6 +16,7 @@ use smithay::{
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
         wayland_server::{Resource, protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface}},
     },
     utils::{Clock, Logical, Monotonic, Point, Serial, SERIAL_COUNTER, Size},
@@ -35,6 +37,7 @@ use smithay::{
                 WlrLayerShellState,
             },
             xdg::{
+                decoration::{XdgDecorationHandler, XdgDecorationState},
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
                 XdgToplevelSurfaceData,
             },
@@ -71,6 +74,7 @@ pub enum GrabMode {
         window: Window,
         initial_window_location: Point<i32, Logical>,
         initial_pointer_location: Point<f64, Logical>,
+        was_tiled: bool,
     },
     Resize {
         window: Window,
@@ -88,12 +92,14 @@ pub enum GrabMode {
 
 pub struct State {
     pub clock: Clock<Monotonic>,
+    pub csd_windows: HashSet<WlSurface>,
     pub compositor_state: CompositorState,
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
     pub seat_state: SeatState<Self>,
     pub seat: smithay::input::Seat<Self>,
     pub shm_state: ShmState,
+    pub xdg_decoration_state: XdgDecorationState,
     pub space: Space<Window>,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
@@ -119,6 +125,7 @@ impl State {
         let compositor_state = CompositorState::new::<Self>(dh);
         let dmabuf_state = DmabufState::new();
         let shm_state = ShmState::new::<Self>(dh, vec![]);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(dh);
@@ -134,12 +141,14 @@ impl State {
 
         let state = Self {
             clock,
+            csd_windows: std::collections::HashSet::new(),
             compositor_state,
             data_device_state,
             dmabuf_state,
             seat_state,
             seat: seat.clone(),
             shm_state,
+            xdg_decoration_state,
             space,
             output_manager_state,
             xdg_shell_state,
@@ -449,6 +458,7 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         // ponytail: lifecycle trace
         println!("[window] destroyed");
+        self.csd_windows.remove(surface.wl_surface());
         // The client destroyed this toplevel. The `wl_surface` can outlive
         // the `xdg_toplevel`, so the window is still "alive" here and the
         // dead-window sweep would keep it in the workspace — with the
@@ -484,10 +494,12 @@ impl XdgShellHandler for State {
         if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
             self.activate_window(&window);
             if let Some(loc) = self.space.element_location(&window) {
+                let was_tiled = self.workspaces.is_window_tiled(&window);
                 self.grab_mode = Some(GrabMode::Move {
                     window,
                     initial_window_location: loc,
                     initial_pointer_location: self.pointer_location,
+                    was_tiled,
                 });
             }
         }
@@ -573,7 +585,35 @@ impl XdgShellHandler for State {
 }
 delegate_xdg_shell!(State);
 
+delegate_xdg_decoration!(State);
+
 delegate_output!(State);
+
+impl XdgDecorationHandler for State {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        // Client requests client-side decoration: honor it by NOT drawing
+        // our server-side border. If the client asks for server-side, we draw.
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
+        let surface = toplevel.wl_surface();
+        match mode {
+            Mode::ClientSide => {
+                self.csd_windows.insert(surface.clone());
+            }
+            Mode::ServerSide => {
+                self.csd_windows.remove(surface);
+            }
+            _ => {}
+        }
+    }
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.csd_windows.remove(toplevel.wl_surface());
+    }
+}
 
 impl DmabufHandler for State {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
