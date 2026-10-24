@@ -464,6 +464,7 @@ impl XdgShellHandler for State {
         // ponytail: lifecycle trace
         println!("[window] destroyed");
         self.csd_windows.remove(surface.wl_surface());
+        self.workspaces.csd_windows.remove(surface.wl_surface());
         // The client destroyed this toplevel. The `wl_surface` can outlive
         // the `xdg_toplevel`, so the window is still "alive" here and the
         // dead-window sweep would keep it in the workspace — with the
@@ -602,7 +603,8 @@ impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         // Default to client-side decorations (clients draw their own titlebar/borders)
         let surface = toplevel.wl_surface().clone();
-        self.csd_windows.insert(surface);
+        self.csd_windows.insert(surface.clone());
+        self.workspaces.csd_windows.insert(surface);
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ClientSide);
         });
@@ -611,6 +613,7 @@ impl XdgDecorationHandler for State {
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
         let surface = toplevel.wl_surface();
         self.csd_windows.insert(surface.clone());
+        self.workspaces.csd_windows.insert(surface.clone());
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ClientSide);
         });
@@ -619,6 +622,7 @@ impl XdgDecorationHandler for State {
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         let surface = toplevel.wl_surface();
         self.csd_windows.insert(surface.clone());
+        self.workspaces.csd_windows.insert(surface.clone());
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ClientSide);
         });

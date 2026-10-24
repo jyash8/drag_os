@@ -232,10 +232,30 @@ pub fn run_winit(
     while is_running.get() {
         let is_running_action = is_running_closure.clone();
         let socket_name_action = socket_name_clone.clone();
+        let cur_win_size = backend.window_size();
+        let cur_mode_size = output.current_mode().map(|m| m.size).unwrap_or(size);
+        if cur_win_size != cur_mode_size && cur_win_size.w > 0 && cur_win_size.h > 0 {
+            println!("[winit] Frame detected window size changed: {:?} -> {:?}", cur_mode_size, cur_win_size);
+            let mode = Mode {
+                size: cur_win_size,
+                refresh: 60_000,
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Flipped180),
+                Some(smithay::output::Scale::Fractional(1.0)),
+                None,
+            );
+            data.state.space.map_output(&output, (0, 0));
+            data.state.workspaces.refresh_geometry(&mut data.state.space);
+            data.state.render_requested = true;
+        }
+
         // 1. Process events from winit event loop
         let status = winit.dispatch_new_events(|event| {
             match event {
-                WinitEvent::Resized { size, scale_factor } => {
+                WinitEvent::Resized { size, scale_factor: _ } => {
+                    println!("[winit] Resized event: size={:?}, backend.window_size={:?}", size, backend.window_size());
                     let mode = Mode {
                         size,
                         refresh: 60_000,
@@ -243,7 +263,7 @@ pub fn run_winit(
                     output.change_current_state(
                         Some(mode),
                         Some(Transform::Flipped180),
-                        Some(smithay::output::Scale::Fractional(scale_factor)),
+                        Some(smithay::output::Scale::Fractional(1.0)),
                         None,
                     );
                     data.state.space.map_output(&output, (0, 0));
@@ -542,10 +562,8 @@ pub fn run_winit(
                             if !window.alive() {
                                 continue;
                             }
-                            if let Some(toplevel) = window.toplevel() {
-                                if data.state.csd_windows.contains(toplevel.wl_surface()) {
-                                    continue;
-                                }
+                            if !data.state.workspaces.is_ssd(window) {
+                                continue;
                             }
                             if let Some(loc) = data.state.space.element_location(window) {
                                 let geo = window.geometry();
@@ -912,6 +930,19 @@ pub fn run_winit(
         let _ = data.display.dispatch_clients(&mut data.state);
         let _ = data.display.flush_clients();
 
+        if data.state.workspaces.has_dead_window() {
+            data.state.workspaces.refresh_geometry(&mut data.state.space);
+            data.state.render_requested = true;
+        }
+
+        if data
+            .state
+            .workspaces
+            .tick_animations(&mut data.state.space, std::time::Instant::now())
+        {
+            data.state.render_requested = true;
+        }
+
         // 3. Render frame
         let loop_start = std::time::Instant::now();
         let age = backend.buffer_age().unwrap_or(0);
@@ -983,10 +1014,11 @@ pub fn run_winit(
                 if !window.alive() {
                     continue;
                 }
-                if let Some(toplevel) = window.toplevel() {
-                    if data.state.csd_windows.contains(toplevel.wl_surface()) {
-                        continue;
-                    }
+                if data.state.workspaces.is_fullscreen() {
+                    continue;
+                }
+                if !data.state.workspaces.is_ssd(window) {
+                    continue;
                 }
                 if let Some(loc) = data.state.space.element_location(window) {
                     let geo = window.geometry();

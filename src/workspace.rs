@@ -196,9 +196,18 @@ pub struct Workspaces {
     workspaces: Vec<Workspace>,
     active_workspace: usize,
     previous_workspace: usize,
+    pub csd_windows: std::collections::HashSet<WlSurface>,
 }
 
 impl Workspaces {
+    pub fn is_ssd(&self, window: &Window) -> bool {
+        if let Some(toplevel) = window.toplevel() {
+            !self.csd_windows.contains(toplevel.wl_surface())
+        } else {
+            false
+        }
+    }
+
     fn floating_pos(&self, workspace: usize, window: &Window) -> (i32, i32) {
         self.workspaces[workspace]
             .floating_positions
@@ -214,6 +223,7 @@ impl Workspaces {
             workspaces: (0..=8).map(|_| Workspace::new()).collect(),
             active_workspace: 0,
             previous_workspace: 0,
+            csd_windows: std::collections::HashSet::new(),
         }
     }
 
@@ -866,9 +876,10 @@ impl Workspaces {
         };
 
         let (output_x, output_y, output_width, output_height) = {
-            let map = smithay::desktop::layer_map_for_output(&output);
+            let mut map = smithay::desktop::layer_map_for_output(&output);
+            map.arrange();
             let zone = map.non_exclusive_zone();
-            if zone.size.w > 0 && zone.size.h > 0 {
+            if map.layers().count() > 0 && zone.size.w > 0 && zone.size.h > 0 {
                 (zone.loc.x, zone.loc.y, zone.size.w, zone.size.h)
             } else {
                 (
@@ -899,6 +910,7 @@ impl Workspaces {
             .iter()
             .map(|w| (w.clone(), self.floating_pos(ws_index, w)))
             .collect();
+        let csd_windows = self.csd_windows.clone();
 
         // The geometry the layout wants every window to have.
         let mut target: Vec<(Window, WindowRect)> = Vec::new();
@@ -950,13 +962,27 @@ impl Workspaces {
             let rects =
                 compute_dwindle_layout(output_x, output_y, output_width, output_height, gap, count);
 
+            const TITLEBAR_HEIGHT: i32 = 30;
+
             for (i, window) in ws.windows.iter().enumerate() {
                 let (x, y, width, height) = rects[i];
+                let is_ssd = window
+                    .toplevel()
+                    .map(|t| !csd_windows.contains(t.wl_surface()))
+                    .unwrap_or(false);
+
+                let (target_x, target_y, target_w, target_h) = if is_ssd {
+                    let win_y = y + TITLEBAR_HEIGHT;
+                    let win_h = (height - TITLEBAR_HEIGHT).max(1);
+                    (x, win_y, width, win_h)
+                } else {
+                    (x, y, width, height)
+                };
 
                 // Never configure a size the client refused: a fixed-size
                 // client asked for exactly one size and would ignore
                 // anything else, ending up overflowing its tile.
-                let (width, height) = clamp_size_to_client(window, width, height);
+                let (target_w, target_h) = clamp_size_to_client(window, target_w, target_h);
 
                 // The tile is what we *ask* for, but the client owns the real
                 // surface size and is free to ignore the configure. Clamp the
@@ -967,18 +993,18 @@ impl Workspaces {
                 // tile itself only covers x..x+tile_w), which is exactly the
                 // "windows reported wrong size / small black rectangle" that
                 // a dwindle-split shows.
-                let max_x = (output_x + output_width - width).max(output_x);
-                let max_y = (output_y + output_height - height).max(output_y);
-                let x = x.clamp(output_x, max_x);
-                let y = y.clamp(output_y, max_y);
+                let max_x = (output_x + output_width - target_w).max(output_x);
+                let max_y = (output_y + output_height - target_h).max(output_y);
+                let target_x = target_x.clamp(output_x, max_x);
+                let target_y = target_y.clamp(output_y, max_y);
 
                 target.push((
                     window.clone(),
                     WindowRect {
-                        x,
-                        y,
-                        w: width,
-                        h: height,
+                        x: target_x,
+                        y: target_y,
+                        w: target_w,
+                        h: target_h,
                     },
                 ));
             }
@@ -1197,6 +1223,10 @@ impl Workspaces {
             }
             if let Some(mut geo) = space.element_geometry(window) {
                 let thickness_i32 = border_thickness as i32;
+                if self.is_ssd(window) {
+                    geo.loc.y -= 30;
+                    geo.size.h += 30;
+                }
                 geo.size += (thickness_i32 * 2, thickness_i32 * 2).into();
                 geo.loc -= (thickness_i32, thickness_i32).into();
 

@@ -1087,10 +1087,8 @@ pub fn run_kms(
                             if !window.alive() {
                                 continue;
                             }
-                            if let Some(toplevel) = window.toplevel() {
-                                if data.state.csd_windows.contains(toplevel.wl_surface()) {
-                                    continue;
-                                }
+                            if !data.state.workspaces.is_ssd(window) {
+                                continue;
                             }
                             if let Some(loc) = data.state.space.element_location(window) {
                                 let geo = window.geometry();
@@ -2044,10 +2042,8 @@ pub fn run_kms(
                     if !window.alive() {
                         continue;
                     }
-                    if let Some(toplevel) = window.toplevel() {
-                        if data.state.csd_windows.contains(toplevel.wl_surface()) {
-                            continue;
-                        }
+                    if !data.state.workspaces.is_ssd(window) {
+                        continue;
                     }
                     if let Some(loc) = data.state.space.element_location(window) {
                         let geo = window.geometry();
