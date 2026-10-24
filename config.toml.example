@@ -1,7 +1,7 @@
 # mywima configuration file
 
 border_thickness = 2
-border_gap = 10
+border_gap = 0
 active_border = 0xFF55FF55
 inactive_border = 0xFF444444
 

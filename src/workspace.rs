@@ -841,10 +841,11 @@ impl Workspaces {
         };
 
         // Reserve room for the compositor-drawn status bar so tiled windows
-        // never render underneath it (the status bar is a compositor overlay,
-        // not a layer surface, so it does not shrink `non_exclusive_zone`).
+        // never render underneath it (it is a compositor overlay at the
+        // *bottom*, not a layer surface, so it does not shrink
+        // `non_exclusive_zone`). Only the usable height changes; do not shift
+        // the origin down — that would create a blank strip at the top.
         const STATUS_BAR_HEIGHT: i32 = 30;
-        let output_y = output_y + STATUS_BAR_HEIGHT;
         let output_height = output_height.saturating_sub(STATUS_BAR_HEIGHT);
 
         let ws_index = self.active_workspace;

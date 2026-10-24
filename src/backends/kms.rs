@@ -1210,11 +1210,11 @@ pub fn run_kms(
                 }
 
                 InputEvent::PointerMotion { event, .. } => {
-                    eprintln!(
-                        "[input] Pointer rel delta=({:.1},{:.1})",
-                        event.delta_x(),
-                        event.delta_y()
-                    );
+//                    eprintln!(
+//                        "[input] Pointer rel delta=({:.1},{:.1})",
+//                        event.delta_x(),
+//                        event.delta_y()
+//                    );
                     let mut pointer_location = data.state.pointer_location;
                     pointer_location.x += event.delta_x();
                     pointer_location.y += event.delta_y();
@@ -1442,10 +1442,10 @@ pub fn run_kms(
                         primary_output_size_copy.h,
                     ));
                     let pointer_location = event.position_transformed(logical_size);
-                    eprintln!(
-                        "[input] Pointer abs=({:.0},{:.0})",
-                        pointer_location.x, pointer_location.y
-                    );
+//                    eprintln!(
+//                        "[input] Pointer abs=({:.0},{:.0})",
+//                        pointer_location.x, pointer_location.y
+//                    );
                     data.state.pointer_location = pointer_location;
 
                     if let Some(ref grab) = data.state.grab_mode {
@@ -1910,10 +1910,11 @@ pub fn run_kms(
                 last_count = count;
                 last_status = data.state.cursor_status.clone();
                 last_second = second;
-                // Drop the cached title texts of windows that are gone.
-                if title_texts.len() != count {
-                    title_texts.retain(|w, _| data.state.space.elements().any(|e| *e == *w));
-                }
+                // Eagerly drop cached title texts for windows that are gone:
+                // editors whose window count happens to stay constant (e.g. a
+                // fixed-size helper exits just as a tiled clone resizes) would
+                // otherwise keep stale rasters, leaking GPU-backed textures.
+                title_texts.retain(|w, _| data.state.space.elements().any(|e| *e == *w));
             for (_crtc, (output, drm_output)) in drm_outputs.iter_mut() {
                 pointer_element.set_current_delay(&data.state.clock);
                 pointer_element.set_status(data.state.cursor_status.clone());
