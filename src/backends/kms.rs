@@ -54,7 +54,7 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::{Display, protocol::wl_surface::WlSurface},
     },
-    utils::{DeviceFd, Logical, Physical, Point, Scale, SERIAL_COUNTER, Size, Transform},
+    utils::{DeviceFd, IsAlive, Logical, Physical, Point, Scale, SERIAL_COUNTER, Size, Transform},
     wayland::{
         compositor::with_states,
         dmabuf::DmabufFeedbackBuilder,
@@ -1070,12 +1070,67 @@ pub fn run_kms(
                         let is_super_held = data.state.config.workspace_modifier == &modifiers
                             || data.state.config.workspace_move_window_modifier == &modifiers;
 
-                        // ponytail: status bar hit detection (Terminal button at 10, 775, size 90x20)
+                        // Status bar hit detection (Terminal button at bottom-left)
                         let ptr_loc = data.state.pointer_location;
-                        if button == 0x110 && ptr_loc.x >= 10.0 && ptr_loc.x <= 100.0 && ptr_loc.y >= 775.0 && ptr_loc.y <= 795.0 {
+                        let out_h = primary_output_size.h;
+                        let btn_y_min = (out_h - 25) as f64;
+                        let btn_y_max = (out_h - 5) as f64;
+                        if button == 0x110 && ptr_loc.x >= 10.0 && ptr_loc.x <= 100.0 && ptr_loc.y >= btn_y_min && ptr_loc.y <= btn_y_max {
                             eprintln!("[input] Status bar click -> terminal");
                             let _ = std::process::Command::new(&data.state.config.terminal).spawn();
                             return;
+                        }
+
+                        // Check if pointer hit a server-side window titlebar or close button
+                        let mut dec_hit = None;
+                        for window in data.state.space.elements() {
+                            if !window.alive() {
+                                continue;
+                            }
+                            if let Some(toplevel) = window.toplevel() {
+                                if data.state.csd_windows.contains(toplevel.wl_surface()) {
+                                    continue;
+                                }
+                            }
+                            if let Some(loc) = data.state.space.element_location(window) {
+                                let geo = window.geometry();
+                                let w = geo.size.w.max(60);
+                                let max_tb_x = (primary_output_size.w - w).max(0);
+                                let max_tb_y = (primary_output_size.h - 30).max(0);
+                                let tb_x = loc.x.clamp(0, max_tb_x);
+                                let tb_y = (loc.y - 30).clamp(0, max_tb_y);
+                                let w = w.min((primary_output_size.w - tb_x).max(1));
+                                let btn_w = 30;
+                                let btn_x = tb_x + w - btn_w;
+
+                                let px = data.state.pointer_location.x as i32;
+                                let py = data.state.pointer_location.y as i32;
+                                if py >= tb_y && py < tb_y + 30 && px >= tb_x && px < tb_x + w {
+                                    let is_close = px >= btn_x && px < btn_x + btn_w;
+                                    dec_hit = Some((window.clone(), loc, is_close));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some((window, loc, is_close)) = dec_hit {
+                            if button == 0x110 {
+                                if is_close {
+                                    if let Some(toplevel) = window.toplevel() {
+                                        toplevel.send_close();
+                                    }
+                                } else {
+                                    data.state.activate_window(&window);
+                                    let was_tiled = data.state.workspaces.is_window_tiled(&window);
+                                    data.state.grab_mode = Some(crate::state::GrabMode::Move {
+                                        window,
+                                        initial_window_location: loc,
+                                        initial_pointer_location: data.state.pointer_location,
+                                        was_tiled,
+                                    });
+                                }
+                                return;
+                            }
                         }
 
                         let layer_under = data.state.space.outputs().next().and_then(|output| {
@@ -1162,11 +1217,17 @@ pub fn run_kms(
                         if let Some(grab) = data.state.grab_mode.take() {
                             if let crate::state::GrabMode::Move { window, was_tiled, .. } = grab {
                                 if was_tiled {
-                                    data.state.workspaces.toggle_float(
-                                        data.state.workspaces.active(),
-                                        &window,
-                                        &mut data.state.space,
-                                    );
+                                    // Snap back to tiled layout on drag release
+                                    data.state.workspaces.refresh_geometry(&mut data.state.space);
+                                    data.state.render_requested = true;
+                                } else {
+                                    if let Some(loc) = data.state.space.element_location(&window) {
+                                        data.state.workspaces.record_floating_pos(
+                                            data.state.workspaces.active(),
+                                            &window,
+                                            (loc.x, loc.y),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1258,9 +1319,9 @@ pub fn run_kms(
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
                                 let geo = window.geometry().size;
                                 let nx = (initial_window_location.x + delta_x)
-                                    .clamp(0, primary_output_size_copy.w.saturating_sub(geo.w));
+                                    .clamp(0, primary_output_size_copy.w.saturating_sub(geo.w).max(0));
                                 let ny = (initial_window_location.y + delta_y)
-                                    .clamp(0, primary_output_size_copy.h.saturating_sub(geo.h));
+                                    .clamp(30, (primary_output_size_copy.h - 30).saturating_sub(geo.h).max(30));
                                 data.state.space.map_element(window.clone(), (nx, ny), false);
                             }
                             crate::state::GrabMode::Resize {
@@ -1474,9 +1535,9 @@ pub fn run_kms(
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
                                 let geo = window.geometry().size;
                                 let nx = (initial_window_location.x + delta_x)
-                                    .clamp(0, primary_output_size_copy.w.saturating_sub(geo.w));
+                                    .clamp(0, primary_output_size_copy.w.saturating_sub(geo.w).max(0));
                                 let ny = (initial_window_location.y + delta_y)
-                                    .clamp(0, primary_output_size_copy.h.saturating_sub(geo.h));
+                                    .clamp(30, (primary_output_size_copy.h - 30).saturating_sub(geo.h).max(30));
                                 data.state.space.map_element(window.clone(), (nx, ny), false);
                             }
                             crate::state::GrabMode::Resize {
@@ -1872,9 +1933,10 @@ pub fn run_kms(
             // window would keep the whole screen reserved and every other
             // window would stay unmapped — a blank screen. Re-running
             // refresh_geometry drops the dead window and re-maps the rest.
-            if data.state.workspaces.has_dead_special_window() {
+            if data.state.workspaces.has_dead_window() {
                 data.state.workspaces.refresh_geometry(&mut data.state.space);
                 data.state.render_requested = true;
+                data.state.clear_title_cache = true;
             }
 
             // Advance the window animations (a window moving or resizing to
@@ -1925,10 +1987,12 @@ pub fn run_kms(
                 last_status = data.state.cursor_status.clone();
                 last_second = second;
                 // Eagerly drop cached title texts for windows that are gone:
-                // editors whose window count happens to stay constant (e.g. a
-                // fixed-size helper exits just as a tiled clone resizes) would
-                // otherwise keep stale rasters, leaking GPU-backed textures.
-                title_texts.retain(|w, _| data.state.space.elements().any(|e| *e == *w));
+                if data.state.clear_title_cache {
+                    data.state.clear_title_cache = false;
+                    title_texts.clear();
+                } else {
+                    title_texts.retain(|w, _| w.alive() && data.state.space.elements().any(|e| *e == *w));
+                }
             for (_crtc, (output, drm_output)) in drm_outputs.iter_mut() {
                 pointer_element.set_current_delay(&data.state.clock);
                 pointer_element.set_status(data.state.cursor_status.clone());
@@ -1947,14 +2011,16 @@ pub fn run_kms(
                     1.0,
                 ));
 
+                let output_mode_size = output.current_mode().map(|m| m.size).unwrap_or(primary_output_size);
+                let output_logical: Size<i32, Logical> = output_mode_size.to_f64().to_logical(scale).to_i32_round();
+
                 // ponytail: chrome BEFORE space/wallpaper, text before its
                 // background — smithay takes elements front-to-back: later
                 // elements are occluded by earlier opaque ones, so the bar
                 // (previously pushed last) sat behind the wallpaper.
                 {
-                    let output_size: Size<i32, Logical> = (primary_output_size.w, primary_output_size.h).into();
                     // Terminal button: a small drawn icon (no text label).
-                    for elem in crate::element::create_terminal_button_elements(&mut renderer, output_size) {
+                    for elem in crate::element::create_terminal_button_elements(&mut renderer, output_logical) {
                         elements.push(elem);
                     }
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -1967,44 +2033,22 @@ pub fn run_kms(
                     if clock.time != time_str {
                         *clock = crate::element::ClockText::build(&time_str, Some(clock));
                     }
-                    if let Some(clock_element) = crate::element::create_clock_element_from_text(&mut renderer, clock, output_size) {
+                    if let Some(clock_element) = crate::element::create_clock_element_from_text(&mut renderer, clock, output_logical) {
                         elements.push(MyRenderElement::from(clock_element));
                     }
-                    elements.push(MyRenderElement::from(crate::element::create_statusbar_element(&renderer, output_size)));
+                    elements.push(MyRenderElement::from(crate::element::create_statusbar_element(&renderer, output_logical)));
                 }
 
-                // 3. Space windows and Layer-shell surfaces (Overlay, Top, Windows, Bottom, Background)
-                let space_res = smithay::desktop::space::space_render_elements(
-                    &mut renderer,
-                    [&data.state.space],
-                    output,
-                    1.0,
-                );
-                let mut space_count = 0;
-                match space_res {
-                    Ok(space_elements) => {
-                        for elem in space_elements {
-                            match elem {
-                                smithay::desktop::space::SpaceRenderElements::Element(elem) => {
-                                    elements.push(MyRenderElement::from(elem));
-                                    space_count += 1;
-                                }
-                                smithay::desktop::space::SpaceRenderElements::Surface(surf) => {
-                                    elements.push(MyRenderElement::from(surf));
-                                    space_count += 1;
-                                }
-                                _ => {}
-                            }
+                // 3. Server-side window decorations (titlebar + close button) drawn on top of windows
+                for window in data.state.space.elements() {
+                    if !window.alive() {
+                        continue;
+                    }
+                    if let Some(toplevel) = window.toplevel() {
+                        if data.state.csd_windows.contains(toplevel.wl_surface()) {
+                            continue;
                         }
                     }
-                    Err(ref e) => {
-                        eprintln!("[kms] space_render_elements error: {:?}", e);
-                    }
-                }
-
-                // 3b. Server-side window decorations (titlebar + close button) drawn on top
-                let output_logical: Size<i32, Logical> = (primary_output_size.w, primary_output_size.h).into();
-                for window in data.state.space.elements() {
                     if let Some(loc) = data.state.space.element_location(window) {
                         let geo = window.geometry();
                         let title = window
@@ -2020,12 +2064,12 @@ pub fn run_kms(
                         })
                         .unwrap_or_else(|| String::new());
                         let w = geo.size.w.max(60);
-                        // Titlebar sits above the window surface (offset up by 30px).
-                        // Clamp to screen bounds so decorations never go off-edge.
-                        let mut tb_x = loc.x.clamp(0, output_logical.w.saturating_sub(w));
-                        let mut tb_y = (loc.y - 30).clamp(0, output_logical.h.saturating_sub(30));
+                        let max_tb_x = (output_logical.w - w).max(0);
+                        let max_tb_y = (output_logical.h - 30).max(0);
+                        let tb_x = loc.x.clamp(0, max_tb_x);
+                        let tb_y = (loc.y - 30).clamp(0, max_tb_y);
                         // Keep titlebar within horizontal screen bounds.
-                        let w = w.min(output_logical.w - tb_x);
+                        let w = w.min((output_logical.w - tb_x).max(1));
                         // The title text is rasterised once and reused: it
                         // hardly ever changes, and rasterising it for every
                         // window on every frame was one of the biggest
@@ -2044,19 +2088,43 @@ pub fn run_kms(
                             entry,
                         ) {
                             elements.push(dec);
-                            space_count += 1;
                         }
+                    }
+                }
+
+                // 3b. Space windows and Layer-shell surfaces (Overlay, Top, Windows, Bottom, Background)
+                let space_res = smithay::desktop::space::space_render_elements(
+                    &mut renderer,
+                    [&data.state.space],
+                    output,
+                    1.0,
+                );
+                match space_res {
+                    Ok(space_elements) => {
+                        for elem in space_elements {
+                            match elem {
+                                smithay::desktop::space::SpaceRenderElements::Element(elem) => {
+                                    elements.push(MyRenderElement::from(elem));
+                                }
+                                smithay::desktop::space::SpaceRenderElements::Surface(surf) => {
+                                    elements.push(MyRenderElement::from(surf));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(ref e) => {
+                        eprintln!("[kms] space_render_elements error: {:?}", e);
                     }
                 }
 
                 // 4. Background wallpaper (bottom-most: smithay takes elements
                 // front-to-back, so it must be pushed *after* every window).
                 if let Some((ref buffer, img_size)) = wallpaper_buffer {
-                    let output_size: Size<i32, Logical> = (primary_output_size.w, primary_output_size.h).into();
                     elements.push(MyRenderElement::from(crate::element::create_wallpaper_element(
                         buffer,
                         img_size,
-                        output_size,
+                        output_logical,
                     )));
                 }
 

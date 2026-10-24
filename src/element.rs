@@ -738,7 +738,7 @@ impl TitleText {
         } else {
             RasterText::rasterize(&safe_title, (205, 214, 244), (0, 0, 0, 0))
         };
-        let close_raster = RasterText::rasterize("\u{2715}", (255, 255, 255), (0, 0, 0, 0));
+        let close_raster = RasterText::rasterize("X", (255, 255, 255), (0, 0, 0, 0));
         TitleText {
             title: title.to_string(),
             title_raster,
@@ -765,33 +765,28 @@ pub fn create_titlebar_elements(
     let h = 30;
     let mut elems: Vec<MyRenderElement> = Vec::new();
 
-    // Title bar background (dark catppuccin surface)
-    let buf = SolidColorBuffer::new(
-        Size::from((w as i32, h as i32)),
-        Color32F::new(30.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0),
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &buf,
-        (x, y),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
-
-    // Close button: red square on the right side of the title bar
     let btn_w = 30;
     let btn_x = x + w - btn_w;
-    let btn_buf = SolidColorBuffer::new(
-        Size::from((btn_w as i32, h as i32)),
-        Color32F::new(203.0 / 255.0, 49.0 / 255.0, 49.0 / 255.0, 1.0), // catppuccin red
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &btn_buf,
-        (btn_x, y),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
+
+    // 1. Front-most text/glyphs (smithay is front-to-back):
+    // Window title text (left side, with padding)
+    if let Some(raster) = text.title_raster.as_ref() {
+        if let Some(buf) = raster.upload(renderer) {
+            let tex_size = raster.size;
+            let tx = x + 10;
+            let ty = y + (h - tex_size.h) / 2;
+            elems.push(MyRenderElement::from(
+                TextureRenderElement::from_texture_buffer(
+                    (tx as f64, ty as f64),
+                    &buf,
+                    None,
+                    None,
+                    Some(tex_size),
+                    Kind::Unspecified,
+                ),
+            ));
+        }
+    }
 
     // Close button "X" glyph
     if let Some(raster) = text.close_raster.as_ref() {
@@ -812,24 +807,31 @@ pub fn create_titlebar_elements(
         }
     }
 
-    // Window title text (left side, with padding)
-    if let Some(raster) = text.title_raster.as_ref() {
-        if let Some(buf) = raster.upload(renderer) {
-            let tex_size = raster.size;
-            let tx = x + 10;
-            let ty = y + (h - tex_size.h) / 2;
-            elems.push(MyRenderElement::from(
-                TextureRenderElement::from_texture_buffer(
-                    (tx as f64, ty as f64),
-                    &buf,
-                    None,
-                    None,
-                    Some(tex_size),
-                    Kind::Unspecified,
-                ),
-            ));
-        }
-    }
+    // 2. Close button red square (underneath "X" glyph, but above titlebar background)
+    let btn_buf = SolidColorBuffer::new(
+        Size::from((btn_w as i32, h as i32)),
+        Color32F::new(203.0 / 255.0, 49.0 / 255.0, 49.0 / 255.0, 1.0), // catppuccin red
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &btn_buf,
+        (btn_x, y),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
+
+    // 3. Title bar background (dark catppuccin surface, underneath everything)
+    let buf = SolidColorBuffer::new(
+        Size::from((w as i32, h as i32)),
+        Color32F::new(30.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0),
+    );
+    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
+        &buf,
+        (x, y),
+        (1.0, 1.0),
+        1.0,
+        Kind::Unspecified,
+    )));
 
     elems
 }

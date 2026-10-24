@@ -783,9 +783,19 @@ impl Workspaces {
     /// window would stay unmapped. The render loop polls this and re-runs
     /// `refresh_geometry` to recover.
     pub fn has_dead_special_window(&self) -> bool {
+        self.has_dead_window()
+    }
+
+    pub fn has_dead_window(&self) -> bool {
         let ws = &self.workspaces[self.active_workspace];
-        ws.fullscreen_window.as_ref().is_some_and(|w| !w.alive())
+        ws.windows.iter().any(|w| !w.alive())
+            || ws.floating_windows.iter().any(|w| !w.alive())
+            || ws.fullscreen_window.as_ref().is_some_and(|w| !w.alive())
             || ws.maximized_window.as_ref().is_some_and(|w| !w.alive())
+    }
+
+    pub fn record_floating_pos(&mut self, workspace: usize, window: &Window, loc: (i32, i32)) {
+        record_floating_pos(&mut self.workspaces[workspace].floating_positions, window, loc);
     }
 
     pub fn remove_dead_windows(&mut self) {

@@ -114,6 +114,7 @@ pub struct State {
     // Without this, render-on-demand only sees pointer/window changes and
     // video frames display at the 500ms heartbeat (2fps).
     pub render_requested: bool,
+    pub clear_title_cache: bool,
     /// Turns touchpad taps into button clicks (one tap = left, two = right,
     /// three = middle).
     pub touch_taps: crate::touchpad::TouchTaps,
@@ -159,6 +160,7 @@ impl State {
             grab_mode: None,
             config,
             render_requested: false,
+            clear_title_cache: true,
             touch_taps: crate::touchpad::TouchTaps::default(),
         };
 
@@ -453,6 +455,8 @@ impl XdgShellHandler for State {
             .insert_window(self.workspaces.active(), window.clone(), &mut self.space);
 
         self.activate_window(&window);
+        self.clear_title_cache = true;
+        self.render_requested = true;
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -469,6 +473,8 @@ impl XdgShellHandler for State {
             self.workspaces.remove_window(&window);
         }
         self.workspaces.refresh_geometry(&mut self.space);
+        self.clear_title_cache = true;
+        self.render_requested = true;
 
         if let Some(w) = self.workspaces.get_active_window() {
             self.activate_window(&w);
@@ -591,27 +597,29 @@ delegate_output!(State);
 
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        // Client requests client-side decoration: honor it by NOT drawing
-        // our server-side border. If the client asks for server-side, we draw.
+        // Default to client-side decorations (clients draw their own titlebar/borders)
+        let surface = toplevel.wl_surface().clone();
+        self.csd_windows.insert(surface);
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(Mode::ServerSide);
+            state.decoration_mode = Some(Mode::ClientSide);
         });
         toplevel.send_configure();
     }
-    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
         let surface = toplevel.wl_surface();
-        match mode {
-            Mode::ClientSide => {
-                self.csd_windows.insert(surface.clone());
-            }
-            Mode::ServerSide => {
-                self.csd_windows.remove(surface);
-            }
-            _ => {}
-        }
+        self.csd_windows.insert(surface.clone());
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(Mode::ClientSide);
+        });
+        toplevel.send_configure();
     }
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.csd_windows.remove(toplevel.wl_surface());
+        let surface = toplevel.wl_surface();
+        self.csd_windows.insert(surface.clone());
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(Mode::ClientSide);
+        });
+        toplevel.send_configure();
     }
 }
 

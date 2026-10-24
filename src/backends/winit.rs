@@ -25,7 +25,7 @@ use smithay::{
         wayland_server::{Display, protocol::wl_surface::WlSurface},
         winit::platform::pump_events::PumpStatus,
     },
-    utils::{Logical, Point, Scale, SERIAL_COUNTER, Size, Transform},
+    utils::{IsAlive, Logical, Point, Scale, SERIAL_COUNTER, Size, Transform},
 };
 
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -107,14 +107,8 @@ pub fn run_winit(
 
     let mut data = data::Data { display, state };
 
-    // Host window is 640x360 logical, rendered at 2x scale => 1280x720 effective
-    // resolution for mywima's compositor.
-    let window_size = smithay::reexports::winit::dpi::LogicalSize::new(640.0, 360.0);
-    let scale: f64 = 2.0;
-    let effective_size = smithay::reexports::winit::dpi::LogicalSize::new(
-        window_size.width * scale,
-        window_size.height * scale,
-    );
+    let window_size = smithay::reexports::winit::dpi::LogicalSize::new(960.0, 540.0);
+    let scale: f64 = 1.0;
 
     // Use winit with OpenGL ES 2.0 renderer and VSync enabled
     let (mut backend, mut winit) = winit::init_from_attributes_with_gl_attr::<GlesRenderer>(
@@ -122,7 +116,7 @@ pub fn run_winit(
             .with_inner_size(window_size)
             .with_title("mywima")
             .with_visible(true)
-            .with_resizable(false),
+            .with_resizable(true),
         smithay::backend::egl::context::GlAttributes {
             version: (3, 0),
             profile: None,
@@ -135,12 +129,11 @@ pub fn run_winit(
     // Compile shaders that the renderer uses to draw borders around windows.
     compile_shaders(backend.renderer());
 
-    // Get size of winit window (host window, 640x360).
+    // Get size of winit window (host window).
     let host_size = backend.window_size();
-    // Effective compositor resolution is host size * scale (1280x720).
-    let size = smithay::utils::Size::from((effective_size.width as i32, effective_size.height as i32));
+    let size = host_size;
     println!(
-        "Winit window created with host size {:?}, scale {}x, effective size {:?}",
+        "Winit window created with host size {:?}, scale {}x, size {:?}",
         host_size, scale, size
     );
 
@@ -178,9 +171,14 @@ pub fn run_winit(
         std::env::set_var("WAYLAND_DISPLAY", &socket_name);
     }
 
-    // Execute autostart commands
+    // Execute autostart commands (or fallback to spawning the configured terminal)
     let home = std::env::var("HOME").unwrap_or_default();
-    for cmd_str in &data.state.config.autostart {
+    let autostart_cmds: Vec<String> = if data.state.config.autostart.is_empty() {
+        vec![data.state.config.terminal.clone()]
+    } else {
+        data.state.config.autostart.clone()
+    };
+    for cmd_str in &autostart_cmds {
         let expanded_cmd = if cmd_str.contains('~') {
             cmd_str.replace('~', &home)
         } else {
@@ -191,6 +189,9 @@ pub fn run_winit(
             let mut cmd = std::process::Command::new(bin);
             for arg in parts {
                 cmd.arg(arg);
+            }
+            if bin == "kitty" {
+                cmd.arg("--single-instance=false");
             }
             cmd.env("WAYLAND_DISPLAY", &socket_name);
             cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
@@ -217,6 +218,7 @@ pub fn run_winit(
 
     // Clock text rasterised once per second, cached across frames.
     let mut clock_text: Option<crate::element::ClockText> = None;
+    let mut title_texts = std::collections::HashMap::<smithay::desktop::Window, crate::element::TitleText>::new();
 
     backend.window().request_redraw();
 
@@ -232,20 +234,22 @@ pub fn run_winit(
         // 1. Process events from winit event loop
         let status = winit.dispatch_new_events(|event| {
             match event {
-                WinitEvent::Resized { size, .. } => {
-                let mode = Mode {
-                    size,
-                    refresh: 60_000,
-                };
-                output.change_current_state(
-                    Some(mode),
-                    Some(Transform::Flipped180),
-                    None,
-                    None,
-                );
-                data.state.workspaces.refresh_geometry(&mut data.state.space);
-            }
-            WinitEvent::Input(event) => match event {
+                WinitEvent::Resized { size, scale_factor } => {
+                    let mode = Mode {
+                        size,
+                        refresh: 60_000,
+                    };
+                    output.change_current_state(
+                        Some(mode),
+                        Some(Transform::Flipped180),
+                        Some(smithay::output::Scale::Fractional(scale_factor)),
+                        None,
+                    );
+                    data.state.space.map_output(&output, (0, 0));
+                    data.state.workspaces.refresh_geometry(&mut data.state.space);
+                    data.state.render_requested = true;
+                }
+                WinitEvent::Input(event) => match event {
                 InputEvent::Keyboard { event } => {
                     let serial = SERIAL_COUNTER.next_serial();
                     let time = Event::time_msec(&event);
@@ -502,6 +506,85 @@ pub fn run_winit(
                         let is_super_held = data.state.config.workspace_modifier == &modifiers
                             || data.state.config.workspace_move_window_modifier == &modifiers;
 
+                        let ptr_loc = data.state.pointer_location;
+                        let cur_scale = output.current_scale().fractional_scale();
+                        let out_h: i32 = output.current_mode().map(|m| m.size).unwrap_or(size).to_f64().to_logical(cur_scale).to_i32_round().h;
+                        let btn_y_min = (out_h - 25) as f64;
+                        let btn_y_max = (out_h - 5) as f64;
+                        if button == 0x110 && ptr_loc.x >= 10.0 && ptr_loc.x <= 100.0 && ptr_loc.y >= btn_y_min && ptr_loc.y <= btn_y_max {
+                            eprintln!("[winit] Status bar click -> terminal");
+                            let mut cmd = std::process::Command::new(&data.state.config.terminal);
+                            if data.state.config.terminal == "kitty" {
+                                cmd.arg("--single-instance=false");
+                            }
+                            cmd.env("WAYLAND_DISPLAY", &socket_name_action);
+                            cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
+                            cmd.env("QT_WAYLAND_SHELL_INTEGRATION", "xdg-shell");
+                            cmd.env("GDK_BACKEND", "wayland,x11");
+                            cmd.env(
+                                "XDG_RUNTIME_DIR",
+                                std::env::var("XDG_RUNTIME_DIR")
+                                    .unwrap_or_else(|_| "/run/user/1000".into()),
+                            );
+                            if let Err(err) = cmd.spawn() {
+                                eprintln!("Failed to spawn terminal: {}", err);
+                            }
+                            return;
+                        }
+
+                        let output_geo = data.state.space.output_geometry(&output).unwrap();
+                        // Check if pointer hit a server-side window titlebar or close button
+                        let mut dec_hit = None;
+                        for window in data.state.space.elements() {
+                            if !window.alive() {
+                                continue;
+                            }
+                            if let Some(toplevel) = window.toplevel() {
+                                if data.state.csd_windows.contains(toplevel.wl_surface()) {
+                                    continue;
+                                }
+                            }
+                            if let Some(loc) = data.state.space.element_location(window) {
+                                let geo = window.geometry();
+                                let w = geo.size.w.max(60);
+                                let max_tb_x = (output_geo.size.w - w).max(0);
+                                let max_tb_y = (output_geo.size.h - 30).max(0);
+                                let tb_x = loc.x.clamp(0, max_tb_x);
+                                let tb_y = (loc.y - 30).clamp(0, max_tb_y);
+                                let w = w.min((output_geo.size.w - tb_x).max(1));
+                                let btn_w = 30;
+                                let btn_x = tb_x + w - btn_w;
+
+                                let px = data.state.pointer_location.x as i32;
+                                let py = data.state.pointer_location.y as i32;
+                                if py >= tb_y && py < tb_y + 30 && px >= tb_x && px < tb_x + w {
+                                    let is_close = px >= btn_x && px < btn_x + btn_w;
+                                    dec_hit = Some((window.clone(), loc, is_close));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some((window, loc, is_close)) = dec_hit {
+                            if button == 0x110 {
+                                if is_close {
+                                    if let Some(toplevel) = window.toplevel() {
+                                        toplevel.send_close();
+                                    }
+                                } else {
+                                    data.state.activate_window(&window);
+                                    let was_tiled = data.state.workspaces.is_window_tiled(&window);
+                                    data.state.grab_mode = Some(crate::state::GrabMode::Move {
+                                        window,
+                                        initial_window_location: loc,
+                                        initial_pointer_location: data.state.pointer_location,
+                                        was_tiled,
+                                    });
+                                }
+                                return;
+                            }
+                        }
+
                         let layer_under = {
                             let map = smithay::desktop::layer_map_for_output(&output);
                             map.layer_under(smithay::wayland::shell::wlr_layer::Layer::Overlay, data.state.pointer_location)
@@ -582,15 +665,19 @@ pub fn run_winit(
                         if let Some(grab) = data.state.grab_mode.take() {
                             if let crate::state::GrabMode::Move { window, was_tiled, .. } = grab {
                                 if was_tiled {
-                                    // Hyprland behavior: dragging a tiled window makes it float.
-                                    data.state.workspaces.toggle_float(
-                                        data.state.workspaces.active(),
-                                        &window,
-                                        &mut data.state.space,
-                                    );
+                                    // Snap back to tiled layout on drag release
+                                    data.state.workspaces.refresh_geometry(&mut data.state.space);
+                                    data.state.render_requested = true;
+                                } else {
+                                    if let Some(loc) = data.state.space.element_location(&window) {
+                                        data.state.workspaces.record_floating_pos(
+                                            data.state.workspaces.active(),
+                                            &window,
+                                            (loc.x, loc.y),
+                                        );
+                                    }
                                 }
                             }
-                            return;
                         }
                     }
 
@@ -621,8 +708,12 @@ pub fn run_winit(
                             } => {
                                 let delta_x = (pointer_location.x - initial_pointer_location.x) as i32;
                                 let delta_y = (pointer_location.y - initial_pointer_location.y) as i32;
-                                let new_loc = *initial_window_location + Point::from((delta_x, delta_y));
-                                data.state.space.map_element(window.clone(), new_loc, false);
+                                let geo = window.geometry().size;
+                                let nx = (initial_window_location.x + delta_x)
+                                    .clamp(0, output_geo.size.w.saturating_sub(geo.w).max(0));
+                                let ny = (initial_window_location.y + delta_y)
+                                    .clamp(0, (output_geo.size.h - 30).saturating_sub(geo.h).max(0));
+                                data.state.space.map_element(window.clone(), (nx, ny), false);
                             }
                             crate::state::GrabMode::Resize {
                                 window,
@@ -843,13 +934,26 @@ pub fn run_winit(
                 1.0,
             ));
 
-            // 2. Chrome: terminal button, status bar.
+            let output_mode_size = output.current_mode().map(|m| m.size).unwrap_or(size);
+            let output_logical = output_mode_size.to_f64().to_logical(scale).to_i32_round();
+
+            // 2. Chrome: terminal button, clock, status bar.
             {
-                let output_size: Size<i32, Logical> = (size.w, size.h).into();
-                for elem in crate::element::create_terminal_button_elements(&mut renderer, output_size) {
+                for elem in crate::element::create_terminal_button_elements(&mut renderer, output_logical) {
                     elements.push(elem);
                 }
-                elements.push(MyRenderElement::from(crate::element::create_statusbar_element(&renderer, output_size)));
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let time_str = format!("{:02}:{:02}:{:02}", (now / 3600) % 24, (now / 60) % 60, now % 60);
+                let clock = clock_text.get_or_insert_with(|| {
+                    crate::element::ClockText::build(&time_str, None)
+                });
+                if clock.time != time_str {
+                    *clock = crate::element::ClockText::build(&time_str, Some(clock));
+                }
+                if let Some(clock_element) = crate::element::create_clock_element_from_text(renderer, clock, output_logical) {
+                    elements.push(MyRenderElement::from(clock_element));
+                }
+                elements.push(MyRenderElement::from(crate::element::create_statusbar_element(renderer, output_logical)));
             }
 
             // 3. Window borders from active workspace (skip CSD clients)
@@ -862,6 +966,62 @@ pub fn run_winit(
                         &data.state.csd_windows,
                     ),
             );
+
+            // Eagerly drop cached title texts for windows that are gone:
+            if data.state.clear_title_cache {
+                data.state.clear_title_cache = false;
+                title_texts.clear();
+            } else {
+                title_texts.retain(|w, _| w.alive() && data.state.space.elements().any(|e| *e == *w));
+            }
+
+            // 4. Server-side window decorations (titlebar + close button) drawn on top of windows
+            for window in data.state.space.elements() {
+                if !window.alive() {
+                    continue;
+                }
+                if let Some(toplevel) = window.toplevel() {
+                    if data.state.csd_windows.contains(toplevel.wl_surface()) {
+                        continue;
+                    }
+                }
+                if let Some(loc) = data.state.space.element_location(window) {
+                    let geo = window.geometry();
+                    let title = window
+                        .toplevel()
+                        .and_then(|t| {
+                            smithay::wayland::compositor::with_states(t.wl_surface(), |states| {
+                                states
+                                    .data_map
+                                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                                    .map(|d| d.lock().unwrap().title.clone())
+                                    .unwrap_or(None)
+                            })
+                        })
+                        .unwrap_or_else(|| String::new());
+                    let w = geo.size.w.max(60);
+                    let max_tb_x = (output_logical.w - w).max(0);
+                    let max_tb_y = (output_logical.h - 30).max(0);
+                    let tb_x = loc.x.clamp(0, max_tb_x);
+                    let tb_y = (loc.y - 30).clamp(0, max_tb_y);
+                    let w = w.min((output_logical.w - tb_x).max(1));
+                    let entry = title_texts
+                        .entry(window.clone())
+                        .or_insert_with(|| crate::element::TitleText::build(&title, None));
+                    if entry.title != title {
+                        *entry = crate::element::TitleText::build(&title, Some(entry));
+                    }
+                    for dec in crate::element::create_titlebar_elements(
+                        renderer,
+                        tb_x,
+                        tb_y,
+                        w,
+                        entry,
+                    ) {
+                        elements.push(dec);
+                    }
+                }
+            }
 
             // 3. Space windows and Layer-shell surfaces (Overlay, Top, Windows, Bottom, Background)
             if let Ok(space_elements) = smithay::desktop::space::space_render_elements(
@@ -885,12 +1045,10 @@ pub fn run_winit(
 
             // 4. Background wallpaper (rendered underneath windows with Aspect Fill / Cover scaling)
             if let Some((ref buffer, img_size)) = wallpaper_buffer {
-                let output_mode_size = output.current_mode().map(|m| m.size).unwrap_or(size);
-                let output_logical_size = output_mode_size.to_f64().to_logical(scale).to_i32_round();
                 elements.push(MyRenderElement::from(element::create_wallpaper_element(
                     buffer,
                     img_size,
-                    output_logical_size,
+                    output_logical,
                 )));
             }
 
