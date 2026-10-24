@@ -492,6 +492,7 @@ impl State {
         let h = if self.win_h > 0 { self.win_h } else { HEIGHT };
         let stride = w * 4;
         let size = (stride * h) as usize;
+        serial_print!("[foot] draw: w={} h={} win_w={} win_h={} pool_size={}\n", w, h, self.win_w, self.win_h, self.pool_size);
 
         // One persistent SHM pool for the whole session, big enough for the
         // largest frame drawn so far.
@@ -528,6 +529,7 @@ impl State {
         }
 
         let pool = self.shm_pool.as_ref().unwrap();
+        serial_print!("[foot] draw: pool ready, mmap start\n");
 
         // mmap the (persistent) pool memory. Same fd every frame → same pages,
         // cheap page-fault hit path after the first frame.
@@ -549,16 +551,20 @@ impl State {
                     return;
                 }
                 self.shm_ptr = Some(p);
+                serial_print!("[foot] draw: mmap ok ptr={:p}\n", p);
                 p
             }
         };
         let pixels = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, (w * h) as usize) };
+        serial_print!("[foot] draw: pixels ready len={}\n", pixels.len());
 
         // background
         for p in pixels.iter_mut() { *p = 0xFF1E1E2E; } // dark blue background
 
         // render terminal cells using baked atlas
         let content = self.term.renderable_content();
+        serial_print!("[foot] draw: content ready num_cols={} num_rows=0\n", content.display_iter.size_hint().0);
+        serial_print!("[foot] draw: cell loop begin\n");
         let cell_w = 13usize;
         let cell_h = 28usize;
         for indexed in content.display_iter {
@@ -602,6 +608,7 @@ impl State {
             }
         }
 
+        serial_print!("[foot] draw: cell loop done, cursor begin\n");
         // cursor
         let cursor = content.cursor;
         let cx = cursor.point.column.0 * cell_w;
@@ -615,9 +622,13 @@ impl State {
             }
         }
 
+        serial_print!("[foot] draw: create buffer begin\n");
         let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, ());
+        serial_print!("[foot] draw: create buffer done\n");
+        serial_print!("[foot] draw: attach begin\n");
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, w, h);
+        serial_print!("[foot] draw: attach done\n");
         // Ask the compositor to tell us when it is done with this frame. The
         // callback is sent after the frame has been rendered, which is the
         // point at which it is safe to touch the SHM mapping again.
@@ -813,10 +824,19 @@ fn main() {
                 }
             }
 
-            if nfds > 1 && pfds[1].revents != 0 {
+            // Don't rely solely on poll() reporting the PTY as readable: on
+            // DragOS the pty master sometimes delivers data without a POLLIN
+            // revent until another keystroke lands, which is why `ls` did not
+            // appear until Enter was pressed again. Just attempt a non-blocking
+            // read every iteration; EAGAIN means there is nothing to do.
+            if nfds > 1 {
                 loop {
                     let r = unsafe { libc::read(pty_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
-                    if r <= 0 { break; }
+                    if r < 0 {
+                        // EAGAIN/ EWOULDBLOCK: no more data right now.
+                        break;
+                    }
+                    if r == 0 { break; }
                     state.processor.advance(&mut state.term, &buf[..r as usize]);
                     serial_print!("[foot] pty read {} bytes: {:?}\n", r, String::from_utf8_lossy(&buf[..r as usize]));
                     pty_dirty = true;
