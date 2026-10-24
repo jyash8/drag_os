@@ -1049,6 +1049,11 @@ impl Workspaces {
         let ws = &self.workspaces[ws_index];
         let floating: Vec<Window> = ws.floating_windows.clone();
         let layout: Vec<(Window, WindowRect)> = ws.layout.clone();
+        // Clamp configure size to target layout size so clients only get a
+        // pair of configures (final, stable) instead of an animated series of
+        // intermediate sizes, which was making clients resize/reallocate on
+        // every animation frame.
+        let target_layout: Vec<(Window, WindowRect)> = ws.target_layout.clone();
         let mut configured: Vec<(Window, (i32, i32))> = ws.configured.clone();
 
         for (window, rect) in layout {
@@ -1059,23 +1064,31 @@ impl Workspaces {
                 // compositor only moves it.
                 continue;
             }
+            // Send the configuration based on the final target size, never the
+            // (possibly half-animating) current size. Otherwise a client sees a
+            // new smaller/bigger size every animation frame.
+            let (target_w, target_h) = target_layout
+                .iter()
+                .find(|(w, _)| *w == window)
+                .map(|(_, r)| (r.w, r.h))
+                .unwrap_or((rect.w, rect.h));
             // Only tell the client about a size it does not know yet.
             let known = configured
                 .iter()
                 .find(|(w, _)| *w == window)
                 .map(|(_, s)| *s);
-            if known == Some((rect.w, rect.h)) {
+            if known == Some((target_w, target_h)) {
                 continue;
             }
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {
-                    state.size = Some((rect.w, rect.h).into());
+                    state.size = Some((target_w, target_h).into());
                 });
                 toplevel.send_configure();
             }
             match configured.iter_mut().find(|(w, _)| *w == window) {
-                Some(entry) => entry.1 = (rect.w, rect.h),
-                None => configured.push((window.clone(), (rect.w, rect.h))),
+                Some(entry) => entry.1 = (target_w, target_h),
+                None => configured.push((window.clone(), (target_w, target_h))),
             }
         }
         self.workspaces[ws_index].configured = configured;

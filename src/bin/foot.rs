@@ -156,6 +156,19 @@ fn spawn_shell() -> Option<OwnedFd> {
 // ---- SHM file creation ----
 fn create_shm_file(size: usize) -> Option<OwnedFd> {
     let mut path = b"/tmp/foot-shm-XXXXXX\0".to_vec();
+    // Prefer memfd_create first, to avoid dependence on writable /tmp.
+    unsafe {
+        let sc_memfd: libc::c_long = 319;
+        let name = b"foot-shm\0";
+        let fd = libc::syscall(sc_memfd, name.as_ptr(), 1i32);
+        if fd >= 0 {
+            let fd = fd as i32;
+            if libc::ftruncate(fd, size as libc::off_t) == 0 {
+                return Some(OwnedFd::from_raw_fd(fd));
+            }
+            libc::close(fd);
+        }
+    }
     let fd = unsafe { libc::mkstemp(path.as_mut_ptr() as *mut _) };
     if fd < 0 { return None; }
     unsafe { libc::unlink(path.as_ptr() as *const _); }
