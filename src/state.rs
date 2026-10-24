@@ -455,6 +455,7 @@ impl XdgShellHandler for State {
         // keyboard focus still pointing at it. Remove it explicitly, then
         // re-map and re-focus whatever is left.
         if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
+            self.space.unmap_elem(&window);
             self.workspaces.remove_window(&window);
         }
         self.workspaces.refresh_geometry(&mut self.space);
