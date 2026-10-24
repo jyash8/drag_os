@@ -475,7 +475,7 @@ impl State {
         // terminal that redraws a few milliseconds early can tear, which is
         // invisible on text; a terminal that does not redraw at all is
         // broken.
-        const FRAME_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+        const FRAME_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8);
         if self.frame_pending {
             let waited = self.frame_requested_at.map(|at| at.elapsed()).unwrap_or_default();
             if waited < FRAME_ACK_TIMEOUT {
