@@ -192,6 +192,7 @@ pub fn run_winit(
             }
             if bin == "kitty" {
                 cmd.arg("--single-instance=false");
+                cmd.arg("-o").arg("allow_remote_control=no");
             }
             cmd.env("WAYLAND_DISPLAY", &socket_name);
             cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
@@ -468,6 +469,7 @@ pub fn run_winit(
                                     }
                                     if bin == "kitty" {
                                         cmd.arg("--single-instance=false");
+                                        cmd.arg("-o").arg("allow_remote_control=no");
                                     }
                                     cmd.env("WAYLAND_DISPLAY", &socket_name_action);
                                     cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
@@ -516,6 +518,7 @@ pub fn run_winit(
                             let mut cmd = std::process::Command::new(&data.state.config.terminal);
                             if data.state.config.terminal == "kitty" {
                                 cmd.arg("--single-instance=false");
+                                cmd.arg("-o").arg("allow_remote_control=no");
                             }
                             cmd.env("WAYLAND_DISPLAY", &socket_name_action);
                             cmd.env("QT_QPA_PLATFORM", "wayland;xcb");

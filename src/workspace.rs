@@ -295,6 +295,27 @@ impl Workspaces {
         None
     }
 
+    pub fn find_window_by_wl_surface(&self, wl_surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> Option<Window> {
+        for ws in &self.workspaces {
+            for w in ws.windows.iter().chain(ws.floating_windows.iter()).chain(ws.minimized_windows.iter()) {
+                if w.toplevel().map(|t| t.wl_surface() == wl_surface).unwrap_or(false) {
+                    return Some(w.clone());
+                }
+            }
+            if let Some(ref fs) = ws.fullscreen_window {
+                if fs.toplevel().map(|t| t.wl_surface() == wl_surface).unwrap_or(false) {
+                    return Some(fs.clone());
+                }
+            }
+            if let Some(ref max) = ws.maximized_window {
+                if max.toplevel().map(|t| t.wl_surface() == wl_surface).unwrap_or(false) {
+                    return Some(max.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn maximize_window(&mut self, window: &Window, space: &mut Space<Window>) {
         let ws = &mut self.workspaces[self.active_workspace];
         if ws.maximized_window.as_ref() == Some(window) {

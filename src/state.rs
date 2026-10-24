@@ -313,7 +313,8 @@ impl CompositorHandler for State {
             .space
             .elements()
             .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
-            .cloned();
+            .cloned()
+            .or_else(|| self.workspaces.find_window_by_wl_surface(surface));
 
         // DEBUG: log commits
         static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -550,18 +551,20 @@ impl XdgShellHandler for State {
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        println!("[window] maximize_request");
-        if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
-            self.workspaces.maximize_window(&window, &mut self.space);
-            self.activate_window(&window);
-        }
+        // Like Hyprland, tell the window it is maximized, but don't change tiling or layout
+        println!("[window] maximize_request (ignoring layout change, acking maximized state)");
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Maximized);
+        });
+        surface.send_configure();
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        println!("[window] unmaximize_request");
-        if let Some(window) = self.workspaces.find_window_by_surface(&surface) {
-            self.workspaces.unmaximize_window(&window, &mut self.space);
-        }
+        println!("[window] unmaximize_request (acking unmaximized state)");
+        surface.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Maximized);
+        });
+        surface.send_configure();
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
