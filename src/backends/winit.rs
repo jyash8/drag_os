@@ -111,8 +111,8 @@ pub fn run_winit(
     let window_size = smithay::reexports::winit::dpi::LogicalSize::new(640.0, 360.0);
     let scale: f64 = 2.0;
     let effective_size = smithay::reexports::winit::dpi::LogicalSize::new(
-        window_size.w * scale,
-        window_size.h * scale,
+        window_size.width * scale,
+        window_size.height * scale,
     );
 
     // Use winit with OpenGL ES 2.0 renderer and VSync enabled
@@ -137,7 +137,7 @@ pub fn run_winit(
     // Get size of winit window (host window, 640x360).
     let host_size = backend.window_size();
     // Effective compositor resolution is host size * scale (1280x720).
-    let size = smithay::utils::Size::from((effective_size.w as i32, effective_size.h as i32));
+    let size = smithay::utils::Size::from((effective_size.width as i32, effective_size.height as i32));
     println!(
         "Winit window created with host size {:?}, scale {}x, effective size {:?}",
         host_size, scale, size
@@ -161,7 +161,7 @@ pub fn run_winit(
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        Some(scale),
+        Some(smithay::output::Scale::Fractional(scale)),
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
@@ -407,6 +407,15 @@ pub fn run_winit(
                             }
                             Action::ToggleFullscreen => {
                                 data.state.workspaces.toggle_fullscreen(&mut data.state.space);
+                            }
+                            Action::ToggleFloat => {
+                                if let Some(w) = data.state.workspaces.get_active_window() {
+                                    data.state.workspaces.toggle_float(
+                                        data.state.workspaces.active(),
+                                        &w,
+                                        &mut data.state.space,
+                                    );
+                                }
                             }
                             Action::FocusNext => {
                                 if let Some(w) = data.state.workspaces.focus_next() {
