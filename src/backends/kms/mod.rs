@@ -485,6 +485,7 @@ pub fn run_kms(
             cmd.env("QT_WAYLAND_SHELL_INTEGRATION", "xdg-shell");
             cmd.env("GDK_BACKEND", "wayland,x11");
             cmd.env("WAYLAND_DEBUG", "1");
+            cmd.env("MOZ_LOG", "timestamp,nsBrowserApp:5,nsXPCOM:5,Wayland:5,WaylandWidget:5");
             cmd.env(
                 "XDG_RUNTIME_DIR",
                 std::env::var("XDG_RUNTIME_DIR")
