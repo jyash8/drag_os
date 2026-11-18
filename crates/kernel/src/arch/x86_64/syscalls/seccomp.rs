@@ -16,7 +16,6 @@ const BPF_ST: u16 = 0x02;
 const BPF_STX: u16 = 0x03;
 const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
-const BPF_RET: u16 = 0x06;
 const BPF_MISC: u16 = 0x07;
 
 // ld/lld size modifiers
@@ -52,7 +51,6 @@ const BPF_JGE: u16 = 0x30;
 const BPF_JSET: u16 = 0x40;
 
 // ret ops
-const BPF_K: u16 = 0x00;
 const BPF_X: u16 = 0x08;
 
 // misc ops
@@ -60,20 +58,22 @@ const BPF_TAX: u16 = 0x00;
 const BPF_TXA: u16 = 0x80;
 
 // Source class mask
-const BPF_CLASS_MASK: u16 = 0x07;
+pub(crate) const BPF_CLASS_MASK: u16 = 0x07;
+pub(crate) const BPF_RET: u16 = 0x06;
+pub(crate) const BPF_K: u16 = 0x00;
 
 // ────────────────────────────────────────────────────────────────────────────
 // seccomp return values
 // ────────────────────────────────────────────────────────────────────────────
 
-const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
-const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
-const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+pub(crate) const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub(crate) const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+pub(crate) const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+pub(crate) const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+pub(crate) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
-const SECCOMP_RET_ACTION_MASK: u32 = 0xffff_0000;
-const SECCOMP_RET_DATA_MASK: u32 = 0x0000_ffff;
+pub(crate) const SECCOMP_RET_ACTION_MASK: u32 = 0xffff_0000;
+pub(crate) const SECCOMP_RET_DATA_MASK: u32 = 0x0000_ffff;
 
 // struct seccomp_data field offsets (from <linux/seccomp.h>)
 const OFFSET_NR: u32 = 0;
@@ -89,10 +89,10 @@ const OFFSET_ARGS: u32 = 16;
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct SockFilter {
-    pub code: u16,
-    pub jt: u8,
-    pub jf: u8,
-    pub k: u32,
+    pub(crate) code: u16,
+    pub(crate) jt: u8,
+    pub(crate) jf: u8,
+    pub(crate) k: u32,
 }
 
 /// struct sock_fprog from userspace.
@@ -143,7 +143,7 @@ impl SeccompAction {
 
 /// A validated, installed seccomp filter program.
 pub struct SeccompFilter {
-    instructions: Vec<SockFilter>,
+    pub(crate) instructions: Vec<SockFilter>,
 }
 
 impl SeccompFilter {

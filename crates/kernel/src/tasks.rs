@@ -303,7 +303,7 @@ pub struct Process {
     /// `PR_SET_PDEATHSIG` — signal sent when the parent dies.
     pub pdeath_sig: i32,
     /// Installed seccomp filters (empty = no filtering).
-    pub seccomp: Vec<()>,
+    pub seccomp: Vec<alloc::sync::Arc<crate::arch::x86_64::syscalls::seccomp::SeccompFilter>>,
     pub exe_path: String,
     pub threads_count: usize,
     /// Every thread belonging to this process, by tid.

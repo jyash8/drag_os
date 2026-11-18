@@ -1,5 +1,6 @@
 use super::*;
 use alloc::sync::Arc;
+use alloc::vec;
 
 /// `getrandom(buf, buflen, flags)`. `GRND_NONBLOCK`/`GRND_RANDOM` are accepted
 /// but ignored (we never block). Any other flag bits → `EINVAL`.
@@ -264,23 +265,209 @@ pub(super) fn sys_futex(
 }
 
 
-pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
+pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
     const PR_SET_NAME: i32 = 15;
-    if option == PR_SET_NAME {
-        if !validate_user_read_range(arg2, 16) {
-            return super::EFAULT;
+    const PR_SET_SECCOMP: i32 = 22;
+    const PR_GET_SECCOMP: i32 = 23;
+    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const PR_GET_NO_NEW_PRIVS: i32 = 39;
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const PR_CAPBSET_READ: i32 = 23;
+    const PR_CAPBSET_DROP: i32 = 24;
+    const PR_SET_DUMPABLE: i32 = 3;
+
+    match option {
+        PR_SET_NAME => {
+            if !validate_user_read_range(arg2, 16) {
+                return super::EFAULT;
+            }
+            let mut name = [0u8; 16];
+            let mut i = 0;
+            while i < 15 {
+                let b = unsafe { core::ptr::read((arg2 + i as u64) as *const u8) };
+                if b == 0 { break; }
+                name[i] = b;
+                i += 1;
+            }
+            return 0;
         }
-        let mut name = [0u8; 16];
-        let mut i = 0;
-        while i < 15 {
-            let b = unsafe { core::ptr::read((arg2 + i as u64) as *const u8) };
-            if b == 0 { break; }
-            name[i] = b;
-            i += 1;
+        PR_SET_SECCOMP => {
+            if arg2 != 1 {
+                return super::EINVAL;
+            }
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            if arg3 == 0 {
+                return super::EFAULT;
+            }
+            if !validate_user_read_range(arg3, core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFprog>()) {
+                return super::EFAULT;
+            }
+            unsafe {
+                let prog = &*(arg3 as *const crate::arch::x86_64::syscalls::seccomp::SockFprog);
+                let filter = match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog) {
+                    Ok(f) => f,
+                    Err(e) => return e,
+                };
+                let mut p = thread.process.lock();
+                p.seccomp.push(alloc::sync::Arc::new(filter));
+                drop(p);
+                return 0;
+            }
         }
-        return 0;
+        PR_GET_SECCOMP => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let p = thread.process.lock();
+            let n = p.seccomp.len();
+            drop(p);
+            return n as u64;
+        }
+        PR_SET_NO_NEW_PRIVS => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let mut p = thread.process.lock();
+            p.no_new_privs = true;
+            drop(p);
+            return 0;
+        }
+        PR_GET_NO_NEW_PRIVS => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let p = thread.process.lock();
+            let v = if p.no_new_privs { 1 } else { 0 };
+            drop(p);
+            return v as u64;
+        }
+        PR_SET_PDEATHSIG => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let mut p = thread.process.lock();
+            p.pdeath_sig = arg2 as i32;
+            drop(p);
+            return 0;
+        }
+        PR_CAPBSET_READ => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let p = thread.process.lock();
+            let cap_idx = arg2 as u32;
+            let has = p.caps & (1u32 << cap_idx) != 0;
+            drop(p);
+            return if has { 1 } else { 0 };
+        }
+        PR_CAPBSET_DROP => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let cap_idx = arg2 as u32;
+            let mut p = thread.process.lock();
+            p.caps &= !(1u32 << cap_idx);
+            drop(p);
+            return 0;
+        }
+        PR_SET_DUMPABLE => {
+            return 0;
+        }
+        _ => return super::EINVAL,
     }
-    0
+}
+
+pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
+    const SECCOMP_SET_MODE_STRICT: i32 = 0;
+    const SECCOMP_SET_MODE_FILTER: i32 = 1;
+
+    match op {
+        SECCOMP_SET_MODE_STRICT => {
+            // Install default-deny filter (kill on any syscall)
+            // Build a trivial filter: RET KILL_PROCESS
+            let filter = crate::arch::x86_64::syscalls::seccomp::SeccompFilter {
+                instructions: vec![crate::arch::x86_64::syscalls::seccomp::SockFilter {
+                    code: crate::arch::x86_64::syscalls::seccomp::BPF_RET | crate::arch::x86_64::syscalls::seccomp::BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: crate::arch::x86_64::syscalls::seccomp::SECCOMP_RET_KILL_PROCESS,
+                }],
+            };
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let mut p = thread.process.lock();
+            p.seccomp.push(alloc::sync::Arc::new(filter));
+            drop(p);
+            0
+        }
+        SECCOMP_SET_MODE_FILTER => {
+            if flags & 1 != 0 {
+                return super::EINVAL;
+            }
+            if args == 0 {
+                return super::EFAULT;
+            }
+            if !validate_user_read_range(args, core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFprog>()) {
+                return super::EFAULT;
+            }
+            unsafe {
+                let prog = &*(args as *const crate::arch::x86_64::syscalls::seccomp::SockFprog);
+                let filter = match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog) {
+                    Ok(f) => f,
+                    Err(e) => return e,
+                };
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return super::ESRCH,
+                };
+                let mut p = thread.process.lock();
+                p.seccomp.push(alloc::sync::Arc::new(filter));
+                drop(p);
+                0
+            }
+        }
+        _ => super::EINVAL,
+    }
+}
+
+/// `capset(caps, size)` — set the process's capability set.
+/// arg1 = pointer to cap_header (version + pid), arg2 = pointer to cap_data.
+/// We accept and store the effective capability bits.
+pub(super) fn sys_capset(header_ptr: *const u64, data_ptr: usize) -> u64 {
+    if header_ptr.is_null() || data_ptr == 0 {
+        return super::EFAULT;
+    }
+    if !validate_user_read_range(header_ptr as u64, 8) {
+        return super::EFAULT;
+    }
+    unsafe {
+        let _version = *header_ptr; // cap header version, ignored
+    }
+    if !validate_user_read_range(data_ptr as u64, 8) {
+        return super::EFAULT;
+    }
+    unsafe {
+        let effective = *(data_ptr as *const u64) as u32;
+        let thread = match crate::tasks::current_thread() {
+            Some(t) => t,
+            None => return super::ESRCH,
+        };
+        let mut p = thread.process.lock();
+        p.caps = effective;
+        drop(p);
+        0
+    }
 }
 
 pub(super) fn sys_sched_getaffinity(_pid: i32, cpusetsize: usize, mask_ptr: u64) -> u64 {
@@ -408,18 +595,6 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     // meaningfully operate. Return ENOTSUP rather than lying.
     let _ = (fd, nstype);
     ENOTSUP
-}
-
-pub(super) fn sys_seccomp(op: i32, _flags: i32, args: u64) -> u64 {
-    // SECCOMP_SET_MODE_STRICT (0): install a default-deny policy (no-op safe).
-    // SECCOMP_SET_MODE_FILTER (1): accept the filter prog but ignore it.
-    match op {
-        0 | 1 => {
-            let _ = args;
-            0
-        }
-        _ => super::EINVAL,
-    }
 }
 
 pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u64 {

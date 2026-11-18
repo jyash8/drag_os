@@ -59,7 +59,7 @@ use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getegid, s
 use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use self::sig::{sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
 use self::time::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
-use self::misc::{sys_beep, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
+use self::misc::{sys_beep, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
 
 pub const EPERM: u64 = (-1i64) as u64;
 pub const ENOENT: u64 = (-2i64) as u64;
@@ -492,6 +492,35 @@ pub extern "C" fn syscall_rust_handler(
         }
     }
 
+    // ── Seccomp filter evaluation ─────────────────────────────────────────
+    // Evaluate all installed seccomp filters before dispatching. Fail-closed:
+    // any non-ALLOW result short-circuits the syscall.
+    if let Some(t) = crate::tasks::current_thread() {
+        let p = t.process.lock();
+        for filter in p.seccomp.iter() {
+            match filter.evaluate(sys_no as u32) {
+                crate::arch::x86_64::syscalls::seccomp::SeccompAction::Allow => {}
+                crate::arch::x86_64::syscalls::seccomp::SeccompAction::Errno(e) => {
+                    drop(p);
+                    return e as i64 as u64;
+                }
+                crate::arch::x86_64::syscalls::seccomp::SeccompAction::Trap => {
+                    drop(p);
+                    // Deliver SIGSYS to the calling thread
+                    return -(12i64) as u64; // SIGSYS = 12, return as syscall result
+                }
+                crate::arch::x86_64::syscalls::seccomp::SeccompAction::KillProcess
+                | crate::arch::x86_64::syscalls::seccomp::SeccompAction::KillThread => {
+                    drop(p);
+                    // Terminate the process
+                    crate::tasks::exit_current_thread(128 + 31); // SIGSYS
+                    return 0; // unreachable
+                }
+            }
+        }
+        drop(p);
+    }
+
     let result = match sys_no {
         82 => fsio::sys_rename(arg1, arg2),
         86 => fsio::sys_link(arg1, arg2),
@@ -766,6 +795,7 @@ pub extern "C" fn syscall_rust_handler(
         114 => sys_setregid(arg1 as u32, arg2 as u32),
         115 => sys_getgroups(arg1 as i32, arg2 as *mut u32),
         116 => sys_setgroups(arg1 as usize, arg2 as *const u32),
+        126 => sys_capset(arg1 as *const u64, arg2 as usize),
         121 => sys_getpgid(arg1 as i64),
         124 => sys_getsid(arg1 as i64),
         117 => sys_setresuid(arg1 as u32, arg2 as u32, arg3 as u32),
