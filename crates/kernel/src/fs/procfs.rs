@@ -1,0 +1,404 @@
+//! /proc pseudo-filesystem tree.
+//!
+//! Handles /proc/self, /proc/self/fd/N, /proc/self/uid_map, /proc/self/gid_map,
+//! /proc/self/setgroups, and /proc/asound/* entries.
+
+use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::x86_64::syscalls::Stat;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use crate::fs::vfs::{FileNode, VNode};
+
+// ────────────────────────────────────────────────────────────────────────────
+// /proc/self/uid_map and /proc/self/gid_map content
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Format a uid/gid map entry: "inside outside length\n"
+fn map_entry(inside: u32, outside: u32, len: u32) -> String {
+    format!("{} {} {}\n", inside, outside, len)
+}
+
+/// Read the current process's uid map as a string.
+pub fn uid_map_content() -> String {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return String::new(),
+    };
+    let p = thread.process.lock();
+    let userns = &p.namespaces.userns;
+    let map = userns.uid_map.lock();
+    if map.is_empty() {
+        // Identity mapping
+        format!("0 0 4294967295\n")
+    } else {
+        let mut s = String::new();
+        for e in map.iter() {
+            s.push_str(&map_entry(e.inside, e.outside, e.len));
+        }
+        s
+    }
+}
+
+/// Read the current process's gid map as a string.
+pub fn gid_map_content() -> String {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return String::new(),
+    };
+    let p = thread.process.lock();
+    let userns = &p.namespaces.userns;
+    let map = userns.gid_map.lock();
+    if map.is_empty() {
+        format!("0 0 4294967295\n")
+    } else {
+        let mut s = String::new();
+        for e in map.iter() {
+            s.push_str(&map_entry(e.inside, e.outside, e.len));
+        }
+        s
+    }
+}
+
+/// Write a uid/gid map entry: "inside outside length\n"
+/// Returns Ok(()) on success, or an errno.
+pub fn write_id_map(userns: &Arc<crate::fs::ns::UserNamespace>, buf: &[u8], is_gid: bool) -> Result<(), u64> {
+    let s = core::str::from_utf8(buf).map_err(|_| crate::arch::x86_64::syscalls::EINVAL)?;
+    let s = s.trim();
+
+    // Parse "inside outside length"
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 3 {
+        return Err(crate::arch::x86_64::syscalls::EINVAL);
+    }
+
+    let inside: u32 = parts[0].parse().map_err(|_| crate::arch::x86_64::syscalls::EINVAL)?;
+    let outside: u32 = parts[1].parse().map_err(|_| crate::arch::x86_64::syscalls::EINVAL)?;
+    let len: u32 = parts[2].parse().map_err(|_| crate::arch::x86_64::syscalls::EINVAL)?;
+
+    if len == 0 {
+        return Err(crate::arch::x86_64::syscalls::EINVAL);
+    }
+
+    let mut map = if is_gid {
+        userns.gid_map.lock()
+    } else {
+        userns.uid_map.lock()
+    };
+
+    // Only one extent is supported (bwrap writes a single line)
+    if !map.is_empty() {
+        return Err(crate::arch::x86_64::syscalls::EINVAL);
+    }
+
+    map.push(crate::fs::ns::IdExtent { inside, outside, len });
+    Ok(())
+}
+
+/// Write to /proc/self/setgroups: "deny" or "allow"
+pub fn write_setgroups(userns: &Arc<crate::fs::ns::UserNamespace>, buf: &[u8]) -> Result<(), u64> {
+    let s = core::str::from_utf8(buf).map_err(|_| crate::arch::x86_64::syscalls::EINVAL)?;
+    let s = s.trim();
+    if s == "deny" {
+        userns.setgroups_allowed.store(false, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    } else if s == "allow" {
+        userns.setgroups_allowed.store(true, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    } else {
+        Err(crate::arch::x86_64::syscalls::EINVAL)
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Proc file node
+// ────────────────────────────────────────────────────────────────────────────
+
+enum ProcNode {
+    /// A directory of proc entries
+    Dir(Vec<String>),
+    /// /proc/self — symlink to the process's executable
+    SelfExe,
+    /// /proc/self/fd/N — the fd's target vnode
+    SelfFd { fd: usize },
+    /// /proc/self/uid_map
+    UidMap,
+    /// /proc/self/gid_map
+    GidMap,
+    /// /proc/self/setgroups
+    SetGroups,
+    /// /proc/asound/cards
+    AsoundCards,
+    /// /proc/asound/devices
+    AsoundDevices,
+    /// /proc/asound/pcm
+    AsoundPcm,
+    /// /proc/asound/version
+    AsoundVersion,
+}
+
+/// Resolve a cleaned /proc path (without the "proc/" prefix) to a ProcFile.
+pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
+    let parts: Vec<&str> = clean.split('/').filter(|c| !c.is_empty()).collect();
+    if parts.is_empty() {
+        return Some(ProcFile {
+            node: ProcNode::Dir(vec!["self".into(), "asound".into()]),
+        });
+    }
+
+    match parts[0] {
+        "self" => {
+            if parts.len() == 1 {
+                Some(ProcFile { node: ProcNode::SelfExe })
+            } else if parts[1] == "fd" {
+                if parts.len() == 3 {
+                    if let Ok(fd) = parts[2].parse::<usize>() {
+                        Some(ProcFile { node: ProcNode::SelfFd { fd } })
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(ProcFile { node: ProcNode::Dir(vec![]) }) // /proc/self/fd directory
+                }
+            } else if parts[1] == "uid_map" {
+                Some(ProcFile { node: ProcNode::UidMap })
+            } else if parts[1] == "gid_map" {
+                Some(ProcFile { node: ProcNode::GidMap })
+            } else if parts[1] == "setgroups" {
+                Some(ProcFile { node: ProcNode::SetGroups })
+            } else {
+                None
+            }
+        }
+        "asound" => {
+            if parts.len() == 1 {
+                Some(ProcFile { node: ProcNode::Dir(vec!["cards".into(), "devices".into(), "pcm".into(), "version".into()]) })
+            } else if parts[1] == "cards" {
+                Some(ProcFile { node: ProcNode::AsoundCards })
+            } else if parts[1] == "devices" {
+                Some(ProcFile { node: ProcNode::AsoundDevices })
+            } else if parts[1] == "pcm" {
+                Some(ProcFile { node: ProcNode::AsoundPcm })
+            } else if parts[1] == "version" {
+                Some(ProcFile { node: ProcNode::AsoundVersion })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl FileNode for ProcNode {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        let content: String = match self {
+            ProcNode::Dir(_) => String::new(), // directories read as empty in this simple model
+            ProcNode::SelfExe => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Ok(0),
+                };
+                let p = thread.process.lock();
+                format!("/proc/self/exe -> {}\n", p.exe_path)
+            }
+            ProcNode::SelfFd { fd } => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Ok(0),
+                };
+                let p = thread.process.lock();
+                if let Some(Some(slot)) = p.fd_table.get(*fd) {
+                    let vnode = slot.lock().clone_vnode();
+                    // Use a simple identifier instead of Debug
+                    match vnode {
+                        VNode::FsNode { .. } => format!("fsnode\n"),
+                        _ => format!("vnode\n"),
+                    }
+                } else {
+                    return Ok(0);
+                }
+            }
+            ProcNode::UidMap => uid_map_content(),
+            ProcNode::GidMap => gid_map_content(),
+            ProcNode::SetGroups => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Ok(0),
+                };
+                let p = thread.process.lock();
+                if p.namespaces.userns.setgroups_allowed.load(core::sync::atomic::Ordering::Relaxed) {
+                    "allow\n".into()
+                } else {
+                    "deny\n".into()
+                }
+            }
+            ProcNode::AsoundCards => {
+                core::str::from_utf8(b" 0 [AC97          ]: AC97 - Intel 82801AA-ICH\n                      Intel 82801AA-ICH with ALC203 at irq 5\n")
+                    .unwrap_or("")
+                    .to_string()
+            }
+            ProcNode::AsoundDevices => {
+                core::str::from_utf8(b"  0: [0- 0]: digital audio playback\n  1: [0- 0]: digital audio capture\n  3: [0- 0]: timer\n")
+                    .unwrap_or("")
+                    .to_string()
+            }
+            ProcNode::AsoundPcm => {
+                core::str::from_utf8(b"00-00: AC97 HiFi : AC97 HiFi : playback 1 : capture 1\n")
+                    .unwrap_or("")
+                    .to_string()
+            }
+            ProcNode::AsoundVersion => {
+                String::new()
+            }
+        };
+
+        let bytes = content.as_bytes();
+        if offset >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - offset).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[offset..offset + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
+        match self {
+            ProcNode::UidMap => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                let p = thread.process.lock();
+                write_id_map(&p.namespaces.userns, buf, false)?;
+                Ok(buf.len())
+            }
+            ProcNode::GidMap => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                let p = thread.process.lock();
+                write_id_map(&p.namespaces.userns, buf, true)?;
+                Ok(buf.len())
+            }
+            ProcNode::SetGroups => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                let p = thread.process.lock();
+                write_setgroups(&p.namespaces.userns, buf)?;
+                Ok(buf.len())
+            }
+            _ => Err(crate::arch::x86_64::syscalls::EROFS),
+        }
+    }
+
+    fn stat(&self) -> Stat {
+        let mut st = Stat::default();
+        st.st_mode = match self {
+            ProcNode::Dir(_) => 0o40000 | 0o755,
+            ProcNode::SelfExe => 0o120000 | 0o777, // symlink
+            ProcNode::SelfFd { .. } => 0o120000 | 0o777, // symlink
+            ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
+            ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
+        };
+        st
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(self, ProcNode::Dir(_))
+    }
+
+    fn size(&self) -> usize {
+        0
+    }
+
+    fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
+        match self {
+            ProcNode::Dir(entries) => Ok(entries.iter().map(|e| (e.clone(), true)).collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn unlink(&self, _name: &str) -> Result<(), u64> {
+        Err(crate::arch::x86_64::syscalls::EPERM)
+    }
+
+    fn cache_id(&self) -> u64 {
+        0
+    }
+
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+
+    fn create(&self, _name: &str, _is_dir: bool, _mode: u32, _uid: u32, _gid: u32) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+
+    fn truncate(&self, _size: usize) -> Result<(), u64> {
+        Err(0)
+    }
+}
+
+/// Wrapper that adapts a ProcNode into a FileNode for use in VNode::FsNode.
+pub struct ProcFile {
+    pub node: ProcNode,
+}
+
+impl FileNode for ProcFile {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        self.node.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
+        self.node.write_at(offset, buf)
+    }
+
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+
+    fn create(&self, _name: &str, _is_dir: bool, _mode: u32, _uid: u32, _gid: u32) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+
+    fn truncate(&self, _size: usize) -> Result<(), u64> {
+        Err(0)
+    }
+
+    fn stat(&self) -> Stat {
+        self.node.stat()
+    }
+
+    fn chmod(&self, _mode: u32) -> Result<(), u64> {
+        Err(0)
+    }
+
+    fn chown(&self, _uid: u32, _gid: u32) -> Result<(), u64> {
+        Err(0)
+    }
+
+    fn is_dir(&self) -> bool {
+        self.node.is_dir()
+    }
+
+    fn size(&self) -> usize {
+        self.node.size()
+    }
+
+    fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
+        self.node.list_dir()
+    }
+
+    fn unlink(&self, _name: &str) -> Result<(), u64> {
+        Err(0)
+    }
+
+    fn cache_id(&self) -> u64 {
+        0
+    }
+}

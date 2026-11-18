@@ -82,7 +82,11 @@ impl Mount {
                 }
                 None
             }
-            MountRoot::Proc => None, // resolved by legacy arms in fs::mod::lookup
+            MountRoot::Proc => crate::fs::procfs::resolve_proc(&rel)
+                .map(|pf| VNode::FsNode {
+                    node: Arc::new(pf),
+                    cursor: 0,
+                }),
             MountRoot::Dev => None,  // resolved by legacy arms in fs::mod::lookup
         }
     }

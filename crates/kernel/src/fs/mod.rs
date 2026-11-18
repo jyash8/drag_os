@@ -16,6 +16,7 @@ pub mod firmware;
 pub mod mount;
 pub mod ns;
 pub mod perm;
+pub mod procfs;
 pub mod pty;
 pub mod reader;
 pub mod sysfs;
