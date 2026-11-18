@@ -70,6 +70,9 @@ pub const CAP_SETUID: u32 = 1 << 4;
 pub const CAP_SETGID: u32 = 1 << 5;
 /// Load and unload kernel modules (Linux's `CAP_SYS_MODULE`).
 pub const CAP_SYS_MODULE: u32 = 1 << 6;
+/// Perform system administration operations (Linux's `CAP_SYS_ADMIN`).
+/// Gates namespace creation, mounts, chroot, pivot_root, etc.
+pub const CAP_SYS_ADMIN: u32 = 1 << 7;
 
 /// Every capability this kernel knows about.
 pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE
@@ -78,7 +81,8 @@ pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE
     | CAP_CHOWN
     | CAP_SETUID
     | CAP_SETGID
-    | CAP_SYS_MODULE;
+    | CAP_SYS_MODULE
+    | CAP_SYS_ADMIN;
 
 // ── The intent ──────────────────────────────────────────────────────────────
 

@@ -1,5 +1,14 @@
 use super::*;
 
+// Namespace flags (Linux values) — shared between clone and unshare.
+pub(crate) const CLONE_NEWUSER: u64 = 0x1000_0000;
+pub(crate) const CLONE_NEWNS: u64 = 0x0002_0000;
+pub(crate) const CLONE_NEWPID: u64 = 0x2000_0000;
+pub(crate) const CLONE_NEWNET: u64 = 0x4000_0000;
+pub(crate) const CLONE_NEWIPC: u64 = 0x0800_0000;
+pub(crate) const CLONE_NEWUTS: u64 = 0x0400_0000;
+pub(crate) const CLONE_NEWCGROUP: u64 = 0x0020_0000;
+
 pub(super) fn sys_getpid() -> u64 {
     with_current_process(|p| p.pid)
 }
@@ -302,6 +311,54 @@ pub(super) fn sys_clone(
     let parent_fs = parent.fs_base;
     let parent_sigmask = parent.sigmask;
 
+    // ── Namespace transitions (clone(CLONE_NEW*)) ────────────────────────
+    let ns_flags = flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET
+        | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP);
+
+    // CLONE_NEW* with CLONE_THREAD is invalid (namespaces are process-wide).
+    let new_namespaces = if ns_flags != 0 {
+        if (flags & CLONE_THREAD) != 0 {
+            return EINVAL;
+        }
+        let p = parent.process.lock();
+        // CAP_SYS_ADMIN required for every new namespace except NEWUSER.
+        let admin_flags = ns_flags & !CLONE_NEWUSER;
+        if admin_flags != 0 && p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+            return EPERM;
+        }
+        let owner_kuid = p.euid;
+        drop(p);
+
+        let mut ns = parent.process.lock().namespaces.clone();
+        if (ns_flags & CLONE_NEWUSER) != 0 {
+            ns.userns = crate::fs::ns::UserNamespace::new_child(owner_kuid);
+        }
+        if (ns_flags & CLONE_NEWNS) != 0 {
+            ns.mntns = crate::fs::ns::MountNamespace::clone_from(
+                &ns.mntns,
+                Arc::clone(&ns.userns),
+            );
+        }
+        if (ns_flags & CLONE_NEWPID) != 0 {
+            ns.pidns = crate::fs::ns::PidNamespace::new_child(Arc::clone(&ns.pidns));
+        }
+        if (ns_flags & CLONE_NEWUTS) != 0 {
+            ns.utsns = crate::fs::ns::UtsNamespace::new_root();
+        }
+        if (ns_flags & CLONE_NEWIPC) != 0 {
+            ns.ipcns = crate::fs::ns::IpcNamespace::new();
+        }
+        if (ns_flags & CLONE_NEWNET) != 0 {
+            ns.netns = crate::fs::ns::NetNamespace::new_child();
+        }
+        if (ns_flags & CLONE_NEWCGROUP) != 0 {
+            ns.cgroupns = crate::fs::ns::CgroupNamespace::new();
+        }
+        Some(ns)
+    } else {
+        None
+    };
+
     if (flags & CLONE_THREAD) == 0 {
         // Fork / posix_spawn: separate address space and new process
         let new_tid = next_tid();
@@ -330,7 +387,11 @@ pub(super) fn sys_clone(
 
         let child_process_obj = {
             let p = parent.process.lock();
-            p.fork_from(new_pid, child_cr3)
+            let mut child = p.fork_from(new_pid, child_cr3);
+            if let Some(ns) = &new_namespaces {
+                child.namespaces = ns.clone();
+            }
+            child
         };
 
         let child_process = Arc::new(SpinLock::new(child_process_obj));
@@ -356,7 +417,7 @@ pub(super) fn sys_clone(
 
         let mut new_thread = Thread::new(
             new_tid,
-            child_process,
+            child_process.clone(),
             child_stack_ptr,
             child_stack_top,
             child_syscall_stack_top,
@@ -368,6 +429,12 @@ pub(super) fn sys_clone(
 
         if (flags & CLONE_CHILD_CLEARTID) != 0 {
             new_thread.clear_child_tid = Some(ctid_ptr);
+        }
+
+        {
+            let mut cp = child_process.lock();
+            cp.threads_count = cp.threads_count.max(1);
+            cp.threads.insert(new_thread.id, Arc::new(new_thread.clone()));
         }
 
         tasks::SCHEDULER.lock().push_back(new_thread);

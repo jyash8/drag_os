@@ -87,6 +87,7 @@ pub const ENOSYS: u64 = (-38i64) as u64;
 pub const ENOTEMPTY: u64 = (-39i64) as u64;
 pub const ECONNREFUSED: u64 = (-111i64) as u64;
 pub const ENOTSOCK: u64 = (-88i64) as u64;
+pub const ENOTSUP: u64 = (-52i64) as u64;
 pub const EOPNOTSUPP: u64 = (-95i64) as u64;
 pub const EPROTONOSUPPORT: u64 = (-93i64) as u64;
 pub const EADDRINUSE: u64 = (-98i64) as u64;

@@ -1,4 +1,5 @@
 use super::*;
+use alloc::sync::Arc;
 
 /// `getrandom(buf, buflen, flags)`. `GRND_NONBLOCK`/`GRND_RANDOM` are accepted
 /// but ignored (we never block). Any other flag bits → `EINVAL`.
@@ -331,17 +332,82 @@ pub(super) fn sys_munlockall() -> u64 {
 }
 
 pub(super) fn sys_unshare(flags: i32) -> u64 {
-    // Accept isolation flags (CLONE_NEW*) but provide no actual isolation.
-    // Returning 0 tells the caller "unshare succeeded" so sandboxed code
-    // proceeds. Real isolation would require namespace infrastructure.
-    let _ = flags;
+    // Namespace flags (Linux values) — same as proc.rs.
+    const CLONE_NEWUSER: i32 = 0x1000_0000;
+    const CLONE_NEWNS: i32 = 0x0002_0000;
+    const CLONE_NEWPID: i32 = 0x2000_0000;
+    const CLONE_NEWNET: i32 = 0x4000_0000;
+    const CLONE_NEWIPC: i32 = 0x0800_0000;
+    const CLONE_NEWUTS: i32 = 0x0400_0000;
+    const CLONE_NEWCGROUP: i32 = 0x0020_0000;
+
+    let ns_flags = flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET
+        | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP);
+
+    if ns_flags == 0 {
+        // No namespace requested: nothing to do.
+        return 0;
+    }
+
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return crate::arch::x86_64::syscalls::ESRCH,
+    };
+
+    // CAP_SYS_ADMIN required for every new namespace except NEWUSER.
+    let admin_flags = ns_flags & !CLONE_NEWUSER;
+    if admin_flags != 0 {
+        let p = thread.process.lock();
+        if p.namespaces.userns.owner_kuid != p.euid
+            || p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0
+        {
+            return EPERM;
+        }
+        drop(p);
+    }
+
+    let new_ns = {
+        let p = thread.process.lock();
+        let owner_kuid = p.euid;
+        let mut ns = p.namespaces.clone();
+
+        if (ns_flags & CLONE_NEWUSER) != 0 {
+            ns.userns = crate::fs::ns::UserNamespace::new_child(owner_kuid);
+        }
+        if (ns_flags & CLONE_NEWNS) != 0 {
+            ns.mntns = crate::fs::ns::MountNamespace::clone_from(&ns.mntns, Arc::clone(&ns.userns));
+        }
+        if (ns_flags & CLONE_NEWPID) != 0 {
+            ns.pidns = crate::fs::ns::PidNamespace::new_child(Arc::clone(&ns.pidns));
+        }
+        if (ns_flags & CLONE_NEWUTS) != 0 {
+            ns.utsns = crate::fs::ns::UtsNamespace::new_root();
+        }
+        if (ns_flags & CLONE_NEWIPC) != 0 {
+            ns.ipcns = crate::fs::ns::IpcNamespace::new();
+        }
+        if (ns_flags & CLONE_NEWNET) != 0 {
+            ns.netns = crate::fs::ns::NetNamespace::new_child();
+        }
+        if (ns_flags & CLONE_NEWCGROUP) != 0 {
+            ns.cgroupns = crate::fs::ns::CgroupNamespace::new();
+        }
+        ns
+    };
+
+    {
+        let mut p = thread.process.lock();
+        p.namespaces = new_ns;
+    }
+
     0
 }
 
 pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
-    // Accept any fd/nstype pair and report success.
+    // No namespace file descriptors exist in this kernel; setns cannot
+    // meaningfully operate. Return ENOTSUP rather than lying.
     let _ = (fd, nstype);
-    0
+    ENOTSUP
 }
 
 pub(super) fn sys_seccomp(op: i32, _flags: i32, args: u64) -> u64 {
