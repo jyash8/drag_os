@@ -153,7 +153,7 @@ impl SeccompFilter {
     //  instructions, out-of-bounds jumps).
     pub fn install(prog: &SockFprog) -> Result<Self, u64> {
         if prog.len == 0 || prog.len > 4096 {
-            return super::EINVAL;
+            return Err(super::EINVAL);
         }
 
         let filter = unsafe { core::slice::from_raw_parts(prog.filter, prog.len as usize) };
@@ -166,7 +166,7 @@ impl SeccompFilter {
         // The last instruction must be a return (fail-closed if it falls off).
         let last = filter[filter.len() - 1];
         if (last.code & BPF_CLASS_MASK) != BPF_RET {
-            return super::EINVAL;
+            return Err(super::EINVAL);
         }
 
         Ok(Self {
@@ -288,15 +288,15 @@ fn validate_insn(insn: &SockFilter, idx: usize, total: usize) -> Result<(), u64>
             let mode = insn.code & 0xe0;
             let size = insn.code & 0x18;
             if !matches!(mode, BPF_IMM | BPF_ABS | BPF_MEM | BPF_LEN | BPF_MSH) {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
             if !matches!(size, BPF_W | BPF_H | BPF_B) {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
         }
         BPF_ST | BPF_STX => {
             if insn.k >= 16 {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
         }
         BPF_ALU => {
@@ -305,13 +305,13 @@ fn validate_insn(insn: &SockFilter, idx: usize, total: usize) -> Result<(), u64>
                 op,
                 BPF_ADD | BPF_SUB | BPF_MUL | BPF_DIV | BPF_OR | BPF_AND | BPF_XOR | BPF_LSH | BPF_RSH | BPF_NEG
             ) {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
         }
         BPF_JMP => {
             let op = insn.code & 0xf0;
             if !matches!(op, BPF_JA | BPF_JEQ | BPF_JGT | BPF_JGE | BPF_JSET) {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
             // Compute the jump target and verify it's in bounds.
             let target: usize = match op {
@@ -321,27 +321,27 @@ fn validate_insn(insn: &SockFilter, idx: usize, total: usize) -> Result<(), u64>
                     let not_taken = idx.wrapping_add(1).wrapping_add(insn.jf as usize);
                     // Both targets must be valid.
                     if taken >= total || not_taken >= total {
-                        return super::EINVAL;
+                        return Err(super::EINVAL);
                     }
                     taken // just check bounds; either is fine
                 }
             };
             if op == BPF_JA && target >= total {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
         }
         BPF_RET => {
             let src = insn.code & 0x08;
             if !matches!(src, BPF_K | BPF_X) {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
         }
         BPF_MISC => {
             if !matches!(insn.code & 0xf0, BPF_TAX | BPF_TXA) {
-                return super::EINVAL;
+                return Err(super::EINVAL);
             }
         }
-        _ => return super::EINVAL,
+        _ => return Err(super::EINVAL),
     }
     Ok(())
 }

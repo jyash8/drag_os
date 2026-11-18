@@ -1,11 +1,14 @@
 //! In-memory filesystem mounted at /tmp. Backs XDG_RUNTIME_DIR and the
 //! Wayland socket for userspace compositors.
+//!
+//! Supports regular files, directories, symlinks, and device nodes.
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::syscalls::Stat;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::fs::vfs::FileNode;
@@ -40,21 +43,34 @@ fn next_cache_id() -> u64 {
 /// ate ~3.75 MiB of the fixed 256 MiB heap → OOM after ~68 pools.
 const TMPFS_PAGE: usize = 4096;
 
+/// Device node types supported by tmpfs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevKind {
+    Null,
+    Zero,
+    Full,
+    Random,
+    Urandom,
+    Tty,
+}
+
+/// The type of a tmpfs node.
+#[derive(Clone, Debug)]
+enum TmpNodeType {
+    Dir,
+    File,
+    Symlink(String),
+    Device(DevKind),
+}
+
 struct TmpInner {
-    is_dir: bool,
+    node_type: TmpNodeType,
     size: usize,
     pages: BTreeMap<u64, Box<[u8; TMPFS_PAGE]>>,
     children: BTreeMap<String, Arc<TmpFsNode>>,
-    /// Permission bits, as `chmod` sets them. Needed because a program that
-    /// tightens a directory to 0700 and then reads it back must see its own
-    /// change -- zellij does exactly this on its temp dir
-    /// (`atomic_create_dir` → `set_permissions`), and with no storage here the
-    /// call fell through to `FileNode`'s `Err(ENOSYS)` default and killed the
-    /// program at its first statement.
+    /// Permission bits, as `chmod` sets them.
     mode: u32,
-    /// Owner, as `chown` sets them. Same reason: `fs::metadata` reports them,
-    /// and sshd's pty_setowner fatals if the values it just wrote do not read
-    /// back.
+    /// Owner, as `chown` sets them.
     uid: u32,
     gid: u32,
 }
@@ -64,7 +80,7 @@ impl TmpFsNode {
         Self {
             cache_id: next_cache_id(),
             inner: Arc::new(SpinLock::new(TmpInner {
-                is_dir: true,
+                node_type: TmpNodeType::Dir,
                 size: 0,
                 pages: BTreeMap::new(),
                 children: BTreeMap::new(),
@@ -79,7 +95,38 @@ impl TmpFsNode {
         Self {
             cache_id: next_cache_id(),
             inner: Arc::new(SpinLock::new(TmpInner {
-                is_dir: false,
+                node_type: TmpNodeType::File,
+                size: 0,
+                pages: BTreeMap::new(),
+                children: BTreeMap::new(),
+                mode: mode & 0o7777,
+                uid,
+                gid,
+            })),
+        }
+    }
+
+    pub fn new_symlink(uid: u32, gid: u32, mode: u32, target: String) -> Self {
+        let target_len = target.len();
+        Self {
+            cache_id: next_cache_id(),
+            inner: Arc::new(SpinLock::new(TmpInner {
+                node_type: TmpNodeType::Symlink(target),
+                size: target_len,
+                pages: BTreeMap::new(),
+                children: BTreeMap::new(),
+                mode: mode & 0o7777,
+                uid,
+                gid,
+            })),
+        }
+    }
+
+    pub fn new_device(uid: u32, gid: u32, mode: u32, kind: DevKind) -> Self {
+        Self {
+            cache_id: next_cache_id(),
+            inner: Arc::new(SpinLock::new(TmpInner {
+                node_type: TmpNodeType::Device(kind),
                 size: 0,
                 pages: BTreeMap::new(),
                 children: BTreeMap::new(),
@@ -112,7 +159,21 @@ fn root() -> Arc<TmpFsNode> {
 
 /// Resolve a cleaned path (no leading slash) under /tmp.
 /// Returns the node; `create` controls whether missing files/dirs are made.
+/// Symlinks are followed (up to a bounded depth).
 pub fn resolve(clean: &str, create_dirs: bool, create_file: bool) -> Option<Arc<dyn FileNode>> {
+    resolve_with_depth(clean, create_dirs, create_file, 0)
+}
+
+fn resolve_with_depth(
+    clean: &str,
+    create_dirs: bool,
+    create_file: bool,
+    depth: usize,
+) -> Option<Arc<dyn FileNode>> {
+    if depth > 40 {
+        return None; // symlink loop
+    }
+
     let parts: Vec<&str> = clean.split('/').filter(|c| !c.is_empty()).collect();
     if parts.is_empty() {
         return Some(root());
@@ -123,7 +184,33 @@ pub fn resolve(clean: &str, create_dirs: bool, create_file: bool) -> Option<Arc<
         let last = i + 1 == parts.len();
         let next = current.inner.lock().children.get(*part).cloned();
         match next {
-            Some(n) => current = n,
+            Some(n) => {
+                // Follow symlinks (bounded depth)
+                let symlink_target = {
+                    let inner = n.inner.lock();
+                    if let TmpNodeType::Symlink(t) = &inner.node_type {
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(target) = symlink_target {
+                    let rest: String = if last {
+                        String::new()
+                    } else {
+                        let remaining: Vec<&str> = parts[i + 1..].to_vec();
+                        remaining.join("/")
+                    };
+                    let symlink_path = if target.starts_with('/') {
+                        format!("{}/{}", target, rest)
+                    } else {
+                        format!("{}/{}", target, rest)
+                    };
+                    return resolve_with_depth(&symlink_path, create_dirs, create_file, depth + 1)
+                        .map(|n| n as Arc<dyn FileNode>);
+                }
+                current = n;
+            }
             None => {
                 if !create_dirs && !create_file {
                     return None;
@@ -134,83 +221,105 @@ pub fn resolve(clean: &str, create_dirs: bool, create_file: bool) -> Option<Arc<
                     let d = Arc::new(TmpFsNode::new_dir(0, 0, 0o755));
                     current.inner.lock().children.insert(String::from(*part), d.clone());
                     current = d;
-                    continue;
                 } else if last && create_file {
                     let f = Arc::new(TmpFsNode::new_file(0, 0, 0o644));
                     current.inner.lock().children.insert(String::from(*part), f.clone());
-                    return Some(f);
+                    return Some(f as Arc<dyn FileNode>);
                 }
                 return None;
             }
         }
     }
-    Some(current)
+    Some(current as Arc<dyn FileNode>)
 }
 
 impl FileNode for TmpFsNode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
         let inner = self.inner.lock();
-        if inner.is_dir {
-            return Err(0);
-        }
-        if offset >= inner.size {
-            return Ok(0);
-        }
-        let n = (inner.size - offset).min(buf.len());
-        // Holes read as zeros, unless the page was faulted in via demand
-        // paging (mmap) by another process and cached in the DSO cache.  That
-        // path shares physical frames between processes: a client that writes
-        // to a memfd through mmap populates a DSO-cached frame, and a
-        // compositor that reads the same memfd through read() must see those
-        // bytes, not the tmpfs hole.
-        let mut done = 0;
-        while done < n {
-            let pos = offset + done;
-            let page_no = (pos / TMPFS_PAGE) as u64;
-            let page_off = pos % TMPFS_PAGE;
-            let chunk = (TMPFS_PAGE - page_off).min(n - done);
-            if let Some(frame) = dsocache::lookup_and_retain(self.cache_id, page_no) {
-                let frame_va = (frame.0 + HHDM_BASE.0) as *const u8;
-                let page_data = unsafe { core::slice::from_raw_parts(frame_va, TMPFS_PAGE) };
-                buf[done..done + chunk].copy_from_slice(&page_data[page_off..page_off + chunk]);
-                dsocache::release(self.cache_id, page_no);
-            } else if let Some(page) = inner.pages.get(&page_no) {
-                buf[done..done + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
-            } else {
-                buf[done..done + chunk].fill(0);
+        match &inner.node_type {
+            TmpNodeType::Dir => Err(0),
+            TmpNodeType::Device(DevKind::Null) => Ok(0),
+            TmpNodeType::Device(DevKind::Zero) => {
+                buf.fill(0);
+                Ok(buf.len())
             }
-            done += chunk;
+            TmpNodeType::Device(DevKind::Full) => {
+                buf.fill(0xff);
+                Ok(buf.len())
+            }
+            TmpNodeType::Device(DevKind::Random) | TmpNodeType::Device(DevKind::Urandom) => {
+                // Fill with deterministic pseudo-random bytes (not cryptographic)
+                for i in 0..buf.len() {
+                    buf[i] = ((offset + i) * 1103515245 + 12345) as u8;
+                }
+                Ok(buf.len())
+            }
+            TmpNodeType::Device(DevKind::Tty) => Ok(0),
+            TmpNodeType::Symlink(_) => Err(0), // symlinks resolved at lookup
+            TmpNodeType::File => {
+                if offset >= inner.size {
+                    return Ok(0);
+                }
+                let n = (inner.size - offset).min(buf.len());
+                let mut done = 0;
+                while done < n {
+                    let pos = offset + done;
+                    let page_no = (pos / TMPFS_PAGE) as u64;
+                    let page_off = pos % TMPFS_PAGE;
+                    let chunk = (TMPFS_PAGE - page_off).min(n - done);
+                    if let Some(frame) = dsocache::lookup_and_retain(self.cache_id, page_no) {
+                        let frame_va = (frame.0 + HHDM_BASE.0) as *const u8;
+                        let page_data = unsafe { core::slice::from_raw_parts(frame_va, TMPFS_PAGE) };
+                        buf[done..done + chunk].copy_from_slice(&page_data[page_off..page_off + chunk]);
+                        dsocache::release(self.cache_id, page_no);
+                    } else if let Some(page) = inner.pages.get(&page_no) {
+                        buf[done..done + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
+                    } else {
+                        buf[done..done + chunk].fill(0);
+                    }
+                    done += chunk;
+                }
+                Ok(n)
+            }
         }
-        Ok(n)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
         let mut inner = self.inner.lock();
-        if inner.is_dir {
-            return Err(0);
+        match &mut inner.node_type {
+            TmpNodeType::Dir => Err(0),
+            TmpNodeType::Device(DevKind::Null) | TmpNodeType::Device(DevKind::Full) => {
+                Ok(buf.len()) // /dev/null: swallow writes
+            }
+            TmpNodeType::Device(DevKind::Zero)
+            | TmpNodeType::Device(DevKind::Random)
+            | TmpNodeType::Device(DevKind::Urandom)
+            | TmpNodeType::Device(DevKind::Tty) => Ok(buf.len()),
+            TmpNodeType::Symlink(_) => Err(0),
+            TmpNodeType::File => {
+                let end = offset.saturating_add(buf.len());
+                if end > inner.size {
+                    inner.size = end;
+                }
+                let mut done = 0;
+                while done < buf.len() {
+                    let pos = offset + done;
+                    let page_no = (pos / TMPFS_PAGE) as u64;
+                    let page_off = pos % TMPFS_PAGE;
+                    let chunk = (TMPFS_PAGE - page_off).min(buf.len() - done);
+                    let page = inner.pages.entry(page_no).or_insert_with(|| {
+                        alloc::vec![0u8; TMPFS_PAGE]
+                            .into_boxed_slice()
+                            .try_into()
+                            .map_err(|_| ())
+                            .unwrap()
+                    });
+                    page[page_off..page_off + chunk].copy_from_slice(&buf[done..done + chunk]);
+                    done += chunk;
+                }
+                Ok(buf.len())
+            }
         }
-        let end = offset.saturating_add(buf.len());
-        if end > inner.size {
-            inner.size = end;
-        }
-        let mut done = 0;
-        while done < buf.len() {
-            let pos = offset + done;
-            let page_no = (pos / TMPFS_PAGE) as u64;
-            let page_off = pos % TMPFS_PAGE;
-            let chunk = (TMPFS_PAGE - page_off).min(buf.len() - done);
-            let page = inner.pages.entry(page_no).or_insert_with(|| {
-                // Heap-allocated zeros (no 4 KiB stack temp).
-                alloc::vec![0u8; TMPFS_PAGE]
-                    .into_boxed_slice()
-                    .try_into()
-                    .map_err(|_| ())
-                    .unwrap()
-            });
-            page[page_off..page_off + chunk].copy_from_slice(&buf[done..done + chunk]);
-            done += chunk;
-        }
-        Ok(buf.len())
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn FileNode>, u64> {
@@ -226,13 +335,20 @@ impl FileNode for TmpFsNode {
             }
             return Err(0);
         }
-        let node = Arc::new(if is_dir { TmpFsNode::new_dir(uid, gid, mode) } else { TmpFsNode::new_file(uid, gid, mode) });
+        let node = Arc::new(if is_dir {
+            TmpFsNode::new_dir(uid, gid, mode)
+        } else {
+            TmpFsNode::new_file(uid, gid, mode)
+        });
         inner.children.insert(String::from(name), node.clone());
         Ok(node)
     }
 
     fn truncate(&self, size: usize) -> Result<(), u64> {
         let mut inner = self.inner.lock();
+        if matches!(inner.node_type, TmpNodeType::Dir) {
+            return Err(0);
+        }
         if size < inner.size {
             // Drop fully-truncated pages; zero the tail of a straddled page
             // so bytes past EOF read back as zero after a later extend.
@@ -251,15 +367,11 @@ impl FileNode for TmpFsNode {
     fn stat(&self) -> Stat {
         let inner = self.inner.lock();
         let mut st = Stat::default();
-        // The file-type bits are fixed by what this node is; the permission bits
-        // come from `chmod`, so a program that writes a mode and reads it back
-        // sees its own value. Reporting a hardcoded 0777/0666 made every
-        // `chmod` silently ineffective and, worse, meant a mode a program
-        // believed it had tightened did not hold.
-        st.st_mode = if inner.is_dir {
-            0o40000 | (inner.mode & 0o7777)
-        } else {
-            0o100000 | (inner.mode & 0o7777)
+        st.st_mode = match &inner.node_type {
+            TmpNodeType::Dir => 0o40000 | (inner.mode & 0o7777),
+            TmpNodeType::File => 0o100000 | (inner.mode & 0o7777),
+            TmpNodeType::Symlink(_) => 0o120000 | (inner.mode & 0o7777),
+            TmpNodeType::Device(_) => 0o100000 | (inner.mode & 0o7777),
         };
         st.st_uid = inner.uid;
         st.st_gid = inner.gid;
@@ -269,15 +381,12 @@ impl FileNode for TmpFsNode {
 
     fn chmod(&self, mode: u32) -> Result<(), u64> {
         let mut inner = self.inner.lock();
-        // Linux keeps the file-type bits and replaces only the permission bits.
         inner.mode = mode & 0o7777;
         Ok(())
     }
 
     fn chown(&self, uid: u32, gid: u32) -> Result<(), u64> {
         let mut inner = self.inner.lock();
-        // (u32::MAX, u32::MAX) is the "change nothing" sentinel that Linux uses
-        // for each field independently.
         if uid != u32::MAX {
             inner.uid = uid;
         }
@@ -288,7 +397,7 @@ impl FileNode for TmpFsNode {
     }
 
     fn is_dir(&self) -> bool {
-        self.inner.lock().is_dir
+        matches!(self.inner.lock().node_type, TmpNodeType::Dir)
     }
 
     fn size(&self) -> usize {
@@ -317,4 +426,13 @@ impl FileNode for TmpFsNode {
     fn cache_id(&self) -> u64 {
         self.cache_id
     }
+}
+
+// Expose constructors for external use (e.g. mount --dev /dev)
+pub fn new_symlink_node(uid: u32, gid: u32, mode: u32, target: &str) -> Arc<dyn FileNode> {
+    Arc::new(TmpFsNode::new_symlink(uid, gid, mode, target.to_string()))
+}
+
+pub fn new_device_node(uid: u32, gid: u32, mode: u32, kind: DevKind) -> Arc<dyn FileNode> {
+    Arc::new(TmpFsNode::new_device(uid, gid, mode, kind))
 }
