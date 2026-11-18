@@ -1214,3 +1214,31 @@ pub(super) fn sys_sync_file_range(fd: i32, _offset: u64, _nbytes: u64, _flags: u
     let _ = fd;
     super::ENOSYS
 }
+
+/// `capget(cap_header, cap_data)` — get the capabilities of a thread.
+/// bwrap calls this before dropping caps. Return success with current caps.
+pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
+    if header_ptr.is_null() || data_ptr.is_null() {
+        return super::EFAULT;
+    }
+    if !validate_user_read_range(header_ptr as u64, 8) {
+        return super::EFAULT;
+    }
+    if !validate_user_write_range(data_ptr as u64, 24) {
+        return super::EFAULT;
+    }
+    unsafe {
+        // data[0] = effective, data[1] = permitted, data[2] = inheritable
+        let thread = match crate::tasks::current_thread() {
+            Some(t) => t,
+            None => return super::ESRCH,
+        };
+        let p = thread.process.lock();
+        let caps = p.caps as u64;
+        core::ptr::write_volatile(data_ptr, caps);       // effective
+        core::ptr::write_volatile(data_ptr.add(1), caps); // permitted
+        core::ptr::write_volatile(data_ptr.add(2), caps); // inheritable
+        drop(p);
+        0
+    }
+}

@@ -59,7 +59,7 @@ use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getegid, s
 use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
 use self::sig::{sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
 use self::time::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
-use self::misc::{sys_beep, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
+use self::misc::{sys_beep, sys_capget, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
 
 pub const EPERM: u64 = (-1i64) as u64;
 pub const ENOENT: u64 = (-2i64) as u64;
@@ -786,6 +786,7 @@ pub extern "C" fn syscall_rust_handler(
         // shell asking "who owns the terminal" got ENOSYS.
         172 => misc::sys_seccomp(arg1 as i32, arg2 as i32, arg3),
         175 => module::sys_init_module(arg1, arg2 as usize, arg3),
+        178 => misc::sys_capget(arg1 as *const u64, arg2 as *mut u64),
         313 => module::sys_finit_module(arg1 as i32, arg2, arg3 as i32),
         173 => sys_getpgrp(),
         110 => sys_getppid(),

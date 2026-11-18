@@ -505,7 +505,10 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
                 alloc::vec![0u8; 16384],
             );
             let udp = UdpSocket::new(rx, tx);
-            let thread = crate::tasks::current_thread().ok_or(super::ESRCH)?;
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
             let p = thread.process.lock();
             let netns = Arc::clone(&p.namespaces.netns);
             drop(p);
@@ -536,7 +539,10 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
         let tx = SocketBuffer::new(alloc::vec![0u8; 16384]);
         let mut tcp = TcpSocket::new(rx, tx);
         tcp.set_nagle_enabled(false);
-        let thread = crate::tasks::current_thread().ok_or(super::ESRCH)?;
+        let thread = match crate::tasks::current_thread() {
+            Some(t) => t,
+            None => return super::ESRCH,
+        };
         let p = thread.process.lock();
         let netns = Arc::clone(&p.namespaces.netns);
         drop(p);
@@ -913,6 +919,10 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     bound_port: Some(port),
                     is_listener: false,
                     backlog: 0,
+                    netns: match crate::tasks::current_thread() {
+                        Some(t) => Arc::clone(&t.process.lock().namespaces.netns),
+                        None => return super::ESRCH,
+                    },
                 };
                 match super::epoll::alloc_fd_for_vnode(
                     VNode::InetSocket(Arc::new(SpinLock::new(client_inner))),
