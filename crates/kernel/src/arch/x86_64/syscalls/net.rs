@@ -140,14 +140,14 @@ pub struct InetInner {
     pub bound_port: Option<u16>,
     pub is_listener: bool,
     pub backlog: usize,
+    pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
 impl Drop for InetInner {
     fn drop(&mut self) {
-        // Remove socket from set; ignore if already removed or not init.
-        if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
+        // Remove socket from its namespace's set; ignore if already removed or not init.
+        if let Some(mut guard) = self.netns.sockets.try_lock() {
             if let Some(set) = guard.as_mut() {
-                // smoltcp SocketSet::remove is fallible but we ignore errors.
                 let _ = set.remove(self.handle);
             }
         }
@@ -159,11 +159,12 @@ pub struct UdpInner {
     pub handle: SocketHandle,
     pub nonblock: bool,
     pub peer: SpinLock<Option<(Ipv4Address, u16)>>,
+    pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
 impl Drop for UdpInner {
     fn drop(&mut self) {
-        if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
+        if let Some(mut guard) = self.netns.sockets.try_lock() {
             if let Some(set) = guard.as_mut() {
                 let _ = set.remove(self.handle);
             }
@@ -504,8 +505,12 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
                 alloc::vec![0u8; 16384],
             );
             let udp = UdpSocket::new(rx, tx);
+            let thread = crate::tasks::current_thread().ok_or(super::ESRCH)?;
+            let p = thread.process.lock();
+            let netns = Arc::clone(&p.namespaces.netns);
+            drop(p);
             let handle = {
-                let mut guard = crate::net::SOCKETS.lock();
+                let mut guard = netns.sockets.lock();
                 let set = match guard.as_mut() {
                     Some(s) => s,
                     None => return super::ENOMEM,
@@ -516,6 +521,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
                 handle,
                 nonblock: sock_type & SOCK_NONBLOCK != 0,
                 peer: SpinLock::new(None),
+                netns,
             };
             match super::epoll::alloc_fd_for_vnode(
                 VNode::UdpSocket(Arc::new(SpinLock::new(inner))),
@@ -530,9 +536,13 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
         let tx = SocketBuffer::new(alloc::vec![0u8; 16384]);
         let mut tcp = TcpSocket::new(rx, tx);
         tcp.set_nagle_enabled(false);
-        // Add to global set
+        let thread = crate::tasks::current_thread().ok_or(super::ESRCH)?;
+        let p = thread.process.lock();
+        let netns = Arc::clone(&p.namespaces.netns);
+        drop(p);
+        // Add to namespace's socket set
         let handle = {
-            let mut guard = crate::net::SOCKETS.lock();
+            let mut guard = netns.sockets.lock();
             let set = match guard.as_mut() {
                 Some(s) => s,
                 None => return super::ENOMEM,
@@ -545,6 +555,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             bound_port: None,
             is_listener: false,
             backlog: 16,
+            netns,
         };
         match super::epoll::alloc_fd_for_vnode(
             VNode::InetSocket(Arc::new(SpinLock::new(inner))),
