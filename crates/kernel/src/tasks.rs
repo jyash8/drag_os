@@ -1361,6 +1361,7 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     p.caps = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
     p.exe_path = alloc::string::String::from(exe_path);
     p.namespaces = crate::fs::ns::NamespaceSet::new_root();
+    p.namespaces.pidns.register(p.pid);
     let process = Arc::new(SpinLock::new(p));
     PROCESS_TABLE
         .lock()

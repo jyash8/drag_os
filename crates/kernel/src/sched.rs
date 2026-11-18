@@ -189,6 +189,7 @@ mod tests {
         {
             let mut p = proc.lock();
             p.nice = nice;
+            p.namespaces.pidns.register(p.pid);
         }
         Thread::new(id, proc, 0, 0, 0, 128, 0).with_vruntime(vruntime)
     }

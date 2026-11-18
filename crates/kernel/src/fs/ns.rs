@@ -211,6 +211,27 @@ impl PidNamespace {
             next: AtomicU32::new(1),
         })
     }
+
+    /// Register a global pid → local pid mapping. Returns the local pid.
+    pub fn register(&self, global_pid: u64) -> u32 {
+        let mut members = self.members.lock();
+        if let Some(&local) = members.get(&global_pid) {
+            return local;
+        }
+        let local = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        members.insert(global_pid, local);
+        local
+    }
+
+    /// Translate a global pid to a namespace-local pid. Returns None if not a member.
+    pub fn to_local(&self, global_pid: u64) -> Option<u32> {
+        self.members.lock().get(&global_pid).copied()
+    }
+
+    /// Translate a namespace-local pid to a global pid. Returns None if not found.
+    pub fn to_global(&self, local_pid: u32) -> Option<u64> {
+        self.members.lock().iter().find_map(|(g, l)| if *l == local_pid { Some(*g) } else { None })
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -363,15 +384,17 @@ impl NamespaceSet {
     }
 
     /// Clone the root namespaces for `fork` (shared `Arc`s, copy-on-unshare).
+    /// Fork inherits all namespaces from the parent; only `clone(CLONE_NEW*)`
+    /// or `unshare()` replaces them.
     pub fn fork_from(src: &Self) -> Self {
         Self {
             userns: Arc::clone(&src.userns),
             mntns: MountNamespace::clone_from(&src.mntns, Arc::clone(&src.userns)),
-            utsns: UtsNamespace::new_root(), // UTS is copied at unshare, not fork
-            pidns: PidNamespace::new_root(), // PID is copied at unshare, not fork
-            ipcns: IpcNamespace::new(),
-            netns: NetNamespace::new_root(), // net is copied at unshare, not fork
-            cgroupns: CgroupNamespace::new(),
+            utsns: Arc::clone(&src.utsns),
+            pidns: Arc::clone(&src.pidns),
+            ipcns: Arc::clone(&src.ipcns),
+            netns: Arc::clone(&src.netns),
+            cgroupns: Arc::clone(&src.cgroupns),
         }
     }
 }

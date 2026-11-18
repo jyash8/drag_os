@@ -11,11 +11,24 @@ pub(crate) const CLONE_NEWUTS: u64 = 0x0400_0000;
 pub(crate) const CLONE_NEWCGROUP: u64 = 0x0020_0000;
 
 pub(super) fn sys_getpid() -> u64 {
-    with_current_process(|p| p.pid)
+    with_current_process(|p| {
+        p.namespaces
+            .pidns
+            .to_local(p.pid)
+            .map(|l| l as u64)
+            .unwrap_or(p.pid)
+    })
 }
 
 pub(super) fn sys_getppid() -> u64 {
-    with_current_process(|p| p.ppid)
+    with_current_process(|p| {
+        // Translate parent's global pid to local pid in our namespace.
+        p.namespaces
+            .pidns
+            .to_local(p.ppid)
+            .map(|l| l as u64)
+            .unwrap_or(p.ppid)
+    })
 }
 
 // `getpgid(2)` lives further down, next to `setpgid`, where the pgid field it
@@ -395,6 +408,14 @@ pub(super) fn sys_clone(
             let mut child = p.fork_from(new_pid, child_cr3);
             if let Some(ns) = &new_namespaces {
                 child.namespaces = ns.clone();
+                // Register child as pid 1 in its new PID namespace.
+                if (flags & CLONE_NEWPID) != 0 {
+                    child.namespaces.pidns.register(new_pid);
+                }
+            }
+            // Not a new PID namespace: register in parent's pidns (p is still locked).
+            if new_namespaces.is_none() {
+                p.namespaces.pidns.register(new_pid);
             }
             child
         };
