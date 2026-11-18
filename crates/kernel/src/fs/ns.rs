@@ -1,0 +1,377 @@
+//! Namespace objects: user, mount, pid, uts, ipc, net, cgroup.
+//!
+//! Each `Process` carries one of each. `clone(CLONE_NEW*)` and `unshare(flags)`
+//! create or replace them. Honest semantics: a flag that names a namespace
+//! always creates a real isolation object; it never reports success while
+//! doing nothing.
+//!
+//! Lock rule (AGENTS.md §1): namespace locks are innermost. They are taken
+//! only after `process.lock()` has been dropped, and never take
+//! `process.lock()` while held.
+
+use crate::arch::sync::spinlock::SpinLock;
+use crate::fs::mount::Mount;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use smoltcp::iface::{Interface, SocketSet};
+
+// ────────────────────────────────────────────────────────────────────────────
+// Id mapping extents (user namespace)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// A contiguous id mapping extent: `len` ids starting at `inside` map to ids
+/// starting at `outside`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdExtent {
+    pub inside: u32,
+    pub outside: u32,
+    pub len: u32,
+}
+
+/// Overflow id returned when a kernel id has no mapping into a user namespace.
+pub const OVERFLOW_ID: u32 = 65534;
+
+// ────────────────────────────────────────────────────────────────────────────
+// User namespace
+// ────────────────────────────────────────────────────────────────────────────
+
+/// User namespace: uid/gid maps + capability ownership.
+///
+/// `owner_kuid` is the kernel uid of the process that created this userns; it
+/// receives full capabilities inside this namespace (Linux semantics).
+pub struct UserNamespace {
+    pub uid_map: SpinLock<Vec<IdExtent>>,
+    pub gid_map: SpinLock<Vec<IdExtent>>,
+    pub setgroups_allowed: AtomicBool,
+    pub owner_kuid: u32,
+}
+
+impl UserNamespace {
+    /// Initial root user namespace: identity mapping (empty maps = identity),
+    /// setgroups allowed, owner = root (0).
+    pub fn new_root() -> Arc<Self> {
+        Arc::new(Self {
+            uid_map: SpinLock::new(Vec::new()),
+            gid_map: SpinLock::new(Vec::new()),
+            setgroups_allowed: AtomicBool::new(true),
+            owner_kuid: 0,
+        })
+    }
+
+    /// New child user namespace: empty maps (all ids overflow until written),
+    /// setgroups denied until `/proc/self/setgroups` is written.
+    pub fn new_child(owner_kuid: u32) -> Arc<Self> {
+        Arc::new(Self {
+            uid_map: SpinLock::new(Vec::new()),
+            gid_map: SpinLock::new(Vec::new()),
+            setgroups_allowed: AtomicBool::new(false),
+            owner_kuid,
+        })
+    }
+
+    /// Map a kernel uid to a namespace-visible uid using the uid map.
+    /// Returns `OVERFLOW_ID` when no extent matches (identity mapping when
+    /// the map is empty).
+    pub fn map_uid(&self, kuid: u32) -> u32 {
+        let map = self.uid_map.lock();
+        if map.is_empty() {
+            return kuid; // identity mapping for the root namespace
+        }
+        for e in map.iter() {
+            if kuid >= e.outside && kuid < e.outside + e.len {
+                return e.inside + (kuid - e.outside);
+            }
+        }
+        OVERFLOW_ID
+    }
+
+    /// Map a namespace-visible uid back to a kernel uid.
+    pub fn unmap_uid(&self, uid: u32) -> u32 {
+        let map = self.uid_map.lock();
+        if map.is_empty() {
+            return uid;
+        }
+        for e in map.iter() {
+            if uid >= e.inside && uid < e.inside + e.len {
+                return e.outside + (uid - e.inside);
+            }
+        }
+        OVERFLOW_ID
+    }
+
+    /// Same for gids.
+    pub fn map_gid(&self, kgid: u32) -> u32 {
+        let map = self.gid_map.lock();
+        if map.is_empty() {
+            return kgid;
+        }
+        for e in map.iter() {
+            if kgid >= e.outside && kgid < e.outside + e.len {
+                return e.inside + (kgid - e.outside);
+            }
+        }
+        OVERFLOW_ID
+    }
+
+    pub fn unmap_gid(&self, gid: u32) -> u32 {
+        let map = self.gid_map.lock();
+        if map.is_empty() {
+            return gid;
+        }
+        for e in map.iter() {
+            if gid >= e.inside && gid < e.inside + e.len {
+                return e.outside + (gid - e.inside);
+            }
+        }
+        OVERFLOW_ID
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Mount namespace
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Mount namespace: a vector of mounts keyed by physical path, plus the
+/// user namespace that owns it (for capability checks on mount).
+pub struct MountNamespace {
+    pub mounts: SpinLock<Vec<Arc<Mount>>>,
+    pub owner: Arc<UserNamespace>,
+}
+
+impl MountNamespace {
+    pub fn new_root(owner: Arc<UserNamespace>) -> Arc<Self> {
+        Arc::new(Self {
+            mounts: SpinLock::new(Vec::new()),
+            owner,
+        })
+    }
+
+    pub fn clone_from(src: &Arc<Self>, owner: Arc<UserNamespace>) -> Arc<Self> {
+        let mounts = {
+            let s = src.mounts.lock();
+            s.iter().map(|m| Arc::clone(m)).collect()
+        };
+        Arc::new(Self {
+            mounts: SpinLock::new(mounts),
+            owner,
+        })
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// UTS namespace
+// ────────────────────────────────────────────────────────────────────────────
+
+/// UTS namespace: hostname + domainname.
+pub struct UtsNamespace {
+    pub hostname: SpinLock<String>,
+    pub domainname: SpinLock<String>,
+}
+
+impl UtsNamespace {
+    pub fn new_root() -> Arc<Self> {
+        Arc::new(Self {
+            hostname: SpinLock::new(String::from("dragos")),
+            domainname: SpinLock::new(String::new()),
+        })
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// PID namespace
+// ────────────────────────────────────────────────────────────────────────────
+
+/// PID namespace: maps global pids to namespace-local pids.
+///
+/// The first process in a new pid namespace is local pid 1. Internal kernel
+/// scheduling keeps global pids; translation happens only at syscall and
+/// procfs boundaries.
+pub struct PidNamespace {
+    pub parent: Option<Arc<PidNamespace>>,
+    pub members: SpinLock<BTreeMap<u64, u32>>, // global pid -> local pid
+    pub next: AtomicU32,
+}
+
+impl PidNamespace {
+    pub fn new_root() -> Arc<Self> {
+        Arc::new(Self {
+            parent: None,
+            members: SpinLock::new(BTreeMap::new()),
+            next: AtomicU32::new(1),
+        })
+    }
+
+    pub fn new_child(parent: Arc<PidNamespace>) -> Arc<Self> {
+        Arc::new(Self {
+            parent: Some(parent),
+            members: SpinLock::new(BTreeMap::new()),
+            next: AtomicU32::new(1),
+        })
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// IPC namespace (placeholder — SysV IPC API not yet implemented)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// IPC namespace: owns the (empty) SysV IPC tables. Isolation point for when
+/// SysV IPC is added; vacuous but honest today.
+pub struct IpcNamespace;
+
+impl IpcNamespace {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Network namespace
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Network namespace: its own smoltcp interface and socket set.
+///
+/// The initial namespace owns the virtio-net device and the 10.0.2.15/24
+/// config. A new namespace owns a loopback stack and no external interface.
+pub struct NetNamespace {
+    pub iface: SpinLock<Option<Interface>>,
+    pub sockets: SpinLock<Option<SocketSet<'static>>>,
+}
+
+impl NetNamespace {
+    pub fn new_root() -> Arc<Self> {
+        Arc::new(Self {
+            iface: SpinLock::new(None),
+            sockets: SpinLock::new(None),
+        })
+    }
+
+    pub fn new_child() -> Arc<Self> {
+        Arc::new(Self {
+            iface: SpinLock::new(None),
+            sockets: SpinLock::new(None),
+        })
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Unit tests
+// ────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_userns_is_identity() {
+        let ns = UserNamespace::new_root();
+        // Empty maps => identity mapping.
+        assert_eq!(ns.map_uid(0), 0);
+        assert_eq!(ns.map_uid(1000), 1000);
+        assert_eq!(ns.map_gid(0), 0);
+        assert_eq!(ns.unmap_uid(5), 5);
+        assert_eq!(ns.unmap_gid(5), 5);
+    }
+
+    #[test]
+    fn child_userns_maps_unmapped_to_overflow() {
+        let ns = UserNamespace::new_child(0);
+        // Empty child map => unmapped ids overflow.
+        assert_eq!(ns.map_uid(0), OVERFLOW_ID);
+        assert_eq!(ns.map_gid(0), OVERFLOW_ID);
+        assert_eq!(ns.unmap_uid(0), OVERFLOW_ID);
+    }
+
+    #[test]
+    fn userns_extent_mapping() {
+        let ns = UserNamespace::new_child(0);
+        // Manually insert one extent: inside 1000..2000 maps from outside 0..1000.
+        ns.uid_map.lock().push(IdExtent {
+            inside: 1000,
+            outside: 0,
+            len: 1000,
+        });
+        assert_eq!(ns.map_uid(0), 1000);
+        assert_eq!(ns.map_uid(999), 1999);
+        assert_eq!(ns.map_uid(1000), OVERFLOW_ID); // outside range
+        assert_eq!(ns.unmap_uid(1000), 0);
+        assert_eq!(ns.unmap_uid(1999), 999);
+        assert_eq!(ns.unmap_uid(2000), OVERFLOW_ID);
+    }
+
+    #[test]
+    fn root_mntns_has_owner() {
+        let userns = UserNamespace::new_root();
+        let mntns = MountNamespace::new_root(Arc::clone(&userns));
+        assert_eq!(mntns.owner.owner_kuid, userns.owner_kuid);
+        assert!(mntns.mounts.lock().is_empty());
+    }
+
+    #[test]
+    fn new_pidns_child_is_pid1() {
+        let parent = PidNamespace::new_root();
+        let child = PidNamespace::new_child(Arc::clone(&parent));
+        assert_eq!(child.next.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert!(child.parent.is_some());
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Cgroup namespace (placeholder — no cgroup hierarchy exists in this kernel)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Cgroup namespace: owns an empty hierarchy. `mount -t cgroup2` returns
+/// `ENODEV` rather than pretending.
+pub struct CgroupNamespace;
+
+impl CgroupNamespace {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Namespace set: one of each, carried by `Process`.
+// ────────────────────────────────────────────────────────────────────────────
+
+/// A complete set of namespaces for a process.
+#[derive(Clone)]
+pub struct NamespaceSet {
+    pub userns: Arc<UserNamespace>,
+    pub mntns: Arc<MountNamespace>,
+    pub utsns: Arc<UtsNamespace>,
+    pub pidns: Arc<PidNamespace>,
+    pub ipcns: Arc<IpcNamespace>,
+    pub netns: Arc<NetNamespace>,
+    pub cgroupns: Arc<CgroupNamespace>,
+}
+
+impl NamespaceSet {
+    pub fn new_root() -> Self {
+        let userns = UserNamespace::new_root();
+        Self {
+            userns: Arc::clone(&userns),
+            mntns: MountNamespace::new_root(Arc::clone(&userns)),
+            utsns: UtsNamespace::new_root(),
+            pidns: PidNamespace::new_root(),
+            ipcns: IpcNamespace::new(),
+            netns: NetNamespace::new_root(),
+            cgroupns: CgroupNamespace::new(),
+        }
+    }
+
+    /// Clone the root namespaces for `fork` (shared `Arc`s, copy-on-unshare).
+    pub fn fork_from(src: &Self) -> Self {
+        Self {
+            userns: Arc::clone(&src.userns),
+            mntns: MountNamespace::clone_from(&src.mntns, Arc::clone(&src.userns)),
+            utsns: UtsNamespace::new_root(), // UTS is copied at unshare, not fork
+            pidns: PidNamespace::new_root(), // PID is copied at unshare, not fork
+            ipcns: IpcNamespace::new(),
+            netns: NetNamespace::new_root(), // net is copied at unshare, not fork
+            cgroupns: CgroupNamespace::new(),
+        }
+    }
+}

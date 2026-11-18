@@ -29,6 +29,108 @@
 
 ---
 
+## Phase V — Formal Verification (Verus)
+
+Verus models the core algorithms abstractly (standalone `.rs` files verified with the `verus` binary, not the kernel crate itself, since the kernel is `no_std` with complex deps). Each model proves a safety property; the kernel implementation is then tested against the model via the runtime tests in Phases 1–5.
+
+### Task V.1: Mount tree state machine
+
+**Files:**
+- Create: `docs/superpowers/verus/mount_tree.vrs`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: Verus model of `mount`/`umount2`/`pivot_root` on a mount tree; predicates `no_cycles(tree)`, `root_escapes(tree, path)`.
+
+- [ ] **Step 1:** Write Verus model: mount tree as a map from mountpoint → (source, fstype, flags, parent); `mount` operation adds/replaces; `umount2` removes; `pivot_root` swaps root. Prove `no_cycles` is invariant under all three ops.
+
+Run: `verus docs/superpowers/verus/mount_tree.vrs` → Expected: FAIL (file doesn't exist)
+
+- [ ] **Step 2:** Implement model + `no_cycles` invariant proof.
+
+Run: `verus docs/superpowers/verus/mount_tree.vrs` → Expected: PASS (verified)
+
+- [ ] **Step 3:** Commit.
+
+```bash
+git add docs/superpowers/verus/mount_tree.vrs
+git commit -m "verify(sandbox): mount tree no-cycles invariant"
+```
+
+### Task V.2: Path resolution stays within root
+
+**Files:**
+- Create: `docs/superpowers/verus/path_resolution.vrs`
+
+**Interfaces:**
+- Consumes: mount tree model (Task V.1).
+- Produces: Verus model of path resolution; predicate `resolves_within_root(root, tree, path)`.
+
+- [ ] **Step 1:** Write Verus model: resolution walks components, crosses mount points via bind mounts, applies `pivot_root` new root. Prove that for any path, resolution never yields a vnode outside the current root (modulo bind mounts explicitly placed there).
+
+Run: `verus docs/superpowers/verus/path_resolution.vrs` → Expected: FAIL
+
+- [ ] **Step 2:** Implement model + proof.
+
+Run: `verus docs/superpowers/verus/path_resolution.vrs` → Expected: PASS
+
+- [ ] **Step 3:** Commit.
+
+```bash
+git add docs/superpowers/verus/path_resolution.vrs
+git commit -m "verify(sandbox): path resolution stays within root"
+```
+
+### Task V.3: Seccomp evaluation fail-closed
+
+**Files:**
+- Create: `docs/superpowers/verus/seccomp.vrs`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: Verus model of seccomp filter stack evaluation; predicate `fail_closed(filters, nr)` → every filter must return ALLOW, unknown actions → KILL.
+
+- [ ] **Step 1:** Write Verus model: filter list, evaluation order, actions (ALLOW/ERRNO/TRAP/KILL/unknown). Prove that if any filter returns non-ALLOW, the syscall does not proceed; unknown actions kill.
+
+Run: `verus docs/superpowers/verus/seccomp.vrs` → Expected: FAIL
+
+- [ ] **Step 2:** Implement model + proof.
+
+Run: `verus docs/superpowers/verus/seccomp.vrs` → Expected: PASS
+
+- [ ] **Step 3:** Commit.
+
+```bash
+git add docs/superpowers/verus/seccomp.vrs
+git commit -m "verify(sandbox): seccomp fail-closed"
+```
+
+### Task V.4: Credential mapping monotonicity
+
+**Files:**
+- Create: `docs/superpowers/verus/cred_mapping.vrs`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: Verus model of uid/gid map (inside→outside extents); predicate `map_monotonic(map)` → mapping never maps two inside ids to the same outside id, never maps outside root uid back in without explicit map entry.
+
+- [ ] **Step 1:** Write Verus model: id extents, `kuid_map(uid)` / `kuid_unmap(kuid)`. Prove monotonicity and that unmapped ids map to overflow (65534).
+
+Run: `verus docs/superpowers/verus/cred_mapping.vrs` → Expected: FAIL
+
+- [ ] **Step 2:** Implement model + proof.
+
+Run: `verus docs/superpowers/verus/cred_mapping.vrs` → Expected: PASS
+
+- [ ] **Step 3:** Commit.
+
+```bash
+git add docs/superpowers/verus/cred_mapping.vrs
+git commit -m "verify(sandbox): credential mapping monotonic"
+```
+
+---
+
 ## Phase 1 — Namespace core objects + Process plumbing + clone/unshare
 
 ### Task 1.1: Namespace object structs

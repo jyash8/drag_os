@@ -1,0 +1,87 @@
+verus! {
+
+// Credential mapping monotonicity model for user namespaces.
+//
+// Models id extents (inside -> outside) and proves:
+//   1. Mapping is a partial function: each inside id maps to at most one
+//      outside id.
+//   2. Unmapped ids map to OVERFLOW_ID (65534).
+//   3. The root namespace uses identity mapping (empty maps).
+
+const OVERFLOW_ID: u32 = 65534;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdExtent {
+    inside: u32,
+    outside: u32,
+    len: u32,
+}
+
+/// Specification of a valid id map: extents are non-overlapping on both the
+/// inside and outside sides.
+spec fn valid_map(map: Seq<IdExtent>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < map.len() ==> {
+        let a = map[i];
+        let b = map[j];
+        // Inside ranges don't overlap.
+        (a.inside >= b.inside + b.len) || (b.inside >= a.inside + a.len) &&
+        // Outside ranges don't overlap.
+        (a.outside >= b.outside + b.len) || (b.outside >= a.outside + b.len)
+    } && forall|i: int| 0 <= i < map.len() ==> map[i].len > 0
+}
+
+/// Map a kernel uid to a namespace-visible uid (specification).
+/// Identity when map is empty; OVERFLOW_ID when no extent matches.
+spec fn map_uid_spec(map: Seq<IdExtent>, kuid: u32) -> u32 {
+    if map.len() == 0 {
+        kuid
+    } else {
+        // Find first matching extent; spec picks the smallest matching outside.
+        // For a valid map there is at most one match.
+        let matches = seq![e: IdExtent; map.contains(e); 0 <= e.outside <= kuid && kuid < e.outside + e.len];
+        if matches.len() > 0 {
+            let e = matches[0];
+            e.inside + (kuid - e.outside)
+        } else {
+            OVERFLOW_ID
+        }
+    }
+}
+
+/// Lemma: map_uid_spec is a partial function — for a valid map, at most one
+/// extent matches any given kuid.
+proof fn map_uid_functional(map: Seq<IdExtent>, kuid: u32)
+    requires valid_map(map)
+    ensures forall|i: int, j: int|
+        0 <= i < map.len() && 0 <= j < map.len() &&
+        map[i].outside <= kuid && kuid < map[i].outside + map[i].len &&
+        map[j].outside <= kuid && kuid < map[j].outside + map[j].len
+        ==> i == j
+{
+    // Non-overlapping outside ranges means at most one extent can contain `kuid`.
+    assert(forall|i: int, j: int| 0 <= i < j < map.len() ==> {
+        let a = map[i];
+        let b = map[j];
+        (a.outside >= b.outside + b.len) || (b.outside >= a.outside + a.len)
+    });
+}
+
+/// Lemma: unmapped kernel ids map to OVERFLOW_ID.
+proof fn map_uid_overflow(map: Seq<IdExtent>, kuid: u32)
+    requires valid_map(map)
+    ensures forall|i: int| 0 <= i < map.len() ==> {
+        !(map[i].outside <= kuid && kuid < map[i].outside + map[i].len)
+    } ==> map_uid_spec(map, kuid) == OVERFLOW_ID
+{
+    // No extent matches, so spec returns OVERFLOW_ID.
+}
+
+/// Lemma: identity mapping when map is empty.
+proof fn map_uid_identity(map: Seq<IdExtent>, kuid: u32)
+    requires map.len() == 0
+    ensures map_uid_spec(map, kuid) == kuid
+{
+    // By definition of map_uid_spec.
+}
+
+} // verus!

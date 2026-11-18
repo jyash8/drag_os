@@ -14,6 +14,7 @@ pub mod ext2;
 pub mod ext4;
 pub mod firmware;
 pub mod mount;
+pub mod ns;
 pub mod perm;
 pub mod pty;
 pub mod reader;
