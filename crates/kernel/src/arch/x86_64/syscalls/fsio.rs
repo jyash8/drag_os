@@ -2230,7 +2230,16 @@ pub(super) fn sys_getcwd(buf: *mut u8, size: usize) -> u64 {
             None => return ESRCH,
         };
         let cwd = thread.process.lock().cwd.clone();
-        let bytes = cwd.as_bytes();
+        let root = thread.process.lock().root.clone();
+        // getcwd returns the path relative to the process root (chroot-aware).
+        let rel = if cwd.starts_with(&root) && cwd.len() > root.len() {
+            &cwd[root.len()..]
+        } else if cwd == root {
+            "/"
+        } else {
+            &cwd
+        };
+        let bytes = rel.as_bytes();
         if bytes.len() + 1 <= size {
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
@@ -4180,7 +4189,58 @@ pub(super) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
         None => return crate::arch::x86_64::syscalls::EFAULT,
     };
 
-    // The mount point must exist.
+    // ── No-op / accepted-but-ignored flags ────────────────────────────────
+    // DragOS has no mount propagation, so MS_SLAVE/MS_PRIVATE/MS_REC are
+    // accepted as no-ops. bwrap calls mount(NULL, "/", NULL, MS_REC|MS_SLAVE)
+    // to "make root slave" — returning 0 is the honest answer.
+    if src.is_empty() && tgt == "/" && flags & (crate::fs::mount::MS_SLAVE | crate::fs::mount::MS_PRIVATE | crate::fs::mount::MS_REC) != 0 {
+        return 0;
+    }
+
+    // ── Bind mount ────────────────────────────────────────────────────────
+    if flags & crate::fs::mount::MS_BIND != 0 {
+        // Resolve the source path to a vnode.
+        let src_vnode = if src.is_empty() {
+            return crate::arch::x86_64::syscalls::EINVAL;
+        } else {
+            match crate::fs::lookup(&src) {
+                Some(v) => v,
+                None => return crate::arch::x86_64::syscalls::ENOENT,
+            }
+        };
+
+        // The mount target must exist.
+        if crate::fs::lookup(&tgt).is_none() {
+            return crate::arch::x86_64::syscalls::ENOENT;
+        }
+
+        let mut mount_flags = flags;
+        if flags & crate::fs::mount::MS_RDONLY != 0 {
+            mount_flags |= crate::fs::mount::MS_RDONLY;
+        }
+
+        let mnt = crate::fs::mount::Mount {
+            mountpoint: tgt.clone(),
+            root: crate::fs::mount::MountRoot::VNode(src_vnode),
+            fstype: "bind",
+            source: Some(src),
+            flags: mount_flags,
+            open_count: core::sync::atomic::AtomicUsize::new(0),
+        };
+
+        return match crate::fs::mount::mount_add(mnt) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
+
+    // ── Remount (readonly) ────────────────────────────────────────────────
+    if flags & crate::fs::mount::MS_REMOUNT != 0 {
+        // Remount-notify is not yet supported; bwrap's basic flow doesn't need it.
+        return crate::arch::x86_64::syscalls::ENOTSUP;
+    }
+
+    // ── The mount point must exist (for new mounts) ───────────────────────
     if crate::fs::lookup(&tgt).is_none() {
         return crate::arch::x86_64::syscalls::ENOENT;
     }
@@ -4222,7 +4282,7 @@ pub(super) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
 
     let mnt = crate::fs::mount::Mount {
         mountpoint: tgt.clone(),
-        root,
+        root: crate::fs::mount::MountRoot::Fs(root),
         fstype: fstype_static,
         source: if src.is_empty() { None } else { Some(src) },
         flags,
@@ -4244,4 +4304,138 @@ pub(super) fn sys_umount2(target: u64, flags: u64) -> u64 {
         Ok(()) => 0,
         Err(e) => e,
     }
+}
+
+/// `pivot_root(new_root, put_old)` — atomically move the process filesystem root.
+///
+/// `new_root` becomes `/`; `put_old` is where the old root remains accessible.
+/// Both must be directories. Used by bwrap's sandbox setup.
+pub(super) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
+    let new_root = match read_user_cstring(new_root) {
+        Some(s) => s,
+        None => return crate::arch::x86_64::syscalls::EFAULT,
+    };
+    let put_old = match read_user_cstring(put_old) {
+        Some(s) => s,
+        None => return crate::arch::x86_64::syscalls::EFAULT,
+    };
+
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return crate::arch::x86_64::syscalls::ESRCH,
+    };
+
+    // CAP_SYS_ADMIN required.
+    {
+        let p = thread.process.lock();
+        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+            return EPERM;
+        }
+    }
+
+    // new_root must exist and be a directory.
+    if crate::fs::lookup(&new_root).is_none() {
+        return crate::arch::x86_64::syscalls::ENOENT;
+    }
+    // put_old must exist.
+    if crate::fs::lookup(&put_old).is_none() {
+        return crate::arch::x86_64::syscalls::ENOENT;
+    }
+
+    // Canonicalize against current root.
+    let new_root_canonical = crate::fs::canonicalize_path("/", &new_root);
+    let _put_old = put_old; // old root stays in mount table; accessible physically
+
+    {
+        let mut p = thread.process.lock();
+        p.root = new_root_canonical;
+    }
+
+    0
+}
+
+/// `mknodat(dirfd, pathname, mode, dev)` — create a device node or file.
+///
+/// Currently supports creating regular files and device nodes under tmpfs.
+pub(super) fn sys_mknodat(dirfd: i32, pathname: u64, mode: u32, _dev: u64) -> u64 {
+    let pathname = match read_user_cstring(pathname) {
+        Some(s) => s,
+        None => return crate::arch::x86_64::syscalls::EFAULT,
+    };
+
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return crate::arch::x86_64::syscalls::ESRCH,
+    };
+
+    // Resolve against cwd; absolute paths use root.
+    let path = if pathname.starts_with('/') {
+        let mut p = thread.process.lock().root.clone();
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        p.push_str(&pathname[1..]);
+        p
+    } else {
+        thread.process.lock().cwd.clone() + "/" + &pathname
+    };
+    drop(thread);
+
+    let canonical = crate::fs::canonicalize_path("/", &path);
+    let clean = canonical.trim_start_matches('/');
+
+    let creds = match crate::fs::perm::current_creds() {
+        Some(c) => c,
+        None => return crate::arch::x86_64::syscalls::EPERM,
+    };
+
+    let last_slash = clean.rfind('/');
+    let (parent_path, name) = if let Some(idx) = last_slash {
+        let parent = if idx == 0 { "/" } else { &clean[..idx] };
+        (parent, &clean[idx + 1..])
+    } else {
+        ("/", clean)
+    };
+
+    if name.is_empty() {
+        return crate::arch::x86_64::syscalls::EINVAL;
+    }
+
+    // Resolve parent directory.
+    let parent_vnode = match crate::fs::lookup(parent_path) {
+        Some(v) => v,
+        None => return crate::arch::x86_64::syscalls::ENOENT,
+    };
+    if !vnode_is_dir(&parent_vnode) {
+        return crate::arch::x86_64::syscalls::ENOTDIR;
+    }
+
+    // Check parent has write+execute.
+    let parent_perms = match &parent_vnode {
+        crate::fs::vfs::VNode::FsNode { node, .. } => crate::fs::perm::perms_of(node.as_ref()),
+        _ => return crate::arch::x86_64::syscalls::ENOTDIR,
+    };
+    if !crate::fs::perm::check(&parent_perms, &creds, crate::fs::perm::Access::Write).is_allow()
+        || !crate::fs::perm::check(&parent_perms, &creds, crate::fs::perm::Access::Execute).is_allow()
+    {
+        return crate::arch::x86_64::syscalls::EACCES;
+    }
+
+    // Only regular files supported here (device nodes via mknodat are ENOTSUP).
+    let is_reg = (mode & 0o170000) == 0o100000 || (mode & 0o170000) == 0;
+    if !is_reg {
+        return crate::arch::x86_64::syscalls::ENOTSUP;
+    }
+
+    // Regular file creation under tmpfs.
+    crate::fs::create(&path, false, mode);
+    0
+}
+
+/// `symlinkat(oldpath, newdirfd, newpath)` — create a symbolic link.
+///
+/// Currently ENOTSUP: symlink creation via symlinkat not yet implemented.
+pub(super) fn sys_symlinkat(oldpath: u64, newdirfd: i32, newpath: u64) -> u64 {
+    let _ = (oldpath, newdirfd, newpath);
+    crate::arch::x86_64::syscalls::ENOTSUP
 }

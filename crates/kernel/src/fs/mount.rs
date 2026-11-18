@@ -13,15 +13,84 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::arch::sync::spinlock::SpinLock;
 use crate::fs::reader::{FileReader, GlobalReader, SectorReader};
 use crate::fs::tmpfs::TmpFsNode;
-use crate::fs::vfs::FileNode;
+use crate::fs::vfs::{FileNode, VNode};
+
+// Mount flags (Linux values)
+pub const MS_RDONLY: u64 = 1;
+pub const MS_NOSUID: u64 = 2;
+pub const MS_NODEV: u64 = 4;
+pub const MS_NOEXEC: u64 = 8;
+pub const MS_BIND: u64 = 4096;
+pub const MS_MGC_VAL: u64 = 0xC0ED0000;
+pub const MS_REMOUNT: u64 = 16384;
+pub const MS_REC: u64 = 16384;
+pub const MS_SILENT: u64 = 1 << 24;
+pub const MS_SLAVE: u64 = 1 << 27;
+pub const MS_PRIVATE: u64 = 1 << 28;
+pub const MNT_DETACH: u64 = 2;
+
+/// What a mount entry's root points at.
+///
+/// `Fs` is a full filesystem tree (ext4, tmpfs, ...).
+/// `VNode` is a single pre-resolved vnode (file bind mount, e.g. /dev/null).
+/// `Proc` / `Dev` are pseudo-filesystem dispatchers resolved on demand.
+pub enum MountRoot {
+    Fs(Arc<dyn FileNode>),
+    VNode(VNode),
+    Proc,
+    Dev,
+}
 
 pub struct Mount {
     pub mountpoint: String,
-    pub root: Arc<dyn FileNode>,
+    pub root: MountRoot,
     pub fstype: &'static str,
     pub source: Option<String>,
+    /// Stored mount flags (nosuid/nodev/noexec/readonly).
     pub flags: u64,
     pub open_count: AtomicUsize,
+}
+
+impl Mount {
+    /// Resolve `rel` (path components relative to the mount point) to a VNode.
+    /// Returns `None` if the path doesn't exist under this mount.
+    pub fn resolve(&self, rel: &str) -> Option<VNode> {
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        match &self.root {
+            MountRoot::Fs(node) => {
+                if parts.is_empty() {
+                    return Some(VNode::FsNode {
+                        node: node.clone(),
+                        cursor: 0,
+                    });
+                }
+                let mut current: Arc<dyn FileNode> = node.clone();
+                for part in parts {
+                    match current.lookup(part) {
+                        Ok(n) => current = n,
+                        Err(_) => return None,
+                    }
+                }
+                Some(VNode::FsNode {
+                    node: current,
+                    cursor: 0,
+                })
+            }
+            MountRoot::VNode(vnode) => {
+                if parts.is_empty() {
+                    return Some(vnode.clone());
+                }
+                None
+            }
+            MountRoot::Proc => None, // resolved by legacy arms in fs::mod::lookup
+            MountRoot::Dev => None,  // resolved by legacy arms in fs::mod::lookup
+        }
+    }
+
+    /// Returns true if writes through this mount are refused (readonly bind/remount).
+    pub fn is_readonly(&self) -> bool {
+        self.flags & MS_RDONLY != 0
+    }
 }
 
 pub static MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new());
@@ -36,12 +105,6 @@ pub fn resolve_mount(canonical: &str) -> Option<(Arc<Mount>, String)> {
     let mut best: Option<(usize, Arc<Mount>)> = None;
     for m in mounts.iter() {
         let mp = &m.mountpoint;
-        // Skip pseudo-filesystems in Phase 1: their resolution is still handled
-        // by the legacy arms in fs::mod::lookup. They are tracked in the table
-        // for mount()/umount() accounting only.
-        if is_pseudo(m.fstype) {
-            continue;
-        }
         let matches = if mp == "/" {
             true
         } else if canonical == *mp {
@@ -233,7 +296,7 @@ pub fn register_pseudo_mounts() {
         let root = TmpFsNode::new_dir_node();
         let m = Mount {
             mountpoint: String::from(mp),
-            root,
+            root: MountRoot::Fs(root),
             fstype: fs,
             source: None,
             flags: 0,
@@ -243,7 +306,7 @@ pub fn register_pseudo_mounts() {
     }
     let m = Mount {
         mountpoint: String::from("/proc/modules"),
-        root: crate::module::proc_modules_node(),
+        root: MountRoot::Fs(crate::module::proc_modules_node()),
         fstype: "procmodules",
         source: None,
         flags: 0,
@@ -300,7 +363,6 @@ pub fn resolve_mount_in(ns: &Arc<MountNamespace>, canonical: &str) -> Option<(Ar
     let mut best: Option<(usize, Arc<Mount>)> = None;
     for m in mounts.iter() {
         let mp = &m.mountpoint;
-        if is_pseudo(m.fstype) { continue; }
         let matches = if mp == "/" { true }
         else if canonical == *mp { true }
         else { canonical.starts_with(mp.as_str()) && canonical.as_bytes().get(mp.len()) == Some(&b'/') };

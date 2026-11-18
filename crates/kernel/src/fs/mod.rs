@@ -111,7 +111,7 @@ pub fn mount_root() -> bool {
             *MOUNTED_EXT4.lock() = Some(fs);
             crate::fs::mount::mount_add(crate::fs::mount::Mount {
                 mountpoint: String::from("/"),
-                root: root_arc,
+                root: crate::fs::mount::MountRoot::Fs(root_arc),
                 fstype: "ext4",
                 source: Some(String::from("vda")),
                 flags: 0,
@@ -130,7 +130,7 @@ pub fn mount_root() -> bool {
             *MOUNTED_EXT2.lock() = Some(fs);
             crate::fs::mount::mount_add(crate::fs::mount::Mount {
                 mountpoint: String::from("/"),
-                root: root_arc,
+                root: crate::fs::mount::MountRoot::Fs(root_arc),
                 fstype: "ext2",
                 source: Some(String::from("vda")),
                 flags: 0,
@@ -284,29 +284,20 @@ pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, Lookup
     };
 
     // Phase 1: consult the mount table before the legacy hardcoded arms.
-    // Pseudo-filesystems (proc/sysfs/devtmpfs/tmpfs) are skipped here and
-    // resolved by the arms below.
     if let Some((mnt, rel)) = crate::fs::mount::resolve_mount_current(&canonical) {
-        if mnt.mountpoint != "/" {
-            if rel.is_empty() {
-                let vnode = VNode::FsNode { node: mnt.root.clone(), cursor: 0 };
-                dentry_insert(&canonical, vnode.clone());
-                return Ok(vnode);
-            }
-            let mut current = mnt.root.clone();
-            for part in rel.split('/') {
-                if part.is_empty() { continue; }
-                may_search(&*current)?;
-                match current.lookup(part) {
-                    Ok(n) => current = n,
-                    Err(_) => return Err(LookupError::NotFound),
-                }
-            }
-            let vnode = VNode::FsNode { node: current, cursor: 0 };
+        // Resolve `rel` under the mount root. Proc/Dev mounts return None here
+        // and fall through to the legacy arms below (e.g. /proc/self, /dev/null).
+        if let Some(vnode) = mnt.resolve(&rel) {
             dentry_insert(&canonical, vnode.clone());
             return Ok(vnode);
-        }                                   // closes if mnt.mountpoint
-    }                                         // closes if let
+        }
+        // If the mount is Proc/Dev and resolve returned None, fall through
+        // to legacy arms below. For Fs/VNode mounts, None means NotFound.
+        match mnt.root {
+            crate::fs::mount::MountRoot::Proc | crate::fs::mount::MountRoot::Dev => {}
+            _ => return Err(LookupError::NotFound),
+        }
+    }
 
     if clean == "dev/pcspeaker" {
         return Ok(VNode::PcSpeakerDevice);
@@ -667,16 +658,25 @@ pub fn create(path: &str, is_dir: bool, mode: u32) -> Option<VNode> {
             if !parts.is_empty() {
                 let leaf = parts[parts.len() - 1];
                 let parent_rel = &parts[..parts.len() - 1];
-                let mut current = mnt.root.clone();
-                for p in parent_rel {
-                    match current.lookup(p) {
-                        Ok(n) => current = n,
-                        Err(_) => return None,
+                // Resolve parent under the mount root; only Fs mounts support creation.
+                let parent = match &mnt.root {
+                    crate::fs::mount::MountRoot::Fs(node) => {
+                        let mut current: Arc<dyn FileNode> = node.clone();
+                        for p in parent_rel {
+                            match current.lookup(p) {
+                                Ok(n) => current = n,
+                                Err(_) => return None,
+                            }
+                        }
+                        Some(current)
                     }
+                    _ => None,
+                };
+                if let Some(current) = parent {
+                    let node = create_leaf(&current, leaf)?;
+                    let vnode = VNode::FsNode { node, cursor: 0 };
+                    return Some(vnode);
                 }
-                let node = create_leaf(&current, leaf)?;
-                let vnode = VNode::FsNode { node, cursor: 0 };
-                return Some(vnode);
             }
         }
     }
