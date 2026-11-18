@@ -24,26 +24,29 @@ pub(super) fn sys_getppid() -> u64 {
 // common case and exactly why nobody noticed.
 
 pub(super) fn sys_getuid() -> u64 {
-    with_current_process(|p| p.uid as u64)
+    with_current_process(|p| p.namespaces.userns.map_uid(p.uid) as u64)
 }
 
 pub(super) fn sys_geteuid() -> u64 {
-    with_current_process(|p| p.euid as u64)
+    with_current_process(|p| p.namespaces.userns.map_uid(p.euid) as u64)
 }
 
 pub(super) fn sys_getgid() -> u64 {
-    with_current_process(|p| p.gid as u64)
+    with_current_process(|p| p.namespaces.userns.map_gid(p.gid) as u64)
 }
 
 pub(super) fn sys_getegid() -> u64 {
-    with_current_process(|p| p.egid as u64)
+    with_current_process(|p| p.namespaces.userns.map_gid(p.egid) as u64)
 }
 
 /// Linux semantics (simplified): root (euid==0) sets real/effective/saved uid;
 /// unprivileged may only set effective uid to a value it already has (real,
 /// effective, or saved). Returns 0 on success, EPERM on refusal.
 pub(super) fn sys_setuid(uid: u32) -> u64 {
-    with_current_process(|p| setuid(p, uid))
+    with_current_process(|p| {
+        let kuid = p.namespaces.userns.unmap_uid(uid);
+        setuid(p, kuid)
+    })
 }
 
 pub fn setuid(p: &mut Process, uid: u32) -> u64 {
@@ -77,13 +80,14 @@ pub fn recompute_caps(p: &mut Process) {
 
 pub(super) fn sys_setgid(gid: u32) -> u64 {
     with_current_process(|p| {
+        let kgid = p.namespaces.userns.unmap_gid(gid);
         let r = if p.egid == 0 {
-            p.gid = gid;
-            p.egid = gid;
-            p.sgid = gid;
+            p.gid = kgid;
+            p.egid = kgid;
+            p.sgid = kgid;
             0
-        } else if gid == p.gid || gid == p.egid || gid == p.sgid {
-            p.egid = gid;
+        } else if kgid == p.gid || kgid == p.egid || kgid == p.sgid {
+            p.egid = kgid;
             0
         } else {
             EPERM
