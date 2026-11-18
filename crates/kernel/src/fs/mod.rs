@@ -181,11 +181,25 @@ pub fn canonicalize_path(cwd: &str, path: &str) -> alloc::string::String {
 }
 
 pub fn lookup(path: &str) -> Option<VNode> {
-    let cwd = match crate::tasks::current_thread() {
-        Some(t) => t.process.lock().cwd.clone(),
-        None => alloc::string::String::from("/"),
+    let (cwd, root) = match crate::tasks::current_thread() {
+        Some(t) => {
+            let p = t.process.lock();
+            (p.cwd.clone(), p.root.clone())
+        }
+        None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
     };
-    lookup_relative_to(&cwd, path)
+    // Absolute paths resolve against the process root; relative against cwd.
+    let path = if path.starts_with('/') {
+        let mut p = root;
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        p.push_str(&path[1..]);
+        p
+    } else {
+        path.to_string()
+    };
+    lookup_relative_to(&cwd, &path)
 }
 
 /// Why a lookup failed.
@@ -211,11 +225,24 @@ pub fn lookup_relative_to(cwd: &str, path: &str) -> Option<VNode> {
 /// Look `path` up relative to the process's working directory, keeping the
 /// reason for a failure.
 pub fn lookup_checked(path: &str) -> Result<VNode, LookupError> {
-    let cwd = match crate::tasks::current_thread() {
-        Some(t) => t.process.lock().cwd.clone(),
-        None => alloc::string::String::from("/"),
+    let (cwd, root) = match crate::tasks::current_thread() {
+        Some(t) => {
+            let p = t.process.lock();
+            (p.cwd.clone(), p.root.clone())
+        }
+        None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
     };
-    lookup_relative_to_checked(&cwd, path)
+    let path = if path.starts_with('/') {
+        let mut p = root;
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        p.push_str(&path[1..]);
+        p
+    } else {
+        path.to_string()
+    };
+    lookup_relative_to_checked(&cwd, &path)
 }
 
 pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, LookupError> {
@@ -593,11 +620,25 @@ pub fn dentry_clear() {
 }
 
 pub fn create(path: &str, is_dir: bool, mode: u32) -> Option<VNode> {
-    let cwd = match crate::tasks::current_thread() {
-        Some(t) => t.process.lock().cwd.clone(),
-        None => alloc::string::String::from("/"),
+    let (cwd, root) = match crate::tasks::current_thread() {
+        Some(t) => {
+            let p = t.process.lock();
+            (p.cwd.clone(), p.root.clone())
+        }
+        None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
     };
-    let canonical = canonicalize_path(&cwd, path);
+    // Absolute paths resolve against the process root.
+    let path = if path.starts_with('/') {
+        let mut p = root;
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        p.push_str(&path[1..]);
+        p
+    } else {
+        path.to_string()
+    };
+    let canonical = canonicalize_path(&cwd, &path);
     let clean = canonical.trim_start_matches('/');
 
     let creds = perm::current_creds();
