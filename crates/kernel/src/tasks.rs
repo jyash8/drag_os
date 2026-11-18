@@ -293,7 +293,17 @@ pub struct Process {
     /// at most one controlling terminal, which is the rule `TIOCSCTTY` enforces.
     pub ctty_owner_sid: u64,
     pub cwd: String,
-    pub ns: Option<alloc::sync::Arc<crate::fs::mount::MountNamespace>>,
+    /// Filesystem root for this process (default "/"). Absolute user paths are
+    /// resolved as `root + path`; `chroot`/`pivot_root` move it.
+    pub root: String,
+    /// All namespaces for this process. Cloned on fork, replaced on unshare.
+    pub namespaces: crate::fs::ns::NamespaceSet,
+    /// `PR_SET_NO_NEW_PRIVS` — once set, cannot be cleared.
+    pub no_new_privs: bool,
+    /// `PR_SET_PDEATHSIG` — signal sent when the parent dies.
+    pub pdeath_sig: i32,
+    /// Installed seccomp filters (empty = no filtering).
+    pub seccomp: Vec<()>,
     pub exe_path: String,
     pub threads_count: usize,
     /// Every thread belonging to this process, by tid.
@@ -382,7 +392,11 @@ impl Process {
             ctty_vt: 0,
             ctty_owner_sid: 0,
             cwd: String::from("/"),
-            ns: None,
+            root: String::from("/"),
+            namespaces: crate::fs::ns::NamespaceSet::new_root(),
+            no_new_privs: false,
+            pdeath_sig: 0,
+            seccomp: Vec::new(),
             exe_path: String::new(),
             threads_count: 1,
             threads: BTreeMap::new(),
@@ -438,7 +452,11 @@ impl Process {
             ctty_vt: 0,
             ctty_owner_sid: 0,
             cwd: self.cwd.clone(),
-            ns: self.ns.clone(),
+            root: self.root.clone(),
+            namespaces: crate::fs::ns::NamespaceSet::fork_from(&self.namespaces),
+            no_new_privs: self.no_new_privs,
+            pdeath_sig: self.pdeath_sig,
+            seccomp: Vec::new(),
             exe_path: self.exe_path.clone(),
             threads_count: 1,
             threads: BTreeMap::new(),
@@ -1342,7 +1360,7 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     p.sgid = gid;
     p.caps = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
     p.exe_path = alloc::string::String::from(exe_path);
-    p.ns = Some(crate::fs::mount::ensure_root_namespace());
+    p.namespaces = crate::fs::ns::NamespaceSet::new_root();
     let process = Arc::new(SpinLock::new(p));
     PROCESS_TABLE
         .lock()

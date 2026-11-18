@@ -269,10 +269,7 @@ pub fn record_close(path: &str) {
     }
 }
 /// Root for per-process namespaces. Initially backed by the global mount list.
-pub struct MountNamespace {
-    pub mounts: SpinLock<Vec<Arc<Mount>>>,
-    pub parent: Option<Arc<MountNamespace>>,
-}
+pub type MountNamespace = crate::fs::ns::MountNamespace;
 
 pub static ROOT_MOUNT_NAMESPACE: SpinLock<Option<Arc<MountNamespace>>> =
     SpinLock::new(None);
@@ -285,9 +282,10 @@ pub fn ensure_root_namespace() -> Arc<MountNamespace> {
         let mut m = MOUNTS.lock();
         core::mem::replace(&mut *m, Vec::new())
     };
-    let ns = Arc::new(MountNamespace {
+    let userns = crate::fs::ns::UserNamespace::new_root();
+    let ns = Arc::new(crate::fs::ns::MountNamespace {
         mounts: SpinLock::new(mounts),
-        parent: None,
+        owner: userns,
     });
     *ROOT_MOUNT_NAMESPACE.lock() = Some(ns.clone());
     ns
@@ -326,12 +324,10 @@ pub fn resolve_mount_in(ns: &Arc<MountNamespace>, canonical: &str) -> Option<(Ar
     })
 }
 
-pub fn current_ns() -> Arc<MountNamespace> {
+pub fn current_ns() -> Arc<crate::fs::ns::MountNamespace> {
     if let Some(t) = crate::tasks::current_thread() {
         let p = t.process.lock();
-        if let Some(ns) = p.ns.clone() {
-            return ns;
-        }
+        return p.namespaces.mntns.clone();
     }
     ensure_root_namespace()
 }
