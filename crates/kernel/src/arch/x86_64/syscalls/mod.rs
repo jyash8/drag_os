@@ -42,6 +42,7 @@ mod time;
 pub mod epoll;
 pub mod io_uring;
 pub mod net;
+pub mod seccomp;
 
 pub(crate) use proc::sys_kill;
 
