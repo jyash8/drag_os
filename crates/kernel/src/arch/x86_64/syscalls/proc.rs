@@ -1,4 +1,5 @@
 use super::*;
+use alloc::string::ToString;
 
 // Namespace flags (Linux values) — shared between clone and unshare.
 pub(crate) const CLONE_NEWUSER: u64 = 0x1000_0000;
@@ -1153,14 +1154,73 @@ pub(super) fn sys_uname(buf: *mut u8) -> u64 {
     if !validate_user_write_range(buf as u64, 390) {
         return EFAULT;
     }
+    let hostname = with_current_process(|p| p.namespaces.utsns.hostname.lock().clone());
     unsafe {
         core::ptr::write_bytes(buf, 0, 390);
         core::ptr::copy_nonoverlapping(b"DragoOS\0".as_ptr(), buf.add(0), 8);
-        core::ptr::copy_nonoverlapping(b"localhost\0".as_ptr(), buf.add(65), 10);
+        let hn = hostname.as_bytes();
+        let len = hn.len().min(64);
+        core::ptr::copy_nonoverlapping(hn.as_ptr(), buf.add(65), len);
         core::ptr::copy_nonoverlapping(b"1.0.0\0".as_ptr(), buf.add(130), 6);
         core::ptr::copy_nonoverlapping(b"1.0\0".as_ptr(), buf.add(195), 4);
         core::ptr::copy_nonoverlapping(b"x86_64\0".as_ptr(), buf.add(260), 7);
     }
+    0
+}
+
+/// `sethostname(name, len)` — set the UTS namespace hostname.
+/// Requires CAP_SYS_ADMIN.
+pub(super) fn sys_sethostname(name_ptr: u64, len: usize) -> u64 {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    {
+        let p = thread.process.lock();
+        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+            return EPERM;
+        }
+    }
+    if !validate_user_read_range(name_ptr, len) {
+        return EFAULT;
+    }
+    let name = unsafe { core::slice::from_raw_parts(name_ptr as *const u8, len) };
+    let name_str = core::str::from_utf8(name).unwrap_or("").to_string();
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    let mut p = thread.process.lock();
+    *p.namespaces.utsns.hostname.lock() = name_str;
+    drop(p);
+    0
+}
+
+/// `setdomainname(name, len)` — set the UTS namespace domainname.
+/// Requires CAP_SYS_ADMIN.
+pub(super) fn sys_setdomainname(name_ptr: u64, len: usize) -> u64 {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    {
+        let p = thread.process.lock();
+        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+            return EPERM;
+        }
+    }
+    if !validate_user_read_range(name_ptr, len) {
+        return EFAULT;
+    }
+    let name = unsafe { core::slice::from_raw_parts(name_ptr as *const u8, len) };
+    let name_str = core::str::from_utf8(name).unwrap_or("").to_string();
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    let mut p = thread.process.lock();
+    *p.namespaces.utsns.domainname.lock() = name_str;
+    drop(p);
     0
 }
 
