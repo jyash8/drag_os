@@ -15,25 +15,44 @@ use crate::fs::reader::{FileReader, GlobalReader, SectorReader};
 use crate::fs::tmpfs::TmpFsNode;
 use crate::fs::vfs::{FileNode, VNode};
 
-// Mount flags (Linux values)
+// Mount flags (Linux values, from <sys/mount.h>).
+//
+// These are ABI: a caller passes the number it compiled against, and a wrong
+// constant does not fail — it silently selects a different branch. `MS_REC`
+// and `MS_REMOUNT` in particular both decode as 16384 if either is wrong, so
+// every `MS_BIND|MS_REC` mount would take the remount path.
 pub const MS_RDONLY: u64 = 1;
 pub const MS_NOSUID: u64 = 2;
 pub const MS_NODEV: u64 = 4;
 pub const MS_NOEXEC: u64 = 8;
-pub const MS_BIND: u64 = 4096;
+pub const MS_SYNCHRONOUS: u64 = 16;
+pub const MS_REMOUNT: u64 = 32;
+pub const MS_MANDLOCK: u64 = 64;
+pub const MS_DIRSYNC: u64 = 128;
+pub const MS_NOSYMFOLLOW: u64 = 256;
+pub const MS_NOATIME: u64 = 1 << 10;
+pub const MS_NODIRATIME: u64 = 1 << 11;
+pub const MS_BIND: u64 = 1 << 12;
+pub const MS_MOVE: u64 = 1 << 13;
+pub const MS_REC: u64 = 1 << 14;
+pub const MS_SILENT: u64 = 1 << 15;
+pub const MS_POSIXACL: u64 = 1 << 16;
+pub const MS_UNBINDABLE: u64 = 1 << 17;
+pub const MS_PRIVATE: u64 = 1 << 18;
+pub const MS_SLAVE: u64 = 1 << 19;
+pub const MS_SHARED: u64 = 1 << 20;
+pub const MS_RELATIME: u64 = 1 << 21;
 pub const MS_MGC_VAL: u64 = 0xC0ED0000;
-pub const MS_REMOUNT: u64 = 16384;
-pub const MS_REC: u64 = 16384;
-pub const MS_SILENT: u64 = 1 << 24;
-pub const MS_SLAVE: u64 = 1 << 27;
-pub const MS_PRIVATE: u64 = 1 << 28;
+pub const MNT_FORCE: u64 = 1;
 pub const MNT_DETACH: u64 = 2;
+pub const MNT_EXPIRE: u64 = 4;
 
 /// What a mount entry's root points at.
 ///
 /// `Fs` is a full filesystem tree (ext4, tmpfs, ...).
 /// `VNode` is a single pre-resolved vnode (file bind mount, e.g. /dev/null).
 /// `Proc` / `Dev` are pseudo-filesystem dispatchers resolved on demand.
+#[derive(Clone)]
 pub enum MountRoot {
     Fs(Arc<dyn FileNode>),
     VNode(VNode),
@@ -49,45 +68,126 @@ pub struct Mount {
     /// Stored mount flags (nosuid/nodev/noexec/readonly).
     pub flags: u64,
     pub open_count: AtomicUsize,
+    /// Stack layer this mount belongs to (0 = the live root layer).
+    ///
+    /// `pivot_root(".", ".")` does not move the old tree to a *path*; it stacks
+    /// the whole old tree on top of the new root at `/`, and the following
+    /// `umount2(".", MNT_DETACH)` detaches that entire layer in one call. Since
+    /// this table stores each mount separately, the layer id is what lets one
+    /// `umount2("/")` remove every entry the old tree contributed instead of
+    /// only the topmost `/`.
+    pub layer: u32,
+}
+
+/// Outcome of resolving a path under a mount.
+pub enum MountResolve {
+    /// The path resolved to this vnode.
+    Found(VNode),
+    /// A symlink with an absolute target was reached. The target (with the
+    /// remaining components appended) must be resolved against the process
+    /// root, which is outside this mount's namespace.
+    Absolute(String),
+    /// No such entry under this mount.
+    NotFound,
 }
 
 impl Mount {
     /// Resolve `rel` (path components relative to the mount point) to a VNode.
-    /// Returns `None` if the path doesn't exist under this mount.
-    pub fn resolve(&self, rel: &str) -> Option<VNode> {
-        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    ///
+    /// Symlinks are followed, as they must be: `/bin/bwrap` is a link to
+    /// `/usr/bin/bwrap`, and stopping at the link inode hands callers a
+    /// 14-byte file whose "contents" are the link target. A relative link is
+    /// spliced back into the pending path and walked again from this mount's
+    /// root; an absolute one cannot be resolved here (it names the process
+    /// root, which may be a different mount), so it is returned for the caller.
+    pub fn resolve(&self, rel: &str) -> MountResolve {
+        let mut pending: Vec<String> = rel
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
         match &self.root {
             MountRoot::Fs(node) => {
-                if parts.is_empty() {
-                    return Some(VNode::FsNode {
-                        node: node.clone(),
-                        cursor: 0,
-                    });
-                }
                 let mut current: Arc<dyn FileNode> = node.clone();
-                for part in parts {
-                    match current.lookup(part) {
-                        Ok(n) => current = n,
-                        Err(_) => return None,
+                let mut depth = 0u32;
+                let mut i = 0usize;
+                while i < pending.len() {
+                    let part = pending[i].clone();
+                    if part == "." {
+                        pending.remove(i);
+                        continue;
                     }
+                    if part == ".." {
+                        // `rel` is canonicalised, so this only appears inside a
+                        // spliced relative link target. Drop the parent.
+                        pending.remove(i);
+                        if i > 0 {
+                            pending.remove(i - 1);
+                        }
+                        current = node.clone();
+                        i = 0;
+                        continue;
+                    }
+                    let next = match current.lookup(&part) {
+                        Ok(n) => n,
+                        Err(_) => return MountResolve::NotFound,
+                    };
+                    if let Ok(target) = next.read_link() {
+                        if depth >= 40 {
+                            return MountResolve::NotFound;
+                        }
+                        depth += 1;
+                        let rest: Vec<String> = pending[i + 1..].to_vec();
+                        if target.starts_with('/') {
+                            let mut abs = target;
+                            for r in rest {
+                                if !abs.ends_with('/') {
+                                    abs.push('/');
+                                }
+                                abs.push_str(&r);
+                            }
+                            return MountResolve::Absolute(abs);
+                        }
+                        let mut spliced: Vec<String> = pending[..i].to_vec();
+                        for t in target.split('/') {
+                            if t.is_empty() || t == "." {
+                                continue;
+                            }
+                            if t == ".." {
+                                spliced.pop();
+                            } else {
+                                spliced.push(String::from(t));
+                            }
+                        }
+                        spliced.extend(rest);
+                        pending = spliced;
+                        current = node.clone();
+                        i = 0;
+                        continue;
+                    }
+                    current = next;
+                    i += 1;
                 }
-                Some(VNode::FsNode {
+                MountResolve::Found(VNode::FsNode {
                     node: current,
                     cursor: 0,
                 })
             }
             MountRoot::VNode(vnode) => {
-                if parts.is_empty() {
-                    return Some(vnode.clone());
+                if pending.is_empty() {
+                    MountResolve::Found(vnode.clone())
+                } else {
+                    MountResolve::NotFound
                 }
-                None
             }
-            MountRoot::Proc => crate::fs::procfs::resolve_proc(&rel)
-                .map(|pf| VNode::FsNode {
+            MountRoot::Proc => match crate::fs::procfs::resolve_proc(rel) {
+                Some(pf) => MountResolve::Found(VNode::FsNode {
                     node: Arc::new(pf),
                     cursor: 0,
                 }),
-            MountRoot::Dev => None,  // resolved by legacy arms in fs::mod::lookup
+                None => MountResolve::NotFound,
+            },
+            MountRoot::Dev => MountResolve::NotFound, // resolved by legacy arms in fs::mod::lookup
         }
     }
 
@@ -97,17 +197,13 @@ impl Mount {
     }
 }
 
-pub static MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new());
-pub static ROOT_NS_MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new());
-
-pub fn resolve_mount(canonical: &str) -> Option<(Arc<Mount>, String)> {
-    // Prefer a per-process namespace once the struct landed; fall back to
-    // the global root. `MOUNTS` is retained as a bootstrap alias for the
-    // constructors that only carry it.
-    let _bootstrap = crate::fs::mount::ensure_root_namespace();
-    let mounts = MOUNTS.lock();
-    let mut best: Option<(usize, Arc<Mount>)> = None;
-    for m in mounts.iter() {
+/// Set mount flags (e.g. MS_RDONLY) on the top mount covering `canonical`.
+/// Used by `mount_setattr`. Returns Ok when a mount was found and updated.
+pub fn set_mount_flags(canonical: &str, set_flags: u64, clr_flags: u64) -> Result<(), u64> {
+    let ns = current_ns();
+    let mut mounts = ns.mounts.lock();
+    let mut best: Option<(usize, usize)> = None; // (len, index)
+    for (i, m) in mounts.iter().enumerate() {
         let mp = &m.mountpoint;
         let matches = if mp == "/" {
             true
@@ -119,23 +215,38 @@ pub fn resolve_mount(canonical: &str) -> Option<(Arc<Mount>, String)> {
         };
         if matches {
             let len = mp.len();
-            if best.as_ref().map_or(true, |(bl, _)| len > *bl) {
-                best = Some((len, Arc::clone(m)));
+            if best.as_ref().map_or(true, |(bl, _)| len >= *bl) {
+                best = Some((len, i));
             }
         }
     }
-    drop(mounts);
-    best.map(|(_, m)| {
-        let rel = if m.mountpoint == "/" {
-            canonical.trim_start_matches('/').to_string()
-        } else if canonical == m.mountpoint {
-            String::new()
-        } else {
-            canonical[m.mountpoint.len() + 1..].to_string()
-        };
-        (m, rel)
-    })
+    let (_, idx) = match best {
+        Some(b) => b,
+        None => return Err(crate::arch::x86_64::syscalls::EINVAL),
+    };
+    let mnt = &mounts[idx];
+    let new_flags = (mnt.flags | set_flags) & !clr_flags;
+    let new_mnt = Mount {
+        mountpoint: mnt.mountpoint.clone(),
+        root: mnt.root.clone(),
+        fstype: mnt.fstype,
+        source: mnt.source.clone(),
+        flags: new_flags,
+        open_count: AtomicUsize::new(0),
+        layer: 0,
+    };
+    mounts.remove(idx);
+    mounts.push(Arc::new(new_mnt));
+    Ok(())
 }
+
+pub static MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new());
+pub static ROOT_NS_MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new());
+
+/// Source of `Mount::layer` ids. Monotonic and global; ids only need to be
+/// unique among the mounts present in one namespace, which a global counter
+/// trivially guarantees.
+static NEXT_LAYER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 fn is_pseudo(fstype: &str) -> bool {
     matches!(fstype, "proc" | "sysfs" | "devtmpfs" | "tmpfs")
@@ -149,23 +260,145 @@ pub fn mount_add(m: Mount) -> Result<(), u64> {
     Ok(())
 }
 
-pub fn mount_remove(mountpoint: &str, _flags: u64) -> Result<(), u64> {
-    if mountpoint == "/" {
-        return Err(crate::arch::x86_64::syscalls::EINVAL);
-    }
+pub fn mount_remove(mountpoint: &str, flags: u64) -> Result<(), u64> {
+    let detach = flags & MNT_DETACH != 0;
     let ns = current_ns();
     let mut mounts = ns.mounts.lock();
+
+    if mountpoint == "/" {
+        // "/" is normally the namespace root and cannot be unmounted. It can
+        // only be unmounted when it is *stacked*: `pivot_root(".", ".")` puts
+        // the old root on top of the new root at "/", and the following
+        // `umount2(".", MNT_DETACH)` removes that layer to reveal the new root.
+        // Removing the last remaining "/" would leave no root at all.
+        let idxs: Vec<usize> = mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.mountpoint == "/")
+            .map(|(i, _)| i)
+            .collect();
+        if idxs.is_empty() {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        let i = *idxs.last().unwrap();
+        if !detach && mounts[i].open_count.load(Ordering::Relaxed) > 0 {
+            return Err(crate::arch::x86_64::syscalls::EBUSY);
+        }
+        let layer = mounts[i].layer;
+        if layer != 0 {
+            // The topmost "/" is part of a stacked pivot_root layer: detach
+            // the whole layer at once, not just the visible entry, so the new
+            // root is revealed instead of another old mount at "/".
+            mounts.retain(|m| m.layer != layer);
+            return Ok(());
+        }
+        if idxs.len() < 2 {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        mounts.remove(i);
+        return Ok(());
+    }
+
     let idx = mounts.iter().rposition(|m| m.mountpoint == mountpoint);
     match idx {
         Some(i) => {
-            if mounts[i].open_count.load(Ordering::Relaxed) > 0 {
+            if !detach && mounts[i].open_count.load(Ordering::Relaxed) > 0 {
                 return Err(crate::arch::x86_64::syscalls::EBUSY);
             }
             mounts.remove(i);
+            // Detaching a mount detaches its subtree with it. A plain umount
+            // of a directory that still has submounts is EBUSY on Linux; we
+            // only cascade here for the lazy (MNT_DETACH) case, which is what
+            // bubblewrap uses for `/oldroot`.
+            if detach {
+                let prefix = alloc::format!("{}/", mountpoint.trim_end_matches('/'));
+                mounts.retain(|m| !m.mountpoint.starts_with(&prefix));
+            }
             Ok(())
         }
         None => Err(crate::arch::x86_64::syscalls::EINVAL),
     }
+}
+
+/// Apply `pivot_root` to the current mount namespace.
+///
+/// `new_root` is the canonical path (in the current namespace) that becomes
+/// the new `/`. `put_old` is where the old root tree is moved, expressed as an
+/// absolute path *in the new root* (e.g. `/oldroot`). When `put_old == "/"`
+/// (the `pivot_root(".", ".")` idiom) the old root tree is stacked at the same
+/// paths as the new tree; the following `umount2(".", MNT_DETACH)` detaches it.
+///
+/// The rebuild keeps the new-root tree *first* and the old-root tree *last*:
+/// `resolve` prefers the last mount on a length tie, so the old root is on top
+/// (as Linux stacks it), and `mount_remove("/")` removes that top layer.
+pub fn pivot_mounts(new_root: &str, put_old: &str) {
+    let ns = current_ns();
+    let mut mounts = ns.mounts.lock();
+    let old: Vec<Arc<Mount>> = mounts.drain(..).collect();
+
+    let nr = {
+        let t = new_root.trim_end_matches('/');
+        if t.is_empty() { "/" } else { t }
+    };
+    let po = {
+        let t = put_old.trim_end_matches('/');
+        if t.is_empty() { "/" } else { t }
+    };
+    // `pivot_root(".", ".")` stacks the old tree at `/`; tag every old-tree
+    // entry so a single `umount2("/", MNT_DETACH)` can drop the whole layer.
+    let stacking = po == "/";
+    let layer = if stacking {
+        NEXT_LAYER.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
+
+    let mut new_tree: Vec<Arc<Mount>> = Vec::new();
+    let mut old_tree: Vec<Arc<Mount>> = Vec::new();
+
+    for m in old {
+        let mp = m.mountpoint.as_str();
+        let under = fs_core::path::covers(nr, mp);
+        let new_mp = if under {
+            // Strip the new-root prefix; the new root itself becomes "/".
+            let suffix = if mp == nr { "" } else { &mp[nr.len()..] };
+            let mut s = String::from("/");
+            s.push_str(suffix.trim_start_matches('/'));
+            s
+        } else {
+            // Move the whole old tree under put_old. `put_old == "/"` leaves
+            // the paths unchanged (stacked on top of the new tree).
+            let mut s = String::from(po);
+            if mp != "/" {
+                if !s.ends_with('/') {
+                    s.push('/');
+                }
+                s.push_str(mp.trim_start_matches('/'));
+            }
+            s
+        };
+        let rebuilt = Arc::new(Mount {
+            mountpoint: new_mp,
+            root: m.root.clone(),
+            fstype: m.fstype,
+            source: m.source.clone(),
+            flags: m.flags,
+            open_count: AtomicUsize::new(0),
+            layer: if under { 0 } else { layer },
+        });
+        if under {
+            new_tree.push(rebuilt);
+        } else {
+            old_tree.push(rebuilt);
+        }
+    }
+
+    // The old tree is stacked *on top* at `put_old`, so it must come last:
+    // `resolve_mount_in` prefers the last mount on a length tie. For the
+    // non-stacking pivot the two trees occupy disjoint paths and order is
+    // irrelevant.
+    mounts.extend(new_tree);
+    mounts.extend(old_tree);
 }
 
 pub enum MountSource {
@@ -197,6 +430,7 @@ pub struct ProcFs;
 pub struct SysFs;
 pub struct DevTmpFs;
 pub struct TmpFs;
+pub struct DevPtsFs;
 pub struct Ext4Filesystem;
 pub struct Ext2Filesystem;
 pub struct FuseFilesystem;
@@ -224,6 +458,13 @@ impl Filesystem for DevTmpFs {
 
 impl Filesystem for TmpFs {
     fn name(&self) -> &'static str { "tmpfs" }
+    fn mount(&self, _source: MountSource, _flags: u64) -> Result<Arc<dyn FileNode>, u64> {
+        Ok(TmpFsNode::new_dir_node())
+    }
+}
+
+impl Filesystem for DevPtsFs {
+    fn name(&self) -> &'static str { "devpts" }
     fn mount(&self, _source: MountSource, _flags: u64) -> Result<Arc<dyn FileNode>, u64> {
         Ok(TmpFsNode::new_dir_node())
     }
@@ -281,6 +522,7 @@ pub fn register_default_filesystems() {
     fs.push(Box::new(SysFs));
     fs.push(Box::new(DevTmpFs));
     fs.push(Box::new(TmpFs));
+    fs.push(Box::new(DevPtsFs));
     fs.push(Box::new(Ext4Filesystem));
     fs.push(Box::new(Ext2Filesystem));
     fs.push(Box::new(FuseFilesystem));
@@ -297,14 +539,19 @@ pub fn register_pseudo_mounts() {
         ("/tmp", "tmpfs"),
     ];
     for (mp, fs) in mounts {
-        let root = TmpFsNode::new_dir_node();
+        let root = if mp == "/proc" {
+            MountRoot::Proc
+        } else {
+            MountRoot::Fs(TmpFsNode::new_dir_node())
+        };
         let m = Mount {
             mountpoint: String::from(mp),
-            root: MountRoot::Fs(root),
+            root,
             fstype: fs,
             source: None,
             flags: 0,
             open_count: AtomicUsize::new(0),
+            layer: 0,
         };
         let _ = mount_add(m);
     }
@@ -315,20 +562,26 @@ pub fn register_pseudo_mounts() {
         source: None,
         flags: 0,
         open_count: AtomicUsize::new(0),
+        layer: 0,
     };
     let _ = mount_add(m);
     ensure_root_namespace();
 }
 pub fn record_open(path: &str) {
     let canonical = crate::fs::canonicalize_path("/", path);
-    if let Some((m, _)) = resolve_mount(&canonical) {
+    // Resolve through the *current* namespace's mount list. The legacy
+    // `resolve_mount` reads the global `MOUNTS`, which `ensure_root_namespace`
+    // drains into the root namespace on first use — so this accounting would
+    // find nothing after boot and `umount2` would not report EBUSY while a
+    // file on the mount is open.
+    if let Some((m, _)) = resolve_mount_current(&canonical) {
         m.open_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 pub fn record_close(path: &str) {
     let canonical = crate::fs::canonicalize_path("/", path);
-    if let Some((m, _)) = resolve_mount(&canonical) {
+    if let Some((m, _)) = resolve_mount_current(&canonical) {
         let c = m.open_count.load(Ordering::Relaxed);
         if c > 0 {
             m.open_count.fetch_sub(1, Ordering::Relaxed);
@@ -362,6 +615,13 @@ pub fn current_mounts() -> Arc<MountNamespace> {
     ensure_root_namespace()
 }
 
+/// Find the mount that covers `canonical` in `ns`.
+///
+/// The longest mount point wins; on a tie the *last* entry wins, because
+/// `mount_add` appends and Linux stacks a new mount on top of an older one at
+/// the same point. `pivot_root(".", ".")` relies on this: the old-root layer is
+/// appended after the new tree and must be the visible one until it is
+/// detached.
 pub fn resolve_mount_in(ns: &Arc<MountNamespace>, canonical: &str) -> Option<(Arc<Mount>, String)> {
     let mounts = ns.mounts.lock();
     let mut best: Option<(usize, Arc<Mount>)> = None;
@@ -372,7 +632,7 @@ pub fn resolve_mount_in(ns: &Arc<MountNamespace>, canonical: &str) -> Option<(Ar
         else { canonical.starts_with(mp.as_str()) && canonical.as_bytes().get(mp.len()) == Some(&b'/') };
         if matches {
             let len = mp.len();
-            if best.as_ref().map_or(true, |(bl, _)| len > *bl) {
+            if best.as_ref().map_or(true, |(bl, _)| len >= *bl) {
                 best = Some((len, Arc::clone(m)));
             }
         }
