@@ -90,13 +90,13 @@ git commit -m "verify(sandbox): path resolution stays within root"
 - Consumes: nothing.
 - Produces: Verus model of seccomp filter stack evaluation; predicate `fail_closed(filters, nr)` → every filter must return ALLOW, unknown actions → KILL.
 
-- [ ] **Step 1:** Write Verus model: filter list, evaluation order, actions (ALLOW/ERRNO/TRAP/KILL/unknown). Prove that if any filter returns non-ALLOW, the syscall does not proceed; unknown actions kill.
+- [x] **Step 1:** Write Verus model: filter list, evaluation order, actions (ALLOW/ERRNO/TRAP/KILL/unknown). Prove that if any filter returns non-ALLOW, the syscall does not proceed; unknown actions kill.
 
 Run: `verus docs/superpowers/verus/seccomp.vrs` → Expected: FAIL
 
-- [ ] **Step 2:** Implement model + proof.
+- [x] **Step 2:** Implement model + proof.
 
-Run: `verus docs/superpowers/verus/seccomp.vrs` → Expected: PASS
+Run: `verus docs/superpowers/verus/seccomp.vrs` → Expected: PASS (verified; `docs/superpowers/verus/seccomp.vrs`)
 
 - [ ] **Step 3:** Commit.
 
