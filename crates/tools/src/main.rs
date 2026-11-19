@@ -19,7 +19,8 @@ COMMANDS:
     build-fs            Build filesystem staging (initrd.tar & disk.img)
     run / qemu          Launch QEMU (2GB RAM, SMP 2, VirtIO, Audio)
     ssh [ARGS...]       SSH into DragOS kernel over forwarded port 2222
-    test [NAME]         Run automated test suite (e.g. `test all`, `test fork_test`)
+    test [NAME]         Run automated test suite (e.g. `test all`, `test fork_test`);
+                        `test --fast` scales all timeouts to half
 
 OPTIONS:
     --gdb               (for run/qemu) Start QEMU with GDB stub on port 1234
@@ -158,10 +159,14 @@ fn main() {
         "test" => {
             let mut target = None;
             let mut verbose = false;
+            let mut fast = false;
 
             for arg in &args[1..] {
                 if arg == "--verbose" || arg == "-v" {
                     verbose = true;
+                } else if arg == "--fast" {
+                    // Half the per-test timeouts for quicker iteration.
+                    fast = true;
                 } else if arg == "--gl" {
                     unsafe { std::env::set_var("DRAGOS_TEST_GL", "1") };
                 } else if !arg.starts_with('-') && target.is_none() {
@@ -169,7 +174,7 @@ fn main() {
                 }
             }
 
-            if let Err(e) = test_runner::run_all_tests(&root, target, verbose) {
+            if let Err(e) = test_runner::run_all_tests(&root, target, verbose, fast) {
                 eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
                 exit(1);
             }

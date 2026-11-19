@@ -468,8 +468,15 @@ fn spawn_net_fixture() -> bool {
 /// One-time guard so the fixture binds at most once per process.
 static NET_FIXTURE: std::sync::Once = std::sync::Once::new();
 
-pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool) -> Result<(), String> {
+pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: bool) -> Result<(), String> {
     let all = all_tests();
+
+    // Fast mode halves every per-test timeout — the suite spends most of its
+    // wall time waiting out timeouts of failing/slow tests, so this is the
+    // biggest speedup available (roughly 15 min → ~9 min). Tests that are
+    // genuinely slow lose coverage at half the timeout; for those, run them
+    // individually by name.
+    let timeout_scale: f64 = if fast { 0.5 } else { 1.0 };
     
     // Filter by target if specified - collect into owned Vec
     let tests_to_run: Vec<TestCase> = if let Some(t) = target {
@@ -580,7 +587,7 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool) -> Result
         
         // Wait for SHELL_READY marker, then send the test command
         let start = Instant::now();
-        let timeout = Duration::from_secs(tc.timeout_secs);
+        let timeout = Duration::from_secs((tc.timeout_secs as f64 * timeout_scale).ceil() as u64);
         let mut found = vec![false; tc.expected.len()];
         let mut timed_out = false;
         let mut child_dropped = false;
@@ -631,7 +638,7 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool) -> Result
         let all_found = found.iter().all(|&f| f);
         
         if timed_out {
-            println!("\x1b[31m[FAIL] {} - timed out after {}s\x1b[0m", tc.name, tc.timeout_secs);
+            println!("\x1b[31m[FAIL] {} - timed out after {}s\x1b[0m", tc.name, timeout.as_secs());
             fail_count += 1;
         } else if child_dropped && !all_found {
             println!("\x1b[31m[FAIL] {} - QEMU exited unexpectedly\x1b[0m", tc.name);
