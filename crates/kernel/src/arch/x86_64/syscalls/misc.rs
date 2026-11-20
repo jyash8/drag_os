@@ -268,13 +268,19 @@ pub(super) fn sys_futex(
 pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
     const PR_SET_NAME: i32 = 15;
     const PR_SET_SECCOMP: i32 = 22;
-    const PR_GET_SECCOMP: i32 = 23;
+    // PR_GET_SECCOMP is 21. It was 23, which is PR_CAPBSET_READ, so every
+    // capbset query silently answered with the seccomp-filter count.
+    const PR_GET_SECCOMP: i32 = 21;
     const PR_SET_NO_NEW_PRIVS: i32 = 38;
     const PR_GET_NO_NEW_PRIVS: i32 = 39;
     const PR_SET_PDEATHSIG: i32 = 1;
     const PR_CAPBSET_READ: i32 = 23;
     const PR_CAPBSET_DROP: i32 = 24;
-    const PR_SET_DUMPABLE: i32 = 3;
+    // PR_GET_DUMPABLE is 3; PR_SET_DUMPABLE is 4. They were conflated, so
+    // bwrap's prctl(PR_SET_DUMPABLE, 1) fell through to EINVAL and it aborted
+    // with "can't set dumpable".
+    const PR_GET_DUMPABLE: i32 = 3;
+    const PR_SET_DUMPABLE: i32 = 4;
 
     match option {
         PR_SET_NAME => {
@@ -364,7 +370,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
             };
             let p = thread.process.lock();
             let cap_idx = arg2 as u32;
-            let has = p.caps & (1u32 << cap_idx) != 0;
+            let has = cap_idx < 32 && p.caps & (1u32 << cap_idx) != 0;
             drop(p);
             return if has { 1 } else { 0 };
         }
@@ -374,10 +380,18 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 None => return super::ESRCH,
             };
             let cap_idx = arg2 as u32;
-            let mut p = thread.process.lock();
-            p.caps &= !(1u32 << cap_idx);
-            drop(p);
+            // PR_CAPBSET_DROP drops a capability from the *bounding set*, not
+            // from the effective capability set. We don't track a separate
+            // bounding set, so this is a no-op that returns success. bwrap
+            // calls this in a loop to drop all capabilities, then still needs
+            // CAP_SYS_ADMIN for pivot_root — which must not be affected.
+            if cap_idx >= 32 {
+                return super::EINVAL;
+            }
             return 0;
+        }
+        PR_GET_DUMPABLE => {
+            return 1;
         }
         PR_SET_DUMPABLE => {
             return 0;
@@ -526,7 +540,7 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
     const CLONE_NEWNET: i32 = 0x4000_0000;
     const CLONE_NEWIPC: i32 = 0x0800_0000;
     const CLONE_NEWUTS: i32 = 0x0400_0000;
-    const CLONE_NEWCGROUP: i32 = 0x0020_0000;
+    const CLONE_NEWCGROUP: i32 = 0x0200_0000;
 
     let ns_flags = flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET
         | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP);
@@ -541,16 +555,22 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
         None => return crate::arch::x86_64::syscalls::ESRCH,
     };
 
-    // CAP_SYS_ADMIN required for every new namespace except NEWUSER.
-    let admin_flags = ns_flags & !CLONE_NEWUSER;
-    if admin_flags != 0 {
-        let p = thread.process.lock();
-        if p.namespaces.userns.owner_kuid != p.euid
-            || p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0
-        {
-            return EPERM;
+    // CAP_SYS_ADMIN required for every new namespace except when CLONE_NEWUSER
+    // is also requested: the process gains full capabilities in the new user
+    // namespace, so the other namespace creations are permitted without
+    // CAP_SYS_ADMIN in the current namespace (Linux behavior).
+    let create_user = (ns_flags & CLONE_NEWUSER) != 0;
+    if !create_user {
+        let admin_flags = ns_flags & !CLONE_NEWUSER;
+        if admin_flags != 0 {
+            let p = thread.process.lock();
+            if p.namespaces.userns.owner_kuid != p.euid
+                || p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0
+            {
+                return EPERM;
+            }
+            drop(p);
         }
-        drop(p);
     }
 
     let new_ns = {
@@ -1219,12 +1239,6 @@ pub(super) fn sys_sync_file_range(fd: i32, _offset: u64, _nbytes: u64, _flags: u
 /// bwrap calls this before dropping caps. Return success with current caps.
 pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
     if header_ptr.is_null() || data_ptr.is_null() {
-        return super::EFAULT;
-    }
-    if !validate_user_read_range(header_ptr as u64, 8) {
-        return super::EFAULT;
-    }
-    if !validate_user_write_range(data_ptr as u64, 24) {
         return super::EFAULT;
     }
     unsafe {

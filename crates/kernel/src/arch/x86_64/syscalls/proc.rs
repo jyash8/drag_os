@@ -8,7 +8,7 @@ pub(crate) const CLONE_NEWPID: u64 = 0x2000_0000;
 pub(crate) const CLONE_NEWNET: u64 = 0x4000_0000;
 pub(crate) const CLONE_NEWIPC: u64 = 0x0800_0000;
 pub(crate) const CLONE_NEWUTS: u64 = 0x0400_0000;
-pub(crate) const CLONE_NEWCGROUP: u64 = 0x0020_0000;
+pub(crate) const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 
 pub(super) fn sys_getpid() -> u64 {
     with_current_process(|p| {
@@ -89,7 +89,11 @@ pub fn setuid(p: &mut Process, uid: u32) -> u64 {
 /// actually cost the process its access — without this call the uid would
 /// change and every DAC bypass would survive it.
 pub fn recompute_caps(p: &mut Process) {
-    p.caps = if p.euid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    // Map the effective uid through the user namespace. A process that wrote
+    // uid_map (mapping outside 1000 → inside 0) should be seen as uid 0 inside
+    // its namespace and get full capabilities.
+    let mapped_uid = p.namespaces.userns.map_uid(p.euid);
+    p.caps = if mapped_uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
 }
 
 pub(super) fn sys_setgid(gid: u32) -> u64 {
@@ -339,10 +343,16 @@ pub(super) fn sys_clone(
             return EINVAL;
         }
         let p = parent.process.lock();
-        // CAP_SYS_ADMIN required for every new namespace except NEWUSER.
-        let admin_flags = ns_flags & !CLONE_NEWUSER;
-        if admin_flags != 0 && p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
-            return EPERM;
+        // CAP_SYS_ADMIN required for new namespaces, EXCEPT when CLONE_NEWUSER
+        // is also requested: the process gains full capabilities in the new
+        // user namespace, so the other namespace creations are permitted
+        // without CAP_SYS_ADMIN in the current namespace (Linux behavior).
+        let create_user = (ns_flags & CLONE_NEWUSER) != 0;
+        if !create_user {
+            let admin_flags = ns_flags & !CLONE_NEWUSER;
+            if admin_flags != 0 && p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+                return EPERM;
+            }
         }
         let owner_kuid = p.euid;
         drop(p);
@@ -408,6 +418,12 @@ pub(super) fn sys_clone(
             let mut child = p.fork_from(new_pid, child_cr3);
             if let Some(ns) = &new_namespaces {
                 child.namespaces = ns.clone();
+                // When creating a new user namespace, the child gains full
+                // capabilities in that namespace (Linux semantics), regardless
+                // of the parent's (possibly unprivileged) capabilities.
+                if (ns_flags & CLONE_NEWUSER) != 0 {
+                    child.caps = crate::fs::perm::CAP_ALL;
+                }
                 // Register child as pid 1 in its new PID namespace.
                 if (flags & CLONE_NEWPID) != 0 {
                     child.namespaces.pidns.register(new_pid);
@@ -1396,11 +1412,13 @@ pub(super) fn sys_setpgid(pid: i64, pgid: i64) -> u64 {
     let Some(proc) = table.get(&target_pid) else {
         return ESRCH;
     };
-    let mut p = proc.lock();
-    if p.status == ProcessStatus::Zombie {
-        return ESRCH;
+    {
+        let mut p = proc.lock();
+        if p.status == ProcessStatus::Zombie {
+            return ESRCH;
+        }
+        p.pgid = new_pgid;
     }
-    p.pgid = new_pgid;
     0
 }
 
@@ -1409,13 +1427,32 @@ pub(super) fn sys_getpgid(pid: i64) -> u64 {
     let me = with_current_process(|p| p.pid);
     let target = if pid <= 0 { me } else { pid as u64 };
     if target == me {
-        return with_current_process(|p| p.pgid);
+        return with_current_process(|p| {
+            // pgid is stored globally; translate to the caller's PID namespace,
+            // the same way getpid() translates p.pid. Without this, getpgid()
+            // returns the global pgid while getpid() returns the local pid,
+            // and they disagree whenever PidNamespaceModel assigned local ids
+            // that differ from global ids (register() hands out 1,2,3,...).
+            p.namespaces
+                .pidns
+                .to_local(p.pgid)
+                .map(|l| l as u64)
+                .unwrap_or(p.pgid)
+        });
     }
     let table = PROCESS_TABLE.lock();
     match table.get(&target) {
         Some(proc) => {
             let p = proc.lock();
-            if p.status == ProcessStatus::Zombie { ESRCH } else { p.pgid }
+            if p.status == ProcessStatus::Zombie {
+                ESRCH
+            } else {
+                p.namespaces
+                    .pidns
+                    .to_local(p.pgid)
+                    .map(|l| l as u64)
+                    .unwrap_or(p.pgid)
+            }
         }
         None => ESRCH,
     }
@@ -1458,7 +1495,13 @@ pub(super) fn sys_setsid() -> u64 {
 /// asserts `getsid(0) == getppid()` — the leader's pid.
 pub(super) fn sys_getsid(pid: i64) -> u64 {
     if pid == 0 {
-        with_current_process(|p| p.sid)
+        with_current_process(|p| {
+            p.namespaces
+                .pidns
+                .to_local(p.sid)
+                .map(|l| l as u64)
+                .unwrap_or(p.sid)
+        })
     } else {
         let table = PROCESS_TABLE.lock();
         if let Some(proc) = table.get(&(pid as u64)) {
@@ -1466,7 +1509,11 @@ pub(super) fn sys_getsid(pid: i64) -> u64 {
             if p.status == ProcessStatus::Zombie {
                 return ESRCH;
             }
-            p.sid
+            p.namespaces
+                .pidns
+                .to_local(p.sid)
+                .map(|l| l as u64)
+                .unwrap_or(p.sid)
         } else {
             ESRCH
         }
