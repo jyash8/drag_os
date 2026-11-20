@@ -89,6 +89,8 @@ pub enum MountResolve {
     Absolute(String),
     /// No such entry under this mount.
     NotFound,
+    /// The walk was denied by `may_search` on a directory (DAC search check).
+    Denied,
 }
 
 impl Mount {
@@ -100,7 +102,10 @@ impl Mount {
     /// spliced back into the pending path and walked again from this mount's
     /// root; an absolute one cannot be resolved here (it names the process
     /// root, which may be a different mount), so it is returned for the caller.
-    pub fn resolve(&self, rel: &str) -> MountResolve {
+    pub fn resolve<F>(&self, rel: &str, may_search: F) -> MountResolve
+    where
+        F: Fn(&dyn FileNode) -> Result<(), crate::fs::LookupError>,
+    {
         let mut pending: Vec<String> = rel
             .split('/')
             .filter(|s| !s.is_empty())
@@ -127,6 +132,14 @@ impl Mount {
                         current = node.clone();
                         i = 0;
                         continue;
+                    }
+                    // DAC: we descend through `current` to look up `part`, so
+                    // the caller must be able to search it. The tail walk in
+                    // `lookup_relative_to_checked_inner` does this check too,
+                    // but that path is unreachable for paths served by this
+                    // mount table — so the mount table path needs it here.
+                    if let Err(_) = may_search(&*current) {
+                        return MountResolve::Denied;
                     }
                     let next = match current.lookup(&part) {
                         Ok(n) => n,

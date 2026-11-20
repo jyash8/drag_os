@@ -117,6 +117,7 @@ pub fn mount_root() -> bool {
                 source: Some(String::from("vda")),
                 flags: 0,
                 open_count: core::sync::atomic::AtomicUsize::new(0),
+                layer: 0,
             }).ok();
             dentry_clear();
             return true;
@@ -136,6 +137,7 @@ pub fn mount_root() -> bool {
                 source: Some(String::from("vda")),
                 flags: 0,
                 open_count: core::sync::atomic::AtomicUsize::new(0),
+                layer: 0,
             }).ok();
             dentry_clear();
             return true;
@@ -146,39 +148,36 @@ pub fn mount_root() -> bool {
 }
 
 pub fn canonicalize_path(cwd: &str, path: &str) -> alloc::string::String {
-    use alloc::string::String;
-    use alloc::vec::Vec;
+    fs_core::path::canonicalize_path(cwd, path)
+}
 
-    let absolute = if path.starts_with('/') {
-        String::from(path)
-    } else {
-        let mut s = String::from(cwd);
-        if !s.ends_with('/') {
-            s.push('/');
+/// Canonical absolute path in the *caller's* namespace.
+///
+/// `lookup()` resolves a path by prefixing the process root onto absolute
+/// paths and using the process cwd for relative ones. Anything that records a
+/// path for later comparison (mount points, a new root) must use the same
+/// rule, or a mount made with a relative target — which is exactly what bwrap
+/// does after `chdir(base_path)` — is stored as `"proc"` and never matches the
+/// canonical `"/newroot/proc"` a later lookup produces.
+pub fn canonicalize_user(path: &str) -> alloc::string::String {
+    let (cwd, root) = match crate::tasks::current_thread() {
+        Some(t) => {
+            let p = t.process.lock();
+            (p.cwd.clone(), p.root.clone())
         }
-        s.push_str(path);
-        s
+        None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
     };
-
-    let mut parts: Vec<&str> = Vec::new();
-    for part in absolute.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        } else if part == ".." {
-            parts.pop();
-        } else {
-            parts.push(part);
+    let full = if path.starts_with('/') {
+        let mut p = root;
+        if !p.ends_with('/') {
+            p.push('/');
         }
-    }
-
-    let mut res = String::from("/");
-    for (i, part) in parts.iter().enumerate() {
-        res.push_str(part);
-        if i + 1 < parts.len() {
-            res.push('/');
-        }
-    }
-    res
+        p.push_str(&path[1..]);
+        p
+    } else {
+        alloc::string::String::from(path)
+    };
+    canonicalize_path(&cwd, &full)
 }
 
 pub fn lookup(path: &str) -> Option<VNode> {
@@ -247,6 +246,14 @@ pub fn lookup_checked(path: &str) -> Result<VNode, LookupError> {
 }
 
 pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, LookupError> {
+    lookup_relative_to_checked_inner(cwd, path, 0)
+}
+
+fn lookup_relative_to_checked_inner(
+    cwd: &str,
+    path: &str,
+    depth: u32,
+) -> Result<VNode, LookupError> {
     let canonical = canonicalize_path(cwd, path);
     // The caller's identity, fetched once, before any lock is taken: the walk
     // below holds ROOT_NODE while it descends and `current_creds` locks the
@@ -263,6 +270,7 @@ pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, Lookup
         }
     }
 
+    let mut clean_owned: Option<alloc::string::String> = None;
     let clean = canonical.trim_start_matches('/');
 
     // Descending into a directory needs the right to search it. This is what
@@ -286,19 +294,52 @@ pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, Lookup
 
     // Phase 1: consult the mount table before the legacy hardcoded arms.
     if let Some((mnt, rel)) = crate::fs::mount::resolve_mount_current(&canonical) {
-        // Resolve `rel` under the mount root. Proc/Dev mounts return None here
-        // and fall through to the legacy arms below (e.g. /proc/self, /dev/null).
-        if let Some(vnode) = mnt.resolve(&rel) {
-            dentry_insert(&canonical, vnode.clone());
-            return Ok(vnode);
-        }
-        // If the mount is Proc/Dev and resolve returned None, fall through
-        // to legacy arms below. For Fs/VNode mounts, None means NotFound.
-        match mnt.root {
-            crate::fs::mount::MountRoot::Proc | crate::fs::mount::MountRoot::Dev => {}
-            _ => return Err(LookupError::NotFound),
+        // Resolve `rel` under the mount root. Proc/Dev mounts return NotFound
+        // here and fall through to the legacy arms below (e.g. /proc/self,
+        // /dev/null).
+        match mnt.resolve(&rel, &|dir: &dyn FileNode| may_search(dir)) {
+            crate::fs::mount::MountResolve::Found(vnode) => {
+                dentry_insert(&canonical, vnode.clone());
+                return Ok(vnode);
+            }
+            crate::fs::mount::MountResolve::Denied => return Err(LookupError::Denied),
+            crate::fs::mount::MountResolve::Absolute(target) => {
+                // A symlink inside this mount named the process root, which is
+                // outside the mount. Re-enter at the top so mount resolution
+                // runs again for the target.
+                if depth >= 40 {
+                    return Err(LookupError::NotFound);
+                }
+                let root_prefix = match crate::tasks::current_thread() {
+                    Some(t) => t.process.lock().root.clone(),
+                    None => String::from("/"),
+                };
+                let mut resolved = root_prefix;
+                if !resolved.ends_with('/') {
+                    resolved.push('/');
+                }
+                resolved.push_str(target.trim_start_matches('/'));
+                return lookup_relative_to_checked_inner("/", &resolved, depth + 1);
+            }
+            crate::fs::mount::MountResolve::NotFound => {
+                // A devtmpfs/devpts mount's entries are the kernel's synthetic
+                // device nodes, not files on the underlying filesystem, so they
+                // exist wherever the mount appears. bubblewrap resolves its
+                // bind sources through `/oldroot/dev/null` after the first
+                // pivot_root; without this remap that path is simply "not a
+                // file" and every `--dev` setup dies.
+                if mnt.fstype == "devtmpfs" {
+                    clean_owned = Some(alloc::format!("dev/{}", rel));
+                } else if mnt.fstype == "devpts" {
+                    clean_owned = Some(alloc::format!("dev/pts/{}", rel));
+                } else if !matches!(mnt.root, crate::fs::mount::MountRoot::Proc) {
+                    return Err(LookupError::NotFound);
+                }
+            }
         }
     }
+
+    let clean = clean_owned.as_deref().unwrap_or(clean);
 
     if clean == "dev/pcspeaker" {
         return Ok(VNode::PcSpeakerDevice);
@@ -417,6 +458,9 @@ pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, Lookup
     }
     if clean == "dev/null" || clean == "dev/zero" || clean == "dev/urandom" || clean == "dev/random" {
         return Ok(VNode::NullDevice);
+    }
+    if clean == "dev/full" {
+        return Ok(VNode::FullDevice);
     }
     // ponytail: the serial console, as its own node rather than another VT alias.
     // A TtyDevice write never reaches COM1, so this is the only way userspace
@@ -556,14 +600,62 @@ pub fn lookup_relative_to_checked(cwd: &str, path: &str) -> Result<VNode, Lookup
             dentry_insert(&canonical, vnode.clone());
             return Ok(vnode);
         }
-        for component in clean.split('/') {
-            if component.is_empty() { continue; }
+        let components: Vec<&str> = clean.split('/').filter(|c| !c.is_empty()).collect();
+        let mut walked: Vec<&str> = Vec::new();
+        for (idx, component) in components.iter().enumerate() {
             may_search(&*current)?;
-            if let Ok(next) = current.lookup(component) {
-                current = next;
-            } else {
-                return Err(LookupError::NotFound);
+            let next = match current.lookup(component) {
+                Ok(next) => next,
+                Err(_) => return Err(LookupError::NotFound),
+            };
+            // Follow a symlink at *any* position. A symlink in the middle of a
+            // path used to make the walk try to descend into the link inode,
+            // which is not a directory, so `/bin/bwrap` (a link to
+            // `/usr/bin/bwrap`) resolved to the 14-byte link target and
+            // execve loaded that as an ELF. `read_link` returns EINVAL for
+            // everything that is not a link, so this costs one cheap call on
+            // the common path.
+            if let Ok(target) = next.read_link() {
+                if depth >= 40 {
+                    // Linux answers ELOOP; a walk that cannot terminate is a
+                    // failure either way.
+                    return Err(LookupError::NotFound);
+                }
+                let rest = &components[idx + 1..];
+                let mut resolved = String::new();
+                if target.starts_with('/') {
+                    // An absolute link target resolves against the process
+                    // root, which is the prefix `lookup()` puts on absolute
+                    // paths. Re-entering at the top also re-runs mount
+                    // resolution for the target.
+                    let root_prefix = match crate::tasks::current_thread() {
+                        Some(t) => t.process.lock().root.clone(),
+                        None => String::from("/"),
+                    };
+                    resolved.push_str(&root_prefix);
+                    if !resolved.ends_with('/') {
+                        resolved.push('/');
+                    }
+                    resolved.push_str(target.trim_start_matches('/'));
+                } else {
+                    // Relative to the directory that contains the link.
+                    resolved.push('/');
+                    for w in &walked {
+                        resolved.push_str(w);
+                        resolved.push('/');
+                    }
+                    resolved.push_str(&target);
+                }
+                for r in rest {
+                    if !resolved.ends_with('/') {
+                        resolved.push('/');
+                    }
+                    resolved.push_str(r);
+                }
+                return lookup_relative_to_checked_inner("/", &resolved, depth + 1);
             }
+            current = next;
+            walked.push(*component);
         }
         let vnode = VNode::FsNode { node: current, cursor: 0 };
         dentry_insert(&canonical, vnode.clone());
@@ -654,7 +746,7 @@ pub fn create(path: &str, is_dir: bool, mode: u32) -> Option<VNode> {
 
     // Phase 1: consult the mount table for real filesystems.
     if let Some((mnt, rel)) = crate::fs::mount::resolve_mount_current(&canonical) {
-        if mnt.mountpoint != "/" && !rel.is_empty() {
+        if !rel.is_empty() {
             let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
                 let leaf = parts[parts.len() - 1];
