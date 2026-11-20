@@ -81,6 +81,7 @@ pub fn build_child_kernel_stack(
     r13: u64,
     r14: u64,
     r15: u64,
+    child_rdx: u64,
 ) -> (u64, u64, u64) {
     let stack_top = alloc_kernel_stack();
     let syscall_stack_top = alloc_syscall_stack();
@@ -95,7 +96,13 @@ pub fn build_child_kernel_stack(
         *frame.add(0) = 0; // rax (fork returns 0 in child)
         *frame.add(1) = rbx;
         *frame.add(2) = 0; // rcx (scratch)
-        *frame.add(3) = 0; // rdx (scratch)
+        // Initial rdx on the child's resume frame. Clone3 children must
+        // resume the syscall return with the parent's user registers;
+        // glibc's __GI___clone3 child path is `call *%rdx` and expects the
+        // thread-function pointer (the syscall's user rdx) here — the frame
+        // otherwise seeds 0, so the child calls NULL. For fork/clone
+        // children it stays the scratch 0 it always was.
+        *frame.add(3) = child_rdx;
         *frame.add(4) = 0; // rsi (scratch)
         *frame.add(5) = 0; // rdi (scratch)
         *frame.add(6) = rbp;

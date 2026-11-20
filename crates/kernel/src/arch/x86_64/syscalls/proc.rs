@@ -321,6 +321,14 @@ pub(super) fn sys_clone(
             (arg1, arg2, arg3, arg4, arg5, arg6)
         };
 
+        // For clone3 the child resumes the syscall return with the parent's
+        // user registers preserved (Linux semantics). glibc's __GI___clone3
+        // child path calls the thread function via `call *%rdx`, so the
+        // child resume frame must carry the user rdx — the clone3 thread
+        // function (arg3, the syscall's user rdx). Without this the frame
+        // seeds rdx=0 and glibc crashes calling NULL.
+        let child_initial_rdx = if sys_no == 435 { arg3 } else { 0 };
+
     let user_rip = crate::smp::with_cpu_state(|state| state.user_rip);
     let user_rflags = crate::smp::with_cpu_state(|state| state.user_rflags);
     let user_rsp = if new_user_rsp != 0 {
@@ -455,6 +463,7 @@ pub(super) fn sys_clone(
             regs.r13,
             regs.r14,
             regs.r15,
+            child_initial_rdx,
         );
 
         let mut new_thread = Thread::new(
@@ -499,6 +508,7 @@ pub(super) fn sys_clone(
             regs.r13,
             regs.r14,
             regs.r15,
+            child_initial_rdx,
         );
 
         let mut new_thread = Thread::new(
@@ -595,6 +605,7 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
         regs.r13,
         regs.r14,
         regs.r15,
+        0, // fork children keep the scratch-0 rdx
     );
 
     let child_process_for_list = child_process.clone();
@@ -848,7 +859,7 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     let main_bin_end = image.main_bin_end;
 
     let (frame, new_kernel_stack_top, new_syscall_stack_top) =
-        build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0);
+        build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0, 0);
 
     let old_cr3_to_destroy;
     let mut t = crate::tasks::current_thread().expect("sys_exec: no current thread");
