@@ -82,6 +82,7 @@ pub fn build_child_kernel_stack(
     r14: u64,
     r15: u64,
     child_rdx: u64,
+    child_r8: u64,
 ) -> (u64, u64, u64) {
     let stack_top = alloc_kernel_stack();
     let syscall_stack_top = alloc_syscall_stack();
@@ -106,7 +107,14 @@ pub fn build_child_kernel_stack(
         *frame.add(4) = 0; // rsi (scratch)
         *frame.add(5) = 0; // rdi (scratch)
         *frame.add(6) = rbp;
-        *frame.add(7) = 0; // r8 (scratch)
+        // Initial r8 on the child's resume frame. Clone3 children resume the
+        // syscall return with the parent's user registers; glibc's __clone3
+        // child path is `mov %r8,%rdi; call *%rdx`, i.e. r8 carries the
+        // thread-function argument (the thread descriptor). Seeding it 0
+        // calls start_thread(NULL), which faults at 0x618 and never stores
+        // pd->result — pthread_join then reads 0. For fork/clone children it
+        // stays the scratch 0 it always was.
+        *frame.add(7) = child_r8;
         *frame.add(8) = r9; // r9
         *frame.add(9) = 0; // r10 (scratch)
         *frame.add(10) = 0; // r11 (scratch)
