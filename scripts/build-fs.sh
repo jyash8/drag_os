@@ -742,7 +742,6 @@ cat << 'EOF' > "$STAGING"/etc/draginit/26-gbmscanout.toml
 [daemon]
 name = "gbmscanout"
 path = "/usr/bin/gbmscanout"
-path = "/usr/bin/gbmscanout"
 delay_ms = 0
 restart = "never"
 
@@ -1757,7 +1756,8 @@ _manifest_sig_new() {
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest flip_test vulkansmoke ptrace_test; do
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest flip_test vulkansmoke ptrace_test \
+           atomicprobe ctxprobe primeprobe propblobprobe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")

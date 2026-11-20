@@ -74,6 +74,11 @@ pub struct SockInner {
     pub kind: SockKind,
     pub nonblock: bool,
     pub is_netlink: bool,
+    /// Netlink protocol (0 = NETLINK_ROUTE, 15 = NETLINK_KOBJECT_UEVENT).
+    pub netlink_proto: u16,
+    /// Replies queued for this netlink socket (route ACKs). Kept per socket
+    /// because unlike uevents these are addressed to one sender.
+    pub netlink_rx: VecDeque<Vec<u8>>,
 }
 
 impl Drop for SockInner {
@@ -145,8 +150,8 @@ pub struct InetInner {
 
 impl Drop for InetInner {
     fn drop(&mut self) {
-        // Remove socket from its namespace's set; ignore if already removed or not init.
-        if let Some(mut guard) = self.netns.sockets.try_lock() {
+        // Remove socket from the global set; ignore if already removed or not init.
+        if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
             if let Some(set) = guard.as_mut() {
                 let _ = set.remove(self.handle);
             }
@@ -164,7 +169,7 @@ pub struct UdpInner {
 
 impl Drop for UdpInner {
     fn drop(&mut self) {
-        if let Some(mut guard) = self.netns.sockets.try_lock() {
+        if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
             if let Some(set) = guard.as_mut() {
                 let _ = set.remove(self.handle);
             }
@@ -479,6 +484,8 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             kind: SockKind::Unbound,
             nonblock: sock_type & SOCK_NONBLOCK != 0,
             is_netlink: domain == AF_NETLINK,
+            netlink_proto: if domain == AF_NETLINK { _protocol as u16 } else { 0 },
+            netlink_rx: VecDeque::new(),
         };
         match super::epoll::alloc_fd_for_vnode(
             VNode::UnixSocket(Arc::new(SpinLock::new(inner))),
@@ -512,8 +519,13 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             let p = thread.process.lock();
             let netns = Arc::clone(&p.namespaces.netns);
             drop(p);
+            // Sockets live in the global set: `net::poll()`, `sys_connect`,
+            // `sys_sendto`, `sys_recvfrom` etc. all operate on it. The
+            // per-netns `sockets` set is not initialized by anything yet
+            // (see NetNamespace::new_root), so using it here made every
+            // AF_INET socket() return ENOMEM.
             let handle = {
-                let mut guard = netns.sockets.lock();
+                let mut guard = crate::net::SOCKETS.lock();
                 let set = match guard.as_mut() {
                     Some(s) => s,
                     None => return super::ENOMEM,
@@ -546,9 +558,10 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
         let p = thread.process.lock();
         let netns = Arc::clone(&p.namespaces.netns);
         drop(p);
-        // Add to namespace's socket set
+        // Add to the global socket set (see sys_socket: net::poll and the
+        // other socket syscalls operate on the global set).
         let handle = {
-            let mut guard = netns.sockets.lock();
+            let mut guard = crate::net::SOCKETS.lock();
             let set = match guard.as_mut() {
                 Some(s) => s,
                 None => return super::ENOMEM,
@@ -956,6 +969,8 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                         kind: SockKind::Connected(stream, client_end ^ 1),
                         nonblock: flags & SOCK_NONBLOCK != 0,
                         is_netlink: false,
+                        netlink_proto: 0,
+                        netlink_rx: VecDeque::new(),
                     };
                     drop(s);
                     // Write peer address if caller requested it (Rust std UnixListener::accept requires AF_UNIX)
@@ -1064,6 +1079,56 @@ pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_
         match inet_write(&inet, slice, nb) {
             Ok(n) => return n as u64,
             Err(e) => return e,
+        }
+    }
+    // AF_NETLINK send. Route messages (protocol 0) are answered with an ACK
+    // when the sender sets NLM_F_ACK; bwrap's loopback setup waits for one.
+    if let Some(sock) = get_sock(fd as i32) {
+        let (is_netlink, proto) = {
+            let s = sock.lock();
+            (s.is_netlink, s.netlink_proto)
+        };
+        if is_netlink {
+            if !crate::memory::space::validate_user_read_range(buf, len as usize) {
+                return super::EFAULT;
+            }
+            let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len as usize) };
+            if proto == 0 && data.len() >= 16 {
+                let msg_len = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                let msg_type = u16::from_ne_bytes([data[4], data[5]]);
+                let msg_flags = u16::from_ne_bytes([data[6], data[7]]);
+                let msg_seq = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
+                if msg_flags & 0x4 != 0 {
+                    // NLM_F_ACK: reply with NLMSG_ERROR carrying error 0 and
+                    // the echoed request header, which is what `rtnl_do_request`
+                    // reads to decide the request succeeded.
+                    let mut ack = alloc::vec![0u8; 36];
+                    ack[0..4].copy_from_slice(&(36u32).to_ne_bytes());
+                    ack[4..6].copy_from_slice(&(2u16).to_ne_bytes()); // NLMSG_ERROR
+                    ack[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
+                    // The reply's nlmsg_pid is the *sender's* port id, which
+                    // bwrap set to its own pid and verifies on receive. Because
+                    // bwrap may run in a PID namespace (--unshare-all includes
+                    // CLONE_NEWPID), getpid() returns the namespace-local pid,
+                    // not the global kernel pid. Translate through pidns.
+                    let pid = crate::tasks::current_thread()
+                        .map(|t| {
+                            let p = t.process.lock();
+                            p.namespaces
+                                .pidns
+                                .to_local(p.pid as u64)
+                                .unwrap_or(p.pid as u32)
+                        })
+                        .unwrap_or(0);
+                    ack[12..16].copy_from_slice(&pid.to_ne_bytes());
+                    // nlmsgerr.error = 0 at offset 16.
+                    let copy = msg_len.min(16).min(data.len());
+                    ack[20..20 + copy].copy_from_slice(&data[..copy]);
+                    sock.lock().netlink_rx.push_back(ack);
+                    crate::tasks::wake_pipe_waiters();
+                }
+            }
+            return len;
         }
     }
     // ponytail: AF_UNIX connected send (send() == sendto with NULL addr, e.g. wayland).
@@ -1183,13 +1248,24 @@ pub fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, src_addr: u64, addr
     // AF_NETLINK, so every netlink socket is a protocol-15 listener).
     // Readers block on PipeWait, woken by uevent broadcast.
     if let Some(sock) = get_sock(fd as i32) {
-        if sock.lock().is_netlink {
+        let (is_netlink, proto) = {
+            let s = sock.lock();
+            (s.is_netlink, s.netlink_proto)
+        };
+        if is_netlink {
+            let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
             if !crate::memory::space::validate_user_write_range(buf, len as usize) {
                 return super::EFAULT;
             }
-            let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
             loop {
-                if let Some(msg) = crate::drivers::uevent::dequeue() {
+                // Route replies are addressed to this socket; uevents are
+                // broadcast to every bound netlink socket.
+                let msg = if proto == 0 {
+                    sock.lock().netlink_rx.pop_front()
+                } else {
+                    crate::drivers::uevent::dequeue()
+                };
+                if let Some(msg) = msg {
                     // ponytail: datagram truncated to fit, like Linux netlink
                     // (no MSG_TRUNC — the P1T4 listener sizes its buffer).
                     let n = (msg.len() as u64).min(len);
@@ -1327,8 +1403,13 @@ pub fn sock_queue_depths(sock: &Arc<SpinLock<SockInner>>) -> (usize, usize, usiz
 
 pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> (bool, bool) {    let s = sock.lock();
     if s.is_netlink {
-        // ponytail: shared uevent queue; netlink is always writable.
-        return (crate::drivers::uevent::has_pending(), true);
+        // Route replies live in the per-socket queue; uevents are shared.
+        let readable = if s.netlink_proto == 0 {
+            !s.netlink_rx.is_empty()
+        } else {
+            crate::drivers::uevent::has_pending()
+        };
+        return (readable, true);
     }
     match &s.kind {
         SockKind::Connected(stream, my_end) => {
@@ -1718,6 +1799,8 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
             kind: SockKind::Connected(stream.clone(), end),
             nonblock: typ & SOCK_NONBLOCK != 0,
             is_netlink: false,
+            netlink_proto: 0,
+            netlink_rx: VecDeque::new(),
         }))
     };
     let r = super::epoll::alloc_fd_for_vnode(VNode::UnixSocket(mk(0)), 0);
