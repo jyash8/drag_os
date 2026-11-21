@@ -133,6 +133,64 @@ for bin in dbus-daemon dbus-send; do
     fi
 done
 
+# NetSurf browser binary, staged from /tmp build artifacts.
+# Uses /tmp/netsurf_patched which fixes fetch_file_register to call
+# lwc_intern_string("file", ...) for corestring_lwc_file, instead of
+# the original's __assert_fail that aborted on "file://" URLs.
+if [ -f "/tmp/netsurf_patched" ]; then
+    cp -L "/tmp/netsurf_patched" "/tmp/netsurf"
+    stage_bin_with_libs "/tmp/netsurf"
+fi
+if [ -f "/tmp/netsurf_launch" ]; then
+    cat > "$STAGING"/usr/bin/netsurf-wrap <<'NETSURF_WRAP_EOF'
+#!/bin/sh
+# NetSurf wrapper: exec the patched binary which fixes corestring_lwc_file
+# initialization so file:/// URLs load correctly.
+exec /usr/bin/netsurf "$@"
+NETSURF_WRAP_EOF
+    chmod +x "$STAGING"/usr/bin/netsurf-wrap
+fi
+
+# Stage a simple test HTML page for NetSurf to load.
+mkdir -p "$STAGING"/root
+cat > "$STAGING"/root/test.html <<'TESTHTML_EOF'
+<!DOCTYPE html>
+<html>
+<head><title>DragOS NetSurf Test</title></head>
+<body style="background: white; color: black; padding: 20px; font-family: sans-serif;">
+<h1>DragOS Web View</h1>
+<p>NetSurf is running on DragOS with Wayland.</p>
+<p>If you can read this text, rendering is working.</p>
+</body>
+</html>
+TESTHTML_EOF
+
+# Stage fonts for text rendering.
+mkdir -p "$STAGING"/usr/share/fonts
+for f in /usr/share/fonts/noto/NotoSans-Regular.ttf /usr/share/fonts/noto/NotoSans-Bold.ttf /usr/share/fonts/TTF/JetBrainsMonoNLNerdFontPropo-Regular.ttf; do
+    [ -f "$f" ] && cp -L "$f" "$STAGING"/usr/share/fonts/
+done
+
+# Create fontconfig .uuid files so fontconfig trusts font directories.
+echo "dragos-fonts-uuid-00000000-0000-0000-0000-000000000001" > "$STAGING"/usr/share/fonts/.uuid
+for d in "$STAGING"/usr/share/fonts/*/; do
+    [ -d "$d" ] && echo "dragos-fonts-uuid-00000000-0000-0000-0000-000000000001" > "$d/.uuid" 2>/dev/null || true
+done
+
+# Do NOT pre-generate fontconfig caches — hash mismatches between sysroot
+# and guest paths cause fontconfig to ignore them. Fontconfig will generate
+# caches at first run in the writable cache dir below.
+
+# Stage NetSurf SearchEngines file (needed at startup, crashes if missing).
+mkdir -p "$STAGING"/usr/share/netsurf
+cat > "$STAGING"/usr/share/netsurf/SearchEngines <<'SEARCH_ENGINES_EOF'
+# NetSurf search engine configuration
+# Format: name	shortcut	url
+Google		google		https://www.google.com/search?q=%s
+Bing		bing		https://www.bing.com/search?q=%s
+DuckDuckGo	ddg		https://duckduckgo.com/?q=%s
+SEARCH_ENGINES_EOF
+
 # D-Bus session bus configuration file — dbus-daemon refuses to start without it.
 mkdir -p "$STAGING/usr/share/dbus-1"
 cp -p /usr/share/dbus-1/session.conf "$STAGING/usr/share/dbus-1/session.conf" 2>/dev/null || true
@@ -216,6 +274,39 @@ fi
 mkdir -p "$STAGING/etc/ssl/certs" && cp -p /etc/ssl/certs/ca-certificates.crt "$STAGING/etc/ssl/certs/" 2>/dev/null || true
 mkdir -p "$STAGING/usr/lib/locale" && cp -r /usr/lib/locale/C.utf8 "$STAGING/usr/lib/locale/" 2>/dev/null || true
 cp -p /usr/lib/locale/locale-archive "$STAGING/usr/lib/locale/" 2>/dev/null || true
+
+# Locale data for fontconfig/Pango/GTK.
+mkdir -p "$STAGING/usr/share/locale"
+cp -r /usr/share/locale/locale.alias "$STAGING/usr/share/locale/" 2>/dev/null || true
+mkdir -p "$STAGING/usr/share/X11/locale"
+cp -r /usr/share/X11/locale/* "$STAGING/usr/share/X11/locale/" 2>/dev/null || true
+
+# GTK+3 theme, icons, cursors, and settings (from host).
+mkdir -p "$STAGING/usr/share/themes/adw-gtk3"
+cp -r /usr/share/themes/adw-gtk3/* "$STAGING/usr/share/themes/adw-gtk3/" 2>/dev/null || true
+mkdir -p "$STAGING/usr/share/icons/Adwaita"
+cp -r /usr/share/icons/Adwaita/* "$STAGING/usr/share/icons/Adwaita/" 2>/dev/null || true
+mkdir -p "$STAGING/usr/share/icons/hicolor"
+cp -r /usr/share/icons/hicolor/* "$STAGING/usr/share/icons/hicolor/" 2>/dev/null || true
+mkdir -p "$STAGING/etc/gtk-3.0"
+cat > "$STAGING/etc/gtk-3.0/settings.ini" <<'GTK_SETTINGS_EOF'
+[Settings]
+gtk-theme-name = adw-gtk3
+gtk-icon-theme-name = Adwaita
+gtk-font-name = Sans 10
+gtk-cursor-theme-name = Adwaita
+gtk-cursor-theme-size = 24
+gtk-toolbar-style = GTK_TOOLBAR_BOTH
+gtk-toolbar-icon-size = GTK_ICON_SIZE_LARGE_TOOLBAR
+gtk-button-images = 1
+gtk-menu-images = 1
+gtk-enable-event-sounds = 0
+gtk-enable-input-feedback-sounds = 0
+gtk-xft-antialias = 1
+gtk-xft-hinting = 1
+gtk-xft-hintstyle = hintmedium
+gtk-xft-rgba = rgb
+GTK_SETTINGS_EOF
 
 # SSH Configuration, host keys, and privilege separation
 mkdir -p "$STAGING/etc/ssh" "$STAGING/var/empty" "$STAGING/run/sshd" "$STAGING/usr/share/empty.sshd"
@@ -673,33 +764,38 @@ gid = 1000
 delay_ms = 0
 restart = "never"
 restart_delay_ms = 2000
+wait_path = "/run/user/1000/bus"
+wait_timeout_ms = 3000
 [daemon.env]
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 XDG_RUNTIME_DIR = "/run/user/1000"
-
-cat << 'EOF' > "$STAGING"/etc/draginit/15-xdg-portal.toml
-[daemon]
-name = "xdg-portal"
-path = "/usr/bin/xdg-portal"
-uid = 1000
-gid = 1000
-delay_ms = 500
-restart = "never"
-restart_delay_ms = 2000
-[daemon.env]
-XDG_RUNTIME_DIR = "/run/user/1000"
-DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 EOF
 
-cat << 'EOF' > "$STAGING"/etc/draginit/26-gbmprobe.toml
+cat << 'EOF' > "$STAGING"/etc/draginit/10-seatd.toml
+[daemon]
+name = "seatd"
+path = "/usr/bin/seatd"
+uid = 0
+gid = 0
+delay_ms = 0
+restart = "never"
+restart_delay_ms = 2000
+wait_path = "/run/seatd.sock"
+wait_timeout_ms = 3000
+EOF
+
+cat << 'EOF' > "$STAGING"/etc/draginit/20-mywima.toml
 [daemon]
 name = "mywima"
 path = "/usr/bin/mywima"
-uid = 1000
-gid = 1000
+uid = 0
+gid = 0
+need = ["dbus-daemon", "seatd"]
 delay_ms = 0
 restart = "on_failure"
 restart_delay_ms = 2000
+wait_path = "/run/user/1000/wayland-1"
+wait_timeout_ms = 8000
 [daemon.env]
 LIBGL_DRIVERS_PATH = "/usr/lib/dri"
 GBM_BACKEND = "dri"
@@ -712,73 +808,46 @@ WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 EOF
 
-cat << 'EOF' > "$STAGING"/etc/draginit/18-pipewire.toml
-[daemon]
-name = "pipewire"
-path = "/usr/bin/pipewire"
-uid = 1000
-gid = 1000
-delay_ms = 300
-restart = "on_failure"
-restart_delay_ms = 2000
-[daemon.env]
-PIPEWIRE_RUNTIME_DIR = "/run/user/1000"
-DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
-XDG_RUNTIME_DIR = "/run/user/1000"
-EOF
-
-cat << 'EOF' > "$STAGING"/etc/draginit/20-seatd.toml
-[daemon]
-name = "seatd"
-path = "/usr/bin/seatd"
-uid = 0
-gid = 0
-delay_ms = 500
-restart = "never"
-restart_delay_ms = 2000
-EOF
-
-cat << 'EOF' > "$STAGING"/etc/draginit/26-gbmscanout.toml
-[daemon]
-name = "gbmscanout"
-path = "/usr/bin/gbmscanout"
-delay_ms = 0
-restart = "never"
-
-[daemon.env]
-LIBGL_DRIVERS_PATH = "/usr/lib/dri"
-GBM_BACKEND = "dri"
-GBM_BACKENDS_PATH = "/usr/lib/gbm"
-LD_LIBRARY_PATH = "/lib:/usr/lib"
-EOF
-cat << 'EOF' > "$STAGING"/etc/draginit/30-foot.toml
+cat << 'EOF' > "$STAGING"/etc/draginit/25-foot.toml
 [daemon]
 name = "foot"
 path = "/usr/bin/foot"
 uid = 1000
 gid = 1000
-# Long enough for mywima to finish EGL/GBM init and create the socket; it logs
-# "Listening on WAYLAND_DISPLAY=..." only after the KMS backend is up.
+need = ["mywima"]
 delay_ms = 0
 restart = "never"
 
 [daemon.env]
-# The full filesystem path, not a bare name.
-#
-# This kernel has no AF_UNIX *abstract* namespace support: sys_bind/sys_connect
-# read sun_path as a NUL-terminated C string, so an abstract name (leading NUL)
-# collapses to "" and the listener is keyed by a filesystem path instead.
-# smithay's ListeningSocketSource::new_auto() tries the abstract socket first,
-# falls back when that fails, and the kernel log shows the result:
-#
-#   [bind-tmp] pid=4 fd=8 path=/run/wayland-1
-#
-# so the compositor listens on /run/wayland-1. A bare "wayland-1" tells the
-# client to use the *abstract* socket of that name, which does not exist, so
-# every client failed to connect and the compositor never had a single client
-# (data.state.space.elements() was always 0).
 WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
 XDG_RUNTIME_DIR = "/run/user/1000"
+EOF
+
+cat << 'EOF' > "$STAGING"/etc/draginit/32-netsurf.toml
+[daemon]
+name = "netsurf"
+path = "/usr/bin/netsurf"
+uid = 1000
+gid = 1000
+need = ["mywima"]
+delay_ms = 1500
+restart = "never"
+args = ["/test.html"]
+
+[daemon.env]
+WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+XDG_RUNTIME_DIR = "/run/user/1000"
+XDG_CURRENT_DESKTOP = "DragOS"
+GDK_BACKEND = "wayland"
+LD_LIBRARY_PATH = "/lib:/usr/lib"
+HOME = "/run/user/1000"
+XDG_CONFIG_HOME = "/run/user/1000/.config"
+XDG_CACHE_HOME = "/run/user/1000/.cache"
+XDG_DATA_DIRS = "/usr/share"
+NETSURFRES = "/usr/share/netsurf"
+GDK_PIXBUF_MODULE_FILE = "/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+LANG = "C.UTF-8"
+LC_ALL = "C.UTF-8"
 EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-fixed-size-test.toml
 [daemon]
@@ -845,10 +914,14 @@ cat << 'EOF' > "$STAGING"/bin/init.sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export HOME=/root
 export XDG_RUNTIME_DIR=/run
+export XDG_CURRENT_DESKTOP=DragOS
 export XDG_CONFIG_HOME=/root/.config
 export XCURSOR_THEME=Adwaita
 export XCURSOR_SIZE=24
 export XCURSOR_PATH=/usr/share/icons
+export GTK_THEME=adw-gtk3
+export ICON_THEME=Adwaita
+export CURSOR_THEME=Adwaita
 # VirGL: QEMU --gl creates esp/efi/boot/virgl flag; mount esp and auto-select
 mkdir -p /efi 2>/dev/null
 mount -t vfat /dev/vda1 /efi 2>/dev/null || mount -t vfat /dev/sda1 /efi 2>/dev/null || true
@@ -862,6 +935,8 @@ echo "[init] using auto-selected GBM/EGL driver" > /dev/console 2>/dev/null || t
 export MESA_SHADER_CACHE_DIR=/tmp
 export MESA_SHADER_CACHE_MAX_SIZE=32M
 mkdir -p /tmp 2>/dev/null
+mkdir -p /tmp/mesa_shader_cache 2>/dev/null
+chmod 1777 /tmp/mesa_shader_cache 2>/dev/null || true
 mkdir -p /run/sshd /var/empty 2>/dev/null || true
 /usr/sbin/sshd 2>/dev/null || /sbin/sshd 2>/dev/null || true
 # Test harness (`cargo run -p tools -- test`) sets a flag and expects an
@@ -1226,6 +1301,8 @@ fi
 if [ -d /usr/share/glvnd ]; then
     mkdir -p "$STAGING"/usr/share
     cp -r /usr/share/glvnd "$STAGING"/usr/share/
+    # In DragOS virtual guest, remove nvidia proprietary JSON so libglvnd only probes mesa
+    rm -f "$STAGING"/usr/share/glvnd/egl_vendor.d/*nvidia*.json 2>/dev/null || true
 fi
 # XKB keymap config (xkeyboard-config-2) - required by libxkbcommon
 if [ -d /usr/share/xkeyboard-config-2 ]; then
@@ -1443,7 +1520,7 @@ if [ -f /tmp/inputtest ]; then
   chmod +x "$STAGING"/bin/inputtest 2>/dev/null || true
 fi
 # Standard tests and demo utilities into /usr/bin
-for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test tmux mounttest ptrace_test; do
+for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test tmux mounttest mntns_test ptrace_test; do
     if [ -f "/home/jyash8/Projects/drag_os/initrd/$b" ]; then
         cp -p "/home/jyash8/Projects/drag_os/initrd/$b" "$STAGING/usr/bin/$b"
         # Root compatibility alias
@@ -1756,7 +1833,7 @@ _manifest_sig_new() {
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest flip_test vulkansmoke ptrace_test \
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
@@ -1903,7 +1980,7 @@ _manifest_sig_new() {
   if [ -f "$STAGING/usr/bin/bash" ]; then debugfs -w -R "rm /usr/bin/bash" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/usr/bin/bash /usr/bin/bash" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
   if [ -f "$STAGING/bin/dash" ]; then debugfs -w -R "rm /bin/dash" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/dash /bin/dash" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
   if [ -f "$STAGING/bin/ptyrun" ]; then debugfs -w -R "rm /bin/ptyrun" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/ptyrun /bin/ptyrun" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
-  for applet in busybox mount mkdir umount; do
+  for applet in busybox mount mkdir umount cat; do
     if [ -f "$STAGING/bin/$applet" ]; then debugfs -w -R "rm /bin/$applet" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/$applet /bin/$applet" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
   done
   if [ -f "$STAGING/bin/sleep" ]; then debugfs -w -R "rm /bin/sleep" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/sleep /bin/sleep" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
@@ -2417,7 +2494,7 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
   if [ -f "$STAGING/usr/bin/bash" ]; then debugfs -w -R "rm /usr/bin/bash" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/usr/bin/bash /usr/bin/bash" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
   if [ -f "$STAGING/bin/dash" ]; then debugfs -w -R "rm /bin/dash" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/dash /bin/dash" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
   if [ -f "$STAGING/bin/ptyrun" ]; then debugfs -w -R "rm /bin/ptyrun" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/ptyrun /bin/ptyrun" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
-  for applet in busybox mount mkdir umount; do
+  for applet in busybox mount mkdir umount cat; do
     if [ -f "$STAGING/bin/$applet" ]; then debugfs -w -R "rm /bin/$applet" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/$applet /bin/$applet" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi
   done
   if [ -f "$STAGING/bin/sleep" ]; then debugfs -w -R "rm /bin/sleep" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/bin/sleep /bin/sleep" "$ROOT/disk.img" >/dev/null 2>&1 || true; fi

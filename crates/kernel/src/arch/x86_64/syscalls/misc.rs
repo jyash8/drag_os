@@ -602,6 +602,12 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
         ns
     };
 
+    // Unsharing a mount namespace changes path resolution results, so the
+    // dentry cache must be invalidated to avoid serving stale entries.
+    if (ns_flags & CLONE_NEWNS) != 0 {
+        crate::fs::dentry_clear();
+    }
+
     {
         let mut p = thread.process.lock();
         p.namespaces = new_ns;
@@ -611,10 +617,67 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
 }
 
 pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
-    // No namespace file descriptors exist in this kernel; setns cannot
-    // meaningfully operate. Return ENOTSUP rather than lying.
-    let _ = (fd, nstype);
-    ENOTSUP
+    const CLONE_NEWNS: i32 = 0x0002_0000;
+
+    // Validate nstype: must be 0 (same as caller's) or CLONE_NEWNS.
+    if nstype != 0 && nstype != CLONE_NEWNS {
+        return EINVAL;
+    }
+
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+
+    // Look up the fd in the current process's fd table.
+    let p = thread.process.lock();
+    if fd < 0 || fd as usize >= p.fd_table.len() {
+        drop(p);
+        return EBADF;
+    }
+    let slot = match p.fd_table[fd as usize].as_ref() {
+        Some(s) => s,
+        None => {
+            drop(p);
+            return EBADF;
+        }
+    };
+    let file = slot.lock();
+    let vnode = file.vnode.clone();
+    drop(file);
+    drop(p);
+
+    // The fd must refer to a namespace object.
+    let target_mntns = match &vnode {
+        crate::fs::vfs::VNode::Namespace(crate::fs::ns::NamespaceKind::Mount(m)) => {
+            Arc::clone(m)
+        }
+        _ => return EINVAL,
+    };
+
+    // Permission: CAP_SYS_ADMIN in both current userns and target mntns owner userns.
+    {
+        let p = thread.process.lock();
+        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+            return EPERM;
+        }
+        if p.namespaces.userns.owner_kuid != p.euid {
+            return EPERM;
+        }
+        if target_mntns.owner.owner_kuid != p.euid {
+            return EPERM;
+        }
+    }
+
+    // Switch the mount namespace.
+    {
+        let mut p = thread.process.lock();
+        p.namespaces.mntns = target_mntns;
+    }
+    // setns changes path resolution results; invalidate the dentry cache.
+    crate::fs::dentry_clear();
+
+    0
 }
 
 pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u64 {

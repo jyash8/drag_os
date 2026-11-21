@@ -10,7 +10,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use crate::fs::ns::MountNamespace;
 use crate::fs::vfs::{FileNode, VNode};
+use crate::tasks::PROCESS_TABLE;
 
 // ────────────────────────────────────────────────────────────────────────────
 // /proc/self/uid_map and /proc/self/gid_map content
@@ -116,11 +118,19 @@ pub fn write_setgroups(userns: &Arc<crate::fs::ns::UserNamespace>, buf: &[u8]) -
 // Proc file node
 // ────────────────────────────────────────────────────────────────────────────
 
-enum ProcNode {
+pub enum ProcNode {
     /// A directory of proc entries
     Dir(Vec<String>),
     /// /proc/self — symlink to the process's executable
     SelfExe,
+    /// /proc/self/ns — directory containing namespace symlinks
+    SelfNsDir,
+    /// /proc/self/ns/mnt — symlink to the process's mount namespace
+    SelfNsEntry { name: String, target_ino: u64 },
+    /// /proc/<pid>/ns — directory containing namespace symlinks for a pid
+    PidNsDir { pid: u64 },
+    /// /proc/<pid>/ns/mnt — symlink to a pid's mount namespace
+    PidNsEntry { pid: u64, name: String, target_ino: u64 },
     /// /proc/self/fd/N — the fd's target vnode
     SelfFd { fd: usize },
     /// /proc/self/uid_map
@@ -168,6 +178,37 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::GidMap })
             } else if parts[1] == "setgroups" {
                 Some(ProcFile { node: ProcNode::SetGroups })
+            } else if parts[1] == "ns" {
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::SelfNsDir })
+                } else if parts[2] == "mnt" {
+                    let thread = crate::tasks::current_thread()?;
+                    let p = thread.process.lock();
+                    let ino = p.namespaces.mntns.id;
+                    Some(ProcFile { node: ProcNode::SelfNsEntry { name: "mnt".into(), target_ino: ino } })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        // /proc/<pid>/ns/* — look the process up in the global table.
+        pid_str if pid_str.parse::<u64>().is_ok() => {
+            let pid: u64 = pid_str.parse().unwrap();
+            if parts.len() == 1 {
+                Some(ProcFile { node: ProcNode::Dir(vec![]) })
+            } else if parts[1] == "ns" {
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::PidNsDir { pid } })
+                } else if parts[2] == "mnt" {
+                    let target = PROCESS_TABLE.lock().get(&pid).map(|p| Arc::clone(p))?;
+                    let p = target.lock();
+                    let ino = p.namespaces.mntns.id;
+                    Some(ProcFile { node: ProcNode::PidNsEntry { pid, name: "mnt".into(), target_ino: ino } })
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -194,7 +235,11 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
 impl FileNode for ProcNode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
         let content: String = match self {
-            ProcNode::Dir(_) => String::new(), // directories read as empty in this simple model
+            ProcNode::Dir(_)
+            | ProcNode::SelfNsDir
+            | ProcNode::PidNsDir { .. }
+            | ProcNode::SelfNsEntry { .. }
+            | ProcNode::PidNsEntry { .. } => String::new(),
             ProcNode::SelfExe => {
                 let thread = match crate::tasks::current_thread() {
                     Some(t) => t,
@@ -299,9 +344,10 @@ impl FileNode for ProcNode {
     fn stat(&self) -> Stat {
         let mut st = Stat::default();
         st.st_mode = match self {
-            ProcNode::Dir(_) => 0o40000 | 0o755,
+            ProcNode::Dir(_) | ProcNode::SelfNsDir | ProcNode::PidNsDir { .. } => 0o40000 | 0o755,
             ProcNode::SelfExe => 0o120000 | 0o777, // symlink
             ProcNode::SelfFd { .. } => 0o120000 | 0o777, // symlink
+            ProcNode::SelfNsEntry { .. } | ProcNode::PidNsEntry { .. } => 0o120000 | 0o777, // symlink
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
         };
@@ -309,7 +355,7 @@ impl FileNode for ProcNode {
     }
 
     fn is_dir(&self) -> bool {
-        matches!(self, ProcNode::Dir(_))
+        matches!(self, ProcNode::Dir(_) | ProcNode::SelfNsDir | ProcNode::PidNsDir { .. })
     }
 
     fn size(&self) -> usize {
@@ -319,12 +365,24 @@ impl FileNode for ProcNode {
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
         match self {
             ProcNode::Dir(entries) => Ok(entries.iter().map(|e| (e.clone(), true)).collect()),
+            ProcNode::SelfNsDir => Ok(vec![("mnt".into(), false)]),
+            ProcNode::PidNsDir { .. } => Ok(vec![("mnt".into(), false)]),
             _ => Ok(Vec::new()),
         }
     }
 
     fn unlink(&self, _name: &str) -> Result<(), u64> {
         Err(crate::arch::x86_64::syscalls::EPERM)
+    }
+
+    fn read_link(&self) -> Result<alloc::string::String, u64> {
+        match self {
+            ProcNode::SelfNsEntry { name, target_ino }
+            | ProcNode::PidNsEntry { name, target_ino, .. } => {
+                Ok(format!("{}:[{}]", name, target_ino))
+            }
+            _ => Err(crate::arch::x86_64::syscalls::EINVAL),
+        }
     }
 
     fn cache_id(&self) -> u64 {

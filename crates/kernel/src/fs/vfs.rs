@@ -1,4 +1,4 @@
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, format, sync::Arc};
 
 use crate::{
     arch::{sync::spinlock::SpinLock, x86_64::syscalls},
@@ -131,6 +131,10 @@ impl TimerFdState {
     }
 }
 
+/// A namespace object referenced by a `/proc/[pid]/ns/*` file descriptor.
+/// `setns(2)` switches the calling process into the namespace carried here.
+// NamespaceKind is defined in ns.rs alongside the namespace types.
+
 #[derive(Clone)]
 pub enum VNode {
     InitrdFile {
@@ -142,6 +146,9 @@ pub enum VNode {
         size: usize,
         cursor: usize,
     },
+    Namespace(crate::fs::ns::NamespaceKind),
+    PtyMaster(Arc<SpinLock<crate::fs::pty::PtyPair>>),
+    PtySlave(Arc<SpinLock<crate::fs::pty::PtyPair>>),
     FsNode {
         node: Arc<dyn FileNode>,
         cursor: usize,
@@ -221,8 +228,6 @@ pub enum VNode {
     /// filesystem by reading FUSE requests and writing FUSE responses over
     /// this fd.
     FuseDevice,
-    PtyMaster(Arc<SpinLock<crate::fs::pty::PtyPair>>),
-    PtySlave(Arc<SpinLock<crate::fs::pty::PtyPair>>),
 }
 
 /// Identity allocation for the DSO cache.
@@ -272,6 +277,16 @@ impl VNode {
         match self {
             VNode::FsNode { node, .. } => node.rename(new_name),
             _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+        }
+    }
+    /// Read the symlink target. For `VNode::Namespace`, returns `mnt:[<id>]`.
+    pub fn read_link(&self) -> Result<alloc::string::String, u64> {
+        match self {
+            VNode::FsNode { node, .. } => node.read_link(),
+            VNode::Namespace(crate::fs::ns::NamespaceKind::Mount(mntns)) => {
+                Ok(format!("mnt:[{}]", mntns.id))
+            }
+            _ => Err(crate::arch::x86_64::syscalls::EINVAL),
         }
     }
     pub fn link(&self, name: &str, target: alloc::sync::Arc<dyn FileNode>) -> Result<(), u64> {
@@ -482,6 +497,7 @@ impl VNode {
                 }
                 Ok(n)
             }
+            VNode::Namespace(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
         }
     }
 
@@ -705,7 +721,7 @@ impl VNode {
                     -1
                 }
             }
-            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice => 0,
+            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) => 0,
         }
     }
 

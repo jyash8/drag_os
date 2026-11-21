@@ -272,6 +272,14 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
                         return decision.errno();
                     }
                 }
+                // Mount-readonly check: writes through a readonly mount are refused.
+                if intent == crate::fs::perm::Access::Write {
+                    if let Some((mnt, _)) = crate::fs::mount::resolve_mount_current(&path) {
+                        if mnt.is_readonly() {
+                            return crate::arch::x86_64::syscalls::EROFS;
+                        }
+                    }
+                }
             }
             if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: '{}' -> OK", path); }
             // ponytail: O_TRUNC on an existing regular file empties it.
@@ -301,6 +309,12 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
             }
             if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: '{}' not found, flags={:#x}", path, flags); }
             if (flags & O_CREAT) != 0 {
+                // Mount-readonly check: creating through a readonly mount is refused.
+                if let Some((mnt, _)) = crate::fs::mount::resolve_mount_current(&path) {
+                    if mnt.is_readonly() {
+                        return crate::arch::x86_64::syscalls::EROFS;
+                    }
+                }
                 // The directory receiving the new entry needs w+x on it.
                 if let Some(creds) = creds.as_ref() {
                     if check_create_dir(&path, creds) != 0 {
@@ -2783,6 +2797,15 @@ pub(super) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blocks = 0;
             st.st_rdev = (116 << 8) | 2; // sound major 116, minor 2
         }
+        crate::fs::vfs::VNode::Namespace(_) => {
+            // Namespace file descriptors have no meaningful stat; report as
+            // a character device with zero size.
+            st.st_mode = 0o020000 | 0o666;
+            st.st_nlink = 1;
+            st.st_size = 0;
+            st.st_blksize = 512;
+            st.st_blocks = 0;
+        }
         crate::fs::vfs::VNode::FsNode { node, .. } => {
             st = node.stat();
         }
@@ -3528,25 +3551,20 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
         None => return ENOENT,
     };
 
-    match &node {
-        VNode::FsNode { node, .. } => {
-            match node.read_link() {
-                Ok(target) => {
-                    let bytes = target.as_bytes();
-                    let len = bytes.len().min(bufsiz);
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
-                    }
-                    crate::dprintln!("sys_readlinkat: '{}' -> '{}'", full_path, target);
-                    len as u64
-                }
-                Err(err) => {
-                    crate::dprintln!("sys_readlinkat: '{}' not symlink, err={}", full_path, err);
-                    err
-                }
+    match node.read_link() {
+        Ok(target) => {
+            let bytes = target.as_bytes();
+            let len = bytes.len().min(bufsiz);
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
             }
+            crate::dprintln!("sys_readlinkat: '{}' -> '{}'", full_path, target);
+            len as u64
         }
-        _ => EINVAL,
+        Err(err) => {
+            crate::dprintln!("sys_readlinkat: '{}' not symlink, err={}", full_path, err);
+            err
+        }
     }
 }
 
@@ -4226,6 +4244,7 @@ pub(super) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
             source: Some(src),
             flags: mount_flags,
             open_count: core::sync::atomic::AtomicUsize::new(0),
+            layer: 0,
         };
 
         return match crate::fs::mount::mount_add(mnt) {
@@ -4287,6 +4306,7 @@ pub(super) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
         source: if src.is_empty() { None } else { Some(src) },
         flags,
         open_count: core::sync::atomic::AtomicUsize::new(0),
+        layer: 0,
     };
 
     match crate::fs::mount::mount_add(mnt) {
@@ -4352,6 +4372,131 @@ pub(super) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
     }
 
     0
+}
+
+/// `mount_attr` userspace ABI (Linux `<linux/mount_attr.h>`).
+///
+/// Size-checked against `sizeof(struct mount_attr)` on entry; callers passing
+/// a smaller buffer get `EINVAL`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MountAttr {
+    pub attr_set: u64,
+    pub attr_clr: u64,
+    pub propagation: u64,
+    pub userns_fd: u64,
+}
+
+/// Mount attribute flags (Linux values from `<linux/mount_attr.h>`).
+pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+
+/// `mount_setattr(dfd, path, flags, uattr, usize)` — syscall #442.
+///
+/// Atomically changes mount attributes on the mountpoint covering `path`.
+/// Supports `AT_EMPTY_PATH` (operate on the fd itself) and relative path
+/// resolution against `dfd`.
+pub(super) fn sys_mount_setattr(
+    dfd: i32,
+    path_ptr: u64,
+    flags: u32,
+    uattr: u64,
+    usize: usize,
+) -> u64 {
+    const AT_FDCWD: i32 = -100;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+
+    // Size check: buffer must be at least sizeof(struct mount_attr).
+    if usize < core::mem::size_of::<MountAttr>() {
+        return EINVAL;
+    }
+
+    // Validate flags.
+    const VALID_FLAGS: u32 = AT_EMPTY_PATH | 0x6000; // AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW accepted-but-ignored
+    if flags & !VALID_FLAGS != 0 {
+        return EINVAL;
+    }
+
+    // Read MountAttr from userspace.
+    if !validate_user_read_range(uattr, core::mem::size_of::<MountAttr>()) {
+        return EFAULT;
+    }
+    let attr = unsafe { core::ptr::read(uattr as *const MountAttr) };
+
+    // Resolve the path.
+    let canonical = if flags & AT_EMPTY_PATH != 0 {
+        // AT_EMPTY_PATH: operate on the fd itself.
+        if dfd == AT_FDCWD {
+            // No fd — operate on root.
+            alloc::string::String::from("/")
+        } else {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            let p = thread.process.lock();
+            if dfd < 0 || dfd as usize >= p.fd_table.len() {
+                return EBADF;
+            }
+            let slot = match p.fd_table[dfd as usize].as_ref() {
+                Some(s) => s,
+                None => return EBADF,
+            };
+            let file = slot.lock();
+            let base = file.path.clone();
+            drop(file);
+            drop(p);
+            if base.is_empty() || !base.starts_with('/') {
+                return EBADF;
+            }
+            base
+        }
+    } else {
+        let path = match read_user_cstring(path_ptr) {
+            Some(p) => p,
+            None => return EFAULT,
+        };
+        let full_path = match resolve_dirfd_path(dfd, &path) {
+            Some(p) => p,
+            None => return EBADF,
+        };
+        full_path
+    };
+
+    // Convert DragOS mount_attr flags to MS_* flags.
+    let mut set_flags: u64 = 0;
+    let mut clr_flags: u64 = 0;
+    if attr.attr_set & MOUNT_ATTR_RDONLY != 0 {
+        set_flags |= crate::fs::mount::MS_RDONLY;
+    }
+    if attr.attr_set & MOUNT_ATTR_NOSUID != 0 {
+        set_flags |= crate::fs::mount::MS_NOSUID;
+    }
+    if attr.attr_set & MOUNT_ATTR_NODEV != 0 {
+        set_flags |= crate::fs::mount::MS_NODEV;
+    }
+    if attr.attr_set & MOUNT_ATTR_NOEXEC != 0 {
+        set_flags |= crate::fs::mount::MS_NOEXEC;
+    }
+    if attr.attr_clr & MOUNT_ATTR_RDONLY != 0 {
+        clr_flags |= crate::fs::mount::MS_RDONLY;
+    }
+    if attr.attr_clr & MOUNT_ATTR_NOSUID != 0 {
+        clr_flags |= crate::fs::mount::MS_NOSUID;
+    }
+    if attr.attr_clr & MOUNT_ATTR_NODEV != 0 {
+        clr_flags |= crate::fs::mount::MS_NODEV;
+    }
+    if attr.attr_clr & MOUNT_ATTR_NOEXEC != 0 {
+        clr_flags |= crate::fs::mount::MS_NOEXEC;
+    }
+
+    match crate::fs::mount::set_mount_flags(&canonical, set_flags, clr_flags) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
 }
 
 /// `mknodat(dirfd, pathname, mode, dev)` — create a device node or file.

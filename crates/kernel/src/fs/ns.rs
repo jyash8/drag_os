@@ -136,7 +136,13 @@ impl UserNamespace {
 
 /// Mount namespace: a vector of mounts keyed by physical path, plus the
 /// user namespace that owns it (for capability checks on mount).
+/// Monotonic source of unique mount-namespace IDs, in Linux's nsfs inode
+/// range `0xF0000000+` so `/proc/*/ns/mnt` readlink yields `mnt:[<id>]`.
+static NEXT_MNTNS_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0xF000_0001);
+
 pub struct MountNamespace {
+    pub id: u64,
     pub mounts: SpinLock<Vec<Arc<Mount>>>,
     pub owner: Arc<UserNamespace>,
 }
@@ -144,6 +150,7 @@ pub struct MountNamespace {
 impl MountNamespace {
     pub fn new_root(owner: Arc<UserNamespace>) -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_MNTNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             mounts: SpinLock::new(Vec::new()),
             owner,
         })
@@ -155,10 +162,31 @@ impl MountNamespace {
             s.iter().map(|m| Arc::clone(m)).collect()
         };
         Arc::new(Self {
+            id: NEXT_MNTNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             mounts: SpinLock::new(mounts),
             owner,
         })
     }
+
+    /// Build a root namespace whose mount table is pre-populated (used by
+    /// `ensure_root_namespace` to inherit the boot-time global mount list).
+    pub fn new_root_with_mounts(mounts: Vec<Arc<Mount>>, owner: Arc<UserNamespace>) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_MNTNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            mounts: SpinLock::new(mounts),
+            owner,
+        })
+    }
+}
+
+/// A namespace object referenced by a `/proc/[pid]/ns/*` file descriptor.
+/// `setns(2)` switches the calling process into the namespace carried here.
+#[derive(Clone)]
+pub enum NamespaceKind {
+    Mount(Arc<MountNamespace>),
+    User(Arc<UserNamespace>),
+    Pid(Arc<PidNamespace>),
+    Net(Arc<NetNamespace>),
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -331,6 +359,22 @@ mod tests {
     }
 
     #[test]
+    fn mntns_ids_are_unique() {
+        let userns = UserNamespace::new_root();
+        let a = MountNamespace::new_root(Arc::clone(&userns));
+        let b = MountNamespace::new_root(Arc::clone(&userns));
+        assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn mntns_clone_from_gets_unique_id() {
+        let userns = UserNamespace::new_root();
+        let src = MountNamespace::new_root(Arc::clone(&userns));
+        let clone = MountNamespace::clone_from(&src, userns.clone());
+        assert_ne!(clone.id, src.id);
+    }
+
+    #[test]
     fn new_pidns_child_is_pid1() {
         let parent = PidNamespace::new_root();
         let child = PidNamespace::new_child(Arc::clone(&parent));
@@ -372,9 +416,12 @@ pub struct NamespaceSet {
 impl NamespaceSet {
     pub fn new_root() -> Self {
         let userns = UserNamespace::new_root();
+        // The root mount namespace inherits the boot-time pseudo-mounts
+        // (/proc, /sys, /dev, /tmp) registered by register_pseudo_mounts.
+        let mntns = crate::fs::mount::ensure_root_namespace();
         Self {
             userns: Arc::clone(&userns),
-            mntns: MountNamespace::new_root(Arc::clone(&userns)),
+            mntns,
             utsns: UtsNamespace::new_root(),
             pidns: PidNamespace::new_root(),
             ipcns: IpcNamespace::new(),

@@ -53,10 +53,10 @@ pub use fsio::{CONSOLE_KD_MODE, CONSOLE_KB_MODE};
 // --------------------------------------------------------------------
 use self::epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_eventfd, sys_timerfd_create, sys_timerfd_settime, sys_inotify_init1, sys_inotify_add_watch, sys_inotify_rm_watch};
 use self::io_uring::{sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup};
-use self::fsio::{sys_access, sys_chdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_pivot_root, sys_fchmodat, sys_umask,
+use self::fsio::{sys_access, sys_chdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_umask,
         sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs};
 use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_times, sys_uname, sys_wait4};
-use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_munmap};
+use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap};
 use self::sig::{sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
 use self::time::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
 use self::misc::{sys_beep, sys_capget, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
@@ -709,6 +709,8 @@ pub extern "C" fn syscall_rust_handler(
         21 => sys_access(arg1, arg2 as u32),
         22 => sys_pipe(arg1 as *mut i32, false),
         24 => sys_sched_yield(),
+        25 => sys_mremap(arg1, arg2 as usize, arg3 as usize, arg4, arg5),
+        27 => 0, // mincore stub
         28 => sys_madvise(arg1, arg2 as usize, arg3 as i32),
         32 => sys_dup(arg1 as usize),
         53 => net::sys_socketpair(arg1, arg2, arg3, arg4),
@@ -916,9 +918,10 @@ pub extern "C" fn syscall_rust_handler(
         324 => sys_membarrier(arg1 as i32, arg2 as u32),
         253 => epoll::sys_inotify_init1(0),
         294 => epoll::sys_inotify_init1(arg1 as i32),
-        299 => misc::sys_setns(arg1 as i32, arg2 as i32),
+        299 => ENOSYS, // sys_setns is at 308 on x86_64; 299 is unassigned
         254 => epoll::sys_inotify_add_watch(arg1 as i32, arg2, arg3 as u32),
         255 => epoll::sys_inotify_rm_watch(arg1 as i32, arg2 as i32),
+        308 => misc::sys_setns(arg1 as i32, arg2 as i32),
         330 => ENOSYS, // sys_pkey_alloc
         452 => ENOSYS, // sys_landlock_create_ruleset
         453 => ENOSYS, // sys_landlock_add_rule
@@ -941,6 +944,13 @@ pub extern "C" fn syscall_rust_handler(
             arg4 as u32,
         ),
         436 => sys_close_range(arg1 as u32, arg2 as u32, arg3 as u32),
+        442 => fsio::sys_mount_setattr(
+            arg1 as i32,
+            arg2,
+            arg3 as u32,
+            arg4,
+            arg5 as usize,
+        ),
         500 => sys_beep(arg1, arg2),
         _ => {
             ENOSYS

@@ -11,9 +11,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arch::sync::spinlock::SpinLock;
-use crate::fs::reader::{FileReader, GlobalReader, SectorReader};
 use crate::fs::tmpfs::TmpFsNode;
 use crate::fs::vfs::{FileNode, VNode};
+use crate::fs::ns::NamespaceKind;
+use crate::tasks::{self, PROCESS_TABLE};
 
 // Mount flags (Linux values, from <sys/mount.h>).
 //
@@ -194,10 +195,42 @@ impl Mount {
                 }
             }
             MountRoot::Proc => match crate::fs::procfs::resolve_proc(rel) {
-                Some(pf) => MountResolve::Found(VNode::FsNode {
-                    node: Arc::new(pf),
-                    cursor: 0,
-                }),
+                Some(pf) => match &pf.node {
+                    // Namespace symlinks expose a VNode::Namespace so that
+                    // setns(2) can extract the underlying namespace object.
+                    crate::fs::procfs::ProcNode::SelfNsEntry { name, target_ino: _ }
+                        if name == "mnt" =>
+                    {
+                        let thread = match crate::tasks::current_thread() {
+                            Some(t) => t,
+                            None => return MountResolve::NotFound,
+                        };
+                        let p = thread.process.lock();
+                        MountResolve::Found(VNode::Namespace(NamespaceKind::Mount(
+                            p.namespaces.mntns.clone(),
+                        )))
+                    }
+                    crate::fs::procfs::ProcNode::PidNsEntry { pid, name, .. }
+                        if name == "mnt" =>
+                    {
+                        let target = PROCESS_TABLE
+                            .lock()
+                            .get(pid)
+                            .map(|p| Arc::clone(p));
+                        let target = match target {
+                            Some(t) => t,
+                            None => return MountResolve::NotFound,
+                        };
+                        let p = target.lock();
+                        MountResolve::Found(VNode::Namespace(NamespaceKind::Mount(
+                            p.namespaces.mntns.clone(),
+                        )))
+                    }
+                    _ => MountResolve::Found(VNode::FsNode {
+                        node: Arc::new(pf),
+                        cursor: 0,
+                    }),
+                },
                 None => MountResolve::NotFound,
             },
             MountRoot::Dev => MountResolve::NotFound, // resolved by legacy arms in fs::mod::lookup
@@ -616,10 +649,7 @@ pub fn ensure_root_namespace() -> Arc<MountNamespace> {
         core::mem::replace(&mut *m, Vec::new())
     };
     let userns = crate::fs::ns::UserNamespace::new_root();
-    let ns = Arc::new(crate::fs::ns::MountNamespace {
-        mounts: SpinLock::new(mounts),
-        owner: userns,
-    });
+    let ns = crate::fs::ns::MountNamespace::new_root_with_mounts(mounts, userns);
     *ROOT_MOUNT_NAMESPACE.lock() = Some(ns.clone());
     ns
 }
