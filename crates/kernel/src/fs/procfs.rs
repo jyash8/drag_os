@@ -329,6 +329,13 @@ impl FileNode for ProcNode {
                 };
                 let p = thread.process.lock();
                 write_id_map(&p.namespaces.userns, buf, false)?;
+                // Writing uid_map can change the mapped uid, which affects
+                // capability ownership inside a user namespace. Recompute
+                // caps so a process that mapped root-outside → 0-inside
+                // regains its capabilities (bubblewrap's flow).
+                drop(p);
+                let mut p = thread.process.lock();
+                crate::arch::x86_64::syscalls::proc::recompute_caps(&mut p);
                 Ok(buf.len())
             }
             ProcNode::GidMap => {
@@ -338,6 +345,9 @@ impl FileNode for ProcNode {
                 };
                 let p = thread.process.lock();
                 write_id_map(&p.namespaces.userns, buf, true)?;
+                drop(p);
+                let mut p = thread.process.lock();
+                crate::arch::x86_64::syscalls::proc::recompute_caps(&mut p);
                 Ok(buf.len())
             }
             ProcNode::SetGroups => {
