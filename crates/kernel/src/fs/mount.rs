@@ -199,19 +199,24 @@ impl Mount {
                     // Namespace symlinks expose a VNode::Namespace so that
                     // setns(2) can extract the underlying namespace object.
                     crate::fs::procfs::ProcNode::SelfNsEntry { name, target_ino: _ }
-                        if name == "mnt" =>
+                        if matches!(name.as_str(), "mnt" | "user" | "pid" | "net") =>
                     {
                         let thread = match crate::tasks::current_thread() {
                             Some(t) => t,
                             None => return MountResolve::NotFound,
                         };
                         let p = thread.process.lock();
-                        MountResolve::Found(VNode::Namespace(NamespaceKind::Mount(
-                            p.namespaces.mntns.clone(),
-                        )))
+                        let kind = match name.as_str() {
+                            "mnt" => NamespaceKind::Mount(p.namespaces.mntns.clone()),
+                            "user" => NamespaceKind::User(p.namespaces.userns.clone()),
+                            "pid" => NamespaceKind::Pid(p.namespaces.pidns.clone()),
+                            "net" => NamespaceKind::Net(p.namespaces.netns.clone()),
+                            _ => unreachable!(),
+                        };
+                        MountResolve::Found(VNode::Namespace(kind))
                     }
                     crate::fs::procfs::ProcNode::PidNsEntry { pid, name, .. }
-                        if name == "mnt" =>
+                        if matches!(name.as_str(), "mnt" | "user" | "pid" | "net") =>
                     {
                         let target = PROCESS_TABLE
                             .lock()
@@ -222,9 +227,14 @@ impl Mount {
                             None => return MountResolve::NotFound,
                         };
                         let p = target.lock();
-                        MountResolve::Found(VNode::Namespace(NamespaceKind::Mount(
-                            p.namespaces.mntns.clone(),
-                        )))
+                        let kind = match name.as_str() {
+                            "mnt" => NamespaceKind::Mount(p.namespaces.mntns.clone()),
+                            "user" => NamespaceKind::User(p.namespaces.userns.clone()),
+                            "pid" => NamespaceKind::Pid(p.namespaces.pidns.clone()),
+                            "net" => NamespaceKind::Net(p.namespaces.netns.clone()),
+                            _ => unreachable!(),
+                        };
+                        MountResolve::Found(VNode::Namespace(kind))
                     }
                     _ => MountResolve::Found(VNode::FsNode {
                         node: Arc::new(pf),

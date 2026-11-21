@@ -55,20 +55,49 @@ int main(void) {
     int mnt_fd = open("/proc/self/ns/mnt", O_RDONLY);
     check("OPEN_SELF_MNT", mnt_fd >= 0);
 
-    /* ---- Test 3: list /proc/self/ns directory contains "mnt" ---- */
+    /* ---- Test 3: list /proc/self/ns directory contains mnt/user/pid/net ---- */
     DIR *d = opendir("/proc/self/ns");
     check("OPEN_NS_DIR", d != NULL);
     if (d) {
-        int found_mnt = 0;
+        int found_mnt = 0, found_user = 0, found_pid = 0, found_net = 0;
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
-            if (strcmp(de->d_name, "mnt") == 0) {
-                found_mnt = 1;
-                break;
-            }
+            if (strcmp(de->d_name, "mnt") == 0) found_mnt = 1;
+            if (strcmp(de->d_name, "user") == 0) found_user = 1;
+            if (strcmp(de->d_name, "pid") == 0) found_pid = 1;
+            if (strcmp(de->d_name, "net") == 0) found_net = 1;
         }
         closedir(d);
         check("NS_DIR_HAS_MNT", found_mnt);
+        check("NS_DIR_HAS_USER", found_user);
+        check("NS_DIR_HAS_PID", found_pid);
+        check("NS_DIR_HAS_NET", found_net);
+    }
+
+    /* ---- Test 3b: readlink /proc/self/ns/{user,pid,net} ---- */
+    {
+        const char *names[] = {"user", "pid", "net"};
+        const char *prefixes[] = {"user:[", "pid:[", "net:["};
+        for (int i = 0; i < 3; i++) {
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/self/ns/%s", names[i]);
+            char lb[64] = {0};
+            ssize_t nn = readlink(path, lb, sizeof(lb) - 1);
+            char checkname[32];
+            snprintf(checkname, sizeof(checkname), "READLINK_SELF_%s", names[i]);
+            check(checkname, nn > 0 && nn < (ssize_t)sizeof(lb) - 1);
+            if (nn > 0) {
+                lb[nn] = '\0';
+                printf("MNTNS_TEST_SELF_%s_LINK=%s\n", names[i], lb);
+                char fmtname[32];
+                snprintf(fmtname, sizeof(fmtname), "SELF_%s_FORMAT", names[i]);
+                check(fmtname, strncmp(lb, prefixes[i], strlen(prefixes[i])) == 0);
+                size_t len = strlen(lb);
+                char endname[32];
+                snprintf(endname, sizeof(endname), "SELF_%s_END_BRACKET", names[i]);
+                check(endname, len > 2 && lb[len - 1] == ']');
+            }
+        }
     }
 
     /* ---- Test 4: unshare(CLONE_NEWNS) creates a new mount namespace ---- */
@@ -105,6 +134,26 @@ int main(void) {
     int iso_fd = open("/mntns_test/sub", O_RDONLY);
     check("ISOLATION_AFTER_SETNS", iso_fd < 0 && errno == ENOENT);
     if (iso_fd >= 0) close(iso_fd);
+
+    /* ---- Test 6b: setns into user/pid/net namespaces ---- */
+    {
+        const char *names[] = {"user", "pid", "net"};
+        const int types[] = {CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET};
+        for (int i = 0; i < 3; i++) {
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/self/ns/%s", names[i]);
+            int ns_fd = open(path, O_RDONLY);
+            char checkname[32];
+            snprintf(checkname, sizeof(checkname), "OPEN_SELF_%s", names[i]);
+            check(checkname, ns_fd >= 0);
+            if (ns_fd >= 0) {
+                long rc = setns(ns_fd, types[i]);
+                snprintf(checkname, sizeof(checkname), "SETNS_%s", names[i]);
+                check(checkname, rc == 0);
+                close(ns_fd);
+            }
+        }
+    }
 
     /* ---- Test 7: mount_setattr (syscall 442) with MOUNT_ATTR_RDONLY ----
      * Mount a tmpfs somewhere, make it readonly, verify writes fail. */

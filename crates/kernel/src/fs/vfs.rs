@@ -279,12 +279,21 @@ impl VNode {
             _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
         }
     }
-    /// Read the symlink target. For `VNode::Namespace`, returns `mnt:[<id>]`.
+    /// Read the symlink target. For `VNode::Namespace`, returns `ns:[<id>]`.
     pub fn read_link(&self) -> Result<alloc::string::String, u64> {
         match self {
             VNode::FsNode { node, .. } => node.read_link(),
             VNode::Namespace(crate::fs::ns::NamespaceKind::Mount(mntns)) => {
                 Ok(format!("mnt:[{}]", mntns.id))
+            }
+            VNode::Namespace(crate::fs::ns::NamespaceKind::User(userns)) => {
+                Ok(format!("user:[{}]", userns.id))
+            }
+            VNode::Namespace(crate::fs::ns::NamespaceKind::Pid(pidns)) => {
+                Ok(format!("pid:[{}]", pidns.id))
+            }
+            VNode::Namespace(crate::fs::ns::NamespaceKind::Net(netns)) => {
+                Ok(format!("net:[{}]", netns.id))
             }
             _ => Err(crate::arch::x86_64::syscalls::EINVAL),
         }

@@ -618,9 +618,17 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
 
 pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     const CLONE_NEWNS: i32 = 0x0002_0000;
+    const CLONE_NEWUSER: i32 = 0x1000_0000;
+    const CLONE_NEWPID: i32 = 0x2000_0000;
+    const CLONE_NEWNET: i32 = 0x4000_0000;
 
-    // Validate nstype: must be 0 (same as caller's) or CLONE_NEWNS.
-    if nstype != 0 && nstype != CLONE_NEWNS {
+    // Validate nstype: must be 0 (same as caller's) or one of the CLONE_NEW* flags.
+    let valid_nstype = nstype == 0
+        || nstype == CLONE_NEWNS
+        || nstype == CLONE_NEWUSER
+        || nstype == CLONE_NEWPID
+        || nstype == CLONE_NEWNET;
+    if !valid_nstype {
         return EINVAL;
     }
 
@@ -648,14 +656,13 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     drop(p);
 
     // The fd must refer to a namespace object.
-    let target_mntns = match &vnode {
-        crate::fs::vfs::VNode::Namespace(crate::fs::ns::NamespaceKind::Mount(m)) => {
-            Arc::clone(m)
-        }
+    let target_kind = match &vnode {
+        crate::fs::vfs::VNode::Namespace(kind) => kind.clone(),
         _ => return EINVAL,
     };
 
-    // Permission: CAP_SYS_ADMIN in both current userns and target mntns owner userns.
+    // Permission: CAP_SYS_ADMIN in current userns, and caller must own the
+    // target namespace's owning userns (Linux rule).
     {
         let p = thread.process.lock();
         if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
@@ -664,15 +671,44 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
         if p.namespaces.userns.owner_kuid != p.euid {
             return EPERM;
         }
-        if target_mntns.owner.owner_kuid != p.euid {
-            return EPERM;
+        match &target_kind {
+            crate::fs::ns::NamespaceKind::Mount(mntns) => {
+                if mntns.owner.owner_kuid != p.euid {
+                    return EPERM;
+                }
+            }
+            crate::fs::ns::NamespaceKind::User(userns) => {
+                if userns.owner_kuid != p.euid {
+                    return EPERM;
+                }
+            }
+            crate::fs::ns::NamespaceKind::Pid(_) => {
+                // Pid namespaces don't have a separate owning userns in this
+                // kernel; the current userns is authoritative.
+            }
+            crate::fs::ns::NamespaceKind::Net(_) => {
+                // Net namespaces don't have a separate owning userns either.
+            }
         }
     }
 
-    // Switch the mount namespace.
+    // Switch into the target namespace.
     {
         let mut p = thread.process.lock();
-        p.namespaces.mntns = target_mntns;
+        match target_kind {
+            crate::fs::ns::NamespaceKind::Mount(mntns) => {
+                p.namespaces.mntns = mntns;
+            }
+            crate::fs::ns::NamespaceKind::User(userns) => {
+                p.namespaces.userns = userns;
+            }
+            crate::fs::ns::NamespaceKind::Pid(pidns) => {
+                p.namespaces.pidns = pidns;
+            }
+            crate::fs::ns::NamespaceKind::Net(netns) => {
+                p.namespaces.netns = netns;
+            }
+        }
     }
     // setns changes path resolution results; invalidate the dentry cache.
     crate::fs::dentry_clear();

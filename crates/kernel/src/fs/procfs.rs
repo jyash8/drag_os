@@ -125,11 +125,11 @@ pub enum ProcNode {
     SelfExe,
     /// /proc/self/ns — directory containing namespace symlinks
     SelfNsDir,
-    /// /proc/self/ns/mnt — symlink to the process's mount namespace
+    /// /proc/self/ns/{mnt,user,pid,net} — symlink to the process's namespace
     SelfNsEntry { name: String, target_ino: u64 },
     /// /proc/<pid>/ns — directory containing namespace symlinks for a pid
     PidNsDir { pid: u64 },
-    /// /proc/<pid>/ns/mnt — symlink to a pid's mount namespace
+    /// /proc/<pid>/ns/{mnt,user,pid,net} — symlink to a pid's namespace
     PidNsEntry { pid: u64, name: String, target_ino: u64 },
     /// /proc/self/fd/N — the fd's target vnode
     SelfFd { fd: usize },
@@ -181,11 +181,17 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::SelfNsDir })
-                } else if parts[2] == "mnt" {
+                } else if matches!(parts[2], "mnt" | "user" | "pid" | "net") {
                     let thread = crate::tasks::current_thread()?;
                     let p = thread.process.lock();
-                    let ino = p.namespaces.mntns.id;
-                    Some(ProcFile { node: ProcNode::SelfNsEntry { name: "mnt".into(), target_ino: ino } })
+                    let ino = match parts[2] {
+                        "mnt" => p.namespaces.mntns.id,
+                        "user" => p.namespaces.userns.id,
+                        "pid" => p.namespaces.pidns.id,
+                        "net" => p.namespaces.netns.id,
+                        _ => unreachable!(),
+                    };
+                    Some(ProcFile { node: ProcNode::SelfNsEntry { name: parts[2].into(), target_ino: ino } })
                 } else {
                     None
                 }
@@ -201,11 +207,17 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidNsDir { pid } })
-                } else if parts[2] == "mnt" {
+                } else if matches!(parts[2], "mnt" | "user" | "pid" | "net") {
                     let target = PROCESS_TABLE.lock().get(&pid).map(|p| Arc::clone(p))?;
                     let p = target.lock();
-                    let ino = p.namespaces.mntns.id;
-                    Some(ProcFile { node: ProcNode::PidNsEntry { pid, name: "mnt".into(), target_ino: ino } })
+                    let ino = match parts[2] {
+                        "mnt" => p.namespaces.mntns.id,
+                        "user" => p.namespaces.userns.id,
+                        "pid" => p.namespaces.pidns.id,
+                        "net" => p.namespaces.netns.id,
+                        _ => unreachable!(),
+                    };
+                    Some(ProcFile { node: ProcNode::PidNsEntry { pid, name: parts[2].into(), target_ino: ino } })
                 } else {
                     None
                 }
@@ -365,8 +377,14 @@ impl FileNode for ProcNode {
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
         match self {
             ProcNode::Dir(entries) => Ok(entries.iter().map(|e| (e.clone(), true)).collect()),
-            ProcNode::SelfNsDir => Ok(vec![("mnt".into(), false)]),
-            ProcNode::PidNsDir { .. } => Ok(vec![("mnt".into(), false)]),
+            ProcNode::SelfNsDir | ProcNode::PidNsDir { .. } => {
+                Ok(vec![
+                    ("mnt".into(), false),
+                    ("user".into(), false),
+                    ("pid".into(), false),
+                    ("net".into(), false),
+                ])
+            }
             _ => Ok(Vec::new()),
         }
     }

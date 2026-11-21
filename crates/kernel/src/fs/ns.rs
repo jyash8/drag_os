@@ -43,17 +43,24 @@ pub const OVERFLOW_ID: u32 = 65534;
 /// `owner_kuid` is the kernel uid of the process that created this userns; it
 /// receives full capabilities inside this namespace (Linux semantics).
 pub struct UserNamespace {
+    pub id: u64,
     pub uid_map: SpinLock<Vec<IdExtent>>,
     pub gid_map: SpinLock<Vec<IdExtent>>,
     pub setgroups_allowed: AtomicBool,
     pub owner_kuid: u32,
 }
 
+/// Monotonic source of unique user-namespace IDs, in Linux's nsfs inode
+/// range `0xF0000000+` so `/proc/*/ns/user` readlink yields `user:[<id>]`.
+static NEXT_USRNS_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0xF000_0101);
+
 impl UserNamespace {
     /// Initial root user namespace: identity mapping (empty maps = identity),
     /// setgroups allowed, owner = root (0).
     pub fn new_root() -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_USRNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             uid_map: SpinLock::new(Vec::new()),
             gid_map: SpinLock::new(Vec::new()),
             setgroups_allowed: AtomicBool::new(true),
@@ -65,6 +72,7 @@ impl UserNamespace {
     /// setgroups denied until `/proc/self/setgroups` is written.
     pub fn new_child(owner_kuid: u32) -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_USRNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             uid_map: SpinLock::new(Vec::new()),
             gid_map: SpinLock::new(Vec::new()),
             setgroups_allowed: AtomicBool::new(false),
@@ -218,14 +226,21 @@ impl UtsNamespace {
 /// scheduling keeps global pids; translation happens only at syscall and
 /// procfs boundaries.
 pub struct PidNamespace {
+    pub id: u64,
     pub parent: Option<Arc<PidNamespace>>,
     pub members: SpinLock<BTreeMap<u64, u32>>, // global pid -> local pid
     pub next: AtomicU32,
 }
 
+/// Monotonic source of unique pid-namespace IDs, in Linux's nsfs inode
+/// range `0xF0000000+` so `/proc/*/ns/pid` readlink yields `pid:[<id>]`.
+static NEXT_PIDNS_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0xF000_0201);
+
 impl PidNamespace {
     pub fn new_root() -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_PIDNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             parent: None,
             members: SpinLock::new(BTreeMap::new()),
             next: AtomicU32::new(1),
@@ -234,6 +249,7 @@ impl PidNamespace {
 
     pub fn new_child(parent: Arc<PidNamespace>) -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_PIDNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             parent: Some(parent),
             members: SpinLock::new(BTreeMap::new()),
             next: AtomicU32::new(1),
@@ -285,13 +301,20 @@ impl IpcNamespace {
 /// The initial namespace owns the virtio-net device and the 10.0.2.15/24
 /// config. A new namespace owns a loopback stack and no external interface.
 pub struct NetNamespace {
+    pub id: u64,
     pub iface: SpinLock<Option<Interface>>,
     pub sockets: SpinLock<Option<SocketSet<'static>>>,
 }
 
+/// Monotonic source of unique net-namespace IDs, in Linux's nsfs inode
+/// range `0xF0000000+` so `/proc/*/ns/net` readlink yields `net:[<id>]`.
+static NEXT_NETNS_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0xF000_0301);
+
 impl NetNamespace {
     pub fn new_root() -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_NETNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             iface: SpinLock::new(None),
             sockets: SpinLock::new(None),
         })
@@ -299,6 +322,7 @@ impl NetNamespace {
 
     pub fn new_child() -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_NETNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             iface: SpinLock::new(None),
             sockets: SpinLock::new(None),
         })
