@@ -99,6 +99,13 @@ int main(void) {
         printf("MNTNS_TEST_RESTORED_MNT_LINK=%s\n", linkbuf3);
     }
 
+    /* ---- Mount isolation: mounts made in the switched namespace must not
+     * pollute the original namespace. /mntns_test was tmpfs-mounted in the
+     * new namespace; after setns back, it must not be visible. */
+    int iso_fd = open("/mntns_test/sub", O_RDONLY);
+    check("ISOLATION_AFTER_SETNS", iso_fd < 0 && errno == ENOENT);
+    if (iso_fd >= 0) close(iso_fd);
+
     /* ---- Test 7: mount_setattr (syscall 442) with MOUNT_ATTR_RDONLY ----
      * Mount a tmpfs somewhere, make it readonly, verify writes fail. */
     check("MKDIR_MOUNT_SETATTR", mkdir("/mnt_setattr_test", 0755) == 0 || errno == EEXIST);

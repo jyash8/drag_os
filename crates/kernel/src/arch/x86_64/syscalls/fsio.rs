@@ -4424,6 +4424,10 @@ pub(super) fn sys_mount_setattr(
         return EFAULT;
     }
     let attr = unsafe { core::ptr::read(uattr as *const MountAttr) };
+    // propagation and userns_fd are copied for ABI compatibility but not
+    // acted on yet (DragOS has no mount propagation or idmapped mounts).
+    let _ = attr.propagation;
+    let _ = attr.userns_fd;
 
     // Resolve the path.
     let canonical = if flags & AT_EMPTY_PATH != 0 {
@@ -4494,7 +4498,15 @@ pub(super) fn sys_mount_setattr(
     }
 
     match crate::fs::mount::set_mount_flags(&canonical, set_flags, clr_flags) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // Mount attributes changed path-visible behavior; invalidate the
+            // dentry cache so subsequent lookups re-resolve through the
+            // updated mount (consistent with unshare/setns). Stale entries
+            // could otherwise serve a readonly mount as writable, or vice
+            // versa.
+            crate::fs::dentry_clear();
+            0
+        }
         Err(e) => e,
     }
 }

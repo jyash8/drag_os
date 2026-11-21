@@ -278,8 +278,8 @@ pub fn set_mount_flags(canonical: &str, set_flags: u64, clr_flags: u64) -> Resul
         fstype: mnt.fstype,
         source: mnt.source.clone(),
         flags: new_flags,
-        open_count: AtomicUsize::new(0),
-        layer: 0,
+        open_count: AtomicUsize::new(mnt.open_count.load(core::sync::atomic::Ordering::Relaxed)),
+        layer: mnt.layer,
     };
     mounts.remove(idx);
     mounts.push(Arc::new(new_mnt));

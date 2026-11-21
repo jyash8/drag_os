@@ -367,6 +367,7 @@ TestCase {
                 "MNTNS_TEST_MNTNS_CHANGED_AFTER_UNSHARE OK",
                 "MNTNS_TEST_SETNS_BACK OK",
                 "MNTNS_TEST_MNTNS_RESTORED_AFTER_SETNS OK",
+                "MNTNS_TEST_ISOLATION_AFTER_SETNS OK",
                 "MNTNS_TEST_MOUNT_SETATTR_RC OK",
                 "MNTNS_TEST_WRITE_READONLY_FAILS OK",
                 "MNTNS_TEST_DONE failures=0",
