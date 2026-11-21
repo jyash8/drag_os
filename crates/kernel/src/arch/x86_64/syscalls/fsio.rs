@@ -2323,14 +2323,23 @@ pub(super) fn sys_chroot(path_ptr: u64) -> u64 {
         let p = thread.process.lock();
         p.cwd.clone()
     };
-    if let Some(vnode) = crate::fs::lookup_relative_to(&cwd, &path) {
-        if vnode_is_dir(&vnode) {
-            return 0;
-        } else {
-            return ENOTDIR;
-        }
+    let vnode = match crate::fs::lookup_relative_to(&cwd, &path) {
+        Some(v) => v,
+        None => return ENOENT,
+    };
+    if !vnode_is_dir(&vnode) {
+        return ENOTDIR;
     }
-    ENOENT
+    // chroot must be a no-op unless CAP_SYS_ADMIN (Linux behavior).
+    let p = thread.process.lock();
+    if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+        return EPERM;
+    }
+    drop(p);
+    let canonical = crate::fs::canonicalize_path(&cwd, &path);
+    let mut p = thread.process.lock();
+    p.root = canonical;
+    0
 }
 
 pub(super) fn sys_getdents64(fd: usize, dirp: *mut u8, count: usize) -> u64 {
@@ -4190,7 +4199,7 @@ pub(super) fn sys_memfd_create(name_ptr: u64, _flags: u32) -> u64 {
 // ── mount(2) / umount2(2) ────────────────────────────────────────────────────
 
 pub(super) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> u64 {
-    let src = if source == 0 {
+    let mut src = if source == 0 {
         alloc::string::String::new()
     } else {
         match read_user_cstring(source) {
@@ -4198,6 +4207,10 @@ pub(super) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
             None => return crate::arch::x86_64::syscalls::EFAULT,
         }
     };
+    // Linux treats mount source "none" as equivalent to NULL for bind mounts.
+    if src == "none" {
+        src.clear();
+    }
     let tgt = match read_user_cstring(target) {
         Some(s) => s,
         None => return crate::arch::x86_64::syscalls::EFAULT,
@@ -4362,9 +4375,16 @@ pub(super) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
         return crate::arch::x86_64::syscalls::ENOENT;
     }
 
-    // Canonicalize against current root.
-    let new_root_canonical = crate::fs::canonicalize_path("/", &new_root);
-    let _put_old = put_old; // old root stays in mount table; accessible physically
+    let cwd = {
+        let p = thread.process.lock();
+        p.cwd.clone()
+    };
+
+    // Canonicalize against cwd (for relative paths) and current root.
+    let new_root_canonical = crate::fs::canonicalize_path(&cwd, &new_root);
+
+    // Stack the old root layer so umount2(".", MNT_DETACH) can remove it.
+    crate::fs::mount::pivot_mounts(&new_root_canonical, &put_old);
 
     {
         let mut p = thread.process.lock();
