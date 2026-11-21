@@ -73,6 +73,10 @@ pub const CAP_SYS_MODULE: u32 = 1 << 6;
 /// Perform system administration operations (Linux's `CAP_SYS_ADMIN`).
 /// Gates namespace creation, mounts, chroot, pivot_root, etc.
 pub const CAP_SYS_ADMIN: u32 = 1 << 7;
+/// Modify the capability sets of the current process (Linux's `CAP_SETPCAP`).
+/// Required to add capabilities to the permitted set or to change another
+/// process's capabilities.
+pub const CAP_SETPCAP: u32 = 1 << 8;
 
 /// Every capability this kernel knows about.
 pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE
@@ -81,6 +85,7 @@ pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE
     | CAP_CHOWN
     | CAP_SETUID
     | CAP_SETGID
+    | CAP_SETPCAP
     | CAP_SYS_MODULE
     | CAP_SYS_ADMIN;
 
@@ -117,8 +122,12 @@ pub struct Creds {
     pub gid: u32,
     /// The supplementary group list (`getgroups(2)`).
     pub groups: Vec<u32>,
-    /// The capability bits that survived the last credential change.
-    pub caps: u32,
+    /// Effective capabilities — those actually checked during access checks.
+    pub cap_effective: u32,
+    /// Permitted capabilities — the ceiling on what can be made effective.
+    pub cap_permitted: u32,
+    /// Inheritable capabilities — those preserved across exec.
+    pub cap_inheritable: u32,
 }
 
 impl Creds {
@@ -127,7 +136,7 @@ impl Creds {
     /// A caller that can lose the traversal check must not skip it, so only a
     /// caller holding the DAC-override capabilities may.
     pub fn bypasses_dac(&self) -> bool {
-        self.caps & (CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH) != 0
+        self.cap_effective & (CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH) != 0
     }
 
     /// Whether `gid` is the effective gid or one of the supplementary groups.
@@ -198,7 +207,9 @@ pub fn current_creds() -> Option<Creds> {
         uid: mapped_uid,
         gid: mapped_gid,
         groups: process.groups.clone(),
-        caps: process.caps,
+        cap_effective: process.cap_effective,
+        cap_permitted: process.cap_permitted,
+        cap_inheritable: process.cap_inheritable,
     })
 }
 
@@ -263,17 +274,17 @@ pub fn check(file: &FilePerms, creds: &Creds, access: Access) -> Decision {
     //    rules — Linux's root cannot rename another user's file out of a
     //    sticky directory, and a kernel that let it would be more permissive
     //    than the system it is imitating.
-    if creds.caps & CAP_DAC_OVERRIDE != 0 && matches!(access, Access::Read | Access::Write) {
+    if creds.cap_effective & CAP_DAC_OVERRIDE != 0 && matches!(access, Access::Read | Access::Write) {
         return Decision::Allow;
     }
-    if creds.caps & CAP_DAC_READ_SEARCH != 0 && access == Access::Execute {
+    if creds.cap_effective & CAP_DAC_READ_SEARCH != 0 && access == Access::Execute {
         return Decision::Allow;
     }
 
     match access {
         Access::Chmod => {
             // Only the owner (or CAP_FOWNER) may change the mode.
-            if creds.uid == file.uid || creds.caps & CAP_FOWNER != 0 {
+            if creds.uid == file.uid || creds.cap_effective & CAP_FOWNER != 0 {
                 Decision::Allow
             } else {
                 Decision::Deny(EPERM)
@@ -283,7 +294,7 @@ pub fn check(file: &FilePerms, creds: &Creds, access: Access) -> Decision {
             // Changing the *owner* is root-only. The "owner may change the
             // group, to a group they belong to" exception is the syscall's,
             // because only it knows which of the two ids is changing.
-            if creds.caps & CAP_CHOWN != 0 {
+            if creds.cap_effective & CAP_CHOWN != 0 {
                 Decision::Allow
             } else {
                 Decision::Deny(EPERM)
@@ -311,7 +322,7 @@ pub fn check_sticky(dir: &FilePerms, entry_owner: u32, creds: &Creds) -> Decisio
     if !dir.sticky() {
         return Decision::Allow;
     }
-    if creds.uid == entry_owner || creds.uid == dir.uid || creds.caps & CAP_FOWNER != 0 {
+    if creds.uid == entry_owner || creds.uid == dir.uid || creds.cap_effective & CAP_FOWNER != 0 {
         Decision::Allow
     } else {
         Decision::Deny(EPERM)

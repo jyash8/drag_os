@@ -284,6 +284,12 @@ pub struct Process {
     /// its uid — otherwise `setuid(1000)` would change only what `getuid`
     /// reports while every access check kept the root bypasses.
     pub caps: u32,
+    /// Effective capabilities — those actually checked during access checks.
+    pub cap_effective: u32,
+    /// Permitted capabilities — the ceiling on what can be made effective.
+    pub cap_permitted: u32,
+    /// Inheritable capabilities — those preserved across exec.
+    pub cap_inheritable: u32,
     // ── Job control ────────────────────────────────────────────────────────────
     //
     // Real session/process-group state, which did not exist: `setpgid` was a
@@ -398,6 +404,9 @@ impl Process {
             umask: 0o022,
             groups: Vec::new(),
             caps: crate::fs::perm::CAP_ALL,
+            cap_effective: crate::fs::perm::CAP_ALL,
+            cap_permitted: crate::fs::perm::CAP_ALL,
+            cap_inheritable: 0,
             gid: 0,
             egid: 0,
             sgid: 0,
@@ -454,6 +463,9 @@ impl Process {
             umask: self.umask,
             groups: self.groups.clone(),
             caps: self.caps,
+            cap_effective: self.cap_effective,
+            cap_permitted: self.cap_permitted,
+            cap_inheritable: self.cap_inheritable,
             gid: self.gid,
             egid: self.egid,
             sgid: self.sgid,
@@ -1374,6 +1386,9 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     p.egid = gid;
     p.sgid = gid;
     p.caps = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    p.cap_effective = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    p.cap_permitted = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    p.cap_inheritable = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
     p.exe_path = alloc::string::String::from(exe_path);
     p.namespaces = crate::fs::ns::NamespaceSet::new_root();
     p.namespaces.pidns.register(p.pid);

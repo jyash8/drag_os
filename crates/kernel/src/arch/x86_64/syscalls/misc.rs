@@ -465,20 +465,45 @@ pub(super) fn sys_capset(header_ptr: *const u64, data_ptr: usize) -> u64 {
     if !validate_user_read_range(header_ptr as u64, 8) {
         return super::EFAULT;
     }
-    unsafe {
-        let _version = *header_ptr; // cap header version, ignored
-    }
-    if !validate_user_read_range(data_ptr as u64, 8) {
+    if !validate_user_read_range(data_ptr as u64, 24) {
         return super::EFAULT;
     }
     unsafe {
-        let effective = *(data_ptr as *const u64) as u32;
+        let _version = *header_ptr; // cap header version, ignored
+        let data = data_ptr as *const u32;
+        let new_effective = *data;
+        let new_permitted = *data.add(1);
+        let new_inheritable = *data.add(2);
         let thread = match crate::tasks::current_thread() {
             Some(t) => t,
             None => return super::ESRCH,
         };
         let mut p = thread.process.lock();
-        p.caps = effective;
+
+        // Linux capability rules:
+        // 1. New permitted must be ⊆ current permitted (can only shrink,
+        //    unless you have CAP_SETPCAP in current effective, in which case
+        //    you can also add capabilities from current inheritable).
+        // 2. New effective must be ⊆ new permitted.
+        // 3. CAP_SETPCAP in current effective is required to modify permitted.
+        let mut new_permitted = new_permitted;
+        if new_permitted & !p.cap_permitted != 0 {
+            // Trying to add capabilities not in permitted: need CAP_SETPCAP
+            // and can only add from inheritable.
+            if p.cap_effective & crate::fs::perm::CAP_SETPCAP == 0 {
+                drop(p);
+                return super::EPERM;
+            }
+            new_permitted &= p.cap_permitted | p.cap_inheritable;
+        }
+
+        // Effective must be ⊆ permitted.
+        let new_effective = new_effective & new_permitted;
+
+        p.cap_effective = new_effective;
+        p.cap_permitted = new_permitted;
+        p.cap_inheritable = new_inheritable;
+        p.caps = new_effective; // keep `caps` in sync for any remaining users
         drop(p);
         0
     }
@@ -565,7 +590,7 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
         if admin_flags != 0 {
             let p = thread.process.lock();
             if p.namespaces.userns.owner_kuid != p.euid
-                || p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0
+                || p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0
             {
                 return EPERM;
             }
@@ -669,7 +694,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     // target namespace's owning userns (Linux rule).
     {
         let p = thread.process.lock();
-        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+        if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
             return EPERM;
         }
         if p.namespaces.userns.owner_kuid != p.euid {
@@ -1349,10 +1374,9 @@ pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
             None => return super::ESRCH,
         };
         let p = thread.process.lock();
-        let caps = p.caps as u64;
-        core::ptr::write_volatile(data_ptr, caps);       // effective
-        core::ptr::write_volatile(data_ptr.add(1), caps); // permitted
-        core::ptr::write_volatile(data_ptr.add(2), caps); // inheritable
+        core::ptr::write_volatile(data_ptr, p.cap_effective as u64);       // effective
+        core::ptr::write_volatile(data_ptr.add(1), p.cap_permitted as u64); // permitted
+        core::ptr::write_volatile(data_ptr.add(2), p.cap_inheritable as u64); // inheritable
         drop(p);
         0
     }

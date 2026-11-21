@@ -93,7 +93,11 @@ pub fn recompute_caps(p: &mut Process) {
     // uid_map (mapping outside 1000 → inside 0) should be seen as uid 0 inside
     // its namespace and get full capabilities.
     let mapped_uid = p.namespaces.userns.map_uid(p.euid);
-    p.caps = if mapped_uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    let all = if mapped_uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    p.caps = all;
+    p.cap_effective = all;
+    p.cap_permitted = all;
+    p.cap_inheritable = all;
 }
 
 pub(super) fn sys_setgid(gid: u32) -> u64 {
@@ -361,7 +365,7 @@ pub(super) fn sys_clone(
         let create_user = (ns_flags & CLONE_NEWUSER) != 0;
         if !create_user {
             let admin_flags = ns_flags & !CLONE_NEWUSER;
-            if admin_flags != 0 && p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+            if admin_flags != 0 && p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
                 return EPERM;
             }
         }
@@ -1231,7 +1235,7 @@ pub(super) fn sys_sethostname(name_ptr: u64, len: usize) -> u64 {
     };
     {
         let p = thread.process.lock();
-        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+        if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
             return EPERM;
         }
     }
@@ -1259,7 +1263,7 @@ pub(super) fn sys_setdomainname(name_ptr: u64, len: usize) -> u64 {
     };
     {
         let p = thread.process.lock();
-        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+        if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
             return EPERM;
         }
     }
