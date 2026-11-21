@@ -155,6 +155,30 @@ int main(void) {
         }
     }
 
+    /* ---- Test 6c: setns nstype validation ---- */
+    {
+        // Mismatched nstype: open /proc/self/ns/user, pass CLONE_NEWPID → EINVAL
+        int user_fd = open("/proc/self/ns/user", O_RDONLY);
+        errno = 0;
+        long rc = setns(user_fd, CLONE_NEWPID);
+        check("SETNS_MISMATCH_NSTYPE", rc == -1 && errno == EINVAL);
+        if (user_fd >= 0) close(user_fd);
+
+        // Invalid nstype: open /proc/self/ns/mnt, pass 999 → EINVAL
+        int mnt_fd2 = open("/proc/self/ns/mnt", O_RDONLY);
+        errno = 0;
+        rc = setns(mnt_fd2, 999);
+        check("SETNS_INVALID_NSTYPE", rc == -1 && errno == EINVAL);
+        if (mnt_fd2 >= 0) close(mnt_fd2);
+
+        // nstype == 0 with matching fd should succeed
+        int mnt_fd3 = open("/proc/self/ns/mnt", O_RDONLY);
+        errno = 0;
+        rc = setns(mnt_fd3, 0);
+        check("SETNS_NSTYPE_ZERO", rc == 0);
+        if (mnt_fd3 >= 0) close(mnt_fd3);
+    }
+
     /* ---- Test 7: mount_setattr (syscall 442) with MOUNT_ATTR_RDONLY ----
      * Mount a tmpfs somewhere, make it readonly, verify writes fail. */
     check("MKDIR_MOUNT_SETATTR", mkdir("/mnt_setattr_test", 0755) == 0 || errno == EEXIST);

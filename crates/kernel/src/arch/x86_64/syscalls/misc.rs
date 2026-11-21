@@ -622,44 +622,48 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     const CLONE_NEWPID: i32 = 0x2000_0000;
     const CLONE_NEWNET: i32 = 0x4000_0000;
 
-    // Validate nstype: must be 0 (same as caller's) or one of the CLONE_NEW* flags.
-    let valid_nstype = nstype == 0
-        || nstype == CLONE_NEWNS
-        || nstype == CLONE_NEWUSER
-        || nstype == CLONE_NEWPID
-        || nstype == CLONE_NEWNET;
-    if !valid_nstype {
-        return EINVAL;
-    }
-
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return ESRCH,
     };
 
-    // Look up the fd in the current process's fd table.
-    let p = thread.process.lock();
-    if fd < 0 || fd as usize >= p.fd_table.len() {
-        drop(p);
-        return EBADF;
-    }
-    let slot = match p.fd_table[fd as usize].as_ref() {
-        Some(s) => s,
-        None => {
-            drop(p);
+    // Look up the fd and capture the current pid before dropping the process
+    // lock. We need current_pid later (for pid-namespace registration) but
+    // get_current_pid() locks CPUS[cpu_id], which must not be taken while
+    // holding process.lock() (lock-order inversion: AGENTS.md §1).
+    let (target_kind, current_pid) = {
+        let p = thread.process.lock();
+        if fd < 0 || fd as usize >= p.fd_table.len() {
             return EBADF;
         }
+        let slot = match p.fd_table[fd as usize].as_ref() {
+            Some(s) => s,
+            None => return EBADF,
+        };
+        let file = slot.lock();
+        let vnode = file.vnode.clone();
+        drop(file);
+        let kind = match &vnode {
+            crate::fs::vfs::VNode::Namespace(kind) => kind.clone(),
+            _ => return EINVAL,
+        };
+        let pid = p.pid;
+        (kind, pid)
     };
-    let file = slot.lock();
-    let vnode = file.vnode.clone();
-    drop(file);
-    drop(p);
 
-    // The fd must refer to a namespace object.
-    let target_kind = match &vnode {
-        crate::fs::vfs::VNode::Namespace(kind) => kind.clone(),
-        _ => return EINVAL,
-    };
+    // Validate nstype matches the fd's namespace kind when nstype != 0.
+    // nstype == 0 means "stay in the same type as the fd" (Linux behavior).
+    if nstype != 0 {
+        let expected = match &target_kind {
+            crate::fs::ns::NamespaceKind::Mount(_) => CLONE_NEWNS,
+            crate::fs::ns::NamespaceKind::User(_) => CLONE_NEWUSER,
+            crate::fs::ns::NamespaceKind::Pid(_) => CLONE_NEWPID,
+            crate::fs::ns::NamespaceKind::Net(_) => CLONE_NEWNET,
+        };
+        if nstype != expected {
+            return EINVAL;
+        }
+    }
 
     // Permission: CAP_SYS_ADMIN in current userns, and caller must own the
     // target namespace's owning userns (Linux rule).
@@ -682,13 +686,8 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
                     return EPERM;
                 }
             }
-            crate::fs::ns::NamespaceKind::Pid(_) => {
-                // Pid namespaces don't have a separate owning userns in this
-                // kernel; the current userns is authoritative.
-            }
-            crate::fs::ns::NamespaceKind::Net(_) => {
-                // Net namespaces don't have a separate owning userns either.
-            }
+            crate::fs::ns::NamespaceKind::Pid(_)
+            | crate::fs::ns::NamespaceKind::Net(_) => {}
         }
     }
 
@@ -703,6 +702,9 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
                 p.namespaces.userns = userns;
             }
             crate::fs::ns::NamespaceKind::Pid(pidns) => {
+                // Register the current process's global pid in the new
+                // pid namespace so pid translation works (to_local/to_global).
+                pidns.register(current_pid);
                 p.namespaces.pidns = pidns;
             }
             crate::fs::ns::NamespaceKind::Net(netns) => {
