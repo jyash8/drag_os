@@ -63,7 +63,7 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
     let mut idt = Idt::new();
     let cs = gdt::KERNEL_CODE_SELECTOR;
 
-    idt.entries[3].set_handler(breakpoint_handler as *const () as u64, cs);
+    idt.entries[3].set_user_handler(breakpoint_handler as *const () as u64, cs);
     idt.entries[6].set_handler(invalid_opcode_handler as *const () as u64, cs);
     idt.entries[13].set_handler(gpf_handler as *const () as u64, cs);
     idt.entries[14].set_handler(page_fault_handler as *const () as u64, cs);
@@ -102,7 +102,24 @@ pub fn init() {
 }
 
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
-    println!("EXCEPTION: BREAKPOINT\n{:#?}", stack_frame);
+    let from_user = (stack_frame.code_segment & 3) == 3;
+    if from_user {
+        // x86-interrupt ABI doesn't swapgs; balance it on user-mode entry.
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        crate::println!(
+            "USER BREAKPOINT (INT3): rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x}",
+            stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
+            stack_frame.stack_pointer
+        );
+        // Linux delivers SIGTRAP (5) for a user-space #BP; the default action
+        // terminates the process. Exit with 128+SIGTRAP, mirroring how other
+        // fatal user exceptions (GPF, PF) are handled. (Previously INT3 was a
+        // DPL=0 gate, so a user INT3 raised #GP → SIGSEGV instead.)
+        crate::tasks::exit_current_thread(128 + 5);
+    }
+    // Kernel-mode breakpoint is a kernel bug.
+    crate::dprintln!("BREAKPOINT in kernel mode:\n{:#?}", stack_frame);
+    panic!("kernel breakpoint");
 }
 
 extern "x86-interrupt" fn divide_by_zero_handler(stack_frame: InterruptStackFrame) {
