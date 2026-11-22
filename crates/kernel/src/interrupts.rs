@@ -824,10 +824,26 @@ extern "x86-interrupt" fn gpf_handler(
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        let mut code_bytes = [0u8; 16];
+        let rip = stack_frame.instruction_pointer;
+        for i in 0..16 {
+            code_bytes[i] = unsafe { core::ptr::read_volatile((rip + i as u64) as *const u8) };
+        }
+        let cpu = crate::smp::current_cpu_id();
+        let pid = match crate::smp::CPUS[cpu as usize].try_lock() {
+            Some(slot) => match slot.as_ref().and_then(|c| c.current.as_ref()) {
+                Some(t) => {
+                    let p = t.process.lock();
+                    p.pid
+                }
+                None => 0,
+            },
+            None => 0,
+        };
         crate::println!(
-            "USER GPF: rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x}, ss={:#x}, err={:#x}",
-            stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
-            stack_frame.stack_pointer, stack_frame.stack_segment, error_code
+            "USER GPF [pid {}]: rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x}, ss={:#x}, err={:#x}, bytes={:02x?}",
+            pid, stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
+            stack_frame.stack_pointer, stack_frame.stack_segment, error_code, code_bytes
         );
         crate::tasks::exit_current_thread(128 + 11);
     }

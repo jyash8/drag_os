@@ -195,6 +195,10 @@ pub enum VNode {
     DrmDevice { minor: u32 },
     /// `/dev/null`: reads return EOF, writes discard everything.
     NullDevice,
+    /// `/dev/urandom` and `/dev/random`: infinite stream of random bytes.
+    RandomDevice,
+    /// `/dev/zero`: infinite stream of zero bytes.
+    ZeroDevice,
     /// `/dev/ttyS0`: the COM1 serial port itself.
     ///
     /// Distinct from `TtyDevice` on purpose. A `TtyDevice` write goes to the
@@ -447,6 +451,14 @@ impl VNode {
             },
             VNode::Directory { .. } => Err(crate::arch::x86_64::syscalls::EISDIR),
             VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::NullDevice | VNode::SndPlaybackDevice | VNode::SndControlDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
+            VNode::ZeroDevice => {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            VNode::RandomDevice => {
+                crate::arch::x86_64::random::fill_random(buf);
+                Ok(buf.len())
+            }
             VNode::Inotify(..) => Err(11), // EAGAIN - no events available
             VNode::SndCaptureDevice => {
                 // Try HDA capture first, then AC97
@@ -634,7 +646,7 @@ impl VNode {
                     Err(crate::arch::x86_64::syscalls::ENOSYS)
                 }
             }
-            VNode::NullDevice => Ok(buf.len()), // writes to /dev/null are discarded
+            VNode::NullDevice | VNode::ZeroDevice | VNode::RandomDevice => Ok(buf.len()), // writes to /dev/null, /dev/zero, /dev/urandom are discarded
             _ => Err(crate::arch::x86_64::syscalls::EBADF), // Read-only or unsupported
         }
     }
@@ -730,7 +742,7 @@ impl VNode {
                     -1
                 }
             }
-            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) => 0,
+            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) => 0,
         }
     }
 

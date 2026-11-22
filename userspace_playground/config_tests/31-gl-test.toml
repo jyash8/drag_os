@@ -1,0 +1,16 @@
+[daemon]
+name = "gl-test"
+path = "/bin/gl_test"
+uid = 1000
+gid = 1000
+delay_ms = 1000
+restart = "never"
+[daemon.env]
+LD_LIBRARY_PATH = "/lib:/usr/lib:/lib64:/usr/lib64"
+LIBGL_ALWAYS_SOFTWARE = "0"
+LIBGL_DRIVERS_PATH = "/usr/lib/dri"
+GBM_BACKEND = "dri"
+GBM_BACKENDS_PATH = "/usr/lib/gbm"
+LIBGL_DEBUG = "verbose"
+MESA_DEBUG = "1"
+XDG_RUNTIME_DIR = "/run/user/1000"

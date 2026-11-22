@@ -128,9 +128,8 @@ pub struct DrmDevice {
     pub encoders: Vec<DrmEncoderState>,
     pub planes: Vec<DrmPlaneState>,
     pub framebuffers: BTreeMap<u32, DrmFramebuffer>,
-    /// Fixed-size pool of dumb buffers (Linux-style pre-allocation).
-    /// ponytail: 128 slots avoids dynamic Vec::grow in hot path (allocator crash)
-    pub dumb_buffers: [Option<DumbBuffer>; 128],
+    /// Dumb buffers / GEM objects registered with DRM, keyed by handle id.
+    pub dumb_buffers: BTreeMap<u32, DumbBuffer>,
     /// PRIME dma-buf registry: synthetic fd -> underlying dumb-buffer handle.
     pub prime_handles: BTreeMap<u32, u32>,
     pub next_prime_fd: u32,
@@ -154,7 +153,7 @@ pub fn new() -> Self {
             encoders: Vec::new(),
             planes: Vec::new(),
             framebuffers: BTreeMap::new(),
-            dumb_buffers: [None; 128],
+            dumb_buffers: BTreeMap::new(),
             prime_handles: BTreeMap::new(),
             property_blobs: BTreeMap::new(),
             next_prime_fd: 100,
@@ -172,31 +171,19 @@ pub fn new() -> Self {
         id
     }
 
-/// Allocate a dumb buffer slot from the fixed-size pool (Linux-style).
-    /// ponytail: linear scan reuses destroy()ed slots; None only if 128 live
-    pub fn alloc_dumb_slot(&mut self) -> Option<usize> {
-        self.dumb_buffers.iter().position(|b| b.is_none())
-    }
-
-    /// Find a dumb buffer by handle in the fixed pool.
+    /// Find a dumb buffer by handle.
     pub fn find_dumb(&self, handle: u32) -> Option<&DumbBuffer> {
-        self.dumb_buffers
-            .iter()
-            .filter_map(|b| b.as_ref())
-            .find(|b| b.id == handle)
+        self.dumb_buffers.get(&handle)
     }
 
-    /// Find a dumb buffer by handle in the fixed pool (mutable).
+    /// Find a dumb buffer by handle (mutable).
     pub fn find_dumb_mut(&mut self, handle: u32) -> Option<&mut DumbBuffer> {
-        self.dumb_buffers
-            .iter_mut()
-            .filter_map(|b| b.as_mut())
-            .find(|b| b.id == handle)
+        self.dumb_buffers.get_mut(&handle)
     }
 
     /// Check if a dumb buffer with handle exists.
     pub fn has_dumb(&self, handle: u32) -> bool {
-        self.find_dumb(handle).is_some()
+        self.dumb_buffers.contains_key(&handle)
     }
 
     /// Validate a userspace mmap of the DRM node and resolve it to the
@@ -213,8 +200,7 @@ pub fn new() -> Self {
     pub fn resolve_dumb_mmap(&self, offset: u64, len: usize) -> Option<(PhysAddr, usize)> {
         let db = self
             .dumb_buffers
-            .iter()
-            .filter_map(|b| b.as_ref())
+            .values()
             .find(|b| {
                 let base = b.phys.0;
                 let end = base.checked_add(b.size);

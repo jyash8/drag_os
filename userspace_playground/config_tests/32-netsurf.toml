@@ -1,0 +1,20 @@
+[daemon]
+name = "netsurf"
+path = "/usr/bin/netsurf-wrap"
+uid = 1000
+gid = 1000
+delay_ms = 2000
+restart = "never"
+
+[daemon.env]
+WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+XDG_RUNTIME_DIR = "/run/user/1000"
+GDK_BACKEND = "wayland"
+LD_LIBRARY_PATH = "/lib:/usr/lib"
+HOME = "/run/user/1000"
+XDG_CONFIG_HOME = "/run/user/1000/.config"
+XDG_CACHE_HOME = "/run/user/1000/.cache"
+XDG_DATA_DIRS = "/usr/share"
+NETSURFRES = "/usr/share/netsurf"
+GDK_PIXBUF_MODULE_FILE = "/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+FONTCONFIG_CACHE_DIR = "/run/user/1000/fontconfig"

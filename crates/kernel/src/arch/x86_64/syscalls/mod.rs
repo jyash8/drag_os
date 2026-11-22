@@ -480,15 +480,11 @@ pub extern "C" fn syscall_rust_handler(
         if sys_no != 60 && sys_no != 231 && is_zombie {
             crate::tasks::exit_current_thread(0);
         }
+        let tid = t.id;
         t.last_syscall_nr = sys_no;
         crate::tasks::set_current_thread(Some(t));
-        // ponytail: per-syscall tracing gated — at desktop syscall rates the
-        // debugcon port (a KVM VMEXIT per byte) otherwise saturates both CPUs
-        // and starves input/rendering. Re-enable with --features dsp_verbose.
-        if cfg!(feature = "dsp_verbose") {
-            if pid == 2 {
-                crate::dprintln!("[sc-entry] {} args: {:#x}, {:#x}, {:#x}, {:#x}", sys_no, arg1, arg2, arg3, arg4);
-            }
+        if pid == 12 && tid == 17 {
+            crate::println!("[SC-TID17] sys_no={} arg1={:#x} arg2={:#x} arg3={:#x} arg4={:#x}", sys_no, arg1, arg2, arg3, arg4);
         }
     }
 
@@ -530,11 +526,20 @@ pub extern "C" fn syscall_rust_handler(
         92 => fsio::sys_chown(arg1, arg2 as u32, arg3 as u32),
         93 => fsio::sys_fchown(arg1 as usize, arg2 as u32, arg3 as u32),
         0 => {
-            if let Some(res) = epoll::try_read(arg1 as usize, arg2 as *mut u8, arg3 as usize) {
+            let res = if let Some(res) = epoll::try_read(arg1 as usize, arg2 as *mut u8, arg3 as usize) {
                 res
             } else {
                 sys_read(arg1 as usize, arg2 as *mut u8, arg3 as usize)
+            };
+            if let Some(t) = crate::tasks::current_thread() {
+                if t.process.lock().pid == 12 && t.id == 17 && arg1 == 8 {
+                    static ONCE_R8: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+                    if ONCE_R8.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 10 {
+                        crate::println!("[READ-FD8] ret={:#x}", res);
+                    }
+                }
             }
+            res
         }
         1 => {
             if let Some(res) = epoll::try_write(arg1 as usize, arg2 as *const u8, arg3 as usize) {
@@ -551,7 +556,13 @@ pub extern "C" fn syscall_rust_handler(
         4 => sys_stat_path(arg1, arg2 as *mut Stat),
         5 => sys_fstat_fd(arg1 as usize, arg2 as *mut Stat),
         6 => sys_stat_path(arg1, arg2 as *mut Stat),
-        7 => sys_poll(arg1 as *mut PollFd, arg2 as usize, arg3 as i32),
+        7 => {
+            let (pid, tid) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
+            if pid == 12 {
+                crate::println!("[EPHY-POLL] tid={} nfds={} timeout={}", tid, arg2, arg3 as i32);
+            }
+            sys_poll(arg1 as *mut PollFd, arg2 as usize, arg3 as i32)
+        }
         23 => fsio::sys_select(arg1 as usize, arg2, arg3, arg4, arg5),
         270 => fsio::sys_pselect6(arg1 as usize, arg2, arg3, arg4, arg5, arg6),
         271 => sys_ppoll(arg1 as *mut PollFd, arg2 as usize, arg3, arg4),
@@ -717,7 +728,14 @@ pub extern "C" fn syscall_rust_handler(
         54 => net::sys_setsockopt(arg1, arg2, arg3, arg4, arg5),
         55 => net::sys_getsockopt(arg1, arg2, arg3, arg4, arg5),
         41 => net::sys_socket(arg1, arg2, arg3),
-        42 => net::sys_connect(arg1, arg2, arg3),
+        42 => {
+            let (pid, tid) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
+            if pid == 12 {
+                let path = net::sockaddr_path(arg2, arg3);
+                crate::println!("[EPHY-CONNECT] tid={} fd={} path={:?}", tid, arg1, path);
+            }
+            net::sys_connect(arg1, arg2, arg3)
+        }
         43 => net::sys_accept4(arg1, arg2, arg3, 0),
         44 => net::sys_sendto(arg1, arg2, arg3, arg4, arg5, arg6),
         45 => net::sys_recvfrom(arg1, arg2, arg3, arg4, arg5, arg6),
@@ -816,14 +834,20 @@ pub extern "C" fn syscall_rust_handler(
         170 => sys_sethostname(arg1, arg2 as usize),
         171 => sys_setdomainname(arg1, arg2 as usize),
         186 => sys_gettid(),
-        202 => sys_futex(
-            arg1 as *mut u32,
-            arg2 as i32,
-            arg3 as u32,
-            arg4,
-            arg5 as *mut u32,
-            arg6 as u32,
-        ),
+        202 => {
+            let (pid, tid) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
+            if pid == 12 {
+                crate::println!("[EPHY-FUTEX] tid={} uaddr={:#x} op={:#x} val={:#x}", tid, arg1, arg2 as i32, arg3 as u32);
+            }
+            sys_futex(
+                arg1 as *mut u32,
+                arg2 as i32,
+                arg3 as u32,
+                arg4,
+                arg5 as *mut u32,
+                arg6 as u32,
+            )
+        }
         217 => sys_getdents64(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         101 => misc::sys_ptrace(arg1 as i32, arg2 as i64, arg3, arg4),
         200 => sys_tgkill(arg1 as i64, arg2 as i64, arg3 as i32),
@@ -851,6 +875,12 @@ pub extern "C" fn syscall_rust_handler(
         626 => sys_ptsname_r(arg1 as u32, arg2, arg3 as usize),
          257 => {
             let r = sys_openat(arg1 as i32, arg2, arg3, arg4);
+            if let Some(t) = crate::tasks::current_thread() {
+                if t.process.lock().pid == 12 && t.id == 17 {
+                    let path_str = crate::memory::space::read_user_cstring(arg2).unwrap_or_default();
+                    crate::println!("[OPENAT-EPHY] fd={:#x} path={}", r, path_str);
+                }
+            }
             #[cfg(feature = "trace_syscalls")]
             crate::println!("[sc-openat-ret] -> {:#x} ({})", r as i64, r as i64);
             r

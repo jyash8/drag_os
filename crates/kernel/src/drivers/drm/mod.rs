@@ -3725,13 +3725,8 @@ fn handle_create_dumb(argp: u64) -> u64 {
     let mut drm = GLOBAL_DRM.lock();
     let dev = match drm.as_mut() { Some(d) => d, None => return ENOMEM };
 
-    // Allocate from fixed pool (Linux-style) to avoid Vec::push reallocation crash
-    let slot = match dev.alloc_dumb_slot() {
-        Some(s) => s,
-        None => return ENOMEM,
-    };
     let handle = dev.alloc_id();
-    dev.dumb_buffers[slot] = Some(DumbBuffer {
+    dev.dumb_buffers.insert(handle, DumbBuffer {
         id: handle,
         width:  req.width,
         height: req.height,
@@ -3812,37 +3807,30 @@ fn handle_destroy_dumb(argp: u64) -> u64 {
         None => return EINVAL,
     };
 
-    // Find and remove from fixed pool (Linux-style pre-allocation)
-    let slot = match dev.dumb_buffers.iter()
-        .enumerate()
-        .find(|(_, buf)| buf.as_ref().map(|b| b.id == req.handle).unwrap_or(false))
-    {
-        Some((slot, _)) => slot,
+    let freed = match dev.dumb_buffers.remove(&req.handle) {
+        Some(b) => b,
         None => return ENOENT,
     };
 
-    let freed = dev.dumb_buffers[slot].take();
     // Release GLOBAL_DRM before taking the allocator: two unrelated locks,
     // neither of which may be nested under the device lock.
-    let (phys, pages) = match freed {
-        Some(db) => {
-            if let Some(rid) = db.virtio_rid {
-                // Diagnostic only. The ledger is a leaf lock: it is taken under
-                // GLOBAL_DRM here and nothing ever takes GLOBAL_DRM while
-                // holding it, so this cannot form a cycle.
-                crate::drivers::drm::virtgpu::note_rid_unref(
-                    rid, crate::drivers::drm::virtgpu::RID_KIND_2D, "dumb-destroy");
-                // Take the GPU lock only after GLOBAL_DRM is released (below).
-                // Holding GLOBAL_DRM across GLOBAL_VIRTIO_GPU here is the
-                // reverse of the execbuffer path's historical order, and both
-                // are cli()-taking SpinLocks -- an ABBA cycle that deadlocks
-                // the loser with interrupts off (AGENTS.md §1). The rid is a
-                // plain copy, so nothing here needs the DRM lock held.
-                pending_rid_unref = Some(rid);
-            }
-            (db.phys.0, db.pages)
+    let (phys, pages) = {
+        let db = &freed;
+        if let Some(rid) = db.virtio_rid {
+            // Diagnostic only. The ledger is a leaf lock: it is taken under
+            // GLOBAL_DRM here and nothing ever takes GLOBAL_DRM while
+            // holding it, so this cannot form a cycle.
+            crate::drivers::drm::virtgpu::note_rid_unref(
+                rid, crate::drivers::drm::virtgpu::RID_KIND_2D, "dumb-destroy");
+            // Take the GPU lock only after GLOBAL_DRM is released (below).
+            // Holding GLOBAL_DRM across GLOBAL_VIRTIO_GPU here is the
+            // reverse of the execbuffer path's historical order, and both
+            // are cli()-taking SpinLocks -- an ABBA cycle that deadlocks
+            // the loser with interrupts off (AGENTS.md §1). The rid is a
+            // plain copy, so nothing here needs the DRM lock held.
+            pending_rid_unref = Some(rid);
         }
-        None => return ENOENT,
+        (db.phys.0, db.pages)
     };
     drop(drm);
     if let Some(rid) = pending_rid_unref {
@@ -3902,9 +3890,7 @@ fn handle_gem_close(argp: u64) -> u64 {
             None => return EINVAL,
         };
         dev.dumb_buffers
-            .iter()
-            .position(|b| b.as_ref().map(|x| x.id == handle).unwrap_or(false))
-            .and_then(|slot| dev.dumb_buffers[slot].take())
+            .remove(&handle)
             .and_then(|db| db.virtio_rid)
     };
 

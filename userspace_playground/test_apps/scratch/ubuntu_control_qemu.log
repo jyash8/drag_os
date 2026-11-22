@@ -1,0 +1,10 @@
+
+(qemu:48122): Gtk-WARNING **: 14:56:12.116: Theme directory status/32 of theme breeze-plus-dark has no size field
+
+
+(qemu:48122): Gtk-WARNING **: 14:56:12.116: Theme directory status/48 of theme breeze-plus-dark has no size field
+
+
+(qemu:48122): Gtk-WARNING **: 14:56:12.116: Theme directory status/64 of theme breeze-plus-dark has no size field
+
+qemu: terminating on signal 15 from pid 48118 (python3)

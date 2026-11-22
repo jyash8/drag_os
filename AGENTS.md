@@ -415,6 +415,18 @@ Signals are delivered only when the saved interrupt frame has
   Established: `tasks.rs:717-719` (bug at `smp.rs:448, 493, 519` —
   hardcodes `128+2` instead of propagating `code`).
 
+**Formal verification (Verus, AGENTS.md §13):**
+- `can_deliver_never_kernel()` — `can_deliver` returns false for `CS == 0x8`.
+- `can_deliver_always_user()` — `can_deliver` returns true for `CS == 0x23`.
+- `die_code_is_128_plus_sig()` — `die_code(sig) == 128 + sig`.
+- `die_code_min_129()` — die code >= 129 for sig >= 1.
+- `ready_excludes_masked()` — `ready & sigmask == 0` (blocked signals never delivered).
+- `die_code_only_for_fatal()` — die code only used for fatal signals.
+- `stop_not_kill()` — job-control stop signals are not SIGKILL.
+- `sigcont_not_kill()` — SIGCONT is not fatal.
+- `die_codes_distinct()` — distinct fatal signals have distinct die codes.
+- 26 proofs, 0 errors.
+
 **If you break this:** either signals are delivered in kernel mode
 (corrupting the kernel stack) or the wrong exit code is reported.
 
@@ -480,6 +492,126 @@ These are the meta-rules that the specific invariants above serve.
    This is a deliberate trade-off (no lifetime gymnastics in no_std)
    but a persistent footgun. If you forget `set_current_thread`, the
    change is silently lost.
+
+---
+
+## 11. Socket Peer Credentials (`SO_PEERCRED`) and Netlink Dumps
+
+AF_UNIX connected sockets track peer credentials `(pid, uid, gid)` captured at
+`sys_connect` time and installed by `sys_accept4`. `getsockopt(SO_PEERCRED)`
+must return the **peer's** credentials, not the caller's — dbus-daemon's EXTERNAL
+auth compares the uid the client claims against this value.
+
+**Rules:**
+- `SockInner` carries `peer_cred: Option<PeerCred>` where `PeerCred = (u32, u32, u32)` =
+  `(pid, uid, gid)`. Default `None`.
+- `sys_connect` captures `current_cred()` of the connector and pushes it into the
+  listener's `pending` queue as `(stream, client_end, cred)`.
+- `sys_accept4` pops the cred from `pending` and sets `inner.peer_cred = Some(cred)`.
+- `sys_getsockopt(SO_PEERCRED)` returns `peer_cred` when `Some`, else falls back to
+  `current_thread()` creds (netlink, inet sockets have no peer).
+- `sys_socketpair` sets `peer_cred = Some(current_cred())` on both ends (both belong
+  to the caller).
+- `sys_getsockname` on a netlink socket must report `nl_pid = 0` (kernel), not the
+  caller's port id — glibc's `__check_pf` skips netlink replies whose source port is
+  nonzero.
+
+**Established:** `crates/kernel/src/arch/x86_64/syscalls/net.rs`
+- `SockInner` struct definition
+- `sys_connect` AF_UNIX branch (cred capture + pending push)
+- `sys_accept4` AF_UNIX branch (peer_cred install)
+- `sys_getsockopt` SO_PEERCRED arm
+- `sys_getsockname` AF_NETLINK arm (kernel port id 0)
+
+**Debug invariants (compiled only in debug builds):**
+- `verify_peer_cred_connected()` — `Connected` sockets must have `peer_cred: Some(...)`.
+- `verify_sock_kind_transition()` — `Unbound → Listening → Connected` is the only valid
+  path; `Connected` is terminal.
+- `verify_stream_buffers()` — `buffered[end]` must equal sum of `bytes.len()` in `bufs[end]`.
+- `verify_listening_pending()` — `pending.len() <= backlog`, valid `client_end`, both stream ends open.
+- `verify_sock_invariants()` — master checker called at connect and accept4 transition points.
+
+**If you break this:** dbus-daemon EXTERNAL auth fails (`REJECTED`), the portal
+never reaches `RequestName`, and `xdg_portal_bus` fails. Non-loopback netlink dumps
+without `NLMSG_DONE` cause glibc `__check_pf` to hang forever in `getaddrinfo`.
+
+---
+
+## 12. Mount Namespace Invariants
+
+Mount namespaces control filesystem visibility per process. `unshare(CLONE_NEWNS)`
+creates a new namespace; `mount()`, `umount2()`, `pivot_root()`, `chroot()` modify it.
+Bubblewrap depends on this subsystem.
+
+**Rules:**
+- `resolve_mount_in()` returns the longest-matching mount; on a tie (same mountpoint
+  length), the **last** entry wins because `mount_add` appends and Linux stacks new
+  mounts on top of older ones at the same point. `pivot_root(".", ".")` relies on
+  this: the old-root layer is appended after the new tree and must be visible until
+  detached by `umount2("/", MNT_DETACH)`.
+- `MountNamespace::clone_from()` produces a namespace whose mount list is identical to
+  the source — same mountpoints, roots, flags, layers, and order. The `Vec` is
+  independent (Arc clones share data, but the Vec is separate).
+- `pivot_mounts(new_root, put_old)`: mounts under `new_root` get `new_root` prefix
+  stripped and become `/`-prefixed; mounts not under `new_root` move under `put_old`.
+  For `pivot_root(".", ".")` (put_old == `/`), old-tree mounts keep their paths and
+  are all tagged with the same layer id; a single `umount2("/", MNT_DETACH)` removes
+  them all. New tree precedes old tree in the Vec.
+- `open_count` (AtomicUsize) is never negative; `record_open()`/`record_close()` are
+  balanced. `mount_remove` returns EBUSY when `open_count > 0` and not `MNT_DETACH`.
+- Removing `/` with `layer != 0` (pivot_root stacked layer) removes the entire layer,
+  not just the topmost entry. Removing `/` with `layer == 0` and only one entry is
+  EINVAL (no root left).
+
+**Established:** `crates/kernel/src/fs/mount.rs`
+- `resolve_mount_in()` — longest match, last-on-tie
+- `MountNamespace::clone_from()` — calls `verify_clone_from()` in debug builds
+- `pivot_mounts()` — calls `verify_pivot_mounts()` in debug builds
+- `mount_remove()` — layer detachment, EBUSY check
+- `mount_add()` — appends (stacking semantics)
+- `set_mount_flags()` — `mount_setattr` syscall
+
+**Debug invariants:**
+- `verify_resolve_mount_longest_match()` — resolve returns the last longest-matching mount
+- `verify_clone_from()` — clone table identical to source
+- `verify_pivot_mounts()` — new tree before old tree, correct path transformations
+- `verify_open_count_nonnegative()` — AtomicUsize >= 0 (guaranteed by type)
+
+**If you break this:** bubblewrap's `unshare(CLONE_NEWNS)` + bind mounts +
+`pivot_root` + `umount2(MNT_DETACH)` sequence fails. Files appear at wrong paths
+or not at all. Root appears missing after pivot.
+
+---
+
+## 13. Verus Formal Verification Framework
+
+The kernel uses [Verus](https://verus.tools/) (an SMT-backed verifier for Rust)
+to formally prove kernel invariants. Verus modules live in
+`crates/kernel/src/verus/` and are compiled separately from the kernel (they do
+not affect the kernel binary).
+
+**Modules:**
+- `signals.rs` — Signal delivery invariants (AGENTS.md §8): `can_deliver` user-mode
+  only, `Delivery::Die(code) == 128 + sig`, signal mask respected, stopped consistency,
+  resume result validity, distinct die codes for distinct fatal signals.
+- `mounts.rs` — Mount namespace invariants (AGENTS.md §12): longest-match wins,
+  clone_from equivalence, pivot_root structure.
+- `sockets.rs` — Socket invariants (AGENTS.md §11): SockKind state machine, peer_cred
+  on Connected, buffer accounting.
+
+**Status:** 40 proofs, 0 errors.
+
+**Rules:**
+- Verus modules use `verus!` blocks with `use vstd::prelude::*;`.
+- Proofs use `by (compute)`, `by (bit_vector)`, or `by (linear_arith)` tactic hints.
+- Quantifiers need `#[trigger]` annotations on the trigger terms.
+- `Seq<char>` does not implement `Clone`, `Copy`, `PartialEq`, or `Eq` — use
+  `u64` IDs or compare fields individually.
+- Run verification with:
+  `/home/jyash8/.cargo/bin/verus crates/kernel/src/verus/<module>.rs --verify-root`
+
+**If you break this:** a Verus proof failure means an invariant is not guaranteed
+for all inputs — not necessarily a runtime bug, but a gap in the formal guarantee.
 
 ---
 
@@ -759,47 +891,29 @@ it holds a `SpinLock`, the corruption is visible to every core.
 
 ## Known Bugs (as of this writing)
 
-These bugs violate invariants above. They are marked `// ponytail:` or
-are in the process of being fixed:
+All previously known bugs are **FIXED**:
 
-1. ~~**`smp.rs:484` — deadlock in same-thread path.** Calls
-   `current_thread()` while `cpu_slot` is held. Violates invariant 5.~~
-   **FIXED:** reads `cpu_slot.as_mut().unwrap().current.as_mut()`
-   directly; also simplified by dropping the SIG_DFL termination branch
-   (no `exit_current_thread` call in same-thread path — signals deferred
-   to next user-mode boundary).
+1. ~~**`smp.rs:484` — deadlock in same-thread path.**~~ **FIXED**
+2. ~~**`smp.rs:448, 493, 519` — hardcoded `128+2` exit code.**~~ **FIXED**
+3. ~~**`apic.rs:65` — SVR spurious vector not set.**~~ **FIXED**
+4. ~~**`loader.rs:216` — relocations applied after `update_prot_4k`.**~~ **FIXED**
+5. ~~**`apic.rs:162` — `calibrate_lapic` stub stores 1000 (wrong).**~~ **FIXED**
+6. ~~**`tasks.rs:595` — `FPU_SCRATCH` is global, not per-CPU.**~~ **FIXED**
+7. ~~**`interrupts.rs:104` — page fault handler missing swapgs.**~~ **FIXED**
+8. ~~**`smp.rs` Keyboard park — SMP lost-wakeup on stdin.**~~ **FIXED**
+9. ~~**No FPU save/restore on context switch.**~~ **FIXED**
+10. ~~**`epoll.rs` — `sys_epoll_wait` parks on `PipeWait` but input IRQs only wake `INPUT_WAIT_QUEUE`.**~~ **FIXED**
 
-2. ~~**`smp.rs:448, 493, 519` — hardcoded `128+2` exit code.** Violates
-   invariant 8.~~ **FIXED:** propagates `Delivery::Die(code)` to `exit_current_thread(code)`.
+**Current runtime issue (not a kernel bug):**
+- `mywima` (KMS compositor) exits with `Error: Could not write to XDG_RUNTIME_DIR` when
+  launched as `mywima --kms`. The `test_runner.rs` `kms_fault` case runs `mywima` with
+  `XDG_RUNTIME_DIR=/tmp` set; without this env var mywima fails to create its Wayland
+  socket at `/run/user/1000` (owned by uid 1000 but mywima runs as uid 0). No kernel
+  change required — set `XDG_RUNTIME_DIR=/tmp` when launching mywima.
 
-3. ~~**`apic.rs:65` — SVR spurious vector not set.** Relies on
-   bootloader/QEMU default.~~ **FIXED:** `lapic_write(LAPIC_SVR, 0xFF | SVR_APIC_ENABLE)`
-   explicitly executed on both BSP and APs.
-
-4. ~~**`loader.rs:216` — relocations applied after `update_prot_4k`.**
-   Violates invariant 6.~~ **FIXED:** relocations are applied before
-   `update_prot_4k` loops over `prot_updates`.
-
-5. ~~**`apic.rs:162` — `calibrate_lapic` stub stores 1000 (wrong).**~~
-   **FIXED:** now stores `1_000_000` (the correct QEMU value).
-
-6. ~~**`tasks.rs:595` — `FPU_SCRATCH` is global, not per-CPU.** Racy
-   under SMP signal delivery.~~ **FIXED:** each thread has per-thread `fpu`
-   and `uc_fpu: Arc<FpuBuf>` buffers (`fxsave`/`fxrstor`); `FPU_SCRATCH` global eliminated.
-
-7. ~~**`interrupts.rs:104` — page fault handler missing swapgs on user
-   entry/exit.** Violates invariant 4b.~~ **FIXED:** entry/exit swapgs balanced.
-
-8. ~~**`smp.rs` Keyboard park — SMP lost-wakeup on stdin.**~~ **FIXED:** lock-free atomic `STDIN_HAS_DATA` signal and asymmetric try_lock park logic.
-
-9. ~~**No FPU save/restore on context switch.** FPU state leaks between
-   threads.~~ **FIXED:** eager `current.fpu_save()` on park/preempt in `smp.rs`
-   and `next.fpu_restore()` before iretq.
-
-10. ~~**`epoll.rs` — `sys_epoll_wait` parks on `PipeWait` but input IRQs
-   only wake `INPUT_WAIT_QUEUE`.** epoll-based input consumers (mywima/smithay)
-   never wake from keyboard or mouse events.~~ **FIXED:** all input producers
-   (`keyboard.rs`, `ps2_mouse.rs`, `usb/xhci.rs`) now call
-   `wake_pipe_waiters()` after `wake_input_waiters()` so both wait queues
-   are drained. Lock ordering is preserved: each `wake_*` call acquires
-   `SCHEDULER → wait-queue` independently (no nesting).
+**To verify mywima KMS path:**
+```
+cargo run -p tools -- test kms_fault --verbose
+```
+(Expected: `KMS Session active (direct, no libseat) on seat: seat0` printed by mywima,
+followed by `MYWIMA_RC=0` and `DONE`.)

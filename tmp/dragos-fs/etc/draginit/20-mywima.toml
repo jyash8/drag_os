@@ -1,0 +1,21 @@
+[daemon]
+name = "mywima"
+path = "/usr/bin/mywima"
+uid = 0
+gid = 0
+need = ["dbus-daemon", "seatd"]
+delay_ms = 0
+restart = "on_failure"
+restart_delay_ms = 2000
+wait_path = "/run/user/1000/wayland-1"
+wait_timeout_ms = 8000
+[daemon.env]
+LIBGL_DRIVERS_PATH = "/usr/lib/dri"
+GBM_BACKEND = "dri"
+GBM_BACKENDS_PATH = "/usr/lib/gbm"
+LD_LIBRARY_PATH = "/lib:/usr/lib"
+LIBGL_DEBUG = "verbose"
+MESA_DEBUG = "1"
+XDG_RUNTIME_DIR = "/run/user/1000"
+WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"

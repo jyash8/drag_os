@@ -1,0 +1,28 @@
+[Icon Theme]
+Name=Adwaita
+Comment=The Only One
+Directories=16x16/actions,16x16/apps,16x16/ui,symbolic/actions,symbolic/apps,symbolic/ui
+
+[16x16/actions]
+Size=16
+Type=Fixed
+
+[16x16/apps]
+Size=16
+Type=Fixed
+
+[16x16/ui]
+Size=16
+Type=Fixed
+
+[symbolic/actions]
+Size=16
+Type=Symbolic
+
+[symbolic/apps]
+Size=16
+Type=Symbolic
+
+[symbolic/ui]
+Size=16
+Type=Symbolic

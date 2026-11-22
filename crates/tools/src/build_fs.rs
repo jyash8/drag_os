@@ -262,6 +262,30 @@ fn stage_netsurf(staging: &Path, root: &Path) -> Result<(), String> {
             .map_err(|e| format!("Failed to chmod mntns_test root: {}", e))?;
     }
 
+    // Stage bwrap_test binary (compiled from initrd/bwrap_test.c).
+    let bwrap_src = root.join("initrd/bwrap_test.c");
+    let bwrap_bin = root.join("initrd/bwrap_test");
+    if bwrap_src.exists() {
+        // Compile with host gcc.
+        let _ = std::process::Command::new("gcc")
+            .args(["-O2", "-static", "-o"])
+            .arg(&bwrap_bin)
+            .arg(&bwrap_src)
+            .status();
+    }
+    if bwrap_bin.exists() {
+        // Stage at /usr/bin/bwrap_test and /bwrap_test (root, like other test binaries).
+        let dst_usr = staging.join("usr/bin/bwrap_test");
+        let dst_root = staging.join("bwrap_test");
+        fs::create_dir_all(staging.join("usr/bin")).map_err(|e| format!("Failed to create usr/bin: {}", e))?;
+        fs::copy(&bwrap_bin, &dst_usr).map_err(|e| format!("Failed to copy bwrap_test: {}", e))?;
+        fs::set_permissions(&dst_usr, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(|e| format!("Failed to chmod bwrap_test: {}", e))?;
+        fs::copy(&bwrap_bin, &dst_root).map_err(|e| format!("Failed to copy bwrap_test to root: {}", e))?;
+        fs::set_permissions(&dst_root, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(|e| format!("Failed to chmod bwrap_test root: {}", e))?;
+    }
+
     Ok(())
 }
 

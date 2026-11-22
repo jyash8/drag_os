@@ -107,8 +107,7 @@ impl KmsBackend for VirtioGpuBackend {
         let rid_opt = {
             let drm = super::GLOBAL_DRM.lock();
             if let Some(d) = drm.as_ref() {
-                d.dumb_buffers.iter()
-                    .filter_map(|b| b.as_ref())
+                d.dumb_buffers.values()
                     .find(|db| db.phys.0 == fb_phys)
                     .and_then(|db| db.virtio_rid)
             } else {

@@ -849,6 +849,26 @@ GDK_PIXBUF_MODULE_FILE = "/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
 LANG = "C.UTF-8"
 LC_ALL = "C.UTF-8"
 EOF
+cat << 'EOF' > "$STAGING"/etc/draginit/35-epiphany.toml
+[daemon]
+name = "epiphany"
+path = "/usr/bin/epiphany.real"
+args = ["--new-window", "file:///root/test.html"]
+need = ["mywima"]
+delay_ms = 4000
+
+[daemon.env]
+WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+XDG_RUNTIME_DIR = "/run/user/1000"
+GDK_BACKEND = "wayland"
+WEBKIT_FORCE_SANDBOX = "0"
+WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS = "1"
+WEBKIT_DISABLE_COMPOSITING_MODE = "0"
+HOME = "/root"
+USER = "root"
+LD_LIBRARY_PATH = "/usr/lib/epiphany:/usr/lib:/lib"
+DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
+EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-fixed-size-test.toml
 [daemon]
 name = "fixed_size_test"
@@ -1520,7 +1540,7 @@ if [ -f /tmp/inputtest ]; then
   chmod +x "$STAGING"/bin/inputtest 2>/dev/null || true
 fi
 # Standard tests and demo utilities into /usr/bin
-for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test tmux mounttest mntns_test ptrace_test; do
+for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test tmux mounttest mntns_test bwrap_test ptrace_test; do
     if [ -f "/home/jyash8/Projects/drag_os/initrd/$b" ]; then
         cp -p "/home/jyash8/Projects/drag_os/initrd/$b" "$STAGING/usr/bin/$b"
         # Root compatibility alias
@@ -1833,7 +1853,7 @@ _manifest_sig_new() {
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test flip_test vulkansmoke ptrace_test \
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"

@@ -1336,6 +1336,13 @@ pub fn wake_jobcontrol_waiters() {
     }
 
 pub fn block_current_thread(target: PendingBlock) {
+    let (pid, tid, exe) = current_thread().map(|t| {
+        let p = t.process.lock();
+        (p.pid, t.id, p.exe_path.clone())
+    }).unwrap_or((0, 0, String::new()));
+    if pid == 11 || pid == 12 || exe.contains("epiphany") {
+        crate::println!("[EPHY-BLOCK] pid={} tid={} exe={} reason={:?}", pid, tid, exe, target);
+    }
     let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
     if is_zombie {
         exit_current_thread(0);

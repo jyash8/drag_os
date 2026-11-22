@@ -155,6 +155,8 @@
 
 # ── scratch directory ───────────────────────────────────────────────────────
 /scratch/
+/pkgs/
+
 
 # ── Generated trampoline binary (assembled from trampoline.asm) ─────────────
 /crates/kernel/src/arch/x86_64/trampoline

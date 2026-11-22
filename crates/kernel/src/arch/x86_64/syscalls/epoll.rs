@@ -569,6 +569,14 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                         None => 0,
                     }
                 }
+                VNode::Inotify(state) => {
+                    let s = state.lock();
+                    if !s.events.is_empty() {
+                        EPOLLIN
+                    } else {
+                        0
+                    }
+                }
                 _ => EPOLLIN | EPOLLOUT,
             }
         }
@@ -836,7 +844,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                             VNode::DrmDevice { .. } => "drm",
                             VNode::TtyDevice { .. } => "tty",
                             VNode::FbDevice { .. } => "fb",
-                            VNode::NullDevice => "null",
+                            VNode::NullDevice | VNode::ZeroDevice | VNode::RandomDevice => "null",
                             VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } => "input",
                             VNode::Epoll(..) => "epoll",
                             VNode::DspAudioDevice | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice => "audio",

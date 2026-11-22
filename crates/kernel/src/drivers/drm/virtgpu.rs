@@ -625,11 +625,7 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
     {
         let mut drm = GLOBAL_DRM.lock();
         if let Some(dev) = drm.as_mut() {
-            let slot = match dev.alloc_dumb_slot() {
-                Some(s) => s,
-                None => return ENOMEM,
-            };
-            dev.dumb_buffers[slot] = Some(DumbBuffer {
+            dev.dumb_buffers.insert(bo_handle, DumbBuffer {
                 id: bo_handle,
                 width,
                 height,
@@ -698,7 +694,7 @@ pub fn handle_virtgpu_resource_info(argp: u64) -> u64 {
         let drm = GLOBAL_DRM.lock();
         let dumb = drm
             .as_ref()
-            .and_then(|d| d.dumb_buffers.iter().flatten().find(|b| b.id == bo_handle))
+            .and_then(|d| d.dumb_buffers.get(&bo_handle))
             .map(|b| {
                 (
                     b.virtio_rid.unwrap_or(0),
@@ -2545,11 +2541,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
     {
         let mut drm = GLOBAL_DRM.lock();
         if let Some(dev) = drm.as_mut() {
-            let slot = match dev.alloc_dumb_slot() {
-                Some(s) => s,
-                None => return ENOMEM,
-            };
-            dev.dumb_buffers[slot] = Some(DumbBuffer {
+            dev.dumb_buffers.insert(bo_handle, DumbBuffer {
                 id: bo_handle,
                 width: size.min(u32::MAX as u64) as u32,
                 height: 1,

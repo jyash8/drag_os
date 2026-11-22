@@ -402,7 +402,10 @@ pub fn pivot_mounts(new_root: &str, put_old: &str) {
     };
     // `pivot_root(".", ".")` stacks the old tree at `/`; tag every old-tree
     // entry so a single `umount2("/", MNT_DETACH)` can drop the whole layer.
-    let stacking = po == "/";
+    // The idiom passes both args as "." → both canonicalize to the same new
+    // root, so treat "put_old == new_root" as stacking too (not only a literal
+    // "/").
+    let stacking = po == "/" || po == nr;
     let layer = if stacking {
         NEXT_LAYER.fetch_add(1, Ordering::Relaxed)
     } else {
@@ -421,6 +424,10 @@ pub fn pivot_mounts(new_root: &str, put_old: &str) {
             let mut s = String::from("/");
             s.push_str(suffix.trim_start_matches('/'));
             s
+        } else if stacking {
+            // Stacked old tree keeps its original mountpoint, visible at "/"
+            // on top of the new tree until the whole layer is detached.
+            mp.to_string()
         } else {
             // Move the whole old tree under put_old. `put_old == "/"` leaves
             // the paths unchanged (stacked on top of the new tree).

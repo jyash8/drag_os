@@ -1,0 +1,8 @@
+[verus]
+crate_root = "crates/kernel/src/lib.rs"
+externs = []
+verus_flags = []
+
+[[verus.crates]]
+name = "kernel"
+path = "crates/kernel"

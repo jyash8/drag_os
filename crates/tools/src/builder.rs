@@ -70,6 +70,11 @@ pub fn build_kernel(root: &Path) -> Result<(), String> {
 }
 
 pub fn build_bootloader(root: &Path) -> Result<(), String> {
+    let dst = root.join("esp/efi/boot/bootx64.efi");
+    if dst.exists() {
+        println!("==> [tools] Drago bootloader already present at {}", dst.display());
+        return Ok(());
+    }
     println!("==> [tools] Building Drago bootloader (release, x86_64-unknown-uefi)");
     let status = Command::new("cargo")
         .args([
@@ -93,7 +98,6 @@ pub fn build_bootloader(root: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&esp_dir)
         .map_err(|e| format!("Failed to create esp directory {}: {}", esp_dir.display(), e))?;
 
-    let dst = esp_dir.join("bootx64.efi");
     std::fs::copy(&src, &dst)
         .map_err(|e| format!("Failed to copy bootloader to {}: {}", dst.display(), e))?;
 

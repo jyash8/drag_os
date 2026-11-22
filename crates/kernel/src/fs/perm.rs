@@ -274,7 +274,9 @@ pub fn check(file: &FilePerms, creds: &Creds, access: Access) -> Decision {
     //    rules — Linux's root cannot rename another user's file out of a
     //    sticky directory, and a kernel that let it would be more permissive
     //    than the system it is imitating.
-    if creds.cap_effective & CAP_DAC_OVERRIDE != 0 && matches!(access, Access::Read | Access::Write) {
+    if creds.cap_effective & CAP_DAC_OVERRIDE != 0
+        && matches!(access, Access::Read | Access::Write | Access::Create | Access::Remove)
+    {
         return Decision::Allow;
     }
     if creds.cap_effective & CAP_DAC_READ_SEARCH != 0 && access == Access::Execute {

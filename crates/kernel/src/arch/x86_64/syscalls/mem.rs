@@ -192,6 +192,144 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     0
 }
 
+pub(super) fn sys_mremap(
+    old_addr: u64,
+    old_size: usize,
+    new_size: usize,
+    flags: u64,
+    _new_addr: u64,
+) -> u64 {
+    const MREMAP_MAYMOVE: u64 = 1;
+
+    if old_size == 0 || new_size == 0 {
+        return EINVAL;
+    }
+    if old_addr % PAGE_SIZE != 0 {
+        return EINVAL;
+    }
+
+    let old_aligned_size = align_up(old_size as u64, PAGE_SIZE);
+    let new_aligned_size = align_up(new_size as u64, PAGE_SIZE);
+
+    if old_aligned_size == new_aligned_size {
+        return old_addr;
+    }
+
+    // Shrinking in place:
+    if new_aligned_size < old_aligned_size {
+        let shrink_start = old_addr + new_aligned_size;
+        let shrink_len = (old_aligned_size - new_aligned_size) as usize;
+        let _ = sys_munmap(shrink_start, shrink_len);
+        return old_addr;
+    }
+
+    // Growing:
+    let (vma_prot, vma_flags, vma_kind, cr3) = match with_current_process(|p| {
+        let vma = p.vmas.find(old_addr)?;
+        if vma.start != old_addr {
+            return None;
+        }
+        Some((vma.prot, vma.flags, vma.kind.clone(), p.cr3))
+    }) {
+        Some(x) => x,
+        None => return EINVAL,
+    };
+
+    // Check if we can expand in place:
+    let can_expand_in_place = with_current_process(|p| {
+        let expand_start = old_addr + old_aligned_size;
+        let expand_end = old_addr + new_aligned_size;
+        !p.vmas.vmas.iter().any(|v| v.start < expand_end && v.end > expand_start)
+    });
+
+    if can_expand_in_place {
+        let expand_start = old_addr + old_aligned_size;
+        let expand_end = old_addr + new_aligned_size;
+        let inserted = with_current_process(|p| {
+            if let Some(vma) = p.vmas.vmas.iter_mut().find(|v| v.start == old_addr) {
+                vma.end = expand_end;
+                true
+            } else {
+                false
+            }
+        });
+        if inserted {
+            let mut alloc = FRAME_ALLOCATOR.lock();
+            map_demand_range(cr3, expand_start, expand_end, prot_to_flags(vma_prot), &mut *alloc);
+            return old_addr;
+        }
+    }
+
+    if (flags & MREMAP_MAYMOVE) == 0 {
+        return ENOMEM;
+    }
+
+    // Allocate a new range via mmap_base
+    let new_base = match with_current_process(|p| {
+        let base = p.mmap_base.0;
+        let new_base = match base.checked_add(new_aligned_size) {
+            Some(v) => v,
+            None => return Err(()),
+        };
+        p.mmap_base = VirtAddr(new_base);
+
+        let new_vma = Vma {
+            start: base,
+            end: base + new_aligned_size,
+            prot: vma_prot,
+            flags: vma_flags,
+            kind: vma_kind,
+        };
+        if p.vmas.insert(new_vma).is_err() {
+            return Err(());
+        }
+        Ok(base)
+    }) {
+        Ok(x) => x,
+        Err(_) => return ENOMEM,
+    };
+
+    // Move existing populated pages from old_addr to new_base
+    for page_idx in 0..(old_aligned_size / PAGE_SIZE) {
+        let src_va = old_addr + page_idx * PAGE_SIZE;
+        let dst_va = new_base + page_idx * PAGE_SIZE;
+
+        if let Some((pte_flags, phys_addr)) = crate::memory::space::probe_leaf_pte(cr3, src_va) {
+            let mut mapper = mapper_for(cr3);
+            let mut alloc = FRAME_ALLOCATOR.lock();
+            let page_flags = PageTableFlags::from_bits(pte_flags);
+            let _ = mapper.map_range(
+                &mut *alloc,
+                VirtAddr(dst_va),
+                PhysAddr(phys_addr),
+                PAGE_SIZE as usize,
+                page_flags,
+            );
+        }
+    }
+
+    // Demand map remaining space in new region
+    if new_aligned_size > old_aligned_size {
+        let rem_start = new_base + old_aligned_size;
+        let rem_end = new_base + new_aligned_size;
+        let mut alloc = FRAME_ALLOCATOR.lock();
+        map_demand_range(cr3, rem_start, rem_end, prot_to_flags(vma_prot), &mut *alloc);
+    }
+
+    // Unmap the old range without releasing physical frames that were moved
+    let mut mapper = mapper_for(cr3);
+    for page_idx in 0..(old_aligned_size / PAGE_SIZE) {
+        let src_va = old_addr + page_idx * PAGE_SIZE;
+        let _ = mapper.unmap_4k(VirtAddr(src_va));
+        invlpg(src_va);
+    }
+
+    // Remove the old VMA
+    let _ = with_current_process(|p| p.vmas.remove_range(old_addr, old_addr + old_aligned_size));
+
+    new_base
+}
+
 pub(super) fn sys_brk(addr: u64) -> u64 {
     with_current_process(|p| {
         if p.heap_brk.0 == 0 {

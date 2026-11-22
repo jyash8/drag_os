@@ -2323,16 +2323,16 @@ pub(super) fn sys_chroot(path_ptr: u64) -> u64 {
         let p = thread.process.lock();
         p.cwd.clone()
     };
-    let vnode = match crate::fs::lookup_relative_to(&cwd, &path) {
-        Some(v) => v,
-        None => return ENOENT,
+    let vnode = match crate::fs::lookup_checked(&path) {
+        Ok(v) => v,
+        Err(_) => return ENOENT,
     };
     if !vnode_is_dir(&vnode) {
         return ENOTDIR;
     }
     // chroot must be a no-op unless CAP_SYS_ADMIN (Linux behavior).
     let p = thread.process.lock();
-    if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+    if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
         return EPERM;
     }
     drop(p);
@@ -2764,6 +2764,26 @@ pub(super) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 13;
+            st.st_dev = 1;
+        }
+        crate::fs::vfs::VNode::ZeroDevice => {
+            st.st_mode = 0o020000 | 0o666;
+            st.st_rdev = (1 << 8) | 5; // makedev(1, 5) /dev/zero
+            st.st_nlink = 1;
+            st.st_size = 0;
+            st.st_blksize = 512;
+            st.st_blocks = 0;
+            st.st_ino = 15;
+            st.st_dev = 1;
+        }
+        crate::fs::vfs::VNode::RandomDevice => {
+            st.st_mode = 0o020000 | 0o666;
+            st.st_rdev = (1 << 8) | 9; // makedev(1, 9) /dev/urandom
+            st.st_nlink = 1;
+            st.st_size = 0;
+            st.st_blksize = 512;
+            st.st_blocks = 0;
+            st.st_ino = 19;
             st.st_dev = 1;
         }
         crate::fs::vfs::VNode::DmaBuf(dma_buf) => {
@@ -4361,7 +4381,7 @@ pub(super) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
     // CAP_SYS_ADMIN required.
     {
         let p = thread.process.lock();
-        if p.caps & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+        if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
             return EPERM;
         }
     }
@@ -4382,9 +4402,14 @@ pub(super) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
 
     // Canonicalize against cwd (for relative paths) and current root.
     let new_root_canonical = crate::fs::canonicalize_path(&cwd, &new_root);
+    // `put_old` is canonicalized the same way, so the `pivot_root(".", ".")`
+    // idiom (both args equal the cwd) is recognized by `pivot_mounts` as the
+    // old-root stacking case. Passing it raw would leave it as "." and the
+    // stacking detection (`po == new_root`) would never fire.
+    let put_old_canonical = crate::fs::canonicalize_path(&cwd, &put_old);
 
-    // Stack the old root layer so umount2(".", MNT_DETACH) can remove it.
-    crate::fs::mount::pivot_mounts(&new_root_canonical, &put_old);
+    // Stack the old root layer so umount2("/", MNT_DETACH) can remove it.
+    crate::fs::mount::pivot_mounts(&new_root_canonical, &put_old_canonical);
 
     {
         let mut p = thread.process.lock();

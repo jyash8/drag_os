@@ -322,6 +322,9 @@ fn lookup_relative_to_checked_inner(
                 return lookup_relative_to_checked_inner("/", &resolved, depth + 1);
             }
             crate::fs::mount::MountResolve::NotFound => {
+                if let Some(sock) = crate::arch::x86_64::syscalls::net::has_listener(&canonical) {
+                    return Ok(VNode::UnixSocket(sock));
+                }
                 // A devtmpfs/devpts mount's entries are the kernel's synthetic
                 // device nodes, not files on the underlying filesystem, so they
                 // exist wherever the mount appears. bubblewrap resolves its
@@ -332,6 +335,8 @@ fn lookup_relative_to_checked_inner(
                     clean_owned = Some(alloc::format!("dev/{}", rel));
                 } else if mnt.fstype == "devpts" {
                     clean_owned = Some(alloc::format!("dev/pts/{}", rel));
+                } else if mnt.fstype == "sysfs" {
+                    clean_owned = Some(alloc::format!("sys/{}", rel));
                 } else if !matches!(mnt.root, crate::fs::mount::MountRoot::Proc) {
                     return Err(LookupError::NotFound);
                 }
@@ -456,11 +461,14 @@ fn lookup_relative_to_checked_inner(
             }
         }
     }
-    if clean == "dev/null" || clean == "dev/zero" || clean == "dev/urandom" || clean == "dev/random" {
+    if clean == "dev/null" || clean == "dev/full" {
         return Ok(VNode::NullDevice);
     }
-    if clean == "dev/full" {
-        return Ok(VNode::FullDevice);
+    if clean == "dev/zero" {
+        return Ok(VNode::ZeroDevice);
+    }
+    if clean == "dev/urandom" || clean == "dev/random" {
+        return Ok(VNode::RandomDevice);
     }
     // ponytail: the serial console, as its own node rather than another VT alias.
     // A TtyDevice write never reaches COM1, so this is the only way userspace
@@ -589,6 +597,10 @@ fn lookup_relative_to_checked_inner(
         if let Some(node) = tmpfs::resolve(rel, false, false) {
             return Ok(VNode::FsNode { node, cursor: 0 });
         }
+    }
+
+    if let Some(sock) = crate::arch::x86_64::syscalls::net::has_listener(&canonical) {
+        return Ok(VNode::UnixSocket(sock));
     }
 
     let root_guard = ROOT_NODE.lock();

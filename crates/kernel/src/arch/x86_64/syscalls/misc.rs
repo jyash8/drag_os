@@ -1367,16 +1367,29 @@ pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
     if header_ptr.is_null() || data_ptr.is_null() {
         return super::EFAULT;
     }
+    if !validate_user_write_range(data_ptr as u64, 24) {
+        return super::EFAULT;
+    }
     unsafe {
-        // data[0] = effective, data[1] = permitted, data[2] = inheritable
         let thread = match crate::tasks::current_thread() {
             Some(t) => t,
             None => return super::ESRCH,
         };
         let p = thread.process.lock();
-        core::ptr::write_volatile(data_ptr, p.cap_effective as u64);       // effective
-        core::ptr::write_volatile(data_ptr.add(1), p.cap_permitted as u64); // permitted
-        core::ptr::write_volatile(data_ptr.add(2), p.cap_inheritable as u64); // inheritable
+        // Linux cap v3 ABI: struct __user_cap_data_struct data[2], six u32 in
+        // order [eff0, perm0, inh0, eff1, perm1, inh1] where [0] holds bits
+        // 0..31 and [1] bits 32..63. Write that layout so libcap reads real
+        // values instead of misaligned words.
+        let eff = p.cap_effective;
+        let perm = p.cap_permitted;
+        let inh = p.cap_inheritable;
+        let d = data_ptr as *mut u32;
+        core::ptr::write_volatile(d, (eff & 0xFFFF_FFFF) as u32);         // data[0].effective
+        core::ptr::write_volatile(d.add(1), (perm & 0xFFFF_FFFF) as u32);  // data[0].permitted
+        core::ptr::write_volatile(d.add(2), (inh & 0xFFFF_FFFF) as u32);   // data[0].inheritable
+        core::ptr::write_volatile(d.add(3), ((eff as u64) >> 32) as u32);  // data[1].effective
+        core::ptr::write_volatile(d.add(4), ((perm as u64) >> 32) as u32); // data[1].permitted
+        core::ptr::write_volatile(d.add(5), ((inh as u64) >> 32) as u32);  // data[1].inheritable
         drop(p);
         0
     }

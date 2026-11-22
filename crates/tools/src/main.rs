@@ -1,4 +1,5 @@
 mod builder;
+mod build_fs;
 mod qemu;
 mod test_runner;
 
@@ -53,6 +54,12 @@ fn main() {
                 exit(1);
             }
         }
+        "build-fs" => {
+            if let Err(e) = build_fs::build_fs(&root) {
+                eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
+                exit(1);
+            }
+        }
         "build-kernel" => {
             if let Err(e) = builder::build_kernel(&root) {
                 eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
@@ -61,12 +68,6 @@ fn main() {
         }
         "build-bootloader" => {
             if let Err(e) = builder::build_bootloader(&root) {
-                eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-                exit(1);
-            }
-        }
-        "build-fs" => {
-            if let Err(e) = builder::build_fs(&root) {
                 eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
                 exit(1);
             }

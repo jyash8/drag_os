@@ -65,7 +65,7 @@ pub enum SockKind {
     Listening {
         path: String,
         backlog: usize,
-        pending: VecDeque<(Arc<UnixStream>, usize)>,
+        pending: VecDeque<(Arc<UnixStream>, usize, (u32, u32, u32))>,
     },
     Connected(Arc<UnixStream>, usize),
 }
@@ -79,6 +79,8 @@ pub struct SockInner {
     /// Replies queued for this netlink socket (route ACKs). Kept per socket
     /// because unlike uevents these are addressed to one sender.
     pub netlink_rx: VecDeque<Vec<u8>>,
+    /// Peer credentials (pid, uid, gid) for SO_PEERCRED.
+    pub peer_cred: Option<(u32, u32, u32)>,
 }
 
 impl Drop for SockInner {
@@ -110,6 +112,19 @@ pub fn remove_listener(path: &str) {
     l.remove(path);
     let trimmed = path.trim_start_matches('/');
     l.remove(trimmed);
+}
+
+pub fn has_listener(path: &str) -> Option<Arc<SpinLock<SockInner>>> {
+    let l = LISTENERS.lock();
+    if let Some(sock) = l.get(path).cloned() {
+        return Some(sock);
+    }
+    let trimmed = path.trim_start_matches('/');
+    if let Some(sock) = l.get(trimmed).cloned() {
+        return Some(sock);
+    }
+    let with_slash = alloc::format!("/{}", trimmed);
+    l.get(&with_slash).cloned()
 }
 
 fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
@@ -486,6 +501,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             is_netlink: domain == AF_NETLINK,
             netlink_proto: if domain == AF_NETLINK { _protocol as u16 } else { 0 },
             netlink_rx: VecDeque::new(),
+            peer_cred: None,
         };
         match super::epoll::alloc_fd_for_vnode(
             VNode::UnixSocket(Arc::new(SpinLock::new(inner))),
@@ -595,7 +611,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
     EPROTONOSUPPORT
 }
 
-fn sockaddr_path(addr_ptr: u64, len: u64) -> Option<String> {
+pub fn sockaddr_path(addr_ptr: u64, len: u64) -> Option<String> {
     if addr_ptr == 0 || len < 3 {
         return None;
     }
@@ -835,6 +851,13 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
         None => return ENOENT,
     };
 
+    let client_cred = crate::tasks::current_thread()
+        .map(|t| {
+            let p = t.process.lock();
+            (p.pid as u32, p.uid, p.gid)
+        })
+        .unwrap_or((0, 0, 0));
+
     let stream = Arc::new(UnixStream::new());
     {
         let mut l = listener.lock();
@@ -843,14 +866,20 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
                 if pending.len() >= *backlog {
                     return ECONNREFUSED;
                 }
-                pending.push_back((stream.clone(), 0));
+                pending.push_back((stream.clone(), 0, client_cred));
             }
             _ => return ECONNREFUSED,
         }
     }
     crate::tasks::wake_pipe_waiters();
 
-    sock.lock().kind = SockKind::Connected(stream, 0);
+    {
+        let mut s = sock.lock();
+        s.kind = SockKind::Connected(stream, 0);
+        // Note: for client end, its peer is the server listener process
+        // We can look up listener's credentials or record it, but getsockopt(SO_PEERCRED)
+        // on the server accepted socket is what dbus-daemon checks.
+    }
     0
 }
 
@@ -964,13 +993,14 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
             };
             let mut s = sock.lock();
             if let SockKind::Listening { pending, .. } = &mut s.kind {
-                if let Some((stream, client_end)) = pending.pop_front() {
+                if let Some((stream, client_end, peer_cred)) = pending.pop_front() {
                     let inner = SockInner {
                         kind: SockKind::Connected(stream, client_end ^ 1),
                         nonblock: flags & SOCK_NONBLOCK != 0,
                         is_netlink: false,
                         netlink_proto: 0,
                         netlink_rx: VecDeque::new(),
+                        peer_cred: Some(peer_cred),
                     };
                     drop(s);
                     // Write peer address if caller requested it (Rust std UnixListener::accept requires AF_UNIX)
@@ -1794,6 +1824,12 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
         return EINVAL;
     }
     let stream = Arc::new(UnixStream::new());
+    let current_cred = crate::tasks::current_thread()
+        .map(|t| {
+            let p = t.process.lock();
+            (p.pid as u32, p.uid, p.gid)
+        })
+        .unwrap_or((0, 0, 0));
     let mk = |end: usize| {
         Arc::new(SpinLock::new(SockInner {
             kind: SockKind::Connected(stream.clone(), end),
@@ -1801,6 +1837,7 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
             is_netlink: false,
             netlink_proto: 0,
             netlink_rx: VecDeque::new(),
+            peer_cred: Some(current_cred),
         }))
     };
     let r = super::epoll::alloc_fd_for_vnode(VNode::UnixSocket(mk(0)), 0);
@@ -1880,7 +1917,18 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
             if !crate::memory::space::validate_user_write_range(optval, core::mem::size_of::<UCred>()) {
                 return super::EFAULT;
             }
-            let (peer_pid, peer_uid, peer_gid) = {
+            let (peer_pid, peer_uid, peer_gid) = if let Some(sock) = get_sock(fd as i32) {
+                if let Some(cred) = sock.lock().peer_cred {
+                    cred
+                } else {
+                    let thread = match crate::tasks::current_thread() {
+                        Some(t) => t,
+                        None => return super::EBADF,
+                    };
+                    let p = thread.process.lock();
+                    (p.pid as u32, p.uid, p.gid)
+                }
+            } else {
                 let thread = match crate::tasks::current_thread() {
                     Some(t) => t,
                     None => return super::EBADF,

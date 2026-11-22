@@ -1,0 +1,5 @@
+# NetSurf search engine configuration
+# Format: name	shortcut	url
+Google		google		https://www.google.com/search?q=%s
+Bing		bing		https://www.bing.com/search?q=%s
+DuckDuckGo	ddg		https://duckduckgo.com/?q=%s

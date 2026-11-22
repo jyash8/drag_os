@@ -22,7 +22,7 @@ struct ConfigFile {
     daemon: Daemon,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct Daemon {
     name: String,
     path: String,
@@ -30,7 +30,7 @@ struct Daemon {
     args: Vec<String>,
     #[serde(default)]
     env: HashMap<String, String>,
-    /// Wait this long before first spawn (lets seatd bind before mywima).
+    /// Wait this long before first spawn.
     #[serde(default)]
     delay_ms: u64,
     /// never | always | on-failure
@@ -44,6 +44,19 @@ struct Daemon {
     uid: Option<u32>,
     #[serde(default)]
     gid: Option<u32>,
+    /// OpenRC style: named services this daemon depends on (`need = ["seatd", "dbus"]`).
+    #[serde(default)]
+    need: Vec<String>,
+    /// File, socket, or device path to wait for before considering this service ready.
+    #[serde(default)]
+    wait_path: Option<String>,
+    /// Max milliseconds to wait for `wait_path` to exist before continuing.
+    #[serde(default = "default_wait_timeout")]
+    wait_timeout_ms: u64,
+}
+
+fn default_wait_timeout() -> u64 {
+    5000
 }
 
 fn default_never() -> String {
@@ -188,6 +201,12 @@ fn bootstrap_env() {
         // ponytail: Mesa shader cache (saves ~2s on second boot).
         std::env::set_var("MESA_SHADER_CACHE_DIR", "/tmp");
         std::env::set_var("MESA_SHADER_CACHE_MAX_SIZE", "32M");
+        // Mesa needs a writable shader cache directory (like /tmp).
+        let _ = std::fs::create_dir_all("/tmp/mesa_shader_cache");
+        unsafe {
+            let path = std::ffi::CString::new("/tmp/mesa_shader_cache").unwrap();
+            libc::chmod(path.as_ptr(), 0o1777);
+        }
     }
     let _ = std::fs::create_dir_all("/tmp");
     // /tmp must be world-writable (sticky) so uid-1000 daemons can allocate
@@ -198,8 +217,10 @@ fn bootstrap_env() {
         libc::chmod(path.as_ptr(), 0o1777);
     }
     // Mount the ESP so virgl auto-detect works (best effort, like init.sh).
+    // The ESP may be a whole-device FAT (no partition table, e.g. -drive
+    // fat:rw:esp → /dev/vda) or a partitioned disk (/dev/vda1). Try both.
     let _ = std::fs::create_dir_all("/efi");
-    for dev in ["/dev/vda1", "/dev/sda1"] {
+    for dev in ["/dev/vda", "/dev/vda1", "/dev/sda", "/dev/sda1"] {
         let dev_c = std::ffi::CString::new(dev).unwrap();
         let dir_c = std::ffi::CString::new("/efi").unwrap();
         let fst_c = std::ffi::CString::new("vfat").unwrap();
@@ -224,6 +245,23 @@ fn bootstrap_env() {
     // sshd for hostfwd tcp::2222-:22 live SSH (best effort).
     let _ = std::fs::create_dir_all("/run/sshd");
     let _ = std::fs::create_dir_all("/var/empty");
+
+    // Give uid-1000 daemons (mywima, etc.) access to DRM devices so they can
+    // render. The kernel creates /dev/dri/card0 with root:video 0660 by
+    // default; DragOS has no "video" group, so chmod it open. Best effort:
+    // if no DRM device exists yet (headless boot), skip.
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("card") || s.starts_with("renderD") {
+                if let Ok(c) = std::ffi::CString::new(entry.path().as_os_str().as_bytes()) {
+                    unsafe { libc::chmod(c.as_ptr(), 0o666); }
+                }
+            }
+        }
+    }
     for sshd in ["/usr/sbin/sshd", "/sbin/sshd"] {
         if std::path::Path::new(sshd).exists() {
             let d = Daemon {
@@ -236,6 +274,9 @@ fn bootstrap_env() {
                 restart_delay_ms: 2000,
                 uid: None,
                 gid: None,
+                need: Vec::new(),
+                wait_path: None,
+                wait_timeout_ms: 5000,
             };
             // sshd daemonizes itself; restart=never since the direct child exits.
             spawn_daemon(&d, true);
@@ -292,6 +333,10 @@ fn exec_shell() -> ! {
     if has_ptyrun {
         cmd.arg("/bin/sh");
     }
+    // The test shell runs as root (uid 0). Point XDG_RUNTIME_DIR to root's
+    // runtime directory so daemons or tests started by the harness don't try
+    // to access another user's (1000) directory.
+    cmd.env("XDG_RUNTIME_DIR", "/run/user/0");
     // In test mode the shell's stdout/stderr go to the serial port, so the
     // harness sees everything the shell prints. ptyrun keeps the VT for its own
     // stdin -- serial input reaches the guest through the COM1 IRQ into VT 1 --
@@ -328,17 +373,42 @@ fn main() {
     // chown it; session daemons (spawned as uid 1000 below) then have a place
     // for their sockets and runtime files.
     unsafe {
-        if libc::mkdir(b"/run/user\0".as_ptr() as *const _, 0o700) != 0
+        if libc::mkdir(b"/run/user\0".as_ptr() as *const _, 0o755) != 0
             && *libc::__errno_location() != libc::EEXIST
         {
             log("failed to mkdir /run/user");
+        }
+        if libc::mkdir(b"/run/user/0\0".as_ptr() as *const _, 0o700) != 0
+            && *libc::__errno_location() != libc::EEXIST
+        {
+            log("failed to mkdir /run/user/0");
         }
         if libc::mkdir(b"/run/user/1000\0".as_ptr() as *const _, 0o700) != 0
             && *libc::__errno_location() != libc::EEXIST
         {
             log("failed to mkdir /run/user/1000");
-        } else if libc::chown(b"/run/user/1000\0".as_ptr() as *const _, 1000, 1000) != 0 {
-            log("failed to chown /run/user/1000");
+        } else {
+            libc::chmod(b"/run/user/1000\0".as_ptr() as *const _, 0o700);
+            if libc::chown(b"/run/user/1000\0".as_ptr() as *const _, 1000, 1000) != 0 {
+                log("failed to chown /run/user/1000");
+            }
+        }
+        // Create fontconfig cache directory so NetSurf can cache font info
+        // at runtime (/run is tmpfs, so this won't persist across boots).
+        // Need to create .cache parent first.
+        if libc::mkdir(b"/run/user/1000/.cache\0".as_ptr() as *const _, 0o700) != 0
+            && *libc::__errno_location() != libc::EEXIST
+        {
+            log("failed to mkdir /run/user/1000/.cache");
+        } else {
+            libc::chown(b"/run/user/1000/.cache\0".as_ptr() as *const _, 1000, 1000);
+        }
+        if libc::mkdir(b"/run/user/1000/.cache/fontconfig\0".as_ptr() as *const _, 0o700) != 0
+            && *libc::__errno_location() != libc::EEXIST
+        {
+            log("failed to mkdir /run/user/1000/.cache/fontconfig");
+        } else {
+            libc::chown(b"/run/user/1000/.cache/fontconfig\0".as_ptr() as *const _, 1000, 1000);
         }
     }
 
@@ -354,9 +424,52 @@ fn main() {
 
     log("starting daemons");
 
+    let configs = load_configs();
     let mut running: Vec<Running> = Vec::new();
-    for d in load_configs() {
+    let mut started_services: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Start daemons respecting dependency requirements (OpenRC-style `need`).
+    let mut pending = configs;
+    let mut made_progress = true;
+
+    while !pending.is_empty() && made_progress {
+        made_progress = false;
+        let mut i = 0;
+        while i < pending.len() {
+            let d = &pending[i];
+            let all_deps_met = d.need.iter().all(|dep| started_services.contains(dep));
+            if all_deps_met {
+                let d = pending.remove(i);
+                if let Some(pid) = spawn_daemon(&d, true) {
+                    // If service declares a wait_path, wait for it before considering it ready
+                    if let Some(ref wpath) = d.wait_path {
+                        let start = std::time::Instant::now();
+                        let timeout = Duration::from_millis(d.wait_timeout_ms);
+                        log(&format!("waiting for {} ({})", d.name, wpath));
+                        while !std::path::Path::new(wpath).exists() && start.elapsed() < timeout {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if std::path::Path::new(wpath).exists() {
+                            log(&format!("{} ready ({})", d.name, wpath));
+                        } else {
+                            log(&format!("warning: timeout waiting for {} ({})", d.name, wpath));
+                        }
+                    }
+                    started_services.insert(d.name.clone());
+                    running.push(Running { cfg: d, pid });
+                }
+                made_progress = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // Any remaining daemons with unmet or cyclic dependencies start as fallback
+    for d in pending {
+        log(&format!("starting {} (fallback / unmet deps {:?})", d.name, d.need));
         if let Some(pid) = spawn_daemon(&d, true) {
+            started_services.insert(d.name.clone());
             running.push(Running { cfg: d, pid });
         }
     }

@@ -1,0 +1,14 @@
+[daemon]
+name = "dbus-daemon"
+path = "/usr/bin/dbus-daemon"
+args = ["--config-file=/usr/share/dbus-1/session.conf", "--nosyslog", "--nopidfile"]
+uid = 1000
+gid = 1000
+delay_ms = 0
+restart = "never"
+restart_delay_ms = 2000
+wait_path = "/run/user/1000/bus"
+wait_timeout_ms = 3000
+[daemon.env]
+DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
+XDG_RUNTIME_DIR = "/run/user/1000"
