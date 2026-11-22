@@ -371,6 +371,7 @@ mod tests2 {
 
     fn capsets() -> Vec<CapsetInfo> {
         alloc::vec![
+            CapsetInfo { id: 1, max_version: 1, max_size: 1408 },
             CapsetInfo { id: 2, max_version: 2, max_size: 1408 },
             CapsetInfo { id: 3, max_version: 1, max_size: 1024 },
         ]

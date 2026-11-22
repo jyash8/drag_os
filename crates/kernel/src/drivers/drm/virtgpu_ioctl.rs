@@ -119,12 +119,12 @@ pub enum ParamError {
     Fault,
 }
 
-/// VirGL (bit 1) | VirGL2 (bit 2) | Venus (bit 4).
+/// VirGL (bit 1) | VirGL2 (bit 2) | Venus (bit 3).
 ///
 /// Upstream reads `vgdev->capset_id_mask`, which is populated during probe. See
 /// `divergences::I4` -- we hardcode this.
 pub const SUPPORTED_CAPSET_IDS_FROM_PROBE: u32 =
-    (1 << 1) | (1 << 2) | (1 << 4);
+    (1 << 1) | (1 << 2) | (1 << 3);
 
 /// `virtio_gpu_resource_create_ioctl` (virtgpu_ioctl.c:134-204).
 ///
