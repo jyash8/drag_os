@@ -496,22 +496,25 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
     let is_writable_vma = match crate::tasks::fault_process() {
         Some(p) => match p.try_lock() {
             Some(guard) => match guard.vmas.find(cr2) {
-                Some(vma) => (vma.prot & crate::memory::vma::PROT_WRITE) != 0,
-                None => true,
+                Some(vma) => (
+                    (vma.prot & crate::memory::vma::PROT_WRITE) != 0,
+                    (vma.flags & crate::memory::vma::MAP_SHARED) != 0,
+                ),
+                None => (true, false),
             },
-            None => true,
+            None => (true, false),
         },
-        None => true,
+        None => (true, false),
     };
-    if !is_writable_vma {
-        return false;
-    }
-
+    let (is_writable_vma, is_map_shared) = is_writable_vma;
     let is_file_cache = entry.flags().contains(PageTableFlags::FILE_CACHE);
     let frame = entry.address().as_u64() >> 12;
     let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| zf.0 >> 12 == frame);
-    if !is_file_cache && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
-        // Last owner of anonymous page: flip writable in place, no copy.
+    // MAP_SHARED pages must stay shared: flip writable in place so all writers
+    // see each other's writes instead of splitting into private copies
+    // (Wayland client render buffers are FILE_CACHE + MAP_SHARED).
+    if (!is_file_cache || is_map_shared) && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
+        // Last owner (or shared buffer): flip writable in place, no copy.
         entry.set_flags(PageTableFlags::WRITABLE);
         entry.clear_flags(PageTableFlags::COW);
     } else {

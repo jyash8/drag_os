@@ -11,18 +11,14 @@ pub struct Mapper<'a> {
     phys_offset: u64,
 }
 
-/// Mask out software-only page-table flags (COW, DEMAND_PAGING, FILE_CACHE,
-/// MMIO, SHARED) that must not be written into hardware PTEs. Bits 52-62 are
-/// reserved by x86-64; writing them into a PTE causes a reserved-bit page
-/// fault (error code bit 3) on access.
+/// Mask out software-only page-table flags (MMIO, SHARED) that must not be
+/// written into hardware PTEs. Bits 52-62 are reserved by x86-64; writing
+/// them into a PTE causes a reserved-bit page fault (error code bit 3) on
+/// access. Bits 9-11 (COW, DEMAND_PAGING, FILE_CACHE) are available to
+/// software and may be written into hardware PTEs.
 fn hardware_flags(flags: PageTableFlags) -> PageTableFlags {
     PageTableFlags::from_bits(
-        flags.bits()
-            & !(PageTableFlags::MMIO.bits()
-                | PageTableFlags::SHARED.bits()
-                | PageTableFlags::FILE_CACHE.bits()
-                | PageTableFlags::DEMAND_PAGING.bits()
-                | PageTableFlags::COW.bits()),
+        flags.bits() & !(PageTableFlags::MMIO.bits() | PageTableFlags::SHARED.bits()),
     )
 }
 
@@ -296,8 +292,9 @@ impl<'a> Mapper<'a> {
         }
         
         // Strip the PRESENT flag if it was passed accidentally, since demand-paged memory
-        // must trigger a page fault when accessed.
-        let safe_flags = flags.bits() & !PageTableFlags::PRESENT.bits();
+        // must trigger a page fault when accessed. Also strip software-only flags
+        // (MMIO/SHARED/COW/etc.) that are reserved in hardware PTEs.
+        let safe_flags = hardware_flags(flags).bits() & !PageTableFlags::PRESENT.bits();
         let final_flags = PageTableFlags::from_bits(safe_flags) | PageTableFlags::DEMAND_PAGING;
         
         entry.set_flags(final_flags);
