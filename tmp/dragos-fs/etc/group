@@ -1,5 +1,0 @@
-root:x:0:
-user:x:1000:
-sshd:x:74:
-nobody:x:65534:
-nogroup:x:65534:
