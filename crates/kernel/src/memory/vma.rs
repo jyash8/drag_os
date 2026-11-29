@@ -17,6 +17,9 @@ pub enum VmaKind {
     Heap,
     Stack,
     Device { phys: u64 },
+    /// System V shared-memory segment attached to this process.
+    /// `shmid` keys into the global SHM_TABLE.
+    Shm { shmid: i32 },
     File { file: Arc<SpinLock<OpenFile>>, offset: u64 },
     /// Kernel-mapped file (e.g., dynamic interpreter) identified by inode.
     /// No fd needed; data already loaded by kernel. Used for DSO cache.
@@ -30,6 +33,7 @@ impl core::fmt::Debug for VmaKind {
             Self::Heap => write!(f, "Heap"),
             Self::Stack => write!(f, "Stack"),
             Self::Device { phys } => f.debug_struct("Device").field("phys", phys).finish(),
+            Self::Shm { shmid } => f.debug_struct("Shm").field("shmid", shmid).finish(),
             Self::File { offset, .. } => f.debug_struct("File").field("offset", offset).finish(),
             Self::MappedFile { inode, offset } => f.debug_struct("MappedFile").field("inode", inode).field("offset", offset).finish(),
         }
@@ -43,6 +47,7 @@ impl PartialEq for VmaKind {
             (VmaKind::Heap, VmaKind::Heap) => true,
             (VmaKind::Stack, VmaKind::Stack) => true,
             (VmaKind::Device { phys: p1 }, VmaKind::Device { phys: p2 }) => p1 == p2,
+            (VmaKind::Shm { shmid: s1 }, VmaKind::Shm { shmid: s2 }) => s1 == s2,
             (VmaKind::File { file: f1, offset: o1 }, VmaKind::File { file: f2, offset: o2 }) => {
                 Arc::ptr_eq(f1, f2) && o1 == o2
             }

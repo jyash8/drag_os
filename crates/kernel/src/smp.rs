@@ -3,13 +3,14 @@
 //! All function bodies are `todo!()` placeholders; signatures/structs are the
 //! contract to implement.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use shared::memory::address::PhysAddr;
 
 use crate::arch::{
     sync::spinlock::SpinLock,
     x86_64::{
+        apic::lapic_send_ipi,
         cpu::read_cr3,
         gdt::Gdt,
         syscalls::CpuState,
@@ -18,7 +19,13 @@ use crate::arch::{
 };
 use crate::tasks::{Thread, THREAD_FRAME_SIZE, STOPPED};
 
-pub const MAX_CPUS: usize = 4;
+/// Maximum number of logical CPUs the kernel supports at compile time.
+///
+/// This bounds every fixed-size per-CPU array (`CPUS`, `CPU_APIC_IDS`,
+/// `IDLE_STACK_TOPS`, `CpuStateArray`, …). Single-sourced from
+/// [`shared::cpu::MAX_CPUS`] so the QEMU test harness enforces `-smp` against
+/// the same ceiling (see `tools/src/qemu.rs`) — the two cannot diverge.
+pub use shared::cpu::MAX_CPUS;
 
 /// Number of CPUs detected at boot (BSP always id 0). Set during init.
 pub static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
@@ -98,6 +105,61 @@ pub static IDLE_STACK_TOPS: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 /// Bumps when a runnable thread is pushed to the shared queue and an AP is
 /// parked. APs park on this condition rather than busy-polling the queue.
 pub static RUNNABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Target page address for cross-core TLB shootdown IPI.
+/// Written by the initiating core before sending IPIs; read by each target
+/// core's IPI handler to know which address to `invlpg`.
+pub static TLB_SHOOTDOWN_ADDR: AtomicU64 = AtomicU64::new(0);
+
+/// When true, target cores flush their entire TLB (reload CR3) instead of
+/// `invlpg`-ing a single address. Used by `flush_tlb_all_cores`.
+pub static TLB_SHOOTDOWN_ALL: AtomicBool = AtomicBool::new(false);
+
+/// Number of target cores that have acknowledged the shootdown.
+/// The initiating core waits until this equals `TLB_SHOOTDOWN_EXPECTED`.
+pub static TLB_SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of cores expected to acknowledge (all cores except the initiator).
+pub static TLB_SHOOTDOWN_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+
+// ── TLB shootdown instrumentation (measurement; see docs/TODO.md / systematic-debugging) ──
+/// Total shootdowns issued that actually sent IPIs (num_cpus > 1).
+pub static TLB_SHOOTDOWN_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Total pages/addresses invalidated across all shootdowns
+/// (1 per `flush_tlb_page`; 1 per full `flush_tlb_all_cores`).
+pub static TLB_SHOOTDOWN_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Cumulative spin iterations waiting for `TLB_SHOOTDOWN_ACKS`.
+pub static TLB_SPIN_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Shootdowns that hit the `spins > N` timeout break.
+pub static TLB_SHOOTDOWN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Reset TLB-shootdown counters (measurement harness).
+pub fn reset_tlb_stats() {
+    TLB_SHOOTDOWN_COUNT.store(0, Ordering::Relaxed);
+    TLB_SHOOTDOWN_PAGES.store(0, Ordering::Relaxed);
+    TLB_SPIN_TOTAL.store(0, Ordering::Relaxed);
+    TLB_SHOOTDOWN_TIMEOUTS.store(0, Ordering::Relaxed);
+}
+
+/// Snapshot of TLB-shootdown counters: `(count, pages, spin_total, timeouts)`.
+pub fn tlb_stats() -> (u64, u64, u64, u64) {
+    (
+        TLB_SHOOTDOWN_COUNT.load(Ordering::Relaxed),
+        TLB_SHOOTDOWN_PAGES.load(Ordering::Relaxed),
+        TLB_SPIN_TOTAL.load(Ordering::Relaxed),
+        TLB_SHOOTDOWN_TIMEOUTS.load(Ordering::Relaxed),
+    )
+}
+
+/// Print TLB-shootdown counters to serial (measurement harness).
+pub fn dump_tlb_stats(label: &str) {
+    let (count, pages, spin, timeouts) = tlb_stats();
+    let cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+    crate::println!(
+        "[TLB] {} count={} pages={} spin_total={} timeouts={} cpus={}",
+        label, count, pages, spin, timeouts, cpus
+    );
+}
 
 /// Detects the CPU count via MADT/APIC (acpi.rs). Stores into `CPU_COUNT`.
 /// Also populates `CPU_APIC_IDS` (index → apic_id) and `APIC_ID_TO_CPU_INDEX`
@@ -513,6 +575,14 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // ponytail: epoll parks on the pipe queue (broad wakes) with
                 // deadline expiry via the tick sweep; see PendingBlock docs.
                 crate::tasks::PendingBlock::EpollWait { .. } => {
+                    let seq = crate::tasks::PIPE_WAKE_SEQ
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    if seq != current.pipe_seq_baseline {
+                        current.pipe_seq_baseline = seq;
+                        current.pending_block = None;
+                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        return current_stack_ptr;
+                    }
                     crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                 }
                 crate::tasks::PendingBlock::Futex { uaddr, expected, .. } => {
@@ -1202,25 +1272,109 @@ pub fn assert_no_cpus_leak(at: &str) {
     }
 }
 
-/// Flush the TLB entry for a single page on this core.
+/// Flush the TLB entry for a single page on all cores.
 ///
 /// Used after COW or demand-paging changes so that stale TLB translations
 /// don't let a core keep writing to a page that has been marked read-only or
-/// unmapped. Cross-core shootdowns via IPI are not yet implemented; on SMP
-/// systems this only flushes the local core.
+/// unmapped. Sends a cross-core IPI to every other active core and waits for
+/// acknowledgment before returning.
 pub fn flush_tlb_page(addr: u64) {
+    let my_cpu = current_cpu_id() as usize;
+    let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+
+    // Always flush locally first.
     unsafe {
         core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
     }
+
+    if num_cpus <= 1 {
+        return;
+    }
+
+    // Set up shared state for the shootdown.
+    TLB_SHOOTDOWN_ADDR.store(addr, Ordering::Relaxed);
+    TLB_SHOOTDOWN_ALL.store(false, Ordering::Relaxed);
+    TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
+    TLB_SHOOTDOWN_EXPECTED.store(num_cpus - 1, Ordering::Relaxed);
+
+    TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    TLB_SHOOTDOWN_PAGES.fetch_add(1, Ordering::Relaxed);
+
+    // Send IPI to every other active core.
+    for i in 0..num_cpus {
+        if i == my_cpu {
+            continue;
+        }
+        let lapic_id = CPU_APIC_IDS[i].load(Ordering::Relaxed);
+        // Fixed delivery mode (DM=000), physical destination mode (bit 11 = 0),
+        // edge trigger, level assert (bit 14 = 1), no shorthand.
+        // Vector = TLB_SHOOTDOWN_IPI_ID (0xFE).
+        let low_word = (crate::interrupts::TLB_SHOOTDOWN_IPI_ID as u32) | (1 << 14);
+        lapic_send_ipi(lapic_id, low_word);
+    }
+
+    // Spin until all target cores have acknowledged.
+    let mut spins = 0u64;
+    while TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) < (num_cpus - 1) {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 50_000 {
+            TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+    }
+    TLB_SPIN_TOTAL.fetch_add(spins, Ordering::Relaxed);
 }
 
-/// Flush the entire TLB on this core.
+/// Flush the entire TLB on all cores.
 ///
 /// Used after `fork_address_space` changes page-table entries across a wide
-/// range. Again, cross-core shootdowns are not yet implemented.
+/// range. Sends a cross-core IPI to every other active core and waits for
+/// acknowledgment before returning.
 pub fn flush_tlb_all_cores() {
+    let my_cpu = current_cpu_id() as usize;
+    let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+
+    // Always flush locally first (reload CR3).
     unsafe {
-        let cr3 = crate::arch::x86_64::cpu::read_cr3();
+        let cr3 = read_cr3();
         core::arch::asm!("mov cr3, {}", in(reg) cr3.0 as u64, options(nostack, preserves_flags));
     }
+
+    if num_cpus <= 1 {
+        return;
+    }
+
+    // Set up shared state for the shootdown.
+    TLB_SHOOTDOWN_ADDR.store(0, Ordering::Relaxed);
+    TLB_SHOOTDOWN_ALL.store(true, Ordering::Relaxed);
+    TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
+    TLB_SHOOTDOWN_EXPECTED.store(num_cpus - 1, Ordering::Relaxed);
+
+    TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    TLB_SHOOTDOWN_PAGES.fetch_add(1, Ordering::Relaxed);
+
+    // Send IPI to every other active core.
+    for i in 0..num_cpus {
+        if i == my_cpu {
+            continue;
+        }
+        let lapic_id = CPU_APIC_IDS[i].load(Ordering::Relaxed);
+        let low_word = (crate::interrupts::TLB_SHOOTDOWN_IPI_ID as u32) | (1 << 14);
+        lapic_send_ipi(lapic_id, low_word);
+    }
+
+    // Spin until all target cores have acknowledged.
+    let mut spins = 0u64;
+    while TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) < (num_cpus - 1) {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 1_000_000 {
+            TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            crate::tprintln!("[SMP] TLB shootdown all-cores: timeout waiting for {} acks",
+                             num_cpus - 1);
+            break;
+        }
+    }
+    TLB_SPIN_TOTAL.fetch_add(spins, Ordering::Relaxed);
 }

@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — design now reflected in the kernel source.
+# Archived under specs/done/.
+
+---
+
 # Host3D blob command payload — spec
 
 **Status:** approved for implementation (2026-10-18)

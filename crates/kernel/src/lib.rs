@@ -17,6 +17,7 @@ pub mod exec;
 pub mod fs;
 pub mod graphics;
 pub mod interrupts;
+pub mod ipc;
 pub mod memory;
 pub mod module;
 pub mod panic;
@@ -26,6 +27,7 @@ pub mod smp;
 pub mod net;
 pub mod tasks;
 pub mod time;
+pub mod trace;
 pub mod users;
 pub mod worker;
 
@@ -229,4 +231,16 @@ pub extern "sysv64" fn kernel_main(boot_info: *const shared::boot::boot_info::Bo
     init(boot_info);
     test_main();
     test_runner::exit_qemu(test_runner::QemuExitCode::Success);
+}
+
+/// Entry point for `cargo test` (blog_os `_start`).
+///
+/// The `custom_test_frameworks` feature generates `test_main`, renamed via
+/// `reexport_test_harness_main`, which invokes `test_runner::test_runner`.
+/// `lib.rs` is `#![cfg_attr(test, no_main)]`, so we supply `_start` here.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    test_main();
+    loop {}
 }

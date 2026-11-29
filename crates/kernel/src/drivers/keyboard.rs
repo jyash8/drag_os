@@ -54,12 +54,35 @@ pub static PS2_KBD_DEV: core::sync::atomic::AtomicUsize =
 pub static PS2_MOUSE_DEV: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(usize::MAX);
 
+/// One multitouch contact slot. `tracking_id < 0` means the slot is inactive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    pub tracking_id: i32,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Slot {
+    const fn inactive() -> Self {
+        Self {
+            tracking_id: -1,
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
 pub struct InputDev {
     pub readers: BTreeMap<usize, VecDeque<InputEvent>>,
     pub key_state: [u8; 96],
     pub abs_vals: [i32; 8],
     pub led_state: u8,
     pub grabbed_by: Option<usize>,
+    /// Multitouch slot shadow state, indexed by slot number (0..N).
+    /// `tracking_id < 0` means the slot is inactive (no contact).
+    pub slots: [Slot; 10],
+    /// Currently selected MT slot (set by ABS_MT_SLOT). Defaults to slot 0.
+    pub current_mt_slot: usize,
 }
 
 impl InputDev {
@@ -70,6 +93,8 @@ impl InputDev {
             abs_vals: [0i32; 8],
             led_state: 0,
             grabbed_by: None,
+            slots: [Slot::inactive(); 10],
+            current_mt_slot: 0,
         }
     }
 }
@@ -385,6 +410,27 @@ fn push_locked(ev: InputEvent, dev: usize) {
         let code = ev.code as usize;
         if code < 8 {
             d.abs_vals[code] = ev.value;
+        }
+        // Multitouch slot tracking (P3 Task 4). These update shadow state
+        // queried by EVIOCGMTSLOTS; they do not themselves generate events to
+        // readers — the readers see the raw ABS_MT events passed through by
+        // push_locked's fan-out below.
+        match ev.code {
+            0x2f => { // ABS_MT_SLOT
+                if (ev.value as usize) < 10 {
+                    d.current_mt_slot = ev.value as usize;
+                }
+            }
+            0x35 => { // ABS_MT_TRACKING_ID
+                d.slots[d.current_mt_slot].tracking_id = ev.value;
+            }
+            0x30 => { // ABS_MT_POSITION_X
+                d.slots[d.current_mt_slot].x = ev.value;
+            }
+            0x31 => { // ABS_MT_POSITION_Y
+                d.slots[d.current_mt_slot].y = ev.value;
+            }
+            _ => {}
         }
     }
 
@@ -801,3 +847,157 @@ const SCANCODE_MAP_SHIFTED: [Option<char>; 58] = [
     None,
     Some(' '),
 ];
+
+// ── Unit tests (P3 Task 4: multitouch slots) ──────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt_slot_selects_current_slot() {
+        let mut dev = InputDev::new();
+        dev.slots[3] = Slot {
+            tracking_id: 42,
+            x: 100,
+            y: 200,
+        };
+
+        // Select slot 3 via ABS_MT_SLOT.
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x2f, // ABS_MT_SLOT
+                value: 3,
+            },
+            0,
+        );
+        assert_eq!(dev.current_mt_slot, 3);
+
+        // Reading dev.slots[3] still shows the previously set contact.
+        assert_eq!(dev.slots[3].tracking_id, 42);
+        assert_eq!(dev.slots[3].x, 100);
+        assert_eq!(dev.slots[3].y, 200);
+    }
+
+    #[test]
+    fn mt_tracking_id_updates_current_slot() {
+        let mut dev = InputDev::new();
+
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x2f, // ABS_MT_SLOT
+                value: 5,
+            },
+            0,
+        );
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x35, // ABS_MT_TRACKING_ID
+                value: 7,
+            },
+            0,
+        );
+        assert_eq!(dev.current_mt_slot, 5);
+        assert_eq!(dev.slots[5].tracking_id, 7);
+        // Other slots unchanged.
+        assert_eq!(dev.slots[0].tracking_id, -1);
+        assert_eq!(dev.slots[9].tracking_id, -1);
+    }
+
+    #[test]
+    fn mt_position_updates_current_slot() {
+        let mut dev = InputDev::new();
+
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x2f, // ABS_MT_SLOT
+                value: 2,
+            },
+            0,
+        );
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x30, // ABS_MT_POSITION_X
+                value: 123,
+            },
+            0,
+        );
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x31, // ABS_MT_POSITION_Y
+                value: 456,
+            },
+            0,
+        );
+        assert_eq!(dev.slots[2].tracking_id, -1); // no contact yet
+        assert_eq!(dev.slots[2].x, 123);
+        assert_eq!(dev.slots[2].y, 456);
+    }
+
+    #[test]
+    fn mt_slot_out_of_range_ignored() {
+        let mut dev = InputDev::new();
+
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x2f, // ABS_MT_SLOT
+                value: 99, // out of range
+            },
+            0,
+        );
+        assert_eq!(dev.current_mt_slot, 0); // unchanged
+    }
+
+    #[test]
+    fn mt_tracking_id_minus_one_deactivates_slot() {
+        let mut dev = InputDev::new();
+        dev.slots[1] = Slot {
+            tracking_id: 9,
+            x: 10,
+            y: 20,
+        };
+
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x2f, // ABS_MT_SLOT
+                value: 1,
+            },
+            0,
+        );
+        push_locked(
+            InputEvent {
+                time_sec: 0,
+                time_usec: 0,
+                type_: 3, // EV_ABS
+                code: 0x35, // ABS_MT_TRACKING_ID
+                value: -1, // finger up
+            },
+            0,
+        );
+        assert_eq!(dev.slots[1].tracking_id, -1);
+    }
+}

@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — design now reflected in the kernel source.
+# Archived under specs/done/.
+
+---
+
 # Design: Pointer, Wallpaper Image, Wayland Terminal, Virgl — DragOS mywima
 
 Date: 2026-09-02

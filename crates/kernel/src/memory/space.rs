@@ -16,7 +16,7 @@ use crate::arch::x86_64::cpu::{read_cr3, write_cr3};
 
 use crate::memory::FRAME_ALLOCATOR;
 
-pub static COW_COUNTS: SpinLock<Option<Vec<u32>>> = SpinLock::new(None);
+pub static COW_COUNTS: SpinLock<Option<Vec<u32>>> = SpinLock::named("COW_COUNTS", None);
 
 pub fn init_cow_table(max_frame: usize) {
     *COW_COUNTS.lock() = Some(vec![0; max_frame]);
@@ -175,25 +175,31 @@ pub fn fork_address_space(
                     }
                     if pte.flags().contains(PageTableFlags::FILE_CACHE) {
                         // A forked process must not retain write access to a cached
-                        // library page.  Turn writable copied file mappings into COW
-                        // entries so the first write consumes one clean private
-                        // page instead of modifying the shared DSO frame.  This is
-                        // the same conversion performed for anonymous private
-                        // pages below; FILE_CACHE frames intentionally carry no
-                        // COW-table reference, so cow_add is not applied here.
+                        // library page. Copy the parent PTE; if it is writable,
+                        // clear WRITABLE and set COW on BOTH parent and child so
+                        // the first write consumes one clean private page instead
+                        // of modifying the shared DSO frame. `cow_write_fault`
+                        // clears COW + FILE_CACHE on a private copy. FILE_CACHE
+                        // frames intentionally carry no COW-table reference
+                        // (`free_leaf` returns early; `cow_write_fault` does not
+                        // decrement when `is_file_cache`), so no `cow_add` here.
+                        //
+                        // The previous form (a) computed `frame` from `child_pt`,
+                        // which is not populated yet in this iteration (-> 0,
+                        // then a no-op `let _ = frame;`), and (b) overwrote the
+                        // child with `*child_pt = pte;`, undoing the conversion
+                        // and leaving the child WRITABLE into the shared DSO
+                        // frame. See docs/TODO.md. (provable defect, no repro.)
+                        let frame = pte.address().as_u64() >> 12;
+                        let mut child_pte = pte;
                         if pte.flags().contains(PageTableFlags::WRITABLE) {
-                            let shared = *child_pt.entry_mut(pti);
-                            let frame = shared.address().as_u64() >> 12;
-                            child_pt.entry_mut(pti).clear_flags(PageTableFlags::WRITABLE);
-                            child_pt.entry_mut(pti).set_flags(PageTableFlags::COW);
                             pt.entry_mut(pti).clear_flags(PageTableFlags::WRITABLE);
                             pt.entry_mut(pti).set_flags(PageTableFlags::COW);
-                            if frame != 0 {
-                                let _ = frame;
-                            }
+                            child_pte.clear_flags(PageTableFlags::WRITABLE);
+                            child_pte.set_flags(PageTableFlags::COW);
                         }
-                        *child_pt.entry_mut(pti) = pte;
-                        crate::memory::dsocache::retain_from_frame(pte.address().as_u64() >> 12);
+                        *child_pt.entry_mut(pti) = child_pte;
+                        crate::memory::dsocache::retain_from_frame(frame);
                         continue;
                     }
                     if !pte.is_present() {
@@ -243,6 +249,14 @@ pub fn get_or_init_zero_frame(allocator: &mut impl FrameAllocator) -> Option<Phy
 
 fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts: &mut Vec<u32>) {
     if !entry.is_present() || entry.flags().contains(PageTableFlags::MMIO) {
+        return;
+    }
+    // System V shared-memory frames are owned by the shm segment, not by any
+    // single process. `destroy_address_space` / `unmap_user_range` clear the
+    // PTE but must not return the frame to the allocator — another process may
+    // still be attached. The segment frees its own frames on IPC_RMID once the
+    // attach count reaches zero.
+    if entry.flags().contains(PageTableFlags::SHARED) {
         return;
     }
     if entry.flags().contains(PageTableFlags::FILE_CACHE) {
@@ -475,8 +489,10 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
             let _ = cow_dec_at(frame, "cow_write_fault:zero");
         }
         // Others still share the old frame: allocate a private copy
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        let new_frame = alloc.alloc_pages(1, PAGE_SIZE).expect("COW alloc failed");
+        let new_frame = {
+            let mut alloc = FRAME_ALLOCATOR.lock();
+            alloc.alloc_pages(1, PAGE_SIZE).expect("COW alloc failed")
+        };
         let src = (entry.address() + phys_offset).as_ptr::<u8>();
         let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
 
@@ -489,13 +505,12 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
 
         if is_file_cache {
             if let Some(f) = crate::memory::filemmap::release_file_page_from_frame(frame) {
-                alloc.dealloc_pages(f, 1);
+                FRAME_ALLOCATOR.lock().dealloc_pages(f, 1);
             }
         }
     }
 
     invlpg(cr2);
-    crate::smp::flush_tlb_page(cr2);
     true
 }
 
@@ -546,7 +561,6 @@ pub fn mark_cow(cr2: u64, phys_offset: u64) {
         entry.clear_flags(PageTableFlags::WRITABLE);
         entry.set_flags(PageTableFlags::COW);
         invlpg(cr2);
-        crate::smp::flush_tlb_page(cr2);
     }
 }
 

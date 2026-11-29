@@ -1,3 +1,8 @@
+# STATUS: PLANNED / NOT YET IMPLEMENTED
+# mywima userspace feature; outside this kernel repo. Still pending.
+
+---
+
 # Simple Status Bar for mywima Design
 
 ## Overview

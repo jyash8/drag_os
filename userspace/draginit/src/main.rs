@@ -262,12 +262,24 @@ fn bootstrap_env() {
             }
         }
     }
-    for sshd in ["/usr/sbin/sshd", "/sbin/sshd"] {
-        if std::path::Path::new(sshd).exists() {
+    // dropbear: minimal single-binary SSH server (statically pragmatic in
+    // staging, dynamically linked against libcrypt/libc). Unlike OpenSSH
+    // 10.x it has no sshd-session helper / PAM / privilege-separation
+    // requirement, so it works on this kernel where sshd-session aborts in
+    // glibc's abort() hlt trap immediately on spawn. Reads
+    // /root/.ssh/authorized_keys for key auth; listens on port 22.
+    for dropbear in ["/usr/sbin/dropbear", "/usr/bin/dropbear", "/sbin/dropbear"] {
+        if std::path::Path::new(dropbear).exists() {
             let d = Daemon {
-                name: "sshd".to_string(),
-                path: sshd.to_string(),
-                args: Vec::new(),
+                name: "dropbear".to_string(),
+                path: dropbear.to_string(),
+                // -F: run in foreground so draginit tracks dropbear directly
+                // (no double-fork daemonization). This ensures whoami's ppid
+                // points to a process in PROCESS_TABLE so SIGCHLD delivery
+                // works correctly when the session child exits. -p 0.0.0.0:22
+                // binds to a numeric address so glibc's getaddrinfo() skips
+                // its netlink-based __check_pf.
+                args: vec!["-F".to_string(), "-p".to_string(), "0.0.0.0:22".to_string()],
                 env: HashMap::new(),
                 delay_ms: 0,
                 restart: "never".to_string(),
@@ -278,7 +290,6 @@ fn bootstrap_env() {
                 wait_path: None,
                 wait_timeout_ms: 5000,
             };
-            // sshd daemonizes itself; restart=never since the direct child exits.
             spawn_daemon(&d, true);
             break;
         }
@@ -333,6 +344,9 @@ fn exec_shell() -> ! {
     if has_ptyrun {
         cmd.arg("/bin/sh");
     }
+    // Start in a valid directory — the shell inherits draginit's cwd, which
+    // may be on the cleared initrd. chdir("/") ensures getcwd() works.
+    let _ = unsafe { libc::chdir(std::ffi::CString::new("/").unwrap().as_ptr()) };
     // The test shell runs as root (uid 0). Point XDG_RUNTIME_DIR to root's
     // runtime directory so daemons or tests started by the harness don't try
     // to access another user's (1000) directory.
@@ -366,6 +380,11 @@ struct Running {
 }
 
 fn main() {
+    // Ensure our cwd is on the root filesystem before anything else spawns.
+    // The kernel starts draginit with a possibly-cleared (deleted) cwd, and
+    // daemons we spawn in bootstrap_env inherit it — a deleted cwd makes every
+    // getcwd() in those daemons' children fail, so put it on the root fs first.
+    unsafe { libc::chdir(std::ffi::CString::new("/").unwrap().as_ptr()) };
     bootstrap_env();
 
     // Give the unprivileged session a runtime directory it can own, mirroring

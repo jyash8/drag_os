@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — design now reflected in the kernel source.
+# Archived under specs/done/.
+
+---
+
 # Mount Subsystem Design (`mount(2)`, `umount2(2)`, mount table)
 
 **Status:** design (awaiting review)

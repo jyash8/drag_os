@@ -29,6 +29,12 @@ impl PageTableFlags {
     // used to be used and silently shifted every MMIO mapping by one page.
     pub const MMIO: Self = Self(1 << 52);
 
+    /// Shared-memory (System V shm) backing frame. Frames carrying this flag
+    /// are owned by a SysV shm segment, not by any single process. `free_leaf`
+    /// / `destroy_address_space` must not deallocate them — the segment frees
+    /// its own frames on IPC_RMID once all attaches are gone.
+    pub const SHARED: Self = Self(1 << 53);
+
     pub const fn bits(self) -> u64 {
         self.0
     }

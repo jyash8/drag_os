@@ -1,0 +1,656 @@
+use super::*;
+
+pub static THREADS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static CHILD_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("CHILD_WAIT_QUEUE", VecDeque::new());
+pub static KEYBOARD_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("KEYBOARD_WAIT_QUEUE", VecDeque::new());
+pub static INPUT_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("INPUT_WAIT_QUEUE", VecDeque::new());
+pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("PIPE_WAIT_QUEUE", VecDeque::new());
+pub static FUTEX_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("FUTEX_WAIT_QUEUE", VecDeque::new());
+pub static SYNCOBJ_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("SYNCOBJ_WAIT_QUEUE", VecDeque::new());
+
+/// Monotonic count of pipe/pty/socket broadcast wakeups.
+///
+/// A `PipeWait` waiter records this at the point it last checked its buffer and
+/// re-checks it in the park branch. If it advanced, a producer pushed *after*
+/// the empty-check but before the park — the wake found `PIPE_WAIT_QUEUE`
+/// empty and would otherwise be lost. Comparing a sequence avoids having the
+/// generic park branch know which subsystem (pty, pipe, socket, eventfd) owns
+/// the buffer. Bumped only under `SCHEDULER`, in `wake_pipe_waiters`.
+pub static PIPE_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+pub fn next_pid() -> u64 {
+    NEXT_PID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingBlock {
+    Keyboard,
+    ChildWait,
+    PipeWait,
+    Futex { uaddr: u64, expected: u32, deadline: u64, pid: u64 },
+    // ponytail: epoll_wait park. Lives on PIPE_WAIT_QUEUE (broad fd-activity
+    // wakes hit it there); the tick sweep expires deadline!=MAX. No park-time
+    // re-check (unlike Futex): re-scanning epoll sets under SCHEDULER would
+    // invert lock order, so a wake landing in the scan->park window is lost
+    // and delivery waits for the next broad wake or the deadline — bounded
+    // (calloop always passes finite timeouts) and the same shape as PipeWait.
+    EpollWait { deadline: u64 },
+    // ponytail: per-open evdev stream key (OpenFile Arc ptr) + device so the
+    // park re-checks the same reader the blocked read() drains — Linux-like.
+    Input { reader: usize, dev: usize },
+    // Terminal job control (SIGTTIN/SIGTTOU): the thread stopped itself
+    // because it is in a background process group and must sleep until
+    // SIGCONT clears `Process::stopped`. Parked on PIPE_WAIT_QUEUE, which
+    // `wake_parked_for_pid` sweeps on resume. Re-checked on every wake by
+    // `park_until_stopped_cleared`, so a resume that raced the park is not
+    // lost — see that function for why that matters.
+    JobControl,
+    // Timer-backed nanosleep: parks on FUTEX_WAIT_QUEUE; the per-tick sweep
+    // in wake_expired_waiters wakes the thread when now >= deadline.
+    // Unlike Futex, no futex-word re-check — always wake on expiry.
+    // Interruptible by signal: sys_nanosleep checks pending on resume.
+    Sleep { deadline: u64 },
+    // ponytail: DRM syncobj wait. Parked on SYNCOBJ_WAIT_QUEUE; wake on signal.
+    Syncobj { handle: u32, deadline: u64, pid: u64 },
+}
+
+/// Dump every thread's scheduling state: runnable, running, and blocked (with
+/// the reason it is blocked on).
+///
+/// This exists because "the UI is stuck" was measurable but not diagnosable.
+/// `[input-stats]` says a consumer stopped draining; it cannot say whether the
+/// consumer is parked in `Input`, spinning on a spinlock, or blocked on a
+/// pipe/fd/syncobj. Two wrong diagnoses came from inferring that from counters,
+/// so the state has to be observable rather than inferred.
+///
+/// Print outside every lock: clone each queue under its own guard, drop the
+/// guard, then print. Holding SCHEDULER or a wait-queue lock across a debugcon
+/// write is exactly the lock-order inversion this codebase's invariants forbid.
+pub(crate) fn dump_thread_states(reason: &str) {
+    use alloc::string::ToString;
+    fn line(t: &Thread, class: &str, queue: &str) {
+        let (pid, exe) = t
+            .process
+            .try_lock()
+            .map(|p| (p.pid, p.exe_path.clone()))
+            .unwrap_or((0, alloc::string::String::new()));
+        let blk = match &t.pending_block {
+            None => "-".to_string(),
+            Some(crate::tasks::PendingBlock::Input { reader, dev }) => {
+                alloc::format!("Input{{reader={reader:#x},dev={dev}}}")
+            }
+            Some(crate::tasks::PendingBlock::PipeWait) => "PipeWait".to_string(),
+            Some(crate::tasks::PendingBlock::JobControl) => "JobControl".to_string(),
+            Some(crate::tasks::PendingBlock::Keyboard) => "Keyboard".to_string(),
+            Some(crate::tasks::PendingBlock::ChildWait) => "ChildWait".to_string(),
+            Some(crate::tasks::PendingBlock::Sleep { deadline }) => {
+                alloc::format!("Sleep{{deadline={deadline}}}")
+            }
+            Some(crate::tasks::PendingBlock::Futex { .. }) => "Futex".to_string(),
+            Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait".to_string(),
+            Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
+                alloc::format!("Syncobj{{handle={handle}}}")
+            }
+            // No catch-all `Some(_)`: every variant is listed, so a new
+            // `PendingBlock` becomes a *compile error* here rather than
+            // silently printing "other". That is the point of this dump —
+            // it exists because states were undiagnosable, and a block
+            // reason that silently degrades to "other" is the failure mode
+            // it was written to prevent.
+        };
+        crate::dprintln!(
+            "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={}",
+            class,
+            queue,
+            t.id,
+            pid,
+            exe,
+            t.last_syscall_nr,
+            blk
+        );
+    }
+
+    crate::dprintln!("[threads] dump: {}", reason);
+
+    // Runnable.
+    //
+    // try_lock, NOT lock: this runs from the timer tick, i.e. interrupt context
+    // with IF=0. A blocking acquire here would spin with interrupts masked
+    // waiting for a SCHEDULER holder on the *other* CPU, which cannot make
+    // progress because the thing it is waiting for may need this very
+    // interrupt to run. That is a self-inflicted deadlock — and the diagnostic
+    // must never be able to cause the failure it is diagnosing.
+    {
+        let run: Vec<Thread> = {
+            let s = match SCHEDULER.try_lock() {
+                Some(s) => s,
+                _ => {
+                    crate::dprintln!("[threads] dump: skipped (SCHEDULER held elsewhere)");
+                    return;
+                }
+            };
+            s.iter_threads().cloned().collect()
+        };
+        crate::dprintln!("[threads] runnable: {}", run.len());
+        for t in &run {
+            line(t, "RUNNABLE", "sched");
+        }
+    }
+
+    // Running / current per CPU.
+    for cpu in 0..crate::smp::MAX_CPUS {
+        let cur: Option<Thread> = crate::smp::CPUS[cpu]
+            .try_lock()
+            .and_then(|s| s.as_ref()?.current.clone());
+        if let Some(t) = cur {
+            line(&t, "RUNNING", &alloc::format!("cpu{cpu}"));
+        }
+    }
+
+    // Blocked, per queue.
+    macro_rules! dump_q {
+        ($q:expr, $name:expr) => {{
+            let v: Vec<Thread> = $q.lock().iter().cloned().collect();
+            if !v.is_empty() {
+                crate::dprintln!("[threads] blocked in {}: {}", $name, v.len());
+                for t in &v {
+                    line(t, "BLOCKED", $name);
+                }
+            }
+        }};
+    }
+    dump_q!(INPUT_WAIT_QUEUE, "INPUT_WAIT_QUEUE");
+    dump_q!(PIPE_WAIT_QUEUE, "PIPE_WAIT_QUEUE");
+    dump_q!(KEYBOARD_WAIT_QUEUE, "KEYBOARD_WAIT_QUEUE");
+    dump_q!(CHILD_WAIT_QUEUE, "CHILD_WAIT_QUEUE");
+    dump_q!(FUTEX_WAIT_QUEUE, "FUTEX_WAIT_QUEUE");
+    dump_q!(SYNCOBJ_WAIT_QUEUE, "SYNCOBJ_WAIT_QUEUE");
+}
+
+/// Pull a set of threads out of the run queue *and* every wait queue.
+///
+/// Adding a thread to a new wait queue without also covering it here is how a
+/// reaped sibling comes back to life: it stays parked on a queue nobody prunes,
+/// a later `wake_*_waiters` re-enqueues it, and it then runs against a process
+/// that is already gone. `exit_group` had exactly that hole — it cleared
+/// `SCHEDULER` but not the wait queues (see the call in `exit_current_thread`).
+///
+/// Takes one lock at a time, never two: the global order is
+/// `SCHEDULER -> CPUS[k] -> wait-queues -> process.lock()`, and a wait queue is
+/// always released before the next is taken.
+pub(crate) fn purge_threads_from_queues(ids: &alloc::collections::BTreeSet<u64>) {
+    if ids.is_empty() {
+        return;
+    }
+    SCHEDULER.lock().retain(|t| !ids.contains(&t.id));
+    PIPE_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+    INPUT_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+    KEYBOARD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+    CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+    FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+    SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+}
+
+pub(crate) fn wake_pipe_waiters() {
+    let mut sched = SCHEDULER.lock();
+    // Advance the sequence *before* draining the queue. A waiter that has
+    // checked its buffer but has not yet parked will see the change in the
+    // park branch and re-check instead of sleeping through this wake. Wakers
+    // and the park branch both hold SCHEDULER, so this compare is exact.
+    let seq = PIPE_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut wq = PIPE_WAIT_QUEUE.lock();
+    while let Some(mut t) = wq.pop_front() {
+        t.pending_block = None;
+        t.pipe_seq_baseline = seq;
+        sched.enqueue_with_boost(t, 4);
+    }
+}
+
+pub(crate) fn wake_input_waiters() {
+    let mut sched = SCHEDULER.lock();
+    let mut wq = INPUT_WAIT_QUEUE.lock();
+    while let Some(mut t) = wq.pop_front() {
+        t.pending_block = None;
+        sched.enqueue_with_boost(t, 4);
+    }
+}
+
+pub(crate) fn wake_keyboard_waiters() {
+    let mut sched = SCHEDULER.lock();
+    let mut wq = KEYBOARD_WAIT_QUEUE.lock();
+    while let Some(mut t) = wq.pop_front() {
+        t.pending_block = None;
+        sched.enqueue_with_boost(t, 4);
+    }
+}
+
+pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64) -> usize {
+    let mut sched = SCHEDULER.lock();
+    let mut woken = 0;
+
+    // Check CPUS slots first: if a thread on another CPU is currently in
+    // block_current_thread(PendingBlock::Futex) executing `sti; int 0x81`
+    // before timer_tick parks it, clearing pending_block prevents it from
+    // being parked into FUTEX_WAIT_QUEUE and missing this wakeup.
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        if woken >= max_wake {
+            break;
+        }
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
+                    if a == uaddr && (pid == caller_pid || caller_pid == 0) {
+                        t.pending_block = None;
+                        woken += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut wq = FUTEX_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    while let Some(mut t) = wq.pop_front() {
+        if woken < max_wake
+            && matches!(t.pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && (pid == caller_pid || caller_pid == 0))
+        {
+            let mut t = t;
+            t.pending_block = None;
+            sched.enqueue_with_boost(t, 4);
+            woken += 1;
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
+    woken
+}
+
+/// Wake all threads blocked on a specific syncobj handle.
+/// Lock order: SCHEDULER -> SYNCOBJ_WAIT_QUEUE (matches the park path).
+pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
+    let mut sched = SCHEDULER.lock();
+    let mut woken = 0;
+
+    // Check CPUS slots first: threads currently in block_current_thread(Syncobj)
+    // before timer_tick parks them. The thread is still running on that CPU,
+    // so clearing pending_block is enough (no enqueue — it was never parked).
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = t.pending_block {
+                    if h == handle && (p == pid || pid == 0) {
+                        t.pending_block = None;
+                        woken += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    while let Some(mut t) = wq.pop_front() {
+        if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = t.pending_block {
+            if h == handle && (p == pid || pid == 0) {
+                let mut t = t;
+                t.pending_block = None;
+                sched.enqueue_with_boost(t, 4);
+                woken += 1;
+            } else {
+                kept.push_back(t);
+            }
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
+    woken
+}
+
+pub(crate) fn requeue_futex_waiters(
+    uaddr1: u64,
+    max_wake: usize,
+    uaddr2: u64,
+    max_requeue: usize,
+    caller_pid: u64,
+) -> (usize, usize) {
+    let mut sched = SCHEDULER.lock();
+    let mut woken = 0;
+    let mut requeued = 0;
+
+    // Check CPUS slots first: threads currently in block_current_thread
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        if woken >= max_wake && requeued >= max_requeue {
+            break;
+        }
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
+                    if a == uaddr1 && (pid == caller_pid || caller_pid == 0) {
+                        if woken < max_wake {
+                            t.pending_block = None;
+                            woken += 1;
+                        } else if requeued < max_requeue {
+                            // Clear pending_block so it returns to userspace and locks uaddr2 directly
+                            t.pending_block = None;
+                            requeued += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut wq = FUTEX_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    while let Some(mut t) = wq.pop_front() {
+        let is_match = match t.pending_block {
+            Some(PendingBlock::Futex { uaddr, pid, .. }) => uaddr == uaddr1 && (pid == caller_pid || caller_pid == 0),
+            _ => false,
+        };
+        if is_match {
+            if woken < max_wake {
+                t.pending_block = None;
+                sched.enqueue_with_boost(t, 4);
+                woken += 1;
+            } else if requeued < max_requeue {
+                if let Some(PendingBlock::Futex { ref mut uaddr, .. }) = t.pending_block {
+                    *uaddr = uaddr2;
+                }
+                requeued += 1;
+                kept.push_back(t);
+            } else {
+                kept.push_back(t);
+            }
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
+    (woken, requeued)
+}
+
+/// Wake any threads sleeping (PendingBlock::Sleep) that belong to `pid`.
+/// Called by sys_kill so that nanosleep is signal-interruptible: the thread
+/// wakes, sys_nanosleep re-checks pending signals, and returns EINTR.
+/// Lock order: SCHEDULER -> FUTEX_WAIT_QUEUE (same as wake_futex_waiters).
+pub(crate) fn wake_sleep_waiters_for_pid(pid: u64) {
+    let mut sched = SCHEDULER.lock();
+    let mut wq = FUTEX_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    while let Some(mut t) = wq.pop_front() {
+        let is_sleep = matches!(t.pending_block, Some(PendingBlock::Sleep { .. }));
+        if is_sleep {
+            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
+            match t_pid {
+                t_pid if t_pid == pid => {
+                    t.pending_block = None;
+                    sched.enqueue_with_boost(t, 4);
+                }
+                 _ => {
+                    kept.push_back(t);
+                }
+                _ => {
+                    // process.lock() contended — keep in queue for later
+                    kept.push_back(t);
+                }
+            }
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
+}
+
+/// Wake timed waiters whose deadline passed: futex waits (ETIMEDOUT) and
+/// epoll waits (re-scan on resume) parked with a tick deadline.
+/// Scans FUTEX_WAIT_QUEUE (Futex) and PIPE_WAIT_QUEUE (EpollWait only —
+/// plain PipeWait has no deadline and is skipped).
+/// Same lock order as the wake helpers: SCHEDULER -> wait-queue.
+/// Called once per timer tick (CPU0) with no locks held.
+/// Established: time.rs timer_rust_handler (lock-free tick context).
+pub(crate) fn wake_expired_waiters(now: u64) -> usize {
+    // ponytail: fast path — most ticks nothing expires. Peek under the
+    // wait-queue lock alone; take SCHEDULER + rebuild only when something
+    // actually expired. Same expiries, same tick (rescan is full).
+    fn futex_expired(t: &Thread, now: u64) -> bool {
+        matches!(t.pending_block,
+            Some(PendingBlock::Futex { deadline, .. }) if deadline <= now)
+            || matches!(t.pending_block,
+            Some(PendingBlock::Sleep { deadline }) if deadline <= now)
+    }
+    fn epoll_expired(t: &Thread, now: u64) -> bool {
+        matches!(t.pending_block, Some(PendingBlock::EpollWait { deadline }) if deadline <= now)
+    }
+    fn syncobj_expired(t: &Thread, now: u64) -> bool {
+        matches!(t.pending_block, Some(PendingBlock::Syncobj { deadline, .. }) if deadline <= now)
+    }
+    let mut woken = 0;
+    // Futex + Sleep deadlines (both live on FUTEX_WAIT_QUEUE).
+    let need_futex = { FUTEX_WAIT_QUEUE.lock().iter().any(|t| futex_expired(t, now)) };
+    if need_futex {
+        let mut sched = SCHEDULER.lock();
+        let mut wq = FUTEX_WAIT_QUEUE.lock();
+        let mut kept = VecDeque::with_capacity(wq.len());
+        while let Some(mut t) = wq.pop_front() {
+            if futex_expired(&t, now) {
+                let mut t = t;
+                t.pending_block = None;
+                sched.enqueue_with_boost(t, 4);
+                woken += 1;
+            } else {
+                kept.push_back(t);
+            }
+        }
+        *wq = kept;
+    }
+    // Syncobj deadlines.
+    let need_syncobj = { SYNCOBJ_WAIT_QUEUE.lock().iter().any(|t| syncobj_expired(t, now)) };
+    if need_syncobj {
+        let mut sched = SCHEDULER.lock();
+        let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
+        let mut kept = VecDeque::with_capacity(wq.len());
+        while let Some(mut t) = wq.pop_front() {
+            if syncobj_expired(&t, now) {
+                let mut t = t;
+                t.pending_block = None;
+                sched.enqueue_with_boost(t, 4);
+                woken += 1;
+            } else {
+                kept.push_back(t);
+            }
+        }
+        *wq = kept;
+    }
+    // Epoll deadlines (same queue as pipes for broad fd-activity wakes).
+    let need_epoll = { PIPE_WAIT_QUEUE.lock().iter().any(|t| epoll_expired(t, now)) };
+    if need_epoll {
+        let mut sched = SCHEDULER.lock();
+        let mut wq = PIPE_WAIT_QUEUE.lock();
+        let mut kept = VecDeque::with_capacity(wq.len());
+        while let Some(mut t) = wq.pop_front() {
+            if epoll_expired(&t, now) {
+                let mut t = t;
+                t.pending_block = None;
+                sched.enqueue_with_boost(t, 4);
+                woken += 1;
+            } else {
+                kept.push_back(t);
+            }
+        }
+        *wq = kept;
+    }
+    woken
+}
+
+/// Park until the process is no longer stopped, or `pred` says it may proceed.
+///
+/// This closes the stop/resume race that a plain park loses. The sequence for
+/// terminal job control is: the process marks itself stopped, then parks. A
+/// `SIGCONT` arriving in between runs its wait-queue sweep *before* this
+/// thread is in any queue, finds nothing, and the thread then parks forever --
+/// stopped, asleep, and never woken. That is a hang, not a stop.
+///
+/// Here the thread parks and, on every wake, re-tests the stop flag rather
+/// than assuming the wake was the resume. If it wakes and is still stopped it
+/// simply parks again, so a SIGCONT that raced the park is caught on the next
+/// dispatch. The pending-stop invariant (`Process::stopped`) is therefore the
+/// synchronisation point, not queue membership.
+///
+/// `pred` is called with the process locked *not* held — it may take other
+/// locks.
+pub(crate) fn park_until_stopped_cleared<F: FnMut() -> bool>(mut pred: F) {
+    // Publish the park reason on this thread *before* the first condition
+    // test.
+    //
+    // `pred` is what marks the process stopped, and the stop is what a
+    // `SIGCONT`/`tcsetpgrp` acts on. If the reason were set inside
+    // `block_current_thread` (after `pred` ran), a resume landing in that
+    // window would sweep the wait queues, find this thread in none of them,
+    // and return — leaving it to park afterwards with nobody left to wake it.
+    // Setting it first makes the thread findable by every wake that follows.
+    set_current_pending_block(Some(PendingBlock::JobControl));
+    loop {
+        if pred() {
+            set_current_pending_block(None);
+            return;
+        }
+        block_current_thread(PendingBlock::JobControl);
+        // Wake and immediately re-test: `block_current_thread` returns for any
+        // reason (a broad wake, a spurious tick), not only for our resume.
+        if pred() {
+            set_current_pending_block(None);
+            return;
+        }
+    }
+}
+
+/// Write `pending_block` on the thread this CPU is running, bypassing
+/// `current_thread()` (which would re-lock `CPUS[k]`, invariant 5).
+pub(crate) fn set_current_pending_block(pb: Option<PendingBlock>) {
+    let cpu_id = crate::smp::current_cpu_id();
+    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
+        t.pending_block = pb;
+    }
+}
+
+/// Wake every blocked thread belonging to `pid`, from every wait queue.
+///
+/// Used by `sys_kill`: a signal cannot be delivered to a thread that is
+/// asleep in a blocking syscall, because delivery happens on the next return
+/// to user mode (invariant 8) and a parked read never gets there. Without this
+/// a fatal signal to a process blocked in `read(2)` never takes effect and the
+/// parent waits in `waitpid` indefinitely.
+///
+/// The thread is re-parked by its own syscall loop if it turns out to have
+/// been woken spuriously, so this is safe for non-fatal signals too.
+///
+/// Lock order: SCHEDULER -> wait-queue, the established order (invariant 1).
+pub(crate) fn wake_blocked_for_pid(pid: u64) {
+    let mut sched = SCHEDULER.lock();
+
+    let mut sweep = |wq: &'static SpinLock<VecDeque<Thread>>| {
+        let mut q = wq.lock();
+        let mut kept = VecDeque::with_capacity(q.len());
+        while let Some(mut t) = q.pop_front() {
+            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
+            match t_pid {
+                t_pid if t_pid == pid => {
+                    t.pending_block = None;
+                    sched.enqueue_with_boost(t, 4);
+                }
+                 _ => {
+                    kept.push_back(t);
+                }
+                _ => {
+                    // process.lock() contended — keep in queue for later
+                    kept.push_back(t);
+                }
+            }
+        }
+        *q = kept;
+    };
+
+    sweep(&CHILD_WAIT_QUEUE);
+    sweep(&PIPE_WAIT_QUEUE);
+    sweep(&FUTEX_WAIT_QUEUE);
+    sweep(&INPUT_WAIT_QUEUE);
+    sweep(&KEYBOARD_WAIT_QUEUE);
+    sweep(&SYNCOBJ_WAIT_QUEUE);
+}
+
+/// Wake every thread parked in [`PendingBlock::JobControl`].
+///
+/// These are threads that stopped themselves on terminal job control and are
+/// asleep waiting to be foregrounded. Either half of the handshake can make
+/// that happen — `SIGCONT` (which clears the stop flag) or `tcsetpgrp` (which
+/// moves the group into the foreground) — so both call this.
+///
+/// Takes SCHEDULER then PIPE_WAIT_QUEUE, the established order (invariant 1).
+/// The parked thread re-tests its condition on wake, so a spurious wake is
+/// harmless.
+pub(crate) fn wake_jobcontrol_waiters() {
+    {
+        let mut sched = SCHEDULER.lock();
+        let mut q = PIPE_WAIT_QUEUE.lock();
+        let mut kept = VecDeque::with_capacity(q.len());
+        while let Some(t) = q.pop_front() {
+            if t.pending_block == Some(PendingBlock::JobControl) {
+                let mut t = t;
+                t.pending_block = None;
+                sched.enqueue_with_boost(t, 4);
+            } else {
+                kept.push_back(t);
+            }
+        }
+        *q = kept;
+    }
+
+    }
+
+pub(crate) fn block_current_thread(target: PendingBlock) {
+    let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
+    if is_zombie {
+        exit_current_thread(0);
+    }
+    // Check for pending signals before parking. A child may have exited
+    // between sys_wait4's pending check and this call, setting SIGCHLD on
+    // the parent. If we park now, the wake from exit_current_thread is lost
+    // (it already swept CHILD_WAIT_QUEUE when it was empty) and the parent
+    // sleeps forever. Checking here catches the race: if a signal is pending,
+    // don't block—let it be delivered on return to user mode.
+    {
+        let t = current_thread().expect("block_current_thread: no current thread");
+        let p = t.process.lock();
+        if p.pending & (1u64 << 16) != 0 {
+            return;
+        }
+    }
+    // Store the blocking reason on the thread itself, not in a global, so
+    // that only the CPU currently running this thread can ever see it.
+    let cpu_id = crate::smp::current_cpu_id();
+    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
+        t.pending_block = Some(target);
+    }
+    unsafe {
+        // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).
+        // Without sti, keyboard interrupts can never fire and STDIN stays empty forever.
+        // sti takes effect after the next instruction, so int 0x81 runs with IF=1 in saved RFLAGS.
+        // After iretq, IF=1 and keyboard interrupts can fire between timer ticks.
+        core::arch::asm!("sti", "int 0x81");
+    }
+    // When we resume here, we've been woken up and rescheduled.
+    let cpu_id = crate::smp::current_cpu_id();
+    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
+        t.pending_block = None;
+    }
+    let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
+    if is_zombie {
+        exit_current_thread(0);
+    }
+}

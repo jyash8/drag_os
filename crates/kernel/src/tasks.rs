@@ -30,6 +30,11 @@ use crate::{
 
 use crate::smp::CPUS;
 
+mod wait;
+pub use wait::*;
+mod signal;
+pub use signal::*;
+
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_tid() -> u64 {
@@ -236,7 +241,15 @@ pub struct Process {
     pub heap_brk: VirtAddr,
     pub mmap_base: VirtAddr,
     pub vmas: VmaList,
+    /// System V shared-memory segments currently attached (shmid values),
+    /// tracked so `nattch` is decremented when the process exits without
+    /// calling `shmdt`.
+    pub shm_attachments: Vec<i32>,
     pub fd_table: Vec<Option<Arc<SpinLock<OpenFile>>>>,
+    /// Per-fd close-on-exec flag, parallel to `fd_table` (index == fd).
+    /// `dup()`/`fork()`/execve preserve it; `dup2`/`dup3` may set it. Kept in
+    /// sync with `fd_table` at every push/resize site.
+    pub fd_cloexec: Vec<bool>,
     pub stdin_nonblock: bool,
     pub status: ProcessStatus,
     /// Atomic flag for quick stopped check without locking (avoids deadlock with scheduler).
@@ -384,6 +397,7 @@ impl Process {
             heap_brk: VirtAddr(0),
             mmap_base: VirtAddr(0x0000_7000_0000_0000),
             fd_table: alloc::vec![Some(tty_arc.clone()), Some(tty_arc.clone()), Some(tty_arc)], // 0: stdin, 1: stdout, 2: stderr
+            fd_cloexec: alloc::vec![false, false, false],
             stdin_nonblock: false,
             status: ProcessStatus::Running,
             stop_signal: 0,
@@ -411,6 +425,7 @@ impl Process {
             egid: 0,
             sgid: 0,
             vmas: VmaList::default(),
+            shm_attachments: Vec::new(),
             pgid: pid,
             sid: pid,
             ctty_vt: 0,
@@ -443,6 +458,7 @@ impl Process {
             heap_brk: self.heap_brk,
             mmap_base: self.mmap_base,
             fd_table: new_fd_table,
+            fd_cloexec: self.fd_cloexec.clone(),
             stdin_nonblock: self.stdin_nonblock,
             status: ProcessStatus::Running,
             stop_signal: 0,
@@ -470,6 +486,7 @@ impl Process {
             egid: self.egid,
             sgid: self.sgid,
             vmas: self.vmas.clone(),
+            shm_attachments: Vec::new(),
             // A forked child starts in its parent's process group and session,
             // with no controlling terminal of its own. That is the POSIX rule
             // and it is what makes a shell's `fork(); setpgid();` the only way
@@ -500,6 +517,13 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // Detach any shared-memory segments still attached, decrementing their
+        // attach count. A segment marked IPC_RMID with zero attaches frees its
+        // frames here. The frames themselves are not freed by destroy_address_space
+        // (they carry PageTableFlags::SHARED), so the segment owns their lifetime.
+        for &shmid in &self.shm_attachments {
+            crate::ipc::sysv::shm_dec_nattch(shmid);
+        }
         if self.cr3.0 != 0 {
             crate::memory::space::destroy_address_space(self.cr3);
         }
@@ -727,663 +751,6 @@ pub fn fault_process() -> Option<Arc<SpinLock<Process>>> {
         }
     }
 }
-pub static THREADS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static CHILD_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("CHILD_WAIT_QUEUE", VecDeque::new());
-pub static KEYBOARD_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("KEYBOARD_WAIT_QUEUE", VecDeque::new());
-pub static INPUT_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("INPUT_WAIT_QUEUE", VecDeque::new());
-pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("PIPE_WAIT_QUEUE", VecDeque::new());
-pub static FUTEX_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("FUTEX_WAIT_QUEUE", VecDeque::new());
-pub static SYNCOBJ_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("SYNCOBJ_WAIT_QUEUE", VecDeque::new());
-
-/// Monotonic count of pipe/pty/socket broadcast wakeups.
-///
-/// A `PipeWait` waiter records this at the point it last checked its buffer and
-/// re-checks it in the park branch. If it advanced, a producer pushed *after*
-/// the empty-check but before the park — the wake found `PIPE_WAIT_QUEUE`
-/// empty and would otherwise be lost. Comparing a sequence avoids having the
-/// generic park branch know which subsystem (pty, pipe, socket, eventfd) owns
-/// the buffer. Bumped only under `SCHEDULER`, in `wake_pipe_waiters`.
-pub static PIPE_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-static NEXT_PID: AtomicU64 = AtomicU64::new(1);
-pub fn next_pid() -> u64 {
-    NEXT_PID.fetch_add(1, Ordering::Relaxed)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingBlock {
-    Keyboard,
-    ChildWait,
-    PipeWait,
-    Futex { uaddr: u64, expected: u32, deadline: u64, pid: u64 },
-    // ponytail: epoll_wait park. Lives on PIPE_WAIT_QUEUE (broad fd-activity
-    // wakes hit it there); the tick sweep expires deadline!=MAX. No park-time
-    // re-check (unlike Futex): re-scanning epoll sets under SCHEDULER would
-    // invert lock order, so a wake landing in the scan->park window is lost
-    // and delivery waits for the next broad wake or the deadline — bounded
-    // (calloop always passes finite timeouts) and the same shape as PipeWait.
-    EpollWait { deadline: u64 },
-    // ponytail: per-open evdev stream key (OpenFile Arc ptr) + device so the
-    // park re-checks the same reader the blocked read() drains — Linux-like.
-    Input { reader: usize, dev: usize },
-    // Terminal job control (SIGTTIN/SIGTTOU): the thread stopped itself
-    // because it is in a background process group and must sleep until
-    // SIGCONT clears `Process::stopped`. Parked on PIPE_WAIT_QUEUE, which
-    // `wake_parked_for_pid` sweeps on resume. Re-checked on every wake by
-    // `park_until_stopped_cleared`, so a resume that raced the park is not
-    // lost — see that function for why that matters.
-    JobControl,
-    // Timer-backed nanosleep: parks on FUTEX_WAIT_QUEUE; the per-tick sweep
-    // in wake_expired_waiters wakes the thread when now >= deadline.
-    // Unlike Futex, no futex-word re-check — always wake on expiry.
-    // Interruptible by signal: sys_nanosleep checks pending on resume.
-    Sleep { deadline: u64 },
-    // ponytail: DRM syncobj wait. Parked on SYNCOBJ_WAIT_QUEUE; wake on signal.
-    Syncobj { handle: u32, deadline: u64, pid: u64 },
-}
-
-/// Dump every thread's scheduling state: runnable, running, and blocked (with
-/// the reason it is blocked on).
-///
-/// This exists because "the UI is stuck" was measurable but not diagnosable.
-/// `[input-stats]` says a consumer stopped draining; it cannot say whether the
-/// consumer is parked in `Input`, spinning on a spinlock, or blocked on a
-/// pipe/fd/syncobj. Two wrong diagnoses came from inferring that from counters,
-/// so the state has to be observable rather than inferred.
-///
-/// Print outside every lock: clone each queue under its own guard, drop the
-/// guard, then print. Holding SCHEDULER or a wait-queue lock across a debugcon
-/// write is exactly the lock-order inversion this codebase's invariants forbid.
-pub fn dump_thread_states(reason: &str) {
-    use alloc::string::ToString;
-    fn line(t: &Thread, class: &str, queue: &str) {
-        let pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
-        let blk = match &t.pending_block {
-            None => "-".to_string(),
-            Some(crate::tasks::PendingBlock::Input { reader, dev }) => {
-                alloc::format!("Input{{reader={reader:#x},dev={dev}}}")
-            }
-            Some(crate::tasks::PendingBlock::PipeWait) => "PipeWait".to_string(),
-            Some(crate::tasks::PendingBlock::JobControl) => "JobControl".to_string(),
-            Some(crate::tasks::PendingBlock::Keyboard) => "Keyboard".to_string(),
-            Some(crate::tasks::PendingBlock::ChildWait) => "ChildWait".to_string(),
-            Some(crate::tasks::PendingBlock::Sleep { deadline }) => {
-                alloc::format!("Sleep{{deadline={deadline}}}")
-            }
-            Some(crate::tasks::PendingBlock::Futex { .. }) => "Futex".to_string(),
-            Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait".to_string(),
-            Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
-                alloc::format!("Syncobj{{handle={handle}}}")
-            }
-            // No catch-all `Some(_)`: every variant is listed, so a new
-            // `PendingBlock` becomes a *compile error* here rather than
-            // silently printing "other". That is the point of this dump —
-            // it exists because states were undiagnosable, and a block
-            // reason that silently degrades to "other" is the failure mode
-            // it was written to prevent.
-        };
-        crate::dprintln!(
-            "  [{:<8}] {:<14} tid={} pid={} last_syscall={} block={}",
-            class,
-            queue,
-            t.id,
-            pid,
-            t.last_syscall_nr,
-            blk
-        );
-    }
-
-    crate::dprintln!("[threads] dump: {}", reason);
-
-    // Runnable.
-    //
-    // try_lock, NOT lock: this runs from the timer tick, i.e. interrupt context
-    // with IF=0. A blocking acquire here would spin with interrupts masked
-    // waiting for a SCHEDULER holder on the *other* CPU, which cannot make
-    // progress because the thing it is waiting for may need this very
-    // interrupt to run. That is a self-inflicted deadlock — and the diagnostic
-    // must never be able to cause the failure it is diagnosing.
-    {
-        let run: Vec<Thread> = {
-            let s = match SCHEDULER.try_lock() {
-                Some(s) => s,
-                _ => {
-                    crate::dprintln!("[threads] dump: skipped (SCHEDULER held elsewhere)");
-                    return;
-                }
-            };
-            s.iter_threads().cloned().collect()
-        };
-        crate::dprintln!("[threads] runnable: {}", run.len());
-        for t in &run {
-            line(t, "RUNNABLE", "sched");
-        }
-    }
-
-    // Running / current per CPU.
-    for cpu in 0..crate::smp::MAX_CPUS {
-        let cur: Option<Thread> = crate::smp::CPUS[cpu]
-            .try_lock()
-            .and_then(|s| s.as_ref()?.current.clone());
-        if let Some(t) = cur {
-            line(&t, "RUNNING", &alloc::format!("cpu{cpu}"));
-        }
-    }
-
-    // Blocked, per queue.
-    macro_rules! dump_q {
-        ($q:expr, $name:expr) => {{
-            let v: Vec<Thread> = $q.lock().iter().cloned().collect();
-            if !v.is_empty() {
-                crate::dprintln!("[threads] blocked in {}: {}", $name, v.len());
-                for t in &v {
-                    line(t, "BLOCKED", $name);
-                }
-            }
-        }};
-    }
-    dump_q!(INPUT_WAIT_QUEUE, "INPUT_WAIT_QUEUE");
-    dump_q!(PIPE_WAIT_QUEUE, "PIPE_WAIT_QUEUE");
-    dump_q!(KEYBOARD_WAIT_QUEUE, "KEYBOARD_WAIT_QUEUE");
-    dump_q!(CHILD_WAIT_QUEUE, "CHILD_WAIT_QUEUE");
-    dump_q!(FUTEX_WAIT_QUEUE, "FUTEX_WAIT_QUEUE");
-    dump_q!(SYNCOBJ_WAIT_QUEUE, "SYNCOBJ_WAIT_QUEUE");
-}
-
-/// Pull a set of threads out of the run queue *and* every wait queue.
-///
-/// Adding a thread to a new wait queue without also covering it here is how a
-/// reaped sibling comes back to life: it stays parked on a queue nobody prunes,
-/// a later `wake_*_waiters` re-enqueues it, and it then runs against a process
-/// that is already gone. `exit_group` had exactly that hole — it cleared
-/// `SCHEDULER` but not the wait queues (see the call in `exit_current_thread`).
-///
-/// Takes one lock at a time, never two: the global order is
-/// `SCHEDULER -> CPUS[k] -> wait-queues -> process.lock()`, and a wait queue is
-/// always released before the next is taken.
-pub fn purge_threads_from_queues(ids: &alloc::collections::BTreeSet<u64>) {
-    if ids.is_empty() {
-        return;
-    }
-    SCHEDULER.lock().retain(|t| !ids.contains(&t.id));
-    PIPE_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    INPUT_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    KEYBOARD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-}
-
-pub fn wake_pipe_waiters() {
-    let mut sched = SCHEDULER.lock();
-    // Advance the sequence *before* draining the queue. A waiter that has
-    // checked its buffer but has not yet parked will see the change in the
-    // park branch and re-check instead of sleeping through this wake. Wakers
-    // and the park branch both hold SCHEDULER, so this compare is exact.
-    let seq = PIPE_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut wq = PIPE_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        t.pipe_seq_baseline = seq;
-        sched.enqueue_with_boost(t, 4);
-    }
-}
-
-pub fn wake_input_waiters() {
-    let mut sched = SCHEDULER.lock();
-    let mut wq = INPUT_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        sched.enqueue_with_boost(t, 4);
-    }
-}
-
-pub fn wake_keyboard_waiters() {
-    let mut sched = SCHEDULER.lock();
-    let mut wq = KEYBOARD_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        sched.enqueue_with_boost(t, 4);
-    }
-}
-
-pub fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64) -> usize {
-    let mut sched = SCHEDULER.lock();
-    let mut woken = 0;
-
-    // Check CPUS slots first: if a thread on another CPU is currently in
-    // block_current_thread(PendingBlock::Futex) executing `sti; int 0x81`
-    // before timer_tick parks it, clearing pending_block prevents it from
-    // being parked into FUTEX_WAIT_QUEUE and missing this wakeup.
-    for cpu_id in 0..crate::smp::MAX_CPUS {
-        if woken >= max_wake {
-            break;
-        }
-        let mut cpu = crate::smp::CPUS[cpu_id].lock();
-        if let Some(cpu_data) = cpu.as_mut() {
-            if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
-                    if a == uaddr && (pid == caller_pid || caller_pid == 0) {
-                        t.pending_block = None;
-                        woken += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut wq = FUTEX_WAIT_QUEUE.lock();
-    let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        if woken < max_wake
-            && matches!(t.pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && (pid == caller_pid || caller_pid == 0))
-        {
-            let mut t = t;
-            t.pending_block = None;
-            sched.enqueue_with_boost(t, 4);
-            woken += 1;
-        } else {
-            kept.push_back(t);
-        }
-    }
-    *wq = kept;
-    woken
-}
-
-/// Wake all threads blocked on a specific syncobj handle.
-/// Lock order: SCHEDULER -> SYNCOBJ_WAIT_QUEUE (matches the park path).
-pub fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
-    let mut sched = SCHEDULER.lock();
-    let mut woken = 0;
-
-    // Check CPUS slots first: threads currently in block_current_thread(Syncobj)
-    // before timer_tick parks them. The thread is still running on that CPU,
-    // so clearing pending_block is enough (no enqueue — it was never parked).
-    for cpu_id in 0..crate::smp::MAX_CPUS {
-        let mut cpu = crate::smp::CPUS[cpu_id].lock();
-        if let Some(cpu_data) = cpu.as_mut() {
-            if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = t.pending_block {
-                    if h == handle && (p == pid || pid == 0) {
-                        t.pending_block = None;
-                        woken += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
-    let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = t.pending_block {
-            if h == handle && (p == pid || pid == 0) {
-                let mut t = t;
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-                woken += 1;
-            } else {
-                kept.push_back(t);
-            }
-        } else {
-            kept.push_back(t);
-        }
-    }
-    *wq = kept;
-    woken
-}
-
-pub fn requeue_futex_waiters(
-    uaddr1: u64,
-    max_wake: usize,
-    uaddr2: u64,
-    max_requeue: usize,
-    caller_pid: u64,
-) -> (usize, usize) {
-    let mut sched = SCHEDULER.lock();
-    let mut woken = 0;
-    let mut requeued = 0;
-
-    // Check CPUS slots first: threads currently in block_current_thread
-    for cpu_id in 0..crate::smp::MAX_CPUS {
-        if woken >= max_wake && requeued >= max_requeue {
-            break;
-        }
-        let mut cpu = crate::smp::CPUS[cpu_id].lock();
-        if let Some(cpu_data) = cpu.as_mut() {
-            if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
-                    if a == uaddr1 && (pid == caller_pid || caller_pid == 0) {
-                        if woken < max_wake {
-                            t.pending_block = None;
-                            woken += 1;
-                        } else if requeued < max_requeue {
-                            // Clear pending_block so it returns to userspace and locks uaddr2 directly
-                            t.pending_block = None;
-                            requeued += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut wq = FUTEX_WAIT_QUEUE.lock();
-    let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        let is_match = match t.pending_block {
-            Some(PendingBlock::Futex { uaddr, pid, .. }) => uaddr == uaddr1 && (pid == caller_pid || caller_pid == 0),
-            _ => false,
-        };
-        if is_match {
-            if woken < max_wake {
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-                woken += 1;
-            } else if requeued < max_requeue {
-                if let Some(PendingBlock::Futex { ref mut uaddr, .. }) = t.pending_block {
-                    *uaddr = uaddr2;
-                }
-                requeued += 1;
-                kept.push_back(t);
-            } else {
-                kept.push_back(t);
-            }
-        } else {
-            kept.push_back(t);
-        }
-    }
-    *wq = kept;
-    (woken, requeued)
-}
-
-/// Wake any threads sleeping (PendingBlock::Sleep) that belong to `pid`.
-/// Called by sys_kill so that nanosleep is signal-interruptible: the thread
-/// wakes, sys_nanosleep re-checks pending signals, and returns EINTR.
-/// Lock order: SCHEDULER -> FUTEX_WAIT_QUEUE (same as wake_futex_waiters).
-pub fn wake_sleep_waiters_for_pid(pid: u64) {
-    let mut sched = SCHEDULER.lock();
-    let mut wq = FUTEX_WAIT_QUEUE.lock();
-    let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        let is_sleep = matches!(t.pending_block, Some(PendingBlock::Sleep { .. }));
-        if is_sleep {
-            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
-            match t_pid {
-                t_pid if t_pid == pid => {
-                    t.pending_block = None;
-                    sched.enqueue_with_boost(t, 4);
-                }
-                 _ => {
-                    kept.push_back(t);
-                }
-                _ => {
-                    // process.lock() contended — keep in queue for later
-                    kept.push_back(t);
-                }
-            }
-        } else {
-            kept.push_back(t);
-        }
-    }
-    *wq = kept;
-}
-
-/// Wake timed waiters whose deadline passed: futex waits (ETIMEDOUT) and
-/// epoll waits (re-scan on resume) parked with a tick deadline.
-/// Scans FUTEX_WAIT_QUEUE (Futex) and PIPE_WAIT_QUEUE (EpollWait only —
-/// plain PipeWait has no deadline and is skipped).
-/// Same lock order as the wake helpers: SCHEDULER -> wait-queue.
-/// Called once per timer tick (CPU0) with no locks held.
-/// Established: time.rs timer_rust_handler (lock-free tick context).
-pub fn wake_expired_waiters(now: u64) -> usize {
-    // ponytail: fast path — most ticks nothing expires. Peek under the
-    // wait-queue lock alone; take SCHEDULER + rebuild only when something
-    // actually expired. Same expiries, same tick (rescan is full).
-    fn futex_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block,
-            Some(PendingBlock::Futex { deadline, .. }) if deadline <= now)
-            || matches!(t.pending_block,
-            Some(PendingBlock::Sleep { deadline }) if deadline <= now)
-    }
-    fn epoll_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block, Some(PendingBlock::EpollWait { deadline }) if deadline <= now)
-    }
-    fn syncobj_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block, Some(PendingBlock::Syncobj { deadline, .. }) if deadline <= now)
-    }
-    let mut woken = 0;
-    // Futex + Sleep deadlines (both live on FUTEX_WAIT_QUEUE).
-    let need_futex = { FUTEX_WAIT_QUEUE.lock().iter().any(|t| futex_expired(t, now)) };
-    if need_futex {
-        let mut sched = SCHEDULER.lock();
-        let mut wq = FUTEX_WAIT_QUEUE.lock();
-        let mut kept = VecDeque::with_capacity(wq.len());
-        while let Some(mut t) = wq.pop_front() {
-            if futex_expired(&t, now) {
-                let mut t = t;
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-                woken += 1;
-            } else {
-                kept.push_back(t);
-            }
-        }
-        *wq = kept;
-    }
-    // Syncobj deadlines.
-    let need_syncobj = { SYNCOBJ_WAIT_QUEUE.lock().iter().any(|t| syncobj_expired(t, now)) };
-    if need_syncobj {
-        let mut sched = SCHEDULER.lock();
-        let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
-        let mut kept = VecDeque::with_capacity(wq.len());
-        while let Some(mut t) = wq.pop_front() {
-            if syncobj_expired(&t, now) {
-                let mut t = t;
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-                woken += 1;
-            } else {
-                kept.push_back(t);
-            }
-        }
-        *wq = kept;
-    }
-    // Epoll deadlines (same queue as pipes for broad fd-activity wakes).
-    let need_epoll = { PIPE_WAIT_QUEUE.lock().iter().any(|t| epoll_expired(t, now)) };
-    if need_epoll {
-        let mut sched = SCHEDULER.lock();
-        let mut wq = PIPE_WAIT_QUEUE.lock();
-        let mut kept = VecDeque::with_capacity(wq.len());
-        while let Some(mut t) = wq.pop_front() {
-            if epoll_expired(&t, now) {
-                let mut t = t;
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-                woken += 1;
-            } else {
-                kept.push_back(t);
-            }
-        }
-        *wq = kept;
-    }
-    woken
-}
-
-/// Park until the process is no longer stopped, or `pred` says it may proceed.
-///
-/// This closes the stop/resume race that a plain park loses. The sequence for
-/// terminal job control is: the process marks itself stopped, then parks. A
-/// `SIGCONT` arriving in between runs its wait-queue sweep *before* this
-/// thread is in any queue, finds nothing, and the thread then parks forever --
-/// stopped, asleep, and never woken. That is a hang, not a stop.
-///
-/// Here the thread parks and, on every wake, re-tests the stop flag rather
-/// than assuming the wake was the resume. If it wakes and is still stopped it
-/// simply parks again, so a SIGCONT that raced the park is caught on the next
-/// dispatch. The pending-stop invariant (`Process::stopped`) is therefore the
-/// synchronisation point, not queue membership.
-///
-/// `pred` is called with the process locked *not* held — it may take other
-/// locks.
-pub fn park_until_stopped_cleared<F: FnMut() -> bool>(mut pred: F) {
-    // Publish the park reason on this thread *before* the first condition
-    // test.
-    //
-    // `pred` is what marks the process stopped, and the stop is what a
-    // `SIGCONT`/`tcsetpgrp` acts on. If the reason were set inside
-    // `block_current_thread` (after `pred` ran), a resume landing in that
-    // window would sweep the wait queues, find this thread in none of them,
-    // and return — leaving it to park afterwards with nobody left to wake it.
-    // Setting it first makes the thread findable by every wake that follows.
-    set_current_pending_block(Some(PendingBlock::JobControl));
-    loop {
-        if pred() {
-            set_current_pending_block(None);
-            return;
-        }
-        block_current_thread(PendingBlock::JobControl);
-        // Wake and immediately re-test: `block_current_thread` returns for any
-        // reason (a broad wake, a spurious tick), not only for our resume.
-        if pred() {
-            set_current_pending_block(None);
-            return;
-        }
-    }
-}
-
-/// Write `pending_block` on the thread this CPU is running, bypassing
-/// `current_thread()` (which would re-lock `CPUS[k]`, invariant 5).
-pub fn set_current_pending_block(pb: Option<PendingBlock>) {
-    let cpu_id = crate::smp::current_cpu_id();
-    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
-        t.pending_block = pb;
-    }
-}
-
-/// Wake every blocked thread belonging to `pid`, from every wait queue.
-///
-/// Used by `sys_kill`: a signal cannot be delivered to a thread that is
-/// asleep in a blocking syscall, because delivery happens on the next return
-/// to user mode (invariant 8) and a parked read never gets there. Without this
-/// a fatal signal to a process blocked in `read(2)` never takes effect and the
-/// parent waits in `waitpid` indefinitely.
-///
-/// The thread is re-parked by its own syscall loop if it turns out to have
-/// been woken spuriously, so this is safe for non-fatal signals too.
-///
-/// Lock order: SCHEDULER -> wait-queue, the established order (invariant 1).
-pub fn wake_blocked_for_pid(pid: u64) {
-    let mut sched = SCHEDULER.lock();
-
-    let mut sweep = |wq: &'static SpinLock<VecDeque<Thread>>| {
-        let mut q = wq.lock();
-        let mut kept = VecDeque::with_capacity(q.len());
-        while let Some(mut t) = q.pop_front() {
-            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
-            match t_pid {
-                t_pid if t_pid == pid => {
-                    t.pending_block = None;
-                    sched.enqueue_with_boost(t, 4);
-                }
-                 _ => {
-                    kept.push_back(t);
-                }
-                _ => {
-                    // process.lock() contended — keep in queue for later
-                    kept.push_back(t);
-                }
-            }
-        }
-        *q = kept;
-    };
-
-    sweep(&CHILD_WAIT_QUEUE);
-    sweep(&PIPE_WAIT_QUEUE);
-    sweep(&FUTEX_WAIT_QUEUE);
-    sweep(&INPUT_WAIT_QUEUE);
-    sweep(&KEYBOARD_WAIT_QUEUE);
-    sweep(&SYNCOBJ_WAIT_QUEUE);
-}
-
-/// Wake every thread parked in [`PendingBlock::JobControl`].
-///
-/// These are threads that stopped themselves on terminal job control and are
-/// asleep waiting to be foregrounded. Either half of the handshake can make
-/// that happen — `SIGCONT` (which clears the stop flag) or `tcsetpgrp` (which
-/// moves the group into the foreground) — so both call this.
-///
-/// Takes SCHEDULER then PIPE_WAIT_QUEUE, the established order (invariant 1).
-/// The parked thread re-tests its condition on wake, so a spurious wake is
-/// harmless.
-pub fn wake_jobcontrol_waiters() {
-    {
-        let mut sched = SCHEDULER.lock();
-        let mut q = PIPE_WAIT_QUEUE.lock();
-        let mut kept = VecDeque::with_capacity(q.len());
-        while let Some(t) = q.pop_front() {
-            if t.pending_block == Some(PendingBlock::JobControl) {
-                let mut t = t;
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-            } else {
-                kept.push_back(t);
-            }
-        }
-        *q = kept;
-    }
-
-    }
-
-pub fn block_current_thread(target: PendingBlock) {
-    let (pid, tid, exe) = current_thread().map(|t| {
-        let p = t.process.lock();
-        (p.pid, t.id, p.exe_path.clone())
-    }).unwrap_or((0, 0, String::new()));
-    if pid == 11 || pid == 12 || exe.contains("epiphany") {
-        crate::println!("[EPHY-BLOCK] pid={} tid={} exe={} reason={:?}", pid, tid, exe, target);
-    }
-    let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
-    if is_zombie {
-        exit_current_thread(0);
-    }
-    // Check for pending signals before parking. A child may have exited
-    // between sys_wait4's pending check and this call, setting SIGCHLD on
-    // the parent. If we park now, the wake from exit_current_thread is lost
-    // (it already swept CHILD_WAIT_QUEUE when it was empty) and the parent
-    // sleeps forever. Checking here catches the race: if a signal is pending,
-    // don't block—let it be delivered on return to user mode.
-    {
-        let t = current_thread().expect("block_current_thread: no current thread");
-        let p = t.process.lock();
-        if p.pending & (1u64 << 16) != 0 {
-            return;
-        }
-    }
-    // Store the blocking reason on the thread itself, not in a global, so
-    // that only the CPU currently running this thread can ever see it.
-    let cpu_id = crate::smp::current_cpu_id();
-    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
-        t.pending_block = Some(target);
-    }
-    unsafe {
-        // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).
-        // Without sti, keyboard interrupts can never fire and STDIN stays empty forever.
-        // sti takes effect after the next instruction, so int 0x81 runs with IF=1 in saved RFLAGS.
-        // After iretq, IF=1 and keyboard interrupts can fire between timer ticks.
-        core::arch::asm!("sti", "int 0x81");
-    }
-    // When we resume here, we've been woken up and rescheduled.
-    let cpu_id = crate::smp::current_cpu_id();
-    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
-        t.pending_block = None;
-    }
-    let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
-    if is_zombie {
-        exit_current_thread(0);
-    }
-}
-
 pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     let mut p = Process::new(next_pid(), 0, cr3, 10);
     p.uid = uid;
@@ -1487,6 +854,10 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     let ppid;
     let mut old_fds = alloc::vec::Vec::new();
     let child_pid = old_thread.process.lock().pid;
+    let old_thread_id = old_thread.id;
+    if exit_code != 0 {
+        crate::println!("[THREAD-EXIT] pid={} tid={} code={} is_group={}", child_pid, old_thread_id, exit_code, is_group_exit);
+    }
     // Sibling threads that `exit_group` must remove from the run queue. Taken
     // under the process lock and acted on after it is dropped: waking a thread
     // takes SCHEDULER, and holding `process.lock()` across that inverts the
@@ -1620,6 +991,12 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         pp.pending |= 1 << 16;
         // ponytail: queue carries readable siginfo; bitmask is fast check
         pp.sigqueue.push_back(SigInfo { signo: 17, code: SI_USER, pid: child_pid, value: 0 });
+        // ponytail: wake any thread blocked in select()/poll() waiting on this
+        // signal (e.g. dropbear's main loop waiting for child exit via SIGCHLD).
+        // Without this, the parent stays blocked forever and the SSH session
+        // hangs after the command completes.
+        drop(pp);
+        crate::tasks::wake_pipe_waiters();
     }
 
     // ── DRM display restoration on last-thread exit ──────────────────────────
@@ -1865,288 +1242,6 @@ pub fn fxrstor_scratch() {
     });
 }
 
-pub enum Delivery {
-    None,
-    Handled,
-    Die(i32),
-    Stopped,
-}
-
-/// The `Err` code `resume_with_signals` returns for [`Delivery::Stopped`].
-///
-/// Named rather than a bare `-1` because the scheduler matches on it, and
-/// `-1` is indistinguishable from a real exit code at the call site: a
-/// silently mismatched constant would kill the process with status 255
-/// instead of stopping it.
-///
-/// Negative so it can never collide with a `Die(128 + sig)` code, which is
-/// always positive.
-pub const STOPPED: i32 = -1;
-
-/// Stop the calling process on behalf of terminal job control (SIGTTIN /
-/// SIGTTOU), applying the stop *immediately* rather than queueing a signal for
-/// later delivery.
-///
-/// Why not just queue the signal: a thread that discovers it is in the
-/// background is inside a syscall, so its saved frame is a *kernel* frame
-/// (`cs == 0x8`), and `can_deliver` refuses to deliver to those (invariant 8).
-/// The signal would sit pending forever. Returning `EINTR` instead is also
-/// wrong — the caller sees a failed read and exits, which is not a stop.
-///
-/// Linux keeps the task asleep and stopped in the same `read`. This does the
-/// equivalent: mark the process stopped (so `pick_next` skips it) and let the
-/// caller park. `sys_kill(SIGCONT)` clears the flag and calls
-/// [`wake_parked_for_pid`], which is what lets the read continue.
-///
-/// Returns false when there is no current thread to stop.
-pub fn stop_self_for_tty_io(sig: i32) -> bool {
-    // Capture ppid before dropping the process lock. We must not hold
-    // process.lock() while taking SCHEDULER (wake_parked_for_pid) — that would
-    // violate the global lock order (process.lock() is innermost).
-    let ppid = match mark_self_stopped(sig) {
-        Some(ppid) => ppid,
-        None => return false,
-    };
-    crate::smp::signal_runnable();
-    // Wake parent's waitpid(WUNTRACED): a child that stops itself (SIGTTIN from
-    // a background terminal read, SIGTTOU from a background write, etc.) sets
-    // its own status to Stopped but nothing else notifies the parent. The
-    // parent may be parked in CHILD_WAIT_QUEUE waiting for the child to change
-    // state — wake it so it rescans and finds the stopped child.
-    //
-    // Only the wake, deliberately NOT a pending-SIGCHLD bit. That bit is what
-    // `sys_wait4`'s pre-park check and `block_current_thread` key off, and it
-    // is cleared only when a zombie is reaped. Setting it for a *stop* would
-    // make a blocking `waitpid(pid, NULL, 0)` (no WUNTRACED) on a merely-stopped
-    // child re-scan forever instead of parking: the scan finds nothing, the bit
-    // is still set, `block_current_thread` returns immediately, and the loop
-    // spins. The parked case is fully covered by the wake; the unparked case is
-    // covered because the parent's own scan sees the already-stopped child.
-    if ppid != 0 {
-        crate::tasks::wake_parked_for_pid(ppid);
-    }
-    true
-}
-
-/// Mark the calling process stopped on `sig` and return its `ppid`, or `None`
-/// when there is no current thread. Does the process/status bookkeeping only;
-/// callers do the parent wake-up (which takes SCHEDULER and so must run with
-/// `process.lock()` released).
-fn mark_self_stopped(sig: i32) -> Option<u64> {
-    let t = current_thread()?;
-    let ppid = {
-        let mut p = t.process.lock();
-        p.status = ProcessStatus::Stopped;
-        p.stopped.store(true, core::sync::atomic::Ordering::Release);
-        p.stop_signal = sig;
-        p.ppid
-    };
-    Some(ppid)
-}
-
-/// Is `sig` currently ignored (`SIG_IGN`) or blocked for the calling process?
-///
-/// Terminal job-control uses this to match Linux: a process that ignores or
-/// blocks `SIGTTIN`/`SIGTTOU` is *not* stopped by a background terminal
-/// read/write — the operation is allowed to proceed. Shells and job-control
-/// programs routinely set `SIGTTOU` to `SIG_IGN` around `tcsetpgrp`, and
-/// `n_tty` / `tty_check_change` honour it. Without this, such a program would
-/// be stopped anyway, diverging from Linux.
-pub fn signal_is_ignored_or_blocked(sig: i32) -> bool {
-    // `sigactions` covers signals 1..=32 (the array is `[SigAction; 32]`).
-    if sig < 1 || sig > 32 {
-        return false;
-    }
-    let t = match current_thread() {
-        Some(t) => t,
-        None => return false,
-    };
-    let p = t.process.lock();
-    let handler = p.sigactions[(sig - 1) as usize].sa_handler;
-    handler == 1 /* SIG_IGN */ || (t.sigmask & (1u64 << (sig - 1))) != 0
-}
-
-/// Convert the delivery of a pending signal into a **ptrace-stop**.
-///
-/// When `p` is traced (`tracer_pid != 0`), any pending signal except
-/// `SIGKILL` (must always kill) and `SIGCONT` (must always resume) stops the
-/// process so its tracer can inspect it before it is delivered — Linux's
-/// ptrace model. The signal bit is *consumed* here: like Linux, the stop
-/// signal is not delivered unless the tracer explicitly re-delivers it via
-/// `PTRACE_CONT(pid, sig)` / `PTRACE_DETACH`.
-///
-/// Reuses the job-control stop state (`ProcessStatus::Stopped` + `stopped` +
-/// `stop_signal`), which is exactly what `waitpid(WUNTRACED)` decodes as a
-/// stopped status. Returns the trapped signal, or `None` when `p` is not
-/// traced or nothing trap-eligible is pending.
-///
-/// Does **not** wake the tracer: callers run in different lock contexts and
-/// decide that themselves (the syscall boundary may wake freely; the tick
-/// path holds SCHEDULER and cannot).
-pub fn ptrace_trap(t: &mut Thread, p: &mut Process) -> Option<i32> {
-    if p.tracer_pid == 0 {
-        return None;
-    }
-    let ready = (t.pending | p.pending) & !t.sigmask;
-    let mut bits = ready;
-    let mut trap = 0i32;
-    while bits != 0 {
-        let s = bits.trailing_zeros() as i32 + 1;
-        bits &= bits - 1;
-        if s != SIGKILL && s != SIGCONT {
-            trap = s;
-            break;
-        }
-    }
-    if trap == 0 {
-        return None;
-    }
-    // Consume the signal; the tracer re-delivers it via CONT/DETACH.
-    t.pending &= !(1u64 << (trap - 1));
-    p.pending &= !(1u64 << (trap - 1));
-    t.sigqueue.retain(|i| i.signo != trap);
-    p.sigqueue.retain(|i| i.signo != trap);
-    if p.status != ProcessStatus::Stopped {
-        p.status = ProcessStatus::Stopped;
-        p.stopped.store(true, core::sync::atomic::Ordering::Release);
-    }
-    p.stop_signal = trap;
-    p.ptrace_sig = trap;
-    Some(trap)
-}
-
-/// Apply a pending, unblocked, SIG_DFL job-control stop or fatal signal
-/// synchronously at the syscall boundary.
-///
-/// DragOS delivers signals only on interrupt frames (timer/yield), and
-/// `can_deliver` refuses kernel frames (invariant 8). A process that loops on
-/// syscalls — `while (1) pause()`, a tight `read`/`write` loop — therefore
-/// spends almost all its time on kernel frames and can go arbitrarily long
-/// without a stop or fatal signal taking effect: `sysretq` has no signal path
-/// of its own. Linux applies these dispositions at the syscall's user-return
-/// boundary, so a terminal `SIGTSTP` or a `SIGTERM` always lands; this mirrors
-/// that from the syscall dispatcher's exit.
-///
-/// Only SIG_DFL stop signals (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) and SIG_DFL
-/// fatal signals are acted on here. Custom handlers, SIG_IGN, ignore-by-default
-/// signals (SIGCHLD etc.) and masked signals are left for the tick path, which
-/// is the only path that can build a user-frame handler — matching
-/// `check_fatal_signal`. This is the disposition-level analogue of that
-/// function, extended to stops.
-///
-/// A stop marks the process stopped and parks the thread until `SIGCONT`
-/// (`park_until_stopped_cleared` re-tests on every wake, so a resume racing the
-/// park is caught). A fatal signal terminates immediately via `exit_group`.
-pub fn apply_pending_signals_sync() {
-    loop {
-        let mut t = match current_thread() {
-            Some(t) => t,
-            None => return,
-        };
-        let ppid = {
-            let mut p = t.process.lock();
-            let ready = (t.pending | p.pending) & !t.sigmask;
-            if ready == 0 {
-                return;
-            }
-            // ptrace: a traced process stops on any pending signal (except
-            // SIGKILL / SIGCONT) instead of delivering it, so its tracer can
-            // inspect it first. The syscall boundary holds no scheduler lock,
-            // so waking the tracer's waitpid is safe here.
-            if p.tracer_pid != 0 {
-                let mut bits = ready;
-                let mut trap = 0i32;
-                while bits != 0 {
-                    let s = bits.trailing_zeros() as i32 + 1;
-                    bits &= bits - 1;
-                    if s != SIGKILL && s != SIGCONT {
-                        trap = s;
-                        break;
-                    }
-                }
-                if trap != 0 {
-                    // Consume the signal; the tracer re-delivers it via
-                    // PTRACE_CONT / PTRACE_DETACH.
-                    p.pending &= !(1u64 << (trap - 1));
-                    p.sigqueue.retain(|i| i.signo != trap);
-                    if p.status != ProcessStatus::Stopped {
-                        p.status = ProcessStatus::Stopped;
-                        p.stopped.store(true, core::sync::atomic::Ordering::Release);
-                    }
-                    p.stop_signal = trap;
-                    p.ptrace_sig = trap;
-                    // store snapshot (thread `t` is the running thread now)
-                    p.ptrace_thread = Some(t.clone());
-                    let tracer = p.tracer_pid;
-                    let ppid = p.ppid;
-                    drop(p);
-                    t.pending &= !(1u64 << (trap - 1));
-                    t.sigqueue.retain(|i| i.signo != trap);
-                    set_current_thread(Some(t));
-                    crate::smp::signal_runnable();
-                    wake_parked_for_pid(tracer);
-                    if ppid != 0 {
-                        wake_parked_for_pid(ppid);
-                    }
-                    let proc = current_thread().map(|t| t.process.clone());
-                    park_until_stopped_cleared(|| match &proc {
-                        Some(p) => !p.lock().stopped.load(core::sync::atomic::Ordering::Acquire),
-                        None => true,
-                    });
-                    continue;
-                }
-            }
-            let mut stop = 0i32;
-            let mut fatal = 0i32;
-            let mut bits = ready;
-            while bits != 0 {
-                let s = bits.trailing_zeros() as i32 + 1;
-                bits &= bits - 1;
-                // SIG_DFL only: anything else needs a user frame (tick path).
-                if p.sigactions[(s - 1) as usize].sa_handler != 0 {
-                    continue;
-                }
-                if sig_default_nonfatal(s) {
-                    if matches!(s, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && stop == 0 {
-                        stop = s;
-                    }
-                    // SIGCHLD / SIGURG / SIGWINCH / SIGIO / SIGCONT: leave for
-                    // the tick path (the SIGCHLD bit is also waitpid's wake bit).
-                } else if fatal == 0 {
-                    fatal = s;
-                }
-            }
-            if fatal != 0 {
-                // Drop the process lock before exit_group (it re-locks this
-                // process during teardown; the spinlock is non-reentrant).
-                drop(p);
-                exit_group(128 + fatal);
-            }
-            if stop == 0 {
-                return;
-            }
-            // Consume the stop bit and mark stopped, exactly as
-            // `deliver_pending`'s stop branch does at a user boundary.
-            t.pending &= !(1u64 << (stop - 1));
-            p.pending &= !(1u64 << (stop - 1));
-            p.status = ProcessStatus::Stopped;
-            p.stopped.store(true, core::sync::atomic::Ordering::Release);
-            p.stop_signal = stop;
-            p.ppid
-        };
-        set_current_thread(Some(t));
-        crate::smp::signal_runnable();
-        if ppid != 0 {
-            wake_parked_for_pid(ppid);
-        }
-        let proc = current_thread().map(|t| t.process.clone());
-        park_until_stopped_cleared(|| match &proc {
-            Some(p) => !p.lock().stopped.load(core::sync::atomic::Ordering::Acquire),
-            None => true,
-        });
-        // Resumed by SIGCONT: loop in case more signals are already pending.
-    }
-}
 
 /// Move every parked thread belonging to `pid` from the wait queues back onto
 /// the run queue.
@@ -2516,6 +1611,50 @@ pub fn check_fatal_signal(sig: i32) {
 pub fn check_any_fatal() {
     for sig in 1..=31 {
         check_fatal_signal(sig);
+    }
+}
+
+/// Deliver a pending unmasked custom-handler signal synchronously on syscall
+/// exit (e.g. `kill(getpid(), sig)`), using the saved user RIP/RSP/RFLAGS in
+/// `CpuState` and `deliver_pending` + `switch_to_stack_and_iretq`.
+pub fn deliver_self_signal_sync(ret_val: u64) {
+    let mut t = match current_thread() {
+        Some(t) => t,
+        None => return,
+    };
+    let has_custom = {
+        let p = t.process.lock();
+        let ready = (t.pending | p.pending) & !t.sigmask;
+        if ready == 0 {
+            false
+        } else {
+            let sig = ready.trailing_zeros() as usize;
+            let h = p.sigactions[sig].sa_handler;
+            h != crate::arch::x86_64::abi::SIG_DFL && h != crate::arch::x86_64::abi::SIG_IGN
+        }
+    };
+    if !has_custom {
+        return;
+    }
+    let (user_rsp, user_rip, user_rflags) = crate::smp::with_cpu_state(|s| {
+        (s.user_stack, s.user_rip, s.user_rflags)
+    });
+    if user_rip == 0 || user_rsp == 0 {
+        return;
+    }
+    // Build a 20-u64 CpuContext + iretq frame on the heap-allocated scratch
+    // (or kernel stack) — 160 bytes.
+    let mut frame = [0u64; 20];
+    frame[14] = ret_val; // rax
+    frame[15] = user_rip;
+    frame[16] = crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64;
+    frame[17] = user_rflags;
+    frame[18] = user_rsp;
+    frame[19] = crate::arch::x86_64::gdt::USER_DATA_SELECTOR as u64;
+    let frame_ptr = frame.as_mut_ptr() as u64;
+    if let Delivery::Handled = deliver_pending(&mut t, frame_ptr) {
+        set_current_thread(Some(t));
+        unsafe { switch_to_stack_and_iretq(frame_ptr) }
     }
 }
 

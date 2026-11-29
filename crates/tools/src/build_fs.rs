@@ -18,6 +18,9 @@ pub fn build_fs(root: &Path) -> Result<(), String> {
     stage_configs(&staging, root)?;
     stage_fonts(&staging)?;
     stage_netsurf(&staging, root)?;
+    stage_epiphany(&staging)?;
+    stage_sshd(&staging, root)?;
+    stage_dropbear(&staging, root)?;
     stage_draginit_tomls(&staging, root)?;
     stage_init_sh(&staging)?;
     stage_etc(&staging)?;
@@ -25,7 +28,80 @@ pub fn build_fs(root: &Path) -> Result<(), String> {
     // Package initrd.tar (the bootloader loads esp/efi/boot/initrd.tar)
     package_initrd(root, &staging)?;
 
+    // Create esp_fat32.img (FAT32 disk image) from the ESP directory,
+    // since the ESP is too large for QEMU's fat: backend (FAT16 limit ~516MB).
+    create_esp_fat32_img(root)?;
+
     println!("==> [tools] Filesystem staging complete at {}", staging.display());
+    Ok(())
+}
+
+/// Create esp_fat32.img — a FAT32 disk image populated from esp/efi/boot/.
+/// Needed because QEMU's `fat:` backend defaults to FAT16 and cannot handle
+/// directories larger than ~516MB. Uses mtools (no root required).
+pub(crate) fn create_esp_fat32_img(root: &Path) -> Result<(), String> {
+    let esp_dir = root.join("esp");
+    let img_path = root.join("esp_fat32.img");
+
+    // Remove any existing image
+    let _ = fs::remove_file(&img_path);
+
+    // Create a 2GB sparse FAT32 image
+    let status = std::process::Command::new("truncate")
+        .args(["-s", "2G", &img_path.to_string_lossy()])
+        .status()
+        .map_err(|e| format!("Failed to truncate esp_fat32.img: {}", e))?;
+    if !status.success() {
+        return Err("Failed to create esp_fat32.img (truncate)".to_string());
+    }
+
+    // Format as FAT32
+    let status = std::process::Command::new("mkfs.vfat")
+        .args(["-F", "32", &img_path.to_string_lossy()])
+        .status()
+        .map_err(|e| format!("Failed to mkfs.vfat esp_fat32.img: {}", e))?;
+    if !status.success() {
+        return Err("Failed to format esp_fat32.img".to_string());
+    }
+
+    // Copy all ESP contents to the image using mtools with -i flag.
+    // We set HOME to a temp dir so mtools doesn't pick up a stale ~/.mtoolsrc
+    // that might point to a different image.
+    let tmp_home = std::env::temp_dir().join("dragos-mtools-home");
+    fs::create_dir_all(&tmp_home).ok();
+
+    let efi_boot = esp_dir.join("efi").join("boot");
+    if efi_boot.exists() {
+        // Create EFI/BOOT directory on image (must create parent first)
+        let _ = std::process::Command::new("mmd")
+            .env("HOME", &tmp_home)
+            .args(["-i", &img_path.to_string_lossy(), "::/EFI"])
+            .status();
+        let _ = std::process::Command::new("mmd")
+            .env("HOME", &tmp_home)
+            .args(["-i", &img_path.to_string_lossy(), "::/EFI/BOOT"])
+            .status();
+
+        // Copy all files from esp/efi/boot/ to image::/EFI/BOOT/
+        // mcopy needs a directory target (trailing slash), not an explicit file path.
+        for entry in fs::read_dir(&efi_boot).map_err(|e| format!("Failed to read ESP boot dir: {}", e))? {
+            let entry = entry.map_err(|e| format!("Failed to read ESP boot entry: {}", e))?;
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let status = std::process::Command::new("mcopy")
+                    .env("HOME", &tmp_home)
+                    .args(["-i", &img_path.to_string_lossy(), &path.to_string_lossy(), "::/EFI/BOOT/"])
+                    .status()
+                    .map_err(|e| format!("Failed to mcopy {}: {}", name, e))?;
+                if !status.success() {
+                    eprintln!("[WARN] Failed to copy {} to esp_fat32.img", name);
+                }
+            }
+        }
+    }
+
+    println!("==> [tools] Created esp_fat32.img ({} bytes)", img_path.display());
     Ok(())
 }
 
@@ -40,8 +116,9 @@ fn package_initrd(root: &Path, staging: &Path) -> Result<(), String> {
     let mut tar = tar::Builder::new(file);
 
     // Excluded paths: large data, pseudo-filesystems, per-boot generated files
+    // NOTE: etc/ssh/ssh_host_ is NOT excluded — host keys are generated at build
+    // time and must be in the initrd for sshd to start.
     let excluded_prefixes = [
-        "etc/ssh/ssh_host_",
         "root/Pictures/Wallpapers/",
         "proc/",
         "dev/",
@@ -107,6 +184,17 @@ fn stage_configs(staging: &Path, root: &Path) -> Result<(), String> {
         etc.join("passwd"),
         "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/root:/bin/sh\nsshd:x:74:74:Privilege-separated SSH:/var/empty:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n",
     ).map_err(|e| format!("Failed to write /etc/passwd: {}", e))?;
+
+    // /etc/shadow: root password hash so password auth works (dropbear uses
+    // crypt()/getpwnam just like OpenSSH). The password field in /etc/passwd
+    // is "x" (shadow placeholder); without a shadow file, password auth fails.
+    // Root password: "dragos" (SHA-512). User has no password hash (locked).
+    fs::write(
+        etc.join("shadow"),
+        "root:$6$BY0bhFx6PgxcyWG3$6cikara4DPvlj84NGoyaRsrfyD4TdxF/PWWsmFG81dpjWBLOSDWRfjG51h32693gGHMwLeCppGSYWxk3tD3Rl0:19645:0:99999:7:::\nuser:*:19645:0:99999:7:::\n",
+    ).map_err(|e| format!("Failed to write /etc/shadow: {}", e))?;
+    fs::set_permissions(&etc.join("shadow"), std::os::unix::fs::PermissionsExt::from_mode(0o640))
+        .map_err(|e| format!("Failed to chmod shadow: {}", e))?;
 
     fs::write(
         etc.join("group"),
@@ -289,6 +377,295 @@ fn stage_netsurf(staging: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Stage Epiphany browser and WebKitGTK shared libraries.
+fn stage_epiphany(staging: &Path) -> Result<(), String> {
+    let ephy_extract = Path::new("/tmp/opencode/ephy_extract");
+    if !ephy_extract.exists() {
+        return Ok(());
+    }
+
+    // Stage epiphany binary.
+    let src_bin = ephy_extract.join("usr/bin/epiphany");
+    if src_bin.exists() {
+        let dst = staging.join("usr/bin/epiphany");
+        fs::create_dir_all(staging.join("usr/bin")).map_err(|e| format!("Failed to create usr/bin: {}", e))?;
+        fs::copy(&src_bin, &dst).map_err(|e| format!("Failed to copy epiphany: {}", e))?;
+        fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(|e| format!("Failed to chmod epiphany: {}", e))?;
+    }
+
+    // Stage libephy*.so shared libraries.
+    let src_lib_dir = ephy_extract.join("usr/lib/epiphany");
+    if src_lib_dir.exists() {
+        let dst_lib_dir = staging.join("usr/lib/epiphany");
+        fs::create_dir_all(&dst_lib_dir).map_err(|e| format!("Failed to create usr/lib/epiphany: {}", e))?;
+        for entry in fs::read_dir(&src_lib_dir).map_err(|e| format!("Failed to read epiphany lib dir: {}", e))? {
+            let entry = entry.map_err(|e| format!("Failed to read epiphany lib entry: {}", e))?;
+            let path = entry.path();
+            if path.is_file() {
+                let dst = dst_lib_dir.join(path.file_name().unwrap());
+                fs::copy(&path, &dst).map_err(|e| format!("Failed to copy {}: {}", path.display(), e))?;
+                fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                    .map_err(|e| format!("Failed to chmod {}: {}", dst.display(), e))?;
+            }
+        }
+    }
+
+    // Stage WebKitGTK process binaries needed by Epiphany at runtime.
+    let src_webkit_dir = ephy_extract.join("usr/lib/webkitgtk-6.0");
+    if src_webkit_dir.exists() {
+        let dst_webkit_dir = staging.join("usr/lib/webkitgtk-6.0");
+        fs::create_dir_all(&dst_webkit_dir).map_err(|e| format!("Failed to create usr/lib/webkitgtk-6.0: {}", e))?;
+        for proc in ["WebKitWebProcess", "WebKitNetworkProcess", "WebKitGPUProcess"] {
+            let src = src_webkit_dir.join(proc);
+            if src.exists() {
+                let dst = dst_webkit_dir.join(proc);
+                fs::copy(&src, &dst).map_err(|e| format!("Failed to copy {}: {}", proc, e))?;
+                fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                    .map_err(|e| format!("Failed to chmod {}: {}", dst.display(), e))?;
+            }
+        }
+    }
+
+    // Stage general shared libraries from ephy_extract/usr/lib (webkitgtk, javascriptcore, soup, etc.)
+    // Copy ALL files with ".so" in their name (including versioned symlinks like libglib-2.0.so.0).
+    // fs::copy follows symlinks, so symlinked libs become regular files at the destination — fine for runtime.
+    let src_general_lib_dir = ephy_extract.join("usr/lib");
+    if src_general_lib_dir.exists() {
+        let dst_general_lib_dir = staging.join("usr/lib");
+        fs::create_dir_all(&dst_general_lib_dir).map_err(|e| format!("Failed to create usr/lib: {}", e))?;
+        for entry in fs::read_dir(&src_general_lib_dir).map_err(|e| format!("Failed to read general lib dir: {}", e))? {
+            let entry = entry.map_err(|e| format!("Failed to read general lib entry: {}", e))?;
+            let path = entry.path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.contains(".so") {
+                let dst = dst_general_lib_dir.join(path.file_name().unwrap());
+                if path.is_symlink() {
+                    // Recreate symlink as a regular file copy of the target (runtime-friendly)
+                    if let Ok(target) = std::fs::read_link(&path) {
+                        if target.is_absolute() || target.starts_with("..") {
+                            // Absolute or parent-ref symlink: copy the resolved file content instead
+                            if path.is_file() {
+                                let _ = fs::copy(&path, &dst).map_err(|e| format!("Failed to copy symlink {}: {}", path.display(), e));
+                                let _ = fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+                            }
+                        } else {
+                            let _ = std::os::unix::fs::symlink(&target, &dst);
+                        }
+                    }
+                } else if path.is_file() {
+                    fs::copy(&path, &dst).map_err(|e| format!("Failed to copy {}: {}", path.display(), e))?;
+                    let _ = fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Stage OpenSSH server (sshd) binary, host keys, and authorized_keys so that
+/// `cargo run -p tools -- ssh` can log into the guest over forwarded port 2222.
+fn stage_sshd(staging: &Path, root: &Path) -> Result<(), String> {
+    // Find sshd binary on the host.
+    let sshd_candidates = ["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"];
+    let sshd_bin = sshd_candidates
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(Path::new)
+        .ok_or_else(|| "sshd binary not found on host".to_string())?;
+
+    // Copy sshd binary to /usr/sbin/sshd in the guest.
+    let dst_sshd = staging.join("usr/sbin/sshd");
+    fs::create_dir_all(staging.join("usr/sbin")).map_err(|e| format!("Failed to create usr/sbin: {}", e))?;
+    fs::copy(sshd_bin, &dst_sshd).map_err(|e| format!("Failed to copy sshd: {}", e))?;
+    fs::set_permissions(&dst_sshd, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .map_err(|e| format!("Failed to chmod sshd: {}", e))?;
+
+    // Copy sshd-session privilege separation helper.
+    let sshd_session_candidates = ["/usr/lib/ssh/sshd-session", "/usr/libexec/sshd-session"];
+    let sshd_session_bin = sshd_session_candidates
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(Path::new)
+        .ok_or_else(|| "sshd-session binary not found on host".to_string())?;
+    let dst_sshd_session = staging.join("usr/lib/ssh/sshd-session");
+    fs::create_dir_all(staging.join("usr/lib/ssh")).map_err(|e| format!("Failed to create usr/lib/ssh: {}", e))?;
+    fs::copy(sshd_session_bin, &dst_sshd_session).map_err(|e| format!("Failed to copy sshd-session: {}", e))?;
+    fs::set_permissions(&dst_sshd_session, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .map_err(|e| format!("Failed to chmod sshd-session: {}", e))?;
+
+    // sshd shared library dependencies (from ldd output).
+    let sshd_libs = [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib/libcrypto.so.4",
+        "/usr/lib/libc.so.6",
+        "/usr/lib/libz.so.1",
+        "/usr/lib/libzstd.so.1",
+        "/usr/lib/libm.so.6",
+        "/usr/lib/libbrotlienc.so.1",
+        "/usr/lib/libbrotlidec.so.1",
+        "/usr/lib/libbrotlicommon.so.1",
+        // sshd-session additional deps
+        "/usr/lib/libcrypt.so.2",
+        "/usr/lib/libcom_err.so.2",
+        "/usr/lib/libpam.so.0",
+        "/usr/lib/libgssapi_krb5.so.2",
+        "/usr/lib/libkrb5.so.3",
+        "/usr/lib/libaudit.so.1",
+        "/usr/lib/libcap-ng.so.0",
+        "/usr/lib/libresolv.so.2",
+        "/usr/lib/libkeyutils.so.1",
+        "/usr/lib/libk5crypto.so.3",
+        "/usr/lib/libkrb5support.so.0",
+        "/usr/lib/libnsl.so.1",
+        "/usr/lib/libnss_files.so.2",
+        "/usr/lib/libnss_dns.so.2",
+        "/usr/lib/libcap.so.2",
+    ];
+    for lib in &sshd_libs {
+        let src = Path::new(lib);
+        if !src.exists() {
+            return Err(format!("sshd dependency not found: {}", lib));
+        }
+        let dst = staging.join(lib.strip_prefix("/").unwrap());
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+        }
+        fs::copy(src, &dst).map_err(|e| format!("Failed to copy {}: {}", lib, e))?;
+        let _ = fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    }
+
+    // Generate SSH host keys and stage them at /etc/ssh/.
+    let ssh_dir = staging.join("etc/ssh");
+    fs::create_dir_all(&ssh_dir).map_err(|e| format!("Failed to create etc/ssh: {}", e))?;
+
+    let host_key_types = [("ed25519", "ssh_host_ed25519_key"), ("rsa", "ssh_host_rsa_key"), ("ecdsa", "ssh_host_ecdsa_key")];
+    for (algo, name) in host_key_types {
+        let key_path = ssh_dir.join(name);
+        if !key_path.exists() {
+            let status = std::process::Command::new("ssh-keygen")
+                .args(["-t", algo, "-f", key_path.to_str().unwrap(), "-N", "", "-q"])
+                .status()
+                .map_err(|e| format!("Failed to run ssh-keygen for {}: {}", name, e))?;
+            if !status.success() {
+                return Err(format!("ssh-keygen failed for {}", name));
+            }
+        }
+        // Key was generated directly at key_path; just set permissions.
+        let dst_key = ssh_dir.join(name);
+        fs::set_permissions(&dst_key, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("Failed to chmod host key {}: {}", name, e))?;
+    }
+
+    // Set up authorized_keys for root with the dev key's public key.
+    let dev_key_pub = root.join(".dragos_dev_key.pub");
+    if dev_key_pub.exists() {
+        let root_ssh_dir = staging.join("root/.ssh");
+        fs::create_dir_all(&root_ssh_dir).map_err(|e| format!("Failed to create root/.ssh: {}", e))?;
+        let dst_auth = root_ssh_dir.join("authorized_keys");
+        fs::copy(&dev_key_pub, &dst_auth).map_err(|e| format!("Failed to copy authorized_keys: {}", e))?;
+        fs::set_permissions(&dst_auth, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("Failed to chmod authorized_keys: {}", e))?;
+        // Also set root/.ssh directory permissions (sshd StrictModes may check this).
+        fs::set_permissions(&root_ssh_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .map_err(|e| format!("Failed to chmod root/.ssh: {}", e))?;
+    } else {
+        return Err(".dragos_dev_key.pub not found; cannot set up authorized_keys".to_string());
+    }
+
+    Ok(())
+}
+
+/// Stage dropbear SSH server binary + host keys into the guest rootfs.
+///
+/// Dropbear is a single-binary SSH server that needs no sshd-session helper,
+/// PAM, or privilege separation — it works on this kernel where OpenSSH's
+/// sshd-session aborts in glibc's abort() hlt trap. Draginit's
+/// `bootstrap_env()` (userspace/draginit/src/main.rs:271) already tries to
+/// spawn dropbear at /usr/sbin/dropbear, /usr/bin/dropbear, or /sbin/dropbear
+/// if the binary is present; this stage provides it.
+fn stage_dropbear(staging: &Path, root: &Path) -> Result<(), String> {
+    // Find the prebuilt dropbear server binary (built from dropbear source,
+    // staged at initrd/dropbear) or fall back to host system paths.
+    let dropbear_candidates: Vec<std::path::PathBuf> = vec![
+        root.join("initrd/dropbear"),
+        Path::new("/usr/sbin/dropbear").to_path_buf(),
+        Path::new("/usr/bin/dropbear").to_path_buf(),
+        Path::new("/sbin/dropbear").to_path_buf(),
+    ];
+    let dropbear_bin = dropbear_candidates
+        .iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| "dropbear binary not found (expected at initrd/dropbear or a host system path)".to_string())?;
+
+    // Copy dropbear binary to /usr/sbin/dropbear in the guest.
+    let dst_dropbear = staging.join("usr/sbin/dropbear");
+    fs::create_dir_all(staging.join("usr/sbin")).map_err(|e| format!("Failed to create usr/sbin: {}", e))?;
+    fs::copy(dropbear_bin, &dst_dropbear).map_err(|e| format!("Failed to copy dropbear: {}", e))?;
+    fs::set_permissions(&dst_dropbear, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .map_err(|e| format!("Failed to chmod dropbear: {}", e))?;
+
+    // Find dropbearkey for generating host keys.
+    let dropbearkey_candidates: Vec<std::path::PathBuf> = vec![
+        root.join("initrd/dropbearkey"),
+        Path::new("/usr/sbin/dropbearkey").to_path_buf(),
+        Path::new("/usr/bin/dropbearkey").to_path_buf(),
+    ];
+    let dropbearkey_bin = dropbearkey_candidates
+        .iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| "dropbearkey binary not found (expected at initrd/dropbearkey or a host system path)".to_string())?;
+
+    // Generate dropbear host keys at /etc/dropbear/.
+    let dropbear_dir = staging.join("etc/dropbear");
+    fs::create_dir_all(&dropbear_dir).map_err(|e| format!("Failed to create etc/dropbear: {}", e))?;
+
+    let host_key_types = [
+        ("rsa", "dropbear_rsa_host_key", "2048"),
+        ("ecdsa", "dropbear_ecdsa_host_key", "521"),
+        ("ed25519", "dropbear_ed25519_host_key", ""),
+    ];
+    for (algo, name, key_size) in host_key_types {
+        let key_path = dropbear_dir.join(name);
+        if !key_path.exists() {
+            let mut args = vec!["-t", algo, "-f", key_path.to_str().unwrap()];
+            if !key_size.is_empty() {
+                args.push("-s");
+                args.push(key_size);
+            }
+            let status = std::process::Command::new(&dropbearkey_bin)
+                .args(&args)
+                .status()
+                .map_err(|e| format!("Failed to run dropbearkey for {}: {}", name, e))?;
+            if !status.success() {
+                return Err(format!("dropbearkey failed for {}", name));
+            }
+        }
+        fs::set_permissions(&key_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("Failed to chmod host key {}: {}", name, e))?;
+    }
+
+    // Ensure authorized_keys for root (dropbear reads /root/.ssh/authorized_keys
+    // by default, same as OpenSSH). stage_sshd() already copies it, but make
+    // sure it's present even if stage_sshd is skipped.
+    let dev_key_pub = root.join(".dragos_dev_key.pub");
+    if dev_key_pub.exists() {
+        let root_ssh_dir = staging.join("root/.ssh");
+        fs::create_dir_all(&root_ssh_dir).map_err(|e| format!("Failed to create root/.ssh: {}", e))?;
+        let dst_auth = root_ssh_dir.join("authorized_keys");
+        if !dst_auth.exists() {
+            fs::copy(&dev_key_pub, &dst_auth).map_err(|e| format!("Failed to copy authorized_keys: {}", e))?;
+        }
+        fs::set_permissions(&dst_auth, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("Failed to chmod authorized_keys: {}", e))?;
+        fs::set_permissions(&root_ssh_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .map_err(|e| format!("Failed to chmod root/.ssh: {}", e))?;
+    }
+
+    Ok(())
+}
+
 /// Stage draginit TOML daemon configs.
 fn stage_draginit_tomls(staging: &Path, _root: &Path) -> Result<(), String> {
     let draginit_dir = staging.join("etc/draginit");
@@ -450,7 +827,11 @@ mkdir -p /tmp 2>/dev/null
 mkdir -p /tmp/mesa_shader_cache 2>/dev/null
 chmod 1777 /tmp/mesa_shader_cache 2>/dev/null || true
 mkdir -p /run/sshd /var/empty 2>/dev/null || true
-/usr/sbin/sshd 2>/dev/null || /sbin/sshd 2>/dev/null || true
+# SSH is provided by dropbear, launched by draginit's bootstrap_env()
+# (userspace/draginit/src/main.rs:271). OpenSSH sshd is intentionally NOT
+# started here: it would conflict with dropbear on port 22, and OpenSSH
+# 10.x's sshd-session helper aborts in glibc's abort() hlt trap on this
+# kernel (see main.rs:266-269).
 # Test harness (`cargo run -p tools -- test`) sets a flag and expects an
 # interactive shell. It writes the flag in TWO places (test_runner.rs):
 #   - esp/efi/boot/test_mode, i.e. /efi/efi/boot/test_mode once /efi is mounted
@@ -510,7 +891,7 @@ fn stage_etc(staging: &Path) -> Result<(), String> {
     fs::create_dir_all(&ssh_dir).map_err(|e| format!("Failed to create /etc/ssh: {}", e))?;
     fs::write(
         ssh_dir.join("sshd_config"),
-        "Port 22\nListenAddress 0.0.0.0\nHostKey /etc/ssh/ssh_host_ed25519_key\nHostKey /etc/ssh/ssh_host_rsa_key\nHostKey /etc/ssh/ssh_host_ecdsa_key\nPermitRootLogin yes\nPasswordAuthentication yes\nPermitEmptyPasswords yes\nUsePAM no\nStrictModes no\nPidFile /run/sshd.pid\nSubsystem sftp internal-sftp\nLogLevel INFO\n",
+        "Port 22\nListenAddress 0.0.0.0\nHostKey /etc/ssh/ssh_host_ed25519_key\nHostKey /etc/ssh/ssh_host_rsa_key\nHostKey /etc/ssh/ssh_host_ecdsa_key\nPermitRootLogin yes\nPasswordAuthentication yes\nPermitEmptyPasswords yes\nUsePAM no\nUsePrivilegeSeparation no\nStrictModes no\nPidFile /run/sshd.pid\nSubsystem sftp internal-sftp\nLogLevel DEBUG3\n",
     ).map_err(|e| format!("Failed to write sshd_config: {}", e))?;
 
     fs::write(

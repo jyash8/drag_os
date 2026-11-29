@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — this plan describes a feature now present in the kernel source.
+# Archived under plans/done/ so it is not mistaken for pending work. See docs/superpowers/PROGRESS.md.
+
+---
+
 # C++ Binaries on DragOS
 
 Date: 2026-08-15

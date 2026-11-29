@@ -26,6 +26,7 @@ use crate::memory::space::*;
 use crate::memory::vma::*;
 use crate::tasks;
 use crate::tasks::*;
+use crate::trace::TraceId;
 use crate::tprint;
 
 // Standard POSIX error codes
@@ -53,9 +54,11 @@ pub use fsio::{CONSOLE_KD_MODE, CONSOLE_KB_MODE};
 // --------------------------------------------------------------------
 use self::epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_eventfd, sys_timerfd_create, sys_timerfd_settime, sys_inotify_init1, sys_inotify_add_watch, sys_inotify_rm_watch};
 use self::io_uring::{sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup};
+use crate::ipc::sysv::{sys_msgctl, sys_msgget, sys_msgsnd, sys_msgrcv, sys_shmctl, sys_shmat, sys_shmdt, sys_shmget, sys_semctl, sys_semget, sys_semop, sys_semtimedop};
+use crate::ipc::mqueue::{sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink};
 use self::fsio::{sys_access, sys_chdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_umask,
         sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs};
-use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_times, sys_uname, sys_wait4};
+use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4};
 use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap};
 use self::sig::{sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
 use self::time::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
@@ -140,11 +143,6 @@ pub struct PollFd {
     pub events: i16,
     pub revents: i16,
 }
-
-/// ponytail: TEMP-DIAG syscall census (see dispatcher). Reported + reset in
-/// the 8s stats dump; remove after the video-CPU investigation.
-pub static SYSCALL_COUNTS: [core::sync::atomic::AtomicU64; 512] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 512];
 
 pub fn init_syscalls() {
     unsafe {
@@ -408,6 +406,7 @@ fn with_current_process<T>(f: impl FnOnce(&mut Process) -> T) -> T {
     let t = crate::tasks::current_thread().expect("syscall with no current thread");
     let result = f(&mut t.process.lock());
     crate::tasks::set_current_thread(Some(t));
+    crate::arch::x86_64::cpu::cli();
     result
 }
 
@@ -483,10 +482,14 @@ pub extern "C" fn syscall_rust_handler(
         let tid = t.id;
         t.last_syscall_nr = sys_no;
         crate::tasks::set_current_thread(Some(t));
-        if pid == 12 && tid == 17 {
-            crate::println!("[SC-TID17] sys_no={} arg1={:#x} arg2={:#x} arg3={:#x} arg4={:#x}", sys_no, arg1, arg2, arg3, arg4);
-        }
     }
+
+    // Enable hardware interrupts for the syscall body so TLB shootdown IPIs
+    // and timer ticks can be serviced during long syscalls (e.g. fork/execve).
+    // SpinLocks already mask interrupts via cli/sti. We re-disable interrupts
+    // before returning to `syscall_entry` so `mov rsp, gs:[8]; swapgs; sysretq`
+    // remains atomic.
+    crate::arch::x86_64::cpu::sti();
 
     // ── Seccomp filter evaluation ─────────────────────────────────────────
     // Evaluate all installed seccomp filters before dispatching. Fail-closed:
@@ -531,14 +534,7 @@ pub extern "C" fn syscall_rust_handler(
             } else {
                 sys_read(arg1 as usize, arg2 as *mut u8, arg3 as usize)
             };
-            if let Some(t) = crate::tasks::current_thread() {
-                if t.process.lock().pid == 12 && t.id == 17 && arg1 == 8 {
-                    static ONCE_R8: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-                    if ONCE_R8.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 10 {
-                        crate::println!("[READ-FD8] ret={:#x}", res);
-                    }
-                }
-            }
+            crate::trace!(TraceId::Syscall, "read fd={} ret={:#x}", arg1, res);
             res
         }
         1 => {
@@ -557,10 +553,8 @@ pub extern "C" fn syscall_rust_handler(
         5 => sys_fstat_fd(arg1 as usize, arg2 as *mut Stat),
         6 => sys_stat_path(arg1, arg2 as *mut Stat),
         7 => {
-            let (pid, tid) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
-            if pid == 12 {
-                crate::println!("[EPHY-POLL] tid={} nfds={} timeout={}", tid, arg2, arg3 as i32);
-            }
+            let tid = crate::tasks::current_thread().map(|t| t.id).unwrap_or(0);
+            crate::trace!(TraceId::Syscall, "poll tid={} nfds={} timeout={}", tid, arg2, arg3 as i32);
             sys_poll(arg1 as *mut PollFd, arg2 as usize, arg3 as i32)
         }
         23 => fsio::sys_select(arg1 as usize, arg2, arg3, arg4, arg5),
@@ -657,10 +651,14 @@ pub extern "C" fn syscall_rust_handler(
                                         _ => None,
                                     };
                                     drop(ofg); // release fd-table lock before touching GLOBAL_DRM
-                                    let drm = crate::drivers::drm::GLOBAL_DRM.lock();
-                                    drm.as_ref().and_then(|dev| {
-                                        handle.and_then(|h| dev.find_dumb(h).map(|b| (b.phys.0, b.size)))
-                                    })
+                                    if let Some(h) = handle {
+                                        let drm = crate::drivers::drm::GLOBAL_DRM.lock();
+                                        drm.as_ref().and_then(|dev| {
+                                            dev.find_dumb(h).map(|b| (b.phys.0, b.size))
+                                        })
+                                    } else {
+                                        None
+                                    }
                                 }
                                 None => None,
                             }
@@ -672,23 +670,7 @@ pub extern "C" fn syscall_rust_handler(
                         if cfg!(feature = "dsp_verbose") { crate::dprintln!("[mmap dma-buf] fd={} phys={:#x} len={:#x} -> ret={:#x}", fd, phys, len, res); }
                         res
                     } else {
-                        // Keep the existing `prime_phys` table lookup as fallback, then `mmap_file`.
-                        let prime_phys = {
-                            let drm = crate::drivers::drm::GLOBAL_DRM.lock();
-                            if let Some(dev) = drm.as_ref() {
-                                if let Some(&handle) = dev.prime_handles.get(&fd) {
-                                    dev.find_dumb(handle).map(|db| (db.phys.0, db.size))
-                                } else { None }
-                            } else { None }
-                        };
-                        if let Some((phys, size)) = prime_phys {
-                            let len = if arg2 == 0 { size as usize } else { arg2 as usize };
-                            let res = mmap_device(phys, len, arg3, arg4 | MAP_DEVICE);
-                            if cfg!(feature = "dsp_verbose") { crate::dprintln!("[mmap prime] fd={} handle->phys={:#x} len={:#x} -> ret={:#x}", fd, phys, len, res); }
-                            res
-                        } else {
-                            crate::memory::filemmap::mmap_file(arg1, arg2 as usize, arg3, arg4, fd, off)
-                        }
+                        crate::memory::filemmap::mmap_file(arg1, arg2 as usize, arg3, arg4, fd, off)
                     }
                 }
             }
@@ -723,17 +705,18 @@ pub extern "C" fn syscall_rust_handler(
         25 => sys_mremap(arg1, arg2 as usize, arg3 as usize, arg4, arg5),
         27 => 0, // mincore stub
         28 => sys_madvise(arg1, arg2 as usize, arg3 as i32),
+        29 => sys_shmget(arg1 as i32, arg2 as usize, arg3 as i32),
+        30 => sys_shmat(arg1 as i32, arg2, arg3 as i32),
+        31 => sys_shmctl(arg1 as i32, arg2 as i32, arg3),
         32 => sys_dup(arg1 as usize),
         53 => net::sys_socketpair(arg1, arg2, arg3, arg4),
         54 => net::sys_setsockopt(arg1, arg2, arg3, arg4, arg5),
         55 => net::sys_getsockopt(arg1, arg2, arg3, arg4, arg5),
         41 => net::sys_socket(arg1, arg2, arg3),
         42 => {
-            let (pid, tid) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
-            if pid == 12 {
-                let path = net::sockaddr_path(arg2, arg3);
-                crate::println!("[EPHY-CONNECT] tid={} fd={} path={:?}", tid, arg1, path);
-            }
+            let tid = crate::tasks::current_thread().map(|t| t.id).unwrap_or(0);
+            let path = net::sockaddr_path(arg2, arg3);
+            crate::trace!(TraceId::Syscall, "connect tid={} fd={} path={:?}", tid, arg1, path);
             net::sys_connect(arg1, arg2, arg3)
         }
         43 => net::sys_accept4(arg1, arg2, arg3, 0),
@@ -764,8 +747,21 @@ pub extern "C" fn syscall_rust_handler(
         61 => sys_wait4(arg1 as i64, arg2 as *mut i32, arg3 as u32),
         62 => sys_kill(arg1 as i64, arg2 as i32),
         63 => sys_uname(arg1 as *mut u8),
+        64 => sys_semget(arg1 as i32, arg2 as i32, arg3 as i32),
+        65 => sys_semop(arg1 as i32, arg2, arg3 as usize),
+        66 => sys_semctl(arg1 as i32, arg2 as i32, arg3 as i32, arg4),
+        67 => sys_shmdt(arg1),
+        68 => sys_msgget(arg1 as i32, arg2 as i32),
+        69 => sys_msgsnd(arg1 as i32, arg2, arg3 as usize, arg4 as i32),
+        70 => sys_msgrcv(arg1 as i32, arg2, arg3 as usize, arg4 as i64, arg5 as i32),
+        71 => sys_msgctl(arg1 as i32, arg2 as i32, arg3),
         129 => sys_rt_sigqueueinfo(arg1 as i64, arg2 as i32, arg3),
-        240 => sys_sigqueue(arg1 as i64, arg2 as i32, arg3 as i64),
+        240 => sys_mq_open(arg1, arg2 as i32, arg3 as u32, arg4),
+        241 => sys_mq_unlink(arg1),
+        242 => sys_mq_timedsend(arg1 as i32, arg2, arg3 as usize, arg4 as u32, arg5),
+        243 => sys_mq_timedreceive(arg1 as i32, arg2, arg3 as usize, arg4 as u32, arg5),
+        244 => sys_mq_notify(arg1 as i32, arg2),
+        245 => sys_mq_getsetattr(arg1 as i32, arg2, arg3),
         72 => sys_fcntl(arg1 as usize, arg2, arg3),
         73 => sys_flock(arg1 as usize, arg2 as i32),
         74 => sys_fsync(arg1 as usize),
@@ -835,10 +831,8 @@ pub extern "C" fn syscall_rust_handler(
         171 => sys_setdomainname(arg1, arg2 as usize),
         186 => sys_gettid(),
         202 => {
-            let (pid, tid) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
-            if pid == 12 {
-                crate::println!("[EPHY-FUTEX] tid={} uaddr={:#x} op={:#x} val={:#x}", tid, arg1, arg2 as i32, arg3 as u32);
-            }
+            let tid = crate::tasks::current_thread().map(|t| t.id).unwrap_or(0);
+            crate::trace!(TraceId::Syscall, "futex tid={} uaddr={:#x} op={:#x} val={:#x}", tid, arg1, arg2 as i32, arg3 as u32);
             sys_futex(
                 arg1 as *mut u32,
                 arg2 as i32,
@@ -850,12 +844,21 @@ pub extern "C" fn syscall_rust_handler(
         }
         217 => sys_getdents64(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         101 => misc::sys_ptrace(arg1 as i32, arg2 as i64, arg3, arg4),
-        200 => sys_tgkill(arg1 as i64, arg2 as i64, arg3 as i32),
-         218 => sys_set_tid_address(arg1),
+        142 => misc::sys_sched_setparam(arg1 as i32, arg2),
+        143 => misc::sys_sched_getparam(arg1 as i32, arg2),
+        144 => misc::sys_sched_setscheduler(arg1 as i32, arg2 as i32, arg3),
+        145 => misc::sys_sched_getscheduler(arg1 as i32),
+        146 => misc::sys_sched_get_priority_max(arg1 as i32),
+        147 => misc::sys_sched_get_priority_min(arg1 as i32),
+        148 => misc::sys_sched_rr_get_interval(arg1 as i32, arg2),
+        200 => sys_tkill(arg1 as i64, arg2 as i32),
+        218 => sys_set_tid_address(arg1),
+        220 => sys_semtimedop(arg1 as i32, arg2, arg3 as usize, arg4),
         228 => sys_clock_gettime(arg1 as i32, arg2),
         229 => sys_clock_getres(arg1 as i32, arg2),
         230 => sys_clock_nanosleep(arg1 as i32, arg2 as i32, arg3, arg4),
-        234 => sys_rt_tgsigqueueinfo(arg1 as i64, arg2 as i64, arg3 as i32, arg4),
+        234 => sys_tgkill(arg1 as i64, arg2 as i64, arg3 as i32),
+        297 => sys_rt_tgsigqueueinfo(arg1 as i64, arg2 as i64, arg3 as i32, arg4),
         256 => sys_fstatat(arg1 as i32, arg2, arg3 as *mut Stat, arg4 as u32),
          258 => sys_mkdirat(arg1 as i32, arg2, arg3 as u32),
         // 268 = fchmodat. glibc's chmod() and Rust's fs::set_permissions() both
@@ -873,18 +876,7 @@ pub extern "C" fn syscall_rust_handler(
         624 => sys_grantpt(arg1 as u32),
         625 => sys_unlockpt(arg1 as u32),
         626 => sys_ptsname_r(arg1 as u32, arg2, arg3 as usize),
-         257 => {
-            let r = sys_openat(arg1 as i32, arg2, arg3, arg4);
-            if let Some(t) = crate::tasks::current_thread() {
-                if t.process.lock().pid == 12 && t.id == 17 {
-                    let path_str = crate::memory::space::read_user_cstring(arg2).unwrap_or_default();
-                    crate::println!("[OPENAT-EPHY] fd={:#x} path={}", r, path_str);
-                }
-            }
-            #[cfg(feature = "trace_syscalls")]
-            crate::println!("[sc-openat-ret] -> {:#x} ({})", r as i64, r as i64);
-            r
-        }
+        257 => sys_openat(arg1 as i32, arg2, arg3, arg4),
         262 => sys_fstatat(arg1 as i32, arg2, arg3 as *mut Stat, arg4 as u32),
         263 => sys_unlinkat(arg1 as i32, arg2, arg3 as u32),
         267 => sys_readlinkat(arg1 as i32, arg2, arg3 as *mut u8, arg4 as usize),
@@ -936,6 +928,7 @@ pub extern "C" fn syscall_rust_handler(
         291 => sys_epoll_create1(arg1 as i32),
         293 => sys_pipe(arg1 as *mut i32, (arg2 & 0x800) != 0),
         300 => sys_faccessat(arg1 as i32, arg2, arg3 as u32, arg4 as u32),
+        264 => fsio::sys_renameat(arg1 as i32, arg2, arg3 as i32, arg4),
         316 => fsio::sys_renameat(arg1 as i32, arg2, arg3 as i32, arg4),
         302 => sys_prlimit64(
             arg1 as i64,
@@ -989,10 +982,6 @@ pub extern "C" fn syscall_rust_handler(
 
     if result == 0x100000000 {
     }
-    // ponytail: TEMP-DIAG syscall census for the video-CPU investigation:
-    // per-number counters, reported in the 8s stats dump. Remove after.
-    SYSCALL_COUNTS[(sys_no as usize) & 511]
-        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // Apply a pending SIG_DFL stop or fatal signal synchronously before
     // returning to user mode. Signals are otherwise delivered only on
     // interrupt frames, which a tight syscall loop can starve indefinitely;
@@ -1003,6 +992,7 @@ pub extern "C" fn syscall_rust_handler(
     // ponytail: sc-exit is debug spam (slows --gl by 3x); gate behind trace feature
     #[cfg(feature = "trace_syscalls")]
     crate::println!("[sc-exit] {} -> {:#x} ({})", sys_no, result as i64, result as i64);
+    crate::arch::x86_64::cpu::cli();
     result
 }
 
@@ -1097,7 +1087,6 @@ fn sys_clock_nanosleep(_clockid: i32, _flags: i32, req_ptr: u64, rem_ptr: u64) -
 
 fn sys_exit(code: i32) -> ! {
     crate::dprintln!("User program exited with code {}.", code);
-    crate::dprintln!("[exit-tmp] pid={} code={}", crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0), code); // TEMP
     crate::tasks::exit_current_thread(code)
 }
 

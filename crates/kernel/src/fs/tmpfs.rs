@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use crate::fs::vfs::FileNode;
 use crate::memory::dsocache;
@@ -68,6 +68,11 @@ struct TmpInner {
     size: usize,
     pages: BTreeMap<u64, Box<[u8; TMPFS_PAGE]>>,
     children: BTreeMap<String, Arc<TmpFsNode>>,
+    /// The directory containing this node (its own `children` map holds this
+    /// node under `name`). `None` for the tmpfs root.
+    parent: Option<Weak<TmpFsNode>>,
+    /// This node's entry name within its parent's `children` map.
+    name: String,
     /// Permission bits, as `chmod` sets them.
     mode: u32,
     /// Owner, as `chown` sets them.
@@ -84,6 +89,8 @@ impl TmpFsNode {
                 size: 0,
                 pages: BTreeMap::new(),
                 children: BTreeMap::new(),
+                parent: None,
+                name: String::new(),
                 mode: mode & 0o7777,
                 uid,
                 gid,
@@ -99,6 +106,8 @@ impl TmpFsNode {
                 size: 0,
                 pages: BTreeMap::new(),
                 children: BTreeMap::new(),
+                parent: None,
+                name: String::new(),
                 mode: mode & 0o7777,
                 uid,
                 gid,
@@ -115,6 +124,8 @@ impl TmpFsNode {
                 size: target_len,
                 pages: BTreeMap::new(),
                 children: BTreeMap::new(),
+                parent: None,
+                name: String::new(),
                 mode: mode & 0o7777,
                 uid,
                 gid,
@@ -130,6 +141,8 @@ impl TmpFsNode {
                 size: 0,
                 pages: BTreeMap::new(),
                 children: BTreeMap::new(),
+                parent: None,
+                name: String::new(),
                 mode: mode & 0o7777,
                 uid,
                 gid,
@@ -219,10 +232,20 @@ fn resolve_with_depth(
                 // intermediate components always as dirs.
                 if !last || create_dirs {
                     let d = Arc::new(TmpFsNode::new_dir(0, 0, 0o755));
+                    {
+                        let mut din = d.inner.lock();
+                        din.parent = Some(Arc::downgrade(&current));
+                        din.name = String::from(*part);
+                    }
                     current.inner.lock().children.insert(String::from(*part), d.clone());
                     current = d;
                 } else if last && create_file {
                     let f = Arc::new(TmpFsNode::new_file(0, 0, 0o644));
+                    {
+                        let mut fin = f.inner.lock();
+                        fin.parent = Some(Arc::downgrade(&current));
+                        fin.name = String::from(*part);
+                    }
                     current.inner.lock().children.insert(String::from(*part), f.clone());
                     return Some(f as Arc<dyn FileNode>);
                 }
@@ -265,13 +288,14 @@ impl FileNode for TmpFsNode {
                 while done < n {
                     let pos = offset + done;
                     let page_no = (pos / TMPFS_PAGE) as u64;
+                    let page_byte_off = page_no * TMPFS_PAGE as u64;
                     let page_off = pos % TMPFS_PAGE;
                     let chunk = (TMPFS_PAGE - page_off).min(n - done);
-                    if let Some(frame) = dsocache::lookup_and_retain(self.cache_id, page_no) {
+                    if let Some(frame) = dsocache::lookup_and_retain(self.cache_id, page_byte_off) {
                         let frame_va = (frame.0 + HHDM_BASE.0) as *const u8;
                         let page_data = unsafe { core::slice::from_raw_parts(frame_va, TMPFS_PAGE) };
                         buf[done..done + chunk].copy_from_slice(&page_data[page_off..page_off + chunk]);
-                        dsocache::release(self.cache_id, page_no);
+                        dsocache::release(self.cache_id, page_byte_off);
                     } else if let Some(page) = inner.pages.get(&page_no) {
                         buf[done..done + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
                     } else {
@@ -340,6 +364,7 @@ impl FileNode for TmpFsNode {
         } else {
             TmpFsNode::new_file(uid, gid, mode)
         });
+        node.inner.lock().name = String::from(name);
         inner.children.insert(String::from(name), node.clone());
         Ok(node)
     }
@@ -421,6 +446,67 @@ impl FileNode for TmpFsNode {
             }
         }
         inner.children.remove(name).map(|_| ()).ok_or(0)
+    }
+
+    fn read_link(&self) -> Result<String, u64> {
+        let inner = self.inner.lock();
+        match &inner.node_type {
+            TmpNodeType::Symlink(target) => Ok(target.clone()),
+            _ => Err(crate::arch::x86_64::syscalls::EINVAL),
+        }
+    }
+
+    fn symlink(&self, name: &str, target: &str) -> Result<Arc<dyn FileNode>, u64> {
+        let mut inner = self.inner.lock();
+        if inner.children.contains_key(name) {
+            return Err(crate::arch::x86_64::syscalls::EEXIST);
+        }
+        let node = Arc::new(TmpFsNode::new_symlink(0, 0, 0o777, String::from(target)));
+        node.inner.lock().name = String::from(name);
+        inner.children.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn rename_child(&self, old_name: &str, new_name: &str) -> Result<(), u64> {
+        if old_name.is_empty() || new_name.is_empty() {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        let mut pinner = self.inner.lock();
+        let arc = pinner
+            .children
+            .remove(old_name)
+            .ok_or(crate::arch::x86_64::syscalls::ENOENT)?;
+        arc.inner.lock().name = String::from(new_name);
+        pinner.children.insert(String::from(new_name), arc);
+        Ok(())
+    }
+
+    fn rename(&self, new_name: &str) -> Result<(), u64> {
+        // `new_name` is the full target path; only the basename matters since
+        // the node stays within its own parent directory (same-directory
+        // rename, which is the common case).
+        let new_base = new_name.rsplit('/').next().unwrap_or(new_name);
+        if new_base.is_empty() {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        // Snapshot our current name and parent, then drop our lock before
+        // taking the parent's (opposite of the resolve() lock order, so no
+        // deadlock).
+        let (old_name, parent_opt) = {
+            let inner = self.inner.lock();
+            (inner.name.clone(), inner.parent.clone())
+        };
+        let Some(parent) = parent_opt.and_then(|w| w.upgrade()) else {
+            return Err(crate::arch::x86_64::syscalls::ENOSYS);
+        };
+        let mut pinner = parent.inner.lock();
+        let arc = pinner
+            .children
+            .remove(&old_name)
+            .ok_or(crate::arch::x86_64::syscalls::ENOENT)?;
+        pinner.children.insert(String::from(new_base), arc);
+        self.inner.lock().name = String::from(new_base);
+        Ok(())
     }
 
     fn cache_id(&self) -> u64 {

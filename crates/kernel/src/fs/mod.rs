@@ -299,7 +299,9 @@ fn lookup_relative_to_checked_inner(
         // /dev/null).
         match mnt.resolve(&rel, &|dir: &dyn FileNode| may_search(dir)) {
             crate::fs::mount::MountResolve::Found(vnode) => {
-                dentry_insert(&canonical, vnode.clone());
+                if !canonical.starts_with("/proc") && !canonical.starts_with("proc") {
+                    dentry_insert(&canonical, vnode.clone());
+                }
                 return Ok(vnode);
             }
             crate::fs::mount::MountResolve::Denied => return Err(LookupError::Denied),
@@ -338,7 +340,16 @@ fn lookup_relative_to_checked_inner(
                 } else if mnt.fstype == "sysfs" {
                     clean_owned = Some(alloc::format!("sys/{}", rel));
                 } else if !matches!(mnt.root, crate::fs::mount::MountRoot::Proc) {
-                    return Err(LookupError::NotFound);
+                    // The root filesystem mount ("/") covers every path. When it
+                    // returns NotFound the kernel's synthetic paths (/run/udev,
+                    // /dev/input, /sys, /proc, /tmp) must still be reachable
+                    // through the legacy hardcoded arms below. Only bail early
+                    // for non-root mounts whose fs has exclusive ownership of
+                    // the namespace it covers.
+                    if mnt.mountpoint != "/" {
+                        return Err(LookupError::NotFound);
+                    }
+                    // root mount: fall through to the hardcoded arms.
                 }
             }
         }

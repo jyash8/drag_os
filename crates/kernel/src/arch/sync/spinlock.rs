@@ -2,10 +2,20 @@ use core::{
     cell::UnsafeCell,
     hint::spin_loop,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::interrupts::{disable_interrupts, enable_interrupts, interrupts_enabled};
+
+/// Per-CPU: address of the `SpinLock` this core is currently blocked on, or 0.
+///
+/// Filled in while a core spins in `lock()` and cleared once it acquires. Used
+/// only by the deadlock diagnostic: when a lock's holder turns out to be
+/// itself blocked on a *second* lock, this exposes the full cycle (A holds X,
+/// waits on Y; B holds Y, waits on X) instead of just "someone is stuck".
+/// `pub` only so `nm` can resolve the printed address; not part of any API.
+#[doc(hidden)]
+pub static SPIN_WAIT_ON: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 pub struct SpinLock<T> {
     is_locked: AtomicBool,
@@ -128,6 +138,10 @@ impl<T> SpinLock<T> {
                         );
                     }
                 }
+                if my_cpu != u8::MAX {
+                    SPIN_WAIT_ON[my_cpu as usize]
+                        .store(self as *const _ as usize, Ordering::Relaxed);
+                }
                 spins += 1;
                 if spins > 200_000_000 {
                     let mut end = 0;
@@ -135,17 +149,42 @@ impl<T> SpinLock<T> {
                         end += 1;
                     }
                     let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
+                    let h_line = self.holder_line.load(Ordering::Relaxed);
+                    let h_file_ptr = self.holder_file.load(Ordering::Relaxed) as *const u8;
+                    let h_file_len = self.holder_file_len.load(Ordering::Relaxed) as usize;
+                    let h_file = if h_file_ptr.is_null() {
+                        "?"
+                    } else {
+                        core::str::from_utf8(unsafe {
+                            core::slice::from_raw_parts(h_file_ptr, h_file_len)
+                        })
+                        .unwrap_or("?")
+                    };
+                    let holder_cpu = self.holder_cpu.load(Ordering::Relaxed);
+                    let holder_wait_on = if (holder_cpu as usize) < SPIN_WAIT_ON.len() {
+                        SPIN_WAIT_ON[holder_cpu as usize].load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
                     panic!(
-                        "SPIN DEADLOCK on {:#x} ({}) my_cpu={} my_rip={:#x} holder_cpu={} holder_rip={:#x}",
+                        "SPIN DEADLOCK on {:#x} ({}) my_cpu={} my_rip={:#x} caller={}:{} holder_cpu={} holder_rip={:#x} holder_line={} holder_file={} holder_waiting_on={:#x}",
                         self as *const _ as usize,
                         name_str,
                         my_cpu,
                         my_rip,
-                        self.holder_cpu.load(Ordering::Relaxed),
+                        caller_loc.file(),
+                        caller_loc.line(),
+                        holder_cpu,
                         self.holder_rip.load(Ordering::Relaxed),
+                        h_line,
+                        h_file,
+                        holder_wait_on,
                     );
                 }
                 spin_loop();
+            }
+            if interrupts_enabled {
+                disable_interrupts();
             }
         }
 
@@ -157,6 +196,14 @@ impl<T> SpinLock<T> {
             .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
         self.holder_rip.store(caller_rip, Ordering::Relaxed);
         self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
+        self.holder_file
+            .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
+        self.holder_file_len
+            .store(caller_loc.file().len() as u32, Ordering::Relaxed);
+        let acquired_cpu = crate::smp::current_cpu_id() as usize;
+        if acquired_cpu < SPIN_WAIT_ON.len() {
+            SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
+        }
 
         SpinLockGuard {
             lock: self,
@@ -203,7 +250,16 @@ impl<T> SpinLock<T> {
             self.holder_cpu
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
             self.holder_rip.store(caller_rip, Ordering::Relaxed);
-            self.holder_line.store(core::panic::Location::caller().line(), Ordering::Relaxed);
+            let tloc = core::panic::Location::caller();
+            self.holder_line.store(tloc.line(), Ordering::Relaxed);
+            self.holder_file
+                .store(tloc.file().as_ptr() as u64, Ordering::Relaxed);
+            self.holder_file_len
+                .store(tloc.file().len() as u32, Ordering::Relaxed);
+            let acquired_cpu = crate::smp::current_cpu_id() as usize;
+            if acquired_cpu < SPIN_WAIT_ON.len() {
+                SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
+            }
             Some(SpinLockGuard {
                 lock: self,
                 saved_interrupt_state: interrupts_were_enabled,
@@ -255,6 +311,8 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
         self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.lock.holder_rip.store(0, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
+        self.lock.holder_file.store(0, Ordering::Relaxed);
+        self.lock.holder_file_len.store(0, Ordering::Relaxed);
         // Release the lock. Release ordering ensures all previous memory writes
         // are visible to other cores before they see the lock as unlocked.
         self.lock.is_locked.store(false, Ordering::Release);

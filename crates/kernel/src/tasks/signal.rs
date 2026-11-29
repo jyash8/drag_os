@@ -1,0 +1,284 @@
+use super::*;
+
+pub enum Delivery {
+    None,
+    Handled,
+    Die(i32),
+    Stopped,
+}
+
+/// The `Err` code `resume_with_signals` returns for [`Delivery::Stopped`].
+///
+/// Named rather than a bare `-1` because the scheduler matches on it, and
+/// `-1` is indistinguishable from a real exit code at the call site: a
+/// silently mismatched constant would kill the process with status 255
+/// instead of stopping it.
+///
+/// Negative so it can never collide with a `Die(128 + sig)` code, which is
+/// always positive.
+pub const STOPPED: i32 = -1;
+
+/// Stop the calling process on behalf of terminal job control (SIGTTIN /
+/// SIGTTOU), applying the stop *immediately* rather than queueing a signal for
+/// later delivery.
+///
+/// Why not just queue the signal: a thread that discovers it is in the
+/// background is inside a syscall, so its saved frame is a *kernel* frame
+/// (`cs == 0x8`), and `can_deliver` refuses to deliver to those (invariant 8).
+/// The signal would sit pending forever. Returning `EINTR` instead is also
+/// wrong — the caller sees a failed read and exits, which is not a stop.
+///
+/// Linux keeps the task asleep and stopped in the same `read`. This does the
+/// equivalent: mark the process stopped (so `pick_next` skips it) and let the
+/// caller park. `sys_kill(SIGCONT)` clears the flag and calls
+/// [`wake_parked_for_pid`], which is what lets the read continue.
+///
+/// Returns false when there is no current thread to stop.
+pub(crate) fn stop_self_for_tty_io(sig: i32) -> bool {
+    // Capture ppid before dropping the process lock. We must not hold
+    // process.lock() while taking SCHEDULER (wake_parked_for_pid) — that would
+    // violate the global lock order (process.lock() is innermost).
+    let ppid = match mark_self_stopped(sig) {
+        Some(ppid) => ppid,
+        None => return false,
+    };
+    crate::smp::signal_runnable();
+    // Wake parent's waitpid(WUNTRACED): a child that stops itself (SIGTTIN from
+    // a background terminal read, SIGTTOU from a background write, etc.) sets
+    // its own status to Stopped but nothing else notifies the parent. The
+    // parent may be parked in CHILD_WAIT_QUEUE waiting for the child to change
+    // state — wake it so it rescans and finds the stopped child.
+    //
+    // Only the wake, deliberately NOT a pending-SIGCHLD bit. That bit is what
+    // `sys_wait4`'s pre-park check and `block_current_thread` key off, and it
+    // is cleared only when a zombie is reaped. Setting it for a *stop* would
+    // make a blocking `waitpid(pid, NULL, 0)` (no WUNTRACED) on a merely-stopped
+    // child re-scan forever instead of parking: the scan finds nothing, the bit
+    // is still set, `block_current_thread` returns immediately, and the loop
+    // spins. The parked case is fully covered by the wake; the unparked case is
+    // covered because the parent's own scan sees the already-stopped child.
+    if ppid != 0 {
+        crate::tasks::wake_parked_for_pid(ppid);
+    }
+    true
+}
+
+/// Mark the calling process stopped on `sig` and return its `ppid`, or `None`
+/// when there is no current thread. Does the process/status bookkeeping only;
+/// callers do the parent wake-up (which takes SCHEDULER and so must run with
+/// `process.lock()` released).
+fn mark_self_stopped(sig: i32) -> Option<u64> {
+    let t = current_thread()?;
+    let ppid = {
+        let mut p = t.process.lock();
+        p.status = ProcessStatus::Stopped;
+        p.stopped.store(true, core::sync::atomic::Ordering::Release);
+        p.stop_signal = sig;
+        p.ppid
+    };
+    Some(ppid)
+}
+
+/// Is `sig` currently ignored (`SIG_IGN`) or blocked for the calling process?
+///
+/// Terminal job-control uses this to match Linux: a process that ignores or
+/// blocks `SIGTTIN`/`SIGTTOU` is *not* stopped by a background terminal
+/// read/write — the operation is allowed to proceed. Shells and job-control
+/// programs routinely set `SIGTTOU` to `SIG_IGN` around `tcsetpgrp`, and
+/// `n_tty` / `tty_check_change` honour it. Without this, such a program would
+/// be stopped anyway, diverging from Linux.
+pub(crate) fn signal_is_ignored_or_blocked(sig: i32) -> bool {
+    // `sigactions` covers signals 1..=32 (the array is `[SigAction; 32]`).
+    if sig < 1 || sig > 32 {
+        return false;
+    }
+    let t = match current_thread() {
+        Some(t) => t,
+        None => return false,
+    };
+    let p = t.process.lock();
+    let handler = p.sigactions[(sig - 1) as usize].sa_handler;
+    handler == 1 /* SIG_IGN */ || (t.sigmask & (1u64 << (sig - 1))) != 0
+}
+
+/// Convert the delivery of a pending signal into a **ptrace-stop**.
+///
+/// When `p` is traced (`tracer_pid != 0`), any pending signal except
+/// `SIGKILL` (must always kill) and `SIGCONT` (must always resume) stops the
+/// process so its tracer can inspect it before it is delivered — Linux's
+/// ptrace model. The signal bit is *consumed* here: like Linux, the stop
+/// signal is not delivered unless the tracer explicitly re-delivers it via
+/// `PTRACE_CONT(pid, sig)` / `PTRACE_DETACH`.
+///
+/// Reuses the job-control stop state (`ProcessStatus::Stopped` + `stopped` +
+/// `stop_signal`), which is exactly what `waitpid(WUNTRACED)` decodes as a
+/// stopped status. Returns the trapped signal, or `None` when `p` is not
+/// traced or nothing trap-eligible is pending.
+///
+/// Does **not** wake the tracer: callers run in different lock contexts and
+/// decide that themselves (the syscall boundary may wake freely; the tick
+/// path holds SCHEDULER and cannot).
+pub(crate) fn ptrace_trap(t: &mut Thread, p: &mut Process) -> Option<i32> {
+    if p.tracer_pid == 0 {
+        return None;
+    }
+    let ready = (t.pending | p.pending) & !t.sigmask;
+    let mut bits = ready;
+    let mut trap = 0i32;
+    while bits != 0 {
+        let s = bits.trailing_zeros() as i32 + 1;
+        bits &= bits - 1;
+        if s != SIGKILL && s != SIGCONT {
+            trap = s;
+            break;
+        }
+    }
+    if trap == 0 {
+        return None;
+    }
+    // Consume the signal; the tracer re-delivers it via CONT/DETACH.
+    t.pending &= !(1u64 << (trap - 1));
+    p.pending &= !(1u64 << (trap - 1));
+    t.sigqueue.retain(|i| i.signo != trap);
+    p.sigqueue.retain(|i| i.signo != trap);
+    if p.status != ProcessStatus::Stopped {
+        p.status = ProcessStatus::Stopped;
+        p.stopped.store(true, core::sync::atomic::Ordering::Release);
+    }
+    p.stop_signal = trap;
+    p.ptrace_sig = trap;
+    Some(trap)
+}
+
+/// Apply a pending, unblocked, SIG_DFL job-control stop or fatal signal
+/// synchronously at the syscall boundary.
+///
+/// DragOS delivers signals only on interrupt frames (timer/yield), and
+/// `can_deliver` refuses kernel frames (invariant 8). A process that loops on
+/// syscalls — `while (1) pause()`, a tight `read`/`write` loop — therefore
+/// spends almost all its time on kernel frames and can go arbitrarily long
+/// without a stop or fatal signal taking effect: `sysretq` has no signal path
+/// of its own. Linux applies these dispositions at the syscall's user-return
+/// boundary, so a terminal `SIGTSTP` or a `SIGTERM` always lands; this mirrors
+/// that from the syscall dispatcher's exit.
+///
+/// Only SIG_DFL stop signals (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) and SIG_DFL
+/// fatal signals are acted on here. Custom handlers, SIG_IGN, ignore-by-default
+/// signals (SIGCHLD etc.) and masked signals are left for the tick path, which
+/// is the only path that can build a user-frame handler — matching
+/// `check_fatal_signal`. This is the disposition-level analogue of that
+/// function, extended to stops.
+///
+/// A stop marks the process stopped and parks the thread until `SIGCONT`
+/// (`park_until_stopped_cleared` re-tests on every wake, so a resume racing the
+/// park is caught). A fatal signal terminates immediately via `exit_group`.
+pub(crate) fn apply_pending_signals_sync() {
+    loop {
+        let mut t = match current_thread() {
+            Some(t) => t,
+            None => return,
+        };
+        let ppid = {
+            let mut p = t.process.lock();
+            let ready = (t.pending | p.pending) & !t.sigmask;
+            if ready == 0 {
+                return;
+            }
+            // ptrace: a traced process stops on any pending signal (except
+            // SIGKILL / SIGCONT) instead of delivering it, so its tracer can
+            // inspect it first. The syscall boundary holds no scheduler lock,
+            // so waking the tracer's waitpid is safe here.
+            if p.tracer_pid != 0 {
+                let mut bits = ready;
+                let mut trap = 0i32;
+                while bits != 0 {
+                    let s = bits.trailing_zeros() as i32 + 1;
+                    bits &= bits - 1;
+                    if s != SIGKILL && s != SIGCONT {
+                        trap = s;
+                        break;
+                    }
+                }
+                if trap != 0 {
+                    // Consume the signal; the tracer re-delivers it via
+                    // PTRACE_CONT / PTRACE_DETACH.
+                    p.pending &= !(1u64 << (trap - 1));
+                    p.sigqueue.retain(|i| i.signo != trap);
+                    if p.status != ProcessStatus::Stopped {
+                        p.status = ProcessStatus::Stopped;
+                        p.stopped.store(true, core::sync::atomic::Ordering::Release);
+                    }
+                    p.stop_signal = trap;
+                    p.ptrace_sig = trap;
+                    // store snapshot (thread `t` is the running thread now)
+                    p.ptrace_thread = Some(t.clone());
+                    let tracer = p.tracer_pid;
+                    let ppid = p.ppid;
+                    drop(p);
+                    t.pending &= !(1u64 << (trap - 1));
+                    t.sigqueue.retain(|i| i.signo != trap);
+                    set_current_thread(Some(t));
+                    crate::smp::signal_runnable();
+                    wake_parked_for_pid(tracer);
+                    if ppid != 0 {
+                        wake_parked_for_pid(ppid);
+                    }
+                    let proc = current_thread().map(|t| t.process.clone());
+                    park_until_stopped_cleared(|| match &proc {
+                        Some(p) => !p.lock().stopped.load(core::sync::atomic::Ordering::Acquire),
+                        None => true,
+                    });
+                    continue;
+                }
+            }
+            let mut stop = 0i32;
+            let mut fatal = 0i32;
+            let mut bits = ready;
+            while bits != 0 {
+                let s = bits.trailing_zeros() as i32 + 1;
+                bits &= bits - 1;
+                // SIG_DFL only: anything else needs a user frame (tick path).
+                if p.sigactions[(s - 1) as usize].sa_handler != 0 {
+                    continue;
+                }
+                if sig_default_nonfatal(s) {
+                    if matches!(s, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && stop == 0 {
+                        stop = s;
+                    }
+                    // SIGCHLD / SIGURG / SIGWINCH / SIGIO / SIGCONT: leave for
+                    // the tick path (the SIGCHLD bit is also waitpid's wake bit).
+                } else if fatal == 0 {
+                    fatal = s;
+                }
+            }
+            if fatal != 0 {
+                // Drop the process lock before exit_group (it re-locks this
+                // process during teardown; the spinlock is non-reentrant).
+                drop(p);
+                exit_group(128 + fatal);
+            }
+            if stop == 0 {
+                return;
+            }
+            // Consume the stop bit and mark stopped, exactly as
+            // `deliver_pending`'s stop branch does at a user boundary.
+            t.pending &= !(1u64 << (stop - 1));
+            p.pending &= !(1u64 << (stop - 1));
+            p.status = ProcessStatus::Stopped;
+            p.stopped.store(true, core::sync::atomic::Ordering::Release);
+            p.stop_signal = stop;
+            p.ppid
+        };
+        set_current_thread(Some(t));
+        crate::smp::signal_runnable();
+        if ppid != 0 {
+            wake_parked_for_pid(ppid);
+        }
+        let proc = current_thread().map(|t| t.process.clone());
+        park_until_stopped_cleared(|| match &proc {
+            Some(p) => !p.lock().stopped.load(core::sync::atomic::Ordering::Acquire),
+            None => true,
+        });
+        // Resumed by SIGCONT: loop in case more signals are already pending.
+    }
+}

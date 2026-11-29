@@ -52,12 +52,12 @@ use drm_uapi::*;
 ///
 /// Error paths (request rejected, ioctl failed) still print unconditionally;
 /// only the success-path tracing is gated. Flip to `true` for bring-up.
-pub static DRM_TRACE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
+/// Whether GPU tracing is enabled — delegates to the unified kernel trace
+/// facility. Enable at runtime with
+/// `kernel::trace::set_trace(TraceId::Gpu, true)`.
 #[inline]
 pub fn trace() -> bool {
-    DRM_TRACE.load(core::sync::atomic::Ordering::Relaxed)
+    crate::trace::trace_enabled(crate::trace::TraceId::Gpu)
 }
 use crate::drivers::virtio::gpu::VirtioGpuRect;
 use self::virtgpu::VIRTGPU_MANAGER;
@@ -4007,6 +4007,7 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
     }));
     let fd = p.fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
         p.fd_table.push(None);
+        p.fd_cloexec.push(false);
         p.fd_table.len() - 1
     });
     p.fd_table[fd] = Some(open_file);

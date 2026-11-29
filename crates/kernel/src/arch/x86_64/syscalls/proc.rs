@@ -924,6 +924,7 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
         }));
         if old_p.fd_table.len() < 3 {
             old_p.fd_table.resize(3, None);
+            old_p.fd_cloexec.resize(3, false);
         }
         if old_p.fd_table[0].is_none() { old_p.fd_table[0] = Some(tty_vnode()); }
         if old_p.fd_table[1].is_none() { old_p.fd_table[1] = Some(tty_vnode()); }
@@ -1096,6 +1097,7 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
         // die before this syscall returns — the tick path can miss the window.
         if (pid as u64) == my_pid {
             crate::tasks::check_fatal_signal(sig);
+            crate::tasks::deliver_self_signal_sync(0);
         }
         return 0;
     }
@@ -1134,6 +1136,19 @@ fn queue_signal_ptrace(
             pid: from,
             value,
         });
+        // Snapshot the tracee for PTRACE_GETSIGINFO / PTRACE_GETREGSET before
+        // releasing the lock and waking the tracer; the tracer can then query
+        // the stop immediately. `apply_pending_signals_sync` would also set
+        // this, but it runs after `wake_parked_for_pid(tracer)` returns, so
+        // the tracer could otherwise observe a stop with no snapshot yet.
+        if p.ptrace_thread.is_none() {
+            p.ptrace_thread = p
+                .threads
+                .values()
+                .next()
+                .cloned()
+                .map(|a| (*a).clone());
+        }
         let ppid = p.ppid;
         drop(p);
         crate::tasks::wake_parked_for_pid(tracer);
@@ -1372,24 +1387,46 @@ pub(super) fn sys_rt_tgsigqueueinfo(tgid: i64, tid: i64, sig: i32, uinfo: u64) -
     ESRCH
 }
 
-pub(super) fn sys_tgkill(tgid: i64, _tid: i64, sig: i32) -> u64 {
+pub(super) fn sys_tkill(tid: i64, sig: i32) -> u64 {
+    sys_tgkill(tid, tid, sig)
+}
+
+pub(super) fn sys_tgkill(tgid: i64, tid: i64, sig: i32) -> u64 {
     let my_pid = with_current_process(|pp| pp.pid);
     if sig < 1 || sig > 31 {
         return EINVAL;
     }
+    // `tid` names a thread; on Linux it must belong to `tgid`, but glibc's
+    // `raise()` can hand a forked child a stale cached `tgid` (the pre-fork
+    // parent pid) while `tid` is correct. Resolve the target thread by `tid`
+    // first, then by `tgid`, so a self-directed signal reaches `my_pid`.
     let proc = {
         let table = PROCESS_TABLE.lock();
-        match table.get(&(tgid as u64)) {
-            Some(p) => p.clone(),
+        let by_tid = table
+            .get(&(tid as u64))
+            .cloned()
+            .or_else(|| {
+                table
+                    .values()
+                    .find(|p| p.lock().threads.contains_key(&(tid as u64)))
+                    .cloned()
+            });
+        match by_tid.or_else(|| table.get(&(tgid as u64)).cloned()) {
+            Some(p) => p,
             None => return ESRCH,
         }
     };
+    let is_self = proc.lock().pid == my_pid;
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_USER, 0);
-    // ponytail: self-directed fatal signals (glibc abort() pattern) must
-    // die before this syscall returns — the tick path can miss the window
-    // entirely, letting execution fall through to abort's hlt trap.
-    if (tgid as u64) == my_pid {
+    if is_self {
+        // ponytail: self-directed fatal signals (glibc abort() pattern) must
+        // die before this syscall returns — the tick path can miss the window
+        // entirely, letting execution fall through to abort's hlt trap.
         crate::tasks::check_fatal_signal(sig);
+        // A SIG_DFL stop or ptrace trap queued during this syscall was not
+        // visible at syscall entry (`pending_seen`); apply it before
+        // returning to user mode instead of running ahead into _exit.
+        crate::tasks::apply_pending_signals_sync();
     }
     0
 }

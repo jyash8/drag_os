@@ -196,35 +196,37 @@ fn load_image(
                     curr_vaddr += PAGE_SIZE;
                 }
             } else {
-                // Regular binary segment loading
-                let phys_start = allocator
-                    .alloc_pages(size_to_map / PAGE_SIZE as usize, PAGE_SIZE)
-                    .unwrap();
-
+                // Regular binary segment loading (page-by-page so adjacent PT_LOAD
+                // segments sharing a 4 KiB boundary page don't panic with AlreadyMapped).
                 let final_flags =
                     prot_to_flags(prot) | PageTableFlags::PRESENT | PageTableFlags::USER;
                 let load_flags = final_flags | PageTableFlags::WRITABLE;
-                mapper
-                    .map_range(
+                for page in (start_page..end_page).step_by(PAGE_SIZE as usize) {
+                    let phys = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
+                    match mapper.map_range(
                         allocator,
-                        VirtAddr(start_page),
-                        phys_start,
-                        size_to_map,
+                        VirtAddr(page),
+                        phys,
+                        PAGE_SIZE as usize,
                         load_flags,
-                    )
-                    .expect("Failed to map ELF segment!");
+                    ) {
+                        Ok(()) => unsafe {
+                            core::ptr::write_bytes(page as *mut u8, 0, PAGE_SIZE as usize);
+                        },
+                        Err(_) => {
+                            allocator.dealloc_pages(phys, 1);
+                            let _ = mapper.update_prot_4k(VirtAddr(page), load_flags);
+                        }
+                    }
+                    prot_updates.push((page, final_flags, false));
+                }
 
                 unsafe {
-                    core::ptr::write_bytes(start_page as *mut u8, 0, size_to_map);
                     let dest = vaddr as *mut u8;
                     let src = file_data[phdr.p_offset as usize..phdr.p_offset as usize + filesz].as_ptr();
                     if filesz > 0 {
                         core::ptr::copy_nonoverlapping(src, dest, filesz);
                     }
-                }
-
-                for page in (start_page..end_page).step_by(PAGE_SIZE as usize) {
-                    prot_updates.push((page, final_flags, false));
                 }
             }
 
@@ -419,6 +421,12 @@ pub fn load_elf(
     let stack_phys = allocator.alloc_pages(initial_stack_pages, PAGE_SIZE).unwrap();
     let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
 
+    // Fail the load instead of panicking. `load_image` runs with the caller's
+    // `FRAME_ALLOCATOR` guard held; a `panic!` here would never return, so the
+    // guard would never be dropped and the panicking core would halt holding
+    // FRAME_ALLOCATOR -- every other core then spins 200M times and panics
+    // with `SPIN DEADLOCK (FRAME_ALLOCATOR)`. Propagating the error lets
+    // `exec` drop the guard and report `LoadError::BadElf`.
     mapper
         .map_range(
             allocator,
@@ -427,7 +435,7 @@ pub fn load_elf(
             initial_stack_size,
             stack_flags,
         )
-        .expect("Failed to map user stack!");
+        .ok()?;
 
     let random_ptr = stack_top - 16;
     unsafe {

@@ -1,3 +1,9 @@
+# STATUS: PARTIAL — partially implemented; not yet complete.
+# mmap_file/file_demand_paging_fault/VmaKind::File exist; DSO cache refcounting (dsocache) not yet wired in.
+# See docs/superpowers/PROGRESS.md for current status.
+
+---
+
 # DSO Cache + MAP_SHARED Refcounting Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

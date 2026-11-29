@@ -478,7 +478,7 @@ mod tests {
         };
         assert_eq!(
             SeccompFilter::install(&prog),
-            Err(super::EINVAL),
+            Err(super::super::EINVAL),
             "empty filter should be rejected"
         );
     }
@@ -503,7 +503,7 @@ mod tests {
         let prog = make_filter(&insns);
         assert_eq!(
             SeccompFilter::install(&prog),
-            Err(super::EINVAL),
+            Err(super::super::EINVAL),
             "non-RET last instruction should be rejected"
         );
     }
@@ -563,7 +563,7 @@ mod tests {
         let prog = make_filter(&insns);
         assert_eq!(
             SeccompFilter::install(&prog),
-            Err(super::EINVAL),
+            Err(super::super::EINVAL),
             "filter without RET should be rejected"
         );
     }

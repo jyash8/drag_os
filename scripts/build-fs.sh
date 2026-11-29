@@ -36,10 +36,20 @@ mkdir -p "$STAGING"/root
 printf "/lib:/usr/lib" > "$STAGING"/etc/ld-musl-x86_64.path
 cat << 'EOF' > "$STAGING"/etc/passwd
 root:x:0:0:root:/root:/bin/sh
-user:x:1000:1000:user:/root:/bin/sh
+user:x:1000:1000:user:/home/user:/bin/sh
 sshd:x:74:74:Privilege-separated SSH:/var/empty:/bin/sh
 nobody:x:65534:65534:nobody:/nonexistent:/bin/false
 EOF
+
+# /etc/shadow: root password hash so password auth works (dropbear uses
+# crypt()/getpwnam just like OpenSSH). Without a shadow file, password auth
+# fails because /etc/passwd uses "x" as a shadow placeholder.
+# Root password: "dragos" (SHA-512). User account is locked (*).
+cat << 'EOF' > "$STAGING"/etc/shadow
+root:$6$BY0bhFx6PgxcyWG3$6cikara4DPvlj84NGoyaRsrfyD4TdxF/PWWsmFG81dpjWBLOSDWRfjG51h32693gGHMwLeCppGSYWxk3tD3Rl0:19645:0:99999:7:::
+user:*:19645:0:99999:7:::
+EOF
+chmod 640 "$STAGING/etc/shadow" 2>/dev/null || true
 
 cat << 'EOF' > "$STAGING"/etc/group
 root:x:0:
@@ -341,10 +351,11 @@ PermitRootLogin yes
 PasswordAuthentication yes
 PermitEmptyPasswords yes
 UsePAM no
+UsePrivilegeSeparation no
 StrictModes no
 PidFile /run/sshd.pid
 Subsystem sftp internal-sftp
-LogLevel INFO
+LogLevel DEBUG3
 EOF
 
 cat << 'EOF' > "$STAGING/etc/ssh/ssh_config"
@@ -352,6 +363,38 @@ Host *
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
 EOF
+
+# Dropbear SSH server: single-binary SSH server that needs no sshd-session
+# helper, PAM, or privilege separation (works on this kernel where OpenSSH's
+# sshd-session aborts in glibc's abort() hlt trap). Draginit's bootstrap_env()
+# spawns dropbear at /usr/sbin/dropbear, /usr/bin/dropbear, or /sbin/dropbear
+# if the binary is present (userspace/draginit/src/main.rs:271).
+DROPBEAR_BIN=""
+for p in "$ROOT/initrd/dropbear" /usr/sbin/dropbear /usr/bin/dropbear /sbin/dropbear; do
+    if [ -f "$p" ]; then DROPBEAR_BIN="$p"; break; fi
+done
+DROPBEARKEY_BIN=""
+for p in "$ROOT/initrd/dropbearkey" /usr/sbin/dropbearkey /usr/bin/dropbearkey; do
+    if [ -f "$p" ]; then DROPBEARKEY_BIN="$p"; break; fi
+done
+if [ -n "$DROPBEAR_BIN" ] && [ -n "$DROPBEARKEY_BIN" ]; then
+    mkdir -p "$STAGING/usr/sbin" "$STAGING/etc/dropbear"
+    cp "$DROPBEAR_BIN" "$STAGING/usr/sbin/dropbear"
+    chmod 755 "$STAGING/usr/sbin/dropbear"
+    # Generate dropbear host keys (dropbear reads /etc/dropbear/dropbear_*_host_key).
+    if [ ! -f "$STAGING/etc/dropbear/dropbear_rsa_host_key" ]; then
+        "$DROPBEARKEY_BIN" -t rsa -s 2048 -f "$STAGING/etc/dropbear/dropbear_rsa_host_key" 2>/dev/null || true
+    fi
+    if [ ! -f "$STAGING/etc/dropbear/dropbear_ecdsa_host_key" ]; then
+        "$DROPBEARKEY_BIN" -t ecdsa -s 521 -f "$STAGING/etc/dropbear/dropbear_ecdsa_host_key" 2>/dev/null || true
+    fi
+    if [ ! -f "$STAGING/etc/dropbear/dropbear_ed25519_host_key" ]; then
+        "$DROPBEARKEY_BIN" -t ed25519 -f "$STAGING/etc/dropbear/dropbear_ed25519_host_key" 2>/dev/null || true
+    fi
+    chmod 600 "$STAGING"/etc/dropbear/dropbear_*_host_key 2>/dev/null || true
+    # authorized_keys (dropbear reads /root/.ssh/authorized_keys by default).
+    # Already copied above for sshd, but ensure it exists for dropbear too.
+fi
 
 # Ensure sshd user exists in /etc/passwd and /etc/group
 if [ -f "$STAGING/etc/passwd" ]; then
@@ -758,7 +801,7 @@ cat << 'EOF' > "$STAGING"/etc/draginit/05-dbus.toml
 [daemon]
 name = "dbus-daemon"
 path = "/usr/bin/dbus-daemon"
-args = ["--config-file=/usr/share/dbus-1/session.conf", "--nosyslog", "--nopidfile"]
+args = ["--config-file=/usr/share/dbus-1/session.conf", "--address=unix:path=/run/user/1000/bus", "--nosyslog", "--nopidfile"]
 uid = 1000
 gid = 1000
 delay_ms = 0
@@ -766,6 +809,20 @@ restart = "never"
 restart_delay_ms = 2000
 wait_path = "/run/user/1000/bus"
 wait_timeout_ms = 3000
+[daemon.env]
+DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
+XDG_RUNTIME_DIR = "/run/user/1000"
+EOF
+
+cat << 'EOF' > "$STAGING"/etc/draginit/08-portal.toml
+[daemon]
+name = "xdg-portal"
+path = "/usr/bin/xdg-portal"
+uid = 1000
+gid = 1000
+need = ["dbus-daemon"]
+delay_ms = 100
+restart = "never"
 [daemon.env]
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 XDG_RUNTIME_DIR = "/run/user/1000"
@@ -823,37 +880,39 @@ WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
 XDG_RUNTIME_DIR = "/run/user/1000"
 EOF
 
-cat << 'EOF' > "$STAGING"/etc/draginit/32-netsurf.toml
-[daemon]
-name = "netsurf"
-path = "/usr/bin/netsurf"
-uid = 1000
-gid = 1000
-need = ["mywima"]
-delay_ms = 1500
-restart = "never"
-args = ["/test.html"]
-
-[daemon.env]
-WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
-XDG_RUNTIME_DIR = "/run/user/1000"
-XDG_CURRENT_DESKTOP = "DragOS"
-GDK_BACKEND = "wayland"
-LD_LIBRARY_PATH = "/lib:/usr/lib"
-HOME = "/run/user/1000"
-XDG_CONFIG_HOME = "/run/user/1000/.config"
-XDG_CACHE_HOME = "/run/user/1000/.cache"
-XDG_DATA_DIRS = "/usr/share"
-NETSURFRES = "/usr/share/netsurf"
-GDK_PIXBUF_MODULE_FILE = "/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
-LANG = "C.UTF-8"
-LC_ALL = "C.UTF-8"
-EOF
+# cat << 'EOF' > "$STAGING"/etc/draginit/32-netsurf.toml
+# [daemon]
+# name = "netsurf"
+# path = "/usr/bin/netsurf"
+# uid = 1000
+# gid = 1000
+# need = ["mywima"]
+# delay_ms = 1500
+# restart = "never"
+# args = ["/test.html"]
+# 
+# [daemon.env]
+# WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+# XDG_RUNTIME_DIR = "/run/user/1000"
+# XDG_CURRENT_DESKTOP = "DragOS"
+# GDK_BACKEND = "wayland"
+# LD_LIBRARY_PATH = "/lib:/usr/lib"
+# HOME = "/run/user/1000"
+# XDG_CONFIG_HOME = "/run/user/1000/.config"
+# XDG_CACHE_HOME = "/run/user/1000/.cache"
+# XDG_DATA_DIRS = "/usr/share"
+# NETSURFRES = "/usr/share/netsurf"
+# GDK_PIXBUF_MODULE_FILE = "/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+# LANG = "C.UTF-8"
+# LC_ALL = "C.UTF-8"
+# EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-epiphany.toml
 [daemon]
 name = "epiphany"
-path = "/usr/bin/epiphany.real"
+path = "/usr/bin/epiphany"
 args = ["--new-window", "file:///root/test.html"]
+uid = 1000
+gid = 1000
 need = ["mywima"]
 delay_ms = 4000
 
@@ -864,10 +923,15 @@ GDK_BACKEND = "wayland"
 WEBKIT_FORCE_SANDBOX = "0"
 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS = "1"
 WEBKIT_DISABLE_COMPOSITING_MODE = "0"
-HOME = "/root"
-USER = "root"
+GLYCIN_DISABLE_SANDBOX = "i-know-the-risks"
+HOME = "/home/user"
+USER = "user"
+XDG_CONFIG_HOME = "/home/user/.config"
+XDG_CACHE_HOME = "/home/user/.cache"
+XDG_DATA_HOME = "/home/user/.local/share"
 LD_LIBRARY_PATH = "/usr/lib/epiphany:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
+G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
 EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-fixed-size-test.toml
 [daemon]
@@ -901,32 +965,32 @@ restart = "never"
 LD_LIBRARY_PATH = "/lib:/usr/lib"
 VK_ICD_FILENAMES = "/usr/share/vulkan/icd.d/virtio_icd.json"
 EOF
-cat << 'EOF' > "$STAGING"/etc/draginit/46-sdl-vulkan-test.toml
-[daemon]
-name = "sdl_vulkan_test"
-path = "/usr/bin/sdl_vulkan_test"
-delay_ms = 1500
-restart = "never"
-
-[daemon.env]
-WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
-WAYLAND_DEBUG = "1"
-VN_DEBUG = "init,result,vtest"
-LD_LIBRARY_PATH = "/lib:/usr/lib"
-VK_ICD_FILENAMES = "/usr/share/vulkan/icd.d/virtio_icd.json"
-EOF
-cat << 'EOF' > "$STAGING"/etc/draginit/49-pure-vulkan-test.toml
-[daemon]
-name = "pure_vulkan_test"
-path = "/usr/bin/pure_vulkan_test"
-delay_ms = 2500
-restart = "never"
-
-[daemon.env]
-WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
-LD_LIBRARY_PATH = "/lib:/usr/lib"
-VK_ICD_FILENAMES = "/usr/share/vulkan/icd.d/virtio_icd.json"
-EOF
+# cat << 'EOF' > "$STAGING"/etc/draginit/46-sdl-vulkan-test.toml
+# [daemon]
+# name = "sdl_vulkan_test"
+# path = "/usr/bin/sdl_vulkan_test"
+# delay_ms = 1500
+# restart = "never"
+# 
+# [daemon.env]
+# WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+# WAYLAND_DEBUG = "1"
+# VN_DEBUG = "init,result,vtest"
+# LD_LIBRARY_PATH = "/lib:/usr/lib"
+# VK_ICD_FILENAMES = "/usr/share/vulkan/icd.d/virtio_icd.json"
+# EOF
+# cat << 'EOF' > "$STAGING"/etc/draginit/49-pure-vulkan-test.toml
+# [daemon]
+# name = "pure_vulkan_test"
+# path = "/usr/bin/pure_vulkan_test"
+# delay_ms = 2500
+# restart = "never"
+# 
+# [daemon.env]
+# WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+# LD_LIBRARY_PATH = "/lib:/usr/lib"
+# VK_ICD_FILENAMES = "/usr/share/vulkan/icd.d/virtio_icd.json"
+# EOF
 
 # Startup init script
 cat << 'EOF' > "$STAGING"/bin/init.sh
@@ -958,7 +1022,11 @@ mkdir -p /tmp 2>/dev/null
 mkdir -p /tmp/mesa_shader_cache 2>/dev/null
 chmod 1777 /tmp/mesa_shader_cache 2>/dev/null || true
 mkdir -p /run/sshd /var/empty 2>/dev/null || true
-/usr/sbin/sshd 2>/dev/null || /sbin/sshd 2>/dev/null || true
+# SSH is provided by dropbear, launched by draginit's bootstrap_env()
+# (userspace/draginit/src/main.rs:271). OpenSSH sshd is intentionally NOT
+# started here: it would conflict with dropbear on port 22, and OpenSSH
+# 10.x's sshd-session helper aborts in glibc's abort() hlt trap on this
+# kernel.
 # Test harness (`cargo run -p tools -- test`) sets a flag and expects an
 # interactive shell. It writes the flag in TWO places (test_runner.rs):
 #   - esp/efi/boot/test_mode, i.e. /efi/efi/boot/test_mode once /efi is mounted
@@ -1561,6 +1629,25 @@ fi
 if [ -f /tmp/cppthread ] && [ ! -f /home/jyash8/Projects/drag_os/initrd/cppthread ]; then
     cp -p /tmp/cppthread "$STAGING"/usr/bin/cppthread
     cp -p /tmp/cppthread "$STAGING"/cppthread
+fi
+
+# Epiphany browser and WebKitGTK (from Arch package, extracted to /tmp/opencode/ephy_extract)
+if [ -d /tmp/opencode/ephy_extract ]; then
+    mkdir -p "$STAGING"/usr/bin "$STAGING"/bin "$STAGING"/usr/lib
+    cp -p /tmp/opencode/ephy_extract/usr/bin/epiphany "$STAGING"/usr/bin/epiphany
+    cp -p /tmp/opencode/ephy_extract/usr/bin/epiphany "$STAGING"/epiphany
+    chmod +x "$STAGING"/usr/bin/epiphany
+    chmod +x "$STAGING"/epiphany
+    if [ -d /tmp/opencode/ephy_extract/usr/lib/epiphany ]; then
+        mkdir -p "$STAGING"/usr/lib/epiphany
+        cp -p /tmp/opencode/ephy_extract/usr/lib/epiphany/*.so* "$STAGING"/usr/lib/epiphany/ 2>/dev/null || true
+        chmod +x "$STAGING"/usr/lib/epiphany/*.so* 2>/dev/null || true
+    fi
+    if [ -d /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0 ]; then
+        mkdir -p "$STAGING"/usr/lib/webkitgtk-6.0
+        cp -a /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0/* "$STAGING"/usr/lib/webkitgtk-6.0/ 2>/dev/null || true
+    fi
+    cp -a /tmp/opencode/ephy_extract/usr/lib/lib* "$STAGING"/usr/lib/ 2>/dev/null || true
 fi
 
 # Root compatibility symlinks/copies

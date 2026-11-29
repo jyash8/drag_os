@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — design now reflected in the kernel source.
+# Archived under specs/done/.
+
+---
+
 # Sandbox Namespaces for Glycin / NetSurf — Design
 
 **Date:** 2026-11-18

@@ -114,6 +114,126 @@ pub fn write_setgroups(userns: &Arc<crate::fs::ns::UserNamespace>, buf: &[u8]) -
     }
 }
 
+/// /proc/<pid>/stat — process status with CPU time.
+///
+/// Fields (space-separated, Linux-compatible):
+///   pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt
+///   majflt cmajflt utime stime cutime cstime priority nice num_threads
+///   itrealvalue starttime vsize rss
+///
+/// utime/stime are in timer ticks (1 ms). Fields we do not track are 0.
+struct ProcStat {
+    pid: u64,
+    comm: String,
+    state: char,
+    ppid: u64,
+    pgrp: u64,
+    session: u64,
+    tty_nr: u64,
+    tpgid: u64,
+    flags: u64,
+    minflt: u64,
+    cminflt: u64,
+    majflt: u64,
+    cmajflt: u64,
+    utime: u64,
+    stime: u64,
+    cutime: i64,
+    cstime: i64,
+    priority: i64,
+    nice: i64,
+    num_threads: u64,
+    itrealvalue: u64,
+    starttime: u64,
+    vsize: u64,
+    rss: u64,
+}
+
+// Manual Debug impl so the output matches the Linux /proc/<pid>/stat layout
+// (space-separated values with comm in parentheses) rather than Rust's
+// default `Struct { field: value, ... }` representation.
+impl core::fmt::Debug for ProcStat {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} ({}) {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+            self.pid,
+            self.comm,
+            self.state,
+            self.ppid,
+            self.pgrp,
+            self.session,
+            self.tty_nr,
+            self.tpgid,
+            self.flags,
+            self.minflt,
+            self.cminflt,
+            self.majflt,
+            self.cmajflt,
+            self.utime,
+            self.stime,
+            self.cutime,
+            self.cstime,
+            self.priority,
+            self.nice,
+            self.num_threads,
+            self.itrealvalue,
+            self.starttime,
+            self.vsize,
+            self.rss,
+        )
+    }
+}
+
+pub fn stat_content(pid: u64) -> Option<String> {
+    let target = PROCESS_TABLE.lock().get(&pid).map(Arc::clone)?;
+    let p = target.lock();
+
+    let comm = p
+        .exe_path
+        .split('/')
+        .last()
+        .unwrap_or("")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+
+    let state = match p.status {
+        crate::tasks::ProcessStatus::Running => 'R',
+        crate::tasks::ProcessStatus::Stopped => 'T',
+        crate::tasks::ProcessStatus::Zombie => 'Z',
+    };
+
+    Some(format!(
+        "{:?}",
+        ProcStat {
+            pid: p.pid,
+            comm,
+            state,
+            ppid: p.ppid,
+            pgrp: p.pgid,
+            session: p.sid,
+            tty_nr: 0,
+            tpgid: 0,
+            flags: 0,
+            minflt: 0,
+            cminflt: 0,
+            majflt: 0,
+            cmajflt: 0,
+            utime: p.utime,
+            stime: p.stime,
+            cutime: 0,
+            cstime: 0,
+            priority: p.nice as i64,
+            nice: p.nice as i64,
+            num_threads: p.threads.len() as u64,
+            itrealvalue: 0,
+            starttime: 0,
+            vsize: 0,
+            rss: 0,
+        }
+    ))
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Proc file node
 // ────────────────────────────────────────────────────────────────────────────
@@ -147,6 +267,8 @@ pub enum ProcNode {
     AsoundPcm,
     /// /proc/asound/version
     AsoundVersion,
+    /// /proc/<pid>/stat — process status with CPU time (utime/stime in ticks).
+    ProcStat { pid: u64 },
 }
 
 /// Resolve a cleaned /proc path (without the "proc/" prefix) to a ProcFile.
@@ -204,6 +326,8 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
             let pid: u64 = pid_str.parse().unwrap();
             if parts.len() == 1 {
                 Some(ProcFile { node: ProcNode::Dir(vec![]) })
+            } else if parts[1] == "stat" {
+                Some(ProcFile { node: ProcNode::ProcStat { pid } })
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidNsDir { pid } })
@@ -279,6 +403,10 @@ impl FileNode for ProcNode {
             }
             ProcNode::UidMap => uid_map_content(),
             ProcNode::GidMap => gid_map_content(),
+            ProcNode::ProcStat { pid } => match stat_content(*pid) {
+                Some(s) => s,
+                None => String::new(),
+            },
             ProcNode::SetGroups => {
                 let thread = match crate::tasks::current_thread() {
                     Some(t) => t,
@@ -371,6 +499,7 @@ impl FileNode for ProcNode {
             ProcNode::SelfFd { .. } => 0o120000 | 0o777, // symlink
             ProcNode::SelfNsEntry { .. } | ProcNode::PidNsEntry { .. } => 0o120000 | 0o777, // symlink
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
+            ProcNode::ProcStat { .. } => 0o100000 | 0o444,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
         };
         st
@@ -408,6 +537,27 @@ impl FileNode for ProcNode {
             ProcNode::SelfNsEntry { name, target_ino }
             | ProcNode::PidNsEntry { name, target_ino, .. } => {
                 Ok(format!("{}:[{}]", name, target_ino))
+            }
+            ProcNode::SelfExe => {
+                if let Some(thread) = crate::tasks::current_thread() {
+                    let p = thread.process.lock();
+                    if !p.exe_path.is_empty() {
+                        return Ok(p.exe_path.clone());
+                    }
+                }
+                Ok(alloc::string::String::from("/bin/mywima"))
+            }
+            ProcNode::SelfFd { fd } => {
+                if let Some(thread) = crate::tasks::current_thread() {
+                    let p = thread.process.lock();
+                    if let Some(Some(slot)) = p.fd_table.get(*fd) {
+                        let file = slot.lock();
+                        if !file.path.is_empty() {
+                            return Ok(file.path.clone());
+                        }
+                    }
+                }
+                Ok(alloc::string::String::from("/dev/null"))
             }
             _ => Err(crate::arch::x86_64::syscalls::EINVAL),
         }
@@ -478,6 +628,10 @@ impl FileNode for ProcFile {
 
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
         self.node.list_dir()
+    }
+
+    fn read_link(&self) -> Result<alloc::string::String, u64> {
+        self.node.read_link()
     }
 
     fn unlink(&self, _name: &str) -> Result<(), u64> {

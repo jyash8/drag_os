@@ -1,3 +1,9 @@
+# STATUS: PARTIAL — partially implemented; not yet complete.
+# Overview/roadmap design; sub-projects implemented.
+# See docs/superpowers/PROGRESS.md for current status.
+
+---
+
 # DragOS Desktop Usability — Program Roadmap
 
 **Status:** design (awaiting review)

@@ -1,5 +1,6 @@
 //! Minimal AF_UNIX SOCK_STREAM + AF_INET via smoltcp.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -19,6 +20,7 @@ const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_SEQPACKET: u64 = 5;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 
@@ -27,17 +29,30 @@ pub const SCM_RIGHTS: u32 = 1;
 const MSG_DONTWAIT: i32 = 0x40;
 const MSG_PEEK: i32 = 0x2;
 
-/// Byte cap per direction; wayland messages are small.
-const SOCK_BUF_LIMIT: usize = 512 * 1024;
+/// Fixed ring-buffer capacity per direction (64 KiB).
+const RING_BUF_SIZE: usize = 65536;
 
-pub struct UnixMsg {
-    pub bytes: Vec<u8>,
+/// Byte cap per direction; wayland messages are small.
+const SOCK_BUF_LIMIT: usize = RING_BUF_SIZE;
+
+/// One message boundary in the ring buffer, plus optional SCM_RIGHTS fds.
+pub struct RingMsg {
+    pub len: usize,
     pub fds: Vec<Arc<SpinLock<OpenFile>>>,
+}
+
+/// Fixed-capacity 64 KiB ring buffer for one direction of a Unix stream.
+pub struct SockBuf {
+    pub buf: Box<[u8; RING_BUF_SIZE]>,
+    pub head: usize,
+    pub tail: usize,
+    pub count: usize,
+    pub msgs: VecDeque<RingMsg>,
 }
 
 pub struct UnixStream {
     /// bufs[0]: written by end 0, read by end 1. bufs[1]: reverse.
-    pub bufs: [SpinLock<VecDeque<UnixMsg>>; 2],
+    pub bufs: [SpinLock<SockBuf>; 2],
     pub buffered: [core::sync::atomic::AtomicUsize; 2],
     /// 1 while the owning end lives, 0 once its last SockInner dropped.
     pub opened: [core::sync::atomic::AtomicUsize; 2],
@@ -47,7 +62,22 @@ impl UnixStream {
     fn new() -> Self {
         use core::sync::atomic::AtomicUsize;
         Self {
-            bufs: [SpinLock::new(VecDeque::new()), SpinLock::new(VecDeque::new())],
+            bufs: [
+                SpinLock::new(SockBuf {
+                    buf: Box::new([0u8; RING_BUF_SIZE]),
+                    head: 0,
+                    tail: 0,
+                    count: 0,
+                    msgs: VecDeque::new(),
+                }),
+                SpinLock::new(SockBuf {
+                    buf: Box::new([0u8; RING_BUF_SIZE]),
+                    head: 0,
+                    tail: 0,
+                    count: 0,
+                    msgs: VecDeque::new(),
+                }),
+            ],
             buffered: [AtomicUsize::new(0), AtomicUsize::new(0)],
             opened: [AtomicUsize::new(1), AtomicUsize::new(1)],
         }
@@ -89,9 +119,13 @@ impl Drop for SockInner {
             SockKind::Connected(stream, my_end) => {
                 stream.opened[*my_end]
                     .fetch_sub(1, core::sync::atomic::Ordering::Release);
-                // Drain our queue so buffered counts stay honest.
+                // Drain our ring buffer so buffered counts stay honest.
                 let mut q = stream.bufs[*my_end].lock();
-                while q.pop_front().is_some() {}
+                q.msgs.clear();
+                q.head = 0;
+                q.tail = 0;
+                q.count = 0;
+                stream.buffered[*my_end].store(0, core::sync::atomic::Ordering::Release);
             }
             SockKind::Listening { path, .. } => {
                 if let Some(mut l) = LISTENERS.try_lock() {
@@ -165,7 +199,21 @@ pub struct InetInner {
 
 impl Drop for InetInner {
     fn drop(&mut self) {
-        // Remove socket from the global set; ignore if already removed or not init.
+        // Gracefully close the TCP socket so a FIN is sent to the peer before
+        // we drop the socket from the smoltcp set. Without this, the peer
+        // never sees the connection close and blocks forever waiting for data
+        // (e.g. dropbear's session shell exits but the client hangs on read).
+        //
+        // sock.close() only queues the FIN in smoltcp; it is transmitted on
+        // the next poll(). We close, release the lock, poll to send the FIN,
+        // then remove the socket from the set.
+        if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
+            if let Some(set) = guard.as_mut() {
+                let sock = set.get_mut::<TcpSocket>(self.handle);
+                sock.close();
+            }
+        }
+        crate::net::poll();
         if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
             if let Some(set) = guard.as_mut() {
                 let _ = set.remove(self.handle);
@@ -294,6 +342,17 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
         }
         if nonblock {
             return Err(EAGAIN);
+        }
+        {
+            let pid = crate::tasks::current_thread()
+                .map(|t| t.process.lock().pid)
+                .unwrap_or(0);
+            let st = crate::net::SOCKETS
+                .lock()
+                .as_mut()
+                .map(|s| alloc::format!("{:?}", s.get_mut::<TcpSocket>(handle).state()))
+                .unwrap_or_default();
+            crate::dprintln!("[INET-BLOCK] pid={} state={}", pid, st);
         }
         block_current_thread(PendingBlock::PipeWait);
     }
@@ -625,6 +684,9 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
         if addr == 0 || len < 2 {
             return EINVAL;
         }
+        if !crate::memory::space::validate_user_read_range(addr, 2) {
+            return super::EFAULT;
+        }
         let family = unsafe { *(addr as *const u16) };
         if family != AF_INET as u16 && family != AF_INET6 as u16 {
             return EINVAL;
@@ -638,6 +700,9 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
     if let Some(udp) = get_udp(fd as i32) {
         if addr == 0 || len < 2 {
             return EINVAL;
+        }
+        if !crate::memory::space::validate_user_read_range(addr, 2) {
+            return super::EFAULT;
         }
         let family = unsafe { *(addr as *const u16) };
         if family != AF_INET as u16 && family != AF_INET6 as u16 {
@@ -689,7 +754,6 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
         l.insert(path.clone(), sock.clone())
     };
     drop(old);
-    crate::dprintln!("[bind-tmp] pid={} fd={} path={}", crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0), fd, path); // TEMP
     0
 }
 
@@ -867,6 +931,9 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
                     return ECONNREFUSED;
                 }
                 pending.push_back((stream.clone(), 0, client_cred));
+                if path.contains("bus") {
+                    crate::dprintln!("[dbus-connect] pid={} fd={}", client_cred.0, fd);
+                }
             }
             _ => return ECONNREFUSED,
         }
@@ -883,10 +950,21 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
     0
 }
 
+/// Record the close-on-exec flag for a newly allocated fd (parallel to
+/// `Process::fd_cloexec`). `alloc_fd_for_vnode` already pushed a matching
+/// `false` entry, so the index is guaranteed to exist.
+fn set_fd_cloexec(fd: usize, val: bool) {
+    if let Some(t) = crate::tasks::current_thread() {
+        let mut p = t.process.lock();
+        if fd < p.fd_cloexec.len() {
+            p.fd_cloexec[fd] = val;
+        }
+    }
+}
+
 /// 43 / 288 (accept4)
 pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
     let (ap, at) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
-    crate::dprintln!("[accept-tmp] pid={} tid={} accept(fd={})...", ap, at, fd); // TEMP
     if let Some(inet) = get_inet(fd as i32) {
         let is_listener = inet.lock().is_listener;
         if !is_listener {
@@ -966,11 +1044,15 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                         None => return super::ESRCH,
                     },
                 };
+                let cloexec = flags & SOCK_CLOEXEC != 0;
                 match super::epoll::alloc_fd_for_vnode(
                     VNode::InetSocket(Arc::new(SpinLock::new(client_inner))),
-                    if flags & SOCK_CLOEXEC != 0 { SOCK_CLOEXEC } else { 0 },
+                    if flags & SOCK_NONBLOCK != 0 { 0x800 } else { 0 },
                 ) {
-                    Ok((_, nfd)) => return nfd as u64,
+                    Ok((_, nfd)) => {
+                        set_fd_cloexec(nfd as usize, cloexec);
+                        return nfd as u64;
+                    }
                     Err(e) => return e,
                 }
             }
@@ -1018,14 +1100,14 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                             }
                         }
                     }
-                    let of_flags = (if flags & SOCK_CLOEXEC != 0 { SOCK_CLOEXEC } else { 0 })
-                        | (if flags & SOCK_NONBLOCK != 0 { 0x800 } else { 0 });
+                    let cloexec = flags & SOCK_CLOEXEC != 0;
+                    let of_flags = if flags & SOCK_NONBLOCK != 0 { 0x800 } else { 0 };
                     match super::epoll::alloc_fd_for_vnode(
                         VNode::UnixSocket(Arc::new(SpinLock::new(inner))),
                         of_flags,
                     ) {
                         Ok((_, nfd)) => {
-                            crate::dprintln!("[accept-tmp] pid={} path={} -> nfd={}", crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0), lpath, nfd); // TEMP
+                            set_fd_cloexec(nfd as usize, cloexec);
                             return nfd as u64;
                         }
                         Err(e) => return e,
@@ -1044,6 +1126,24 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
 }
 
 /// 44
+/// `nlmsg_pid` to stamp on kernel netlink replies.
+///
+/// This is the *sender's* port id, which callers bind to their own pid and
+/// verify on receive. Because a caller may run in a PID namespace
+/// (`bwrap --unshare-all` includes `CLONE_NEWPID`), `getpid()` returns the
+/// namespace-local pid, not the global kernel pid, so translate through pidns.
+fn netlink_reply_pid() -> u32 {
+    crate::tasks::current_thread()
+        .map(|t| {
+            let p = t.process.lock();
+            p.namespaces
+                .pidns
+                .to_local(p.pid as u64)
+                .unwrap_or(p.pid as u32)
+        })
+        .unwrap_or(0)
+}
+
 pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_len: u64) -> u64 {
     // Real UDP via smoltcp.
     if let Some(udp) = get_udp(fd as i32) {
@@ -1128,7 +1228,21 @@ pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_
                 let msg_type = u16::from_ne_bytes([data[4], data[5]]);
                 let msg_flags = u16::from_ne_bytes([data[6], data[7]]);
                 let msg_seq = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
-                if msg_flags & 0x4 != 0 {
+                if msg_flags & 0x300 != 0 {
+                    // NLM_F_DUMP (NLM_F_ROOT|NLM_F_MATCH): we have no route or
+                    // address table to enumerate, but the caller's receive loop
+                    // runs until it sees NLMSG_DONE. glibc's __check_pf (called
+                    // from getaddrinfo) issues RTM_GETLINK/RTM_GETADDR dumps and
+                    // would otherwise block forever waiting for a terminator.
+                    let mut done = alloc::vec![0u8; 20];
+                    done[0..4].copy_from_slice(&(20u32).to_ne_bytes());
+                    done[4..6].copy_from_slice(&(3u16).to_ne_bytes()); // NLMSG_DONE
+                    done[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
+                    done[12..16].copy_from_slice(&netlink_reply_pid().to_ne_bytes());
+                    // done[16..20] = 0: nlmsgerr.error = 0, "no error".
+                    sock.lock().netlink_rx.push_back(done);
+                    crate::tasks::wake_pipe_waiters();
+                } else if msg_flags & 0x4 != 0 {
                     // NLM_F_ACK: reply with NLMSG_ERROR carrying error 0 and
                     // the echoed request header, which is what `rtnl_do_request`
                     // reads to decide the request succeeded.
@@ -1136,21 +1250,7 @@ pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_
                     ack[0..4].copy_from_slice(&(36u32).to_ne_bytes());
                     ack[4..6].copy_from_slice(&(2u16).to_ne_bytes()); // NLMSG_ERROR
                     ack[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
-                    // The reply's nlmsg_pid is the *sender's* port id, which
-                    // bwrap set to its own pid and verifies on receive. Because
-                    // bwrap may run in a PID namespace (--unshare-all includes
-                    // CLONE_NEWPID), getpid() returns the namespace-local pid,
-                    // not the global kernel pid. Translate through pidns.
-                    let pid = crate::tasks::current_thread()
-                        .map(|t| {
-                            let p = t.process.lock();
-                            p.namespaces
-                                .pidns
-                                .to_local(p.pid as u64)
-                                .unwrap_or(p.pid as u32)
-                        })
-                        .unwrap_or(0);
-                    ack[12..16].copy_from_slice(&pid.to_ne_bytes());
+                    ack[12..16].copy_from_slice(&netlink_reply_pid().to_ne_bytes());
                     // nlmsgerr.error = 0 at offset 16.
                     let copy = msg_len.min(16).min(data.len());
                     ack[20..20 + copy].copy_from_slice(&data[..copy]);
@@ -1352,16 +1452,34 @@ pub fn sock_read(
                 _ => return Err(ENOTSOCK),
             };
             let mut q = stream.bufs[my_end].lock();
-            if let Some(front) = q.front_mut() {
-                let n = front.bytes.len().min(buf.len());
-                buf[..n].copy_from_slice(&front.bytes[..n]);
-                front.bytes.drain(..n);
-                stream.buffered[my_end]
-                    .fetch_sub(n, core::sync::atomic::Ordering::Release);
-                if front.bytes.is_empty() {
-                    q.pop_front();
+            if let Some(front) = q.msgs.front() {
+                if front.len > 0 {
+                    let n = front.len.min(buf.len());
+                    // Copy n bytes from head, wrap-aware.
+                    let mut read = 0;
+                    let mut head = q.head;
+                    while read < n {
+                        let chunk = (RING_BUF_SIZE - head).min(n - read);
+                        buf[read..read + chunk].copy_from_slice(&q.buf[head..head + chunk]);
+                        head = (head + chunk) % RING_BUF_SIZE;
+                        read += chunk;
+                    }
+                    q.head = head;
+                    q.count -= n;
+                    // Advance the front message; pop when fully consumed.
+                    if let Some(mut m) = q.msgs.front_mut() {
+                        m.len -= n;
+                        if m.len == 0 {
+                            q.msgs.pop_front();
+                        }
+                    }
+                    stream.buffered[my_end]
+                        .fetch_sub(n, core::sync::atomic::Ordering::Release);
+                    if crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0) == 3 {
+                        crate::dprintln!("[dbus-read] n={} preview={:?}", n, &buf[..n.min(32)]);
+                    }
+                    return Ok(n);
                 }
-                return Ok(n);
             }
             if !stream.peer_open(my_end) {
                 return Ok(0);
@@ -1391,16 +1509,30 @@ pub fn sock_write(
             if !stream.peer_open(my_end) {
                 return Err(super::EPIPE);
             }
-            let total = stream.buffered[peer]
-                .load(core::sync::atomic::Ordering::Acquire);
-            if total + buf.len() <= SOCK_BUF_LIMIT {
-                stream.bufs[peer].lock().push_back(UnixMsg {
-                    bytes: buf.to_vec(),
+            let mut q = stream.bufs[peer].lock();
+            if buf.len() <= RING_BUF_SIZE - q.count {
+                // Copy into ring at tail, wrap-aware. Zero heap allocation on hot path.
+                let mut written = 0;
+                let mut tail = q.tail;
+                while written < buf.len() {
+                    let chunk = (RING_BUF_SIZE - tail).min(buf.len() - written);
+                    q.buf[tail..tail + chunk].copy_from_slice(&buf[written..written + chunk]);
+                    tail = (tail + chunk) % RING_BUF_SIZE;
+                    written += chunk;
+                }
+                q.tail = tail;
+                q.count += buf.len();
+                q.msgs.push_back(RingMsg {
+                    len: buf.len(),
                     fds: Vec::new(),
                 });
                 stream.buffered[peer]
-                    .store(total + buf.len(), core::sync::atomic::Ordering::Release);
+                    .store(q.count, core::sync::atomic::Ordering::Release);
+                drop(q);
                 crate::tasks::wake_pipe_waiters();
+                if crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0) == 10 {
+                    crate::dprintln!("[epiphany-write] len={} preview={:?}", buf.len(), &buf[..buf.len().min(32)]);
+                }
                 return Ok(buf.len());
             }
         }
@@ -1421,10 +1553,10 @@ pub fn sock_queue_depths(sock: &Arc<SpinLock<SockInner>>) -> (usize, usize, usiz
             let q0 = stream.bufs[0].lock();
             let q1 = stream.bufs[1].lock();
             (
-                q0.len(),
-                q0.iter().map(|m| m.bytes.len()).sum::<usize>(),
-                q1.len(),
-                q1.iter().map(|m| m.bytes.len()).sum::<usize>(),
+                q0.msgs.len(),
+                q0.count,
+                q1.msgs.len(),
+                q1.count,
             )
         }
         _ => (usize::MAX, 0, 0, 0),
@@ -1443,8 +1575,8 @@ pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> (bool, bool) {    let 
     }
     match &s.kind {
         SockKind::Connected(stream, my_end) => {
-            let readable = !stream.bufs[*my_end].lock().is_empty()
-                || !stream.peer_open(*my_end);
+            let q = stream.bufs[*my_end].lock();
+            let readable = q.count > 0 || !stream.peer_open(*my_end);
             let writable = stream.peer_open(*my_end)
                 && stream.buffered[my_end ^ 1]
                     .load(core::sync::atomic::Ordering::Acquire)
@@ -1579,11 +1711,11 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                 _ => return super::EPIPE,
             };
             let peer = my_end ^ 1;
-            let total =
-                stream.buffered[peer].load(core::sync::atomic::Ordering::Acquire);
-            if total + payload.len() > SOCK_BUF_LIMIT {
+            let mut q = stream.bufs[peer].lock();
+            if q.count + payload.len() > RING_BUF_SIZE {
                 let nonblock =
                     s.nonblock || (flags as i32 & MSG_DONTWAIT != 0);
+                drop(q);
                 drop(s);
                 if nonblock {
                     return EAGAIN;
@@ -1592,14 +1724,22 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                 continue;
             }
             let plen = payload.len();
-            stream.bufs[peer].lock().push_back(UnixMsg {
-                bytes: payload,
-                fds,
-            });
-            stream.buffered[peer].store(
-                total + plen,
-                core::sync::atomic::Ordering::Release,
-            );
+            // Copy payload into ring at tail, wrap-aware. Zero heap allocation on hot path.
+            let mut written = 0;
+            let mut tail = q.tail;
+            while written < plen {
+                let chunk = (RING_BUF_SIZE - tail).min(plen - written);
+                q.buf[tail..tail + chunk]
+                    .copy_from_slice(&payload[written..written + chunk]);
+                tail = (tail + chunk) % RING_BUF_SIZE;
+                written += chunk;
+            }
+            q.tail = tail;
+            q.count += plen;
+            q.msgs.push_back(RingMsg { len: plen, fds });
+            stream.buffered[peer]
+                .store(q.count, core::sync::atomic::Ordering::Release);
+            drop(q);
             crate::tasks::wake_pipe_waiters();
             return plen as u64;
         }
@@ -1663,31 +1803,44 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     };
     let peek = flags as i32 & MSG_PEEK != 0;
 
-    loop {
-        let outcome;
-        {
+    // AF_NETLINK recvmsg. glibc's resolver receives route dumps with
+    // recvmsg(2), not recvfrom(2) (`__check_pf`, reached from getaddrinfo when
+    // a name has both A and AAAA answers). Netlink sockets are never
+    // `SockKind::Connected`, so before this branch they fell through to the
+    // `_ => return ENOTSOCK` arm below. glibc treats ENOTSOCK from a netlink
+    // recv as an impossible state and calls `__libc_message(do_abort, ...)`:
+    // "Unexpected error 88 on netlink descriptor N (address family 16)",
+    // aborting the process with SIGABRT (exit 134). That is what killed curl
+    // on www.example.com while info.cern.ch (A-only answer) succeeded.
+    {
+        let (is_netlink, proto) = {
             let s = sock.lock();
-            let (stream, my_end) = match &s.kind {
-                SockKind::Connected(st, e) => (st.clone(), *e),
-                _ => return ENOTSOCK,
-            };
-            let q = stream.bufs[my_end].lock();
-            if let Some(front) = q.front().map(|m| (m.bytes.clone(), m.fds.clone())) {
-                outcome = Ok(front);
-            } else if !stream.peer_open(my_end) {
-                outcome = Ok((Vec::new(), Vec::new()));
-            } else {
-                outcome = Err(EAGAIN);
-            }
-        }
+            (s.is_netlink, s.netlink_proto)
+        };
+        if is_netlink {
+            let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
+            loop {
+                let msg = if proto == 0 {
+                    sock.lock().netlink_rx.pop_front()
+                } else {
+                    crate::drivers::uevent::dequeue()
+                };
+                let msg = match msg {
+                    Some(m) => m,
+                    None => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                        block_current_thread(PendingBlock::PipeWait);
+                        continue;
+                    }
+                };
 
-        match outcome {
-            Ok((bytes, fds)) => {
-                // Copy out into caller iovecs.
+                // Copy the datagram into the caller's iovecs, truncating to
+                // their total length like Linux netlink does.
                 let mut written = 0usize;
-                let mut data: &[u8] = &bytes;
                 for i in 0..iovlen as usize {
-                    if data.is_empty() {
+                    if written >= msg.len() {
                         break;
                     }
                     let b = unsafe { *(iov.wrapping_add(i as u64 * 16) as *const u64) };
@@ -1700,124 +1853,228 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                     if !crate::memory::space::validate_user_write_range(b, l) {
                         return EINVAL;
                     }
-                    let n = data.len().min(l);
+                    let take = (msg.len() - written).min(l);
                     unsafe {
-                        core::ptr::copy_nonoverlapping(data.as_ptr(), b as *mut u8, n);
+                        core::ptr::copy_nonoverlapping(
+                            msg.as_ptr().add(written),
+                            b as *mut u8,
+                            take,
+                        );
                     }
-                    data = &data[n..];
-                    written += n;
+                    written += take;
                 }
-                if !peek && written > 0 {
-                    let s = sock.lock();
-                    if let SockKind::Connected(stream, my_end) = &s.kind {
-                        let mut q = stream.bufs[*my_end].lock();
-                        if let Some(mut m) = q.pop_front() {
-                            let total = m.bytes.len();
-                            m.bytes.drain(..written.min(total));
-                            stream.buffered[*my_end].fetch_sub(
-                                written.min(total),
-                                core::sync::atomic::Ordering::Release,
-                            );
-                            if !m.bytes.is_empty() {
-                                q.push_front(m);
-                            }
-                        }
-                    }
-                    crate::tasks::wake_pipe_waiters();
-                }
-                // SCM_RIGHTS attach.
-                let mut ctrl_used = 0u64;
-                if !fds.is_empty() && control != 0 && controllen >= 20 {
-                    let mut new_fds: Vec<i32> = Vec::new();
-                    for of in fds.iter() {
-                        let (vnode, path, oflags) = {
-                            let file = of.lock();
-                            (file.clone_vnode(), file.path.clone(), file.flags)
-                        };
-                        if let Ok((_pid, nfd)) = super::epoll::alloc_fd_for_vnode(vnode, 0) {
-                            if let Some(t) = crate::tasks::current_thread() {
-                                let p = t.process.lock();
-                                if let Some(Some(slot)) = p.fd_table.get(nfd) {
-                                    // ponytail: Linux shares the whole open file
-                                    // description over SCM_RIGHTS — flags (notably
-                                    // O_NONBLOCK) and path must follow the clone,
-                                    // or the receiver spuriously blocks forever.
-                                    let mut s = slot.lock();
-                                    s.flags = oflags;
-                                    if !path.is_empty() {
-                                        s.path = path.clone();
-                                    }
-                                }
-                            }
-                            // ponytail: SCM clones the description (not shared
-                            // like Linux); the clone still needs its own evdev
-                            // stream, minor riding in the cloned VNode.
-                            //
-                            // Collect the key+minor under process.lock(), then
-                            // drop it before registering. `input_register` reads
-                            // current_thread().process.lock() for its diagnostic
-                            // pid, and SpinLock is non-reentrant: holding
-                            // process.lock() across that call panicked the whole
-                            // kernel the first time a seatd-style compositor
-                            // received an input fd over SCM_RIGHTS.
-                            let input_stream = {
-                                let t = crate::tasks::current_thread();
-                                t.and_then(|t| {
-                                    let p = t.process.lock();
-                                    let slot = p.fd_table.get(nfd)?.as_ref()?;
-                                    let minor = match slot.lock().vnode {
-                                        crate::fs::vfs::VNode::InputEventDevice { minor }
-                                        | crate::fs::vfs::VNode::InputMiceDevice { minor } => minor,
-                                        _ => return None,
-                                    };
-                                    Some((alloc::sync::Arc::as_ptr(slot) as usize, minor))
-                                })
-                            };
-                            if let Some((key, minor)) = input_stream {
-                                crate::drivers::keyboard::input_register(key, minor);
-                            }
-                            crate::dprintln!("sys_recvmsg: SCM_RIGHTS installed fd={} path='{}'", nfd, path);
-                            new_fds.push(nfd as i32);
-                        }
-                    }
-                    let space = controllen.min(4096);
-                    let cmsg_len = 16 + new_fds.len() * 4;
-                    let clen = cmsg_len.div_ceil(8) * 8;
-                    if !new_fds.is_empty() && clen as u64 <= space {
-                        unsafe {
-                            (control as *mut u64).write(cmsg_len as u64);
-                            ((control.wrapping_add(8)) as *mut u32).write(SOL_SOCKET);
-                            ((control.wrapping_add(12)) as *mut u32).write(SCM_RIGHTS);
-                            for (i, f) in new_fds.iter().enumerate() {
-                                ((control.wrapping_add(16 + (i * 4) as u64)) as *mut i32)
-                                    .write(*f);
-                            }
-                        }
-                        ctrl_used = clen as u64;
-                    }
-                }
+
                 unsafe {
-                    (msg_ptr.wrapping_add(8) as *mut u64).write(0);
-                    (msg_ptr.wrapping_add(40) as *mut u64).write(ctrl_used);
-                    (msg_ptr.wrapping_add(48) as *mut i64).write(0);
+                    let name = *(msg_ptr as *const u64);
+                    let namelen = *(msg_ptr.wrapping_add(8) as *const u32);
+                    if name != 0
+                        && namelen >= 12
+                        && crate::memory::space::validate_user_write_range(name, 12)
+                    {
+                        // struct sockaddr_nl { family, pad, pid, groups }.
+                        // The reply comes from the kernel, so pid == 0; glibc
+                        // filters out messages whose source port is nonzero.
+                        *(name as *mut u16) = AF_NETLINK as u16;
+                        *(name.wrapping_add(2) as *mut u16) = 0;
+                        *(name.wrapping_add(4) as *mut u32) = 0;
+                        *(name.wrapping_add(8) as *mut u32) = 0;
+                        *(msg_ptr.wrapping_add(8) as *mut u32) = 12;
+                    } else {
+                        *(msg_ptr.wrapping_add(8) as *mut u32) = 0;
+                    }
+                    *(msg_ptr.wrapping_add(40) as *mut u64) = 0; // msg_controllen
+                    *(msg_ptr.wrapping_add(48) as *mut i32) = 0; // msg_flags
                 }
                 return written as u64;
             }
-            Err(EAGAIN) => {
-                let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
-                if nonblock {
-                    return EAGAIN;
-                }
-                block_current_thread(PendingBlock::PipeWait);
-            }
-            Err(e) => return e,
         }
+    }
+
+    loop {
+        let (mut written, fds, eof);
+        {
+            let s = sock.lock();
+            let (stream, my_end) = match &s.kind {
+                SockKind::Connected(st, e) => (st.clone(), *e),
+                _ => return ENOTSOCK,
+            };
+            let mut q = stream.bufs[my_end].lock();
+            if let Some(front) = q.msgs.front() {
+                if front.len > 0 {
+                    // Have data: copy from head into caller iovecs, wrap-aware.
+                    fds = front.fds.clone();
+                    let mut to_read = front.len;
+                    let mut head = q.head;
+                    written = 0;
+                    for i in 0..iovlen as usize {
+                        if written >= to_read {
+                            break;
+                        }
+                        let b = unsafe { *(iov.wrapping_add(i as u64 * 16) as *const u64) };
+                        let l = unsafe {
+                            *(iov.wrapping_add(i as u64 * 16).wrapping_add(8) as *const u64)
+                        } as usize;
+                        if b == 0 || l == 0 {
+                            continue;
+                        }
+                        if !crate::memory::space::validate_user_write_range(b, l) {
+                            return EINVAL;
+                        }
+                        let remaining = to_read - written;
+                        let n = remaining.min(l);
+                        // Copy n bytes from head, wrap-aware.
+                        let mut copied = 0;
+                        let mut h = head;
+                        while copied < n {
+                            let chunk = (RING_BUF_SIZE - h).min(n - copied);
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    q.buf[h..h + chunk].as_ptr(),
+                                    b as *mut u8,
+                                    chunk,
+                                );
+                            }
+                            h = (h + chunk) % RING_BUF_SIZE;
+                            copied += chunk;
+                        }
+                        head = h;
+                        written += n;
+                    }
+                    q.head = head;
+                    q.count -= written;
+                    // Advance front message(s); pop when fully consumed.
+                    let mut remaining = written;
+                    while remaining > 0 {
+                        if let Some(mut m) = q.msgs.front_mut() {
+                            let take = remaining.min(m.len);
+                            m.len -= take;
+                            remaining -= take;
+                            if m.len == 0 {
+                                q.msgs.pop_front();
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    stream.buffered[my_end].fetch_sub(
+                        written,
+                        core::sync::atomic::Ordering::Release,
+                    );
+                    eof = false;
+                } else {
+                    fds = Vec::new();
+                    written = 0;
+                    eof = false;
+                }
+            } else if !stream.peer_open(my_end) {
+                fds = Vec::new();
+                written = 0;
+                eof = true;
+            } else {
+                fds = Vec::new();
+                written = 0;
+                eof = false;
+            }
+        }
+
+        if !peek && written > 0 {
+            crate::tasks::wake_pipe_waiters();
+        }
+
+        // SCM_RIGHTS attach.
+        let mut ctrl_used = 0u64;
+        if !fds.is_empty() && control != 0 && controllen >= 20 {
+            let mut new_fds: Vec<i32> = Vec::new();
+            for of in fds.iter() {
+                let (vnode, path, oflags) = {
+                    let file = of.lock();
+                    (file.clone_vnode(), file.path.clone(), file.flags)
+                };
+                if let Ok((_pid, nfd)) = super::epoll::alloc_fd_for_vnode(vnode, 0) {
+                    if let Some(t) = crate::tasks::current_thread() {
+                        let p = t.process.lock();
+                        if let Some(Some(slot)) = p.fd_table.get(nfd) {
+                            // ponytail: Linux shares the whole open file
+                            // description over SCM_RIGHTS — flags (notably
+                            // O_NONBLOCK) and path must follow the clone,
+                            // or the receiver spuriously blocks forever.
+                            let mut s = slot.lock();
+                            s.flags = oflags;
+                            if !path.is_empty() {
+                                s.path = path.clone();
+                            }
+                        }
+                    }
+                    // ponytail: SCM clones the description (not shared
+                    // like Linux); the clone still needs its own evdev
+                    // stream, minor riding in the cloned VNode.
+                    //
+                    // Collect the key+minor under process.lock(), then
+                    // drop it before registering. `input_register` reads
+                    // current_thread().process.lock() for its diagnostic
+                    // pid, and SpinLock is non-reentrant: holding
+                    // process.lock() across that call panicked the whole
+                    // kernel the first time a seatd-style compositor
+                    // received an input fd over SCM_RIGHTS.
+                    let input_stream = {
+                        let t = crate::tasks::current_thread();
+                        t.and_then(|t| {
+                            let p = t.process.lock();
+                            let slot = p.fd_table.get(nfd)?.as_ref()?;
+                            let minor = match slot.lock().vnode {
+                                crate::fs::vfs::VNode::InputEventDevice { minor }
+                                | crate::fs::vfs::VNode::InputMiceDevice { minor } => minor,
+                                _ => return None,
+                            };
+                            Some((alloc::sync::Arc::as_ptr(slot) as usize, minor))
+                        })
+                    };
+                    if let Some((key, minor)) = input_stream {
+                        crate::drivers::keyboard::input_register(key, minor);
+                    }
+                    crate::dprintln!("sys_recvmsg: SCM_RIGHTS installed fd={} path='{}'", nfd, path);
+                    new_fds.push(nfd as i32);
+                }
+            }
+            let space = controllen.min(4096);
+            let cmsg_len = 16 + new_fds.len() * 4;
+            let clen = cmsg_len.div_ceil(8) * 8;
+            if !new_fds.is_empty() && clen as u64 <= space {
+                unsafe {
+                    (control as *mut u64).write(cmsg_len as u64);
+                    ((control.wrapping_add(8)) as *mut u32).write(SOL_SOCKET);
+                    ((control.wrapping_add(12)) as *mut u32).write(SCM_RIGHTS);
+                    for (i, f) in new_fds.iter().enumerate() {
+                        ((control.wrapping_add(16 + (i * 4) as u64)) as *mut i32)
+                            .write(*f);
+                    }
+                }
+                ctrl_used = clen as u64;
+            }
+        }
+        unsafe {
+            (msg_ptr.wrapping_add(8) as *mut u64).write(0);
+            (msg_ptr.wrapping_add(40) as *mut u64).write(ctrl_used);
+            (msg_ptr.wrapping_add(48) as *mut i64).write(0);
+        }
+        if eof {
+            return 0;
+        }
+        if written > 0 {
+            return written as u64;
+        }
+        let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
+        if nonblock {
+            return EAGAIN;
+        }
+        block_current_thread(PendingBlock::PipeWait);
     }
 }
 
 /// 53 — real bidirectional socketpair (replaces the pipe mock).
 pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
-    if dom != AF_UNIX || typ & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM {
+    let base_type = typ & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if dom != AF_UNIX || (base_type != SOCK_STREAM && base_type != SOCK_SEQPACKET && base_type != SOCK_DGRAM) {
         return EPROTONOSUPPORT;
     }
     if sv == 0 || !crate::memory::space::validate_user_write_range(sv, 8usize) {

@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — design now reflected in the kernel source.
+# Archived under specs/done/.
+
+---
+
 # A lower-privilege user — DragOS access control
 
 **Status:** design agreed, not yet implemented.

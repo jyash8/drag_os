@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — design now reflected in the kernel source.
+# Archived under specs/done/.
+
+---
+
 # Dual-Core SMP + Shared-Queue Scheduler (Redox-Hybrid)
 
 Date: 2026-08-12

@@ -58,6 +58,7 @@ pub const COM1_INTERRUPT_ID: u8 = PIC_1_OFFSET + 4;
 pub const MOUSE_INTERRUPT_ID: u8 = PIC_1_OFFSET + 12;
 pub const XHCI_INTERRUPT_ID: u8 = 0x40;
 pub const YIELD_INTERRUPT_ID: u8 = 0x81;
+pub const TLB_SHOOTDOWN_IPI_ID: u8 = 0xFE;
 
 pub static IDT: Lazy<Idt> = Lazy::new(|| {
     let mut idt = Idt::new();
@@ -90,6 +91,8 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
         .set_handler(mouse_interrupt_handler as *const () as u64, cs);
     idt.entries[XHCI_INTERRUPT_ID as usize]
         .set_handler(xhci_interrupt_handler as *const () as u64, cs);
+    idt.entries[TLB_SHOOTDOWN_IPI_ID as usize]
+        .set_handler(tlb_shootdown_handler as *const () as u64, cs);
 
     idt
 });
@@ -123,6 +126,11 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn divide_by_zero_handler(stack_frame: InterruptStackFrame) {
+    if (stack_frame.code_segment & 3) == 3 {
+        unsafe { core::arch::asm!("swapgs", options(nomem, nostack)); }
+        crate::println!("USER DIVIDE BY ZERO (#DE): rip={:#x}", stack_frame.instruction_pointer);
+        crate::tasks::exit_current_thread(128 + 8);
+    }
     panic!("EXCEPTION: DIVIDE BY ZERO\n{:#?}", stack_frame);
 }
 
@@ -311,6 +319,39 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     IN_NMI_DUMP.store(false, Ordering::SeqCst);
 }
 
+// ── TLB shootdown IPI handler ──────────────────────────────────────────────
+// Handles cross-core TLB invalidation IPIs sent by `flush_tlb_page` /
+// `flush_tlb_all_cores` in smp.rs. Can fire from user mode, so swapgs must
+// be balanced on entry/exit (AGENTS.md §4b).
+extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame) {
+    let from_user = (stack_frame.code_segment & 3) == 3;
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+
+    let addr = crate::smp::TLB_SHOOTDOWN_ADDR.load(core::sync::atomic::Ordering::Relaxed);
+    let flush_all =
+        crate::smp::TLB_SHOOTDOWN_ALL.load(core::sync::atomic::Ordering::Relaxed);
+
+    if flush_all {
+        unsafe {
+            let cr3 = crate::arch::x86_64::cpu::read_cr3();
+            core::arch::asm!("mov cr3, {}", in(reg) cr3.0 as u64, options(nostack, preserves_flags));
+        }
+    } else {
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        }
+    }
+
+    crate::arch::x86_64::apic::lapic_eoi();
+    crate::smp::TLB_SHOOTDOWN_ACKS.fetch_add(1, core::sync::atomic::Ordering::Release);
+
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+}
+
 // Note: Page faults push an extra 'error_code' to the stack.
 extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) {
     // ponytail: x86-interrupt ABI doesn't swapgs; we must do it ourselves on
@@ -358,6 +399,25 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
             }
             return;
+        }
+    }
+
+    // Spurious / stale TLB fault: if the page is present, writable, and user-accessible
+    // in the current page table, flush the TLB entry for this address and resume.
+    // On SMP systems or demand paging, another core or step may have populated/marked
+    // the page writable without an immediate cross-core TLB shootdown.
+    if from_user {
+        let cur_phys = crate::arch::x86_64::cpu::read_cr3();
+        if let Some((flags_bits, _phys)) = crate::memory::space::probe_leaf_pte(cur_phys, cr2) {
+            let is_p = (flags_bits & 1) != 0;
+            let is_w = (flags_bits & 2) != 0;
+            let is_u = (flags_bits & 4) != 0;
+            let is_write_fault = (error_code & (1 << 1)) != 0;
+            if is_p && is_u && (!is_write_fault || is_w) {
+                crate::memory::space::invlpg(cr2);
+                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                return;
+            }
         }
     }
 

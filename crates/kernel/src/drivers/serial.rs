@@ -28,7 +28,7 @@ impl SerialPort {
         unsafe {
             self.int_en.write(0x00); //     Disable all interrupts
             self.line_ctrl.write(0x80); //  Enable DLAB (set baud rate divisor)
-            self.data.write(0x03); //       Set divisor to 3 (lo byte) 38400 baud
+            self.data.write(0x01); //       Set divisor to 1 (lo byte) 115200 baud
             self.int_en.write(0x00); //                      (hi byte)
             self.line_ctrl.write(0x03); //  8 bits, no parity, one stop bit
             // Trigger a receive interrupt for every byte. A 14-byte threshold is

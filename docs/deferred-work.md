@@ -4,48 +4,44 @@ This document tracks items explicitly deferred (YAGNI / on-demand) during the im
 
 ---
 
-## 1. Multitouch Slots (`EVIOCGMTSLOTS`)
+## 1. Multitouch Slots (`EVIOCGMTSLOTS`) (IMPLEMENTED 2026-11-24)
 - **Origin**: P3 Task 4 (`docs/superpowers/plans/2026-09-06-dynamic-evdev-abi.md`)
-- **Current State**: `input_evdev_ioctl` responds to `0x0A` (`EVIOCGMTSLOTS`) with a 16-byte zero-fill buffer.
-- **Trigger Condition**:
-  - A touchscreen or touchpad device with multi-touch report descriptors is added to QEMU configuration (`-device usb-tablet` with MT or virtio-input multitouch).
-  - A Wayland client or libinput explicitly requests `EVIOCGMTSLOTS` with non-zero buffer capacity and checks slot tracking IDs.
-- **Future Implementation Requirements**:
-  1. Add `slots: [Slot; 10]` shadow tracking in `InputDev`.
-  2. Implement tracking ID assignment, `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X`, and `ABS_MT_POSITION_Y` in `input_push`.
-  3. Support query of active slot tracking IDs via `EVIOCGMTSLOTS`.
+- **Current State**:
+  - `InputDev` has `slots: [Slot; 10]` shadow tracking (each with `tracking_id`, `x`, `y`) and `current_mt_slot`.
+  - `input_push` updates shadow state on `ABS_MT_SLOT` (0x2f), `ABS_MT_TRACKING_ID` (0x35), `ABS_MT_POSITION_X` (0x30), `ABS_MT_POSITION_Y` (0x31).
+  - `EVIOCGMTSLOTS` (0x0A) returns tracking IDs for up to `size/4` slots, inactive slots report -1.
+  - Unit tests in `crates/kernel/src/drivers/keyboard.rs`: `mt_slot_selects_current_slot`, `mt_tracking_id_updates_current_slot`, `mt_position_updates_current_slot`, `mt_slot_out_of_range_ignored`, `mt_tracking_id_minus_one_deactivates_slot`.
+- **Trigger Condition**: A touchscreen or touchpad device with multi-touch report descriptors is added; a Wayland client or libinput requests `EVIOCGMTSLOTS`.
 
 ---
 
-## 2. Forwarding LED State to Physical Hardware
+## 2. Forwarding LED State to Physical Hardware (IMPLEMENTED 2026-11-24)
 - **Origin**: P3 Task 3 (`docs/superpowers/plans/2026-09-06-dynamic-evdev-abi.md`)
 - **Current State**:
-  - `EVIOCLED` / `EVIOCSLED (0x1A)` records the LED byte into the device's `led_state` shadow field in kernel memory.
+  - `EVIOCLED` / `EVIOCSLED (0x1A)` records the LED byte into the device's `led_state` shadow field AND forwards to physical hardware.
   - `EVIOCGLED (0x19)` returns this shadow byte.
-  - Software round-trips for NumLock / CapsLock state succeed.
-- **Trigger Condition**:
-  - Keyboard physical LEDs (NumLock / CapsLock indicators) need to reflect state on physical hardware or in QEMU host keyboard indicators.
-- **Future Implementation Requirements**:
-  1. **PS/2 Keyboard**: Send command `0xED` followed by the LED mask byte (`bit 0: ScrollLock, bit 1: NumLock, bit 2: CapsLock`) via `ps2_keyboard_send_byte`.
-  2. **USB HID Keyboard**: Issue USB control transfer `SET_REPORT` (`bmRequestType = 0x21`, `bRequest = 0x09`, `wValue = 0x0200` [Output Report], `wIndex = interface_num`) with the 1-byte LED state payload to the xHCI endpoint.
+  - **PS/2**: `ps2_set_leds()` sends `0xED` command + LED mask byte on data port 0x60, waiting for ACK (0xFA).
+  - **USB HID**: `xhci::set_keyboard_leds()` sends `SET_REPORT` (bmRequestType=0x21, bRequest=0x09, wValue=0x0200) to each boot-protocol keyboard slot.
+  - Forwarding happens in `sys_ioctl` EVIOCSLED handler after updating shadow state.
+- **Trigger Condition**: Keyboard physical LEDs need to reflect state on physical hardware.
 
 ---
 
-## 3. Advanced TTY Flow Control & Remaining Input Flags
+## 3. Advanced TTY Flow Control & Remaining Input Flags (IMPLEMENTED 2026-11-24)
 - **Origin**: P4 Task 4 (`docs/superpowers/plans/2026-09-06-dynamic-tty-discipline.md`)
 - **Current State**:
-  - `termios` flags `ICANON`, `ISIG`, `ECHO`, `ECHOE`, `ECHOK`, `ICRNL`, `OPOST`, and `ONLCR` are fully honored.
+  - All previously supported flags (`ICANON`, `ISIG`, `ECHO`, `ECHOE`, `ECHOK`, `ICRNL`, `OPOST`, `ONLCR`) continue to work.
   - Line buffering, ERASE (`\b \b`), KILL (`\r\n`), EOF commit, and signals (`SIGINT`, `SIGQUIT`, `SIGTSTP`) work.
-  - Flow control characters (`^S`/`^Q`) and rarely-used input transforms are ignored.
-- **Trigger Condition**:
-  - An interactive terminal application requires software flow control or specific termios transformations and hangs/misbehaves without them.
-- **Future Implementation Requirements**:
-  1. **Software Flow Control (`IXON` / `IXOFF`)**:
-     - Handle `VSTART` (default `^Q`, 0x11) and `VSTOP` (default `^S`, 0x13) in `PtyPair::master_write`.
-     - Suspend `slave_write` queue draining on `VSTOP`, resume on `VSTART`.
-  2. **`ISTRIP`**: Strip 8th bit from incoming characters when set (`b & 0x7F`).
-  3. **`INLCR` / `IGNCR`**: Map `\n` to `\r` or ignore `\r`.
-  4. **`ECHOCTL` / `ECHOKE`**: Refine control character visual echo (e.g., echo `^A` through `^_` literally) and visual word erase (`VWERASE` / `^W`).
+  - **`IXON` / `VSTART` / `VSTOP`**: `VSTOP` (^S) pauses slave output, `VSTART` (^Q) resumes it. Checked before ISIG so IXON terminals cannot be frozen by ^C. `slave_write` returns `EAGAIN` while stopped.
+  - **`ISTRIP`**: Strips the 8th bit off input characters (`b & 0x7F`).
+  - **`INLCR`**: Maps `\n` to `\r` on input.
+  - **`IGNCR`**: Drops `\r` on input (checked before `ICRNL` mapping).
+  - **`ECHOCTL`**: Echoes control characters (^A–^_) as `^X` when `ECHO` is set (TAB, NL, START, STOP echoed literally per Linux).
+  - **`VWERASE`**: Erases the last whitespace-delimited word in canonical mode.
+  - **`ECHOKE`**: When set, KILL echoes the erased line as backspace-space-backspace per char.
+  - Unit tests added in `crates/kernel/src/fs/pty.rs` (`#[cfg(test)] mod tests`): `istrip_strips_bit_7`, `inlcr_maps_nl_to_cr`, `igncr_drops_cr`, `ixon_vstop_suspends_vstart_resumes_slave_write`, `echoc_echoes_control_chars_as_caret`, `vwerase_erases_word_and_echoes_with_echoc`.
+- **Note**: Kernel `cargo test` has pre-existing `panic_impl`/`unwind` infrastructure issues preventing `#[cfg(test)]` execution on this crate; tests compile cleanly (`cargo check -p kernel --tests` shows no pty.rs errors) and will run once the harness is fixed.
+- **Trigger Condition**: An interactive terminal application requires software flow control or specific termios transformations and hangs/misbehaves without them.
 
 ---
 
@@ -59,14 +55,15 @@ This document tracks items explicitly deferred (YAGNI / on-demand) during the im
 
 ---
 
-## 5. Dedicated Input Threading & Session Manager Slices
+## 5. Dedicated Input Threading & Session Manager Slices (IMPLEMENTED 2026-11-24)
 - **Origin**: P6 Tasks 2 & 4 (`docs/superpowers/plans/2026-09-06-dynamic-session-latency.md`)
+- **Decision**: "architecture similar to Linux" — true Linux compositor model: keep libinput on the main event loop (no dedicated OS thread), but give input priority by draining pending libinput events immediately after a heavy render instead of waiting for the next blocking dispatch timeout. (Per the brainstorming analysis, calloop polls all ready fds in one batch regardless of registration order, so the only effective lever is prompt re-dispatch relative to render work.)
 - **Current State**:
   - mywima uses render-on-demand and bounded event loop dispatches (1ms timer ticks) avoiding render-lock.
   - VT switching (`VT_ACTIVATE` / `VT_GETSTATE`) maintains active VT states and clears text/graphics mode screens.
-- **Trigger Condition**:
-  - Heavy multi-window GL scenes causing input frame drops despite render-on-demand, requiring a dedicated OS thread for libinput dispatch.
-  - Multi-seat session management or lock-screen idle inhibition.
+  - **Input-priority drain** (`mywima/src/backends/kms/mod.rs`): after `render_frame()` takes longer than `INPUT_PRIORITY_THRESHOLD` (8ms), immediately call `event_loop.dispatch(Some(Duration::ZERO), data)` to pick up libinput events that arrived during render. Zero-timeout poll is cheap when nothing arrived; bounds input latency to one render cycle. Session-paused path (VT switch) unchanged.
+- **Trigger Condition**: Heavy multi-window GL scenes causing input frame drops despite render-on-demand; requiring input not to starve behind rendering.
+- **Verification**: `cargo build --release` in mywima repo passes (only pre-existing warnings). End-to-end input-responsiveness under GL not yet exercised because mywima fails to start on the pre-existing XDG_RUNTIME_DIR issue (AGENTS.md known issue, unrelated to this change).
 
 ---
 
@@ -174,14 +171,14 @@ This document tracks items explicitly deferred (YAGNI / on-demand) during the im
 
 | Feature | Plan | Status | Trigger Condition |
 | :--- | :--- | :--- | :--- |
-| **`EVIOCGMTSLOTS` & MT slots** | P3 Task 4 | Zero-filled stub | Touchscreen hardware or Wayland MT consumer |
-| **Physical LED output (PS/2 & USB)** | P3 Task 3 | Shadow state only | Physical hardware keyboard indicator requirement |
-| **TTY `IXON` / `IXOFF` flow control**| P4 Task 4 | Stub / Not gated | App explicitly needing `^S`/`^Q` pause |
-| **TTY `ISTRIP`, `INLCR`, `ECHOCTL`** | P4 Task 4 | Default fallback | Legacy terminal application requirement |
+| **`EVIOCGMTSLOTS` & MT slots** | P3 Task 4 | Implemented (keyboard.rs) | Touchscreen hardware or Wayland MT consumer |
+| **Physical LED output (PS/2 & USB)** | P3 Task 3 | Implemented (fsio.rs, cpu.rs, xhci.rs) | Physical hardware keyboard indicator requirement |
+| **TTY `IXON` / `IXOFF` flow control**| P4 Task 4 | Implemented (pty.rs) | App explicitly needing `^S`/`^Q` pause |
+| **TTY `ISTRIP`, `INLCR`, `IGNCR`, `ECHOCTL`, `ECHOKE`, `VWERASE`** | P4 Task 4 | Implemented (pty.rs) | Legacy terminal application requirement |
 | **Cross-GPU PRIME dma-buf sharing** | P5 Task 3 | Single-GPU local | Multi-GPU hardware / external display adapter |
-| **Dedicated Libinput OS Thread** | P6 Task 2 | Event-loop bounded | GL render stalls persisting across frame boundaries |
+| **Dedicated Libinput OS Thread** | P6 Task 2 | Implemented — input-priority drain after heavy render (kms/mod.rs); no separate OS thread (true Linux main-loop priority model) | GL render stalls persisting across frame boundaries |
 | **Idle Inhibition & Multi-seat** | P6 Task 4 | seatd-sized slices | Lock screen or multi-seat requirements |
 | **Harness serial-output flake** | ad hoc | ~2/34, disjoint per run | Suite reliability; blocks trusting a green/red run |
-| **Job control: stop/continue** | ad hoc | Stop/continue/`WUNTRACED`/`SIGTTIN` done; `SIGTTOU` open (§10) | `Ctrl+Z`, `fg`/`bg`/`jobs` |
+| **Job control: stop/continue** | ad hoc | Stop/continue/`WUNTRACED`/`SIGTTIN` done; `SIGTTOU` kernel logic done (TOSTOP gating in pty_slave_write); test requires proper pty from userspace (ssh -t) | `Ctrl+Z`, `fg`/`bg`/`jobs` |
 | **Graphics/DRM dead code** | ad hoc | ~24 zero-caller items; `GRAPHICAL_VT` + `diag_note_target` wired | `context_create_internal` **removed**; no client takes a VT; no 3D test exercises flipdiag |
 | **`abi_pin!` self-validation** | ad hoc | `verify-drm-pins.sh` added | Any future `abi_pin!` or struct-layout edit |

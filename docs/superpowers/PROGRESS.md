@@ -1,6 +1,30 @@
 # Progress Report — Test Harness + Shared Unit Tests
 
-Updated: 2026-08-20
+Updated: 2026-08-20 (plan/spec inventory refreshed 2026-11-29)
+
+## Plan / Spec inventory (as of 2026-11-29)
+
+Implemented design documents have been moved to `done/` subfolders and
+bannered `STATUS: IMPLEMENTED` so they are no longer mistaken for pending
+work. See the subfolders for the full list.
+
+**Implemented (archived):** `plans/done/` (30 files), `specs/done/` (7 files).
+Among them: SMP/multicore, APIC, VMA/MMIO mapping, syscall completion, kernel
+refactor phases, priority scheduling, DRM/KMS (phases 1–5), DSO cache, network
+curl, dynamic input/USB-HID/tty/evdev/graphics, virtgpu host3D blobs, mount
+subsystem, lower-privilege user, module-load pipeline, sandbox namespaces,
+mount-namespace features, COW/fork/execve, pointer-wallpaper-virgl.
+
+**Partial (bannered `STATUS: PARTIAL`, kept in place):**
+- `plans/2026-08-08-roadmap.md` — overview; most phases implemented.
+- `plans/2026-08-14-dso-cache-map-shared.md` — file mmap done; dso cache refcount not wired.
+- `plans/2026-09-06-dynamic-session-latency.md` — kernel scope limited; userspace (mywima) out of repo.
+- `plans/2026-10-27-kms-phase6-examples-tooling.md` — verification/tooling only.
+- `specs/2026-10-19-desktop-usability-roadmap-design.md` — overview design.
+
+**Active / unimplemented (kept as-is):**
+- `plans/2026-08-08-linux-kpi-complexity.md` — analysis-only; no kernel KPI layer.
+- `plans/2026-09-13-mywima-status-bar.md` / `specs/2026-09-13-mywima-status-bar-design.md` — mywima userspace feature, outside this repo.
 
 ## Status: Test Harness WORKING for `shared` (42 tests) — Kernel QEMU harness next
 

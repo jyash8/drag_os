@@ -625,7 +625,7 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         let mut config = QemuConfig::default();
         config.headless = true;
         config.memory = "2G".to_string();
-        config.smp = 2;
+        config.smp = 4;
         
         // Enable GL if required
         if tc.gl_only {
@@ -681,6 +681,7 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         let mut timed_out = false;
         let mut child_dropped = false;
         let mut command_sent = false;
+        let mut shell_ready_at: Option<Instant> = None;
         
         while start.elapsed() < timeout {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -692,6 +693,7 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
                         let _ = stdin.write_all(cmd.as_bytes());
                         let _ = stdin.flush();
                         command_sent = true;
+                        shell_ready_at = Some(Instant::now());
                     }
                     
                     for (i, expected) in tc.expected.iter().enumerate() {
@@ -725,6 +727,11 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         let _ = std::fs::remove_file(&test_mode_path);
         
         let all_found = found.iter().all(|&f| f);
+        // TEMP-DIAG: separate "slow boot" from "test itself hung / missed a marker".
+        let boot_s = shell_ready_at.map(|t| t.duration_since(start).as_secs_f64()).unwrap_or(-1.0);
+        let total_s = start.elapsed().as_secs_f64();
+        println!("[TIMING] {} boot={:.2}s total={:.2}s budget={}s cmd_sent={} found={:?}",
+            tc.name, boot_s, total_s, timeout.as_secs(), command_sent, found);
         
         if timed_out {
             println!("\x1b[31m[FAIL] {} - timed out after {}s\x1b[0m", tc.name, timeout.as_secs());

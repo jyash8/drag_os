@@ -536,6 +536,63 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask_ptr: u64) 
     0
 }
 
+pub(super) fn sys_sched_setparam(_pid: i32, param_ptr: u64) -> u64 {
+    if param_ptr == 0 || !validate_user_read_range(param_ptr, 4) {
+        return super::EFAULT;
+    }
+    0
+}
+
+pub(super) fn sys_sched_getparam(_pid: i32, param_ptr: u64) -> u64 {
+    if param_ptr == 0 || !validate_user_write_range(param_ptr, 4) {
+        return super::EFAULT;
+    }
+    unsafe {
+        *(param_ptr as *mut i32) = 0;
+    }
+    0
+}
+
+pub(super) fn sys_sched_setscheduler(_pid: i32, _policy: i32, param_ptr: u64) -> u64 {
+    if param_ptr != 0 && !validate_user_read_range(param_ptr, 4) {
+        return super::EFAULT;
+    }
+    0
+}
+
+pub(super) fn sys_sched_getscheduler(_pid: i32) -> u64 {
+    // Return SCHED_OTHER (0)
+    0
+}
+
+pub(super) fn sys_sched_get_priority_max(policy: i32) -> u64 {
+    match policy {
+        0 | 3 | 5 => 0, // SCHED_OTHER, SCHED_BATCH, SCHED_IDLE
+        1 | 2 => 99,    // SCHED_FIFO, SCHED_RR
+        _ => super::EINVAL,
+    }
+}
+
+pub(super) fn sys_sched_get_priority_min(policy: i32) -> u64 {
+    match policy {
+        0 | 3 | 5 => 0,
+        1 | 2 => 1,
+        _ => super::EINVAL,
+    }
+}
+
+pub(super) fn sys_sched_rr_get_interval(_pid: i32, tp_ptr: u64) -> u64 {
+    if tp_ptr == 0 || !validate_user_write_range(tp_ptr, 16) {
+        return super::EFAULT;
+    }
+    unsafe {
+        // 100ms round robin interval
+        *(tp_ptr as *mut u64) = 0; // tv_sec
+        *((tp_ptr + 8) as *mut u64) = 100_000_000; // tv_nsec
+    }
+    0
+}
+
 pub(super) fn sys_mlock(_addr: u64, _len: usize) -> u64 {
     // DragOS locks all kernel memory; user pages are never swapped.
     0

@@ -97,12 +97,6 @@ impl Terminal {
         }
     }
 
-    /// Repaint the active VT's dirty rows. This is the hot path: called after
-    /// every write, and cheap because only touched rows are drawn.
-    pub fn flush_dirty(&mut self) {
-        self.flush();
-    }
-
     /// Repaint a named VT's dirty rows.
     ///
     /// The line discipline echoes into whichever VT owns the tty, which is not

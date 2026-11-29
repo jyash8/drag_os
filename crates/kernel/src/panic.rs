@@ -12,6 +12,7 @@ pub unsafe fn force_unlock_serial() {
     }
 }
 
+#[cfg(not(test))] // blog_os: separate test-mode panic handler (see test_panic_handler)
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     // Disable interrupts immediately.
@@ -46,4 +47,29 @@ fn panic(info: &PanicInfo) -> ! {
     loop {
         hlt();
     }
+}
+
+/// Test-mode panic handler (blog_os `test_panic_handler`).
+///
+/// Prints the failure on serial and exits QEMU with `QemuExitCode::Failed`
+/// so `cargo test` reports a red test instead of hanging the machine.
+#[cfg(test)]
+pub fn test_panic_handler(info: &PanicInfo) -> ! {
+    cli();
+    unsafe {
+        force_unlock_serial();
+    }
+    crate::println!("[failed]");
+    crate::println!("Error: {}\n", info);
+    crate::tprintln!("[failed]\nError: {}\n", info);
+    crate::test_runner::exit_qemu(crate::test_runner::QemuExitCode::Failed);
+    loop {
+        hlt();
+    }
+}
+
+#[cfg(test)]
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    test_panic_handler(info)
 }

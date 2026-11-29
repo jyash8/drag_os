@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — this plan describes a feature now present in the kernel source.
+# Archived under plans/done/ so it is not mistaken for pending work. See docs/superpowers/PROGRESS.md.
+
+---
+
 # KMS Subsystem — Complete Implementation Plan
 
 Date: 2026-10-25. Stable baseline: SMP-2 desktop, zero panics, 20/22 tests pass.

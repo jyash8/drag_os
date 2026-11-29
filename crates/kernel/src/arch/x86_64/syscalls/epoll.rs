@@ -155,6 +155,7 @@ pub fn alloc_fd_for_vnode(vnode: VNode, flags: u64) -> Result<(u64, usize), u64>
         }
     }
     p.fd_table.push(Some(arc_vnode));
+    p.fd_cloexec.push(false);
     let fd = p.fd_table.len() - 1;
     Ok((pid, fd))
 }
@@ -379,6 +380,9 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
         crate::dprintln!("sys_epoll_ctl: epfd={} op={} fd={} -> EBADF", epfd, op, fd);
         return EBADF;
     }
+    if crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0) == 3 {
+        crate::dprintln!("[dbus-epoll-ctl] epfd={} op={} fd={}", epfd, op, fd);
+    }
 
     let epoll_arc = match get_epoll_instance(epfd) {
         Some(ep) => ep,
@@ -411,6 +415,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
             } else {
                 let ev = unsafe { core::ptr::read_unaligned(event) };
                 ep.interest.insert(fd, ev);
+                ep.last_reported_events.remove(&fd);
                 0
             }
         }
@@ -418,6 +423,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
             if ep.interest.remove(&fd).is_none() {
                 crate::arch::x86_64::syscalls::ENOENT
             } else {
+                ep.last_reported_events.remove(&fd);
                 0
             }
         }
@@ -674,6 +680,10 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         // CPU: `SAME-CPU REENTRY ... epoll.rs:614`, a hard deadlock. It is
         // reproducible whenever a process epolls something whose readiness
         // check touches its own epoll set — zellij's client does.
+        if let Some(mut t) = crate::tasks::current_thread() {
+            t.pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+            crate::tasks::set_current_thread(Some(t));
+        }
         let interest_snapshot: Vec<(i32, EpollEvent)> = {
             let g = epoll_arc.lock();
             g.interest.iter().map(|(&fd, &i)| (fd, i)).collect()
@@ -753,112 +763,6 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         }
 
         if count > 0 {
-            // ponytail: TEMP-DIAG instant-ready hunter (video-CPU case):
-            // sample successes 200000..200030 — past boot bursts, in
-            // steady-state video playback. Names the always-ready fd.
-            static HUNT_N: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let n = HUNT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n >= 200_000 && n < 200_030 {
-                // Collect first (epoll guard dropped before fd-table locks:
-                // instance -> process would invert lock order).
-                let mut hits = [(0i32, 0u16, 0u16); 8];
-                let mut nhit = 0usize;
-                {
-                    let ep = epoll_arc.lock();
-                    for (&target_fd, &interest) in ep.interest.iter() {
-                        let ready = check_fd_readiness(pid, target_fd);
-                        let ev = interest.events;
-                        if ready & (ev | 0x018) != 0 && nhit < hits.len() {
-                            hits[nhit] = (target_fd, ev as u16, ready as u16);
-                            nhit += 1;
-                        }
-                    }
-                }
-                for &(target_fd, ev, ready) in hits.iter().take(nhit) {
-                    let (vnode_opt, path) = match crate::tasks::current_thread() {
-                        Some(t) => {
-                            let p = t.process.lock();
-                            match p.fd_table.get(target_fd as usize).cloned().flatten() {
-                                Some(v) => {
-                                    let path = v.lock().path.clone();
-                                    (Some(v), path)
-                                }
-                                None => (None, alloc::string::String::from("?")),
-                            }
-                        }
-                        None => (None, alloc::string::String::from("?")),
-                    };
-                    let tag = match vnode_opt {
-                        None => {
-                            crate::dprintln!(
-                                "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} gone",
-                                pid, epfd, target_fd, ev, ready, path
-                            );
-                            "gone"
-                        }
-                        Some(v) => match &v.lock().vnode {
-                            VNode::Pipe { .. } => "pipe",
-                            VNode::EventFd(e) => {
-                                let c = e.lock().counter;
-                                crate::dprintln!(
-                                    "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} eventfd counter={}",
-                                    pid, epfd, target_fd, ev, ready, path, c
-                                );
-                                "eventfd"
-                            }
-                            VNode::TimerFd(t) => {
-                                let x = t.lock().expirations;
-                                crate::dprintln!(
-                                    "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} timerfd exp={}",
-                                    pid, epfd, target_fd, ev, ready, path, x
-                                );
-                                "timerfd"
-                            }
-                            VNode::UnixSocket(s) => {
-                                let (r, w) = crate::arch::x86_64::syscalls::net::sock_readiness(s);
-                                let (n0, b0, n1, b1) =
-                                    crate::arch::x86_64::syscalls::net::sock_queue_depths(s);
-                                crate::dprintln!(
-                                    "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} unix r={} w={} msgs={}/{} bytes={}/{}",
-                                    pid, epfd, target_fd, ev, ready, path, r as u8, w as u8, n0, n1, b0, b1
-                                );
-                                "unix"
-                            }
-                            VNode::PtyMaster(p) => {
-                                let q = p.lock();
-                                crate::dprintln!(
-                                    "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} ptymaster id={} s2m={} m2s={}",
-                                    pid, epfd, target_fd, ev, ready, path, q.id, q.s2m.len(), q.m2s.len()
-                                );
-                                "ptym"
-                            }
-                            VNode::PtySlave(p) => {
-                                let q = p.lock();
-                                crate::dprintln!(
-                                    "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} ptyslave id={} s2m={} m2s={}",
-                                    pid, epfd, target_fd, ev, ready, path, q.id, q.s2m.len(), q.m2s.len()
-                                );
-                                "ptys"
-                            }
-                            VNode::DrmDevice { .. } => "drm",
-                            VNode::TtyDevice { .. } => "tty",
-                            VNode::FbDevice { .. } => "fb",
-                            VNode::NullDevice | VNode::ZeroDevice | VNode::RandomDevice => "null",
-                            VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } => "input",
-                            VNode::Epoll(..) => "epoll",
-                            VNode::DspAudioDevice | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice => "audio",
-                            _ => "other",
-                        },
-                    };
-                        if !matches!(tag, "eventfd" | "timerfd" | "unix" | "ptym" | "ptys") {
-                            crate::dprintln!(
-                                "[epoll-hunt] pid={} epfd={} fd={} ev={:#x} rdy={:#x} path={} {}",
-                                pid, epfd, target_fd, ev, ready, path, tag
-                            );
-                        }
-                    }
-                }
             return count as u64;
         }
         if timeout == 0 {
@@ -885,6 +789,17 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             }
         }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::EpollWait { deadline: park_deadline });
+        // After being woken (e.g. by SIGCHLD from a session child exit),
+        // check for pending signals and return EINTR so userspace can
+        // handle them (dropbear's main loop needs this to reap the child
+        // and close the SSH channel).
+        {
+            let t = crate::tasks::current_thread().expect("epoll_wait: no current thread");
+            let p = t.process.lock();
+            if (t.pending | p.pending) != 0 {
+                return (-4i64) as u64; // EINTR
+            }
+        }
     }
 }
 pub fn try_read(fd: usize, buf_ptr: *mut u8, count: usize) -> Option<u64> {

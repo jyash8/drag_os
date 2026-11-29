@@ -594,6 +594,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
         .unwrap_or(p.fd_table.len());
     if fd >= p.fd_table.len() {
         p.fd_table.resize(fd + 1, None);
+        p.fd_cloexec.resize(fd + 1, false);
     }
     p.fd_table[fd] = Some(Arc::new(SpinLock::new(OpenFile {
         vnode: VNode::IoUring { slot },

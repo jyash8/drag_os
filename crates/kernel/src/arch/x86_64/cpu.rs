@@ -36,6 +36,28 @@ pub fn sti() {
     }
 }
 
+/// Executes `f` with hardware interrupts disabled, restoring the previous
+/// interrupt-enable state (`RFLAGS.IF`) upon return.
+#[inline]
+pub fn without_interrupts<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let rflags: u64;
+    unsafe {
+        asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+    }
+    let was_enabled = (rflags & (1 << 9)) != 0;
+    if was_enabled {
+        cli();
+    }
+    let ret = f();
+    if was_enabled {
+        sti();
+    }
+    ret
+}
+
 /// Waits for PS/2 controller to not be busy (bit 1 of port 0x64).
 /// Returns false on timeout — with QEMU `-machine i8042=off` (or hardware
 /// without an 8042) port 0x64 reads 0xFF forever; callers must skip init.
@@ -71,6 +93,40 @@ pub unsafe fn ps2_keyboard_init() {
         .store(minor, core::sync::atomic::Ordering::Relaxed);
     crate::fs::sysfs::sysfs_register_input(minor, crate::fs::sysfs::EVDEV_CAPS_KBD);
     crate::dprintln!("[PS2KBD] evdev node event{minor} (minor {minor})");
+}
+
+/// Forward LED state to the PS/2 keyboard (P3 Task 3).
+///
+/// Sends the "Set LEDs" command (0xED) followed by the LED mask byte on the
+/// PS/2 keyboard data port (0x60), waiting for ACK (0xFA) after each byte.
+/// No-op if no 8042 controller is present.
+pub unsafe fn ps2_set_leds(led_state: u8) {
+    if !ps2_wait_ready() {
+        return;
+    }
+    // Send "Set LEDs" command.
+    crate::arch::x86_64::io::outb(0x60, 0xED);
+    if !ps2_wait_for_ack() {
+        return;
+    }
+    // Send LED mask byte.
+    crate::arch::x86_64::io::outb(0x60, led_state);
+    let _ = ps2_wait_for_ack();
+}
+
+/// Wait for PS/2 ACK (0xFA) from the keyboard on data port 0x60.
+unsafe fn ps2_wait_for_ack() -> bool {
+    let mut n = 0usize;
+    loop {
+        let c = crate::arch::x86_64::io::inb(0x60);
+        if c == 0xFA {
+            return true;
+        }
+        n += 1;
+        if n >= 100_000 {
+            return false;
+        }
+    }
 }
 
 #[inline(always)]
@@ -238,7 +294,30 @@ pub unsafe fn init_fpu_sse() {
     // CR4: Set OSFXSR (bit 9), OSXMMEXCPT (bit 10), PGE (bit 7)
     let mut cr4 = read_cr4();
     cr4 |= (1 << 7) | (1 << 9) | (1 << 10);
+
+    // Enable XSAVE/AVX if the CPU supports it (CPUID.1:ECX bits 26 and 28).
+    // Without OSXSAVE + XCR0 configured, any VEX-encoded instruction (#UD in
+    // user mode) — libatomic.so uses vmovdqa for 16-byte atomics.
+    let xsave_avx = {
+        let res = crate::arch::x86_64::cpuid::cpuid(1);
+        let has_xsave = (res.ecx & (1 << 26)) != 0;
+        let has_avx   = (res.ecx & (1 << 28)) != 0;
+        has_xsave && has_avx
+    };
+    if xsave_avx {
+        cr4 |= 1 << 18; // OSXSAVE
+    }
     write_cr4(cr4);
+
+    if xsave_avx {
+        // XCR0: enable x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
+        let xcr0: u64 = 0x7;
+        asm!("xsetbv",
+             in("ecx") 0u32,
+             in("eax") (xcr0 as u32),
+             in("edx") ((xcr0 >> 32) as u32),
+             options(nostack));
+    }
 
     // Initialize FPU state with fninit and standard MXCSR (0x1f80)
     asm!("fninit", options(nomem, nostack));

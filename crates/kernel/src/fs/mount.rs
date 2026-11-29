@@ -236,6 +236,35 @@ impl Mount {
                         };
                         MountResolve::Found(VNode::Namespace(kind))
                     }
+                    crate::fs::procfs::ProcNode::SelfFd { fd } => {
+                        let thread = match crate::tasks::current_thread() {
+                            Some(t) => t,
+                            None => return MountResolve::NotFound,
+                        };
+                        let p = thread.process.lock();
+                        if let Some(Some(slot)) = p.fd_table.get(*fd) {
+                            let vnode = slot.lock().clone_vnode();
+                            MountResolve::Found(vnode)
+                        } else {
+                            MountResolve::NotFound
+                        }
+                    }
+                    crate::fs::procfs::ProcNode::SelfExe => {
+                        let thread = match crate::tasks::current_thread() {
+                            Some(t) => t,
+                            None => return MountResolve::NotFound,
+                        };
+                        let exe_path = thread.process.lock().exe_path.clone();
+                        if !exe_path.is_empty() {
+                            if let Some(vnode) = crate::fs::lookup(&exe_path) {
+                                MountResolve::Found(vnode)
+                            } else {
+                                MountResolve::NotFound
+                            }
+                        } else {
+                            MountResolve::NotFound
+                        }
+                    }
                     _ => MountResolve::Found(VNode::FsNode {
                         node: Arc::new(pf),
                         cursor: 0,

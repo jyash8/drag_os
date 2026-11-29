@@ -63,6 +63,7 @@ pub trait FileNode: Send + Sync {
     /// Remove a child entry (directories must be empty). Default unsupported.
     fn unlink(&self, _name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn rename(&self, _new_name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    fn rename_child(&self, _old_name: &str, _new_name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn link(&self, _name: &str, _target: alloc::sync::Arc<dyn FileNode>) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn symlink(&self, _name: &str, _target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn chmod(&self, _mode: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
@@ -316,6 +317,7 @@ impl VNode {
     }
     pub fn chmod(&self, mode: u32) -> Result<(), u64> {
         match self {
+            VNode::UnixSocket(_) => Ok(()),
             VNode::FsNode { node, .. } => node.chmod(mode),
             // ponytail: Linux applies chown/chmod to devpts nodes (sshd's
             // pty_setowner fatals otherwise); store on the pair for stat.

@@ -1,3 +1,9 @@
+# STATUS: PARTIAL — partially implemented; not yet complete.
+# Kernel scope limited; userspace (mywima) part out of this repo. Kernel VT ioctls partially stubbed.
+# See docs/superpowers/PROGRESS.md for current status.
+
+---
+
 # P6 — Session, VT, and Input-Latency Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

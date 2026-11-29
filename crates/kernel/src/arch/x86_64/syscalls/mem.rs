@@ -49,6 +49,10 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
 
     let mut alloc = FRAME_ALLOCATOR.lock();
     map_demand_range(cr3, vaddr, vaddr + aligned_len, prot_to_flags(prot), &mut *alloc);
+    drop(alloc);
+    // Print only after releasing FRAME_ALLOCATOR: `dprintln!` takes the
+    // debugcon lock, and holding two locks here inverts nothing yet still
+    // widens the critical section for no reason.
     crate::dprintln!("[mmap anon] addr={:#x} len={:#x} prot={:#x} flags={:#x} -> ret={:#x}", addr, len, prot, flags, vaddr);
     vaddr
 }

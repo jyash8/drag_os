@@ -482,6 +482,31 @@ pub fn present() -> bool {
     XHCI_PRESENT.load(Ordering::Relaxed)
 }
 
+/// Forward LED state to all USB HID keyboard devices (P3 Task 3).
+///
+/// Sends a SET_REPORT control transfer (bmRequestType=0x21, bRequest=0x09,
+/// wValue=0x0200, wIndex=interface number, data=[led_state]) to every
+/// boot-protocol keyboard attached via XHCI.
+pub fn set_keyboard_leds(led_state: u8) {
+    let mut xhci = XHCI.lock();
+    let Some(hc) = xhci.as_mut() else { return };
+    // Collect keyboard targets first, then issue transfers (avoids double
+    // mutable borrow of hc.devices and hc.ctrl_xfer).
+    let targets: alloc::vec::Vec<(u8, u16)> = (0..MAX_SLOTS)
+        .filter_map(|slot| {
+            let dev = hc.devices.get(slot)?.as_ref()?;
+            if dev.kind != DevKind::Keyboard {
+                return None;
+            }
+            Some((slot as u8, dev.iface_num as u16))
+        })
+        .collect();
+    for (slot, iface_num) in targets {
+        let mut data = [led_state];
+        let _ = hc.ctrl_xfer(slot, 0x21, 0x09, 0x0200, iface_num, 1, &mut data);
+    }
+}
+
 impl Xhci {
     #[inline]
     fn rd(&self, off: usize) -> u32 {

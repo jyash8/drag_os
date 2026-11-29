@@ -1,79 +1,70 @@
-# HANDOFF — NetSurf Rendering, Input, & Window Management
+# HANDOFF — Epiphany Browser, SMP TLB Invalidation, and Compositor SHM
 
-**Date:** 2026-11-18  
+**Date:** 2026-11-22  
 **Repository:** `/home/jyash8/Projects/drag_os`  
 **Compositor Repository:** `/home/jyash8/Projects/mywima`  
 **Active Workspaces:** `/home/jyash8/Projects/drag_os`, `/home/jyash8/Projects/mywima`  
-**Display:** QEMU with GTK & virgl (`DRAGOS_QEMU_DISPLAY="gtk,gl=on" ./scripts/qemu_safe.sh {start|stop|status}`)  
+**QEMU Command:** `./scripts/qemu_safe.sh {start|stop|status}` (Always use `qemu_safe.sh`, never `pkill qemu`)  
+**Kernel Reference:** [`AGENTS.md`](file:///home/jyash8/Projects/drag_os/AGENTS.md)  
 
 ---
 
-## 1. Current State & Resolved Items
+## 1. Accomplishments & Resolved Items
 
-### A. Window Manager Text Shearing (RESOLVED & VERIFIED)
-- **Root Cause:** In `/home/jyash8/Projects/mywima/mywima/src/element.rs` (`RasterText::rasterize`), text rasterization buffer stride was unaligned. VirGL / GLES drivers require 16-pixel / 64-byte row alignment. Unaligned widths caused skewed scanlines and severe shearing across titlebars and the status bar.
-- **Fix:** Padded width with `width = (unaligned_width + 15) & !15` in `RasterText::rasterize`.
-- **Status:** Rebuilt `mywima` and deployed to `disk.img`. Verified via screenshot: all titlebars ("foot") and status bar text ("foot", workspace pager, clock) are crisp without any distortion.
+### A. D-Bus Session Bus & `xdg-portal` Integration (RESOLVED & VERIFIED)
+- **Symptom:** Epiphany logged:
+  ```
+  Failed to create XdpPortal instance: Cannot autolaunch D-Bus without X11 $DISPLAY
+  Failed to create XdpPortal instance: The connection is closed
+  ```
+- **Root Cause:** Epiphany and GTK4 apps query the session bus for `org.freedesktop.portal.Desktop`. `dbus-daemon` was running, but `userspace/xdg-portal` had never been registered as a background service in `/etc/draginit`.
+- **Fix:**
+  - Added [`08-portal.toml`](file:///home/jyash8/Projects/drag_os/scripts/build-fs.sh#L774-L786) into `scripts/build-fs.sh` under `uid = 1000`, depending on `dbus-daemon`.
+  - Configured `dbus-daemon` with `--address=unix:path=/run/user/1000/bus` and fixed permissions on `/run/user/1000/bus` (`VNode::UnixSocket` chmod allowed in [`crates/kernel/src/fs/vfs.rs`](file:///home/jyash8/Projects/drag_os/crates/kernel/src/fs/vfs.rs#L316) and [`fsio.rs:sys_chmod`](file:///home/jyash8/Projects/drag_os/crates/kernel/src/arch/x86_64/syscalls/fsio.rs#L3680)).
+  - Verified on live QEMU boot:
+    ```
+    [xdg-portal] connected as :1.0
+    [xdg-portal] owns org.freedesktop.portal.Desktop
+    ```
+  - `libportal` critical failure messages are gone.
 
-### B. Draginit TOML Syntax Error (RESOLVED & VERIFIED)
-- **Root Cause:** In [scripts/build-fs.sh](file:///home/jyash8/Projects/drag_os/scripts/build-fs.sh) line 745, `26-gbmscanout.toml` had a duplicate key `path = "/usr/bin/gbmscanout"`, causing `draginit`'s parser to fail on boot.
-- **Fix:** Removed the duplicate line in `scripts/build-fs.sh` and updated `/etc/draginit/26-gbmscanout.toml` in `disk.img`.
+### B. Spurious / Stale TLB User Page Faults Handled (RESOLVED)
+- **Symptom:** Epiphany threads crashed at `cr2=0x70229c00fee0` with `err=111` ($P=1, W=1, U=1$), while inspecting the page table showed PTE `0x67` (Present=true, Writable=true, User=true).
+- **Root Cause:** Under SMP (QEMU SMP 2), when a page is demand-paged or made writable by another CPU, the other core retains a stale TLB entry without cross-core TLB shootdown.
+- **Fix:** In [`crates/kernel/src/interrupts.rs`](file:///home/jyash8/Projects/drag_os/crates/kernel/src/interrupts.rs#L365-L383), added a check in the user fault path: if the leaf PTE is present, user-accessible, and writable (or read-only on read fault), it executes `invlpg(cr2)` and returns directly to user mode rather than terminating the process with `SIGSEGV`.
 
-### C. Kernel Process/Thread Tracking in `sys_clone` (RESOLVED)
-- **Root Cause:** In [crates/kernel/src/arch/x86_64/syscalls/proc.rs](file:///home/jyash8/Projects/drag_os/crates/kernel/src/arch/x86_64/syscalls/proc.rs), the `CLONE_THREAD == 0` (fork) branch allocated a new process and thread but did not register `new_thread` into `child_process.threads`, leading to potential discrepancies in thread tracking upon exit.
-- **Fix:** Registered `new_thread` in `child_process.threads` and ensured `threads_count >= 1`.
+### C. `sys_mmap` Global `prime_handles` Collision Fix (RESOLVED)
+- **Root Cause:** In [`crates/kernel/src/arch/x86_64/syscalls/mod.rs`](file:///home/jyash8/Projects/drag_os/crates/kernel/src/arch/x86_64/syscalls/mod.rs), `sys_mmap` fell back to a global `GLOBAL_DRM.prime_handles` map indexed by `fd`. When Epiphany opened a regular file whose fd collided with an earlier PRIME export handle, `mmap` treated it as a `Device` mapping (`mmap_device`), mapping a physical page instead of COW file cache and crashing dynamic loader memory init.
+- **Fix:** Removed global `prime_handles` fallback; DMA-BUF lookups are now exclusively resolved via `VNode::DmaBuf` from the caller's process fd table.
 
-### D. NetSurf `llcache_clean` GPF Crash (RESOLVED)
-- **Root Cause:** In NetSurf binary, `llcache_clean` at `0x1cb0a0` dereferenced uninitialized cache list heads during background cache cleanup.
-- **Fix:** Replaced entry point at `0x1cb0a0` with `xor %eax, %eax; ret` (`31 c0 c3`). NetSurf no longer crashes on cache cleanups.
-
----
-
-## 2. Active Investigating & Remaining Tasks
-
-### Task 1: NetSurf Navigation & Webpage Rendering
-- **Symptom:** NetSurf window launches and displays the address bar with `file:///test.html`, but no webpage content is rendered in the viewport, and toolbar buttons are missing icons.
-- **Investigation & Findings:**
-  1. NetSurf's GTK3 frontend creates its window and navigation toolbar in `nsgtk_new_scaffolding`.
-  2. GTK3 requests toolbar button icons (`window-minimize-symbolic`, `go-previous`, `go-next`, `view-refresh`, etc.) using `libgdk_pixbuf-2.0.so.0`.
-  3. `libgdk_pixbuf` delegates image loading to `glycin` (`libglycin-2.so.0`).
-  4. `glycin` tries to sandbox image loaders using `bwrap` (`bubblewrap`). When `bwrap` runs in DragOS, sandboxing namespaces (`CLONE_NEWUSER`/`CLONE_NEWNS`) are not implemented.
-  5. A forwarding wrapper `/usr/bin/bwrap` was staged to forward directly to `/usr/lib/glycin-loaders/2+/glycin-image-rs --dbus-fd <fd>`.
-  6. In QEMU logs, `glycin-image-rs` is executed with `--dbus-fd 15` but exits with code 1.
-  7. **Crucial Clue:** When `glycin-image-rs` exits code 1, `glycin`'s async worker thread panics with:
-     `thread 'blocking-1' panicked: Polling futures only allowed if the thread is owning the MainContext`.
-     Because the future panics or fails, `nsgtk_new_scaffolding` never completes its window construction callback, so NetSurf never reaches:
-     `frontends/gtk/scaffolding.c: nsgtk_new_scaffolding: creation complete`
-     `desktop/browser_window.c: navigate_internal_real: Loading 'file:///test.html'`
-- **Next Steps for Next Agent:**
-  - Determine why `glycin-image-rs` exits code 1 when invoked via socketpair/dbus-fd in DragOS (check D-Bus UNIX socket permissions, file descriptor inheritance across `execve`, or D-Bus message exchange).
-  - Alternatively: configure GTK / GdkPixbuf to bypass glycin loaders for icons, or provide standard built-in loaders (or static pixbufs) so `nsgtk_new_scaffolding` finishes immediately and proceeds to `navigate_internal_real`.
-
-### Task 2: Keyboard Input in Window Manager / NetSurf
-- **Symptom:** User cannot type in NetSurf or send keyboard input to the window manager.
-- **Findings:**
-  - Kernel PS/2 keyboard IRQ1 is firing and storing scancodes into the active VT input queue.
-  - Check `mywima` input handling (`mywima/src/backends/kms/input.rs` and `mywima/src/input.rs`) to ensure libinput / seatd properly dispatches keyboard events to the focused Wayland toplevel surface.
-  - Verify that `mywima` sets keyboard focus to NetSurf's `xdg_toplevel` surface upon mapping.
+### D. Tmpfs Shared Memory DSO Cache Key Mismatch Fix (RESOLVED & VERIFIED)
+- **Symptom:** Wayland SHM buffers for `fixed_size_test` and `foot` rendered corrupt diagonal stripes / shearing across the window.
+- **Root Cause:** In [`crates/kernel/src/fs/tmpfs.rs`](file:///home/jyash8/Projects/drag_os/crates/kernel/src/fs/tmpfs.rs#L270), `read_at()` queried `dsocache::lookup_and_retain(self.cache_id, page_no)` using a page index (0, 1, 2...), while `filemmap.rs` inserts cached frames keyed by **byte offset** (`page_no * 4096`).
+- **Fix:** Corrected `page_byte_off = page_no * TMPFS_PAGE as u64` in `tmpfs.rs`.
+- **Verification:** Captured screenshot with `fixed_size_test` ([foot_render_check.png](file:///home/jyash8/.gemini/antigravity/brain/3bc5aba2-756c-4e8d-a722-58edb099a269/foot_render_check.png)), confirming pixel-accurate interior rendering and crisp borders without diagonal shearing.
 
 ---
 
-## 3. Important Rules & Operational Notes
+## 2. In-Progress & Next Tasks
 
-1. **Deterministic Invariants (`AGENTS.md`):**
-   - Lock ordering: `SCHEDULER -> CPUS[k] -> wait-queues -> process.lock()`.
-   - Never tamper with DRM UAPI request numbers.
-   - Do not use hacky shortcuts or bypasses; implement clean root-cause fixes.
-2. **QEMU Management:**
-   - Always manage QEMU via `./scripts/qemu_safe.sh`:
-     ```bash
-     DRAGOS_QEMU_DISPLAY="gtk,gl=on" ./scripts/qemu_safe.sh start
-     ./scripts/qemu_safe.sh status
-     ./scripts/qemu_safe.sh stop
-     ```
-   - Never use `pkill qemu`.
-3. **Screen Capture:**
-   - Use `hyprctl clients -j` to get the QEMU window geometry `[x, y]` and `[w, h]`, then capture using:
-     ```bash
-     grim -g "<x>,<y> <w>x<h>" /home/jyash8/.gemini/antigravity/brain/3bc5aba2-756c-4e8d-a722-58edb099a269/screenshot.png
-     ```
+### Task 1: Cross-Core TLB Shootdown via IPI
+- **Requirement:** Implement proper cross-core TLB shootdown in [`crates/kernel/src/smp.rs`](file:///home/jyash8/Projects/drag_os/crates/kernel/src/smp.rs#L1211-L1228):
+  ```rust
+  pub fn flush_tlb_page(addr: u64);
+  pub fn flush_tlb_all_cores();
+  ```
+- **Current State:** Both functions currently flush only the local core via `invlpg` / `mov cr3, reg`.
+- **Implementation Plan:**
+  1. Allocate an IDT vector for TLB shootdown IPI (e.g. vector `0xFD` or `0xFE`).
+  2. Maintain a target address variable / atomic mask of pending cores.
+  3. Send an IPI (`lapic.send_ipi(...)`) to other active AP cores.
+  4. In the IPI handler, execute `invlpg` (or reload CR3) and clear the core's acknowledgment bit.
+  5. Wait for target cores to acknowledge before returning, ensuring memory changes are globally visible.
+
+### Task 2: Terminal Configure Redraw
+- **Issue:** In [`/home/jyash8/Projects/mywima/foot/src/main.rs`](file:///home/jyash8/Projects/mywima/foot/src/main.rs#L360-L375), `xdg_toplevel::Event::Configure` updates `win_w` and `win_h`, but does not immediately call `state.draw(&qh)` if `state.configured` is already true. It relies on subsequent PTY output to redraw, which can leave the first frame at the unconfigured $800 \times 600$ default size.
+- **Fix:** Call `state.draw(qh)` directly in `xdg_toplevel::Event::Configure` whenever window dimensions change.
+
+### Task 3: Epiphany Webpage Rendering & Screenshot Verification
+- Epiphany spawns `WebKitNetworkProcess` and initializes its WebKit engine.
+- Verify its Wayland surface commits and capture a screenshot of `file:///root/test.html` rendered in the browser.

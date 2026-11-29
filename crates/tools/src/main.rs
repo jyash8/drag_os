@@ -125,10 +125,15 @@ fn main() {
                     "-o", "StrictHostKeyChecking=no",
                     "-o", "UserKnownHostsFile=/dev/null",
                     "-o", "LogLevel=ERROR",
-                "-t",
                 ]);
 
             let pass_through_args = &args[1..];
+            // -t (force pty) only for interactive sessions; a remote command
+            // must not allocate a pty, or the session hangs waiting for stdin
+            // EOF after the command completes.
+            if pass_through_args.is_empty() {
+                cmd.arg("-t");
+            }
             if pass_through_args.is_empty() {
                 cmd.arg("root@localhost");
             } else {

@@ -25,6 +25,14 @@ pub fn build_fs(root: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to execute build-fs.sh: {}", e))?;
 
     if status.success() {
+        // `scripts/build-fs.sh` writes `esp/efi/boot/{kernel.elf,initrd.tar}`
+        // but never touches `esp_fat32.img`, which is the disk QEMU actually
+        // boots. Without this repack the image keeps the previous kernel and
+        // the previous initrd (and therefore the previous test binaries), so
+        // `tools test` silently exercises code that is not in the tree. The
+        // repack is cheap: the image is sparse and only `esp/efi/boot/` is
+        // copied into it.
+        crate::build_fs::create_esp_fat32_img(root)?;
         println!("==> [tools] Filesystem build successful");
         Ok(())
     } else {
@@ -106,8 +114,66 @@ pub fn build_bootloader(root: &Path) -> Result<(), String> {
 }
 
 pub fn build_all(root: &Path) -> Result<(), String> {
-    build_fs(root)?;
+    // Order is load-bearing: `build_fs` packs `esp/efi/boot/` into
+    // `esp_fat32.img`, and that image is what QEMU actually boots. Building
+    // the filesystem first packs the *previous* kernel into the image and
+    // then overwrites `esp/efi/boot/kernel.elf` with the new one, so every
+    // `test` run boots a kernel that does not match the working tree.
+    //
+    // That failure is silent: the tests pass or fail on old code, and the
+    // line numbers in a panic refer to a source file that no longer exists
+    // in that form. Build the kernel first, then pack the ESP.
     build_kernel(root)?;
+    build_fs(root)?;
     build_bootloader(root)?;
+    verify_image_has_deployed_kernel(root)?;
+    Ok(())
+}
+
+/// Assert that the kernel packed into `esp_fat32.img` is byte-identical to the
+/// one `build_kernel` just deployed.
+///
+/// `tools test` does not build, so the image is the only thing that decides
+/// which kernel the guest runs. A mismatch is never benign: the tests then
+/// exercise code that is not in the working tree, and a panic's file:line
+/// points into a source file that no longer exists in that form. Making the
+/// check explicit turns a silent one-build lag into a hard failure.
+fn verify_image_has_deployed_kernel(root: &Path) -> Result<(), String> {
+    let img = root.join("esp_fat32.img");
+    let deployed = root.join("esp/efi/boot/kernel.elf");
+    let tmp = std::env::temp_dir().join("dragos-image-kernel.elf");
+    let _ = std::fs::remove_file(&tmp);
+
+    let status = Command::new("mcopy")
+        .args([
+            "-o",
+            "-i",
+            &img.to_string_lossy(),
+            "::/efi/boot/kernel.elf",
+            &tmp.to_string_lossy(),
+        ])
+        .status()
+        .map_err(|e| format!("Failed to run mcopy for image verification: {}", e))?;
+    if !status.success() {
+        return Err("Failed to extract kernel.elf from esp_fat32.img".to_string());
+    }
+
+    let want = std::fs::read(&deployed)
+        .map_err(|e| format!("Failed to read {}: {}", deployed.display(), e))?;
+    let got = std::fs::read(&tmp)
+        .map_err(|e| format!("Failed to read {}: {}", tmp.display(), e))?;
+    let _ = std::fs::remove_file(&tmp);
+
+    if want != got {
+        return Err(format!(
+            "esp_fat32.img contains a stale kernel ({} bytes) but {} is {} bytes. \
+             The image is what QEMU boots, so `tools test` would run the wrong code. \
+             Ensure build_kernel() runs before build_fs().",
+            got.len(),
+            deployed.display(),
+            want.len()
+        ));
+    }
+    println!("==> [tools] Verified esp_fat32.img kernel matches the deployed kernel");
     Ok(())
 }

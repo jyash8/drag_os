@@ -1,3 +1,8 @@
+# STATUS: IMPLEMENTED — this plan describes a feature now present in the kernel source.
+# Archived under plans/done/ so it is not mistaken for pending work. See docs/superpowers/PROGRESS.md.
+
+---
+
 # Module load pipeline — the loader's remaining phases, and the KPI's export list
 
 **Goal:** take the module system from "parses and relocates in the abstract" to

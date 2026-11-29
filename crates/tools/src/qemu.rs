@@ -45,6 +45,20 @@ pub fn clean_test_mode(root: &Path) {
 
 impl QemuConfig {
     pub fn build_command(&self, root: &Path) -> Command {
+        // Enforce the kernel's compile-time CPU ceiling. `MAX_CPUS` bounds
+        // every per-CPU array in the kernel, so running QEMU with more
+        // `-smp` CPUs than the kernel can index is memory corruption, not a
+        // config nuance. Both this harness and the kernel read the same
+        // `shared::cpu::MAX_CPUS`, so raising one without the other is
+        // impossible — this fires before QEMU even starts.
+        assert!(
+            self.smp as usize <= shared::cpu::MAX_CPUS,
+            "-smp ({}) exceeds the kernel's MAX_CPUS ({}); raise \
+             shared::cpu::MAX_CPUS and rebuild the kernel first",
+            self.smp,
+            shared::cpu::MAX_CPUS
+        );
+
         let mut cmd = Command::new("qemu-system-x86_64");
 
         // Use KVM acceleration if available
@@ -124,7 +138,8 @@ impl QemuConfig {
 
         let ovmf_code = root.join("OVMF_CODE.fd");
         let ovmf_vars = root.join("OVMF_VARS.fd");
-        let esp_dir = root.join("esp");
+        let _esp_dir = root.join("esp");
+        let esp_fat32 = root.join("esp_fat32.img");
         let disk_img = root.join("disk.img");
 
         cmd.args([
@@ -139,7 +154,7 @@ impl QemuConfig {
                 ovmf_vars.display()
             ),
             "-drive",
-            &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
+            &format!("format=raw,file={}", esp_fat32.display()),
             "-drive",
             &format!("file={},format=raw,if=none,id=vd0", disk_img.display()),
             "-device",

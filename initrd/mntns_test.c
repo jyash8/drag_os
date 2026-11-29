@@ -77,6 +77,9 @@ int main(void) {
     /* ---- Test 3b: readlink /proc/self/ns/{user,pid,net} ---- */
     {
         const char *names[] = {"user", "pid", "net"};
+        // The harness asserts upper-case check names; the path components stay
+        // lower-case.
+        const char *labels[] = {"USER", "PID", "NET"};
         const char *prefixes[] = {"user:[", "pid:[", "net:["};
         for (int i = 0; i < 3; i++) {
             char path[64];
@@ -84,17 +87,17 @@ int main(void) {
             char lb[64] = {0};
             ssize_t nn = readlink(path, lb, sizeof(lb) - 1);
             char checkname[32];
-            snprintf(checkname, sizeof(checkname), "READLINK_SELF_%s", names[i]);
+            snprintf(checkname, sizeof(checkname), "READLINK_SELF_%s", labels[i]);
             check(checkname, nn > 0 && nn < (ssize_t)sizeof(lb) - 1);
             if (nn > 0) {
                 lb[nn] = '\0';
                 printf("MNTNS_TEST_SELF_%s_LINK=%s\n", names[i], lb);
                 char fmtname[32];
-                snprintf(fmtname, sizeof(fmtname), "SELF_%s_FORMAT", names[i]);
+                snprintf(fmtname, sizeof(fmtname), "SELF_%s_FORMAT", labels[i]);
                 check(fmtname, strncmp(lb, prefixes[i], strlen(prefixes[i])) == 0);
                 size_t len = strlen(lb);
                 char endname[32];
-                snprintf(endname, sizeof(endname), "SELF_%s_END_BRACKET", names[i]);
+                snprintf(endname, sizeof(endname), "SELF_%s_END_BRACKET", labels[i]);
                 check(endname, len > 2 && lb[len - 1] == ']');
             }
         }
@@ -138,17 +141,18 @@ int main(void) {
     /* ---- Test 6b: setns into user/pid/net namespaces ---- */
     {
         const char *names[] = {"user", "pid", "net"};
+        const char *labels[] = {"USER", "PID", "NET"};
         const int types[] = {CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET};
         for (int i = 0; i < 3; i++) {
             char path[64];
             snprintf(path, sizeof(path), "/proc/self/ns/%s", names[i]);
             int ns_fd = open(path, O_RDONLY);
             char checkname[32];
-            snprintf(checkname, sizeof(checkname), "OPEN_SELF_%s", names[i]);
+            snprintf(checkname, sizeof(checkname), "OPEN_SELF_%s", labels[i]);
             check(checkname, ns_fd >= 0);
             if (ns_fd >= 0) {
                 long rc = setns(ns_fd, types[i]);
-                snprintf(checkname, sizeof(checkname), "SETNS_%s", names[i]);
+                snprintf(checkname, sizeof(checkname), "SETNS_%s", labels[i]);
                 check(checkname, rc == 0);
                 close(ns_fd);
             }

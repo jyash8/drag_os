@@ -25,6 +25,10 @@ cargo run -p tools -- test            # Run automated test suite
 
 Use `cargo run -p tools -- --help` for full command list.
 
+## Temporary Files & Artifacts
+
+All temporary files, scratch scripts, test binaries, and generated logs/artifacts **must** be placed under `/artifacts/` (which is already ignored in `.gitignore`). Do not leave temporary files in the repository root or `/tmp/` when working on repo tasks.
+
 ---
 
 ## 0a. The test harness talks to the guest over COM1 — and only COM1
@@ -206,15 +210,11 @@ automically disable interrupts on acquire and restore on release.
 - `SpinLock::lock()` calls `cli()`; `Drop` calls `sti()` only if
   interrupts were enabled before lock.
   Established: `spinlock.rs:27-28, 103-105`.
-- `syscall_entry` runs with `IF=0` (masked by `IA32_FMASK = 0x200`).
-  The entire Rust dispatcher is non-preemptible.
-  Established: `syscalls.rs:136`.
-- The only place a syscall explicitly re-enables interrupts is
-  `block_current_thread` (`sti; int 0x81`) — required so keyboard/serial
-  IRQs can fire while waiting for input. The `sti` takes effect after
-  the next instruction (`int 0x81`), which is an interrupt gate that
-  re-disables `IF`. So the yield handler runs with `IF=0`.
-  Established: `tasks.rs:398-402`.
+- `syscall_entry` enters with `IF=0` (masked by `IA32_FMASK = 0x200`), and
+  `syscall_rust_handler` enables interrupts (`sti()`) for the syscall body
+  (like Linux) and disables them (`cli()`) before returning to `syscall_entry`.
+  Spinlocks (`SpinLock::lock()`) disable interrupts (`cli()`) while held and
+  restore `IF` on `Drop` (`spin_lock_irqsave` semantics).
 - `cpu_idle_loop` calls `sti()` before `hlt`. Required so the LAPIC
   timer or any IRQ can retire the `hlt`.
   Established: `smp.rs:601-604`.

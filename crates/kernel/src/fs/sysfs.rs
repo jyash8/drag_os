@@ -213,6 +213,22 @@ impl FileNode for SysDir {
             .map(|(n, f)| (n.clone(), f.is_dir()))
             .collect())
     }
+    fn list_dir_types(&self) -> Result<Vec<(Name, u8)>, u64> {
+        Ok(self
+            .children
+            .iter()
+            .map(|(n, f)| {
+                let dt = if f.is_dir() {
+                    crate::fs::dirent::DT_DIR
+                } else if f.read_link().is_ok() {
+                    crate::fs::dirent::DT_LNK
+                } else {
+                    crate::fs::dirent::DT_REG
+                };
+                (n.clone(), dt)
+            })
+            .collect())
+    }
 }
 
 pub struct SysSymlink {

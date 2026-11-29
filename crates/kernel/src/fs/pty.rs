@@ -17,6 +17,23 @@ use crate::tasks::{block_current_thread, wake_pipe_waiters, PendingBlock};
 
 pub const PTY_BUF_CAPACITY: usize = 16384; // 16 KiB buffer per direction
 
+// c_iflag bits (values match `tty/mod.rs` and the asm-generic termios ABI).
+pub const ICRNL: u32 = 0o400; // Map CR to NL on input
+pub const ISTRIP: u32 = 0o40; // Strip the 8th bit off input characters
+pub const INLCR: u32 = 0o100; // Map NL to CR on input
+pub const IGNCR: u32 = 0o200; // Ignore CR
+pub const IXON: u32 = 0o2000; // Enable start/stop output control
+pub const IXOFF: u32 = 0o10000; // Send VSTOP when input fills (remote pause)
+// c_oflag bits.
+pub const OPOST: u32 = 0o1; // Perform output processing
+pub const ONLCR: u32 = 0o4; // Map NL to CR-NL on output
+// c_lflag bits.
+pub const ECHO: u32 = 0o10;   // Echo input characters
+pub const ECHOE: u32 = 0o20;  // Echo erase as backspace-space-backspace
+pub const ECHOK: u32 = 0o40;  // Echo kill
+pub const ECHOCTL: u32 = 0o1000; // Echo control characters as ^X
+pub const ECHOKE: u32 = 0o4000;  // Kill echoes each line char as ECHOE says
+
 /// Linux x86_64 struct termios layout (36 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -52,7 +69,7 @@ impl Default for Termios {
         cc[16] = 0;  // VEOL2
 
         Self {
-            c_iflag: 0o422,       // ICRNL | IXON
+            c_iflag: 0o422 | IXON, // ICRNL | IXON
             c_oflag: 0o5,         // OPOST | ONLCR
             c_cflag: 0o2261,      // B38400 | CS8 | CREAD | HUPCL
             c_lflag: 0o105073,    // ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
@@ -108,6 +125,9 @@ pub struct PtyPair {
     /// EOF is actually returned to the slave.
     pub eof_pending: bool,
 
+    /// True after VSTOP (IXON) paused slave output; cleared by VSTART.
+    pub flow_stopped: bool,
+
     pub master_open: bool,
     pub slave_open: bool,
     /// Open-description counts per side. dup()/fork() share one OpenFile
@@ -133,6 +153,7 @@ impl PtyPair {
             canon_buf: VecDeque::with_capacity(256),
             s2m: VecDeque::with_capacity(1024),
             eof_pending: false,
+            flow_stopped: false,
             master_open: true,
             slave_open: false,
             master_count: 0,
@@ -173,8 +194,10 @@ impl PtyPair {
     pub fn master_write(&mut self, buf: &[u8], nonblock: bool) -> Result<usize, u64> {
         loop {
             let space = PTY_BUF_CAPACITY.saturating_sub(self.m2s.len());
+            // IXOFF: with the input queue full, push VSTOP so the remote
+            // master's output is paused for its next read.
+            let do_xoff = self.termios.c_iflag & IXOFF != 0;
             if space > 0 {
-                const ICRNL: u32 = 0o400;
                 const ISIG: u32 = 0o1;
                 const ICANON: u32 = 0o2;
                 const ECHO: u32 = 0o10;
@@ -188,6 +211,7 @@ impl PtyPair {
                 let do_echo = self.termios.c_lflag & ECHO != 0;
                 let do_echoe = self.termios.c_lflag & ECHOE != 0;
                 let do_echok = self.termios.c_lflag & ECHOK != 0;
+                let do_echoc = self.termios.c_lflag & ECHOCTL != 0;
                 let out_nl = self.termios.c_oflag & (OPOST | ONLCR) == (OPOST | ONLCR);
 
                 let v_intr = self.termios.c_cc[0];
@@ -196,12 +220,35 @@ impl PtyPair {
                 let v_kill = self.termios.c_cc[3];
                 let v_eof = self.termios.c_cc[4];
                 let v_susp = self.termios.c_cc[10];
+                let v_werase = self.termios.c_cc[14];
+                let v_start = self.termios.c_cc[8];
+                let v_stop = self.termios.c_cc[9];
+
+                let do_strip = self.termios.c_iflag & ISTRIP != 0;
+                let do_inlcr = self.termios.c_iflag & INLCR != 0;
+                let do_igncr = self.termios.c_iflag & IGNCR != 0;
+                let is_xon = self.termios.c_iflag & IXON != 0;
+                let is_xoff = self.termios.c_iflag & IXOFF != 0;
 
                 let to_write = core::cmp::min(buf.len(), space);
                 let mut committed = false;
 
                 for &b in &buf[..to_write] {
-                    // 1. Check signal characters (ISIG)
+                    // 1. IXON: VSTOP pauses, VSTART restarts, both consumed.
+                    //    Checked before ISIG, as on Linux, so that a terminal
+                    //    with IXON cannot be frozen or signalled by ^S/^Q.
+                    if is_xon && b != 0 {
+                        if b == v_stop {
+                            self.flow_stopped = true;
+                            continue;
+                        }
+                        if b == v_start {
+                            self.flow_stopped = false;
+                            continue;
+                        }
+                    }
+
+                    // 2. Check signal characters (ISIG)
                     if is_isig {
                         if b == v_intr && v_intr != 0 {
                             if self.pgrp > 0 {
@@ -223,15 +270,42 @@ impl PtyPair {
                         }
                     }
 
-                    // 2. Input mapping: ICRNL
-                    let mut c = b;
+                    // 3. Input flag fixups before anything looks at the byte:
+                    //    ISTRIP drops the 8th bit; INLCR maps NL to CR;
+                    //    IGNCR drops CR (checked before the ICRNL map below).
+                    let mut c = if do_strip { b & 0x7f } else { b };
+                    if do_igncr && c == b'\r' {
+                        continue;
+                    }
+                    if do_inlcr && c == b'\n' {
+                        c = b'\r';
+                    }
                     if self.termios.c_iflag & ICRNL != 0 && c == b'\r' {
                         c = b'\n';
                     }
 
-                    // 3. Line discipline: ICANON vs Raw
+                    // 4. Line discipline: ICANON vs Raw
                     if is_canon {
-                        if c == v_erase && v_erase != 0 {
+                        if c == v_werase && v_werase != 0 {
+                            // Erase the last whitespace-delimited word
+                            // (mirrors `tty::mod`'s VWERASE semantics).
+                            while self.canon_buf.back() == Some(&b' ') {
+                                self.canon_buf.pop_back();
+                            }
+                            while let Some(&c) = self.canon_buf.back() {
+                                if c == b' ' {
+                                    break;
+                                }
+                                self.canon_buf.pop_back();
+                            }
+                            if do_echo {
+                                if do_echoc {
+                                    self.echo_control_char(v_werase);
+                                } else if self.s2m.len() + 2 <= PTY_BUF_CAPACITY {
+                                    self.s2m.push_back(v_werase);
+                                }
+                            }
+                        } else if c == v_erase && v_erase != 0 {
                             if self.canon_buf.pop_back().is_some() && do_echoe {
                                 if self.s2m.len() + 3 <= PTY_BUF_CAPACITY {
                                     self.s2m.push_back(b'\x08');
@@ -240,10 +314,22 @@ impl PtyPair {
                                 }
                             }
                         } else if c == v_kill && v_kill != 0 {
+                            let line_len = self.canon_buf.len();
                             self.canon_buf.clear();
                             if do_echok && self.s2m.len() + 2 <= PTY_BUF_CAPACITY {
                                 self.s2m.push_back(b'\r');
                                 self.s2m.push_back(b'\n');
+                            }
+                            // ECHOKE: echo the kill as an erasure of the line.
+                            if do_echo && self.termios.c_lflag & ECHOKE != 0 {
+                                for _ in 0..line_len {
+                                    if self.s2m.len() + 3 > PTY_BUF_CAPACITY {
+                                        break;
+                                    }
+                                    self.s2m.push_back(b'\x08');
+                                    self.s2m.push_back(b' ');
+                                    self.s2m.push_back(b'\x08');
+                                }
                             }
                         } else if c == b'\n' {
                             self.canon_buf.push_back(b'\n');
@@ -274,8 +360,12 @@ impl PtyPair {
                             if self.canon_buf.len() < PTY_BUF_CAPACITY {
                                 self.canon_buf.push_back(c);
                             }
-                            if do_echo && self.s2m.len() < PTY_BUF_CAPACITY {
-                                self.s2m.push_back(c);
+                            if do_echo {
+                                if do_echoc && (1..=0x1f).contains(&c) {
+                                    self.echo_control_char(c);
+                                } else if self.s2m.len() < PTY_BUF_CAPACITY {
+                                    self.s2m.push_back(c);
+                                }
                             }
                         }
                     } else {
@@ -288,6 +378,11 @@ impl PtyPair {
                                     self.s2m.push_back(b'\r');
                                     self.s2m.push_back(b'\n');
                                 }
+                            } else if do_echoc
+                                && (1..=0x1f).contains(&c)
+                                && !matches!(c, b'\t' | b'\n')
+                            {
+                                self.echo_control_char(c);
                             } else if self.s2m.len() < PTY_BUF_CAPACITY {
                                 self.s2m.push_back(c);
                             }
@@ -300,10 +395,33 @@ impl PtyPair {
                 }
                 return Ok(to_write);
             }
+            // IXOFF: with the input queue full, push VSTOP so the remote
+            // master's output is paused for its next read.
+            if do_xoff && !self.m2s.is_empty() {
+                let v_stop = self.termios.c_cc[9];
+                if v_stop != 0 && self.m2s.back() != Some(&v_stop) {
+                    self.m2s.push_back(v_stop);
+                }
+            }
             if nonblock {
                 return Err(crate::arch::x86_64::syscalls::EAGAIN);
             }
             return Err(crate::arch::x86_64::syscalls::EAGAIN);
+        }
+    }
+
+    /// Echo one control character when ECHOCTL is set: Linux echoes `^X`
+    /// where X is the character with the `0x40` bit set (per asm-generic
+    /// `termbits.h`; TAB/NL/START/STOP are echoed literally).
+    fn echo_control_char(&mut self, c: u8) {
+        if !matches!(c, b'\t' | b'\n' | b'\x11' | b'\x13') && (1..=0x1f).contains(&c) {
+            if self.s2m.len() + 2 > PTY_BUF_CAPACITY {
+                return;
+            }
+            self.s2m.push_back(b'^');
+            self.s2m.push_back(c | 0x40);
+        } else if self.s2m.len() < PTY_BUF_CAPACITY {
+            self.s2m.push_back(c);
         }
     }
 
@@ -335,6 +453,10 @@ impl PtyPair {
 
     pub fn slave_write(&mut self, buf: &[u8], nonblock: bool) -> Result<usize, u64> {
         loop {
+            if self.flow_stopped {
+                // IXON: output is stopped by VSTOP — report full, like a pipe.
+                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+            }
             if !self.master_open {
                 return Err(crate::arch::x86_64::syscalls::EPIPE);
             }
@@ -424,6 +546,7 @@ pub fn register_master_fd(id: u32, flags: u32, pty: Arc<SpinLock<PtyPair>>) -> u
         }
     }
     p.fd_table.push(Some(arc_vnode));
+    p.fd_cloexec.push(false);
     (p.fd_table.len() - 1) as u64
 }
 
@@ -697,4 +820,124 @@ pub fn pty_slave_readiness(pty: &Arc<SpinLock<PtyPair>>) -> (bool, bool) {
     let readable = !pair.m2s.is_empty() || !pair.master_open;
     let writable = pair.s2m.len() < PTY_BUF_CAPACITY;
     (readable, writable)
+}
+
+// ── Unit tests (P3: advanced TTY flow control + remaining input flags) ────
+//
+// These run through the public `PtyPair` API (master_write → slave_read,
+// slave_write → master_read) without fds, locks or blocking, so they pin the
+// line-discipline behaviour added for IXON/ISTIP/INLCR/IGNCR/ECHOCTL/VWERASE.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    // Local copies of the flag values the kernel itself uses (see
+    // master_write's locals and the c_cc layout defaults).
+    const ICANON_T: u32 = 0o2;
+
+    fn new_pty() -> PtyPair {
+        // Raw mode for most input tests: input flows straight to the slave
+        // queue, so assertions read slave_read.
+        let mut p = PtyPair::new(7);
+        p.termios.c_lflag &= !ICANON_T;
+        p
+    }
+
+    fn slave_read_all(p: &mut PtyPair, max: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..max {
+            let mut buf = [0u8; 64];
+            match p.slave_read(&mut buf, true) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    fn master_read_all(p: &mut PtyPair, max: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..max {
+            let mut buf = [0u8; 64];
+            match p.master_read(&mut buf, true) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn istrip_strips_bit_7() {
+        let mut p = new_pty();
+        p.termios.c_iflag |= ISTRIP;
+        p.master_write(&[0x80 | b'x', b'y'], false).unwrap();
+        assert_eq!(slave_read_all(&mut p, 4), b"xy");
+    }
+
+    #[test]
+    fn inlcr_maps_nl_to_cr() {
+        let mut p = new_pty();
+        p.termios.c_iflag &= !ICRNL; // so the mapping is observable
+        p.termios.c_iflag |= INLCR;
+        p.master_write(b"\n", false).unwrap();
+        assert_eq!(slave_read_all(&mut p, 4), b"\r");
+    }
+
+    #[test]
+    fn igncr_drops_cr() {
+        let mut p = new_pty();
+        p.termios.c_iflag &= !ICRNL;
+        p.termios.c_iflag |= IGNCR;
+        p.master_write(b"\r", false).unwrap();
+        assert!(slave_read_all(&mut p, 4).is_empty());
+    }
+
+    #[test]
+    fn ixon_vstop_suspends_vstart_resumes_slave_write() {
+        let mut p = new_pty();
+        let v_start = p.termios.c_cc[8];
+        let v_stop = p.termios.c_cc[9];
+        assert!(IXON != 0);
+
+        // VSTOP stops output and is consumed.
+        p.master_write(&[v_stop], false).unwrap();
+        assert!(p.flow_stopped);
+        assert!(matches!(
+            p.slave_write(b"hello", false),
+            Err(crate::arch::x86_64::syscalls::EAGAIN)
+        ));
+
+        // VSTART restarts output.
+        p.master_write(&[v_start], false).unwrap();
+        assert!(!p.flow_stopped);
+        assert_eq!(p.slave_write(b"hello", false), Ok(5));
+    }
+
+    #[test]
+    fn echoc_echoes_control_chars_as_caret() {
+        let mut p = new_pty();
+        p.termios.c_lflag |= ECHO | ECHOCTL;
+        p.master_write(&[0x01, b'a'], false).unwrap();
+        assert_eq!(master_read_all(&mut p, 8), b"^Aa");
+    }
+
+    #[test]
+    fn vwerase_erases_word_and_echoes_with_echoc() {
+        let mut p = new_pty();
+        p.termios.c_lflag |= ICANON_T;
+        p.termios.c_lflag |= ECHO | ECHOCTL;
+        p.master_write(b"hello world", false).unwrap();
+        assert_eq!(p.canon_buf.iter().copied().collect::<Vec<u8>>(), b"hello world");
+
+        let v_werase = p.termios.c_cc[14];
+        p.master_write(&[v_werase], false).unwrap();
+        // "world" erased; the separating space remains (Linux-style).
+        assert_eq!(p.canon_buf.iter().copied().collect::<Vec<u8>>(), b"hello ");
+        assert_eq!(master_read_all(&mut p, 8), b"^W");
+    }
 }
