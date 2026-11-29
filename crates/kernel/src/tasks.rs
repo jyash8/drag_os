@@ -1252,14 +1252,6 @@ pub fn fxrstor_scratch() {
 ///
 /// Lock order: SCHEDULER -> wait-queue, the established order.
 pub fn wake_parked_for_pid(pid: u64) {
-    crate::dprintln!(
-        "[WAKE] pid={} pipe={} futex={} kb={} child={}",
-        pid,
-        PIPE_WAIT_QUEUE.lock().len(),
-        FUTEX_WAIT_QUEUE.lock().len(),
-        KEYBOARD_WAIT_QUEUE.lock().len(),
-        CHILD_WAIT_QUEUE.lock().len()
-    );
     let mut sched = SCHEDULER.lock();
 
     let mut sweep = |wq: &'static SpinLock<VecDeque<Thread>>| {

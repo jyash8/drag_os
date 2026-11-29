@@ -12,6 +12,28 @@ pub unsafe fn force_unlock_serial() {
     }
 }
 
+/// Forcibly unlocks the COM1 port and the kernel spinlocks that a panic may
+/// be holding when it fires. ONLY call this from the panic handler!
+///
+/// # Safety
+/// A panic (e.g. a page fault in kernel mode while `exec` holds
+/// `FRAME_ALLOCATOR` across `load_elf`) leaves that lock held on the panicking
+/// core. Any other core spinning on `FRAME_ALLOCATOR.lock()` with interrupts
+/// masked then hits the `SPIN DEADLOCK` detector, panics again, and — with a
+/// second core faulting under its own masked-IDT state — escalates to a double
+/// fault then a triple fault, which QEMU (under `-no-reboot`) reads as a machine
+/// reset. Releasing the lock lets the waiter proceed instead of freeze the
+/// machine. The allocator state on the panicking core is already corrupt and
+/// the kernel is halting; the waiters continuing is strictly safer than the
+/// guaranteed whole-machine freeze. Mirrors the `force_unlock_serial` and
+/// `free_leaf`-clamp decisions AGENTS.md documents for the same deadlock.
+pub unsafe fn force_unlock_kernel_locks() {
+    unsafe {
+        crate::memory::FRAME_ALLOCATOR.force_unlock();
+        crate::memory::space::COW_COUNTS.force_unlock();
+    }
+}
+
 #[cfg(not(test))] // blog_os: separate test-mode panic handler (see test_panic_handler)
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
@@ -22,6 +44,7 @@ fn panic(info: &PanicInfo) -> ! {
 
     unsafe {
         force_unlock_serial();
+        force_unlock_kernel_locks();
     }
 
     crate::tprintln!("\n==================================================");

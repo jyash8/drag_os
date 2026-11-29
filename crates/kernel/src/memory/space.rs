@@ -96,6 +96,36 @@ fn cow_dec_at(frame: u64, site: &str) -> u32 {
     *count
 }
 
+/// Non-fatal COW decrement for the write-fault path.
+///
+/// A COW-marked page whose refcount is 0 has no other tracked COW sharer, so
+/// the write fault is safe to resolve as the last owner (flip writable in
+/// place — `cow_write_fault` does exactly that when this returns 0). Panicking
+/// here, from a page-fault handler in user mode, freezes the running core and
+/// escalates to a machine-wide `SPIN DEADLOCK` (the `free_leaf` teardown path
+/// hit the same evil and now clamps; see its comment). Report the imbalance so
+/// it stays visible, then return 0 so the caller takes the safe last-owner
+/// branch. Consistent with that decision, we never free a frame here — we only
+/// stop sharing it, so leaking is the safe failure mode.
+fn cow_dec_at_no_panic(frame: u64, site: &str) -> u32 {
+    let mut guard = COW_COUNTS.lock();
+    let table = guard.as_mut().expect("COW table not init");
+    if cow_oob(frame, table.len()) {
+        return 0;
+    }
+    let count = &mut table[frame as usize];
+    if *count == 0 {
+        crate::dprintln!(
+            "COW write-fault underflow frame={:#x} count=0 site={} -> treat as sole owner",
+            frame,
+            site
+        );
+        return 0;
+    }
+    *count -= 1;
+    *count
+}
+
 pub fn create_address_space(
     allocator: &mut impl FrameAllocator,
     phys_offset: u64,
@@ -480,13 +510,13 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
     let is_file_cache = entry.flags().contains(PageTableFlags::FILE_CACHE);
     let frame = entry.address().as_u64() >> 12;
     let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| zf.0 >> 12 == frame);
-    if !is_file_cache && !is_zero_page && cow_dec_at(frame, "cow_write_fault") == 0 {
+    if !is_file_cache && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
         // Last owner of anonymous page: flip writable in place, no copy.
         entry.set_flags(PageTableFlags::WRITABLE);
         entry.clear_flags(PageTableFlags::COW);
     } else {
         if is_zero_page {
-            let _ = cow_dec_at(frame, "cow_write_fault:zero");
+            let _ = cow_dec_at_no_panic(frame, "cow_write_fault:zero");
         }
         // Others still share the old frame: allocate a private copy
         let new_frame = {
