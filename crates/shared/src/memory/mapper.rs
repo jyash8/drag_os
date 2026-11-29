@@ -11,6 +11,21 @@ pub struct Mapper<'a> {
     phys_offset: u64,
 }
 
+/// Mask out software-only page-table flags (COW, DEMAND_PAGING, FILE_CACHE,
+/// MMIO, SHARED) that must not be written into hardware PTEs. Bits 52-62 are
+/// reserved by x86-64; writing them into a PTE causes a reserved-bit page
+/// fault (error code bit 3) on access.
+fn hardware_flags(flags: PageTableFlags) -> PageTableFlags {
+    PageTableFlags::from_bits(
+        flags.bits()
+            & !(PageTableFlags::MMIO.bits()
+                | PageTableFlags::SHARED.bits()
+                | PageTableFlags::FILE_CACHE.bits()
+                | PageTableFlags::DEMAND_PAGING.bits()
+                | PageTableFlags::COW.bits()),
+    )
+}
+
 impl<'a> Mapper<'a> {
     pub fn new(pml4: &'a mut PageTable) -> Self {
         Self {
@@ -96,14 +111,14 @@ impl<'a> Mapper<'a> {
             if entry.address() != phys {
                 return Err(AllocError::AlreadyMapped);
             }
-            entry.set_flags(entry.flags() | flags | PageTableFlags::PRESENT);
+            entry.set_flags(entry.flags() | hardware_flags(flags) | PageTableFlags::PRESENT);
             return Ok(());
         }
         entry.set_address(phys);
         if flags.contains(PageTableFlags::DEMAND_PAGING) {
-            entry.set_flags(flags);
+            entry.set_flags(hardware_flags(flags));
         } else {
-            entry.set_flags(flags | PageTableFlags::PRESENT);
+            entry.set_flags(hardware_flags(flags) | PageTableFlags::PRESENT);
         }
 
         Ok(())
@@ -126,12 +141,12 @@ impl<'a> Mapper<'a> {
                 return Err(AllocError::AlreadyMapped);
             }
             entry.set_flags(
-                entry.flags() | flags | PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE,
+                entry.flags() | hardware_flags(flags) | PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE,
             );
             return Ok(());
         }
         entry.set_address(phys);
-        entry.set_flags(flags | PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE);
+        entry.set_flags(hardware_flags(flags) | PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE);
 
         Ok(())
     }
@@ -156,7 +171,7 @@ impl<'a> Mapper<'a> {
             }
 
             entry.set_flags(
-                entry.flags() | flags | PageTableFlags::HUGE_PAGE | PageTableFlags::PRESENT,
+                entry.flags() | hardware_flags(flags) | PageTableFlags::HUGE_PAGE | PageTableFlags::PRESENT,
             );
 
             return Ok(());
@@ -164,7 +179,7 @@ impl<'a> Mapper<'a> {
 
         entry.set_address(phys);
 
-        entry.set_flags(flags | PageTableFlags::HUGE_PAGE | PageTableFlags::PRESENT);
+        entry.set_flags(hardware_flags(flags) | PageTableFlags::HUGE_PAGE | PageTableFlags::PRESENT);
 
         Ok(())
     }
