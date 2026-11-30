@@ -267,17 +267,23 @@ pub fn load_image(
         None => (None, None),
     };
 
-    let mut allocator_guard = FRAME_ALLOCATOR.lock();
+    // Allocate the whole mapping without holding the global FRAME_ALLOCATOR
+    // spinlock: `load_elf` / `load_image` / `apply_relocations` allocate
+    // thousands of pages. Holding the guard here (`&mut *FRAME_ALLOCATOR.lock()`)
+    // keeps the lock contended for the entire load — on SMP another core that
+    // needs any frame spins past its budget and panics with
+    // `SPIN DEADLOCK (FRAME_ALLOCATOR)`. `LockedFrameAllocator` instead locks
+    // per allocation, bounding each hold to a single frame.
+    let mut locked_alloc = crate::memory::LockedFrameAllocator;
     let loaded = load_elf(
         file_data,
         file_inode,
         interp_data,
         interp_inode,
-        &mut *allocator_guard,
+        &mut locked_alloc,
         argv,
         envs,
     );
-    drop(allocator_guard);
 
     match loaded {
         Some((entry_point, stack_top, main_bin_end)) => Ok((

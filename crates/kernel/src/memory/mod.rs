@@ -11,4 +11,27 @@ pub mod filemmap;
 
 pub static FRAME_ALLOCATOR: SpinLock<BootInfoFrameAllocator> =
     SpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
+
+/// A `FrameAllocator` that acquires the global `FRAME_ALLOCATOR` lock **per call**.
+///
+/// `load_elf` and its helpers take `&mut impl FrameAllocator` and call
+/// `alloc_pages`/`dealloc_pages` thousands of times while building a mapping.
+/// Holding the guard across the whole `load_elf` call (`&mut *FRAME_ALLOCATOR.lock()`)
+/// leaves the global spinlock contended for the entire multi-page load: on SMP,
+/// another core that needs any frame in a syscall (e.g. `mem.rs`) spins past its
+/// budget and the kernel panics with `SPIN DEADLOCK (FRAME_ALLOCATOR)`. This
+/// wrapper bounds each hold to a single allocation.
+///
+/// Correctness note: the enclosing load must not already hold `FRAME_ALLOCATOR`
+/// when it calls through this wrapper (the spinlock is non-reentrant).
+pub struct LockedFrameAllocator;
+
+impl shared::memory::allocator::FrameAllocator for LockedFrameAllocator {
+    fn alloc_pages(&mut self, pages: usize, alignment: u64) -> Result<shared::memory::address::PhysAddr, shared::memory::error::AllocError> {
+        FRAME_ALLOCATOR.lock().alloc_pages(pages, alignment)
+    }
+    fn dealloc_pages(&mut self, addr: shared::memory::address::PhysAddr, pages: usize) {
+        FRAME_ALLOCATOR.lock().dealloc_pages(addr, pages);
+    }
+}
 pub mod slab;
