@@ -507,6 +507,14 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
         None => (true, false),
     };
     let (is_writable_vma, is_map_shared) = is_writable_vma;
+    // A write to a page whose covering VMA is not writable (e.g. after
+    // `mprotect(PROT_READ)`) must SIGSEGV, not be COW-split into a writable
+    // copy. Dropping this guard let a mprotect'd read-only page be flipped
+    // writable in place, letting a child write where it should fault
+    // (initrd/mprotect_fault_test.c).
+    if !is_writable_vma {
+        return false;
+    }
     let is_file_cache = entry.flags().contains(PageTableFlags::FILE_CACHE);
     let frame = entry.address().as_u64() >> 12;
     let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| zf.0 >> 12 == frame);
