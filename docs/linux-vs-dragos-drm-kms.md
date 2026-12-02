@@ -1,0 +1,121 @@
+# DragOS vs Linux — DRM / KMS Differences
+
+> Companion to `docs/linux-vs-dragos-compatibility.md`. Focuses on the DRM user-space ABI,
+> KMS mode-setting, GEM, PRIME, and syncobj paths.
+
+## 1. DRM ioctl dispatch — completeness
+
+Implemented (full 32-bit `_IOC` encoding, verified against `drm-uapi` pins):
+
+| IOCTL | Nr | Handler | Linux fn |
+|-------|----|---------|----------|
+| VERSION | 0x00 | `handle_version` | `drm_version` |
+| GET_CAP | 0x0c | `handle_get_cap` | `drm_getcap` |
+| SET_CLIENT_CAP | 0x0d | `handle_set_client_cap` | `drm_setclientcap` |
+| SET_MASTER | 0x1e | `handle_set_master` | `drm_setmaster_ioctl` |
+| DROP_MASTER | 0x1f | `handle_drop_master` | `drm_dropmaster_ioctl` |
+| MODE_GETRESOURCES | 0xA0 | `handle_get_resources` | `drm_mode_getresources` |
+| MODE_GETCRTC | 0xA1 | `handle_get_crtc` | `drm_mode_getcrtc` |
+| MODE_SETCRTC | 0xA2 | `handle_set_crtc` | `drm_mode_setcrtc` |
+| MODE_GETENCODER | 0xA6 | `handle_get_encoder` | `drm_mode_getencoder` |
+| MODE_GETCONNECTOR | 0xA7 | `handle_get_connector` | `drm_mode_getconnector` |
+| MODE_OBJ_GETPROPERTIES | 0xB9 | `handle_obj_get_properties` | `drm_mode_obj_get_properties_ioctl` |
+| MODE_GETPROPBLOB | 0xAC | `handle_get_prop_blob` | `drm_mode_getblob_ioctl` |
+| MODE_ADDFB | 0xAE | `handle_add_fb` | `drm_mode_addfb_ioctl` |
+| MODE_ADDFB2 | 0xB8 | `handle_add_fb2` | `drm_mode_addfb2_ioctl` |
+| MODE_RMFB | 0xAF | `handle_rm_fb` | `drm_mode_rmfb_ioctl` |
+| MODE_PAGE_FLIP | 0xB0 | `handle_page_flip` | `drm_mode_page_flip_ioctl` |
+| MODE_DIRTYFB | 0xB1 | `handle_dirtyfb` | `drm_mode_dirtyfb_ioctl` |
+| MODE_CURSOR | 0xA3 | `handle_mode_cursor` | `drm_mode_cursor_ioctl` |
+| MODE_CREATE_DUMB | 0xB2 | `handle_create_dumb` | `drm_mode_create_dumb_ioctl` |
+| MODE_MAP_DUMB | 0xB3 | `handle_map_dumb` | `drm_mode_mmap_dumb_ioctl` |
+| MODE_DESTROY_DUMB | 0xB4 | `handle_destroy_dumb` | `drm_mode_destroy_dumb_ioctl` |
+| MODE_GETPLANERESOURCES | 0xB5 | `handle_get_plane_res` | `drm_mode_getplane_res` |
+| MODE_GETPLANE | 0xB6 | `handle_get_plane` | `drm_mode_getplane` |
+| MODE_SETPLANE | 0xB7 | `handle_set_plane` | `drm_mode_setplane` |
+| MODE_ATOMIC | 0xBC | `handle_atomic_commit` | `drm_mode_atomic_ioctl` |
+| GEM_CLOSE | 0x09 | `handle_gem_close` | `drm_gem_close_ioctl` |
+| GEM_CREATE | 0x0a | `handle_gem_create` | `drm_gem_create_ioctl` |
+| PRIME_HANDLE_TO_FD | 0x2d | `handle_prime_handle_to_fd` | `drm_prime_handle_to_fd_ioctl` |
+| PRIME_FD_TO_HANDLE | 0x2e | `handle_prime_fd_to_handle` | `drm_prime_fd_to_handle_ioctl` |
+| SYNCOBJ_CREATE | 0xBF | `handle_syncoff_create` | `drm_syncobj_create_ioctl` |
+| SYNCOBJ_DESTROY | 0xC0 | `handle_syncoff_destroy` | `drm_syncobj_destroy_ioctl` |
+| SYNCOBJ_WAIT | 0xC3 | `handle_syncoff_wait` | `drm_syncobj_wait_ioctl` |
+| SYNCOBJ_SIGNAL | 0xC5 | `handle_syncoff_signal` | `drm_syncobj_signal_ioctl` |
+| SYNCOBJ_RESET | 0xC4 | `handle_syncoff_reset` | `drm_syncobj_reset_ioctl` |
+| SYNCOBJ_HANDLE_TO_FD | 0xC1 | `handle_syncoff_handle_to_fd` | `drm_syncobj_handle_to_fd_ioctl` |
+| SYNCOBJ_FD_TO_HANDLE | 0xC2 | `handle_syncoff_fd_to_handle` | `drm_syncobj_fd_to_handle_ioctl` |
+
+VirtioGPU ioctls (all implemented): GETPARAM 0x42, EXECBUFFER 0x43, RESOURCE_CREATE 0x44,
+RESOURCE_INFO 0x45, TRANSFER_FROM_HOST 0x46, TRANSFER_TO_HOST 0x47, WAIT 0x48, GET_CAPS 0x49,
+RESOURCE_CREATE_BLOB 0x4A, CONTEXT_INIT 0x4B, MAP 0x41.
+
+> Note: Linux has no `VIRTGPU_CONTEXT_CREATE`/`CONTEXT_DESTROY`; contexts are created implicitly
+> via EXECBUFFER (virgl) or CONTEXT_INIT (Venus). Do not invent them.
+
+### Missing ioctls
+
+| IOCTL | Nr | Severity | Why it matters |
+|-------|----|----------|----------------|
+| MODE_OBJ_SETPROPERTY | 0xBA | CRITICAL | no general property-setting; atomic property setting no-ops |
+| MODE_GETFB | 0xAD | HIGH | FB metadata introspection |
+| MODE_GETFB2 | 0xCE | HIGH | format-modifier aware FB query |
+| MODE_CLOSEFB | 0xD0 | HIGH | flicker-free multi-process buffer handoff |
+| WAIT_VBLANK | 0x3a | MEDIUM | vblank-synced software rendering |
+| MODE_CURSOR2 | 0xBB | MEDIUM | cursor hotspot (hot_x/hot_y) |
+| SYNCOBJ_TRANSFER | 0xCC | MEDIUM | timeline/multi-syncobj workflows |
+| SYNCOBJ_QUERY | 0xCB | MEDIUM | query syncobj state |
+| SYNCOBJ_TIMELINE_WAIT/SIGNAL | 0xCA/0xCD | MEDIUM | timeline syncobj |
+| SYNCOBJ_EVENTFD | 0xCF | LOW | syncobj→eventfd |
+| MODE_CREATE_LEASE / LIST_LESSEES / GET_LEASE / REVOKE_LEASE | 0xC6–0xC9 | LOW | DRM leasing (multi-client screen sharing) |
+| GEM_FLINK / GEM_OPEN | 0x07/0x0b | LOW | legacy GEM ABI (PRIME used instead); GEM_CREATE at 0x0a is implemented |
+| GET_UNIQUE / GET_MAGIC | 0x01/0x02 | LOW | device id / legacy auth |
+| MODE_GETGAMMA / SETGAMMA | 0xA4/0xA5 | MEDIUM | gamma LUT |
+| MODE_SETPROPERTY | 0xAB | MEDIUM | connector-level property set |
+
+## 2. Atomic commit
+
+- Defined flags: `DRM_MODE_ATOMIC_TEST_ONLY`, `NONBLOCK`, `ALLOW_MODESET`, `PAGE_FLIP_EVENT`, `PAGE_FLIP_ASYNC`.
+- `handle_atomic_commit` parses flat property arrays for planes/CRTCs/connectors; TEST_ONLY returns 0.
+- **Missing validation** (Linux `drm_atomic_helper_check`): cross-object consistency, plane/CRTC binding, property range/enum checks, format checks, mode-clock limits. Invalid state is committed silently.
+- **Missing** `DRM_MODE_ATOMIC_ALLOW_MODESET` (`NONBLOCK` handling, `out_fence_ptr` output, plane/CRTC/connector object-type fast lookup (iterates all objects per commit).
+
+## 3. Property system
+
+- Implemented: `obj_get_properties`, `get_property`, `create_prop_blob`/`get_prop_blob`/`destroy_prop_blob`.
+- Missing: `MODE_OBJ_SETPROPERTY` (critical), standard EDID blob (connector), DPMS/scale properties, damage-clip plane property (`drm_plane_enable_fb_damage_clips`), preferred-mode blob flag.
+
+## 4. Capabilities (DRM_CAP_*)
+
+- Match: DUMB_BUFFER=1, DUMB_PREFERRED_DEPTH=32, DUMB_PREFER_SHADOW=0, CRTC_IN_VBLANK_EVENT=1, PRIME=IMPORT|EXPORT, SYNCOBJ=1.
+- Mismatch/absent: `VBLANK_HIGH_CRTC` returns 0 (Linux always 1), `TIMESTAMP_MONOTONIC` returns 0 (Linux 1), `SYNCOBJ_TIMELINE`, `ADDFB2_MODIFIERS`, `PAGE_FLIP_TARGET`, `ASYNC_PAGE_FLIP`, `CURSOR_WIDTH/HEIGHT` all absent.
+
+## 5. Planes
+
+- Primary plane: 5 formats (XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565).
+- Cursor plane: 1 format (ARGB8888), 64×64 max; **no universal-plane cursor support** (SETPLANE on cursor plane skipped) — legacy `MODE_CURSOR` only, hotspot hardcoded (0,0).
+- `set_plane` does not validate fb format against the plane's formats list, nor src/crtc bounds (`drm_plane_has_format` missing).
+- No SCALING_MODE/SCALING_FILTER/ROTATION properties (not needed on virtio-gpu).
+
+## 6. Connectors / CRTCs
+
+- Single CRTC (id=1), one encoder, one HDMI-A connector; mode validation matches Linux (`PREFERRED` within ±16px of native).
+- CRTC disable (fb_id=0) works in `set_crtc` but **not** in `page_flip` (returns ENOENT).
+- Missing EDID blob, DPMS, and scale connector properties.
+
+## 7. GEM
+
+- Dumb create/destroy/map implemented; `dumb_create_ours` size is not page-aligned (returns `pitch*height`, Linux aligns to PAGE_SIZE) — cosmetic for standard resolutions.
+- **`DRM_IOCTL_GEM_CREATE` implemented** (`0xC010640A`, `DrmGemCreate { size, handle, flags }`): allocates page-aligned guest RAM, zero-fills it, and registers it in `DrmDevice::gem_objects`. Enabled the generic GEM path Mesa/virgl may use beyond dumb buffers.
+- **Process-exit GEM cleanup implemented**: `DrmDevice` tracks `owner_pid` on every `DumbBuffer`; `tasks::exit_thread_internal` last-thread exit calls `cleanup_process_resources(pid)` (released after the process lock, respecting AGENTS.md lock order) and unrefs each DmaBuf fd's resource on last close. Mirrors Linux's `drm_gem_release` — resources no longer leak across process exits.
+
+## 8. PRIME
+
+- `handle_prime_handle_to_fd`/`fd_to_handle` create a `DmaBufFile` backing a real VFS fd. **The fd now carries its own guest physical address and size**, so `mmap` resolves the buffer directly from the fd without any global registry — and a dma-buf fd received over `SCM_RIGHTS` maps to the same physical memory in the receiving process. This is the self-describing `dma_buf` property (Linux's `dma_buf` carries a `struct page`/iommu mapping; ours carries the HHDM physical address, which is equivalent on the QEMU/virtio-gpu host).
+- **Cross-process sharing works**: `sys_sendmsg`/`sys_recvmsg` SCM_RIGHTS clone the `VNode::DmaBuf` (an `Arc<SpinLock<DmaBufFile>>` Arc clone) into the receiver's fd table, and `sys_mmap` maps it via the carried physical address.
+- Still no IOMMU attach/detach (DragOS has no IOMMU; the HHDM-mapped physical address is coherent on the x86-64 host). `req.flags` (DRM_CLOEXEC/DRM_RDWR) still ignored.
+
+## 9. Submit / fences
+
+- **Fence wait is now interruptible, not a busy-spin**: `handle_virtgpu_execbuffer` replaced its `spin_loop()` fence wait with `PendingBlock::Sleep { deadline }` parks (1ms quants driven by the timer tick, which both reaps completions via `reap_gpu_fences` and sweeps the park). The syscall thread yields the CPU instead of burning it, while still bounding the wait at 5s worst-case.
+- Underlying `submit_3d` remains synchronous (busy-waits the virtio control-ring completion with interrupts masked); the async `submit_3d_async` + timer-tick `reap_all_completions` path exists but execbuffer still uses the sync path for fence fidelity. A full IRQ-driven async submit (no busy-wait at all) is the remaining item.

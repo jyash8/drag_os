@@ -196,36 +196,65 @@ fn load_image(
                     curr_vaddr += PAGE_SIZE;
                 }
             } else {
-                // Regular binary segment loading (page-by-page so adjacent PT_LOAD
-                // segments sharing a 4 KiB boundary page don't panic with AlreadyMapped).
+                // Regular binary segment loading, page-by-page so adjacent PT_LOAD
+                // segments sharing a 4 KiB boundary page don't panic with
+                // AlreadyMapped. The segment copy is ALSO done per-page: a single
+                // `copy_nonoverlapping(file, dest=vaddr, filesz)` faults whenever a
+                // page in the range was mapped through the `update_prot_4k` fallback
+                // below (which only adjusts an existing PTE and cannot install a
+                // backing frame on a page that has none). Concretely, an epiphany
+                // subprocess exec hit a supervisor page fault (err=11) writing to a
+                // not-present page inside load_image's memcpy. Copying one page at a
+                // time, clipped to filesz, and only into a page we know we mapped, is
+                // the same shape the DSO-cache/interp branch already uses and cannot
+                // touch an unmapped page.
                 let final_flags =
                     prot_to_flags(prot) | PageTableFlags::PRESENT | PageTableFlags::USER;
                 let load_flags = final_flags | PageTableFlags::WRITABLE;
                 for page in (start_page..end_page).step_by(PAGE_SIZE as usize) {
                     let phys = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
-                    match mapper.map_range(
-                        allocator,
-                        VirtAddr(page),
-                        phys,
-                        PAGE_SIZE as usize,
-                        load_flags,
-                    ) {
-                        Ok(()) => unsafe {
-                            core::ptr::write_bytes(page as *mut u8, 0, PAGE_SIZE as usize);
-                        },
-                        Err(_) => {
-                            allocator.dealloc_pages(phys, 1);
-                            let _ = mapper.update_prot_4k(VirtAddr(page), load_flags);
+                    if mapper
+                        .map_range(
+                            allocator,
+                            VirtAddr(page),
+                            phys,
+                            PAGE_SIZE as usize,
+                            load_flags,
+                        )
+                        .is_ok()
+                    {
+                        // Page freshly mapped: zero it, then copy this page's slice
+                        // of the segment (may be a partial leading/trailing page, or
+                        // a pure-BSS page with no file bytes at all).
+                        let page_start_in_seg = if page < vaddr {
+                            0
+                        } else {
+                            (page - vaddr) as usize
+                        };
+                        let page_end_in_seg = ((page + PAGE_SIZE) - vaddr) as usize;
+                        let copy_start = page_start_in_seg.min(filesz);
+                        let copy_end = page_end_in_seg.min(filesz);
+                        unsafe {
+                            let dest = page as *mut u8;
+                            core::ptr::write_bytes(dest, 0, PAGE_SIZE as usize);
+                            if copy_end > copy_start {
+                                let src_offset = phdr.p_offset as usize + copy_start;
+                                let src = file_data[src_offset..src_offset + (copy_end - copy_start)].as_ptr();
+                                let dest_page_off = if page < vaddr {
+                                    (vaddr - page) as usize
+                                } else {
+                                    0
+                                };
+                                core::ptr::copy_nonoverlapping(src, dest.add(dest_page_off), copy_end - copy_start);
+                            }
                         }
-                    }
-                    prot_updates.push((page, final_flags, false));
-                }
-
-                unsafe {
-                    let dest = vaddr as *mut u8;
-                    let src = file_data[phdr.p_offset as usize..phdr.p_offset as usize + filesz].as_ptr();
-                    if filesz > 0 {
-                        core::ptr::copy_nonoverlapping(src, dest, filesz);
+                        prot_updates.push((page, final_flags, false));
+                    } else {
+                        // Already mapped (e.g. a shared boundary page) — adjust its
+                        // protection only, and do not write it. The page's contents
+                        // are already valid from the earlier mapper.
+                        allocator.dealloc_pages(phys, 1);
+                        let _ = mapper.update_prot_4k(VirtAddr(page), load_flags);
                     }
                 }
             }
@@ -427,15 +456,16 @@ pub fn load_elf(
     // FRAME_ALLOCATOR -- every other core then spins 200M times and panics
     // with `SPIN DEADLOCK (FRAME_ALLOCATOR)`. Propagating the error lets
     // `exec` drop the guard and report `LoadError::BadElf`.
-    mapper
-        .map_range(
-            allocator,
-            VirtAddr(initial_stack_bottom),
-            stack_phys,
-            initial_stack_size,
-            stack_flags,
-        )
-        .ok()?;
+    if let Err(e) = mapper.map_range(
+        allocator,
+        VirtAddr(initial_stack_bottom),
+        stack_phys,
+        initial_stack_size,
+        stack_flags,
+    ) {
+        crate::dprintln!("[load_elf] stack map_range failed: {:?}", e);
+        return None;
+    }
 
     let random_ptr = stack_top - 16;
     unsafe {

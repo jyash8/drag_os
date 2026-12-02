@@ -15,7 +15,7 @@ use shared::memory::address::VirtAddr;
 
 use crate::arch::x86_64::pci::{find_device, PciAddress};
 use crate::arch::sync::spinlock::SpinLock;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::super::drm::kms::KmsBackend;
 use super::super::drm::types::DrmModeResolution;
@@ -26,6 +26,13 @@ use super::{
     REG_DRIVER_FEATURE_SELECT, REG_QUEUE_ENABLE, REG_QUEUE_SELECT, STATUS_ACKNOWLEDGE, STATUS_DRIVER,
     STATUS_DRIVER_OK, STATUS_FEATURES_OK, VIRTIO_VENDOR_ID,
 };
+
+// Single monotonic resource-id allocator shared by the 2D dumb-buffer path
+// (`VirtioGpuDriver::alloc_resource_id`) and the 3D/blob path
+// (`VirtgpuManager::alloc_res_id`). One counter for both namespaces means a
+// 2D rid and a 3D rid can never collide, no matter how many of either are
+// created.
+pub static RESOURCE_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 // ============================================================================
 // VirtIO-GPU PCI Device IDs
@@ -539,8 +546,6 @@ pub struct VirtioGpuDriver {
     pub width: u32,
     /// Active display height detected from GET_DISPLAY_INFO
     pub height: u32,
-    /// Counter for allocating monotonic resource IDs
-    pub resource_id_counter: u32,
     /// Host negotiated VIRTIO_GPU_F_RESOURCE_BLOB
     pub has_resource_blob: bool,
     /// Host negotiated VIRTIO_GPU_F_BLOB_ALIGNMENT (bit 5) -- an *independent*
@@ -738,7 +743,6 @@ impl VirtioGpuDriver {
             ctrl_queue_notify: notify_addr,
             width: 0,
             height: 0,
-            resource_id_counter: 1,
             has_resource_blob: want & VIRTIO_GPU_F_RESOURCE_BLOB != 0,
             has_blob_alignment: want & VIRTIO_GPU_F_BLOB_ALIGNMENT != 0,
             // Page alignment: what we actually enforce on blob sizes.
@@ -1492,33 +1496,20 @@ impl VirtioGpuDriver {
     }
 
     pub fn alloc_resource_id(&mut self) -> u32 {
-        let id = self.resource_id_counter;
-        self.resource_id_counter += 1;
-        id
+        // Draw from the single shared counter so 2D dumb-buffer rids and
+        // 3D/blob rids (allocated by VirtgpuManager) can never collide.
+        RESOURCE_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Detach backing and unref resource on host.
-    /// Release a resource's backing and drop the guest's reference.
+    /// Drop the guest's reference to a host resource.
     ///
-    /// Deferred while the resource is still the one being scanned out.
-    ///
-    /// Unreffing (and especially detaching the backing of) a resource that the
-    /// host is *currently scanning out* leaves the QEMU frontend holding a
-    /// reference to a destroyed virglrenderer resource — the host then samples
-    /// a stale texture. That is a known failure mode on this path, and with
-    /// double buffering (rids alternating 102 <-> 111) it is trivially
-    /// reachable: close whichever buffer happens to be on screen.
-    ///
-    /// Note the ordering hazard independently of the unref: DETACH_BACKING is
-    /// sent *before* UNREF, so tearing down a live scanout resource leaves the
-    /// scanout pointing at a resource with no backing at all.
-    ///
-    /// Linux refuses to free a resource that is still scanned out and reclaims
-    /// it later, once the plane points elsewhere. That is what this does:
-    /// queue the resource, and reap it from `set_scanout` at the moment the
-    /// scanout actually moves. Leaking is the safe direction; handing the host
-    /// a dangling texture is not.
-    pub fn detach_backing_and_unref(&mut self, resource_id: u32) {
+    /// Deferred while the resource is still the one being scanned out: freeing
+    /// a resource the host is currently sampling leaves QEMU holding a texture
+    /// id that no longer exists. Linux does the same in
+    /// `virtio_gpu_free_object` via `virtio_gpu_cmd_unref_resource`, which
+    /// queues a RESOURCE_UNREF and frees the GEM object only from the
+    /// response callback (`virtio_gpu_cmd_unref_cb`).
+    pub fn unref_resource(&mut self, resource_id: u32) {
         let current = crate::drivers::drm::HOST_SCANOUT.load(Ordering::Relaxed) >> 32;
         if current == resource_id as u64 {
             let mut q = PENDING_UNREF.lock();
@@ -1532,7 +1523,7 @@ impl VirtioGpuDriver {
             );
             return;
         }
-        self.detach_and_unref_now(resource_id);
+        self.unref_now(resource_id);
     }
 
     /// Reap resources whose unref was deferred while they were scanned out.
@@ -1549,29 +1540,43 @@ impl VirtioGpuDriver {
         };
         for r in ready {
             crate::dprintln!("[unref] rid={} reaped (scanout moved to {})", r, new_scanout_rid);
-            self.detach_and_unref_now(r);
+            self.unref_now(r);
         }
     }
 
-    fn detach_and_unref_now(&mut self, resource_id: u32) {
-        // DETACH_BACKING
-        let mut cmd = VirtioGpuCtrlHdr { hdr_type: VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, flags: 0, fence_id: 0, ctx_id: 0, ring_idx: 0, padding: [0; 3] };
-        // Reuse cmd_buf for simple header
+    /// Send RESOURCE_UNREF, and nothing else.
+    ///
+    /// We used to send an explicit RESOURCE_DETACH_BACKING first. That is not
+    /// what Linux does: `virtio_gpu_free_object` -> `virtio_gpu_cmd_unref_resource`
+    /// queues only RESOURCE_UNREF, and QEMU's `virgl_cmd_resource_unref` calls
+    /// `virgl_renderer_resource_detach_iov` itself, after the preceding submits
+    /// on the control queue have been retired.
+    ///
+    /// Sending DETACH_BACKING here is not merely redundant — it is destructive.
+    /// QEMU processes it synchronously and drops the resource's iovec while a
+    /// draw that samples the texture may still be in flight. A compositor that
+    /// closes each glyph texture right after its draw then sees ever-changing
+    /// noise instead of glyphs; the cursor and wallpaper, which stay alive, are
+    /// unaffected. Removing the extra command fixes that without changing the
+    /// wire protocol: the host still detaches the iovec as part of UNREF.
+    fn unref_now(&mut self, resource_id: u32) {
+        let mut cmd = VirtioGpuResourceUnref {
+            hdr: VirtioGpuCtrlHdr {
+                hdr_type: VIRTIO_GPU_CMD_RESOURCE_UNREF,
+                ..Default::default()
+            },
+            resource_id,
+            _pad: 0,
+        };
         self.ensure_bufs(64, 64);
         let cmd_buf = self.cmd_buf.as_ref().unwrap();
         unsafe {
             core::ptr::write_bytes(cmd_buf.as_mut_ptr(), 0, cmd_buf.len());
-            core::ptr::copy_nonoverlapping(&cmd as *const _ as *const u8, cmd_buf.as_mut_ptr(), core::mem::size_of::<VirtioGpuCtrlHdr>());
-            // append resource_id after header (driver expects header + u32)
-            core::ptr::write_unaligned(cmd_buf.as_mut_ptr().add(core::mem::size_of::<VirtioGpuCtrlHdr>()) as *mut u32, resource_id);
-        }
-        let _ = self.send_command_raw();
-        // UNREF
-        let mut cmd2 = VirtioGpuResourceUnref { hdr: VirtioGpuCtrlHdr { hdr_type: VIRTIO_GPU_CMD_RESOURCE_UNREF, ..Default::default() }, resource_id, _pad: 0 };
-        let cmd_buf2 = self.cmd_buf.as_ref().unwrap();
-        unsafe {
-            core::ptr::write_bytes(cmd_buf2.as_mut_ptr(), 0, cmd_buf2.len());
-            core::ptr::copy_nonoverlapping(&cmd2 as *const _ as *const u8, cmd_buf2.as_mut_ptr(), core::mem::size_of::<VirtioGpuResourceUnref>());
+            core::ptr::copy_nonoverlapping(
+                &cmd as *const _ as *const u8,
+                cmd_buf.as_mut_ptr(),
+                core::mem::size_of::<VirtioGpuResourceUnref>(),
+            );
         }
         let _ = self.send_command_raw();
     }

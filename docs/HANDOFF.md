@@ -1,5 +1,22 @@
 # HANDOFF — Epiphany Browser, SMP TLB Invalidation, and Compositor SHM
 
+> **2026-12-01 — Cross-kernel Linux-compatibility audit:** see **`docs/linux-vs-dragos-compatibility.md`**
+> (consolidated, severity-ranked) and per-subsystem companions:
+> `docs/linux-vs-dragos-drm-kms.md`, `docs/linux-vs-dragos-fs.md`,
+> `docs/linux-vs-dragos-network.md`, `docs/linux-vs-dragos-signals-threads.md`,
+> `docs/linux-vs-dragos-virtio.md`. Highest-priority fixes (in order): shared-futex pid
+> matching (C1), fd access-mode enforcement (C2), `O_CLOEXEC` on open (H1),
+> `kill(-pgid)` group kill (H5), real `access(2)` (H2), PRIME dma-buf + `SO_REUSEADDR` (C4/C5).
+
+> **2026-12-02 — Graphics-subsystem Linux-alignment (all four gaps closed):** `DRM_IOCTL_GEM_CREATE`
+> (`0xC010640A`, `DrmGemCreate { size, handle, flags }`) implemented with page-aligned zeroed
+> guest RAM and a `DrmDevice::gem_objects` registry; correct on close and process-exit
+> (`GemObject.owner_pid`). Process-exit GEM cleanup (`cleanup_process_resources`, gated on the
+> last thread, after the process lock is dropped). PRIME dma-buf fds now carry their own guest
+> physical address (`DmaBufFile.phys`), so `mmap` and cross-process SCM_RIGHTS transfers resolve
+> the buffer self-descriptively without a global registry. `handle_virtgpu_execbuffer`'s fence
+> wait is interruptible (`PendingBlock::Sleep { deadline }` parks instead of a `spin_loop()`).
+
 **Date:** 2026-11-22  
 **Repository:** `/home/jyash8/Projects/drag_os`  
 **Compositor Repository:** `/home/jyash8/Projects/mywima`  

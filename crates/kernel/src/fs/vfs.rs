@@ -369,6 +369,7 @@ impl VNode {
                 sock,
                 buf,
                 false,
+                false,
             );
         }
         if let VNode::InetSocket(inet) = self {
@@ -894,6 +895,7 @@ impl OpenFile {
                 sock,
                 buf,
                 self.flags & 0o4000 != 0,
+                false,
             );
         }
         if let VNode::InetSocket(inet) = &self.vnode {
@@ -995,7 +997,7 @@ impl OpenFile {
                 Self::drain_input_events(key, minor, buf, nonblock)
             }
             VNode::UnixSocket(sock) => {
-                crate::arch::x86_64::syscalls::net::sock_read(&sock, buf, nonblock)
+                crate::arch::x86_64::syscalls::net::sock_read(&sock, buf, nonblock, false)
             }
             VNode::InetSocket(inet) => {
                 crate::arch::x86_64::syscalls::net::inet_read(&inet, buf, nonblock)
@@ -1023,6 +1025,16 @@ impl OpenFile {
                 crate::arch::x86_64::syscalls::read_tty_vt(vt, buf)
             }
             _ => {
+                // Enforce the fd's open access mode (O_RDONLY/O_WRONLY/O_RDWR)
+                // for regular-file vnodes, matching Linux's `vfs_read`
+                // FMODE_READ check (fs/read_write.c). A read from an fd opened
+                // O_WRONLY returns -EBADF. (Sockets/pipes/ptys are handled by
+                // their own arms above; their directionality is fixed at
+                // creation, not by these open flags.)
+                const O_ACCMODE: u64 = 0o3;
+                if flags & O_ACCMODE == 1 /* O_WRONLY */ {
+                    return Err(crate::arch::x86_64::syscalls::EBADF);
+                }
                 let mut f = file.lock();
                 f.vnode.read(buf)
             }
@@ -1056,6 +1068,15 @@ impl OpenFile {
                 crate::fs::pty::pty_slave_write(&pty, buf, nonblock)
             }
             _ => {
+                // Enforce the fd's open access mode for regular-file vnodes,
+                // matching Linux's `vfs_write` FMODE_WRITE check. A write to an
+                // fd opened O_RDONLY returns -EBADF — a genuine permission
+                // bypass otherwise (the caller failed the write check at open
+                // time but could still modify the file here).
+                const O_ACCMODE: u64 = 0o3;
+                if flags & O_ACCMODE == 0 /* O_RDONLY */ {
+                    return Err(crate::arch::x86_64::syscalls::EBADF);
+                }
                 let mut f = file.lock();
                 f.write(buf)
             }

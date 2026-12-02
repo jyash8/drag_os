@@ -25,6 +25,7 @@ pub const EPOLLIN: u32 = 0x001;
 pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
 pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
 pub const EPOLLNVAL: u32 = 0x020;
 pub const EPOLLET: u32 = 0x8000_0000;
 
@@ -504,18 +505,10 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                     if st.expirations > 0 { EPOLLIN } else { 0 }
                 }
                 VNode::UnixSocket(sock) => {
-                    let (r, w) = crate::arch::x86_64::syscalls::net::sock_readiness(sock);
-                    let mut rev = 0;
-                    if r { rev |= EPOLLIN; }
-                    if w { rev |= EPOLLOUT; }
-                    rev
+                    crate::arch::x86_64::syscalls::net::sock_readiness(sock)
                 }
                 VNode::InetSocket(inet) => {
-                    let (r, w) = crate::arch::x86_64::syscalls::net::inet_readiness(inet);
-                    let mut rev = 0;
-                    if r { rev |= EPOLLIN; }
-                    if w { rev |= EPOLLOUT; }
-                    rev
+                    crate::arch::x86_64::syscalls::net::inet_readiness(inet)
                 }
                 VNode::UdpSocket(udp) => {
                     let (r, w) = crate::arch::x86_64::syscalls::net::udp_readiness(udp);
@@ -700,7 +693,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             // This prevents spurious wakeups where a fd is ready for an event
             // the caller didn't register interest in (e.g. EPOLLOUT when only
             // EPOLLIN was requested), which would deliver events==0 to userspace.
-            let effective_ready = ready & (interest_events | EPOLLERR | EPOLLHUP);
+            let effective_ready = ready & (interest_events | EPOLLERR | EPOLLHUP | EPOLLRDHUP);
             let mut report = false;
 
             if interest_events & EPOLLET != 0 {

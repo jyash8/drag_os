@@ -254,3 +254,88 @@ The probe attached an FBO to the host texture associated with `res 105`
 - Subsequent analysis showed that `/tmp/dragos_screen.png` was an artifact anomaly rather than a live render capture.
 - Live captures from QEMU (`fixed_qemu_live.png`) verify that the compositor is running and fully visible, but the horizontal wallpaper shear (~32px vertical columns) persists.
 - The root cause is isolated to the sampling / drawing of texture `res 105` into scanout buffers `res 102`/`111` in `vrend_draw_vbo` / Mesa Gallium shaders.
+
+---
+
+## 74. Guest readback path + CTX_ATTACH requirement (architectural, not texture corruption)
+
+### The readback path modern Mesa actually uses
+
+`glReadPixels` on an FBO through Mesa's virgl driver does **NOT** call
+`DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST` (when `virglrenderer` advertises
+`VIRGL_CAP_V2_COPY_TRANSFER_BOTH_DIRECTIONS`, `1 << 7`). It renders the
+host→guest copy **inside `DRM_IOCTL_VIRTGPU_EXECBUFFER`**:
+
+`st_ReadPixels` → `pipe_context::texture_map` → `virgl_resource_transfer_map`
+→ encodes `VIRGL_CCMD_COPY_TRANSFER3D` with `VIRGL_COPY_TRANSFER3D_FLAGS_READ_FROM_HOST`
+into the command stream, referencing the FBO texture `res_handle` and a guest-backed
+staging `PIPE_BUFFER` `res_handle`, submits via `EXECBUFFER`, then
+`DRM_IOCTL_VIRTGPU_WAIT(staging_bo, 0)` and reads the pixels from the **mmap'd
+staging PIPE_BUFFER** — with zero `TRANSFER_FROM_HOST` ioctls.
+
+**Consequence:** instrumenting `DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST` to debug a
+black `glReadPixels` reads nothing on modern Mesa. The readback staging copy is
+inside `SUBMIT_3D`. Do not "fix" the transfer ioctls to fix a readback that never
+funnels through them (this was tried: adding a `get_virgl_ctx_id()` lock in the
+transfer handlers deadlocked `stress_exec`'s 60× `vkprobe` re-execs and was
+reverted).
+
+### CTX_ATTACH_RESOURCE is mandatory on this host
+
+Linux's `virtio_gpu_cmd_ctx_attach_resource` has **zero call sites** in the
+reference driver, so "matching Linux" argued for sending no
+`VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE`. Removing it produced a **completely black
+screen**: QEMU's virglrenderer needs the explicit resource↔context association
+and silently rejects draws referencing un-attached resources while the submit
+still reports success. Established at `crates/kernel/src/drivers/drm/virtgpu.rs`
+(`handle_virtgpu_execbuffer`, per-submit `CTX_ATTACH_RESOURCE`, with the
+reverted-experiment note). **This host is the specification; Linux byte-for-byte
+matching is wrong here.**
+
+### Black readback localization (still open)
+
+For a black FBO `glReadPixels`, the decisive probe is in the `EXECBUFFER` command
+decoder (`VIRGL_CMD0`: opcode low 8 bits, len = bits 16-31): on a
+`COPY_TRANSFER3D(READ_FROM_HOST)` (FBO texture → staging PIPE_BUFFER),
+canary-poison the staging BO's guest physical backing with `0xDEAD_BEEF` before
+submit and check it after the fenced submit completes:
+- canary **untouched** → staging PIPE_BUFFER's attached backing ≠ what guest `mmap`
+  reads (mapping mismatch) or resource not attached to the submitting ctx;
+- canary **overwritten with zeros** → the host FBO texture was genuinely black at
+  read time (a render/sync issue, not a copy issue);
+- canary **never present** → Mesa never emitted the copy (FBO/GL error or
+  `clean_mask`).
+
+---
+
+## 75. Host scanout GL texture is CLEAN; streaks are in the final texture→window blit
+
+Measured with `artifacts/libtrace_scanout.so` (an `LD_PRELOAD` into QEMU that
+hooks `virgl_renderer_submit_cmd`, binds the live scanout `tex_id` to an FBO and
+`glReadPixels`s it to `/tmp/scanout_<tag>_<rid>.ppm` — the §9.5 host-side capture
+channel; source at `artifacts/trace_scanout.c`).
+
+Dumped the scanout at virgl-submit counts 300 / 600 / 1000 during a live
+`mywima --kms` desktop:
+
+- All three dumps render as **clean, correct wallpaper** (mountains/sun/birds),
+  no streaks, no tiles.
+- The scanout resource is `rid=161`, 1280×800, stride=5120 (= 1280×4, perfect
+  row-major, no padding), format 67.
+- The three dumps differ by <0.01% pixels (ImageMagick `compare -metric AE` = 0):
+  only small damage regions change; the texture is stable and correct at rest.
+
+**Conclusion:** the host's stored scanout GL texture holds correct pixels at the
+instants captured. The streak/white-noise that flickers on the live window
+(§73.2) therefore does **not** originate in the texture upload, the guest
+transfer, or the execbuffer submit — it appears later, in QEMU/virglrenderer's
+final blit of the was texture to the real display surface, and only while
+re-rendering changed (dynamic) regions. This corroborates §71 ("shear occurs
+entirely during presentation / sampling into the scanout") and §62.3
+(re-measure now that the capset is no longer zeroed).
+
+**The fix belongs host-side** (patched-QEMU `virgl_cmd_resource_flush` stride /
+tiling trace, or a virglrenderer fix) and is not obtainable from the DragOS
+guest — the texture is verified clean there. The old `DETACH_BACKING`-removal
+kernel fix remains the correct *teardown* fix (different race), but nothing
+further on the guest side changes this result.

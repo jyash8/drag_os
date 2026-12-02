@@ -83,6 +83,32 @@ pub struct DumbBuffer {
     /// what makes QEMU blit the registered scanout texture to the display
     /// (see `virgl_cmd_resource_flush` in hw/display/virtio-gpu-virgl.c).
     pub is_3d: bool,
+    /// Number of live `mmap`s of this dumb buffer's pages. While nonzero the
+    /// backing frames must not be returned to the frame allocator, because
+    /// live userspace PTEs still point at them (use-after-free on reuse).
+    /// Incremented on `mmap` of a dumb buffer, decremented on `munmap`.
+    /// Accessed only under `GLOBAL_DRM`.
+    pub map_count: usize,
+    /// PID of the process that created this dumb buffer, so that process
+    /// exit can release all GEM resources the process owned.
+    pub owner_pid: u32,
+}
+
+/// A GEM object created via `DRM_IOCTL_GEM_CREATE`, keyed by handle.
+///
+/// Backed by a contiguous run of guest pages allocated from the frame
+/// allocator. Unlike dumb buffers there is no host virtio-gpu resource here
+/// (virtio_rid is None) unless a later PRIME/virtio path assigns one.
+#[derive(Debug, Clone)]
+pub struct GemObject {
+    pub handle: u32,
+    pub size: u64,
+    pub pages: u64,
+    pub phys: PhysAddr,
+    pub virtio_rid: Option<u32>,
+    /// PID that created this GEM object via DRM_IOCTL_GEM_CREATE, so
+    /// process-exit cleanup can release its pages (mirrors DumbBuffer.owner_pid).
+    pub owner_pid: u32,
 }
 
 /// A PRIME DMA-BUF file descriptor backing.
@@ -102,6 +128,13 @@ pub struct DmaBufFile {
     pub size: u64,
     /// Whether this is a blob resource (vs a dumb buffer).
     pub is_blob: bool,
+    /// Guest physical address backing this buffer. Carried on the fd itself
+    /// so `mmap` resolves it without a global registry lookup — and, crucially,
+    /// so a dma-buf fd transferred to another process over SCM_RIGHTS maps to
+    /// the same physical memory there. This is what makes a PRIME fd behave
+    /// like Linux's real `dma_buf` (which carries a `struct page`/iommu mapping)
+    /// rather than a handle the receiving side has to re-resolve.
+    pub phys: shared::memory::address::PhysAddr,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +163,8 @@ pub struct DrmDevice {
     pub framebuffers: BTreeMap<u32, DrmFramebuffer>,
     /// Dumb buffers / GEM objects registered with DRM, keyed by handle id.
     pub dumb_buffers: BTreeMap<u32, DumbBuffer>,
+    /// GEM objects created via DRM_IOCTL_GEM_CREATE, keyed by handle.
+    pub gem_objects: BTreeMap<u32, GemObject>,
     /// PRIME dma-buf registry: synthetic fd -> underlying dumb-buffer handle.
     pub prime_handles: BTreeMap<u32, u32>,
     pub next_prime_fd: u32,
@@ -154,6 +189,7 @@ pub fn new() -> Self {
             planes: Vec::new(),
             framebuffers: BTreeMap::new(),
             dumb_buffers: BTreeMap::new(),
+            gem_objects: BTreeMap::new(),
             prime_handles: BTreeMap::new(),
             property_blobs: BTreeMap::new(),
             next_prime_fd: 100,
@@ -179,6 +215,16 @@ pub fn new() -> Self {
     /// Find a dumb buffer by handle (mutable).
     pub fn find_dumb_mut(&mut self, handle: u32) -> Option<&mut DumbBuffer> {
         self.dumb_buffers.get_mut(&handle)
+    }
+
+    /// Find a dumb buffer mutably by a physical address falling within its
+    /// backing range. Used by the mmap/munmap paths to track `map_count`.
+    pub fn find_dumb_by_phys_mut(&mut self, phys: u64) -> Option<&mut DumbBuffer> {
+        self.dumb_buffers.values_mut().find(|b| {
+            let base = b.phys.0;
+            let end = base.checked_add(b.size).unwrap_or(0);
+            phys >= base && phys < end
+        })
     }
 
     /// Check if a dumb buffer with handle exists.

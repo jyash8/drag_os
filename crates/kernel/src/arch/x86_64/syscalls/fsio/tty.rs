@@ -535,10 +535,10 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
     // `ISIG` had no group to signal. The arg is an fd to open the tty on; we
     // record the VT that fd names.
     if cmd == 0x540E {
-        // Linux's prototype is `ioctl(fd, TIOCSCTTY, arg)` where *arg* is the
-        // terminal's own file descriptor, not a flag word. So the fd to claim
-        // comes from the third argument, not from the dispatcher's fd.
-        let tty_fd = argp as usize;
+        // Linux ABI: `ioctl(fd, TIOCSCTTY, arg)` where *fd* is the terminal's
+        // own file descriptor (the dispatcher's first argument) and *arg* is
+        // the steal flag (0 = don't steal). Claim the terminal behind `fd`.
+        let tty_fd = fd;
         let vt = match current_tty_vt_of(tty_fd) {
             Some(v) => v,
             None => return ENOTTY,

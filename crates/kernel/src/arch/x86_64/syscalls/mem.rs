@@ -92,27 +92,6 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
         )
         .is_ok()
     {
-        // ponytail: TEMP-DIAG. Verify the endpoints actually resolved to the
-        // physical range we asked for. A fault dump showing a Device VMA whose
-        // PTEs point somewhere other than its recorded `phys` cannot be
-        // diagnosed without knowing whether the mapping was wrong from the
-        // start or was overwritten later -- so record it at creation.
-        {
-            let last = vaddr + aligned_len - PAGE_SIZE;
-            for (tag, va, want) in [
-                ("first", vaddr, start),
-                ("last", last, start + aligned_len - PAGE_SIZE),
-            ] {
-                let got = crate::memory::space::probe_leaf_pte(cr3, va)
-                    .map(|(_, p)| p)
-                    .unwrap_or(u64::MAX);
-                crate::dprintln!(
-                    "[mmap dev] {} vaddr={:#x} want_phys={:#x} got={:#x} len={:#x} prot={:#x} {}",
-                    tag, va, want, got, aligned_len, prot,
-                    if got == want { "OK" } else { "*** MISMATCH ***" }
-                );
-            }
-        }
         vaddr
     } else {
         ENOMEM
@@ -185,10 +164,25 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
                 }
                 page += PAGE_SIZE;
             }
+            // Decrement the dumb buffer's live-mmap count. The frames are not
+            // freed here: they belong to the DRM device, which returns them to
+            // the allocator in `handle_destroy_dumb` only once `map_count`
+            // reaches zero (so a buffer destroyed while still mapped is not
+            // handed back while userspace PTEs still point at it).
+            if let Some(db) = crate::drivers::drm::GLOBAL_DRM
+                .lock()
+                .as_mut()
+                .and_then(|dev| dev.find_dumb_by_phys_mut(phys))
+            {
+                db.map_count = db.map_count.saturating_sub(1);
+            }
+            let dev_phys = phys;
+            drop(alloc);
             crate::dprintln!(
                 "[munmap dev] {:#x}..{:#x} phys={:#x} PTEs cleared (frames left to the DRM device)",
-                v.start, v.end, phys
+                v.start, v.end, dev_phys
             );
+            alloc = FRAME_ALLOCATOR.lock();
             continue;
         }
         unmap_user_range(v.start, v.end, &mut *alloc, HHDM_BASE.0);

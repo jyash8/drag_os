@@ -375,13 +375,16 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
             *slot = Some(arc_vnode);
-            if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: pid={} '{}' -> fd={}", p.pid, path, i); }
+            let pid = p.pid;
+            drop(p);
+            if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: pid={} '{}' -> fd={}", pid, path, i); }
             return i as u64;
         }
     }
     p.fd_table.push(Some(arc_vnode));
     p.fd_cloexec.push(false);
     let fd = (p.fd_table.len() - 1) as u64;
+    drop(p);
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: '{}' -> fd={}", path, fd); }
     fd
 }
@@ -800,7 +803,9 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             };
             let p = thread.process.lock();
             if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
-                crate::dprintln!("[fcntl] pid={} fd={} F_ADD_SEALS {:#x} -> OK", p.pid, fd, arg);
+                let pid = p.pid;
+                drop(p);
+                crate::dprintln!("[fcntl] pid={} fd={} F_ADD_SEALS {:#x} -> OK", pid, fd, arg);
                 0
             } else {
                 EBADF
@@ -1853,14 +1858,21 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
         if let Some(fd_str) = full_path.rsplit('/').next() {
             if let Ok(fd_num) = fd_str.parse::<usize>() {
                 if let Some(thread) = crate::tasks::current_thread() {
-                    let p = thread.process.lock();
-                    if let Some(Some(slot)) = p.fd_table.get(fd_num) {
-                        let file = slot.lock();
-                        let target = if !file.path.is_empty() {
-                            file.path.clone()
-                        } else {
-                            alloc::string::String::from("/dev/null")
-                        };
+                    let target = {
+                        let p = thread.process.lock();
+                        match p.fd_table.get(fd_num) {
+                            Some(Some(slot)) => {
+                                let file = slot.lock();
+                                if !file.path.is_empty() {
+                                    file.path.clone()
+                                } else {
+                                    alloc::string::String::from("/dev/null")
+                                }
+                            }
+                            _ => alloc::string::String::new(),
+                        }
+                    };
+                    if !target.is_empty() {
                         let bytes = target.as_bytes();
                         let len = bytes.len().min(bufsiz);
                         unsafe {
@@ -2563,17 +2575,25 @@ pub(super) fn sys_memfd_create(name_ptr: u64, _flags: u32) -> u64 {
         path: alloc::format!("/memfd:{}", name),
     }));
 
-    let mut p = thread.process.lock();
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(arc_vnode);
-            crate::dprintln!("sys_memfd_create: '{}' -> fd={}", name, i);
-            return i as u64;
+    let fd = {
+        let mut p = thread.process.lock();
+        let mut found = None;
+        for (i, slot) in p.fd_table.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(arc_vnode.clone());
+                found = Some(i as u64);
+                break;
+            }
         }
-    }
-    p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(false);
-    let fd = (p.fd_table.len() - 1) as u64;
+        match found {
+            Some(i) => i,
+            None => {
+                p.fd_table.push(Some(arc_vnode));
+                p.fd_cloexec.push(false);
+                (p.fd_table.len() - 1) as u64
+            }
+        }
+    };
     crate::dprintln!("sys_memfd_create: '{}' -> fd={}", name, fd);
     fd
 }

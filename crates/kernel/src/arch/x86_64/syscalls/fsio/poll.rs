@@ -1,4 +1,5 @@
 use super::*;
+use super::super::epoll::{EPOLLOUT, EPOLLIN};
 
 pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> u64 {
     if nfds == 0 {
@@ -102,16 +103,16 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                 }
                             }
                             VNode::UnixSocket(sock) => {
-                                let (r, w) = crate::arch::x86_64::syscalls::net::sock_readiness(sock);
+                                let rev = crate::arch::x86_64::syscalls::net::sock_readiness(sock);
                                 if entry.events & POLLIN != 0 {
-                                    if r {
+                                    if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else {
                                         watch_pipe = true;
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
-                                    if w {
+                                    if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
                                     } else {
                                         watch_pipe = true;
@@ -119,16 +120,16 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                 }
                             }
                             VNode::InetSocket(inet) => {
-                                let (r, w) = crate::arch::x86_64::syscalls::net::inet_readiness(inet);
+                                let rev = crate::arch::x86_64::syscalls::net::inet_readiness(inet);
                                 if entry.events & POLLIN != 0 {
-                                    if r {
+                                    if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else {
                                         watch_pipe = true;
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
-                                    if w {
+                                    if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
                                     } else {
                                         watch_pipe = true;

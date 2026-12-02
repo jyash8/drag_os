@@ -230,7 +230,7 @@ fn nmi_thread(kind: &str, idx: usize, t: &crate::tasks::Thread) {
         0
     };
     let extra = match &t.pending_block {
-        Some(crate::tasks::PendingBlock::Futex { uaddr, expected, deadline, pid: fpid }) => {
+        Some(crate::tasks::PendingBlock::Futex { uaddr, expected, deadline, pid: fpid, .. }) => {
             alloc::format!(" uaddr={:#x} exp={} dl={} fpid={}", uaddr, expected, deadline, fpid)
         }
         _ => alloc::string::String::new(),

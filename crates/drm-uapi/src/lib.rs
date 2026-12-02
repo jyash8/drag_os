@@ -60,6 +60,7 @@ pub const DRM_IOCTL_VERSION: u64 = drm_ioctl_t::<DrmVersion>(IOC_RW, 0x00);
 pub const DRM_IOCTL_GET_CAP: u64 = drm_ioctl_t::<DrmGetCap>(IOC_RW, 0x0C);
 pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_ioctl_t::<DrmSetClientCap>(IOC_WRITE, 0x0D);
 pub const DRM_IOCTL_GEM_CLOSE: u64 = drm_ioctl_t::<DrmGemClose>(IOC_WRITE, 0x09);
+pub const DRM_IOCTL_GEM_CREATE: u64 = drm_ioctl_t::<DrmGemCreate>(IOC_READ | IOC_WRITE, 0x0a);
 pub const DRM_IOCTL_AUTH_MAGIC: u64 = drm_ioctl(IOC_WRITE, 0x11, core::mem::size_of::<u32>() as u32);
 /// and the client fills them with a pointer and 0x10, so they are certainly not Takes no argument upstream, so the encoded size is zero. libdrm passes a
 /// and the client fills them with a pointer and 0x10, so they are certainly not pointer regardless; we simply do not read it.
@@ -164,6 +165,7 @@ abi_pin! {
     DRM_IOCTL_GET_CAP = 0xC010640C;
     DRM_IOCTL_SET_CLIENT_CAP = 0x4010640D;
     DRM_IOCTL_GEM_CLOSE = 0x40086409;
+    DRM_IOCTL_GEM_CREATE = 0xC010640A;
     DRM_IOCTL_AUTH_MAGIC = 0x40046411;
     DRM_IOCTL_SET_MASTER = 0x0000641E;
     DRM_IOCTL_DROP_MASTER = 0x0000641F;
@@ -968,6 +970,14 @@ pub struct DrmSyncobjHandle {
 pub struct DrmGemClose {
     pub handle: u32,
     pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmGemCreate {
+    pub size: u64,
+    pub handle: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]

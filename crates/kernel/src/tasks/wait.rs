@@ -28,7 +28,7 @@ pub enum PendingBlock {
     Keyboard,
     ChildWait,
     PipeWait,
-    Futex { uaddr: u64, expected: u32, deadline: u64, pid: u64 },
+    Futex { uaddr: u64, expected: u32, deadline: u64, pid: u64, private: bool },
     // ponytail: epoll_wait park. Lives on PIPE_WAIT_QUEUE (broad fd-activity
     // wakes hit it there); the tick sweep expires deadline!=MAX. No park-time
     // re-check (unlike Futex): re-scanning epoll sets under SCHEDULER would
@@ -225,9 +225,16 @@ pub(crate) fn wake_keyboard_waiters() {
     }
 }
 
-pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64) -> usize {
+pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, private: bool) -> usize {
     let mut sched = SCHEDULER.lock();
     let mut woken = 0;
+
+    // For a private futex (FUTEX_PRIVATE), only threads of the same process
+    // share the word, so match on pid. For a shared futex (MAP_SHARED), any
+    // process may wake any waiter on the same uaddr — the pid check must be
+    // skipped, otherwise a cross-process wake is dropped and the waiter sleeps
+    // forever. This is the fix for the shared-futex deadlock.
+    let pid_matches = |pid: u64| !private || pid == caller_pid || caller_pid == 0;
 
     // Check CPUS slots first: if a thread on another CPU is currently in
     // block_current_thread(PendingBlock::Futex) executing `sti; int 0x81`
@@ -241,7 +248,7 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64) -
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
                 if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
-                    if a == uaddr && (pid == caller_pid || caller_pid == 0) {
+                    if a == uaddr && pid_matches(pid) {
                         t.pending_block = None;
                         woken += 1;
                     }
@@ -254,7 +261,7 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64) -
     let mut kept = VecDeque::with_capacity(wq.len());
     while let Some(mut t) = wq.pop_front() {
         if woken < max_wake
-            && matches!(t.pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && (pid == caller_pid || caller_pid == 0))
+            && matches!(t.pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && pid_matches(pid))
         {
             let mut t = t;
             t.pending_block = None;
@@ -317,10 +324,14 @@ pub(crate) fn requeue_futex_waiters(
     uaddr2: u64,
     max_requeue: usize,
     caller_pid: u64,
+    private: bool,
 ) -> (usize, usize) {
     let mut sched = SCHEDULER.lock();
     let mut woken = 0;
     let mut requeued = 0;
+
+    // Same private/shared semantics as wake_futex_waiters (see there).
+    let pid_matches = |pid: u64| !private || pid == caller_pid || caller_pid == 0;
 
     // Check CPUS slots first: threads currently in block_current_thread
     for cpu_id in 0..crate::smp::MAX_CPUS {
@@ -331,7 +342,7 @@ pub(crate) fn requeue_futex_waiters(
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
                 if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
-                    if a == uaddr1 && (pid == caller_pid || caller_pid == 0) {
+                    if a == uaddr1 && pid_matches(pid) {
                         if woken < max_wake {
                             t.pending_block = None;
                             woken += 1;
@@ -350,7 +361,7 @@ pub(crate) fn requeue_futex_waiters(
     let mut kept = VecDeque::with_capacity(wq.len());
     while let Some(mut t) = wq.pop_front() {
         let is_match = match t.pending_block {
-            Some(PendingBlock::Futex { uaddr, pid, .. }) => uaddr == uaddr1 && (pid == caller_pid || caller_pid == 0),
+            Some(PendingBlock::Futex { uaddr, pid, .. }) => uaddr == uaddr1 && pid_matches(pid),
             _ => false,
         };
         if is_match {

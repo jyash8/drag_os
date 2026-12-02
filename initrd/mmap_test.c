@@ -39,8 +39,29 @@ int main(void) {
     }
     close(fd);
     close(fd2);
+
+    /* A second mapping of the same cached page must still observe the original
+     * bytes. Checking only the disk file misses a COW fault that makes the
+     * shared cache frame writable in place without updating the file yet. */
+    int fd3 = open(test_path, O_RDWR);
+    if (fd3 < 0) { printf("mmap_test: shared open failed\n"); return 1; }
+    char *shared = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd3, 0);
+    if (shared == MAP_FAILED) { printf("mmap_test: shared mmap failed\n"); return 1; }
+    if (shared[0] != save) {
+        printf("mmap_test: private write leaked into shared mapping!\n");
+        return 1;
+    }
+    shared[1] = 'S';
+    if (p[1] != initial[1]) {
+        printf("mmap_test: shared write changed private mapping!\n");
+        return 1;
+    }
+    if (p[0] != 'Z') { printf("mmap_test: private byte was not retained\n"); return 1; }
+    munmap(shared, sz);
+    close(fd3);
     munmap(p, sz);
     unlink(test_path);
+    printf("mmap_test: shared isolation ok\n");
     printf("mmap_test: COW ok\n");
     return 0;
 }

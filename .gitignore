@@ -46,6 +46,10 @@
 
 # ── initrd: compiled executables (built from the .c/.cpp sources here) ──────
 # scripts/build-fs.sh compiles initrd/*.c in place; the binaries are outputs.
+# graphics-investigation scratch (white-noise probes; source in artifacts/)
+/initrd/texchurn
+/initrd/texchurn.c
+/initrd/gl_test
 /initrd/bash
 /initrd/beep_test
 /initrd/clk_test

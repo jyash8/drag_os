@@ -215,12 +215,10 @@ pub fn load_image(
             .map_err(|_| (LoadError::OutOfMemory, 0))?
     };
     let old_cr3 = read_cr3();
-    unsafe { write_cr3(new_pml4) };
-
-    // The boot path has no current thread yet, and the segments below are
-    // recorded as VMAs against the current process. So hand the new PML4 to the
-    // caller, which registers pid 1 with it *now*, before any mapping happens.
+    // Register `new_pml4` on the process *before* switching CR3 so a timer
+    // preempt between here and `load_elf` cannot restore `old_cr3`.
     register(new_pml4);
+    unsafe { write_cr3(new_pml4) };
 
     let interp_path = goblin::elf::Elf::parse(file_data)
         .ok()
@@ -292,6 +290,7 @@ pub fn load_image(
             interp_scratch,
         )),
         None => {
+            crate::dprintln!("[execve] BadElf path='{}' len={} head={:02x?}", path, file_data.len(), &file_data[..file_data.len().min(8)]);
             unsafe { write_cr3(old_cr3) };
             Err((LoadError::BadElf, 0))
         }

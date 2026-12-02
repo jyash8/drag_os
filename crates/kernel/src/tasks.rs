@@ -896,6 +896,17 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         }
     }
 
+    // Release the dying process's DRM resources. Done AFTER the process lock is
+    // dropped: `cleanup_process_resources` takes GLOBAL_DRM -> GLOBAL_VIRTIO_GPU,
+    // and AGENTS.md puts process.lock() innermost, so holding process.lock()
+    // across those locks would reverse the order. Only the last thread of the
+    // process owns all of its buffers, so this runs for group exits and
+    // last-thread exits alike. (A non-last thread shares the same process and
+    // must not free buffers the surviving threads still use.)
+    if is_last_thread {
+        crate::drivers::drm::cleanup_process_resources(child_pid);
+    }
+
     // Remove the dying group's other threads from the run queue *and* every
     // wait queue. `SCHEDULER` alone was not enough: a sibling parked on a wait
     // queue was never pruned, so the next `wake_*_waiters` re-enqueued it and
@@ -921,7 +932,10 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 unsafe {
                     core::ptr::write_volatile(ctid_addr as *mut u32, 0);
                 }
-                wake_futex_waiters(ctid_addr, 1, child_pid);
+                // Cross-process wake: the parent (or join) is a different
+                // process from the child whose ctid is being cleared, so the
+                // futex is effectively shared (private=false).
+                wake_futex_waiters(ctid_addr, 1, child_pid, false);
             }
         }
     }
@@ -949,6 +963,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     | crate::fs::vfs::VNode::InputMiceDevice { .. } => {
                         crate::drivers::keyboard::input_unregister(alloc::sync::Arc::as_ptr(&v) as usize);
                     }
+                    crate::fs::vfs::VNode::DmaBuf(dma_buf) => {
+                        let db = dma_buf.lock();
+                        if let Some(rid) = db.res_id {
+                            if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+                                g.unref_resource(rid);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -961,7 +983,8 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 core::ptr::write_volatile(ctid_addr as *mut u32, 0);
             }
             let pid = old_thread.process.lock().pid;
-            wake_futex_waiters(ctid_addr, 1, pid);
+            // Cross-process wake (see above): private=false.
+            wake_futex_waiters(ctid_addr, 1, pid, false);
         }
     }
 

@@ -619,17 +619,29 @@ pub extern "C" fn syscall_rust_handler(
                     //
                     // Anything else is EINVAL.
                     let requested = arg2 as usize;
-                    let (phys, len) = match crate::drivers::drm::virtgpu::hostmem_translate(off, requested) {
-                        Some((p, l)) => (p.0, l),
+                    let (phys, len, is_dumb) = match crate::drivers::drm::virtgpu::hostmem_translate(off, requested) {
+                        Some((p, l)) => (p.0, l, false),
                         None => {
                             let drm = crate::drivers::drm::GLOBAL_DRM.lock();
                             match drm.as_ref().and_then(|d| d.resolve_dumb_mmap(off, requested)) {
-                                Some((p, l)) => (p.0, l),
+                                Some((p, l)) => (p.0, l, true),
                                 None => return EINVAL,
                             }
                         }
                     };
                     let res = mmap_device(phys, len, arg3, arg4 | MAP_DEVICE);
+                    // Track live dumb-buffer mmaps so `handle_destroy_dumb` does not
+                    // return backing frames to the allocator while userspace PTEs
+                    // still point at them (use-after-free on reuse). `mmap_device`
+                    // returns ENOMEM only on failure; a real vaddr is never that value.
+                    if is_dumb && res != ENOMEM {
+                        let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
+                        if let Some(dev) = drm.as_mut() {
+                            if let Some(db) = dev.find_dumb_by_phys_mut(phys) {
+                                db.map_count += 1;
+                            }
+                        }
+                    }
                     if cfg!(feature = "dsp_verbose") { crate::dprintln!("[mmap dev] fd={} off={:#x} len={:#x} -> ret={:#x}", fd, off, arg2, res); }
                     res
                 } else {
@@ -646,18 +658,19 @@ pub extern "C" fn syscall_rust_handler(
                             match of_opt {
                                 Some(of) => {
                                     let ofg = of.lock();
-                                    let handle = match &ofg.vnode {
-                                        crate::fs::vfs::VNode::DmaBuf(db) => Some(db.lock().handle),
+                                    // The DmaBufFile carries its own backing
+                                    // memory (phys + size), so mmap needs no
+                                    // GLOBAL_DRM lookup — and works for ANY
+                                    // process that holds the fd, including a
+                                    // GEM_CREATE object or one received over
+                                    // SCM_RIGHTS. This is the self-describing
+                                    // dma_buf property.
+                                    match &ofg.vnode {
+                                        crate::fs::vfs::VNode::DmaBuf(db) => {
+                                            let db = db.lock();
+                                            Some((db.phys.0, db.size))
+                                        }
                                         _ => None,
-                                    };
-                                    drop(ofg); // release fd-table lock before touching GLOBAL_DRM
-                                    if let Some(h) = handle {
-                                        let drm = crate::drivers::drm::GLOBAL_DRM.lock();
-                                        drm.as_ref().and_then(|dev| {
-                                            dev.find_dumb(h).map(|b| (b.phys.0, b.size))
-                                        })
-                                    } else {
-                                        None
                                     }
                                 }
                                 None => None,
@@ -667,6 +680,14 @@ pub extern "C" fn syscall_rust_handler(
                     if let Some((phys, size)) = dma_buf_phys {
                         let len = if arg2 == 0 { size as usize } else { arg2 as usize };
                         let res = mmap_device(phys, len, arg3, arg4 | MAP_DEVICE);
+                        if res != ENOMEM {
+                            let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
+                            if let Some(dev) = drm.as_mut() {
+                                if let Some(db) = dev.find_dumb_by_phys_mut(phys) {
+                                    db.map_count += 1;
+                                }
+                            }
+                        }
                         if cfg!(feature = "dsp_verbose") { crate::dprintln!("[mmap dma-buf] fd={} phys={:#x} len={:#x} -> ret={:#x}", fd, phys, len, res); }
                         res
                     } else {

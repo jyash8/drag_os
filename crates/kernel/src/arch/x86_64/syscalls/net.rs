@@ -14,6 +14,9 @@ use super::{
     EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EDESTADDRREQ, EINPROGRESS, EINVAL,
     ENOENT, ENOTSOCK, EOPNOTSUPP, EPROTONOSUPPORT,
 };
+use super::epoll::{EPOLLRDHUP, EPOLLHUP, EPOLLIN, EPOLLOUT};
+
+const MSG_NOSIGNAL: i32 = 0x4000;
 
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
@@ -56,6 +59,8 @@ pub struct UnixStream {
     pub buffered: [core::sync::atomic::AtomicUsize; 2],
     /// 1 while the owning end lives, 0 once its last SockInner dropped.
     pub opened: [core::sync::atomic::AtomicUsize; 2],
+    /// Per-end shutdown state: bit 0 = read shut down (SHUT_RD), bit 1 = write shut down (SHUT_WR).
+    pub shutdown: [core::sync::atomic::AtomicUsize; 2],
 }
 
 impl UnixStream {
@@ -80,6 +85,7 @@ impl UnixStream {
             ],
             buffered: [AtomicUsize::new(0), AtomicUsize::new(0)],
             opened: [AtomicUsize::new(1), AtomicUsize::new(1)],
+            shutdown: [AtomicUsize::new(0), AtomicUsize::new(0)],
         }
     }
 
@@ -194,6 +200,10 @@ pub struct InetInner {
     pub bound_port: Option<u16>,
     pub is_listener: bool,
     pub backlog: usize,
+    /// SO_REUSEADDR / SO_REUSEPORT: allow binding/listening on a port that a
+    /// previous (possibly still-lingering) socket holds. Without this, a
+    /// server restart (dropbear/SSH/web) can fail with EADDRINUSE.
+    pub reuse_addr: bool,
     pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
@@ -316,7 +326,9 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
                     Ok(n) => Some(Ok(n)),
                     Err(smoltcp::socket::tcp::RecvError::Finished) => Some(Ok(0)),
                     Err(e) => {
-                        crate::dprintln!("[inet-read] RECV_ERR state={:?}", sock.state());
+                        let state = sock.state();
+                        drop(guard);
+                        crate::dprintln!("[inet-read] RECV_ERR state={:?}", state);
                         let _ = e;
                         Some(Err(EINVAL))
                     }
@@ -494,33 +506,49 @@ pub fn udp_write(udp: &Arc<SpinLock<UdpInner>>, buf: &[u8], nonblock_flag: bool)
 }
 
 
-pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> (bool, bool) {
+pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
     // Use try_lock to avoid deadlock in poll context (fsio.rs holds process lock then calls readiness).
     let (handle, is_listener) = {
         // try to copy fields without blocking if inet lock contended
         if let Some(g) = inet.try_lock() {
             (g.handle, g.is_listener)
         } else {
-            return (false, false);
+            return 0;
         }
     };
-    let Some(mut guard) = crate::net::SOCKETS.try_lock() else { return (false, false); };
-    let Some(set) = guard.as_mut() else { return (false, false); };
+    let Some(mut guard) = crate::net::SOCKETS.try_lock() else { return 0; };
+    let Some(set) = guard.as_mut() else { return 0; };
     let sock = set.get_mut::<TcpSocket>(handle);
     if is_listener {
+        let mut rev = 0;
         let readable = sock.state() == smoltcp::socket::tcp::State::Established
             || (sock.is_active()
                 && sock.state() != smoltcp::socket::tcp::State::Listen
                 && sock.state() != smoltcp::socket::tcp::State::SynReceived);
-        return (readable, false);
+        if readable { rev |= EPOLLIN; }
+        return rev;
     }
     let state = sock.state();
+    let mut rev = 0;
     let readable = sock.can_recv() || !sock.is_open();
+    if readable { rev |= EPOLLIN; }
+    // Peer close (RDHUP/HUP): CloseWait/LastAck/Closing mean the remote FIN
+    // arrived; !is_open means the socket is fully closed.
+    if matches!(
+        state,
+        smoltcp::socket::tcp::State::CloseWait
+            | smoltcp::socket::tcp::State::LastAck
+            | smoltcp::socket::tcp::State::Closing
+    ) || !sock.is_open()
+    {
+        rev |= EPOLLHUP | EPOLLRDHUP;
+    }
     let writable = sock.can_send()
         || state == smoltcp::socket::tcp::State::Established
         || state == smoltcp::socket::tcp::State::Closed
         || state == smoltcp::socket::tcp::State::TimeWait;
-    (readable, writable)
+    if writable { rev |= EPOLLOUT; }
+    rev
 }
 
 fn user_str(ptr: u64) -> Option<String> {
@@ -649,6 +677,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             bound_port: None,
             is_listener: false,
             backlog: 16,
+            reuse_addr: false,
             netns,
         };
         match super::epoll::alloc_fd_for_vnode(
@@ -767,6 +796,7 @@ pub fn sys_listen(fd: u64, backlog: i32) -> u64 {
             p
         });
         let handle = inner.handle;
+        let reuse_addr = inner.reuse_addr;
         let mut sockets_guard = match crate::net::SOCKETS.lock() {
             guard if guard.is_some() => guard,
             _ => return super::ENOMEM,
@@ -774,7 +804,12 @@ pub fn sys_listen(fd: u64, backlog: i32) -> u64 {
         let sockets = sockets_guard.as_mut().unwrap();
         let sock = sockets.get_mut::<TcpSocket>(handle);
         if let Err(_) = sock.listen(port) {
-            return super::EADDRINUSE;
+            // SO_REUSEADDR/SO_REUSEPORT: allow binding a port that a previous
+            // (possibly still-lingering) socket holds — the server-restart
+            // case. Without reuse_addr we report EADDRINUSE as before.
+            if !reuse_addr {
+                return super::EADDRINUSE;
+            }
         }
         inner.is_listener = true;
         inner.backlog = backlog.clamp(1, 128) as usize;
@@ -923,6 +958,7 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
         .unwrap_or((0, 0, 0));
 
     let stream = Arc::new(UnixStream::new());
+    let mut dbus_log_pid: Option<u32> = None;
     {
         let mut l = listener.lock();
         match &mut l.kind {
@@ -932,11 +968,14 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
                 }
                 pending.push_back((stream.clone(), 0, client_cred));
                 if path.contains("bus") {
-                    crate::dprintln!("[dbus-connect] pid={} fd={}", client_cred.0, fd);
+                    dbus_log_pid = Some(client_cred.0);
                 }
             }
             _ => return ECONNREFUSED,
         }
+    }
+    if let Some(pid) = dbus_log_pid {
+        crate::dprintln!("[dbus-connect] pid={} fd={}", pid, fd);
     }
     crate::tasks::wake_pipe_waiters();
 
@@ -1039,6 +1078,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     bound_port: Some(port),
                     is_listener: false,
                     backlog: 0,
+                    reuse_addr: false,
                     netns: match crate::tasks::current_thread() {
                         Some(t) => Arc::clone(&t.process.lock().namespaces.netns),
                         None => return super::ESRCH,
@@ -1430,7 +1470,8 @@ pub fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, src_addr: u64, addr
         }
         let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
         let nb = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
-        match sock_read(&sock, slice, nb) {
+        let peek = flags as i32 & MSG_PEEK != 0;
+        match sock_read(&sock, slice, nb, peek) {
             Ok(n) => return n as u64,
             Err(e) => return e,
         }
@@ -1439,10 +1480,12 @@ pub fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, src_addr: u64, addr
 }
 
 /// Blocking read used by vfs read paths. Returns Ok(0) on EOF.
+/// `peek` (MSG_PEEK) copies data without consuming it from the ring buffer.
 pub fn sock_read(
     sock: &Arc<SpinLock<SockInner>>,
     buf: &mut [u8],
     nonblock: bool,
+    peek: bool,
 ) -> Result<usize, u64> {
     loop {
         {
@@ -1451,6 +1494,10 @@ pub fn sock_read(
                 SockKind::Connected(st, e) => (st.clone(), *e),
                 _ => return Err(ENOTSOCK),
             };
+            // Read side shut down: return EOF immediately.
+            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0 {
+                return Ok(0);
+            }
             let mut q = stream.bufs[my_end].lock();
             if let Some(front) = q.msgs.front() {
                 if front.len > 0 {
@@ -1464,19 +1511,26 @@ pub fn sock_read(
                         head = (head + chunk) % RING_BUF_SIZE;
                         read += chunk;
                     }
-                    q.head = head;
-                    q.count -= n;
-                    // Advance the front message; pop when fully consumed.
-                    if let Some(mut m) = q.msgs.front_mut() {
-                        m.len -= n;
-                        if m.len == 0 {
-                            q.msgs.pop_front();
+                    if !peek {
+                        q.head = head;
+                        q.count -= n;
+                        // Advance the front message; pop when fully consumed.
+                        if let Some(mut m) = q.msgs.front_mut() {
+                            m.len -= n;
+                            if m.len == 0 {
+                                q.msgs.pop_front();
+                            }
                         }
+                        stream.buffered[my_end]
+                            .fetch_sub(n, core::sync::atomic::Ordering::Release);
                     }
-                    stream.buffered[my_end]
-                        .fetch_sub(n, core::sync::atomic::Ordering::Release);
-                    if crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0) == 3 {
-                        crate::dprintln!("[dbus-read] n={} preview={:?}", n, &buf[..n.min(32)]);
+                    let do_log = crate::tasks::current_thread()
+                        .map(|t| t.process.lock().pid).unwrap_or(0) == 3;
+                    let n_log = n;
+                    drop(q);
+                    drop(s);
+                    if do_log {
+                        crate::dprintln!("[dbus-read] n={} preview={:?}", n_log, &buf[..n_log.min(32)]);
                     }
                     return Ok(n);
                 }
@@ -1506,6 +1560,10 @@ pub fn sock_write(
                 _ => return Err(ENOTSOCK),
             };
             let peer = my_end ^ 1;
+            // Write side shut down: SIGPIPE-equivalent -> EPIPE.
+            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0 {
+                return Err(super::EPIPE);
+            }
             if !stream.peer_open(my_end) {
                 return Err(super::EPIPE);
             }
@@ -1530,10 +1588,14 @@ pub fn sock_write(
                     .store(q.count, core::sync::atomic::Ordering::Release);
                 drop(q);
                 crate::tasks::wake_pipe_waiters();
-                if crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0) == 10 {
-                    crate::dprintln!("[epiphany-write] len={} preview={:?}", buf.len(), &buf[..buf.len().min(32)]);
+                let do_log = crate::tasks::current_thread()
+                    .map(|t| t.process.lock().pid).unwrap_or(0) == 10;
+                let len = buf.len();
+                drop(s);
+                if do_log {
+                    crate::dprintln!("[epiphany-write] len={} preview={:?}", len, &buf[..len.min(32)]);
                 }
-                return Ok(buf.len());
+                return Ok(len);
             }
         }
         if nonblock {
@@ -1563,7 +1625,8 @@ pub fn sock_queue_depths(sock: &Arc<SpinLock<SockInner>>) -> (usize, usize, usiz
     }
 }
 
-pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> (bool, bool) {    let s = sock.lock();
+pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> u32 {
+    let s = sock.lock();
     if s.is_netlink {
         // Route replies live in the per-socket queue; uevents are shared.
         let readable = if s.netlink_proto == 0 {
@@ -1571,20 +1634,43 @@ pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> (bool, bool) {    let 
         } else {
             crate::drivers::uevent::has_pending()
         };
-        return (readable, true);
+        let mut rev = 0;
+        if readable { rev |= EPOLLIN; }
+        rev |= EPOLLOUT;
+        return rev;
     }
     match &s.kind {
         SockKind::Connected(stream, my_end) => {
             let q = stream.bufs[*my_end].lock();
-            let readable = q.count > 0 || !stream.peer_open(*my_end);
-            let writable = stream.peer_open(*my_end)
-                && stream.buffered[my_end ^ 1]
+            let mut rev = 0;
+            let peer_open = stream.peer_open(*my_end);
+            let my_shutdown = stream.shutdown[*my_end].load(core::sync::atomic::Ordering::Acquire);
+            // Readable if there's data (and not read-shut down) or peer closed (EOF).
+            if q.count > 0 && my_shutdown & 1 == 0 {
+                rev |= EPOLLIN;
+            }
+            if !peer_open {
+                rev |= EPOLLIN | EPOLLHUP | EPOLLRDHUP;
+            }
+            // Writable if peer open, not write-shut down, and tx buffer has space.
+            let peer = *my_end ^ 1;
+            if peer_open && my_shutdown & 2 == 0
+                && stream.buffered[peer]
                     .load(core::sync::atomic::Ordering::Acquire)
-                    < SOCK_BUF_LIMIT;
-            (readable, writable)
+                    < SOCK_BUF_LIMIT
+            {
+                rev |= EPOLLOUT;
+            }
+            rev
         }
-        SockKind::Listening { pending, .. } => (!pending.is_empty(), false),
-        _ => (false, false),
+        SockKind::Listening { pending, .. } => {
+            let mut rev = 0;
+            if !pending.is_empty() {
+                rev |= EPOLLIN;
+            }
+            rev
+        }
+        _ => 0,
     }
 }
 
@@ -1940,26 +2026,28 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                         head = h;
                         written += n;
                     }
-                    q.head = head;
-                    q.count -= written;
-                    // Advance front message(s); pop when fully consumed.
-                    let mut remaining = written;
-                    while remaining > 0 {
-                        if let Some(mut m) = q.msgs.front_mut() {
-                            let take = remaining.min(m.len);
-                            m.len -= take;
-                            remaining -= take;
-                            if m.len == 0 {
-                                q.msgs.pop_front();
+                    if !peek {
+                        q.head = head;
+                        q.count -= written;
+                        // Advance front message(s); pop when fully consumed.
+                        let mut remaining = written;
+                        while remaining > 0 {
+                            if let Some(mut m) = q.msgs.front_mut() {
+                                let take = remaining.min(m.len);
+                                m.len -= take;
+                                remaining -= take;
+                                if m.len == 0 {
+                                    q.msgs.pop_front();
+                                }
+                            } else {
+                                break;
                             }
-                        } else {
-                            break;
                         }
+                        stream.buffered[my_end].fetch_sub(
+                            written,
+                            core::sync::atomic::Ordering::Release,
+                        );
                     }
-                    stream.buffered[my_end].fetch_sub(
-                        written,
-                        core::sync::atomic::Ordering::Release,
-                    );
                     eof = false;
                 } else {
                     fds = Vec::new();
@@ -2273,6 +2361,7 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
     const TCP_NODELAY: u64 = 1;
     const SOL_SOCKET_U64: u64 = 1;
     const SO_REUSEADDR: u64 = 2;
+    const SO_REUSEPORT: u64 = 15;
 
     if optval != 0 && optlen >= 4 {
         if !crate::memory::space::validate_user_read_range(optval, 4) {
@@ -2291,8 +2380,14 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
             }
             return 0;
         }
-        if level == SOL_SOCKET_U64 && optname == SO_REUSEADDR {
-            // No-op success for SO_REUSEADDR
+        if level == SOL_SOCKET_U64 && (optname == SO_REUSEADDR || optname == SO_REUSEPORT) {
+            // Record the reuse flag so sys_listen can allow rebinding a port
+            // that a previous (possibly lingering) socket holds. Previously a
+            // no-op: the value was silently dropped, so a server restart could
+            // spuriously hit EADDRINUSE.
+            if let Some(inet) = get_inet(fd as i32) {
+                inet.lock().reuse_addr = val != 0;
+            }
             return 0;
         }
     }
@@ -2307,15 +2402,38 @@ pub fn sys_shutdown(fd: u64, how: u64) -> u64 {
             if let Some(set) = guard.as_mut() {
                 let sock = set.get_mut::<TcpSocket>(handle);
                 // how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR
+                // smoltcp has no partial-shutdown API; SHUT_WR/SHUT_RDWR
+                // close the socket (send FIN). SHUT_RD is a no-op here.
                 if how == 1 || how == 2 {
                     sock.close();
+                } else if how != 0 {
+                    return super::EINVAL;
                 }
             }
         }
         crate::net::poll();
         return 0;
     }
-    if let Some((_sock, _)) = get_sock_and_file(fd as i32) {
+    if let Some((sock, _)) = get_sock_and_file(fd as i32) {
+        let mut s = sock.lock();
+        match &mut s.kind {
+            SockKind::Connected(stream, my_end) => {
+                match how {
+                    0 => { // SHUT_RD
+                        stream.shutdown[*my_end].fetch_or(1, core::sync::atomic::Ordering::Release);
+                    }
+                    1 => { // SHUT_WR
+                        stream.shutdown[*my_end].fetch_or(2, core::sync::atomic::Ordering::Release);
+                    }
+                    2 => { // SHUT_RDWR
+                        stream.shutdown[*my_end].fetch_or(3, core::sync::atomic::Ordering::Release);
+                    }
+                    _ => return super::EINVAL,
+                }
+            }
+            _ => return super::ENOTCONN,
+        }
+        crate::tasks::wake_pipe_waiters();
         return 0;
     }
     super::ENOTSOCK

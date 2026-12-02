@@ -922,6 +922,7 @@ pub fn drm_ioctl(cmd: u64, argp: u64) -> u64 {
         DRM_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(argp),
         DRM_IOCTL_MODE_ATOMIC => handle_atomic_commit(argp),
         DRM_IOCTL_GEM_CLOSE => handle_gem_close(argp),
+        DRM_IOCTL_GEM_CREATE => handle_gem_create(argp),
         DRM_IOCTL_PRIME_HANDLE_TO_FD => handle_prime_handle_to_fd(argp),
         DRM_IOCTL_PRIME_FD_TO_HANDLE => handle_prime_fd_to_handle(argp),
         DRM_IOCTL_VIRTGPU_MAP => virtgpu::handle_virtgpu_map(argp),
@@ -3716,7 +3717,7 @@ fn handle_create_dumb(argp: u64) -> u64 {
                 // it can be told apart from the other release sites.
                 crate::drivers::drm::virtgpu::note_rid_unref(
                     rid, crate::drivers::drm::virtgpu::RID_KIND_2D, "2d-create-fail");
-                gpu.detach_backing_and_unref(rid);
+                gpu.unref_resource(rid);
                 (None, false)
             }
         } else { (None, false) }
@@ -3738,6 +3739,10 @@ fn handle_create_dumb(argp: u64) -> u64 {
         virtio_rid,
         blob,
         is_3d: false,
+        map_count: 0,
+        owner_pid: crate::tasks::current_thread()
+            .map(|t| t.process.lock().pid as u32)
+            .unwrap_or(0),
     });
 
     crate::dprintln!("[drm] create_dumb handle={} {}x{} pitch={} size={}", handle, req.width, req.height, pitch, size);
@@ -3835,29 +3840,89 @@ fn handle_destroy_dumb(argp: u64) -> u64 {
     drop(drm);
     if let Some(rid) = pending_rid_unref {
         if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
-            g.detach_backing_and_unref(rid);
+            g.unref_resource(rid);
         }
     }
 
-    // Return the backing frames to the allocator. The dumb pool has a fixed
-    // number of slots but the frames behind it were never reclaimed, so a
-    // client that creates and destroys dumb buffers in a loop (Mesa does this
-    // on every resize) leaked every frame until the machine wedged.
-    if pages > 0 {
-        // ponytail: TEMP-DIAG. This reclaim is unconditional, so a buffer that
-        // is still mapped has its frames handed straight back to the allocator
-        // while the mapping's PTEs keep pointing at them -- a use-after-free
-        // that a later allocation will silently reuse. Correlate these lines
-        // with `[mmap dev]` to confirm.
+    // Return the backing frames to the allocator, but only when no userspace
+    // mmap PTEs still point at them. Reclaiming while mapped is a
+    // use-after-free: the frames go back to the allocator, a later allocation
+    // reuses them, and the stale mapping silently reads/writes the wrong
+    // memory. A buffer destroyed while still mapped is leaked rather than
+    // handed back dangling (its frames are never reused since the buffer is
+    // gone from `dumb_buffers` and no new mapping can resolve to it).
+    if pages > 0 && freed.map_count == 0 {
         crate::dprintln!(
-            "[dumb-destroy] phys={:#x} pages={} bytes={:#x}  RECLAIMED (any live mapping now dangles)",
+            "[dumb-destroy] phys={:#x} pages={} bytes={:#x} RECLAIMED",
             phys,
             pages,
             pages * 4096
         );
         let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
         alloc.dealloc_pages(shared::memory::address::PhysAddr(phys), pages);
+    } else if pages > 0 {
+        crate::dprintln!(
+            "[dumb-destroy] phys={:#x} pages={} bytes={:#x} map_count={} SKIP RECLAIM (live mapping)",
+            phys,
+            pages,
+            pages * 4096,
+            freed.map_count
+        );
     }
+    0
+}
+
+fn handle_gem_create(argp: u64) -> u64 {
+    if !vr_read(argp, core::mem::size_of::<DrmGemCreate>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &mut *(argp as *mut DrmGemCreate) };
+    if req.size == 0 {
+        return EINVAL;
+    }
+    // Allocate guest pages, mirroring handle_create_dumb's allocation: one
+    // contiguous run aligned to page size.
+    let pages = ((req.size as usize) + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
+    let phys = match FRAME_ALLOCATOR.lock().alloc_pages(pages, PAGE_SIZE) {
+        Ok(p) => p,
+        Err(_) => return ENOMEM,
+    };
+    // Zero the buffer so the client never reads uninitialised memory on first
+    // use (mirrors handle_create_dumb). GEM objects are CPU-mappable guest
+    // RAM; a fresh object must look like a zeroed allocation, matching Linux's
+    // `drm_gem_shmem` which is zero-filled at create time (shmem files start
+    // sparse and zero).
+    unsafe {
+        let virt = (HHDM_BASE.0 + phys.0) as *mut u8;
+        core::ptr::write_bytes(virt, 0, pages * PAGE_SIZE as usize);
+    }
+
+    let mut drm = GLOBAL_DRM.lock();
+    let dev = match drm.as_mut() {
+        Some(d) => d,
+        None => return EINVAL,
+    };
+
+    // Find a free handle number, colliding with neither GEM objects nor dumb
+    // buffers so a client can't confuse the two tables.
+    let mut handle = 1u32;
+    while dev.gem_objects.contains_key(&handle) || dev.has_dumb(handle) {
+        handle = handle.wrapping_add(1);
+    }
+
+    dev.gem_objects.insert(handle, GemObject {
+        handle,
+        size: req.size,
+        pages: pages as u64,
+        phys,
+        virtio_rid: None,
+        owner_pid: crate::tasks::current_thread()
+            .map(|t| t.process.lock().pid as u32)
+            .unwrap_or(0),
+    });
+
+    req.handle = handle;
+    crate::dprintln!("[drm] gem_create handle={} size={} pages={} phys={:#x}", handle, req.size, pages, phys.0);
     0
 }
 
@@ -3907,6 +3972,30 @@ fn handle_gem_close(argp: u64) -> u64 {
         .resources
         .remove(&handle);
 
+    // A generic GEM_CREATE object (dev.gem_objects) is guest-backed RAM with
+    // no host resource: GEM_CLOSE must release its frames back to the
+    // allocator, exactly like a 2D dumb buffer's `MODE_DESTROY_DUMB`. Without
+    // this, churning GEM_CREATE buffers leaks pages and strands the registry
+    // entry under a handle that can never be reused.
+    let gem_obj = {
+        let mut drm = GLOBAL_DRM.lock();
+        drm.as_mut().and_then(|dev| dev.gem_objects.remove(&handle))
+    };
+    if let Some(go) = gem_obj {
+        if go.pages > 0 {
+            unsafe {
+                crate::memory::FRAME_ALLOCATOR
+                    .lock()
+                    .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
+            }
+        }
+        crate::dprintln!(
+            "[DRM] gem_close handle={} released GEM object size={} pages={}",
+            handle, go.size, go.pages
+        );
+        return 0;
+    }
+
     // One host release for this close, whichever table the id came from.
     let rid = mgr_res.as_ref().map(|r| r.res_id).or(pool_rid);
     if let Some(rid) = rid {
@@ -3920,7 +4009,7 @@ fn handle_gem_close(argp: u64) -> u64 {
             "gem-close",
         );
         if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
-            g.detach_backing_and_unref(rid);
+            g.unref_resource(rid);
         }
     }
 
@@ -3975,18 +4064,21 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
     }
 
     // Copy out dumb buffer info before releasing the DRM lock.
-    let (dumb_handle, dumb_res_id, dumb_size, dumb_is_blob) = {
+    let (dumb_handle, dumb_res_id, dumb_size, dumb_is_blob, dumb_phys) = {
         let dumb = match dev.find_dumb(req.handle) {
             Some(d) => d,
             None => return ENOENT,
         };
-        (dumb.id, dumb.virtio_rid, dumb.size, dumb.blob)
+        (dumb.id, dumb.virtio_rid, dumb.size, dumb.blob, dumb.phys)
     };
     let dma_buf = DmaBufFile {
         handle: dumb_handle,
         res_id: dumb_res_id,
         size: dumb_size,
         is_blob: dumb_is_blob,
+        // Self-describing: carry the backing memory on the fd so the mmap path
+        // (and a receiving process over SCM_RIGHTS) resolves it directly.
+        phys: dumb_phys,
     };
 
     drop(drm);
@@ -4465,4 +4557,65 @@ pub fn periodic_flush() {
     }
     // ponytail: no GOP shadow blit — host scans the virtio resource above.
     // (GOP-only dumb buffers return early at the top of this function.)
+}
+
+/// Called from tasks::exit_thread_internal: release every DRM buffer a
+/// process owned so its resources do not outlive it.
+pub fn cleanup_process_resources(pid: u64) {
+    if pid == 0 { return; }
+    let pid32 = pid as u32;
+    let mut to_remove: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    {
+        let drm = crate::drivers::drm::GLOBAL_DRM.lock();
+        if let Some(dev) = drm.as_ref() {
+            for (handle, db) in dev.dumb_buffers.iter() {
+                if db.owner_pid == pid32 {
+                    to_remove.push(*handle);
+                }
+            }
+        }
+    }
+    // Release each resource on the host exactly once, then drop the bookkeeping.
+    for handle in to_remove {
+        let rid = {
+            let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
+            if let Some(dev) = drm.as_mut() {
+                dev.dumb_buffers.remove(&handle).and_then(|db| db.virtio_rid)
+            } else { None }
+        };
+        if let Some(rid) = rid {
+            if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+                g.unref_resource(rid);
+            }
+        }
+    }
+
+    // Release GEM_CREATE objects owned by this process. These are guest-backed
+    // RAM (like dumb buffers) with no host resource, so close = free the pages.
+    let mut to_remove_gem: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    {
+        let drm = crate::drivers::drm::GLOBAL_DRM.lock();
+        if let Some(dev) = drm.as_ref() {
+            for (handle, go) in dev.gem_objects.iter() {
+                if go.owner_pid == pid32 {
+                    to_remove_gem.push(*handle);
+                }
+            }
+        }
+    }
+    for handle in to_remove_gem {
+        let go = {
+            let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
+            drm.as_mut().and_then(|dev| dev.gem_objects.remove(&handle))
+        };
+        if let Some(go) = go {
+            if go.pages > 0 {
+                unsafe {
+                    crate::memory::FRAME_ALLOCATOR
+                        .lock()
+                        .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
+                }
+            }
+        }
+    }
 }

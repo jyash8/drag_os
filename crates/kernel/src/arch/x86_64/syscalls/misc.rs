@@ -159,6 +159,11 @@ pub(super) fn sys_futex(
         .map(|t| t.process.lock().pid)
         .unwrap_or(0);
     let cmd = futex_op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    // A shared futex (no FUTEX_PRIVATE_FLAG) is backed by MAP_SHARED memory and
+    // can be woken by any process; a private futex is per-process. This flag is
+    // threaded into the waiter record and the wake/requeue matchers so cross-process
+    // wakes match regardless of pid.
+    let private = (futex_op & FUTEX_PRIVATE_FLAG) != 0;
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("[FUTEX] op={:#x} cmd={} uaddr={:p} val={} to_ptr={:#x} pid={}", futex_op, cmd, uaddr, val, _timeout_ptr, caller_pid); }
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
@@ -203,6 +208,7 @@ pub(super) fn sys_futex(
                 expected: val,
                 deadline,
                 pid: caller_pid,
+                private,
             });
             // Woken: value changed (WAKE or racing store) -> success; past
             // deadline with value unchanged -> the tick sweep expired us.
@@ -223,7 +229,7 @@ pub(super) fn sys_futex(
                 return EINVAL;
             }
             let count = val as usize;
-            let woken = crate::tasks::wake_futex_waiters(uaddr as u64, count, caller_pid);
+            let woken = crate::tasks::wake_futex_waiters(uaddr as u64, count, caller_pid, private);
             woken as u64
         }
         FUTEX_CMP_REQUEUE => {
@@ -242,6 +248,7 @@ pub(super) fn sys_futex(
                 _uaddr2 as u64,
                 max_requeue,
                 caller_pid,
+                private,
             );
             (woken + requeued) as u64
         }
@@ -257,6 +264,7 @@ pub(super) fn sys_futex(
                 _uaddr2 as u64,
                 max_requeue,
                 caller_pid,
+                private,
             );
             (woken + requeued) as u64
         }

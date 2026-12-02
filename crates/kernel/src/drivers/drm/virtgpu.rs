@@ -153,7 +153,6 @@ pub struct VirtgpuResource3d {
 pub struct VirtgpuManager {
     pub contexts: BTreeMap<u32, VirtgpuContext>,
     pub resources: BTreeMap<u32, VirtgpuResource3d>,
-    pub res_ids: crate::drivers::drm::virtgpu_object::ResourceIdAllocator,
     pub next_ctx_id: u32,
 }
 
@@ -162,22 +161,17 @@ impl VirtgpuManager {
         Self {
             contexts: BTreeMap::new(),
             resources: BTreeMap::new(),
-            // Start at 100: 2D display scanout resources take the low ids and
-            // this same counter issues 3D/blob resources, so a 0-based sequence
-            // would collide. See ResourceIdAllocator::starting_at.
-            res_ids: crate::drivers::drm::virtgpu_object::ResourceIdAllocator::starting_at(100),
             next_ctx_id: 1,
         }
     }
 
-    /// Monotonic resource ids, from the translated `virtgpu_object`.
-    ///
-    /// This replaces a bare `next_res_id += 1`. The module also exposes
-    /// `wrapped()`, which is what documents D9 (the counter can wrap and repeat
-    /// ids; Linux's cannot within a session) -- previously nothing in the tree
-    /// could even express that, so the divergence was invisible.
+    /// Monotonic resource ids, drawn from the single shared
+    /// `RESOURCE_ID_COUNTER` in the virtio-gpu 2D driver. The 3D/blob path and
+    /// the 2D dumb-buffer path (`VirtioGpuDriver::alloc_resource_id`) both
+    /// increment the same counter, so a 3D rid and a 2D rid can never collide.
     pub fn alloc_res_id(&mut self) -> u32 {
-        self.res_ids.alloc()
+        crate::drivers::virtio::gpu::RESOURCE_ID_COUNTER
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn alloc_ctx_id(&mut self) -> u32 {
@@ -638,6 +632,10 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
                 blob: false,
                 // Host-managed virgl texture: present with SET_SCANOUT alone.
                 is_3d: true,
+                map_count: 0,
+                owner_pid: crate::tasks::current_thread()
+                    .map(|t| t.process.lock().pid as u32)
+                    .unwrap_or(0),
             });
         }
     }
@@ -1118,135 +1116,6 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
         return EFAULT;
     }
 
-    // TEMP-DIAG: which buffer objects does this submit actually reference?
-    //
-    // `bo_handles` is a userspace pointer to an array of `nbo` GEM handles.
-    // Comparing that set against the handle the page flip presents answers the
-    // only question that matters now: is the compositor drawing into the
-    // buffer it is asking us to scan out, or into a different one? A submit
-    // that never references the flipped handle would explain an all-zero
-    // scanout perfectly, with every command succeeding.
-    {
-        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 40 {
-            let nbo = req.num_bo_handles as usize;
-            let mut bos = [0u32; 8];
-            if nbo <= 8 && vr_read(req.bo_handles, nbo * 4) {
-                for (i, slot) in bos.iter_mut().enumerate().take(nbo) {
-                    *slot = unsafe { core::ptr::read_volatile((req.bo_handles as *const u32).add(i)) };
-                }
-                // Report the *resource ids* too: a handle is meaningless on
-                // its own, and the scanout is addressed by rid.
-                let mgr = VIRTGPU_MANAGER.lock();
-                let devs = GLOBAL_DRM.lock();
-                let mut desc = String::new();
-                for &h in bos.iter().take(nbo) {
-                    let rid = devs
-                        .as_ref()
-                        .and_then(|d| d.find_dumb(h))
-                        .and_then(|d| d.virtio_rid);
-                    desc.push_str(&alloc::format!("{h}->{rid:?} "));
-                }
-                let _ = &mgr;
-                crate::dprintln!(
-                    "[diag] exec#{n} len={cmd_len} bos=[{desc}] flags={:#x}",
-                    req.flags
-                );
-            } else {
-                crate::dprintln!("[diag] exec#{n} len={cmd_len} bo_handles unreadable (nbo={nbo})");
-            }
-        }
-    }
-
-    // TEMP-DIAG: is the client actually submitting work, and what does the
-    // command stream look like? The presented buffer reads back all-zero, so
-    // either no draw reaches the host or the host renders somewhere other
-    // than the scanout resource. The command header tells us which: it starts
-    // with the virgl command type, so a non-zero type means real draw work.
-    {
-        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 20 {
-            // Guarded like the three reads below it: `vr_read` validated exactly
-            // `cmd_len` bytes, so an unconditional 4-byte read of a 1-3 byte
-            // command stream that ends on a page boundary faults the kernel
-            // from syscall context with interrupts masked.
-            let hdr = unsafe {
-                if cmd_len >= 4 {
-                    core::ptr::read_volatile(req.command as *const u32)
-                } else {
-                    0
-                }
-            };
-            let d0 = unsafe {
-                if cmd_len >= 8 {
-                    core::ptr::read_volatile((req.command as *const u32).add(1))
-                } else {
-                    0
-                }
-            };
-            let d1 = unsafe {
-                if cmd_len >= 12 {
-                    core::ptr::read_volatile((req.command as *const u32).add(2))
-                } else {
-                    0
-                }
-            };
-            let d2 = unsafe {
-                if cmd_len >= 16 {
-                    core::ptr::read_volatile((req.command as *const u32).add(3))
-                } else {
-                    0
-                }
-            };
-            crate::dprintln!(
-                "[diag] exec#{n} len={cmd_len} cmd0={hdr:#x} d1={d0:#x} d2={d1:#x} d3={d2:#x}",
-            );
-            if n <= 15 {
-                let mut offset = 0;
-                let words = cmd_len / 4;
-                while offset < words {
-                    let h = unsafe { core::ptr::read_volatile((req.command as *const u32).add(offset)) };
-                    let c = h & 0xff;
-                    let l = (h >> 16) & 0xffff;
-                    let p0 = unsafe { if offset + 1 < words { core::ptr::read_volatile((req.command as *const u32).add(offset + 1)) } else { 0 } };
-                    let p1 = unsafe { if offset + 2 < words { core::ptr::read_volatile((req.command as *const u32).add(offset + 2)) } else { 0 } };
-                    let p2 = unsafe { if offset + 3 < words { core::ptr::read_volatile((req.command as *const u32).add(offset + 3)) } else { 0 } };
-                    let p3 = unsafe { if offset + 4 < words { core::ptr::read_volatile((req.command as *const u32).add(offset + 4)) } else { 0 } };
-                    if c == 45 {
-                        let mut full_args = alloc::string::String::new();
-                        for i in 1..=l as usize {
-                            let arg = unsafe { if offset + i < words { core::ptr::read_volatile((req.command as *const u32).add(offset + i)) } else { 0 } };
-                            use core::fmt::Write;
-                            let _ = write!(full_args, "a{}={} ", i, arg);
-                        }
-                        crate::dprintln!("[virgl cmd 45] #{n} off={offset} len={l} args: {full_args}");
-                        let src_id = unsafe { if offset + 12 < words { core::ptr::read_volatile((req.command as *const u32).add(offset + 12)) } else { 0 } };
-                        let found = {
-                            let mgr = VIRTGPU_MANAGER.lock();
-                            mgr.resources.values().find(|r| r.res_id == src_id).map(|r| (r.phys.0, r.size))
-                        };
-                        if let Some((phys, size)) = found {
-                            let virt = (HHDM_BASE.0 + phys) as *const u8;
-                            if size >= 512000 + 256 {
-                                let p0_31 = unsafe { core::slice::from_raw_parts(virt.add(512000), 128) };
-                                let p32_63 = unsafe { core::slice::from_raw_parts(virt.add(512000 + 128), 128) };
-                                crate::dprintln!("[diag-buf] src_id={} phys={:#x} row100[0..16]: {:x?}", src_id, phys, &p0_31[..16]);
-                                crate::dprintln!("[diag-buf] src_id={} phys={:#x} row100[128..144]: {:x?}", src_id, phys, &p32_63[..16]);
-                                crate::dprintln!("[diag-buf] row100: p0_31 == p32_63? {}", p0_31 == p32_63);
-                            }
-                        }
-                    } else {
-                        crate::dprintln!("[virgl cmd] #{n} off={offset} cmd={c} len={l} args=[{p0:#x}, {p1:#x}, {p2:#x}, {p3:#x}]");
-                    }
-                    if l == 0 { break; }
-                    offset += 1 + l as usize;
-                }
-            }
-        }
-    }
-
     // Copy command payload from userspace straight into the DMA command
     // buffer inside submit_3d (single copy; vr_read below validated it).
     // ponytail: RING_IDX is Venus-only (virgl never sets it) — route such
@@ -1581,7 +1450,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
     // a second and every submit failed.
     reap_before_submit();
 
-    let (ok, signalled) = {
+    let (ok, host_fenced) = {
         crate::drivers::drm::diag_trace_submit(&trace, cmd_len as u64);
         let mut gpu = GLOBAL_VIRTIO_GPU.lock();
         if let Some(g) = gpu.as_mut() {
@@ -1595,6 +1464,19 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
             (false, None)
         }
     };
+
+    // `submit_3d` is synchronous: `queue.wait_for(head)` blocks until the host
+    // completes this command and, when the fence flag was requested, returns the
+    // host's confirmed fence id in `host_fenced`. That synchronous completion IS
+    // the fence wait (matching Linux's `virtio_gpu_submit` →
+    // `virtio_gpu_fence_event_process`), and it is what guarantees the client
+    // cannot sample textures before the GPU has finished writing them (the
+    // titlebar-noise failure mode). No additional wait-loop belongs here: a
+    // fence only ever appears in `PENDING_FENCES` as *outstanding* work, is
+    // inserted lazily by `release_fence` (which runs below on the confirmed
+    // path), and is removed on completion — so polling for its presence is not
+    // a completion signal, and it would stall every fenced submit for the full
+    // bounded window.
 
     if !ok {
         crate::dprintln!("[VIRTGPU] execbuffer submit_3d failed size={}", cmd_len);
@@ -1611,7 +1493,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
     // complete, because GPU work retires in order.
     if want_fence {
         let id = my_fence_id.unwrap_or(0);
-        match signalled {
+        match host_fenced {
             Some(sig) => {
                 let raised = release_fence(sig, id, out_fence.fd());
                 if crate::drivers::drm::trace() {
@@ -2107,22 +1989,8 @@ pub fn handle_virtgpu_get_caps(argp: u64) -> u64 {
     }
 
     let mut buf = vec![0u8; size];
-    // TEMP-DIAG: decode the host capset so we can see what it will actually
-    // scan out. `virgl_caps_v2` (version 2) is a fixed layout; the two fields
-    // that decide presentation are:
-    //
-    //   offset 392  capability_bits      (v1)
-    //   offset 680  capability_bits_v2   (VIRGL_CAP_V2_SCANOUT_USES_GBM = 1<<8)
-    //   offset 616  scanout              format bitmask, bit N = VIRGL_FORMAT_N
-    //
-    // The compositor's scanout buffer is VIRGL_FORMAT_B8G8R8A8_UNORM = 1, so
-    // if the host's scanout mask does not include format 1, the host will
-    // refuse to display the texture however correct every command was.
-    //
-    // This used to be a self-contained block that fetched the capset itself and
-    // threw the result away, after which the real fetch below ran a SECOND time.
-    // Two round trips per ioctl, and the decode could inspect different bytes
-    // from the ones handed to the client. Fetch once, use once.
+    // Fetch the capset once (the duplicate fetch was removed to avoid
+    // round-trip waste and potential buffer mismatch).
     let n = {
         let mut gpu = GLOBAL_VIRTIO_GPU.lock();
         match gpu.as_mut() {
@@ -2131,109 +1999,15 @@ pub fn handle_virtgpu_get_caps(argp: u64) -> u64 {
         }
     };
 
-    if n > 0 {
-        // TEMP-DIAG: decode the host capset so we can see what it will actually
-        // scan out. `virgl_caps_v2` (version 2) is a fixed layout; the two fields
-        // that decide presentation are:
-        //
-        //   offset 392  capability_bits      (v1)
-        //   offset 680  capability_bits_v2   (VIRGL_CAP_V2_SCANOUT_USES_GBM = 1<<8)
-        //   offset 616  scanout              format bitmask, bit N = VIRGL_FORMAT_N
-        if n >= 684 {
-            let rd = |off: usize| -> u32 {
-                u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-            };
-            let cb1 = rd(392);
-            let cb2 = rd(680);
-            // The v2 tail offsets are derived from the renderer string's
-            // MEASURED position, not from a hand-computed struct layout. With
-            // `char renderer[64]` measured at offset 696, and the tail being
-            //   [supported_readback_formats 64B][scanout 64B]
-            //   [capability_bits_v2 u32][max_video_memory u32][renderer 64B]
-            // the fields sit at 560 / 624 / 688. Reading them from a guessed
-            // offset is how the previous decode reported a scanout mask of
-            // zero that the host never sent.
-            const RD_BACK: usize = 560;
-            const SCANOUT_MASK: usize = 624;
-            const CAP_BITS_V2: usize = 688;
-            let mut formats = String::new();
-            for f in 0..96usize {
-                let off = SCANOUT_MASK + (f / 32) * 4;
-                if (rd(off) >> (f % 32)) & 1 == 1 {
-                    formats.push_str(&alloc::format!("{f} "));
-                }
-            }
-            let mut rb = String::new();
-            for f in 0..96usize {
-                let off = RD_BACK + (f / 32) * 4;
-                if (rd(off) >> (f % 32)) & 1 == 1 {
-                    rb.push_str(&alloc::format!("{f} "));
-                }
-            }
-            crate::dprintln!(
-                "[VIRTGPU] capset name={} v={} n={n} cap_bits={cb1:#010x} cap_bits_v2={:#010x} SCANOUT_USES_GBM={}",
-                req.name, version, rd(CAP_BITS_V2), (rd(CAP_BITS_V2) >> 8) & 1
-            );
-            crate::dprintln!("[VIRTGPU] host scanout-capable formats: {formats}");
-            crate::dprintln!(
-                "[VIRTGPU]   format 1 (B8G8R8A8_UNORM) scanout={}  format 2 (B8G8R8X8_UNORM) scanout={}",
-                (rd(SCANOUT_MASK) >> 1) & 1,
-                (rd(SCANOUT_MASK) >> 2) & 1
-            );
-            crate::dprintln!("[VIRTGPU] host readback-capable formats: {rb}");
-            // Validate the offsets against a landmark that cannot be faked: the
-            // renderer string, 64 printable bytes, which must appear somewhere
-            // in the capset. Scan the whole buffer for a run of printable
-            // characters and report where it actually is, rather than trusting
-            // a computed offset — a wrong offset silently turns a populated
-            // field into a zero one, which is how an earlier version of this
-            // probe "discovered" an empty scanout mask that was never there.
-            let mut best_at = 0usize;
-            let mut best_len = 0usize;
-            let mut i = 0usize;
-            while i < buf.len() {
-                if buf[i].is_ascii_graphic() || buf[i] == b' ' {
-                    let st = i;
-                    while i < buf.len() && (buf[i].is_ascii_graphic() || buf[i] == b' ') {
-                        i += 1;
-                    }
-                    if i - st > best_len {
-                        best_len = i - st;
-                        best_at = st;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            let end = core::cmp::min(best_at + best_len, buf.len());
-            let rend = core::str::from_utf8(&buf[best_at..end]).unwrap_or("?");
-            crate::dprintln!(
-                "[VIRTGPU] longest printable run: offset={best_at} len={best_len} [{rend}]"
-            );
-            crate::dprintln!(
-                "[VIRTGPU] v1 landmarks: glsl_level={} max_render_targets={} max_samples={} \
-                 prim_mask={:#x} max_viewports={} cap_bits@392={:#x} host_feature_check@548={}",
-                rd(264), rd(280), rd(284), rd(288), rd(300), rd(392), rd(548)
-            );
-        } else {
-            crate::dprintln!("[VIRTGPU] capset v{version} too small for v2 fields (n={n:?})");
-        }
-    }
-
-    // `n` was fetched once above and is reused here; the duplicate fetch is gone.
-    //
     // `n == 0` means the fetch failed: no GPU, `send_command_raw()` returned
-    // None, or the host answered `RESP_ERR_*`. Returning 0 there told libvirgl
-    // "here is your capset" while `buf` is still all zeros -- and libvirgl
-    // caches the capset for the life of the process, so one host hiccup
-    // permanently cost hardware acceleration with nothing logged at error
-    // level.
-    //
-    // Upstream distinguishes the cases (virtgpu_ioctl.c:464-482): a failed
-    // `virtio_gpu_cmd_get_capset` is propagated, an expired wait for a valid
-    // response is `-EBUSY`, and a bad `addr` is `-EFAULT`. We have no wait to
-    // expire (the command path is synchronous), so a failed fetch is `-EBUSY`
-    // and a bad destination was already caught by the `vr_write` above.
+    // None, or the host answered `RESP_ERR_*`. Returning 0 there would tell
+    // libvirgl "here is your capset" while `buf` is still all zeros -- and
+    // libvirgl caches the capset for the life of the process, so one host
+    // hiccup would permanently cost hardware acceleration. Upstream
+    // distinguishes the cases (virtgpu_ioctl.c:464-482): a failed fetch is
+    // propagated, an expired wait for a valid response is `-EBUSY`, and a bad
+    // `addr` is `-EFAULT`. We have no wait to expire (the command path is
+    // synchronous), so a failed fetch is `-EBUSY`.
     if n == 0 {
         crate::dprintln!(
             "[VIRTGPU] get_caps: host fetch failed for id={} v{}; reporting EBUSY",
@@ -2553,6 +2327,10 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
                 virtio_rid: Some(res_id),
                 blob: true,
                 is_3d: false,
+                map_count: 0,
+                owner_pid: crate::tasks::current_thread()
+                    .map(|t| t.process.lock().pid as u32)
+                    .unwrap_or(0),
             });
         }
     }
@@ -2715,11 +2493,8 @@ pub fn handle_virtgpu_transfer_to_host(argp: u64) -> u64 {
         h: req.box_.h,
         d: req.box_.d,
     };
-    // Basic validation of transfer parameters
-    if req.stride == 0 || req.layer_stride < req.stride {
-        crate::dprintln!("[VIRTGPU] transfer_to_host: invalid stride ({}) or layer_stride ({})", req.stride, req.layer_stride);
-        return EINVAL;
-    }
+    // Linux allows stride == 0 (for 1D/buffer transfers) and layer_stride == 0
+    // (for 2D textures); do not reject them with EINVAL.
     crate::dprintln!(
         "[VIRTGPU] transfer_to_host bo={} rid={} box=[{},{},{} {}x{}x{}] off={} stride={} lstride={}",
         req.bo_handle, res_id, box_.x, box_.y, box_.z, box_.w, box_.h, box_.d, req.offset, req.stride, req.layer_stride
@@ -2755,8 +2530,13 @@ pub fn handle_virtgpu_transfer_from_host(argp: u64) -> u64 {
         h: req.box_.h,
         d: req.box_.d,
     };
-    // Basic validation of transfer parameters
-    if req.stride == 0 || req.layer_stride < req.stride {
+    // Basic validation of transfer parameters. Linux/virtio accepts stride==0 and
+    // layer_stride==0: the host virglrenderer computes the tight row/layer stride
+    // from the box. Rejecting stride==0 here (as a fixed "invalid" marker) would
+    // reject every "let the host compute it" readback Mesa issues. Only a
+    // non-zero layer_stride smaller than a non-zero stride is genuinely
+    // inconsistent.
+    if req.stride != 0 && req.layer_stride != 0 && req.layer_stride < req.stride {
         crate::dprintln!("[VIRTGPU] transfer_from_host: invalid stride ({}) or layer_stride ({})", req.stride, req.layer_stride);
         return EINVAL;
     }
