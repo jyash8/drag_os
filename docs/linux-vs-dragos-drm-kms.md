@@ -105,7 +105,7 @@ RESOURCE_CREATE_BLOB 0x4A, CONTEXT_INIT 0x4B, MAP 0x41.
 
 ## 7. GEM
 
-- Dumb create/destroy/map implemented; `dumb_create_ours` size is not page-aligned (returns `pitch*height`, Linux aligns to PAGE_SIZE) — cosmetic for standard resolutions.
+- Dumb create/destroy/map implemented; `dumb_create` now uses upstream's exact arithmetic (`pitch = width*4`, `size = ALIGN(pitch*height, PAGE_SIZE)`) — the former G1/G2 divergences (64-byte pitch alignment, unpage-aligned size) are resolved.
 - **`DRM_IOCTL_GEM_CREATE` implemented** (`0xC010640A`, `DrmGemCreate { size, handle, flags }`): allocates page-aligned guest RAM, zero-fills it, and registers it in `DrmDevice::gem_objects`. Enabled the generic GEM path Mesa/virgl may use beyond dumb buffers.
 - **Process-exit GEM cleanup implemented**: `DrmDevice` tracks `owner_pid` on every `DumbBuffer`; `tasks::exit_thread_internal` last-thread exit calls `cleanup_process_resources(pid)` (released after the process lock, respecting AGENTS.md lock order) and unrefs each DmaBuf fd's resource on last close. Mirrors Linux's `drm_gem_release` — resources no longer leak across process exits.
 

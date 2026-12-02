@@ -3637,13 +3637,19 @@ fn handle_create_dumb(argp: u64) -> u64 {
         return EINVAL;
     }
 
-    // Pitch and size come from the translated `virtgpu_gem::dumb_create_ours`,
-    // so the 64-byte row alignment (divergence G1) is stated once next to the
-    // upstream arithmetic it differs from (`dumb_create_upstream` uses
-    // `width * 4` unaligned), rather than being an inline expression with a
-    // comment. The module also decides `blob`, which is upstream's
-    // `has_resource_blob && !has_virgl_3d` -- previously not consulted here at
-    // all.
+    // Pitch and size come from the translated `virtgpu_gem::dumb_create_upstream`,
+    // which is upstream's exact arithmetic (`virtgpu_gem.c::virtio_gpu_ioctl`):
+    //
+    //     pitch = args->width * 4;              /* no row alignment */
+    //     size  = ALIGN(pitch * args->height, PAGE_SIZE);
+    //
+    // We previously aligned the pitch to 64 bytes (divergence G1) and left the
+    // reported size unpage-aligned (G2). Both converged to the same value at
+    // every realistic display width (a multiple of 16 pixels), but they were a
+    // silent behavioural divergence from the reference driver on a path with no
+    // other divergence, and a client comparing our `args->pitch` against its
+    // own `width * 4` expectation saw a different number. The module decides
+    // `blob` too, which is upstream's `has_resource_blob && !has_virgl_3d`.
     let (has_blob, has_virgl3d) = {
         let g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
         match g.as_ref() {
@@ -3651,7 +3657,7 @@ fn handle_create_dumb(argp: u64) -> u64 {
             None => (false, false),
         }
     };
-    let Ok(dc) = crate::drivers::drm::virtgpu_gem::dumb_create_ours(
+    let Ok(dc) = crate::drivers::drm::virtgpu_gem::dumb_create_upstream(
         crate::drivers::drm::virtgpu_gem::DumbCreateParams {
             width: req.width,
             height: req.height,
