@@ -4059,6 +4059,22 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
     }
     let req = unsafe { &mut *(argp as *mut DrmPrimeHandle) };
 
+    // Upstream `drm_gem_prime_handle_to_fd` carries two flag bits in
+    // `req.flags`: `DRM_CLOEXEC` (== O_CLOEXEC) installs the fd with
+    // close-on-exec, and `DRM_RDWR` (== O_RDWR) makes the exported dma-buf file
+    // writable. Any other bit is `-EINVAL`. We previously ignored `flags`
+    // entirely and always produced a non-cloexec O_RDWR fd, so a caller that
+    // asked for O_RDONLY got a writable file and one that asked for CLOEXEC got
+    // an fd that leaked across exec.
+    const DRM_CLOEXEC: u32 = 0o2000000; // O_CLOEXEC
+    const DRM_RDWR: u32 = 0o2; // O_RDWR
+    if req.flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
+        return EINVAL;
+    }
+    let fd_cloexec = req.flags & DRM_CLOEXEC != 0;
+    // O_RDONLY (0) unless the caller explicitly requested DRM_RDWR.
+    let file_flags = (req.flags & DRM_RDWR) as u64;
+
     let mut drm = GLOBAL_DRM.lock();
     let dev = match drm.as_mut() {
         Some(d) => d,
@@ -4100,7 +4116,7 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
     let dma_buf_vnode = VNode::DmaBuf(Arc::new(SpinLock::new(dma_buf)));
     let open_file = Arc::new(SpinLock::new(crate::fs::vfs::OpenFile {
         vnode: dma_buf_vnode,
-        flags: 2, // O_RDWR
+        flags: file_flags,
         path: alloc::string::String::from("/dev/dri/prime"),
     }));
     let fd = p.fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
@@ -4109,6 +4125,11 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
         p.fd_table.len() - 1
     });
     p.fd_table[fd] = Some(open_file);
+    // Honor DRM_CLOEXEC: the fd is installed close-on-exec only when asked.
+    if fd >= p.fd_cloexec.len() {
+        p.fd_cloexec.resize(fd + 1, false);
+    }
+    p.fd_cloexec[fd] = fd_cloexec;
     let fd_num = fd as i32;
     drop(p);
     crate::tasks::set_current_thread(Some(t));

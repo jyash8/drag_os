@@ -69,7 +69,7 @@ pub enum Param {
     ThreeDFeatures { has_virgl: bool },
     CapsetQueryFix,
     ResourceBlob { supported: bool },
-    HostVisible,
+    HostVisible { supported: bool },
     CrossDevice,
     ContextInit { supported: bool },
     SupportedCapsetIds,
@@ -88,7 +88,7 @@ pub fn getparam(p: Param) -> Result<u32, ParamError> {
         ThreeDFeatures { has_virgl } => Ok(u32::from(has_virgl)),
         CapsetQueryFix => Ok(1),      // always 1 upstream
         ResourceBlob { supported } => Ok(u32::from(supported)),
-        HostVisible => Ok(1),         // has_host_visible
+        HostVisible { supported } => Ok(u32::from(supported)),
         CrossDevice => Ok(0),         // has_resource_assign_uuid
         ContextInit { supported } => Ok(u32::from(supported)),
         // Upstream returns `vgdev->capset_id_mask`, populated during probe.
@@ -272,19 +272,17 @@ pub mod divergences {
         "unknown getparam returned 0 success instead of -EINVAL; BLOB_ALIGNMENT never returned -ENOENT";
 
     /// I1 — `RESOURCE_BLOB`, `HOST_VISIBLE`, `CONTEXT_INIT` and `3D_FEATURES`
-    /// are hardcoded rather than probed.
+    /// are returned from probed device state rather than a constant.
     ///
     /// Upstream reads `vgdev->has_resource_blob`, `has_host_visible`,
-    /// `has_context_init`, `has_virgl_3d`, all set during probe. We return
-    /// literal `1`. If a configuration lacked one of these, we would advertise
-    /// it anyway.
-    ///
-    /// **Impact: latent.** All four happen to be true for this device
-    /// configuration, so the answer is right by coincidence rather than by
-    /// measurement. Worth deriving from the same probe data `GET_DISPLAY_INFO`
-    /// should be supplying.
+    /// `has_context_init`, `has_virgl_3d`, all set during probe. `3D_FEATURES`,
+    /// `RESOURCE_BLOB` and `HOST_VISIBLE` now carry a probed flag (host feature
+    /// bits / the hostmem window presence). `CONTEXT_INIT` remains `true` — it
+    /// is always enabled for this device configuration, so the answer is right
+    /// by coincidence rather than by measurement; deriving it from the same
+    /// probe data would remove that residual hardcode.
     pub const I1_PARAMS_NOT_PROBED: &str =
-        "3D_FEATURES/RESOURCE_BLOB/HOST_VISIBLE/CONTEXT_INIT hardcoded to 1, not probed";
+        "CONTEXT_INIT still hardcoded to true; 3D_FEATURES/RESOURCE_BLOB/HOST_VISIBLE now probed";
 
     /// I4 — `SUPPORTED_CAPSET_IDS` hardcoded to `virgl|virgl2|venus`.
     ///
@@ -346,6 +344,15 @@ mod tests {
             getparam(Param::ExplicitDebugName { supported: true }),
             getparam(Param::ContextInit { supported: true })
         );
+    }
+
+    #[test]
+    fn host_visible_tracks_probed_flag() {
+        // I1: HOST_VISIBLE is no longer a literal 1. It answers from the
+        // probed host-visible (hostmem) window, so a device without one must
+        // report 0 rather than advertising memory the guest cannot map.
+        assert_eq!(getparam(Param::HostVisible { supported: true }), Ok(1));
+        assert_eq!(getparam(Param::HostVisible { supported: false }), Ok(0));
     }
 
     #[test]

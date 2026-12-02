@@ -16,8 +16,13 @@ pub const NOT_YET_PORTED: &[&str] = &[
     "virtio_gpu_pci_quirk() -- aperture size conflict handling, needs PCI aperture management",
     "virtio_gpu_probe() / _remove() / _release_vqs() / _shutdown() / _config_changed()",
     "virtgpu_freeze() / _restore() / virtgpu_hibernation_restore() -- PM suspend/resume",
-    "virtgpu_gem_prime_export() -- dma-buf export",
-    "virtgpu_dma_buf_import_sgt() / _init_obj() / _unmap() / _free_obj() -- dma-buf import",
+    // dma-buf import/export: the observable PRIME contract (fd export with
+    // DRM_CLOEXEC/DRM_RDWR, fd->handle import, mmap, SCM_RIGHTS sharing, context
+    // resource attach) is implemented by the `DmaBufFile` shim in
+    // `drm/mod.rs`. Upstream's scatterlist path below is not, because there is
+    // no `struct dma_buf` or `sg_table` subsystem here to build it on.
+    "virtgpu_gem_prime_export() -- upstream dma-buf/sg_table export (observable PRIME contract met by DmaBufFile shim)",
+    "virtgpu_dma_buf_import_sgt() / _init_obj() / _unmap() / _free_obj() -- upstream scatterlist import (no dma_buf/sg_table subsystem; shim covers the guest contract)",
     "virtio_gpu_resource_assign_uuid() / virtgpu_virtio_get_uuid() -- VIRTIO_GPU_F_RESOURCE_UUID",
 ];
 

@@ -127,7 +127,7 @@ pub mod divergences {
     /// **Impact: latency only.** Not the shear.
     pub const D5_NO_CAPSET_CACHE: &str = "no cap_cache; GET_CAPSET always round-trips";
 
-    /// D6 — no bounds check on the guest-supplied capset index.
+    /// D6 — the guest-supplied capset index is now bounds-checked.
     ///
     /// `get_capset_info(index: u32)` takes the index straight from the ioctl and
     /// writes `capsets[i]`-equivalent state. Linux sizes the array
@@ -135,9 +135,11 @@ pub mod divergences {
     /// (`virtgpu_vq.c:935`), so the safety there comes from the caller's
     /// validation, not from the callback.
     ///
-    /// **Impact: a guest can ask for capset index 99 and index past our table.**
-    /// Needs checking before the ioctl is exposed.
-    pub const D6_CAPSET_INDEX_UNBOUNDED: &str = "capset index not validated against table size";
+    /// **Status: resolved.** `VirtioGpuDriver::get_capset_info` now rejects
+    /// `index >= CAPSET_PROBE_LIMIT` before it is used (`virtio/gpu.rs`), so a
+    /// guest can no longer ask for capset 99 and index past our table even if a
+    /// future caller passes an unbounded index.
+    pub const D6_CAPSET_INDEX_UNBOUNDED: &str = "capset index bounds-checked in get_capset_info (resolved)";
 
     /// D7 — no `is_valid` / write-barrier protocol.
     ///

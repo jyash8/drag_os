@@ -113,7 +113,9 @@ RESOURCE_CREATE_BLOB 0x4A, CONTEXT_INIT 0x4B, MAP 0x41.
 
 - `handle_prime_handle_to_fd`/`fd_to_handle` create a `DmaBufFile` backing a real VFS fd. **The fd now carries its own guest physical address and size**, so `mmap` resolves the buffer directly from the fd without any global registry — and a dma-buf fd received over `SCM_RIGHTS` maps to the same physical memory in the receiving process. This is the self-describing `dma_buf` property (Linux's `dma_buf` carries a `struct page`/iommu mapping; ours carries the HHDM physical address, which is equivalent on the QEMU/virtio-gpu host).
 - **Cross-process sharing works**: `sys_sendmsg`/`sys_recvmsg` SCM_RIGHTS clone the `VNode::DmaBuf` (an `Arc<SpinLock<DmaBufFile>>` Arc clone) into the receiver's fd table, and `sys_mmap` maps it via the carried physical address.
-- Still no IOMMU attach/detach (DragOS has no IOMMU; the HHDM-mapped physical address is coherent on the x86-64 host). `req.flags` (DRM_CLOEXEC/DRM_RDWR) still ignored.
+- `req.flags` is now honored on export: `DRM_CLOEXEC` installs the fd close-on-exec, `DRM_RDWR` makes the dma-buf file writable (default `O_RDONLY`), and any other bit is `-EINVAL` — matching `drm_gem_prime_handle_to_fd`. Previously the flags were ignored and every export produced a non-cloexec `O_RDWR` fd.
+- Still no IOMMU attach/detach (DragOS has no IOMMU; the HHDM-mapped physical address is coherent on the x86-64 host).
+- **Not a `dma_buf`/`sg_table` port.** Upstream's `virtgpu_dma_buf_import_sgt()` / `gem_prime_export()` build a `struct dma_buf` over an `sg_table` of the GEM object's pages. DragOS has neither a `dma_buf` nor an `sg_table` subsystem; the observable contract (an fd that `mmap`s and survives `SCM_RIGHTS` across processes, carrying the same guest-physical memory) is provided by the self-describing `DmaBufFile` shim above. Porting the upstream scatterlist path would mean introducing both subsystems and has no in-guest consumer, so it stays in `virtgpu_drv.rs::NOT_YET_PORTED`.
 
 ## 9. Submit / fences
 

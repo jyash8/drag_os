@@ -274,6 +274,14 @@ pub fn handle_virtgpu_getparam(argp: u64) -> u64 {
         let g = GLOBAL_VIRTIO_GPU.lock();
         g.as_ref().map(|dev| dev.has_virgl).unwrap_or(false)
     };
+    // `HOST_VISIBLE` answers whether the device exposes a host-visible (Venus
+    // HOST3D / hostmem) window. `GLOBAL_VIRTIO_GPU` records this as the BAR-4
+    // hostmem window (`hostmem_base` present). Probing it keeps the answer tied
+    // to what the device actually negotiated rather than a literal constant.
+    let has_hostmem = {
+        let g = GLOBAL_VIRTIO_GPU.lock();
+        g.as_ref().map(|dev| dev.hostmem_base.is_some()).unwrap_or(false)
+    };
     // ponytail: Linux ABI passes a *pointer* in value (Mesa reads the result
     // through it, low 32 bits); integer-style readers use the field itself.
     // Save the pointer first, then serve both — never dereference small
@@ -319,7 +327,7 @@ pub fn handle_virtgpu_getparam(argp: u64) -> u64 {
         VIRTGPU_PARAM_3D_FEATURES => Param::ThreeDFeatures { has_virgl },
         VIRTGPU_PARAM_CAPSET_QUERY_FIX => Param::CapsetQueryFix,
         VIRTGPU_PARAM_RESOURCE_BLOB => Param::ResourceBlob { supported: has_blob },
-        VIRTGPU_PARAM_HOST_VISIBLE => Param::HostVisible,
+        VIRTGPU_PARAM_HOST_VISIBLE => Param::HostVisible { supported: has_hostmem },
         VIRTGPU_PARAM_CROSS_DEVICE => Param::CrossDevice,
         VIRTGPU_PARAM_CONTEXT_INIT => Param::ContextInit { supported: true },
         VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME => Param::ExplicitDebugName { supported: true },
