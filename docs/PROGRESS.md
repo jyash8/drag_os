@@ -179,6 +179,9 @@ regressions — each passes in isolation, and untouched `fork_test` flakes at
   (see `SHEAR-HANDOFF.md` §14 for the full write-up):
   - stride/pitch in `dumb_create_ours`, the resource-create stride default,
     and both `set_scanout` call sites checked; the CCMD 17 fix is present.
+    > (As of 6ecba8d the dumb-create pitch/size path is `dumb_create_upstream`
+    > — `pitch = width*4`, `size = ALIGN(pitch*height, PAGE_SIZE)` — matching
+    > `virtgpu_gem.c`; `dumb_create_ours` was deleted when G1/G2 resolved.)
   - `gbmprobe` checks device/backend presence only (no stride output).
   - `gbmscanout` ran as a draginit unit (after fixing its missing staging
     entry in `scripts/build-fs.sh`): every scanout allocation reports

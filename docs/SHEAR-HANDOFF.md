@@ -175,6 +175,13 @@ Then compare its stride/size/modifier against our `create_dumb` reply for the
 same allocation (`crates/kernel/src/drivers/drm/mod.rs`, `handle_create_dumb`,
 ~line 2348; `pitch = align_up_32(width * 4, 64)`).
 
+> **Not current as of 6ecba8d:** the `align_up_32(width * 4, 64)` pitch and the
+> unpage-aligned size were the G1/G2 divergences; they are resolved. Live
+> `handle_create_dumb` now calls `dumb_create_upstream` (`virtgpu_gem.rs:96`):
+> `pitch = width * 4`, `size = ALIGN(pitch * height, PAGE_SIZE)` — matching
+> `virtgpu_gem.c`. The measurement step below still applies, only the expected
+> reply arithmetic changed.
+
 - **They disagree** → that is the bug.
 - **They agree** → the fault is downstream, in how the bo becomes a scanout
   resource. Instrument that path instead.
@@ -473,6 +480,11 @@ repository sends to the host is correct; the defect is inside virglrenderer
   - `dumb_create_ours` (`drivers/drm/virtgpu_gem.rs`): `pitch =
     align_up_32(width*4, 64)`, `size = pitch * height`. 1280x800 →
     pitch 5120, size 4096000 — matches the measurements quoted in §4.
+    > **Not current as of 6ecba8d:** `dumb_create_ours` is deleted. The live
+    > path is `dumb_create_upstream` (`virtgpu_gem.rs:96`), `pitch = width*4`,
+    > `size = ALIGN(pitch*height, PAGE_SIZE)` (matches `virtgpu_gem.c`). For
+    > 1280x800 the upstream pitch is also 5120, so this historical G1/G2
+    > divergence was inert at that size — but it is gone now.
   - `handle_virtgpu_resource_create` (`drivers/virtio/gpu.rs`): `stride`
     defaults to `width * 4` (the client may override); the size floor
     accounts for `array_size` / `last_level`. The struct matches upstream
