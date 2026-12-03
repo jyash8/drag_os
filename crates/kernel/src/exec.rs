@@ -34,6 +34,8 @@
 use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::PhysAddr;
 
+use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::{
@@ -61,6 +63,8 @@ pub enum LoadError {
     OutOfMemory,
     /// `PT_INTERP` named a loader that is not present.
     MissingInterpreter,
+    /// A `#!` shebang had no valid interpreter line (Linux returns ENOEXEC).
+    BadInterp,
     /// The file's permission bits forbid executing it (the caller lacks `x`).
     PermissionDenied,
     /// The ELF headers or segments were rejected.
@@ -75,6 +79,7 @@ impl LoadError {
             LoadError::NotRegular | LoadError::Unreadable => crate::arch::x86_64::syscalls::ENOEXEC,
             LoadError::OutOfMemory => crate::arch::x86_64::syscalls::ENOMEM,
             LoadError::MissingInterpreter => crate::arch::x86_64::syscalls::ENOENT,
+            LoadError::BadInterp => crate::arch::x86_64::syscalls::ENOEXEC,
             LoadError::PermissionDenied => crate::arch::x86_64::syscalls::EACCES,
             LoadError::BadElf => crate::arch::x86_64::syscalls::ENOEXEC,
         }
@@ -87,6 +92,7 @@ impl LoadError {
             LoadError::Unreadable => "could not read file",
             LoadError::OutOfMemory => "out of memory for address space",
             LoadError::MissingInterpreter => "ELF interpreter not found",
+            LoadError::BadInterp => "bad shebang interpreter line",
             LoadError::PermissionDenied => "execute permission denied",
             LoadError::BadElf => "failed to load ELF",
         }
@@ -158,6 +164,51 @@ fn read_whole<'a>(
 /// only because `load_image` also returns the mapping result and the boot path
 /// re-installs nothing — see `exec_initrd_args` for why the registration cannot
 /// simply move earlier.
+/// Parses a `#!` shebang first line into (interpreter, args). Returns None if
+/// there is no interpreter (e.g. `#!` with an empty line). Matches Linux: the
+/// line is everything up to the first newline (or a BINPRM_BUF_SIZE cap), split
+/// on whitespace; the first token is the interpreter path and the remainder are
+/// passed to it as arguments.
+fn parse_shebang(
+    data: &[u8],
+) -> Option<(
+    alloc::string::String,
+    alloc::vec::Vec<alloc::string::String>,
+)> {
+    let rest = &data[2..];
+    let mut line_end = rest.len().min(256);
+    if let Some(idx) = rest.iter().position(|&b| b == b'\n') {
+        line_end = idx;
+    }
+    let mut line = &rest[..line_end];
+    while let Some(&b) = line.last() {
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let mut toks: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, &b) in line.iter().enumerate() {
+        if b == b' ' || b == b'\t' {
+            if let Some(s) = start.take() {
+                toks.push(alloc::string::String::from_utf8_lossy(&line[s..i]).into_owned());
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start.take() {
+        toks.push(alloc::string::String::from_utf8_lossy(&line[s..]).into_owned());
+    }
+    if toks.is_empty() {
+        return None;
+    }
+    let interp = toks.remove(0);
+    Some((interp, toks))
+}
+
 pub fn load_image(
     path: &str,
     argv: &[&str],
@@ -208,6 +259,35 @@ pub fn load_image(
         Ok(d) => d,
         Err(e) => return Err((e, 0)),
     };
+
+    // Shebang (`#! interpreter [args]`). Linux executes a script by running its
+    // interpreter with a rewritten argv:
+    //     argv = [interpreter] + [shebang_args...] + [script_path] + [argv[1..]]
+    // and the interpreter itself is the ELF that is loaded. Recursing closes the
+    // freshly-created VMA/scaffold cleanly because nothing has been mapped yet
+    // (CR3 is still `old_cr3` here).
+    if file_data.starts_with(b"#!") {
+        let (interp_str, script_args) = match parse_shebang(file_data) {
+            Some(s) => s,
+            None => {
+                // A `#!` with no valid interpreter line: Linux returns ENOEXEC.
+                return Err((LoadError::BadInterp, 0));
+            }
+        };
+        let mut new_argv: Vec<String> = Vec::new();
+        // argv[0] = interpreter
+        new_argv.push(interp_str.clone());
+        // any args from the shebang line (`#! /bin/sh -x` -> "-x")
+        new_argv.extend(script_args.iter().map(|s| s.to_string()));
+        // the script path itself
+        new_argv.push(path.to_string());
+        // then the caller's args (argv[1..])
+        if argv.len() >= 1 {
+            new_argv.extend(argv[1..].iter().map(|s| s.to_string()));
+        }
+        let new_argv_refs: Vec<&str> = new_argv.iter().map(|s| s.as_str()).collect();
+        return load_image(&interp_str, &new_argv_refs, envs, register);
+    }
 
     let new_pml4 = {
         let mut allocator_guard = FRAME_ALLOCATOR.lock();
