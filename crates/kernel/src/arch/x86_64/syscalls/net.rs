@@ -827,13 +827,20 @@ unsafe fn write_unix_sockaddr(addr_ptr: u64, max_len: usize, addr: Option<&[u8]>
         }
     };
     if addr[0] == 0 {
-        // Abstract namespace: sun_path[0] = 0, name = addr[1..].
+        // Abstract namespace: sun_path[0] = 0, then name bytes at sun_path[1..].
         // Linux encoded length = 2 + 1 + namelen.
         let name = &addr[1..];
         let need = 2 + 1 + name.len();
         let w = need.min(max_len);
-        if w > 2 && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add(2), w - 2) {
-            core::ptr::copy_nonoverlapping(name.as_ptr(), addr_ptr.wrapping_add(2) as *mut u8, w - 2);
+        // Leading NUL marks the abstract namespace (sun_path[0]).
+        if w > 2 && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add(2), 1) {
+            *(addr_ptr.wrapping_add(2) as *mut u8) = 0;
+        }
+        // Name bytes at sun_path[1..], capped at w-3 so we never read past
+        // `name` or write past the validated range.
+        let copy = name.len().min(w.saturating_sub(3));
+        if copy > 0 && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add(3), copy) {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), addr_ptr.wrapping_add(3) as *mut u8, copy);
         }
         *(addr_len_ptr as *mut u32) = need as u32;
     } else {
