@@ -419,10 +419,15 @@ pub(super) fn sys_clone(
             }
         }
 
-        let parent_cr3 = parent.process.lock().cr3;
         let child_cr3 = {
+            let p = parent.process.lock();
             let mut alloc = FRAME_ALLOCATOR.lock();
-            match fork_address_space(parent_cr3, &mut *alloc, HHDM_BASE.0) {
+            match crate::memory::space::fork_address_space_with_vmas(
+                p.cr3,
+                &mut *alloc,
+                HHDM_BASE.0,
+                Some(&p.vmas),
+            ) {
                 Ok(p) => p,
                 Err(_) => return EAGAIN,
             }
@@ -577,8 +582,15 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
     };
 
     let child_cr3 = {
+        let parent = crate::tasks::current_thread().expect("fork: no current thread");
+        let p = parent.process.lock();
         let mut alloc = FRAME_ALLOCATOR.lock();
-        match fork_address_space(parent_cr3, &mut *alloc, HHDM_BASE.0) {
+        match crate::memory::space::fork_address_space_with_vmas(
+            p.cr3,
+            &mut *alloc,
+            HHDM_BASE.0,
+            Some(&p.vmas),
+        ) {
             Ok(p) => p,
             Err(_) => return EAGAIN,
         }

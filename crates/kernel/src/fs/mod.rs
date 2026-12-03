@@ -496,10 +496,10 @@ fn lookup_relative_to_checked_inner(
         });
     }
     if clean == "dev/dri/card0" || clean == "dev/dri/card" {
-        return Ok(VNode::DrmDevice { minor: 0 });
+        return Ok(VNode::DrmDevice { minor: 0, file_id: crate::drivers::drm::next_drm_file_id() });
     }
     if clean == "dev/dri/renderD128" || clean == "dev/dri/render" {
-        return Ok(VNode::DrmDevice { minor: 128 });
+        return Ok(VNode::DrmDevice { minor: 128, file_id: crate::drivers::drm::next_drm_file_id() });
     }
     if clean == "dev/snd/controlC0D0" || clean == "dev/snd/controlC0" {
         return Ok(VNode::SndControlDevice);

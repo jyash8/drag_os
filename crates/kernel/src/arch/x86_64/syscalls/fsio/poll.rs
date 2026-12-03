@@ -179,10 +179,12 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                             VNode::DrmDevice { .. } => {
                                 // Event channel: readable only when flip/vblank
                                 // events are queued (compositor repaint heartbeat).
-                                if entry.events & POLLIN != 0
-                                    && crate::drivers::drm::events_pending()
-                                {
-                                    revents |= POLLIN;
+                                if entry.events & POLLIN != 0 {
+                                    if crate::drivers::drm::events_pending() {
+                                        revents |= POLLIN;
+                                    } else {
+                                        watch_pipe = true;
+                                    }
                                 }
                             }
                             VNode::InputEventDevice { minor } | VNode::InputMiceDevice { minor } => {

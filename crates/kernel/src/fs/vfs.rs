@@ -193,7 +193,7 @@ pub enum VNode {
     /// `/dev/dri/card0` (minor 0), `/dev/dri/renderD128` (minor 128):
     /// DRM/KMS control node (major 226). Minor matters: libdrm matches
     /// stat rdev against sysfs, so render-vs-primary must differ.
-    DrmDevice { minor: u32 },
+    DrmDevice { minor: u32, file_id: u64 },
     /// `/dev/null`: reads return EOF, writes discard everything.
     NullDevice,
     /// `/dev/urandom` and `/dev/random`: infinite stream of random bytes.

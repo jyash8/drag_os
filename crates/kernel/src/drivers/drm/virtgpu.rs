@@ -26,6 +26,7 @@ use crate::drivers::virtio::gpu::{
     VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_CAPSET_VIRGL, VIRTIO_GPU_CAPSET_VIRGL2,
 };
 use super::types::DumbBuffer;
+use crate::drivers::drm::virtgpu_ioctl::resource_create_validate;
 use drm_uapi::VIRGL_BIND_SCANOUT;
 use drm_uapi::*;
 use super::GLOBAL_DRM;
@@ -323,13 +324,22 @@ pub fn handle_virtgpu_getparam(argp: u64) -> u64 {
             .unwrap_or((false, 0))
     };
     use crate::drivers::drm::virtgpu_ioctl::{Param, ParamError};
+    // CONTEXT_INIT and CROSS_DEVICE come from probed device state, not
+    // hardcoded constants (see `divergences::I1`).
+    let (has_ctx_init, has_cross_device) = {
+        let g = GLOBAL_VIRTIO_GPU.lock();
+        (
+            g.as_ref().map(|dev| dev.has_context_init).unwrap_or(false),
+            g.as_ref().map(|dev| dev.has_resource_assign_uuid).unwrap_or(false),
+        )
+    };
     let param = match p.param {
         VIRTGPU_PARAM_3D_FEATURES => Param::ThreeDFeatures { has_virgl },
         VIRTGPU_PARAM_CAPSET_QUERY_FIX => Param::CapsetQueryFix,
         VIRTGPU_PARAM_RESOURCE_BLOB => Param::ResourceBlob { supported: has_blob },
         VIRTGPU_PARAM_HOST_VISIBLE => Param::HostVisible { supported: has_hostmem },
-        VIRTGPU_PARAM_CROSS_DEVICE => Param::CrossDevice,
-        VIRTGPU_PARAM_CONTEXT_INIT => Param::ContextInit { supported: true },
+        VIRTGPU_PARAM_CROSS_DEVICE => Param::CrossDevice { supported: has_cross_device },
+        VIRTGPU_PARAM_CONTEXT_INIT => Param::ContextInit { supported: has_ctx_init },
         VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME => Param::ExplicitDebugName { supported: true },
         VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS => Param::SupportedCapsetIds,
         VIRTGPU_PARAM_BLOB_ALIGNMENT => Param::BlobAlignment {
@@ -387,6 +397,26 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
         return EFAULT;
     }
     let req = unsafe { &mut *(argp as *mut DrmVirtgpuResourceCreate) };
+
+    // I5 — 2D path validation. Without virgl, depth/nr_samples/last_level >
+    // 1, target != 2 and array_size > 1 are all rejected; a virgl device
+    // legitimately has 3D-shaped textures, so they pass through.
+    let has_virgl_3d = {
+        let g = GLOBAL_VIRTIO_GPU.lock();
+        g.as_ref().map_or(false, |d| d.has_virgl)
+    };
+    if resource_create_validate(
+        has_virgl_3d,
+        req.depth,
+        req.nr_samples,
+        req.last_level,
+        req.target,
+        req.array_size,
+    )
+    .is_err()
+    {
+        return EINVAL;
+    }
 
     // Calculate dimensions & size
     let width = req.width.max(1);
@@ -958,15 +988,15 @@ fn wait_in_syncobjs(objs: &[DrmVirtgpuExecbufferSyncobj]) -> u64 {
             return ENOENT;
         };
         let mut so = arc.lock();
-        if e.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0 {
-            *so = crate::drivers::drm::syncobj::SyncObj::new(false);
-        }
         if !so.is_signaled() {
             crate::dprintln!(
                 "[VIRTGPU] execbuffer: in-syncobj {} unsignalled; refusing submit",
                 e.handle
             );
             return EBUSY;
+        }
+        if e.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0 {
+            *so = crate::drivers::drm::syncobj::SyncObj::new(false);
         }
     }
     0
@@ -1903,11 +1933,32 @@ pub fn handle_virtgpu_wait(argp: u64) -> u64 {
     // in that the blocking one sleeps up to 15s and then reports -EBUSY
     // (`virtgpu_ioctl.c:401-406`); we return the truthful state immediately
     // instead, which is strictly more informative than blocking to fail.
-    let _nowait = req.flags & VIRTGPU_WAIT_NOWAIT != 0;
-    if fence_outstanding_for(req.handle) {
-        return crate::arch::x86_64::syscalls::EBUSY;
+    let nowait = req.flags & VIRTGPU_WAIT_NOWAIT != 0;
+    if nowait {
+        // VIRTGPU_WAIT_NOWAIT: answer immediately, never sleep.
+        if fence_outstanding_for(req.handle) {
+            return EBUSY;
+        }
+        return 0;
     }
-    0
+    // Blocking wait: poll/yield until the fence completes, with a timeout.
+    // Linux: dma_resv_wait_timeout(..., 15 * HZ) ~= 15 s; on timeout -> -EBUSY.
+    let deadline_ns = {
+        let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        crate::time::monotonic_nanos(ticks) as u64 + 15_000_000_000u64
+    };
+    loop {
+        if !fence_outstanding_for(req.handle) {
+            return 0;
+        }
+        let now = crate::time::monotonic_nanos(
+            crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed),
+        ) as u64;
+        if now >= deadline_ns {
+            return EBUSY;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 // ── DRM_IOCTL_VIRTGPU_GET_CAPS ───────────────────────────────────────────────
@@ -2320,7 +2371,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
         });
     }
 
-    {
+    if phys.0 != 0 {
         let mut drm = GLOBAL_DRM.lock();
         if let Some(dev) = drm.as_mut() {
             dev.dumb_buffers.insert(bo_handle, DumbBuffer {

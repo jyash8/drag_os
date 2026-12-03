@@ -108,6 +108,8 @@ pub const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 pub const VIRTIO_GPU_F_VIRGL: u32 = 1 << 0;
 pub const VIRTIO_GPU_F_EDID: u32 = 1 << 1;
 pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 1 << 3;
+pub const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 1 << 2;
+pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 1 << 4;
 /// Independent of RESOURCE_BLOB. Upstream requests it too (see the negotiate
 /// comment below); until it is in `driver_features` `has_blob_alignment` is
 /// always false and `VIRTGPU_PARAM_BLOB_ALIGNMENT` correctly answers -ENOENT.
@@ -382,6 +384,7 @@ pub struct VirtioGpuRespCapsetInfo {
     pub capset_id: u32,
     pub capset_version: u32,
     pub capset_size: u32,
+    pub padding: u32,
 }
 
 /// Command struct: Fetch a capset's raw data.
@@ -570,6 +573,11 @@ pub struct VirtioGpuDriver {
     pub has_edid: bool,
     /// Host negotiated VIRTIO_GPU_F_VIRGL (3D hardware acceleration)
     pub has_virgl: bool,
+    /// This driver implements VIRTGPU_CONTEXT_INIT; exposed via GETPARAM.
+    pub has_context_init: bool,
+    /// Host negotiated VIRTIO_GPU_F_RESOURCE_UUID (cross-device resource
+    /// sharing); exposed via VIRTGPU_PARAM_CROSS_DEVICE.
+    pub has_resource_assign_uuid: bool,
     /// Venus hostmem window (PCI BAR 4) for HOST3D blob mappings.
     /// Recorded, never ioremapped here — mmap_device maps on demand.
     pub hostmem_base: Option<shared::memory::address::PhysAddr>,
@@ -749,6 +757,8 @@ impl VirtioGpuDriver {
             blob_alignment: 4096,
             has_edid: want & VIRTIO_GPU_F_EDID != 0,
             has_virgl: want & VIRTIO_GPU_F_VIRGL != 0,
+            has_context_init: true,
+            has_resource_assign_uuid: want & VIRTIO_GPU_F_RESOURCE_UUID != 0,
             hostmem_base: None,
             hostmem_len: 0,
             hostmem_next: 0,

@@ -70,7 +70,7 @@ pub enum Param {
     CapsetQueryFix,
     ResourceBlob { supported: bool },
     HostVisible { supported: bool },
-    CrossDevice,
+    CrossDevice { supported: bool },
     ContextInit { supported: bool },
     SupportedCapsetIds,
     ExplicitDebugName { supported: bool },
@@ -89,7 +89,7 @@ pub fn getparam(p: Param) -> Result<u32, ParamError> {
         CapsetQueryFix => Ok(1),      // always 1 upstream
         ResourceBlob { supported } => Ok(u32::from(supported)),
         HostVisible { supported } => Ok(u32::from(supported)),
-        CrossDevice => Ok(0),         // has_resource_assign_uuid
+        CrossDevice { supported } => Ok(u32::from(supported)), // has_resource_assign_uuid
         ContextInit { supported } => Ok(u32::from(supported)),
         // Upstream returns `vgdev->capset_id_mask`, populated during probe.
         // Ours is a constant -- see divergences::I4 for why it must NOT be

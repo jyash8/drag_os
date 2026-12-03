@@ -144,10 +144,28 @@ pub fn create_address_space(
     Ok(pml4_phys)
 }
 
+fn is_device_vaddr(vmas: Option<&crate::memory::vma::VmaList>, vaddr: u64) -> bool {
+    if let Some(list) = vmas {
+        if let Some(vma) = list.find(vaddr) {
+            return matches!(vma.kind, crate::memory::vma::VmaKind::Device { .. });
+        }
+    }
+    false
+}
+
 pub fn fork_address_space(
     parent_pml4: PhysAddr,
     allocator: &mut impl FrameAllocator,
     phys_offset: u64,
+) -> Result<PhysAddr, AllocError> {
+    fork_address_space_with_vmas(parent_pml4, allocator, phys_offset, None)
+}
+
+pub fn fork_address_space_with_vmas(
+    parent_pml4: PhysAddr,
+    allocator: &mut impl FrameAllocator,
+    phys_offset: u64,
+    vmas: Option<&crate::memory::vma::VmaList>,
 ) -> Result<PhysAddr, AllocError> {
     let child_pml4 = create_address_space(allocator, phys_offset)?;
 
@@ -199,7 +217,11 @@ pub fn fork_address_space(
 
                 for pti in 0..512 {
                     let pte = *pt.entry(pti);
-                    if pte.flags().contains(PageTableFlags::MMIO) {
+                    let vaddr = ((pml4i as u64) << 39)
+                        | ((pdpti as u64) << 30)
+                        | ((pdi as u64) << 21)
+                        | ((pti as u64) << 12);
+                    if pte.flags().contains(PageTableFlags::MMIO) || is_device_vaddr(vmas, vaddr) {
                         *child_pt.entry_mut(pti) = pte;
                         continue;
                     }
@@ -359,6 +381,13 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
 }
 
 pub fn destroy_address_space(pml4_phys: PhysAddr) {
+    destroy_address_space_with_vmas(pml4_phys, None);
+}
+
+pub fn destroy_address_space_with_vmas(
+    pml4_phys: PhysAddr,
+    vmas: Option<&crate::memory::vma::VmaList>,
+) {
     // Revert the diagnostic no-op: the actual corruption root cause was
     // missing VMA insertion in load_image (fixed below). Restore real
     // destroy logic. [ponytail: this is the real function, previously
@@ -399,6 +428,13 @@ pub fn destroy_address_space(pml4_phys: PhysAddr) {
                     for pti in 0..512 {
                         let pte = *pt.entry(pti);
                         if !pte.is_present() {
+                            continue;
+                        }
+                        let vaddr = ((pml4i as u64) << 39)
+                            | ((pdpti as u64) << 30)
+                            | ((pdi as u64) << 21)
+                            | ((pti as u64) << 12);
+                        if is_device_vaddr(vmas, vaddr) {
                             continue;
                         }
                         if pte.flags().contains(PageTableFlags::FILE_CACHE) {

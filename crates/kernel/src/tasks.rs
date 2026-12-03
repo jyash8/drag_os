@@ -525,7 +525,7 @@ impl Drop for Process {
             crate::ipc::sysv::shm_dec_nattch(shmid);
         }
         if self.cr3.0 != 0 {
-            crate::memory::space::destroy_address_space(self.cr3);
+            crate::memory::space::destroy_address_space_with_vmas(self.cr3, Some(&self.vmas));
         }
     }
 }
@@ -1173,7 +1173,6 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             fault_stash_set(&next_thread.process);
             match crate::tasks::resume_with_signals(&mut next_thread) {
                 Ok(sp) => {
-                    fault_stash_clear();
                     set_current_thread(Some(next_thread));
                     crate::smp::assert_no_cpus_leak("exit_current_thread");
                     unsafe { switch_to_stack_and_iretq(sp) }

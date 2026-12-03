@@ -714,7 +714,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 let sp = loop {
                     match crate::tasks::resume_with_signals(&mut next) {
                         Ok(sp) => {
-                            crate::tasks::fault_stash_clear();
                             break Some(sp);
                         }
                         Err(code) => {
@@ -905,7 +904,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     // Must NOT call current_thread() here — cpu_slot is already held.
                     crate::tasks::fault_stash_set(&next.process);
                     let r = crate::tasks::resume_with_signals(&mut next);
-                    crate::tasks::fault_stash_clear();
                     match r {
                         Ok(sp) => {
                             next.fpu_restore();
@@ -972,7 +970,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 crate::tasks::fault_stash_set(&next.process);
                 let sp = match crate::tasks::resume_with_signals(&mut next) {
                     Ok(sp) => {
-                        crate::tasks::fault_stash_clear();
                         sp
                     }
                     // Stopped before it ever ran again. Put it back so it keeps

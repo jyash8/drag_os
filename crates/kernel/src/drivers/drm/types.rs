@@ -118,7 +118,7 @@ pub struct GemObject {
 /// F_DUPFD_CLOEXEC` can duplicate it across the Wayland socket, and
 /// `DRM_IOCTL_PRIME_FD_TO_HANDLE` can recover the handle on the receiving
 /// side (mywima).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DmaBufFile {
     /// The GEM / DRM handle (bo_handle) used internally by the kernel.
     pub handle: u32,
@@ -135,6 +135,18 @@ pub struct DmaBufFile {
     /// like Linux's real `dma_buf` (which carries a `struct page`/iommu mapping)
     /// rather than a handle the receiving side has to re-resolve.
     pub phys: shared::memory::address::PhysAddr,
+}
+
+impl Drop for DmaBufFile {
+    fn drop(&mut self) {
+        if self.phys.0 != 0 {
+            if let Some(dev) = crate::drivers::drm::GLOBAL_DRM.lock().as_mut() {
+                if let Some(db) = dev.find_dumb_by_phys_mut(self.phys.0) {
+                    db.map_count = db.map_count.saturating_sub(1);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +190,10 @@ pub struct DrmDevice {
     pub prev_vt_mode: i32,
     pub property_blobs: BTreeMap<u32, Vec<u8>>,
     pub atomic_enabled: bool,
+    /// Synthetic VMA offset allocator for DRM dumb/GEM mmap.
+    pub next_mmap_offset: u64,
+    /// Maps synthetic offset -> (phys, size, owner_file_id).
+    pub mmap_offsets: BTreeMap<u64, (u64, u64, u64)>,
 }
 
 impl DrmDevice {
@@ -198,6 +214,8 @@ pub fn new() -> Self {
             prev_kb_mode: 0,
             prev_vt_mode: 0,
             atomic_enabled: false,
+            next_mmap_offset: 0x1_0000_0000,
+            mmap_offsets: BTreeMap::new(),
         }
     }
 
@@ -243,7 +261,19 @@ pub fn new() -> Self {
     /// buffer's end.
     ///
     /// Returns `Some((phys, len))` when the range is inside a live buffer.
+    pub fn alloc_mmap_offset(&mut self, phys: u64, size: u64, file_id: u64) -> u64 {
+        let aligned = (size + 4095) & !4095;
+        let off = self.next_mmap_offset;
+        self.next_mmap_offset = self.next_mmap_offset.saturating_add(aligned.max(4096));
+        self.mmap_offsets.insert(off, (phys, size, file_id));
+        off
+    }
+
     pub fn resolve_dumb_mmap(&self, offset: u64, len: usize) -> Option<(PhysAddr, usize)> {
+        if let Some(&(phys, size, _)) = self.mmap_offsets.get(&offset) {
+            let clamped = len.min(size as usize);
+            return Some((PhysAddr(phys), clamped));
+        }
         let db = self
             .dumb_buffers
             .values()

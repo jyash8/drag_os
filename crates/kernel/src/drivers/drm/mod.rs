@@ -32,6 +32,7 @@ use shared::memory::address::{PAGE_SIZE, PhysAddr};
 use shared::memory::allocator::FrameAllocator;
 
 use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::x86_64::syscalls::EBADF;
 use crate::fs::vfs::VNode;
 use crate::memory::FRAME_ALLOCATOR;
 use crate::tasks::{current_thread, set_current_thread};
@@ -887,8 +888,50 @@ fn vr_read(ptr: u64, size: usize) -> bool {
 
 // ── Main ioctl dispatcher ─────────────────────────────────────────────────────
 
+static NEXT_DRM_FILE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+pub fn next_drm_file_id() -> u64 {
+    NEXT_DRM_FILE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn drm_ioctl(cmd: u64, argp: u64) -> u64 {
+    drm_ioctl_file(cmd, argp, 0, 0)
+}
+
+pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, _file_id: u64) -> u64 {
     let cmd32 = (cmd & 0xFFFF_FFFF) as u64;
+    if minor >= 128 {
+        match cmd32 {
+            DRM_IOCTL_SET_MASTER
+            | DRM_IOCTL_DROP_MASTER
+            | DRM_IOCTL_MODE_GETRESOURCES
+            | DRM_IOCTL_MODE_GETCRTC
+            | DRM_IOCTL_MODE_SETCRTC
+            | DRM_IOCTL_MODE_GETENCODER
+            | DRM_IOCTL_MODE_GETCONNECTOR
+            | DRM_IOCTL_MODE_GETGAMMA
+            | DRM_IOCTL_MODE_SETGAMMA
+            | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
+            | DRM_IOCTL_MODE_GETPROPERTY
+            | DRM_IOCTL_MODE_CREATEPROPBLOB
+            | DRM_IOCTL_MODE_DESTROYPROPBLOB
+            | DRM_IOCTL_MODE_GETPROPBLOB
+            | DRM_IOCTL_MODE_GETPLANERESOURCES
+            | DRM_IOCTL_MODE_GETPLANE
+            | DRM_IOCTL_MODE_SETPLANE
+            | DRM_IOCTL_MODE_ATOMIC
+            | DRM_IOCTL_MODE_ADDFB
+            | DRM_IOCTL_MODE_ADDFB2
+            | DRM_IOCTL_MODE_RMFB
+            | DRM_IOCTL_MODE_PAGE_FLIP
+            | DRM_IOCTL_MODE_CREATE_DUMB
+            | DRM_IOCTL_MODE_MAP_DUMB
+            | DRM_IOCTL_MODE_DESTROY_DUMB
+            | DRM_IOCTL_MODE_CURSOR
+            | DRM_IOCTL_MODE_DIRTYFB => return crate::arch::x86_64::syscalls::EACCES,
+            _ => {}
+        }
+    }
     let ret = match cmd32 {
         DRM_IOCTL_VERSION => handle_version(argp),
         DRM_IOCTL_GET_CAP => handle_get_cap(argp),
@@ -2773,7 +2816,9 @@ fn handle_rm_fb(argp: u64) -> u64 {
         Some(d) => d,
         None => return EINVAL,
     };
-    dev.framebuffers.remove(&fb_id);
+    if dev.framebuffers.remove(&fb_id).is_none() {
+        return ENOENT;
+    }
     0
 }
 
@@ -2790,23 +2835,7 @@ fn handle_page_flip(argp: u64) -> u64 {
     let mut drm = GLOBAL_DRM.lock();
     let dev = match drm.as_mut() { Some(d) => d, None => return EINVAL };
 
-    // Update CRTC fb_id
-    let crtc = match dev.crtcs.iter_mut().find(|c| c.id == req.crtc_id) {
-        Some(c) => c,
-        None => return ENOENT,
-    };
-    // Capture the *previous* fb before overwriting. Linux compares the new
-    // framebuffer against the old one to decide whether damage clips can be
-    // trusted at all (see the `fb_changed` use in the 2D transfer below).
-    let prev_fb_id = crtc.fb_id;
-    crtc.fb_id = req.fb_id;
-    let fb_changed = prev_fb_id != req.fb_id;
-    // ponytail: scanout is the CRTC mode size, never the FB size — Mesa
-    // pads GBM BOs (800->832 rows) and scanning the padded size leaves a
-    // black bar under the painted 800 rows. Linux crops via plane CRTC_W/H.
-    let mode_size = crtc.mode.map(|m| (m.width, m.height));
-
-    // Resolve FB → dumb buffer
+    // Resolve FB → dumb buffer before mutating CRTC state
     let fb = match dev.framebuffers.get(&req.fb_id) {
         Some(f) => *f,
         None => return ENOENT,
@@ -2815,6 +2844,16 @@ fn handle_page_flip(argp: u64) -> u64 {
         Some(d) => *d,
         None => return ENOENT,
     };
+
+    // Update CRTC fb_id
+    let crtc = match dev.crtcs.iter_mut().find(|c| c.id == req.crtc_id) {
+        Some(c) => c,
+        None => return ENOENT,
+    };
+    let prev_fb_id = crtc.fb_id;
+    crtc.fb_id = req.fb_id;
+    let fb_changed = prev_fb_id != req.fb_id;
+    let mode_size = crtc.mode.map(|m| (m.width, m.height));
     drop(drm);
     let (scan_w, scan_h) = match mode_size {
         Some((w, h)) => (fb.width.min(w), fb.height.min(h)),
@@ -3777,8 +3816,8 @@ fn handle_map_dumb(argp: u64) -> u64 {
     }
     let req = unsafe { &mut *(argp as *mut DrmModeMapDumb) };
 
-    let drm = GLOBAL_DRM.lock();
-    let dev = match drm.as_ref() {
+    let mut drm = GLOBAL_DRM.lock();
+    let dev = match drm.as_mut() {
         Some(d) => d,
         None => return EINVAL,
     };
@@ -3789,10 +3828,7 @@ fn handle_map_dumb(argp: u64) -> u64 {
         None => return ENOENT,
     };
 
-    // Encode the physical address as the mmap offset.
-    // Userspace must mmap with MAP_SHARED | MAP_DEVICE (flag 0x100000 in our
-    // kernel) so that sys_mmap routes to mmap_device().
-    req.offset = db.phys.0;
+    req.offset = dev.alloc_mmap_offset(db.phys.0, db.size, 0);
     crate::dprintln!("[map dumb] handle={} -> offset={:#x}", req.handle, req.offset);
     mark_scanout_dirty();
     0
@@ -4040,7 +4076,7 @@ fn handle_gem_close(argp: u64) -> u64 {
         return 0;
     }
     crate::dprintln!("[DRM] gem_close handle={} (no record)", handle);
-    0
+    EINVAL
 }
 
 // ── DRM_IOCTL_PRIME_HANDLE_TO_FD ─────────────────────────────────────────────
@@ -4087,10 +4123,11 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
 
     // Copy out dumb buffer info before releasing the DRM lock.
     let (dumb_handle, dumb_res_id, dumb_size, dumb_is_blob, dumb_phys) = {
-        let dumb = match dev.find_dumb(req.handle) {
+        let dumb = match dev.find_dumb_mut(req.handle) {
             Some(d) => d,
             None => return ENOENT,
         };
+        dumb.map_count += 1;
         (dumb.id, dumb.virtio_rid, dumb.size, dumb.blob, dumb.phys)
     };
     let dma_buf = DmaBufFile {
@@ -4165,10 +4202,10 @@ fn handle_prime_fd_to_handle(argp: u64) -> u64 {
 
     let fd = req.fd as usize;
     if fd >= p.fd_table.len() {
-        return ENOENT;
+        return EBADF;
     }
     let Some(vnode) = &p.fd_table[fd] else {
-        return ENOENT;
+        return EBADF;
     };
     let (handle, res_id) = match &vnode.lock().vnode {
         VNode::DmaBuf(dma_buf) => {
@@ -4292,11 +4329,10 @@ fn handle_syncoff_wait(argp: u64) -> u64 {
     // flag bit 0 = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
     let wait_all = req.flags & 1 != 0;
     let pid = crate::tasks::get_current_pid();
-    let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
     let deadline = if req.timeout_nsec < 0 {
         u64::MAX
     } else {
-        now + (req.timeout_nsec.max(0) as u64) / 10_000_000 + 1 // 10ms ticks
+        (req.timeout_nsec as u64) / 10_000_000 // absolute CLOCK_MONOTONIC in 10ms ticks
     };
 
     let satisfied = |handles: &[u32], first: &mut u32| -> bool {

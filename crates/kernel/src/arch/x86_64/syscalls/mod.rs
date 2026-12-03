@@ -678,8 +678,12 @@ pub extern "C" fn syscall_rust_handler(
                         } else { None }
                     };
                     if let Some((phys, size)) = dma_buf_phys {
-                        let len = if arg2 == 0 { size as usize } else { arg2 as usize };
-                        let res = mmap_device(phys, len, arg3, arg4 | MAP_DEVICE);
+                        if phys == 0 || off >= size {
+                            return EINVAL;
+                        }
+                        let avail = (size - off) as usize;
+                        let len = if arg2 == 0 { avail } else { (arg2 as usize).min(avail) };
+                        let res = mmap_device(phys + off, len, arg3, arg4 | MAP_DEVICE);
                         if res != ENOMEM {
                             let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
                             if let Some(dev) = drm.as_mut() {

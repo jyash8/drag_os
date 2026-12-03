@@ -324,9 +324,11 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
                 drop(open_file);
                 return crate::drivers::audio::vfs_node::dsp_ioctl(cmd, argp);
             }
-            crate::fs::vfs::VNode::DrmDevice { .. } => {
+            crate::fs::vfs::VNode::DrmDevice { minor, file_id } => {
+                let minor = *minor;
+                let file_id = *file_id;
                 drop(open_file);
-                return crate::drivers::drm::drm_ioctl(cmd, argp);
+                return crate::drivers::drm::drm_ioctl_file(cmd, argp, minor, file_id);
             }
             crate::fs::vfs::VNode::DmaBuf(_) => {
                 drop(open_file);

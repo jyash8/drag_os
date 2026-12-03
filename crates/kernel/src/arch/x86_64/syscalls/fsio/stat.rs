@@ -64,7 +64,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_nlink = 1;
             st.st_blksize = 512;
         }
-        crate::fs::vfs::VNode::DrmDevice { minor } => {
+        crate::fs::vfs::VNode::DrmDevice { minor, .. } => {
             st.st_mode = 0o020000 | 0o666;
             st.st_uid = 0;
             st.st_gid = 1000; // the render node is group-accessible to uid 1000.
