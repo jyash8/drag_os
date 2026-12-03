@@ -1755,22 +1755,20 @@ fn push_event(type_: u16, code: u16, value: i32, dev: usize) {
     // input_push already wakes INPUT_WAIT_QUEUE and PIPE_WAIT_QUEUE.
 }
 
-fn wake_stdin_waiters() {
-    let mut sched = crate::tasks::SCHEDULER.lock();
-    let mut wq = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        sched.enqueue_with_boost(t, 4);
-    }
-}
-
 fn push_char(c: char) {
     // Through the line discipline into the active VT's queue, like the PS/2
     // keyboard: echo, canonical editing and signal characters must behave the
     // same whichever keyboard produced the keystroke.
     let action = crate::tty::input_active(c as u8);
     let vt = crate::graphics::vt::active_vt_number();
-    wake_stdin_waiters();
+    // Defer the SCHEDULER-acquiring wakes out of the XHCI lock. We are called
+    // from the XHCI poll()/IRQ path with XHCI held; waking (KEYBOARD_WAIT_QUEUE
+    // -> SCHEDULER) directly would take SCHEDULER under XHCI, inverting
+    // AGENTS.md §1 and deadlocking cross-core. Set the unified input-wake flag
+    // instead; keyboard::service_keyboard_wakeups() (idle loop, no locks)
+    // drains it and wakes input/pipe/keyboard waiters in the correct order.
+    crate::drivers::keyboard::INPUT_WAKE_DIRTY
+        .store(true, core::sync::atomic::Ordering::Release);
     crate::tty::dispatch(action, vt);
 }fn decode_keyboard(dev: &mut UsbDevice, report: &[u8]) {
     if report.len() < 8 {

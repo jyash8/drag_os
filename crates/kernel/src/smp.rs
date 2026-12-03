@@ -497,6 +497,11 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
         let pending = current.pending_block;
 
         if let Some(target) = pending {
+            // Non-panicking diagnostic (try_lock only, safe under SCHEDULER):
+            // if `current` is ALSO the running thread on another core, a
+            // producer double-owned it. Log where so the double-queue origin
+            // is visible before the INV3 check below fires.
+            crate::tasks::debug_check_single_owner(current.id, "park");
             crate::tasks::check_no_double_owner(&current, "park", &queue);
             match target {
                 crate::tasks::PendingBlock::Keyboard => {
@@ -1113,6 +1118,12 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // context with no locks held (AGENTS.md §1-2). The flag check is one
         // atomic; the LAPIC tick wakes this loop every ~1ms anyway.
         crate::drivers::usb::xhci::service_hotplug();
+        // ponytail: deferred input wakes from IRQ/device context. push_char /
+        // input_push only set INPUT_WAKE_DIRTY (the caller may hold XHCI or a
+        // data-queue lock); the SCHEDULER-acquiring wakes (input/pipe/keyboard)
+        // run here, outside XHCI, so AGENTS.md §1 lock order is preserved and
+        // USB/PS2 input cannot deadlock the kernel cross-core.
+        crate::drivers::keyboard::service_keyboard_wakeups();
         crate::drivers::drm::kms::check_hotplug();
 
         // Enable interrupts so that hlt can retire, then park.

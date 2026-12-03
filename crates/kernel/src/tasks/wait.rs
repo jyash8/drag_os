@@ -192,6 +192,40 @@ pub(crate) fn purge_threads_from_queues(ids: &alloc::collections::BTreeSet<u64>)
     SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
 }
 
+/// Pre-wake pass over CPUS slots for the non-futex/non-syncobj wait queues.
+///
+/// A thread in `block_current_thread(Keyboard/Input/Pipe)` has set
+/// `pending_block` and is about to `sti; int 0x81` but has NOT yet been parked
+/// into the wait queue by `timer_tick`. If the wake here only drains the wait
+/// queue, that still-`current` thread is missed by this wake, and — worse — if
+/// it had already been pushed into the wait queue and then the enqueue below
+/// re-adds it while it is still `current`, it is double-owned and the park
+/// path's `check_no_double_owner` panics (INV3[park]).
+///
+/// So, mirroring `wake_futex_waiters`/`wake_syncoff_waiters`, clear
+/// `pending_block` on any mid-park `current` thread (no enqueue — the park
+/// branch's register-then-recheck resumes it). `matches` selects the target
+/// threads; it must not clear unrelated mid-park threads.
+///
+/// Returns the number of CPUS-slot threads cleared.
+pub(crate) fn wake_midpark_cpus(matches: impl Fn(&PendingBlock) -> bool) -> usize {
+    let mut cleared = 0;
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                if let Some(p) = t.pending_block.as_ref() {
+                    if matches(p) {
+                        t.pending_block = None;
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+    }
+    cleared
+}
+
 pub(crate) fn wake_pipe_waiters() {
     let mut sched = SCHEDULER.lock();
     // Advance the sequence *before* draining the queue. A waiter that has
@@ -199,6 +233,9 @@ pub(crate) fn wake_pipe_waiters() {
     // park branch and re-check instead of sleeping through this wake. Wakers
     // and the park branch both hold SCHEDULER, so this compare is exact.
     let seq = PIPE_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    // Clear a still-`current` mid-park pipe waiter (skip enqueue; its park
+    // re-check sees seq changed and resumes). Avoids INV3[park] double-owner.
+    wake_midpark_cpus(|p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. }));
     let mut wq = PIPE_WAIT_QUEUE.lock();
     while let Some(mut t) = wq.pop_front() {
         t.pending_block = None;
@@ -209,6 +246,9 @@ pub(crate) fn wake_pipe_waiters() {
 
 pub(crate) fn wake_input_waiters() {
     let mut sched = SCHEDULER.lock();
+    // Mid-park Input waiter on a CPUS slot: clear pending_block (its park
+    // re-check sees the pushed event and resumes). No enqueue -> no double-owner.
+    wake_midpark_cpus(|p| matches!(p, PendingBlock::Input { .. }));
     let mut wq = INPUT_WAIT_QUEUE.lock();
     while let Some(mut t) = wq.pop_front() {
         t.pending_block = None;
@@ -218,6 +258,9 @@ pub(crate) fn wake_input_waiters() {
 
 pub(crate) fn wake_keyboard_waiters() {
     let mut sched = SCHEDULER.lock();
+    // Mid-park Keyboard waiter on a CPUS slot: clear pending_block (its park
+    // re-check sees the keystroke and resumes). No enqueue -> no double-owner.
+    wake_midpark_cpus(|p| matches!(p, PendingBlock::Keyboard));
     let mut wq = KEYBOARD_WAIT_QUEUE.lock();
     while let Some(mut t) = wq.pop_front() {
         t.pending_block = None;

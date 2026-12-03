@@ -28,6 +28,12 @@ pub static INPUT_CLOSED: [core::sync::atomic::AtomicU64; 2] = [
 // KBD_REPORT_* counters so [input-stats] shows which keyboard path is alive.
 pub static PS2K_IRQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Deferred input-queue wake. `input_push` sets this (from IRQ/device context,
+/// possibly while a device lock such as XHCI is held) instead of taking
+/// SCHEDULER inline; service_keyboard_wakeups() (idle loop, no locks) drains it.
+pub static INPUT_WAKE_DIRTY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Per-open event queue depth. A reader that falls this far behind (a grab
 /// path re-rendering on every motion event is the realistic way to do it)
 /// starts losing motion samples rather than growing without bound.
@@ -295,21 +301,36 @@ pub fn input_push(mut ev: InputEvent, dev: usize) {
 
     push_locked(ev, dev);
 
-    // Wake *after* releasing INPUT_DEV. `input_push` runs from IRQ handlers
-    // (PS/2, xHCI) with interrupts already disabled by the spinlock; taking
-    // SCHEDULER while holding INPUT_DEV inverted the documented order
-    // (AGENTS.md §1: producers take the data queue, push, release it, and only
-    // then take SCHEDULER) and blocked the whole input path for the duration
-    // of the scheduler's critical section — which itself spans process.lock()
-    // and a full thread dispatch. On a busy compositor that is a stall the
-    // reader cannot make progress through.
+    // Invoke the wakes from process context (cpu_idle_loop) instead of here.
+    // `input_push` runs from IRQ handlers (PS/2, xHCI). The xHCI path holds
+    // XHCI (xhci.rs poll/handle_interrupt -> drain_events -> push_event ->
+    // input_push), and these wakes take SCHEDULER first (wait.rs wake_input_
+    // waiters/wake_pipe_waiters). Taking SCHEDULER while XHCI is held inverts
+    // AGENTS.md §1 (SCHEDULER is the OUTER lock) and deadlocks cross-core
+    // (CPU0 holds XHCI wants SCHEDULER; CPU1 holds SCHEDULER wants XHCI).
     //
-    // Safe to do unconditionally: the enqueue happened-before the release of
-    // INPUT_DEV, and a parker's re-check reads the queue under INPUT_DEV, so a
-    // wake that lands before the park is caught by the register-then-recheck
-    // in smp.rs's Input branch.
+    // So here we only flag the wake; service_keyboard_wakeups() (idle loop,
+    // no locks held) drains it and runs wake_input_waiters/wake_pipe_waiters
+    // in the correct lock order. Also releases INPUT_DEV (push_locked above
+    // already did) before SCHEDULER is ever taken. Safe: the enqueue happened
+    // before INPUT_DEV release, and a parker's re-check reads the queue under
+    // INPUT_DEV, so a wake that lands later is caught by the
+    // register-then-recheck in smp.rs's Input branch. Delay is at most one
+    // ~1ms idle-loop tick.
+    INPUT_WAKE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Deferred input-queue wakes, run in process context (cpu_idle_loop) with
+/// no locks held. `input_push` only sets INPUT_WAKE_DIRTY while a data-queue
+/// or device lock (e.g. XHCI) may be held; the actual SCHEDULER acquisitions
+/// happen here, restoring the AGENTS.md §1 lock order.
+pub fn service_keyboard_wakeups() {
+    if !INPUT_WAKE_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     crate::tasks::wake_input_waiters();
     crate::tasks::wake_pipe_waiters();
+    crate::tasks::wake_keyboard_waiters();
 }
 
 /// The body of `input_push`, run with INPUT_DEV held.
