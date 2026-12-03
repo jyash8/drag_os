@@ -11,8 +11,8 @@ use crate::fs::vfs::{OpenFile, VNode};
 use crate::tasks::{block_current_thread, PendingBlock};
 
 use super::{
-    EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EDESTADDRREQ, EINPROGRESS, EINVAL,
-    ENOENT, ENOTSOCK, EOPNOTSUPP, EPROTONOSUPPORT,
+    EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EADDRINUSE, ECONNREFUSED, EDESTADDRREQ, EINPROGRESS,
+    EINVAL, ENOENT, ENOTSOCK, EOPNOTSUPP, EPROTONOSUPPORT,
 };
 use super::epoll::{EPOLLRDHUP, EPOLLHUP, EPOLLIN, EPOLLOUT};
 
@@ -933,6 +933,11 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
     }
     let old = {
         let mut l = LISTENERS.lock();
+        if l.contains_key(&key) {
+            // Abstract-name (and filesystem-path) bind already exists:
+            // Linux returns EADDRINUSE instead of silently overwriting.
+            return EADDRINUSE;
+        }
         l.insert(key, sock.clone())
     };
     drop(old);
@@ -1100,7 +1105,15 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
     };
     let listener = match LISTENERS.lock().get(&key).cloned() {
         Some(l) => l,
-        None => return ENOENT,
+        None => {
+            // key[0] == 0 marks the abstract namespace: a connect to a
+            // never-bound abstract name is ECONNREFUSED. For a filesystem
+            // path key, the path does not exist -> ENOENT.
+            if key.first() == Some(&0) {
+                return ECONNREFUSED;
+            }
+            return ENOENT;
+        }
     };
 
     let client_cred = crate::tasks::current_thread()

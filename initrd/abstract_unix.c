@@ -10,7 +10,7 @@
  *     abstract name
  *   - embedded NUL bytes in abstract names are preserved
  *   - len == 2 (unnamed) binds report addrlen = 2
- *   - connect() to a non-existent abstract socket returns ENOENT
+ *   - connect() to a non-existent abstract socket returns ECONNREFUSED
  *   - duplicate abstract bind returns EADDRINUSE
  *
  * Prints ABSTRACT_UNIX_PASS on success, ABSTRACT_UNIX_FAIL:<reason> on failure.
@@ -121,7 +121,8 @@ int main(void) {
     }
     if (check_abstract(&paddr, plen, cname, clen, "getpeername") != 0) return 1;
 
-    /* getsockname on accepted socket -> client's abstract name (peer of acc). */
+    /* getsockname on accepted socket -> listener's abstract name (the server's
+     * local address), not the client's. addrlen = 2 + 1 + namelen. */
     struct sockaddr_un apeer;
     socklen_t aplen = sizeof(apeer);
     memset(&apeer, 0, sizeof(apeer));
@@ -129,7 +130,7 @@ int main(void) {
         printf("ABSTRACT_UNIX_FAIL:acc_getsockname errno=%d\n", errno);
         return 1;
     }
-    if (check_abstract(&apeer, aplen, cname, clen, "acc_getsockname") != 0) return 1;
+    if (check_abstract(&apeer, aplen, ABSTRACT_NAME, nlen, "acc_getsockname") != 0) return 1;
 
     /* getpeername on client -> server's abstract name. */
     struct sockaddr_un cpeer;
@@ -299,16 +300,9 @@ int main(void) {
 
     int emb_cli = socket(AF_UNIX, SOCK_STREAM, 0);
     if (emb_cli < 0) return fail("embed client socket");
-    struct sockaddr_un embcaddr;
-    memset(&embcaddr, 0, sizeof(embcaddr));
-    embcaddr.sun_family = AF_UNIX;
-    embcaddr.sun_path[0] = '\0';
-    memcpy(embcaddr.sun_path + 1, EMBED_NAME, EMBED_LEN);
-    socklen_t embclen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + EMBED_LEN);
-    if (bind(emb_cli, (struct sockaddr *)&embcaddr, embclen) < 0) {
-        printf("ABSTRACT_UNIX_FAIL:embed_client_bind errno=%d\n", errno);
-        return 1;
-    }
+    /* The client does NOT bind EMBED_NAME: that name is already bound by the
+     * server, and a duplicate abstract bind must return EADDRINUSE. The
+     * client only connects to the abstract listener. */
     if (connect(emb_cli, (struct sockaddr *)&embaddr, embslen) < 0) {
         printf("ABSTRACT_UNIX_FAIL:embed_connect errno=%d\n", errno);
         return 1;
@@ -369,7 +363,7 @@ int main(void) {
     close(un_srv);
 
     /* ------------------------------------------------------------------
-     * Case (7): connect() to a non-existent abstract socket -> ENOENT.
+     * Case (7): connect() to a non-existent abstract socket -> ECONNREFUSED.
      * ------------------------------------------------------------------ */
     int nx_cli = socket(AF_UNIX, SOCK_STREAM, 0);
     if (nx_cli < 0) return fail("nonexistent client socket");
@@ -385,9 +379,9 @@ int main(void) {
         printf("ABSTRACT_UNIX_FAIL:nonexistent_connect_succeeded\n");
         return 1;
     }
-    if (errno != ENOENT) {
+    if (errno != ECONNREFUSED) {
         printf("ABSTRACT_UNIX_FAIL:nonexistent_connect errno=%d want=%d\n",
-               errno, ENOENT);
+               errno, ECONNREFUSED);
         return 1;
     }
     close(nx_cli);
