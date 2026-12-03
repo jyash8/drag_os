@@ -756,12 +756,10 @@ fn sockaddr_unix_addr(addr_ptr: u64, len: u64) -> Option<Vec<u8>> {
     if !crate::memory::space::validate_user_read_range(addr_ptr, 2) {
         return None;
     }
-    let family = unsafe {
-        // SAFETY: addr_ptr + 2 bytes were validated as a readable user range
-        // above (validate_user_read_range(addr_ptr, 2)); reading a u16 does
-        // not fault and is within the user/kernel split.
-        *(addr_ptr as *const u16)
-    };
+    // SAFETY: addr_ptr + 2 bytes were validated as a readable user range
+    // above (validate_user_read_range(addr_ptr, 2)); reading a u16 does
+    // not fault and is within the user/kernel split.
+    let family = unsafe { *(addr_ptr as *const u16) };
     if family != AF_UNIX as u16 {
         return None;
     }
