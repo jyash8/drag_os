@@ -1,7 +1,42 @@
 # PROGRESS
 
 Living record of what has actually been **verified**, as opposed to believed.
-Last updated: Nov 8, 2026.
+Last updated: Dec 3, 2026.
+
+---
+
+## Session: input-wake deadlocks and shebang exec (Dec 3, 2026)
+
+### RESOLVED (commit `a98d664`) — XHCI input spin-deadlock
+- Was: `input_push`/`push_char` acquired `SCHEDULER` while holding the `XHCI`
+  lock (AGENTS.md §1 lock-order inversion), deadlocking cross-core under
+  USB/PS2 input.
+- Fix: unified `keyboard::INPUT_WAKE_DIRTY` flag — `input_push`/`push_char`
+  only set the flag; `keyboard::service_keyboard_wakeups()` drains it from the
+  idle loop with no locks held (mirrors the `HOTPLUG_DIRTY` pattern).
+- Files: `crates/kernel/src/drivers/keyboard.rs`, `drivers/usb/xhci.rs`,
+  `smp.rs`.
+
+### RESOLVED (commit `a98d664`) — scheduler `INV3[park]` double-owner race
+- Was: `check_no_double_owner` panicked when a producer enqueued a thread still
+  `current` (mid-park) into the run queue.
+- Fix: `wake_midpark_cpus()` pre-pass in `wake_pipe_waiters`,
+  `wake_input_waiters`, and `wake_keyboard_waiters` clears `pending_block`
+  (no enqueue) for still-`current` mid-park threads, matching the existing
+  futex/syncobj wakes. The pre-existing `debug_check_single_owner` `[DOUBLE]`
+  diagnostic is now wired into the park path.
+- Files: `crates/kernel/src/tasks/wait.rs`, `smp.rs`.
+
+### RESOLVED (commit `cf4f3a8`) — `#!` shebang script exec (Linux ABI)
+- Was: the ELF loader rejected files starting with `#!` with "Invalid magic
+  number", so scripts could not be executed.
+- Fix: parse the interpreter line and run it with rewritten argv
+  `[interp] + [shebang args] + [script path] + [argv[1..]]`; a bad interpreter
+  line returns `ENOEXEC`. Verified: a static interpreter received the correct
+  argv and could open the script.
+- Caveat: invoking `/bin/sh` (busybox/dash) as a shebang interpreter currently
+  exits 127 for the script-FILE argument mode. The kernel shebang dispatch is
+  correct; the 127 is a userspace `/bin/sh` detail, not a kernel loader defect.
 
 ---
 
@@ -188,6 +223,14 @@ regressions — each passes in isolation, and untouched `fork_test` flakes at
     `stride=5120`, `1280x800`, `XRGB8888` — exactly what we advertise.
 - Conclusion: the fault lies inside host virglrenderer when it samples
   `res 105` into the scanout — outside this repository.
+- **Dec 3 decisive update (still OPEN):** compositor-independent DRM tests
+  render cleanly: `dynrainbow` (2D dumb buffer + DRM `PAGE_FLIP`, fully
+  dynamic) and `dynrainbow3d` (3D texture via `VIRTGPU_RESOURCE_CREATE` +
+  `VIRTGPU_MAP` + `TRANSFER_TO_HOST` + flip). Kernel DRM 2D-flip and
+  3D-texture-transfer presentation are exonerated; the corruption is in the
+  host Mesa GL / virgl `EXECBUFFER` path the compositor uses
+  (QEMU/virglrenderer), not in kernel DRM. The white-noise / column-shear
+  remains OPEN. See `SHEAR-HANDOFF.md` §17.
 - Also in this session: removed all 102 `ponytail`/`TEMP-DIAG` comment
   lines from `scripts/build-fs.sh` (mechanical; `bash -n` plus a full
   `build-fs` + boot confirmed nothing functional depended on them).

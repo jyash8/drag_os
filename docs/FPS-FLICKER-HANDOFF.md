@@ -21,6 +21,7 @@ The compositor (`mywima`) runs and presents, but the display exhibits two distin
    The wallpaper texture shows 40 repeating vertical column slices across the 1280px width (1280 / 32 = 40) with saw-tooth diagonal slopes.
    - The status bar (rendered via `SolidColorRenderElement`), text, and cursor are perfectly crisp and show **no** column shearing.
    - The shearing is isolated specifically to the wallpaper texture imported via `renderer.import_memory()`.
+   - **Dec 3 update (still OPEN):** compositor-independent `dynrainbow` (2D dumb buffer + DRM `PAGE_FLIP`) and `dynrainbow3d` (3D texture via `VIRTGPU_RESOURCE_CREATE` + `VIRTGPU_MAP` + `TRANSFER_TO_HOST` + flip) both render cleanly. Kernel DRM presentation is exonerated; the artifact is in the host Mesa GL / virgl `EXECBUFFER` path used by the compositor. See `SHEAR-HANDOFF.md` §17.
 
 ---
 
@@ -395,3 +396,10 @@ Verified using automated burst screenshot capture (`scratch/verify_graphics.py`)
 - The 1 Hz square-wave flicker is **completely resolved**.
 
 The remaining visual defect is the 32-pixel column shearing of the wallpaper texture, documented in `SHEAR-HANDOFF.md`.
+
+**Dec 3 update (still OPEN):** compositor-independent `dynrainbow` (2D dumb
+buffer + DRM `PAGE_FLIP`) and `dynrainbow3d` (3D texture via
+`VIRTGPU_RESOURCE_CREATE` + `VIRTGPU_MAP` + `TRANSFER_TO_HOST` + flip) both
+render cleanly, so the kernel's DRM 2D-flip and 3D-texture-transfer paths are
+clean. The corruption is in the host Mesa GL / virgl `EXECBUFFER` path the
+compositor uses (QEMU/virglrenderer), not kernel DRM. See `SHEAR-HANDOFF.md` §17.

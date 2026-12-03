@@ -14,6 +14,13 @@
 - The earlier "root cause is NOT in this repository" (§14) and the bit31 capset
   mask are superseded; the shear's cause is still under investigation
   (host-side GL probe in progress).
+- **Dec 3 decisive update (still OPEN):** compositor-independent DRM tests
+  `dynrainbow` (2D dumb buffer + `PAGE_FLIP`) and `dynrainbow3d` (3D texture via
+  `VIRTGPU_RESOURCE_CREATE` + `VIRTGPU_MAP` + `TRANSFER_TO_HOST` + flip) both
+  render cleanly. Kernel DRM 2D-flip and 3D-texture-transfer presentation are
+  clean; the artifact is in the host Mesa GL / virgl `EXECBUFFER` path used by
+  the compositor (QEMU/virglrenderer). See §17. This supersedes the
+  "probe in progress" status above; the defect remains OPEN.
 
 **Historical status (superseded): 1 Hz black-screen flicker is FIXED (CCMD 17
 fix in gpu.rs). Read §3 before forming any theory — four plausible theories have
@@ -784,3 +791,22 @@ One QEMU process = **five distinct GL contexts** (logged via
   constants (OBJECT_TYPE is `0x8CD0`, not `0x8740`), so its first
   "att-type=0 (no attachment)" result is void; re-probed with correct
   values in run 9.
+
+---
+
+## 17. Dec 3 — decisive narrowing: kernel DRM presentation is clean (still OPEN)
+
+Two compositor-independent DRM tests both render cleanly:
+
+- `dynrainbow`: a 2D dumb buffer updated every frame and presented with DRM
+  `PAGE_FLIP` — fully dynamic, no compositor.
+- `dynrainbow3d`: a 3D texture created with `VIRTGPU_RESOURCE_CREATE`, mapped
+  with `VIRTGPU_MAP`, uploaded with `TRANSFER_TO_HOST`, and flipped — again
+  fully dynamic and compositor-independent.
+
+Both kernel presentation paths are therefore clean: DRM 2D flip and 3D texture
+transfer do not introduce the white-noise / column-shear. The corruption is in
+the host Mesa GL / virgl command (`EXECBUFFER`) path that the compositor uses,
+i.e. host-side QEMU/virglrenderer — consistent with the earlier "host texture
+clean / scanout sheared" measurements (§12, §14, §16). The defect is still
+OPEN; no kernel DRM change follows from this result.

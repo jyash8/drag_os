@@ -339,3 +339,13 @@ tiling trace, or a virglrenderer fix) and is not obtainable from the DragOS
 guest — the texture is verified clean there. The old `DETACH_BACKING`-removal
 kernel fix remains the correct *teardown* fix (different race), but nothing
 further on the guest side changes this result.
+
+### Dec 3 decisive update (still OPEN)
+
+Compositor-independent DRM tests render cleanly: `dynrainbow` (2D dumb buffer
++ DRM `PAGE_FLIP`, fully dynamic) and `dynrainbow3d` (3D texture via
+`VIRTGPU_RESOURCE_CREATE` + `VIRTGPU_MAP` + `TRANSFER_TO_HOST` + flip). This
+exonerates both kernel DRM presentation paths — 2D flip and 3D texture
+transfer. The white-noise / column-shear remains OPEN and is localized to the
+host Mesa GL / virgl command (`EXECBUFFER`) path the compositor uses
+(host-side QEMU/virglrenderer), not to kernel DRM. See `SHEAR-HANDOFF.md` §17.
