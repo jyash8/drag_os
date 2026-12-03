@@ -64,6 +64,15 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // AF_UNIX abstract-namespace probe: bind/connect/accept/getsockname/
+        // getpeername on abstract sockets, plus filesystem-path non-collision.
+        TestCase {
+            name: "abstract_unix",
+            command: "/usr/bin/abstract_unix; echo ABSTRACT_RC=$?",
+            expected: &["ABSTRACT_UNIX_PASS", "ABSTRACT_RC=0"],
+            timeout_secs: 15,
+            gl_only: false,
+        },
         // Atomic modeset + page flip + event drain probe.
         TestCase {
             name: "atomicprobe",
@@ -159,7 +168,7 @@ TestCase {
             timeout_secs: 25,
             gl_only: false,
         },
-        // tmux static binary test - basic version check
+        // tmux static binary test - version check
         TestCase {
             name: "tmux",
             command: "/tmux -V",

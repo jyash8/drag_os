@@ -44,7 +44,7 @@ EOF
 # /etc/shadow: root password hash so password auth works (dropbear uses
 # crypt()/getpwnam just like OpenSSH). Without a shadow file, password auth
 # fails because /etc/passwd uses "x" as a shadow placeholder.
-# Root password: "dragos" (SHA-512). User account is locked (*).
+# Root account password is "dragos"; the user account is locked (*).
 cat << 'EOF' > "$STAGING"/etc/shadow
 root:$6$BY0bhFx6PgxcyWG3$6cikara4DPvlj84NGoyaRsrfyD4TdxF/PWWsmFG81dpjWBLOSDWRfjG51h32693gGHMwLeCppGSYWxk3tD3Rl0:19645:0:99999:7:::
 user:*:19645:0:99999:7:::
@@ -1338,6 +1338,18 @@ if [ -f "$ROOT/initrd/ctxprobe.c" ]; then
     && echo "[build-fs] ctxprobe built from source"
 fi
 
+# AF_UNIX abstract-namespace probe (static musl-compatible, built with host gcc).
+if [ -f "$ROOT/initrd/abstract_unix.c" ] && command -v gcc >/dev/null 2>&1; then
+  if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/abstract_unix" "$ROOT/initrd/abstract_unix.c" 2>/dev/null; then
+    chmod +x "$ROOT/initrd/abstract_unix"
+    cp -p "$ROOT/initrd/abstract_unix" "$STAGING/usr/bin/abstract_unix" 2>/dev/null || true
+    cp -p "$ROOT/initrd/abstract_unix" "$STAGING/abstract_unix" 2>/dev/null || true
+    echo "[build-fs] abstract_unix built from source"
+  else
+    echo "[build-fs] WARNING: could not build abstract_unix" >&2
+  fi
+fi
+
 # Atomic modeset + page flip + event guest probe.
 # Verifies TEST_ONLY no-op, real commit applies fb, and flip-complete event
 # drains with matching user_data.
@@ -1941,7 +1953,7 @@ _manifest_sig_new() {
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
-           atomicprobe ctxprobe primeprobe propblobprobe; do
+           atomicprobe ctxprobe primeprobe propblobprobe abstract_unix; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")

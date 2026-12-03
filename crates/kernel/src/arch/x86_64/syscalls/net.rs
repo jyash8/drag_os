@@ -99,9 +99,9 @@ impl UnixStream {
 pub enum SockKind {
     Unbound,
     Listening {
-        path: String,
+        addr: Vec<u8>,
         backlog: usize,
-        pending: VecDeque<(Arc<UnixStream>, usize, (u32, u32, u32))>,
+        pending: VecDeque<(Arc<UnixStream>, usize, (u32, u32, u32), Option<Vec<u8>>)>,
     },
     Connected(Arc<UnixStream>, usize),
 }
@@ -117,6 +117,16 @@ pub struct SockInner {
     pub netlink_rx: VecDeque<Vec<u8>>,
     /// Peer credentials (pid, uid, gid) for SO_PEERCRED.
     pub peer_cred: Option<(u32, u32, u32)>,
+    /// Local address bound to this socket. Encoded as raw bytes:
+    ///   - filesystem path: the path bytes (never starts with NUL)
+    ///   - abstract name:   [0] + name bytes (always starts with NUL)
+    ///   - unnamed:         None
+    /// The leading NUL on abstract keys guarantees they can never collide with
+    /// a filesystem path (a NUL-terminated path can never begin with NUL).
+    pub local_addr: Option<Vec<u8>>,
+    /// Peer address of a connected socket, same encoding as local_addr. None
+    /// when the peer is unnamed or unknown.
+    pub peer_addr: Option<Vec<u8>>,
 }
 
 impl Drop for SockInner {
@@ -133,9 +143,9 @@ impl Drop for SockInner {
                 q.count = 0;
                 stream.buffered[*my_end].store(0, core::sync::atomic::Ordering::Release);
             }
-            SockKind::Listening { path, .. } => {
+            SockKind::Listening { addr, .. } => {
                 if let Some(mut l) = LISTENERS.try_lock() {
-                    l.remove(path);
+                    l.remove(addr);
                 }
             }
             _ => {}
@@ -144,27 +154,52 @@ impl Drop for SockInner {
     }
 }
 
-static LISTENERS: SpinLock<BTreeMap<String, Arc<SpinLock<SockInner>>>> =
+static LISTENERS: SpinLock<BTreeMap<Vec<u8>, Arc<SpinLock<SockInner>>>> =
     SpinLock::new(BTreeMap::new());
 
+/// Remove a listener by filesystem path. Filesystem-path keys are also tried
+/// with/without a leading '/' (historic behavior). Abstract keys are never
+/// passed here by existing callers; the Drop impl removes abstract keys
+/// directly on the LISTENERS map.
 pub fn remove_listener(path: &str) {
+    let key = path.as_bytes();
     let mut l = LISTENERS.lock();
-    l.remove(path);
-    let trimmed = path.trim_start_matches('/');
-    l.remove(trimmed);
+    l.remove(key);
+    if !key.is_empty() && key[0] != 0 {
+        let trimmed: Vec<u8> = key.iter().skip_while(|b| **b == b'/').copied().collect();
+        if !trimmed.is_empty() && trimmed != key {
+            l.remove(&trimmed);
+        }
+        if trimmed[0] != b'/' {
+            let with_slash: Vec<u8> = alloc::vec![b'/'].into_iter().chain(trimmed).collect();
+            l.remove(&with_slash);
+        }
+    }
 }
 
+/// Look up a listener by filesystem path. Same normalization rules as
+/// `remove_listener`.
 pub fn has_listener(path: &str) -> Option<Arc<SpinLock<SockInner>>> {
+    let key = path.as_bytes();
     let l = LISTENERS.lock();
-    if let Some(sock) = l.get(path).cloned() {
+    if let Some(sock) = l.get(key).cloned() {
         return Some(sock);
     }
-    let trimmed = path.trim_start_matches('/');
-    if let Some(sock) = l.get(trimmed).cloned() {
-        return Some(sock);
+    if !key.is_empty() && key[0] != 0 {
+        let trimmed: Vec<u8> = key.iter().skip_while(|b| **b == b'/').copied().collect();
+        if !trimmed.is_empty() {
+            if let Some(sock) = l.get(&trimmed).cloned() {
+                return Some(sock);
+            }
+            if trimmed[0] != b'/' {
+                let with_slash: Vec<u8> = alloc::vec![b'/'].into_iter().chain(trimmed).collect();
+                if let Some(sock) = l.get(&with_slash).cloned() {
+                    return Some(sock);
+                }
+            }
+        }
     }
-    let with_slash = alloc::format!("/{}", trimmed);
-    l.get(&with_slash).cloned()
+    None
 }
 
 fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
@@ -589,6 +624,8 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             netlink_proto: if domain == AF_NETLINK { _protocol as u16 } else { 0 },
             netlink_rx: VecDeque::new(),
             peer_cred: None,
+            local_addr: None,
+            peer_addr: None,
         };
         match super::epoll::alloc_fd_for_vnode(
             VNode::UnixSocket(Arc::new(SpinLock::new(inner))),
@@ -706,6 +743,116 @@ pub fn sockaddr_path(addr_ptr: u64, len: u64) -> Option<String> {
     user_str(addr_ptr + 2)
 }
 
+/// Parse an AF_UNIX sockaddr into an address key encoded as raw bytes:
+///   - filesystem path: the path bytes (never starts with NUL)
+///   - abstract name:   [0] + name bytes (always starts with NUL)
+///   - unnamed (addrlen == sizeof(sa_family_t) == 2): empty Vec
+/// Returns None if the address is invalid. The leading NUL on abstract keys
+/// guarantees they can never collide with a filesystem path key.
+fn sockaddr_unix_addr(addr_ptr: u64, len: u64) -> Option<Vec<u8>> {
+    if addr_ptr == 0 || len < 2 {
+        return None;
+    }
+    if !crate::memory::space::validate_user_read_range(addr_ptr, 2) {
+        return None;
+    }
+    let family = unsafe {
+        // SAFETY: addr_ptr + 2 bytes were validated as a readable user range
+        // above (validate_user_read_range(addr_ptr, 2)); reading a u16 does
+        // not fault and is within the user/kernel split.
+        *(addr_ptr as *const u16)
+    };
+    if family != AF_UNIX as u16 {
+        return None;
+    }
+    // addrlen == 2: just sa_family, an unnamed socket.
+    if len <= 2 {
+        return Some(Vec::new());
+    }
+    let n = (len as usize) - 2; // number of sun_path bytes available
+    if !crate::memory::space::validate_user_read_range(addr_ptr + 2, n) {
+        return None;
+    }
+    unsafe {
+        // SAFETY: addr_ptr + 2 .. addr_ptr + 2 + n were validated as a
+        // readable user range above (validate_user_read_range(addr_ptr+2, n)).
+        // All reads below stay within [0, n) of sun_path and never fault.
+        let sun_path = (addr_ptr + 2) as *const u8;
+        let first = *sun_path;
+        if first == 0 {
+            // Abstract namespace: name is bytes sun_path[1..n], not
+            // NUL-terminated, may contain NUL bytes, not subject to path
+            // lookup. Linux encoded length = 2 + 1 + namelen (namelen = n - 1).
+            let mut key = Vec::with_capacity(n);
+            key.push(0); // leading NUL marks the abstract namespace
+            for i in 1..n {
+                key.push(*sun_path.add(i));
+            }
+            Some(key)
+        } else {
+            // Filesystem path: NUL-terminated string in sun_path.
+            let mut path = Vec::new();
+            for i in 0..n {
+                let b = *sun_path.add(i);
+                if b == 0 {
+                    break;
+                }
+                path.push(b);
+            }
+            Some(path)
+        }
+    }
+}
+
+/// Write a `sockaddr_un` for the given address key to user memory, and store
+/// the resulting address length in `*addr_len_ptr`.
+///   - None / empty key: unnamed (family only, addrlen = 2)
+///   - Some(key) with key[0] == 0: abstract (sun_path[0] = 0, then name bytes;
+///     Linux encoded length = 2 + 1 + namelen)
+///   - Some(key) otherwise: filesystem path (sun_path = path bytes + NUL;
+///     addrlen = 2 + path.len() + 1)
+unsafe fn write_unix_sockaddr(addr_ptr: u64, max_len: usize, addr: Option<&[u8]>, addr_len_ptr: u64) {
+    // SAFETY: this fn is only called with addr_ptr/addr_len_ptr that the
+    // caller has validated as writable user ranges (validate_user_write_range)
+    // for the lengths written below; each write is additionally bounds-checked
+    // individually. addr_len_ptr is assumed aligned for u32.
+    *(addr_ptr as *mut u16) = AF_UNIX as u16;
+    let addr = match addr {
+        Some(a) if !a.is_empty() => a,
+        _ => {
+            // Unnamed: just the family, addrlen = 2.
+            if max_len > 2 && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add(2), 1) {
+                *(addr_ptr.wrapping_add(2) as *mut u8) = 0;
+            }
+            *(addr_len_ptr as *mut u32) = 2;
+            return;
+        }
+    };
+    if addr[0] == 0 {
+        // Abstract namespace: sun_path[0] = 0, name = addr[1..].
+        // Linux encoded length = 2 + 1 + namelen.
+        let name = &addr[1..];
+        let need = 2 + 1 + name.len();
+        let w = need.min(max_len);
+        if w > 2 && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add(2), w - 2) {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), addr_ptr.wrapping_add(2) as *mut u8, w - 2);
+        }
+        *(addr_len_ptr as *mut u32) = need as u32;
+    } else {
+        // Filesystem path: sun_path = path bytes + NUL.
+        let need = 2 + addr.len() + 1;
+        let w = need.min(max_len);
+        let copy = (w - 2).min(addr.len());
+        if copy > 0 && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add(2), copy) {
+            core::ptr::copy_nonoverlapping(addr.as_ptr(), addr_ptr.wrapping_add(2) as *mut u8, copy);
+        }
+        if w > 2 + copy && crate::memory::space::validate_user_write_range(addr_ptr.wrapping_add((2 + copy) as u64), 1) {
+            *(addr_ptr.wrapping_add((2 + copy) as u64) as *mut u8) = 0;
+        }
+        *(addr_len_ptr as *mut u32) = need as u32;
+    }
+}
+
 /// 49
 pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
     // Inet bind: parse sockaddr_in and record bound port
@@ -763,8 +910,8 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
     if family == AF_NETLINK as u16 {
         return 0;
     }
-    let path = match sockaddr_path(addr, len) {
-        Some(p) => p,
+    let key = match sockaddr_unix_addr(addr, len) {
+        Some(k) => k,
         None => return EINVAL,
     };
     {
@@ -772,15 +919,16 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
         if !matches!(s.kind, SockKind::Unbound) {
             return EINVAL;
         }
+        s.local_addr = Some(key.clone());
         s.kind = SockKind::Listening {
-            path: path.clone(),
+            addr: key.clone(),
             backlog: 16,
             pending: VecDeque::new(),
         };
     }
     let old = {
         let mut l = LISTENERS.lock();
-        l.insert(path.clone(), sock.clone())
+        l.insert(key, sock.clone())
     };
     drop(old);
     0
@@ -941,11 +1089,11 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
         Some(s) => s,
         None => return ENOTSOCK,
     };
-    let path = match sockaddr_path(addr, len) {
-        Some(p) => p,
+    let key = match sockaddr_unix_addr(addr, len) {
+        Some(k) => k,
         None => return EINVAL,
     };
-    let listener = match LISTENERS.lock().get(&path).cloned() {
+    let listener = match LISTENERS.lock().get(&key).cloned() {
         Some(l) => l,
         None => return ENOENT,
     };
@@ -959,15 +1107,22 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
 
     let stream = Arc::new(UnixStream::new());
     let mut dbus_log_pid: Option<u32> = None;
+    // Capture the client's own bound address (if any) before we overwrite the
+    // socket kind; it becomes the peer address seen by the accepted socket.
+    let client_local_addr = {
+        let s = sock.lock();
+        s.local_addr.clone()
+    };
     {
         let mut l = listener.lock();
         match &mut l.kind {
-            SockKind::Listening { pending, backlog, .. } => {
+            SockKind::Listening { pending, backlog, addr: laddr, .. } => {
                 if pending.len() >= *backlog {
                     return ECONNREFUSED;
                 }
-                pending.push_back((stream.clone(), 0, client_cred));
-                if path.contains("bus") {
+                pending.push_back((stream.clone(), 0, client_cred, client_local_addr));
+                // dbus path matching: check the listener's address key for "bus"
+                if laddr.windows(3).any(|w| w == b"bus") {
                     dbus_log_pid = Some(client_cred.0);
                 }
             }
@@ -981,10 +1136,10 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
 
     {
         let mut s = sock.lock();
+        // The peer (listener) address is what we connected to. The client's
+        // own local address is whatever it was bound to before (None = unnamed).
+        s.peer_addr = Some(listener.lock().local_addr.clone().unwrap_or_default());
         s.kind = SockKind::Connected(stream, 0);
-        // Note: for client end, its peer is the server listener process
-        // We can look up listener's credentials or record it, but getsockopt(SO_PEERCRED)
-        // on the server accepted socket is what dbus-daemon checks.
     }
     0
 }
@@ -1110,12 +1265,25 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
     loop {
         {
             let lpath = match &sock.lock().kind {
-                SockKind::Listening { path, .. } => path.clone(),
+                SockKind::Listening { addr, .. } => {
+                    if addr.is_empty() {
+                        alloc::string::String::from("empty")
+                    } else if addr[0] == 0 {
+                        alloc::format!("abstract({:?})", &addr[1..])
+                    } else {
+                        alloc::string::String::from_utf8_lossy(addr).into_owned()
+                    }
+                }
                 _ => alloc::string::String::from("?"),
             };
+            let _ = lpath;
             let mut s = sock.lock();
-            if let SockKind::Listening { pending, .. } = &mut s.kind {
-                if let Some((stream, client_end, peer_cred)) = pending.pop_front() {
+            if let SockKind::Listening { pending, addr: laddr, .. } = &mut s.kind {
+                if let Some((stream, client_end, peer_cred, client_addr)) = pending.pop_front() {
+                    let listener_addr = laddr.clone();
+                    drop(s);
+                    // Build the accepted socket's inner, recording both its own
+                    // address (the listener's) and the peer's (the client's).
                     let inner = SockInner {
                         kind: SockKind::Connected(stream, client_end ^ 1),
                         nonblock: flags & SOCK_NONBLOCK != 0,
@@ -1123,19 +1291,16 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                         netlink_proto: 0,
                         netlink_rx: VecDeque::new(),
                         peer_cred: Some(peer_cred),
+                        local_addr: Some(listener_addr),
+                        peer_addr: client_addr,
                     };
-                    drop(s);
-                    // Write peer address if caller requested it (Rust std UnixListener::accept requires AF_UNIX)
+                    // Write the peer address if the caller requested it.
                     if addr != 0 && addr_len_ptr != 0 {
                         if crate::memory::space::validate_user_write_range(addr_len_ptr, 4) {
                             let max_len = unsafe { *(addr_len_ptr as *const u32) } as usize;
                             if max_len >= 2 && crate::memory::space::validate_user_write_range(addr, 2) {
                                 unsafe {
-                                    *(addr as *mut u16) = AF_UNIX as u16;
-                                    if max_len > 2 && crate::memory::space::validate_user_write_range(addr.wrapping_add(2), 1) {
-                                        *(addr.wrapping_add(2) as *mut u8) = 0;
-                                    }
-                                    *(addr_len_ptr as *mut u32) = 2;
+                                    write_unix_sockaddr(addr, max_len, inner.peer_addr.as_deref(), addr_len_ptr);
                                 }
                             }
                         }
@@ -2183,6 +2348,8 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
             netlink_proto: 0,
             netlink_rx: VecDeque::new(),
             peer_cred: Some(current_cred),
+            local_addr: None,
+            peer_addr: None,
         }))
     };
     let r = super::epoll::alloc_fd_for_vnode(VNode::UnixSocket(mk(0)), 0);
@@ -2198,42 +2365,6 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
 }
 
 /// 87
-pub fn sys_unlink(path_ptr: u64) -> u64 {
-    let path = match user_str(path_ptr) {
-        Some(p) => p,
-        None => return EINVAL,
-    };
-    let canonical = crate::fs::canonicalize_path("/", &path);
-    let clean = canonical.trim_start_matches('/');
-    if clean.is_empty() {
-        return EBADF;
-    }
-    let (parent_rel, name) = match clean.rfind('/') {
-        Some(pos) => (&clean[..pos], &clean[pos + 1..]),
-        None => ("", clean),
-    };
-    let parent_vn = if parent_rel.is_empty() {
-        crate::fs::lookup("/")
-    } else {
-        crate::fs::lookup_relative_to("/", parent_rel)
-    };
-    if name.is_empty() {
-        return ENOENT;
-    }
-    match parent_vn {
-        Some(VNode::FsNode { node, .. }) => match node.unlink(name) {
-            Ok(()) => 0,
-            Err(e) => e,
-        },
-        Some(_) => enotdir_err(),
-        None => ENOENT,
-    }
-}
-
-fn enotdir_err() -> u64 {
-    super::ENOTDIR
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UCred {
@@ -2507,35 +2638,31 @@ pub fn sys_getsockname(fd: u64, addr: u64, addrlen: u64) -> u64 {
             }
         }
         match &s.kind {
-            SockKind::Listening { path, .. } => {
-                let path_bytes = path.as_bytes();
-                let need_len = 2 + path_bytes.len() + 1;
-                unsafe {
-                    *(addr as *mut u16) = AF_UNIX as u16;
-                }
+            SockKind::Listening { .. } | SockKind::Connected(_, _) => {
+                let local_addr = s.local_addr.clone();
+                drop(s);
                 if max_len > 2 {
-                    let copy_len = path_bytes.len().min(max_len - 3);
-                    if crate::memory::space::validate_user_write_range(addr.wrapping_add(2), copy_len + 1) {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                path_bytes.as_ptr(),
-                                addr.wrapping_add(2) as *mut u8,
-                                copy_len,
-                            );
-                            *(addr.wrapping_add((2 + copy_len) as u64) as *mut u8) = 0;
-                        }
+                    unsafe {
+                        write_unix_sockaddr(addr, max_len, local_addr.as_deref(), addrlen);
                     }
-                }
-                unsafe {
-                    *(addrlen as *mut u32) = need_len.min(max_len) as u32;
+                } else {
+                    // Only enough room for the family.
+                    unsafe {
+                        *(addr as *mut u16) = AF_UNIX as u16;
+                        *(addrlen as *mut u32) = 2;
+                    }
                 }
             }
-            _ => {
-                unsafe {
-                    *(addr as *mut u16) = AF_UNIX as u16;
-                    if max_len > 2 && crate::memory::space::validate_user_write_range(addr.wrapping_add(2), 1) {
+            // Unbound: no local address yet.
+            SockKind::Unbound => {
+                drop(s);
+                if max_len > 2 {
+                    unsafe {
+                        *(addr as *mut u16) = AF_UNIX as u16;
                         *(addr.wrapping_add(2) as *mut u8) = 0;
                     }
+                }
+                unsafe {
                     *(addrlen as *mut u32) = 2;
                 }
             }
@@ -2591,7 +2718,7 @@ pub fn sys_getpeername(fd: u64, addr: u64, addrlen: u64) -> u64 {
         }
         return 0;
     }
-    let _sock = match get_sock(fd as i32) {
+    let sock = match get_sock(fd as i32) {
         Some(s) => s,
         None => return super::ENOTSOCK,
     };
@@ -2600,12 +2727,18 @@ pub fn sys_getpeername(fd: u64, addr: u64, addrlen: u64) -> u64 {
         if !crate::memory::space::validate_user_write_range(addr, 2) {
             return super::EFAULT;
         }
-        unsafe {
-            *(addr as *mut u16) = AF_UNIX as u16;
-            if max_len > 2 && crate::memory::space::validate_user_write_range(addr.wrapping_add(2), 1) {
-                *(addr.wrapping_add(2) as *mut u8) = 0;
+        let s = sock.lock();
+        let peer_addr = s.peer_addr.clone();
+        drop(s);
+        if max_len > 2 {
+            unsafe {
+                write_unix_sockaddr(addr, max_len, peer_addr.as_deref(), addrlen);
             }
-            *(addrlen as *mut u32) = 2;
+        } else {
+            unsafe {
+                *(addr as *mut u16) = AF_UNIX as u16;
+                *(addrlen as *mut u32) = 2;
+            }
         }
     }
     0
