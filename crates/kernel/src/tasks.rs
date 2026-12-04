@@ -158,6 +158,8 @@ pub struct SigInfo {
 }
 pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
+/// AIO/`timer_create` completion (Linux `SI_TIMER`).
+pub const SI_TIMER: i32 = -2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessStatus {
@@ -259,6 +261,15 @@ pub struct Process {
     /// Whether this process has been continued after being stopped (for WCONTINUED).
     pub continued: bool,
     pub exit_code: i32,
+    /// Signal number that killed this process, or 0 for a normal exit.
+    ///
+    /// `wait4` reports `WIFSIGNALED`/`WTERMSIG` from this field instead of
+    /// decoding `exit_code`. Without it, a program that called
+    /// `exit_group(137)` (i.e. exit code 137) was indistinguishable from
+    /// one killed by `SIGKILL` (also `128 + 9`). Only `exit_signal` sets it;
+    /// a plain `exit_group(code)` leaves it 0, so the raw `exit_code` ABI is
+    /// unchanged.
+    pub death_signal: i32,
     pub children: Vec<Arc<SpinLock<Process>>>,
     // wait_queue removed: child-wait blocking uses the global CHILD_WAIT_QUEUE
     // instead.  Keeping a per-process VecDeque<Thread> created a second
@@ -403,6 +414,7 @@ impl Process {
             stop_signal: 0,
             continued: false,
             exit_code: 0,
+            death_signal: 0,
             stopped: core::sync::atomic::AtomicBool::new(false),
             children: Vec::new(),
             // wait_queue removed — see Process struct comment.
@@ -464,6 +476,7 @@ impl Process {
             stop_signal: 0,
             continued: false,
             exit_code: 0,
+            death_signal: 0,
             stopped: core::sync::atomic::AtomicBool::new(false),
             children: Vec::new(),
             // wait_queue removed — see Process struct comment.
@@ -845,6 +858,24 @@ pub fn exit_group(exit_code: i32) -> ! {
     exit_thread_internal(exit_code, true)
 }
 
+/// Terminate the current process because the fatal signal `sig` killed it.
+///
+/// Records `sig` in `Process::death_signal` so that `wait4` reports
+/// `WIFSIGNALED`/`WTERMSIG` instead of `WIFEXITED` with `exit_code ==
+/// 128 + sig` (AGENTS.md §8). That raw value is kept too, so the
+/// `exit_code` ABI does not change; what changes is that a program calling
+/// `exit_group(137)` (exit code 137) is no longer indistinguishable from
+/// one killed by `SIGKILL` (`128 + 9`).
+///
+/// A fatal signal kills the whole thread group, hence `exit_group` rather
+/// than `exit_current_thread`.
+pub fn exit_signal(sig: i32) -> ! {
+    if let Some(t) = current_thread() {
+        t.process.lock().death_signal = sig;
+    }
+    exit_group(128 + sig)
+}
+
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
@@ -1198,13 +1229,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     }
                     crate::smp::cpu_idle_loop(crate::smp::current_cpu_id() as usize);
                 }
-                Err(_) => {
-                    // Signal delivery requested thread termination;
-                    // re-enter exit_current_thread to clean up the process.
+                Err(code) => {
+                    // Signal delivery requested thread termination. The `Die`
+                    // code is `128 + sig`; decode it so `wait4` reports
+                    // WIFSIGNALED instead of WIFEXITED.
                     // ponytail: restore current first — the callee starts with
                     // current_thread().expect(), and current is None here.
                     set_current_thread(Some(next_thread));
-                    exit_current_thread(exit_code);
+                    exit_signal(code - 128);
                 }
             }
         }
@@ -1617,7 +1649,7 @@ pub fn check_fatal_signal(sig: i32) {
     if pending == 0 {
         return;
     }
-    exit_group(128 + sig);
+    exit_signal(sig);
 }
 
 /// check_fatal_signal() for every signal (call after sigprocmask changes

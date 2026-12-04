@@ -58,10 +58,10 @@ use crate::ipc::sysv::{sys_msgctl, sys_msgget, sys_msgsnd, sys_msgrcv, sys_shmct
 use crate::ipc::mqueue::{sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink};
 use self::fsio::{sys_access, sys_chdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_umask,
         sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs};
-use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4};
+use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_fork, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4};
 use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap};
 use self::sig::{sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
-use self::time::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
+use self::time::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday, sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime};
 use self::misc::{sys_beep, sys_capget, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
 
 pub const EPERM: u64 = (-1i64) as u64;
@@ -512,7 +512,7 @@ pub extern "C" fn syscall_rust_handler(
                 | crate::arch::x86_64::syscalls::seccomp::SeccompAction::KillThread => {
                     drop(p);
                     // Terminate the process
-                    crate::tasks::exit_current_thread(128 + 31); // SIGSYS
+                    crate::tasks::exit_signal(31); // SIGSYS
                     return 0; // unreachable
                 }
             }
@@ -725,7 +725,7 @@ pub extern "C" fn syscall_rust_handler(
         19 => sys_readv(arg1 as usize, arg2 as *const [u64; 2], arg3),
         20 => sys_writev(arg1 as usize, arg2 as *const [u64; 2], arg3),
         21 => sys_access(arg1, arg2 as u32),
-        22 => sys_pipe(arg1 as *mut i32, false),
+        22 => sys_pipe(arg1 as *mut i32, false, false),
         24 => sys_sched_yield(),
         25 => sys_mremap(arg1, arg2 as usize, arg3 as usize, arg4, arg5),
         27 => 0, // mincore stub
@@ -879,6 +879,19 @@ pub extern "C" fn syscall_rust_handler(
         200 => sys_tkill(arg1 as i64, arg2 as i32),
         218 => sys_set_tid_address(arg1),
         220 => sys_semtimedop(arg1 as i32, arg2, arg3 as usize, arg4),
+        // POSIX per-process timers. The kernel-side timer is armed against the
+        // tick clock; expiry queues the sigevent signal on the owning process
+        // (see time::expire_posix_timers). 227 (clock_settime) stays ENOSYS.
+        222 => sys_timer_create(arg1 as i32, arg2 as *const u8, arg3 as *mut i32),
+        223 => sys_timer_settime(
+            arg1 as i32,
+            arg2 as i32,
+            arg3 as *const epoll::Itimerspec,
+            arg4 as *mut epoll::Itimerspec,
+        ),
+        224 => sys_timer_gettime(arg1 as i32, arg2 as *mut epoll::Itimerspec),
+        225 => sys_timer_getoverrun(arg1 as i32),
+        226 => sys_timer_delete(arg1 as i32),
         228 => sys_clock_gettime(arg1 as i32, arg2),
         229 => sys_clock_getres(arg1 as i32, arg2),
         230 => sys_clock_nanosleep(arg1 as i32, arg2 as i32, arg3, arg4),
@@ -951,7 +964,11 @@ pub extern "C" fn syscall_rust_handler(
         }
         290 => sys_eventfd(arg1 as u32, arg2 as i32),
         291 => sys_epoll_create1(arg1 as i32),
-        293 => sys_pipe(arg1 as *mut i32, (arg2 & 0x800) != 0),
+        293 => sys_pipe(
+            arg1 as *mut i32,
+            (arg2 & 0x800) != 0,
+            (arg2 & 0o2000000) != 0,
+        ),
         300 => sys_faccessat(arg1 as i32, arg2, arg3 as u32, arg4 as u32),
         264 => fsio::sys_renameat(arg1 as i32, arg2, arg3 as i32, arg4),
         316 => fsio::sys_renameat(arg1 as i32, arg2, arg3 as i32, arg4),
@@ -1000,6 +1017,7 @@ pub extern "C" fn syscall_rust_handler(
             arg5 as usize,
         ),
         500 => sys_beep(arg1, arg2),
+        309 => sys_getcpu(arg1 as *mut u32, arg2 as *mut u32, arg3 as *mut u8),
         _ => {
             ENOSYS
         }
@@ -1134,7 +1152,7 @@ fn handle_sigpipe() -> u64 {
     match handler {
         0 => {
             // SIG_DFL: terminate with signal death
-            exit_group(128 + 13);
+            exit_signal(13);
         }
         1 => {} // SIG_IGN: just EPIPE
         _ => {

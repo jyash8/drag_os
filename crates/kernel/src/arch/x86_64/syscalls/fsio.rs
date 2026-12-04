@@ -241,6 +241,8 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     const O_EXCL: u64 = 0o200;
     const O_TRUNC: u64 = 0o1000;
     const O_DIRECTORY: u64 = 0o200000;
+    const O_CLOEXEC: u64 = 0o2000000;
+    let cloexec = (flags & O_CLOEXEC) != 0;
 
     let clean = path.trim_start_matches('/');
     if clean.is_empty() && path != "/" {
@@ -375,6 +377,9 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
             *slot = Some(arc_vnode);
+            // A reused slot can carry a stale O_CLOEXEC from an earlier fd;
+            // write the caller's flag, don't inherit the old one.
+            p.fd_cloexec[i] = cloexec;
             let pid = p.pid;
             drop(p);
             if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: pid={} '{}' -> fd={}", pid, path, i); }
@@ -382,7 +387,7 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
         }
     }
     p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(false);
+    p.fd_cloexec.push(cloexec);
     let fd = (p.fd_table.len() - 1) as u64;
     drop(p);
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: '{}' -> fd={}", path, fd); }
@@ -446,39 +451,52 @@ pub(super) fn sys_close(fd: usize) -> u64 {
     };
 
     if let Some(v) = vnode_arc {
-        let vnode_kind = { v.lock().vnode.clone() };
-        if matches!(vnode_kind, VNode::Pipe { .. }) {
-            wake_pipe_waiters();
-        }
-        // ponytail: last close of a pty side (dup/fork shares keep count>1):
-        // clear the side so the peer's blocking read sees EOF, not sleep.
-        if Arc::strong_count(&v) == 1 {
-            match &vnode_kind {
-                VNode::PtyMaster(pty) => crate::fs::pty::pty_release(pty, true),
-                VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
-                _ => {}
-            }
-        }
-        if matches!(vnode_kind, VNode::DspAudioDevice | VNode::SndPlaybackDevice) {
-            crate::drivers::audio::vfs_node::dsp_flush();
-        }
-        // ponytail: last close only — fork()/dup() share the OpenFile, and a
-        // spawn child's pre-exec cleanup must not unregister the parent's
-        // evdev stream (Super+T deafness: drops + readers=0). Same guard as
-        // pty above.
-        if Arc::strong_count(&v) == 1
-            && matches!(vnode_kind, crate::fs::vfs::VNode::InputEventDevice { .. } | crate::fs::vfs::VNode::InputMiceDevice { .. })
-        {
-            crate::drivers::keyboard::input_unregister(Arc::as_ptr(&v) as usize);
-        }
-        // mount open-count accounting for umount2 EBUSY
-        {
-            let of = v.lock();
-            crate::fs::mount::record_close(&of.path);
-        }
+        release_open_file(v);
         return 0;
     }
     EBADF
+}
+
+/// Release the resources held by a closed `OpenFile`.
+///
+/// Shared by `close(2)`, `close_range(2)` and the exec-time `O_CLOEXEC`
+/// teardown, so all three run the same pty/pipe/input/dsp side effects.
+///
+/// MUST be called with **no process lock held**: `input_unregister`,
+/// `dsp_flush` and `mount::record_close` take other subsystem locks, and
+/// `process.lock()` is innermost (AGENTS.md §1). Exec collects the Arcs under
+/// the lock and calls this after dropping it.
+pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
+    let vnode_kind = { v.lock().vnode.clone() };
+    if matches!(vnode_kind, VNode::Pipe { .. }) {
+        wake_pipe_waiters();
+    }
+    // ponytail: last close of a pty side (dup/fork shares keep count>1):
+    // clear the side so the peer's blocking read sees EOF, not sleep.
+    if Arc::strong_count(&v) == 1 {
+        match &vnode_kind {
+            VNode::PtyMaster(pty) => crate::fs::pty::pty_release(pty, true),
+            VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
+            _ => {}
+        }
+    }
+    if matches!(vnode_kind, VNode::DspAudioDevice | VNode::SndPlaybackDevice) {
+        crate::drivers::audio::vfs_node::dsp_flush();
+    }
+    // ponytail: last close only — fork()/dup() share the OpenFile, and a
+    // spawn child's pre-exec cleanup must not unregister the parent's
+    // evdev stream (Super+T deafness: drops + readers=0). Same guard as
+    // pty above.
+    if Arc::strong_count(&v) == 1
+        && matches!(vnode_kind, crate::fs::vfs::VNode::InputEventDevice { .. } | crate::fs::vfs::VNode::InputMiceDevice { .. })
+    {
+        crate::drivers::keyboard::input_unregister(Arc::as_ptr(&v) as usize);
+    }
+    // mount open-count accounting for umount2 EBUSY
+    {
+        let of = v.lock();
+        crate::fs::mount::record_close(&of.path);
+    }
 }
 
 /// Close a file descriptor this kernel opened on the client's behalf.
@@ -518,7 +536,7 @@ pub(super) fn sys_lseek(fd: usize, offset: isize, whence: usize) -> u64 {
 /// evdev ioctls for /dev/input/eventN — the subset libevdev/libinput probe
 /// at device init. Bitmaps come from this node's INPUT_CAPS (caps-driven,
 // never dev== branches), so hotplug nodes describe what they actually emit.
-pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool) -> u64 {
+pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool, cloexec: bool) -> u64 {
     if !validate_user_write_range(pipefd as u64, 2 * core::mem::size_of::<i32>()) {
         return EFAULT;
     }
@@ -552,14 +570,16 @@ pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool) -> u64 {
 
         let mut fd0 = None;
         let mut fd1 = None;
-        for (i, slot) in p.fd_table.iter_mut().enumerate() {
-            if slot.is_none() {
+        for i in 0..p.fd_table.len() {
+            if p.fd_table[i].is_none() {
                 if fd0.is_none() {
                     fd0 = Some(i);
-                    *slot = Some(read_arc.clone());
+                    p.fd_table[i] = Some(read_arc.clone());
+                    p.fd_cloexec[i] = cloexec;
                 } else {
                     fd1 = Some(i);
-                    *slot = Some(write_arc.clone());
+                    p.fd_table[i] = Some(write_arc.clone());
+                    p.fd_cloexec[i] = cloexec;
                     break;
                 }
             }
@@ -567,12 +587,12 @@ pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool) -> u64 {
 
         if fd0.is_none() {
             p.fd_table.push(Some(read_arc.clone()));
-            p.fd_cloexec.push(false);
+            p.fd_cloexec.push(cloexec);
             fd0 = Some(p.fd_table.len() - 1);
         }
         if fd1.is_none() {
             p.fd_table.push(Some(write_arc));
-            p.fd_cloexec.push(false);
+            p.fd_cloexec.push(cloexec);
             fd1 = Some(p.fd_table.len() - 1);
         }
         (fd0, fd1)
@@ -1623,28 +1643,7 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> u64 {
         }
     }
     for v in to_close {
-        let vnode_kind = { v.lock().vnode.clone() };
-        if matches!(vnode_kind, VNode::Pipe { .. }) {
-            wake_pipe_waiters();
-        }
-        // ponytail: same last-close pty release as sys_close.
-        if Arc::strong_count(&v) == 1 {
-            match &vnode_kind {
-                VNode::PtyMaster(pty) => crate::fs::pty::pty_release(pty, true),
-                VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
-                _ => {}
-            }
-        }
-        if matches!(vnode_kind, crate::fs::vfs::VNode::DspAudioDevice | crate::fs::vfs::VNode::SndPlaybackDevice) {
-            crate::drivers::audio::vfs_node::dsp_flush();
-        }
-        // ponytail: same per-open stream cleanup as sys_close (last close
-        // only — see sys_close: spawn-child cleanup must not deaf the parent).
-        if Arc::strong_count(&v) == 1
-            && matches!(vnode_kind, crate::fs::vfs::VNode::InputEventDevice { .. } | crate::fs::vfs::VNode::InputMiceDevice { .. })
-        {
-            crate::drivers::keyboard::input_unregister(Arc::as_ptr(&v) as usize);
-        }
+        release_open_file(v);
     }
     0
 }

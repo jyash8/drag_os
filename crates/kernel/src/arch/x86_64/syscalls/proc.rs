@@ -31,6 +31,28 @@ pub(super) fn sys_getppid() -> u64 {
     })
 }
 
+/// `getcpu(2)` — identify the CPU and NUMA node the calling thread is on.
+///
+/// `cpu` and `node` are optional (may be NULL). `cache` is ignored (the kernel
+/// is single-node, so there is no per-thread affinity cache to consult).
+/// Returns 0 on success, EFAULT if a non-NULL pointer is not user-writable.
+pub(super) fn sys_getcpu(cpu: *mut u32, node: *mut u32, _cache: *mut u8) -> u64 {
+    let cpu_id = crate::smp::current_cpu_id();
+    if !cpu.is_null() {
+        if !validate_user_write_range(cpu as u64, 4) {
+            return EFAULT;
+        }
+        unsafe { core::ptr::write_volatile(cpu, cpu_id) };
+    }
+    if !node.is_null() {
+        if !validate_user_write_range(node as u64, 4) {
+            return EFAULT;
+        }
+        unsafe { core::ptr::write_volatile(node, 0) };
+    }
+    0
+}
+
 // `getpgid(2)` lives further down, next to `setpgid`, where the pgid field it
 // reads is documented. The version that used to be here returned `p.pid` — the
 // process's own id, not its group leader's — so every call was wrong except by
@@ -695,6 +717,9 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
         let mut target = None;
         let mut target_pid = 0u64;
         let mut target_code = 0i32;
+        // Signal that killed the child (0 = normal exit). Encoded into the
+        // wait status below, so WIFSIGNALED matches Linux.
+        let mut target_death = 0i32;
         for child_arc in &children {
             let child = child_arc.lock();
             let status = child.status;
@@ -703,6 +728,7 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
                 if status == crate::tasks::ProcessStatus::Zombie {
                     target_pid = child.pid;
                     target_code = child.exit_code;
+                    target_death = child.death_signal;
                     target = Some(child_arc.clone());
                     break;
                 } else if status == crate::tasks::ProcessStatus::Stopped && want_stopped {
@@ -753,7 +779,15 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
                 }
                 if !status_ptr.is_null() {
                     let encoded = match child_status {
-                        crate::tasks::ProcessStatus::Zombie => target_code << 8,
+                        // A signal death is `sig & 0x7f` (no exit-code byte),
+                        // distinct from `exit_group(137)`'s `0x89` (137 << 8).
+                        crate::tasks::ProcessStatus::Zombie => {
+                            if target_death != 0 {
+                                target_death & 0x7f
+                            } else {
+                                target_code << 8
+                            }
+                        }
                         crate::tasks::ProcessStatus::Stopped => {
                             // Stopped: signal << 8 | 0x7f (Linux encoding)
                             (target_code << 8) | 0x7f
@@ -921,6 +955,13 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     if !sibling_ids.is_empty() {
         crate::tasks::purge_threads_from_queues(&sibling_ids);
     }
+    // FDs marked `O_CLOEXEC` do not survive exec (Linux closes them in
+    // `begin_new_exec`). Collect their Arcs under the process lock, then tear
+    // them down after dropping it: `release_open_file` takes pty/input/mount
+    // locks, and `process.lock()` is innermost (AGENTS.md §1). Closing while
+    // held would invert the order the first time an exec'd program with a
+    // cloexec input fd ran.
+    let mut cloexec_fds: Vec<Arc<SpinLock<crate::fs::vfs::OpenFile>>> = Vec::new();
     {
         let mut old_p = t.process.lock();
         old_cr3_to_destroy = old_p.cr3;
@@ -938,12 +979,25 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
             old_p.fd_table.resize(3, None);
             old_p.fd_cloexec.resize(3, false);
         }
+        for fd in 0..old_p.fd_table.len() {
+            if old_p.fd_cloexec.get(fd).copied().unwrap_or(false) {
+                // fd_cloexec is never true on 0/1/2 here: exec preserves
+                // those, and a dup2 onto them clears the flag.
+                if let Some(v) = old_p.fd_table[fd].take() {
+                    cloexec_fds.push(v);
+                }
+                old_p.fd_cloexec[fd] = false;
+            }
+        }
         if old_p.fd_table[0].is_none() { old_p.fd_table[0] = Some(tty_vnode()); }
         if old_p.fd_table[1].is_none() { old_p.fd_table[1] = Some(tty_vnode()); }
         if old_p.fd_table[2].is_none() { old_p.fd_table[2] = Some(tty_vnode()); }
         old_p.sigactions = [SigAction::default(); 32];
         old_p.pending = 0;
         old_p.sigqueue.clear();
+    }
+    for v in cloexec_fds {
+        super::fsio::release_open_file(v);
     }
     t.fs_base = 0;
     t.pending = 0;

@@ -255,7 +255,7 @@ pub(crate) fn apply_pending_signals_sync() {
                 // Drop the process lock before exit_group (it re-locks this
                 // process during teardown; the spinlock is non-reentrant).
                 drop(p);
-                exit_group(128 + fatal);
+                exit_signal(fatal);
             }
             if stop == 0 {
                 return;

@@ -1350,6 +1350,45 @@ if [ -f "$ROOT/initrd/abstract_unix.c" ] && command -v gcc >/dev/null 2>&1; then
   fi
 fi
 
+# getcpu(2) syscall probe (syscall 309).
+if [ -f "$ROOT/initrd/getcpu_probe.c" ] && command -v gcc >/dev/null 2>&1; then
+  if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/getcpu_probe" "$ROOT/initrd/getcpu_probe.c" 2>/dev/null; then
+    chmod +x "$ROOT/initrd/getcpu_probe"
+    cp -p "$ROOT/initrd/getcpu_probe" "$STAGING/usr/bin/getcpu_probe" 2>/dev/null || true
+    cp -p "$ROOT/initrd/getcpu_probe" "$STAGING/getcpu_probe" 2>/dev/null || true
+    echo "[build-fs] getcpu_probe built from source"
+  else
+    echo "[build-fs] WARNING: could not build getcpu_probe" >&2
+  fi
+fi
+
+# POSIX per-process timer probe (syscalls 222-226).
+if [ -f "$ROOT/initrd/timer_probe.c" ] && command -v gcc >/dev/null 2>&1; then
+  if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/timer_probe" "$ROOT/initrd/timer_probe.c" 2>/dev/null; then
+    chmod +x "$ROOT/initrd/timer_probe"
+    cp -p "$ROOT/initrd/timer_probe" "$STAGING/usr/bin/timer_probe" 2>/dev/null || true
+    cp -p "$ROOT/initrd/timer_probe" "$STAGING/timer_probe" 2>/dev/null || true
+    echo "[build-fs] timer_probe built from source"
+  else
+    echo "[build-fs] WARNING: could not build timer_probe" >&2
+  fi
+fi
+
+# Three small probes below share one build/stage shape: compile static,
+# stage at /usr/bin/<name> and /<name>.
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe; do
+  if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
+    if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
+      chmod +x "$ROOT/initrd/$probe"
+      cp -p "$ROOT/initrd/$probe" "$STAGING/usr/bin/$probe" 2>/dev/null || true
+      cp -p "$ROOT/initrd/$probe" "$STAGING/$probe" 2>/dev/null || true
+      echo "[build-fs] $probe built from source"
+    else
+      echo "[build-fs] WARNING: could not build $probe" >&2
+    fi
+  fi
+done
+
 # Atomic modeset + page flip + event guest probe.
 # Verifies TEST_ONLY no-op, real commit applies fb, and flip-complete event
 # drains with matching user_data.
@@ -1953,7 +1992,8 @@ _manifest_sig_new() {
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
-           atomicprobe ctxprobe primeprobe propblobprobe abstract_unix; do
+           atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")

@@ -118,7 +118,7 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
         // terminates the process. Exit with 128+SIGTRAP, mirroring how other
         // fatal user exceptions (GPF, PF) are handled. (Previously INT3 was a
         // DPL=0 gate, so a user INT3 raised #GP → SIGSEGV instead.)
-        crate::tasks::exit_current_thread(128 + 5);
+        crate::tasks::exit_signal(5);
     }
     // Kernel-mode breakpoint is a kernel bug.
     crate::dprintln!("BREAKPOINT in kernel mode:\n{:#?}", stack_frame);
@@ -129,7 +129,7 @@ extern "x86-interrupt" fn divide_by_zero_handler(stack_frame: InterruptStackFram
     if (stack_frame.code_segment & 3) == 3 {
         unsafe { core::arch::asm!("swapgs", options(nomem, nostack)); }
         crate::println!("USER DIVIDE BY ZERO (#DE): rip={:#x}", stack_frame.instruction_pointer);
-        crate::tasks::exit_current_thread(128 + 8);
+        crate::tasks::exit_signal(8);
     }
     panic!("EXCEPTION: DIVIDE BY ZERO\n{:#?}", stack_frame);
 }
@@ -440,7 +440,7 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
         // For non-sh null derefs (e.g., ls), don't spam verbose VMA dump; just exit quietly
         if cr2 == 0x0 {
             crate::println!("[NULL-DEREF] pid={} rip={:#x} -> SIGSEGV", pid, stack_frame.instruction_pointer);
-            crate::tasks::exit_current_thread(139);
+            crate::tasks::exit_signal(11);
         }
         crate::println!(
             "UNRESOLVABLE USER PAGE FAULT: pid={} cr2={:#x}, rip={:#x}, err={:b}, cr3={:#x}, sigmask={:#x}",
@@ -586,7 +586,7 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
         // we already did swapgs at entry, so active=kernel gs, KERNEL=user gs.
         // switch_to_stack_and_iretq sees user CS on its own frame and swapgs's
         // again, restoring the correct state for return to user.
-        crate::tasks::exit_current_thread(139);
+        crate::tasks::exit_signal(11);
     }
 
     // Mirror the fault to debugcon (locked) so SMP-interleaved serial output
@@ -905,7 +905,7 @@ extern "x86-interrupt" fn gpf_handler(
             pid, stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
             stack_frame.stack_pointer, stack_frame.stack_segment, error_code, code_bytes
         );
-        crate::tasks::exit_current_thread(128 + 11);
+        crate::tasks::exit_signal(11);
     }
     // ponytail: never current_thread() here — CPUS[cpu] may already be held
     // (e.g. GPF inside timer_tick_on_core); that re-entry-panics and masks
@@ -951,7 +951,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(
             pid,
             stack_frame.instruction_pointer,
         );
-        crate::tasks::exit_current_thread(128 + 4);
+        crate::tasks::exit_signal(4);
     } else {
         panic!("EXCEPTION: INVALID OPCODE\n{:#?}", stack_frame);
     }

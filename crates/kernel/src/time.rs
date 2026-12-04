@@ -1,5 +1,6 @@
 use core::{arch::naked_asm, sync::atomic::{AtomicI64, AtomicUsize}};
 
+use crate::arch::sync::spinlock::SpinLock;
 use crate::drivers::rtc::DateTime;
 
 // This will increment 1000 times a second
@@ -88,6 +89,229 @@ pub fn pack_timespec(buf: &mut [u8], sec: i64, nsec: i64) {
 pub fn pack_timeval(buf: &mut [u8], sec: i64, usec: i64) {
     buf[0..8].copy_from_slice(&sec.to_ne_bytes());
     buf[8..16].copy_from_slice(&usec.to_ne_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// POSIX per-process timers (`timer_create` .. `timer_delete`, syscalls 222-226)
+// ---------------------------------------------------------------------------
+//
+// One flat registry for the whole machine, keyed by `(owner_pid, id)`. A timer
+// belongs to a process, not a thread: expiry queues the signal on the process
+// (`Process::pending` + `sigqueue`, exactly like `kill(2)`) and wakes every
+// parked thread of that process so the next user-mode boundary delivers it.
+// The registry is scanned from the CPU0 tick handler; timers whose owner has
+// left `PROCESS_TABLE` are pruned on scan, so a dead process cannot leave an
+// armed timer behind firing at nothing.
+
+/// Sentinel in [`PosixTimer::next_tick`] meaning "disarmed". Real tick values
+/// are monotonic and far below `u64::MAX`.
+pub const TIMER_DISARMED: u64 = u64::MAX;
+
+/// `SIGEV_NONE`: expire (and count overruns) without delivering a signal.
+pub const SIGEV_NONE: i32 = 1;
+
+#[derive(Clone, Copy)]
+pub struct PosixTimer {
+    /// Timer id, unique within `owner_pid` (0 on the first create).
+    pub id: i32,
+    pub owner_pid: u64,
+    pub clockid: i32,
+    /// `sigevent.sigev_notify` (SIGEV_SIGNAL = 0, SIGEV_NONE = 1, ...).
+    pub notify: i32,
+    pub signo: i32,
+    /// `sigevent.sigev_value` (`sival_ptr` / `sival_int`), delivered in siginfo.
+    pub value: u64,
+    /// `it_interval` in nanoseconds; 0 = one-shot.
+    pub interval_ns: u64,
+    /// Absolute `TICKS` value at which the timer next expires.
+    pub next_tick: u64,
+    /// Expiries since the last delivery (Linux `timer_getoverrun`).
+    pub overrun: u32,
+}
+
+pub static POSIX_TIMERS: SpinLock<alloc::vec::Vec<PosixTimer>> =
+    SpinLock::named("POSIX_TIMERS", alloc::vec::Vec::new());
+
+fn now_ticks() -> u64 {
+    TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
+}
+
+fn ns_to_ticks_ceil(ns: u64) -> u64 {
+    ns.saturating_add(999_999) / 1_000_000
+}
+
+/// The clock a timer was created against, in the same nanoseconds domain as
+/// `clock_now_ns` (used only for `TIMER_ABSTIME`).
+fn clock_now_ns(clockid: i32) -> u64 {
+    match clockid {
+        0 | 5 => {
+            // CLOCK_REALTIME{,_COARSE}: wall-clock nanoseconds since the epoch.
+            let ns = realtime_nanos();
+            if ns <= 0 { 0 } else { ns as u64 }
+        }
+        // Everything else this kernel accepts (MONOTONIC, MONOTONIC_RAW,
+        // MONOTONIC_COARSE, BOOTTIME) shares the tick clock.
+        _ => monotonic_nanos(now_ticks() as usize) as u64,
+    }
+}
+
+fn remaining_ns(t: &PosixTimer, now: u64) -> u64 {
+    if t.next_tick == TIMER_DISARMED || t.next_tick <= now {
+        0
+    } else {
+        (t.next_tick - now).saturating_mul(1_000_000)
+    }
+}
+
+/// Allocate a timer id for `pid` and install a disarmed timer.
+pub fn posix_timer_create(pid: u64, clockid: i32, notify: i32, signo: i32, value: u64) -> i32 {
+    let mut timers = POSIX_TIMERS.lock();
+    let mut id = 0i32;
+    for t in timers.iter() {
+        if t.owner_pid == pid && t.id >= id {
+            id = t.id.saturating_add(1);
+        }
+    }
+    timers.push(PosixTimer {
+        id,
+        owner_pid: pid,
+        clockid,
+        notify,
+        signo,
+        value,
+        interval_ns: 0,
+        next_tick: TIMER_DISARMED,
+        overrun: 0,
+    });
+    id
+}
+
+/// Arm (or disarm, when `value_ns == 0`) a timer. Returns the previous
+/// `(remaining_ns, interval_ns)`, or `None` when no such timer exists.
+pub fn posix_timer_arm(
+    pid: u64,
+    id: i32,
+    absolute: bool,
+    value_ns: u64,
+    interval_ns: u64,
+) -> Option<(u64, u64)> {
+    let now = now_ticks();
+    let mut timers = POSIX_TIMERS.lock();
+    let t = timers
+        .iter_mut()
+        .find(|t| t.owner_pid == pid && t.id == id)?;
+    let old = (remaining_ns(t, now), t.interval_ns);
+    if value_ns == 0 {
+        t.next_tick = TIMER_DISARMED;
+        t.overrun = 0;
+    } else {
+        let delta_ns = if absolute {
+            // An absolute time in the past expires now, not 2^64 ticks later.
+            value_ns.saturating_sub(clock_now_ns(t.clockid))
+        } else {
+            value_ns
+        };
+        t.next_tick = now.saturating_add(ns_to_ticks_ceil(delta_ns));
+        t.overrun = 0;
+    }
+    t.interval_ns = interval_ns;
+    Some(old)
+}
+
+/// Current `(remaining_ns, interval_ns)` of a timer.
+pub fn posix_timer_get(pid: u64, id: i32) -> Option<(u64, u64)> {
+    let now = now_ticks();
+    let timers = POSIX_TIMERS.lock();
+    timers
+        .iter()
+        .find(|t| t.owner_pid == pid && t.id == id)
+        .map(|t| (remaining_ns(t, now), t.interval_ns))
+}
+
+pub fn posix_timer_getoverrun(pid: u64, id: i32) -> Option<u32> {
+    let timers = POSIX_TIMERS.lock();
+    timers
+        .iter()
+        .find(|t| t.owner_pid == pid && t.id == id)
+        .map(|t| t.overrun)
+}
+
+pub fn posix_timer_delete(pid: u64, id: i32) -> bool {
+    let mut timers = POSIX_TIMERS.lock();
+    match timers.iter().position(|t| t.owner_pid == pid && t.id == id) {
+        Some(pos) => {
+            timers.remove(pos);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Deliver a timer signal to `pid`. Returns false when the process is gone, so
+/// the caller can prune the timer that produced it.
+fn deliver_timer_signal(pid: u64, signo: i32, value: u64) -> bool {
+    let proc = crate::tasks::PROCESS_TABLE.lock().get(&pid).cloned();
+    let proc = match proc {
+        Some(p) => p,
+        None => return false,
+    };
+    {
+        let mut p = proc.lock();
+        if p.status == crate::tasks::ProcessStatus::Zombie {
+            return true;
+        }
+        p.pending |= 1u64 << (signo - 1);
+        p.sigqueue.push_back(crate::tasks::SigInfo {
+            signo,
+            code: crate::tasks::SI_TIMER,
+            pid: 0,
+            value: value as i64,
+        });
+    }
+    // The signal is only delivered at a user-mode boundary, so a thread parked
+    // in nanosleep/read/pause must be made runnable or it would never see it.
+    // Called with every lock released: this takes SCHEDULER then wait-queues.
+    crate::tasks::wake_blocked_for_pid(pid);
+    true
+}
+
+/// Expire every POSIX timer due at tick `now` and queue its signal.
+///
+/// Called once per tick from CPU0 (`timer_rust_handler`), after
+/// `wake_expired_waiters`, with no locks held.
+pub fn expire_posix_timers(now: u64) {
+    let mut due: alloc::vec::Vec<(u64, i32, u64)> = alloc::vec::Vec::new();
+    {
+        let mut timers = POSIX_TIMERS.lock();
+        for t in timers.iter_mut() {
+            if t.next_tick == TIMER_DISARMED || t.next_tick > now {
+                continue;
+            }
+            let mut expiries: u32 = 0;
+            if t.interval_ns == 0 {
+                expiries = 1;
+                t.next_tick = TIMER_DISARMED;
+            } else {
+                let interval = ns_to_ticks_ceil(t.interval_ns).max(1);
+                while t.next_tick != TIMER_DISARMED && t.next_tick <= now {
+                    expiries = expiries.saturating_add(1);
+                    t.next_tick = t.next_tick.saturating_add(interval);
+                }
+            }
+            // expiries - 1 extra firings were coalesced into this delivery.
+            t.overrun = expiries.saturating_sub(1);
+            if t.notify != SIGEV_NONE {
+                due.push((t.owner_pid, t.signo, t.value));
+            }
+        }
+    }
+    for (pid, signo, value) in due {
+        if !deliver_timer_signal(pid, signo, value) {
+            // Owner is gone: drop every timer it owned instead of leaving an
+            // armed timer to fire at nothing forever.
+            POSIX_TIMERS.lock().retain(|t| t.owner_pid != pid);
+        }
+    }
 }
 
 #[unsafe(naked)]
@@ -207,6 +431,8 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
         TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Expire timed futex/epoll waits (parked, never spinning).
         crate::tasks::wake_expired_waiters(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        // POSIX interval timers: expire due timers and queue their signals.
+        crate::time::expire_posix_timers(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
         crate::drivers::audio::pcspeaker::timer_tick();
         // Reap completed virtio-gpu commands and raise their fences.
         crate::drivers::drm::virtgpu::reap_gpu_fences();

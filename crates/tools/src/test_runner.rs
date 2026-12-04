@@ -73,6 +73,50 @@ TestCase {
             timeout_secs: 15,
             gl_only: false,
         },
+        // getcpu(2) syscall probe: syscall 309 returns a valid cpu index and
+        // node 0 on this single-node kernel.
+        TestCase {
+            name: "getcpu_probe",
+            command: "/usr/bin/getcpu_probe; echo GETCPU_RC=$?",
+            expected: &["GETCPU_PASS", "GETCPU_RC=0"],
+            timeout_secs: 15,
+            gl_only: false,
+        },
+        // POSIX per-process timer probe: timer_create/settime/gettime/
+        // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
+        TestCase {
+            name: "timer_probe",
+            command: "/usr/bin/timer_probe; echo TIMER_RC=$?",
+            expected: &["TIMER_PASS", "TIMER_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // O_CLOEXEC honoring: open/pipe2 cloexec fds must not survive exec,
+        // and a reused fd slot must not keep a stale close-on-exec flag.
+        TestCase {
+            name: "cloexec_probe",
+            command: "/usr/bin/cloexec_probe; echo CLOEXEC_RC=$?",
+            expected: &["CLOEXEC_PASS", "CLOEXEC_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // Exec-time close of O_CLOEXEC fds keeps inheritable fds (lock-safe).
+        TestCase {
+            name: "exec_cloexec_probe",
+            command: "/usr/bin/exec_cloexec_probe; echo EXEC_CLOEXEC_RC=$?",
+            expected: &["EXEC_CLOEXEC_PASS", "EXEC_CLOEXEC_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // Wait-status encoding: signal deaths are WIFSIGNALED/WTERMSIG, while
+        // exit_group(137) stays WIFEXITED(137).
+        TestCase {
+            name: "wait_status_probe",
+            command: "/usr/bin/wait_status_probe; echo WAIT_STATUS_RC=$?",
+            expected: &["WAIT_STATUS_PASS", "WAIT_STATUS_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // Atomic modeset + page flip + event drain probe.
         TestCase {
             name: "atomicprobe",
@@ -635,7 +679,6 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         config.headless = true;
         config.memory = "2G".to_string();
         config.smp = 4;
-        
         // Enable GL if required
         if tc.gl_only {
             config.gl = true;

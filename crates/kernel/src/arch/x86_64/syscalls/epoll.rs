@@ -149,14 +149,19 @@ pub fn alloc_fd_for_vnode(vnode: VNode, flags: u64) -> Result<(u64, usize), u64>
         path: alloc::string::String::new(),
     }));
 
+    // O_CLOEXEC (0x80000). `dup2`/`fcntl(F_DUPFD)` can leave a stale flag
+    // on a reused slot, so every allocation writes the flag, not just pushes.
+    let cloexec = (flags & 0x80000) != 0;
+
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
             *slot = Some(arc_vnode);
+            p.fd_cloexec[i] = cloexec;
             return Ok((pid, i));
         }
     }
     p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(false);
+    p.fd_cloexec.push(cloexec);
     let fd = p.fd_table.len() - 1;
     Ok((pid, fd))
 }
@@ -367,9 +372,9 @@ pub fn sys_timerfd_gettime(fd: i32, curr_value: *mut Itimerspec) -> u64 {
 
     0
 }
-pub fn sys_epoll_create1(_flags: i32) -> u64 {
+pub fn sys_epoll_create1(flags: i32) -> u64 {
     let instance = Arc::new(SpinLock::new(EpollInstance { interest: alloc::collections::BTreeMap::new(), last_reported_events: alloc::collections::BTreeMap::new() }));
-    let (_pid, fd) = match alloc_fd_for_vnode(VNode::Epoll(instance), 0) {
+    let (_pid, fd) = match alloc_fd_for_vnode(VNode::Epoll(instance), (flags as u64) & 0x80000) {
         Ok(res) => res,
         Err(e) => return e,
     };

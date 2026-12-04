@@ -66,7 +66,7 @@ pub(super) fn sys_rt_sigreturn() -> ! {
 
     if !validate_user_read_range(sf as u64, core::mem::size_of::<RtSigFrame>()) {
         crate::println!("sys_rt_sigreturn: invalid sigframe pointer {:#x}", sf as u64);
-        crate::tasks::exit_current_thread(128 + 11);
+        crate::tasks::exit_signal(11);
     }
 
     let mc = unsafe { &(*sf).uc.uc_mcontext };
@@ -74,7 +74,7 @@ pub(super) fn sys_rt_sigreturn() -> ! {
 
     if mc.rip == 0 {
         crate::println!("sys_rt_sigreturn: attempted to return to RIP = 0! Exiting thread cleanly.");
-        crate::tasks::exit_current_thread(128 + 11);
+        crate::tasks::exit_signal(11);
     }
 
 

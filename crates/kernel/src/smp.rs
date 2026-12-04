@@ -771,7 +771,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             drop(queue);
                             drop(cpu_slot);
                             crate::tasks::set_current_thread(Some(t));
-                            crate::tasks::exit_group(code);
+                            crate::tasks::exit_signal(code - 128);
                         }
                     }
                 };
@@ -923,7 +923,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             drop(queue);
                             drop(cpu_slot);
                             crate::tasks::set_current_thread(Some(t));
-                            crate::tasks::exit_group(code);
+                            crate::tasks::exit_signal(code - 128);
                         }
                     }
                 }
@@ -986,7 +986,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         drop(queue);
                         drop(cpu_slot);
                         crate::tasks::set_current_thread(Some(t));
-                        crate::tasks::exit_group(code);
+                        crate::tasks::exit_signal(code - 128);
                     }
                 };
 
@@ -1246,7 +1246,7 @@ fn run_thread_on_core(my_id: usize, t: Thread) -> bool {
             // exit_current_thread clears it afterwards.
             cpu_slot.as_mut().unwrap().current = Some(t);
             drop(cpu_slot);
-            crate::tasks::exit_group(code);
+            crate::tasks::exit_signal(code - 128);
         }
     };
     t.fpu_restore();
