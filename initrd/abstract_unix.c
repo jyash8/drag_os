@@ -31,6 +31,11 @@
 #define COLLIDE_FS_PATH "/tmp/collide_test"
 #define EMBED_NAME "ab\0cd"
 #define EMBED_LEN 5  /* bytes after the leading NUL: a b \0 c d */
+/* The client must bind its OWN embedded-NUL abstract name: getpeername() on
+ * the accepted socket reports the client's address, not the listener's, and
+ * binding the listener's name again is (correctly) EADDRINUSE. */
+#define EMBED_CLIENT_NAME "wx\0yz"
+#define EMBED_CLIENT_LEN 5
 
 static int fail(const char *reason) {
     printf("ABSTRACT_UNIX_FAIL:%s\n", reason);
@@ -300,9 +305,19 @@ int main(void) {
 
     int emb_cli = socket(AF_UNIX, SOCK_STREAM, 0);
     if (emb_cli < 0) return fail("embed client socket");
-    /* The client does NOT bind EMBED_NAME: that name is already bound by the
-     * server, and a duplicate abstract bind must return EADDRINUSE. The
-     * client only connects to the abstract listener. */
+    /* Bind a DIFFERENT embedded-NUL name. Binding EMBED_NAME would collide
+     * with the listener (EADDRINUSE, covered by case 8); binding our own
+     * name gives getpeername(emb_acc) a well-defined peer to round-trip. */
+    struct sockaddr_un embcaddr;
+    memset(&embcaddr, 0, sizeof(embcaddr));
+    embcaddr.sun_family = AF_UNIX;
+    embcaddr.sun_path[0] = '\0';
+    memcpy(embcaddr.sun_path + 1, EMBED_CLIENT_NAME, EMBED_CLIENT_LEN);
+    socklen_t embclen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + EMBED_CLIENT_LEN);
+    if (bind(emb_cli, (struct sockaddr *)&embcaddr, embclen) < 0) {
+        printf("ABSTRACT_UNIX_FAIL:embed_client_bind errno=%d\n", errno);
+        return 1;
+    }
     if (connect(emb_cli, (struct sockaddr *)&embaddr, embslen) < 0) {
         printf("ABSTRACT_UNIX_FAIL:embed_connect errno=%d\n", errno);
         return 1;
@@ -320,7 +335,7 @@ int main(void) {
         printf("ABSTRACT_UNIX_FAIL:embed_getpeername errno=%d\n", errno);
         return 1;
     }
-    if (check_abstract(&embp, embplen, EMBED_NAME, EMBED_LEN, "embed_getpeername") != 0) return 1;
+    if (check_abstract(&embp, embplen, EMBED_CLIENT_NAME, EMBED_CLIENT_LEN, "embed_getpeername") != 0) return 1;
 
     struct sockaddr_un embg;
     socklen_t embglen = sizeof(embg);
