@@ -16,8 +16,8 @@ use shared::memory::address::{PhysAddr, VirtAddr};
 use crate::{
     arch::x86_64::{
         abi::{
-            RT_SIGFRAME_SIZE, RtSigFrame, SIGCHLD, SIGCONT, SIGIO, SIGKILL, SIGSTOP, SIGTSTP,
-            SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SigAction,
+            RT_SIGFRAME_SIZE, RtSigFrame, SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIG_DFL, SIG_IGN,
+            SIGIO, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SigAction,
         },
         cpu::{KERNEL_CR3, read_cr3, write_cr3},
         gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
@@ -904,9 +904,38 @@ pub fn exit_signal(sig: i32) -> ! {
 /// pattern, factored out so the direct-parent case and the
 /// adopted-already-zombie-orphan case below stay byte-identical.
 ///
-/// Task 4 note: SIGCHLD auto-reap (parent disposition SIG_IGN or handler
-/// with SA_NOCLDWAIT) must gate the send for adopted zombies — condition
-/// it here, at this single send site, rather than at each call site.
+/// Task 4: SIGCHLD auto-reap disposition of `parent`, read from its
+/// SIGCHLD entry (`sigactions[16]`, SIGCHLD=17). `SIG_IGN` → dead
+/// children are fully reaped at death and no SIGCHLD is queued; a
+/// custom handler installed with `SA_NOCLDWAIT` → fully reaped but
+/// SIGCHLD is still queued; otherwise the child lingers as a zombie
+/// until `wait4`. Callers read this under the parent lock, in the
+/// same hold that removes (site a) or refuses to push (site b) the
+/// child, so the disposition and the removal cannot race a concurrent
+/// `sigaction` change on the parent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoReap {
+    No,
+    Ignore,
+    NoCldWait,
+}
+
+fn parent_auto_reaps(parent: &Process) -> AutoReap {
+    let action = &parent.sigactions[16];
+    if action.sa_handler == SIG_IGN {
+        AutoReap::Ignore
+    } else if action.sa_handler != SIG_DFL && action.sa_flags & SA_NOCLDWAIT != 0 {
+        AutoReap::NoCldWait
+    } else {
+        AutoReap::No
+    }
+}
+
+/// Pure SIGCHLD send: pending bit + queued `SigInfo`, lock dropped,
+/// then wake pipe waiters. Auto-reap gating (Task 4) lives at the two
+/// call sites in `exit_thread_internal`, which consult
+/// `parent_auto_reaps` against the (post-reparenting) parent/adopter
+/// and remove the child before deciding whether this send runs.
 fn notify_child_exit(parent: &Arc<SpinLock<Process>>, child_pid: u64) {
     {
         let mut pp = parent.lock();
@@ -1215,9 +1244,11 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         }
 
         // Reparent each drained orphan to its adopter (spec §2). If an
-        // orphan is already a zombie, the adopter gets the standard
-        // SIGCHLD via notify_child_exit — Task 4 gates that send on the
-        // adopter's SIGCHLD disposition inside the helper.
+        // orphan is already a zombie, the adopter's SIGCHLD disposition
+        // (Task 4, `parent_auto_reaps`) decides its fate in the push hold
+        // below: auto-reap → never pushed, removed from PROCESS_TABLE,
+        // SIGCHLD queued only for SA_NOCLDWAIT; otherwise the standard
+        // notify_child_exit send.
         //
         // The adopter can die between resolve_adopter and the push (the
         // fallback scan widens the window): pushing onto a zombie after
@@ -1244,13 +1275,28 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     let zombie = op.status == ProcessStatus::Zombie;
                     (adopter_pid, orphan_pid, zombie)
                 };
-                let pushed = {
+                // Liveness + auto-reap disposition + push in ONE adopter
+                // lock hold: the disposition read and the push/removal
+                // are coherent (no sigaction change can slip between
+                // them). An already-zombie orphan the adopter auto-reaps
+                // is never pushed; it is removed from PROCESS_TABLE
+                // below, after this lock is dropped (sys_wait4's order:
+                // children entry first, table entry second, never both
+                // locks held).
+                let (pushed, adopt_reap) = {
                     let mut ap = adopter.lock();
                     if ap.status != ProcessStatus::Zombie {
-                        ap.children.push(orphan.clone());
-                        true
+                        let reap = if orphan_zombie {
+                            parent_auto_reaps(&ap)
+                        } else {
+                            AutoReap::No
+                        };
+                        if reap == AutoReap::No {
+                            ap.children.push(orphan.clone());
+                        }
+                        (true, reap)
                     } else {
-                        false
+                        (false, AutoReap::No)
                     }
                 };
                 if !pushed {
@@ -1261,12 +1307,20 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     continue;
                 }
                 if orphan_zombie {
-                    notify_child_exit(&adopter, orphan_pid);
+                    if adopt_reap != AutoReap::No {
+                        PROCESS_TABLE.lock().remove(&orphan_pid);
+                        if adopt_reap == AutoReap::NoCldWait {
+                            notify_child_exit(&adopter, orphan_pid);
+                        }
+                    } else {
+                        notify_child_exit(&adopter, orphan_pid);
+                    }
                     // Lost-wakeup compensation: the orphan's own exit
                     // already ran its CHILD_WAIT_QUEUE wake against its
                     // *old* ppid, so an adopter parked in wait4 would
-                    // never be woken for this adopted zombie. Sweep its
-                    // wait queues by pid (no process lock held here —
+                    // never be woken for this adopted zombie (or, when
+                    // auto-reaped, to rescan and return ECHILD). Sweep
+                    // its wait queues by pid (no process lock held here —
                     // wake_parked_for_pid takes SCHEDULER -> wait-queues
                     // with try_lock, AGENTS.md §1).
                     wake_parked_for_pid(adopter_pid);
@@ -1301,11 +1355,40 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             None
         };
 
-    // Signal parent (pending bit + queue) — no SCHEDULER held. Identical
-    // to the pre-refactor block: notify_child_exit drops the parent lock
-    // before waking pipe waiters.
+    // Parent notification, gated on the parent's SIGCHLD disposition
+    // (Task 4, spec §3): the disposition read and the removal from the
+    // parent's `children` happen in ONE parent-lock hold, mirroring
+    // sys_wait4's zombie cleanup (proc.rs Phase C) — Arc-identity
+    // position search, entry removed under the parent lock, then
+    // PROCESS_TABLE entry removed after the parent lock is dropped
+    // (nesting the table lock inside the parent lock would reverse
+    // sys_getpgid's PROCESS_TABLE -> process order). Fully reaped ⇒
+    // absent from PROCESS_TABLE ⇒ kill(pid, 0) ESRCH and /proc/<pid>
+    // gone (procfs enumerates the table). No SCHEDULER held anywhere
+    // here; notify_child_exit drops the parent lock before waking
+    // pipe waiters.
     if let Some(ref p) = parent_arc {
-        notify_child_exit(p, child_pid);
+        let reap = {
+            let mut pp = p.lock();
+            let disposition = parent_auto_reaps(&pp);
+            if disposition != AutoReap::No
+                && let Some(pos) =
+                    pp.children.iter().position(|c| Arc::ptr_eq(c, &old_thread.process))
+            {
+                pp.children.remove(pos);
+            }
+            disposition
+        };
+        match reap {
+            AutoReap::No => notify_child_exit(p, child_pid),
+            AutoReap::Ignore => {
+                PROCESS_TABLE.lock().remove(&child_pid);
+            }
+            AutoReap::NoCldWait => {
+                PROCESS_TABLE.lock().remove(&child_pid);
+                notify_child_exit(p, child_pid);
+            }
+        }
     }
 
     // ── DRM display restoration on last-thread exit ──────────────────────────

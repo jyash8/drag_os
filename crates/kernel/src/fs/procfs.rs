@@ -333,6 +333,12 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         // /proc/<pid>/ns/* — look the process up in the global table.
         pid_str if pid_str.parse::<u64>().is_ok() => {
             let pid: u64 = pid_str.parse().unwrap();
+            // A reaped pid (wait4 or SIG_IGN/SA_NOCLDWAIT auto-reap) is
+            // gone from PROCESS_TABLE, so /proc/<pid> must not resolve —
+            // previously any numeric name returned an empty Dir.
+            if !PROCESS_TABLE.lock().contains_key(&pid) {
+                return None;
+            }
             if parts.len() == 1 {
                 Some(ProcFile { node: ProcNode::Dir(vec![]) })
             } else if parts[1] == "stat" {
