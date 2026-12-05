@@ -347,6 +347,9 @@ pub struct Process {
     pub no_new_privs: bool,
     /// `PR_SET_PDEATHSIG` — signal sent when the parent dies.
     pub pdeath_sig: i32,
+    /// `PR_SET_CHILD_SUBREAPER` — orphaned descendants are reparented here
+    /// instead of to PID 1. Set via prctl(36); children do not inherit it.
+    pub is_child_subreaper: bool,
     /// Installed seccomp filters (empty = no filtering).
     pub seccomp: Vec<alloc::sync::Arc<crate::arch::x86_64::syscalls::seccomp::SeccompFilter>>,
     pub exe_path: String,
@@ -447,6 +450,7 @@ impl Process {
             namespaces: crate::fs::ns::NamespaceSet::new_root(),
             no_new_privs: false,
             pdeath_sig: 0,
+            is_child_subreaper: false,
             seccomp: Vec::new(),
             exe_path: String::new(),
             threads_count: 1,
@@ -513,6 +517,8 @@ impl Process {
             namespaces: crate::fs::ns::NamespaceSet::fork_from(&self.namespaces),
             no_new_privs: self.no_new_privs,
             pdeath_sig: self.pdeath_sig,
+            // Children do not inherit the subreaper flag (Linux semantics).
+            is_child_subreaper: false,
             seccomp: Vec::new(),
             exe_path: self.exe_path.clone(),
             threads_count: 1,
@@ -526,6 +532,15 @@ impl Process {
             ptrace_flags: 0,
         }
     }
+}
+
+/// True iff `p` is PID 1 in its own PID namespace.
+///
+/// Callers must hold `p`'s lock or a snapshot. This takes no locks itself
+/// beyond `to_local`'s internal `members` lock, which is a leaf lock: no
+/// caller may hold `members` when calling this.
+pub fn is_init_process(p: &Process) -> bool {
+    p.namespaces.pidns.to_local(p.pid) == Some(1)
 }
 
 impl Drop for Process {

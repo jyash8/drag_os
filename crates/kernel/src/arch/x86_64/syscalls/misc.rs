@@ -281,6 +281,8 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
     const PR_GET_SECCOMP: i32 = 21;
     const PR_SET_NO_NEW_PRIVS: i32 = 38;
     const PR_GET_NO_NEW_PRIVS: i32 = 39;
+    const PR_SET_CHILD_SUBREAPER: i32 = 36;
+    const PR_GET_CHILD_SUBREAPER: i32 = 37;
     const PR_SET_PDEATHSIG: i32 = 1;
     const PR_CAPBSET_READ: i32 = 23;
     const PR_CAPBSET_DROP: i32 = 24;
@@ -360,6 +362,32 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
             let v = if p.no_new_privs { 1 } else { 0 };
             drop(p);
             return v as u64;
+        }
+        PR_SET_CHILD_SUBREAPER => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let mut p = thread.process.lock();
+            p.is_child_subreaper = arg2 != 0;
+            drop(p);
+            return 0;
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            if !validate_user_write_range(arg2, 4) {
+                return super::EFAULT;
+            }
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let p = thread.process.lock();
+            let v: i32 = if p.is_child_subreaper { 1 } else { 0 };
+            drop(p);
+            unsafe {
+                *(arg2 as *mut i32) = v;
+            }
+            return 0;
         }
         PR_SET_PDEATHSIG => {
             let thread = match crate::tasks::current_thread() {
