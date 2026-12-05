@@ -800,8 +800,11 @@ fi
 cat << 'EOF' > "$STAGING"/etc/draginit/05-dbus.toml
 [daemon]
 name = "dbus-daemon"
-path = "/usr/bin/dbus-daemon"
-args = ["--config-file=/usr/share/dbus-1/session.conf", "--address=unix:path=/run/user/1000/bus", "--nosyslog", "--nopidfile"]
+path = "/bin/sh"
+# stderr -> /dev/ttyS0: D-Bus-activated children (WebKitNetworkProcess,
+# WebKitWebProcess) inherit dbus-daemon's stderr, and draginit does not
+# redirect daemon stdio. Without this their crash/assert output is lost.
+args = ["-c", "exec /usr/bin/dbus-daemon --config-file=/usr/share/dbus-1/session.conf --address=unix:path=/run/user/1000/bus --nosyslog --nopidfile >/dev/ttyS0 2>&1"]
 uid = 1000
 gid = 1000
 delay_ms = 0
