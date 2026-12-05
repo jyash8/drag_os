@@ -254,3 +254,14 @@ tick off only when implemented and verified.
   run an unprivileged sandbox end-to-end (`--unshare-all`, pivot_root,
   /proc in new pidns, seccomp trap), fix gaps found (see the audit
   table in the sub-project 1 spec).
+- [ ] **6. Verus remediation** — audit 2026-12-05 (`/tmp/opencode/verus_audit.md`):
+  all 9 modules verify (105 proofs, 0 errors, no axioms) but are unlinked
+  hand-copies (C1: nothing pins proofs to kernel constants); C2 mounts
+  vacuous, C3 sockets peer-cred lemma assumes its conclusion and kernel
+  client `Connected` has `peer_cred=None` (`net.rs:1233`) contradicting
+  §11, C4 signals unfolds definitions, C5 paging `pte_write` diverges
+  from `page.rs`, C6 cred_mapping stub, C7 sysv_ipc divergent cases;
+  I1 seccomp BPF `evaluate()` unmodelled, I2 mount_tree predicate too
+  weak, I3 epoll pipe/depth divergences, M1 AGENTS §13 stale counts.
+  Integrated into the pid1/reaping plan as Task 7
+  (`docs/superpowers/plans/2026-12-05-pid1-reaping.md`).

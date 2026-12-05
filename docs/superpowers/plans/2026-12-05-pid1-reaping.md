@@ -18,6 +18,7 @@
 - Exact ABI values: `PR_SET_CHILD_SUBREAPER = 36`, `PR_GET_CHILD_SUBREAPER = 37`, `SA_NOCLDWAIT = 0x00000002`, SIGCHLD = 17, SIGCONT = 18, SIGKILL = 9, SIGSTOP = 19.
 - Build/test commands only via the tools crate: `cargo run -p tools -- build`, `cargo run -p tools -- test <name>`. Logs under `/tmp/opencode/`.
 - Follow-up sub-projects (draginit rework, seccomp hardening, cgroups, bubblewrap acceptance) are tracked in `docs/TODO.md` — do not implement them here.
+- Verus (audit 2026-12-05, `/tmp/opencode/verus_audit.md`): all 9 modules verify (105 proofs, 0 errors, no axioms) but are **unlinked hand-copied models** — no file is compiled/pinned against kernel constants (finding C1), and several lemmas are vacuous or assume their conclusions (C2–C7). Do not add new disconnected proofs; Verus work in this plan is Task 6 Step 2 (scoped) + Task 7 (remediation).
 
 ## Review Focus
 
@@ -178,16 +179,40 @@ git commit -m "kernel: namespace-init signal protection (send + delivery)"
 ### Task 6: Regression, Verus, boot smoke
 
 **Files:**
-- Modify: `crates/kernel/src/verus/signals.rs` (only if the predicate fits the existing model)
+- Modify: `crates/kernel/src/verus/signals.rs` (only if the predicate fits the existing model, per Step 2's bar)
+- Modify: `AGENTS.md` §13 (module/proof counts — audit finding M1)
 - Modify: `docs/TODO.md` (tick sub-project 1's completion note; follow-ups 2–5 remain)
 
 - [ ] **Step 1: Regression tests** — run each and record PASS:
   `cargo run -p tools -- test job_control`, `… job_control_stop`, `… epoll_basic`, `… nginx_server` (logs to `/tmp/opencode/test_reg_*.log`). Any FAIL → stop, fix in the owning task's commit series, rerun.
-- [ ] **Step 2: Verus** — `/home/jyash8/.cargo/bin/verus crates/kernel/src/verus/signals.rs --verify-root`; expected 0 errors. If the init predicate was modelled, add proofs: "SIGKILL to handlerless init never yields `Delivery::Die`", "SIGCONT/SIGCHLD to init are never dropped".
+- [ ] **Step 2: Verus (scoped by audit)** — run **all nine** modules: for each `crates/kernel/src/verus/*.rs`, `/home/jyash8/.cargo/bin/verus <file> --verify-root`; expected 0 errors everywhere (105 proofs at audit time). Update AGENTS.md §13 to the actual module/proof counts from this run (M1). Add init-predicate proofs to `signals.rs` ("SIGKILL/SIGSTOP to handlerless init never yields `Delivery::Die`", "SIGCONT/SIGCHLD to init are never dropped") **only if** they are non-tautological — i.e. they relate handler-presence/signal-kind inputs to the delivery outcome rather than unfolding the model's own definition (audit C4) — and every constant used (9/17/18/19) is cross-checked against `crates/kernel/src/arch/x86_64/abi.rs` with the check recorded in the commit message. If that bar can't be met, skip the new proofs, record the ruling in the SDD ledger, and let Task 7 own it.
 - [ ] **Step 3: Boot smoke** — `DRAGOS_FULLSCREEN=1 cargo run -p tools -- run --mem 8G` briefly: mywima and Epiphany start; no new `TLB shootdown … timeout` lines in `uefi_debug.log`; orphans adopted by draginit show in its log as reaped unknown pids rather than accumulating. Shut the VM down cleanly.
 - [ ] **Step 4: Update TODO + commit**
 
 ```bash
-git add docs/TODO.md crates/kernel/src/verus/signals.rs
+git add docs/TODO.md crates/kernel/src/verus/signals.rs AGENTS.md
 git commit -m "docs: mark PID1/reaping sub-project complete; regression + verus green"
 ```
+
+---
+
+### Task 7: Verus remediation (from 2026-12-05 audit)
+
+**Files:**
+- Create: `scripts/verify-verus-pins.sh`
+- Modify: `crates/kernel/src/verus/mounts.rs`, `mount_tree.rs`, `sockets.rs`, `signals.rs`, `paging.rs`, `cred_mapping.rs`, `sysv_ipc.rs`, `epoll.rs` (per-step below; `seccomp.rs` only for header fix M4)
+- Modify: `AGENTS.md` §11/§13 (only where steps say docs are wrong)
+- Test: `/home/jyash8/.cargo/bin/verus crates/kernel/src/verus/<module>.rs --verify-root` per module; `scripts/verify-verus-pins.sh`
+
+**Interfaces:**
+- Consumes: audit findings C1–C7, I1–I4, M1–M4 (`/tmp/opencode/verus_audit.md`; durable one-line summary in `docs/TODO.md` item 6).
+- Produces: proofs that either (a) are pinned to kernel constants by the script, or (b) are deleted/downgraded with docs corrected — no module may claim an invariant it does not state.
+
+- [ ] **Step 1 (C1 linkage):** Add `scripts/verify-verus-pins.sh` in the pattern of `scripts/verify-drm-pins.sh`: extract the kernel-side constants (signal numbers + SA_* flags from `arch/x86_64/abi.rs`; seccomp `RET_*` from `syscalls/seccomp.rs`; paging masks from `memory/page.rs`) and diff them against the values hand-copied in the verus modules. Run it; expected exit 0 after fixing any drift found (record drift fixes in the commit message).
+- [ ] **Step 2 (C2/I2 mounts):** In `mounts.rs`, replace the vacuous lemmas (`requires == ensures`, `ensures true`) with a machine-readable longest-match/last-on-tie relation over an abstract mount list, or delete them and downgrade AGENTS.md §12's claims to match. In `mount_tree.rs`, either strengthen `valid_hierarchy` (parent exists, parent depth < child depth, single root) so the header's acyclicity/rootedness claims hold, or correct the header (M4). Verify both modules.
+- [ ] **Step 3 (C3/I4 sockets):** Adjudicate the contradiction at `net.rs:1233` (client `Connected` with `peer_cred = None`) against AGENTS.md §11: if the kernel is wrong, fix the kernel (client end gets the listener's cred at connect time — check `sys_connect` AF_UNIX path) with a regression test; if §11 overclaims, correct §11. Either way remove the assumes-conclusion lemma shape (`true, true` hypotheses): state the transition/peer-cred relation over `SockKind` + `peer_cred` presence that the kernel actually enforces, including payloads where the invariant needs them (backlog bound, pending-cred capture). Fix the nonexistent `verify_*` citations in §11 (implement the debug checkers or delete the claims). Verify module + run `unix2conn_probe` regression if kernel code changed.
+- [ ] **Step 4 (C4/M2/M3 signals):** De-duplicate `masked_signal_not_in_ready` vs `ready_excludes_masked`; fix or remove the three failing `by (compute)` annotations (signals.rs:96,143,183); model `can_deliver`'s CS check (and ptr/alignment guard, or explicitly scope it out in the module header with the reason). If Task 6 deferred the init-predicate proofs, add them here under the same bar as Task 6 Step 2. Verify module (0 errors, no new warnings).
+- [ ] **Step 5 (C5 paging):** Adjudicate `pte_write`: compare the model against `page.rs` `set_address`/`set_flags` (~L72-79). If preserving reserved bits 52-62 from the old PTE is a kernel bug (stale reserved bits on rewrite), fix the kernel masking and add/extend a regression; if the model is wrong, fix the model. Remove or rename `theorem_paging_and_ownership_safe` (M4) to state only what it proves. Verify module.
+- [ ] **Step 6 (C6/C7/I3 leftovers):** `cred_mapping.rs`: rewrite Thm 3–4 against the actual single-extent `write_map` semantics in `fs/procfs.rs` or delete the stub proofs. `sysv_ipc.rs`: align `shmget` EINVAL cases and `semop`/`msgsnd` nowait semantics with `ipc/sysv.rs`, or delete the divergent lemmas. `epoll.rs`: align depth-limit and pipe models with `epoll.rs:523-542,600-625` or scope-limit the module header. Verify each touched module.
+- [ ] **Step 7 (M1/M4 docs):** Rewrite AGENTS.md §13 from the actual tree (9 modules, per-module proof counts from the final verus run, pin-script command, and an honest "models are unlinked except for pinned constants" statement until/unless linkage deepens). Fix `seccomp.rs` header citation (`mod.rs:501-518` → current dispatch lines).
+- [ ] **Step 8: Full verification + commit(s)** — verus on all nine modules (0 errors), `scripts/verify-verus-pins.sh` exit 0, `cargo run -p tools -- test epoll_basic` if any kernel code changed in Steps 3/5. Commit per module area (e.g. `verus: pin constants, de-vacuum mounts, ...`) — message must list any kernel fixes separately from proof fixes.
