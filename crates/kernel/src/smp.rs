@@ -1328,6 +1328,8 @@ pub fn flush_tlb_page(addr: u64) {
         spins += 1;
         if spins > 50_000 {
             TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            crate::dprintln!("[SMP] TLB shootdown page {:#x}: timeout acks={}/{}",
+                             addr, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), num_cpus - 1);
             break;
         }
     }
@@ -1381,6 +1383,8 @@ pub fn flush_tlb_all_cores() {
             TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             crate::tprintln!("[SMP] TLB shootdown all-cores: timeout waiting for {} acks",
                              num_cpus - 1);
+            crate::dprintln!("[SMP] TLB shootdown all-cores: timeout acks={}/{}",
+                             TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), num_cpus - 1);
             break;
         }
     }

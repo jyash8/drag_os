@@ -277,9 +277,15 @@ pub fn fork_address_space_with_vmas(
             }
         }
     }
-    // drop stale writable TLB entries for the parent's COW-marked pages
+    // Drop stale writable TLB entries for the parent's COW-marked pages.
+    // The cross-core shootdown is deliberately NOT issued here: the fork/clone
+    // callers hold FRAME_ALLOCATOR + process.lock across this copy, and a
+    // target core spinning on either lock has IF=0 (SpinLock cli), so it
+    // could never take the TLB IPI — the initiator would burn its full spin
+    // timeout on every fork. Callers flush right after dropping those locks
+    // (still before returning to user, so no stale writable entry survives
+    // into userspace).
     unsafe { write_cr3(parent_pml4) };
-    crate::smp::flush_tlb_all_cores();
     Ok(child_pml4)
 }
 

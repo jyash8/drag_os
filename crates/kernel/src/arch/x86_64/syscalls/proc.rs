@@ -455,6 +455,12 @@ pub(super) fn sys_clone(
             }
         };
 
+        // Flush stale writable TLB entries on other cores now that the
+        // FRAME_ALLOCATOR/process locks are dropped — a core spinning on
+        // either lock has IF=0 and could never take the shootdown IPI
+        // (see memory/space.rs fork_address_space_with_vmas).
+        crate::smp::flush_tlb_all_cores();
+
         let child_process_obj = {
             let p = parent.process.lock();
             let mut child = p.fork_from(new_pid, child_cr3);
@@ -618,6 +624,12 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
             Err(_) => return EAGAIN,
         }
     };
+
+    // Flush stale writable TLB entries on other cores now that the
+    // FRAME_ALLOCATOR/process locks are dropped — a core spinning on
+    // either lock has IF=0 and could never take the shootdown IPI
+    // (see memory/space.rs fork_address_space_with_vmas).
+    crate::smp::flush_tlb_all_cores();
 
     let new_tid = next_tid();
     let new_pid = crate::tasks::next_pid();
