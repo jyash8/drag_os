@@ -9,11 +9,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -21,6 +23,13 @@ static int failures;
 static int fail(const char *what)
 {
     printf("UNIX2CONN_FAIL:%s errno=%d (%s)\n", what, errno, strerror(errno));
+    failures++;
+    return -1;
+}
+
+static int peercred_fail(const char *what)
+{
+    printf("PEERCRED_FAIL:%s errno=%d (%s)\n", what, errno, strerror(errno));
     failures++;
     return -1;
 }
@@ -188,10 +197,162 @@ static int run_phase(int edge, const char *name)
     return 0;
 }
 
+// Forked-server SO_PEERCRED case (AGENTS.md §11): the client end must
+// report the listener/binder's credentials (parent pid), and the accepted
+// end must report the connector's credentials (child pid). uid/gid are the
+// same for both processes in the guest, so pid is the discriminating field.
+static int run_peercred_case(void)
+{
+    pid_t parent_pid = getpid();
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/u2c-peer-%d.sock", (int)parent_pid);
+    unlink(path);
+
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener < 0)
+        return peercred_fail("peercred-listener-socket");
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+    if (bind(listener, (struct sockaddr *)&un, sizeof(un)) < 0) {
+        peercred_fail("peercred-bind");
+        close(listener);
+        unlink(path);
+        return -1;
+    }
+    if (listen(listener, 5) < 0) {
+        peercred_fail("peercred-listen");
+        close(listener);
+        unlink(path);
+        return -1;
+    }
+
+    fflush(stdout);
+    pid_t child_pid = fork();
+    if (child_pid < 0) {
+        peercred_fail("peercred-fork");
+        close(listener);
+        unlink(path);
+        return -1;
+    }
+
+    if (child_pid == 0) {
+        pid_t self_pid = getpid();
+        close(listener);
+        int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (c < 0) {
+            printf("PEERCRED_CLIENT_FAIL:socket errno=%d (%s)\n",
+                   errno, strerror(errno));
+            fflush(stdout);
+            _exit(1);
+        }
+        if (connect(c, (struct sockaddr *)&un, sizeof(un)) < 0) {
+            printf("PEERCRED_CLIENT_FAIL:connect errno=%d (%s)\n",
+                   errno, strerror(errno));
+            fflush(stdout);
+            _exit(1);
+        }
+        struct ucred cred;
+        socklen_t cred_len = sizeof(cred);
+        memset(&cred, 0, sizeof(cred));
+        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
+            printf("PEERCRED_CLIENT_FAIL:getsockopt errno=%d (%s)\n",
+                   errno, strerror(errno));
+            fflush(stdout);
+            _exit(1);
+        }
+        if (cred.pid != parent_pid || cred.pid == self_pid ||
+            cred.uid != uid || cred.gid != gid) {
+            printf("PEERCRED_CLIENT_FAIL:cred pid=%d uid=%u gid=%u "
+                   "expected_parent=%d child=%d uid=%u gid=%u\n",
+                   (int)cred.pid, (unsigned int)cred.uid,
+                   (unsigned int)cred.gid, (int)parent_pid, (int)self_pid,
+                   (unsigned int)uid, (unsigned int)gid);
+            fflush(stdout);
+            _exit(1);
+        }
+        printf("PEERCRED_CLIENT_OK pid=%d\n", (int)cred.pid);
+        fflush(stdout);
+        _exit(0);
+    }
+
+    // Parent: bounded wait for the child's connection before accept4, so a
+    // dead child cannot leave us blocked in accept forever.
+    int conn = -1;
+    int ok = 1;
+    struct pollfd pfd = { .fd = listener, .events = POLLIN };
+    int pr;
+    do {
+        pr = poll(&pfd, 1, 5000);
+    } while (pr < 0 && errno == EINTR);
+    if (pr <= 0) {
+        printf("PEERCRED_FAIL:accept-poll poll=%d errno=%d (%s)\n",
+               pr, errno, strerror(errno));
+        failures++;
+        ok = 0;
+        kill(child_pid, SIGKILL);
+    } else {
+        conn = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        if (conn < 0) {
+            peercred_fail("peercred-accept");
+            ok = 0;
+        } else {
+            struct ucred cred;
+            socklen_t cred_len = sizeof(cred);
+            memset(&cred, 0, sizeof(cred));
+            if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &cred,
+                           &cred_len) < 0) {
+                peercred_fail("peercred-server-getsockopt");
+                ok = 0;
+            } else if (cred.pid != child_pid || cred.uid != uid ||
+                       cred.gid != gid) {
+                printf("PEERCRED_FAIL:server-cred pid=%d uid=%u gid=%u "
+                       "expected_child=%d uid=%u gid=%u\n",
+                       (int)cred.pid, (unsigned int)cred.uid,
+                       (unsigned int)cred.gid, (int)child_pid,
+                       (unsigned int)uid, (unsigned int)gid);
+                failures++;
+                ok = 0;
+            } else {
+                printf("PEERCRED_SERVER_OK pid=%d\n", (int)cred.pid);
+                fflush(stdout);
+            }
+        }
+    }
+
+    // The child exits independently of accept (connect + getsockopt +
+    // _exit), or was SIGKILLed on the poll-timeout path above.
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child_pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        printf("PEERCRED_FAIL:waitpid errno=%d (%s)\n",
+               errno, strerror(errno));
+        failures++;
+        ok = 0;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("PEERCRED_FAIL:child-exit status=%d\n", status);
+        failures++;
+        ok = 0;
+    }
+
+    if (conn >= 0)
+        close(conn);
+    close(listener);
+    unlink(path);
+    return ok ? 0 : -1;
+}
+
 int main(void)
 {
     run_phase(0, "level");
     run_phase(1, "edge");
+    run_peercred_case();
     if (failures == 0) {
         printf("UNIX2CONN_PASS\n");
         return 0;
