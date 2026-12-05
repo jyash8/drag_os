@@ -277,3 +277,14 @@ tick off only when implemented and verified.
   to match intended semantics. (b) `sys_shmat` never increments
   `nattch` (`ipc/sysv.rs:196-245`; only creation + `fetch_sub` in
   `dec_nattch`): attach accounting broken, `shmdt` at nattch 0 wraps.
+- [ ] **TLB-shootdown wedge follow-up (gates bubblewrap acceptance)** —
+  Epiphany boots wedge (guest spin/silence ~15s in, no TLB-timeout lines,
+  no panic) on all post-0353b57 kernels; pre-serialization boots
+  (render1, 8g_fix) stayed responsive 218-225s (206b1e9-era evidence in
+  Task 6 report). ~65% attributed to commit 0353b57 (serialized shootdown:
+  unbounded `TLB_SHOOTDOWN_LOCK` acquire spin + ack budget raised
+  50k/1M→200M + IPI resend — lock-vs-budget NOT yet discriminated).
+  First step (mandatory before any redesign): discriminating boots —
+  lock-only revert vs budget-only revert — with Ctrl+Alt+F10 NMI hang
+  dump captured on wedge. No document may claim "boot smoke green"
+  until this lands; bubblewrap acceptance (item 5) is gated on it.
