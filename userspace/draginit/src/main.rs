@@ -38,6 +38,10 @@ struct Daemon {
     restart: String,
     #[serde(default = "default_restart_delay")]
     restart_delay_ms: u64,
+    /// Backoff cap for restart delays (exponential from restart_delay_ms).
+    /// Absent = fixed delay (cap == restart_delay_ms).
+    #[serde(default)]
+    backoff_cap_ms: Option<u64>,
     /// Run the daemon as this uid/gid (dropped in the child before exec).
     /// unset = stay root (PID 1 itself always stays root).
     #[serde(default)]
@@ -65,6 +69,24 @@ fn default_never() -> String {
 
 fn default_restart_delay() -> u64 {
     2000
+}
+
+fn effective_cap(d: &Daemon) -> u64 {
+    d.backoff_cap_ms.unwrap_or(d.restart_delay_ms)
+}
+
+/// Exponential restart delay: restart_delay_ms * 2^attempt, capped.
+/// attempt 0 == restart_delay_ms (subject to an explicit smaller cap).
+fn backoff_delay(d: &Daemon, attempt: u32) -> u64 {
+    let cap = effective_cap(d);
+    let mut delay = d.restart_delay_ms;
+    for _ in 0..attempt.min(31) {
+        delay = delay.saturating_mul(2).min(cap);
+        if delay >= cap {
+            break;
+        }
+    }
+    delay.min(cap)
 }
 
 fn log(msg: &str) {
@@ -170,21 +192,22 @@ fn spawn_daemon(d: &Daemon, initial: bool) -> Option<i32> {
     Some(pid)
 }
 
-/// Non-blocking reap of any child. Returns (pid, exit_code) on reaped child.
-fn reap_child() -> Option<(i32, String)> {
+/// Non-blocking reap of any child. Returns (pid, description, failed)
+/// on a reaped child; `failed` = non-zero exit or death by signal.
+fn reap_child() -> Option<(i32, String, bool)> {
     let mut status: libc::c_int = 0;
     let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
     if pid <= 0 {
         return None;
     }
-    let code = if libc::WIFEXITED(status) {
-        format!("exit {}", libc::WEXITSTATUS(status))
+    let (code, failed) = if libc::WIFEXITED(status) {
+        (format!("exit {}", libc::WEXITSTATUS(status)), libc::WEXITSTATUS(status) != 0)
     } else if libc::WIFSIGNALED(status) {
-        format!("signal {}", libc::WTERMSIG(status))
+        (format!("signal {}", libc::WTERMSIG(status)), true)
     } else {
-        "stopped".to_string()
+        ("stopped".to_string(), false)
     };
-    Some((pid, code))
+    Some((pid, code, failed))
 }
 
 /// Base environment every session needs (mirrors the old init.sh exports).
@@ -284,6 +307,7 @@ fn bootstrap_env() {
                 delay_ms: 0,
                 restart: "never".to_string(),
                 restart_delay_ms: 2000,
+                backoff_cap_ms: None,
                 uid: None,
                 gid: None,
                 need: Vec::new(),
@@ -547,7 +571,7 @@ fn main() {
         } else {
             log("failed to create SIGCHLD wake pipe; falling back to 100ms ticks");
         }
-        let tfd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+        let tfd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK);
         if tfd >= 0 {
             timer_fd = tfd;
         } else {
@@ -580,25 +604,32 @@ fn main() {
                 if n <= 0 { break; }
             }
         }
-        if timer_fd >= 0 {
+        if timer_fd >= 0 && pfds[1].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 8];
             unsafe { libc::read(timer_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
         }
 
-        while let Some((pid, code)) = reap_child() {
+        while let Some((pid, code, failed)) = reap_child() {
             if let Some(pos) = running.iter().position(|r| r.pid == pid) {
                 let r = running.remove(pos);
                 log(&format!("{} (pid {}) exited ({})", r.cfg.name, pid, code));
-                if r.cfg.restart == "always" {
-                    let delay = r.cfg.restart_delay_ms;
+                let should_restart = r.cfg.restart == "always"
+                    || ((r.cfg.restart == "on-failure" || r.cfg.restart == "on_failure") && failed);
+                if should_restart {
+                    // Stable run (>= 60 s) resets the backoff ladder.
+                    let attempt = if r.spawned_at.elapsed() >= Duration::from_secs(60) {
+                        0
+                    } else {
+                        r.attempt
+                    };
+                    let delay = backoff_delay(&r.cfg, attempt);
                     log(&format!("restarting {} in {}ms", r.cfg.name, delay));
                     pending_restarts.push(Pending {
                         cfg: r.cfg,
                         deadline: Instant::now() + Duration::from_millis(delay),
-                        attempt: r.attempt,
+                        attempt: attempt + 1,
                     });
                 }
-                // on-failure/backoff lands in Task 2.
             } else {
                 log(&format!("reaped unknown pid {} ({})", pid, code));
             }

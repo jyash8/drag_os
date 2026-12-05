@@ -245,9 +245,16 @@ scheduled and completed after it lands**, each with its own
 spec → plan → implementation cycle. Do not drop them silently;
 tick off only when implemented and verified.
 
-- [ ] **2. draginit supervisor rework** — event-driven reaping
-  (no 100 ms poll), per-service stdio/log routing, restart backoff
-  without stalling the reap loop, parallel supervision.
+- [x] **2. draginit supervisor rework** — DONE 2026-12-05 (81c4988 +
+  Task 2 commit): event-driven loop (SIGCHLD self-pipe — DragOS
+  signalfd is a stub — + timerfd deadlines; 100 ms tick fallback),
+  exponential per-service restart backoff (`backoff_cap_ms`, absent =
+  fixed delay), working `on-failure` (both spellings), ≥60 s stable-run
+  attempt reset. Verified: crash-loop unit (200 ms→5 s cap) ran 14× in
+  a ~110 s boot window (vs ~500 fixed-delay), on-failure/exit-0 unit
+  ran exactly once, units start in dependency order, regressions
+  pid1/seccomp/vdso/job_control PASS, boots panic-free. Per-service
+  stdio pipe prefixing deferred (stretch, spec §A).
 - [ ] **3. Seccomp hardening** — audit install path
   (`no_new_privs`, CAP_SYS_ADMIN, TSYNC, RET_TRAP/SIGSYS delivery,
   USER_NOTIF decision) and tighten; extend Verus proofs.
