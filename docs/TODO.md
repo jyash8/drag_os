@@ -318,3 +318,33 @@ tick off only when implemented and verified.
   adoption-time (site b) auto-reap arms are code-reviewed only; add a
   handler+SA_NOCLDWAIT probe case (handler runs, wait4→ECHILD,
   /proc gone) before sub-project sign-off claims full coverage.
+- [ ] **Mount propagation (proper Linux peer-group model)** — today
+  `MS_SHARED/MS_SLAVE/MS_PRIVATE` are accepted no-ops (`fs/mount.rs`
+  constants only, no propagation). Implement peer groups + master
+  links so mount/umount events propagate per Linux semantics
+  (bwrap `--make-rshared/--make-slave` fidelity). Decided 2026-12-05
+  as a standalone sub-project after io_uring.
+- [ ] **procfs proper (pidns-local translation)** — procfs is
+  global-synthetic (global pids in listings, no local translation).
+  Bwrap acceptance (item 5) forced down payments: `/proc/sys/kernel/
+  overflowuid|gid`, pid-targeted `uid_map/gid_map/setgroups`,
+  interface dumps. Remaining: local-pid enumeration/lookup in
+  child pidns, `/proc/<pid>/status` etc. Decided 2026-12-05 as a
+  standalone sub-project after io_uring.
+- [ ] **Syscall compliance sweep + LTP-subset measurement** — 241/386
+  syscall numbers dispatched, many partial-semantics.
+  `docs/linux-vs-dragos-syscalls.md` tiers the missing 145 by impact.
+  Sweep: audit every partial handler against Linux 6.12, fix by
+  impact; stage a small LTP subset (like bwrap staging) and record
+  pass/skip/fail per category here. No measured LTP % exists yet.
+- [ ] **Epiphany graphics/WebProcess debug** — window renders, page
+  blank; logs show repeated `vkCreateSwapchainKHR():
+  VK_ERROR_TOO_MANY_OBJECTS (-10)` + `Web process crashed` loops
+  (vv1–vv3 boots, identical at 4G/8G RAM — not memory). Isolate via
+  env matrix in the epiphany unit: `GSK_RENDERER=cairo|gl`,
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1`,
+  `WEBKIT_DISABLE_COMPOSITING_MODE=1`, `LIBGL_ALWAYS_SOFTWARE=1`,
+  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`; instrument virtgpu
+  GEM/swapchain create+destroy counts. Likely GDK/Mesa WSI ↔
+  virtio-gpu DRM lifecycle; upstream virtio-gpu via LinuxKPI may be
+  the long-term fix.
