@@ -571,6 +571,15 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Real-bwrap staging smoke: guest executes the staged host
+        // bubblewrap binary (Plan B Task 1 milestone).
+        TestCase {
+            name: "bwrap_stage",
+            command: "/usr/bin/bwrap_stage_probe; echo STAGE_RC=$?",
+            expected: &["bubblewrap", "BWRAP_STAGE_RC=0", "STAGE_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         TestCase {
             name: "virgl_probe",
             command: "/virglprobe",
