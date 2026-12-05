@@ -1748,6 +1748,13 @@ if [ -d /tmp/opencode/ephy_extract ]; then
     if [ -d /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0 ]; then
         mkdir -p "$STAGING"/usr/lib/webkitgtk-6.0
         cp -a /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0/* "$STAGING"/usr/lib/webkitgtk-6.0/ 2>/dev/null || true
+        # Process stubs must be executable; a dump/restore round-trip can
+        # lose the bits and exec then fails with EACCES ("Web process crashed").
+        chmod +x "$STAGING"/usr/lib/webkitgtk-6.0/WebKitWebProcess \
+                 "$STAGING"/usr/lib/webkitgtk-6.0/WebKitNetworkProcess \
+                 "$STAGING"/usr/lib/webkitgtk-6.0/WebKitGPUProcess \
+                 "$STAGING"/usr/lib/webkitgtk-6.0/MiniBrowser \
+                 "$STAGING"/usr/lib/webkitgtk-6.0/jsc 2>/dev/null || true
     fi
     cp -a /tmp/opencode/ephy_extract/usr/lib/lib* "$STAGING"/usr/lib/ 2>/dev/null || true
     # Data files Epiphany/WebKit need at runtime (desktop entry, GSettings
@@ -1764,6 +1771,15 @@ if [ -d /tmp/opencode/ephy_extract ]; then
     if [ -d /tmp/opencode/ephy_extract/usr/share/glib-2.0/schemas ]; then
         mkdir -p "$STAGING"/usr/share/glib-2.0/schemas
         cp -a /tmp/opencode/ephy_extract/usr/share/glib-2.0/schemas/. "$STAGING"/usr/share/glib-2.0/schemas/ 2>/dev/null || true
+        # Epiphany also reads org.gnome.desktop.background (wallpaper) via
+        # GSettings; without it startup aborts with "Settings schema
+        # 'org.gnome.desktop.background' is not installed". Compile must
+        # include the desktop schemas, so stage them from the host first.
+        if [ -d /usr/share/glib-2.0/schemas ]; then
+            cp -p /usr/share/glib-2.0/schemas/org.gnome.desktop.*.gschema.xml \
+                  /usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
+                  "$STAGING"/usr/share/glib-2.0/schemas/ 2>/dev/null || true
+        fi
         if command -v glib-compile-schemas >/dev/null 2>&1; then
             glib-compile-schemas "$STAGING"/usr/share/glib-2.0/schemas 2>/dev/null || true
         fi
@@ -2165,6 +2181,8 @@ _manifest_sig_new() {
   for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
                  usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
                  usr/share/glib-2.0/schemas/org.gnome.Epiphany.enums.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
                  usr/share/glib-2.0/schemas/gschemas.compiled \
                  usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
     if [ -f "$STAGING/$epifile" ]; then
@@ -2728,6 +2746,8 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphan
   for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
                  usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
                  usr/share/glib-2.0/schemas/org.gnome.Epiphany.enums.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
                  usr/share/glib-2.0/schemas/gschemas.compiled \
                  usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
     if [ -f "$STAGING/$epifile" ]; then

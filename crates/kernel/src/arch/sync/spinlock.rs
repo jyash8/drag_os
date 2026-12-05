@@ -144,6 +144,23 @@ impl<T> SpinLock<T> {
                 }
                 spins += 1;
                 if spins > 200_000_000 {
+                    // A holder that is not itself blocked on another lock is
+                    // merely slow (e.g. fork copying a large address space
+                    // under process.lock()): keep waiting and re-check later
+                    // instead of panicking on a false positive. A true AB-BA
+                    // cycle has the holder spinning on a second lock, which
+                    // SPIN_WAIT_ON[holder] records.
+                    let holder_cpu_pre = self.holder_cpu.load(Ordering::Relaxed);
+                    let holder_wait_pre = if (holder_cpu_pre as usize) < SPIN_WAIT_ON.len() {
+                        SPIN_WAIT_ON[holder_cpu_pre as usize].load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    if holder_wait_pre == 0 {
+                        spins = 0;
+                        spin_loop();
+                        continue;
+                    }
                     let mut end = 0;
                     while end < self.name.len() && self.name[end] != 0 {
                         end += 1;
