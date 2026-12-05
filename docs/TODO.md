@@ -234,7 +234,12 @@ Summary of what was actually wrong (none of it was a compositor redraw bug):
 ## Tracked follow-up sub-projects (committed 2026-12-05)
 
 Spec: `docs/superpowers/specs/2026-12-05-pid1-reaping-design.md`
-(sub-project 1: PID 1 protection + reaping — in progress).
+(sub-project 1: PID 1 protection + reaping — complete 2026-12-05:
+`pid1_reap_probe` PASS, regression job_control/job_control_stop/epoll_basic/
+nginx_server PASS, Verus 114/0 across nine modules — Task 6. Boot smoke:
+Epiphany-startup wedge on both Task 6 boots — correlates with the serialized
+TLB shootdown (0353b57, pre-dates this sub-project), not the PID1 changes;
+see the Task 6 report for the cross-boot evidence).
 The items below are out of scope for that spec but **must be
 scheduled and completed after it lands**, each with its own
 spec → plan → implementation cycle. Do not drop them silently;

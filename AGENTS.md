@@ -622,16 +622,30 @@ to formally prove kernel invariants. Verus modules live in
 `crates/kernel/src/verus/` and are compiled separately from the kernel (they do
 not affect the kernel binary).
 
-**Modules:**
-- `signals.rs` — Signal delivery invariants (AGENTS.md §8): `can_deliver` user-mode
-  only, `Delivery::Die(code) == 128 + sig`, signal mask respected, stopped consistency,
-  resume result validity, distinct die codes for distinct fatal signals.
-- `mounts.rs` — Mount namespace invariants (AGENTS.md §12): longest-match wins,
-  clone_from equivalence, pivot_root structure.
-- `sockets.rs` — Socket invariants (AGENTS.md §11): SockKind state machine, peer_cred
-  on Connected, buffer accounting.
+**Modules:** (all nine in `crates/kernel/src/verus/`; counts are Verus
+`verified` per module from the 2026-12-05 Task 6 run)
+- `signals.rs` (30) — Signal delivery invariants (AGENTS.md §8): `can_deliver` user-mode
+  only (CS check + pointer/alignment guards), resume gate, `Delivery::Die(code) == 128 + sig`,
+  signal mask respected, distinct die codes for distinct fatal signals.
+- `mounts.rs` (4) — Mount namespace invariants (AGENTS.md §12): longest-match/last-on-tie
+  over an abstract mount list, clone_from equivalence, pivot_root structure (C2 adjudication).
+- `mount_tree.rs` (1) — Flat-list mount namespace model: namespaces are not trees
+  (no parent pointers), so the module intentionally asserts no hierarchy invariant (I2).
+- `sockets.rs` (15) — Socket invariants (AGENTS.md §11): peer_cred construction relations
+  over a payload-carrying miniature, backlog bound (C3/I4).
+- `paging.rs` (8) — PTE reserved bits 52-62 never written to hardware PTEs, single-owner
+  frame free (C5).
+- `cred_mapping.rs` (9) — User-namespace uid/gid mapping, single-extent `write_id_map`
+  semantics (C6).
+- `sysv_ipc.rs` (15) — System V IPC errno/nowait alignment with `ipc/sysv.rs` (C7).
+- `epoll.rs` (25) — epoll readiness probe and interest filter, inotify arm (I3).
+- `seccomp.rs` (7) — Seccomp filter stack, fail-closed model.
 
-**Status:** 40 proofs, 0 errors.
+**Status:** 114 verified, 0 errors across all nine modules (2026-12-05, PID1/reaping
+Task 6 run). The modules remain standalone hand-copied models — not compiled or linked
+against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
+values by `scripts/verify-verus-pins.sh` (23 checked, 0 mismatched on 2026-12-05).
+Task 7 Steps 7-8 (full docs sweep) remain open and may adjust these deltas.
 
 **Rules:**
 - Verus modules use `verus!` blocks with `use vstd::prelude::*;`.

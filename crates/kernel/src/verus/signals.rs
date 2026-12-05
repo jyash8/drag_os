@@ -6,24 +6,24 @@
 //!
 //! Scope for `can_deliver` (audit C4, Task 7 Step 4), modelled faithfully
 //! against `crates/kernel/src/tasks.rs`:
-//!   - the CS check `ctx.cs == USER_CODE_SELECTOR` (`tasks.rs:1596-1604`),
-//!   - the pointer guard `kernel_ptr_ok(frame_ptr)` (`tasks.rs:1622-1624`:
+//!   - the CS check `ctx.cs == USER_CODE_SELECTOR` (`tasks.rs:1853-1861`),
+//!   - the pointer guard `kernel_ptr_ok(frame_ptr)` (`tasks.rs:1879-1881`:
 //!     `p >= 0xffff_8000_0000_0000`, the HHDM base), and
-//!   - the 8-byte alignment guard `frame_ptr & 7 == 0` (`tasks.rs:1599`),
+//!   - the 8-byte alignment guard `frame_ptr & 7 == 0` (`tasks.rs:1856`),
 //!   - the `resume_with_signals` gate: skip delivery unless `can_deliver`,
-//!     else call `deliver_pending` (`tasks.rs:2216-2219`), modelled as
+//!     else call `deliver_pending` (`tasks.rs:2533-2536`), modelled as
 //!     `resume_decision_model` below.
 //! Explicitly scoped OUT (not modelled, by design):
 //!   - Memory validity of dereferencing `frame_ptr` to read `ctx.cs`
-//!     (`tasks.rs:1602`) or the frame in `deliver_pending` via
-//!     `context_from_stack` (`tasks.rs:2051`). The model takes `cs` as the
+//!     (`tasks.rs:1859-1860`) or the frame in `deliver_pending` via
+//!     `context_from_stack` (`tasks.rs:2368`). The model takes `cs` as the
 //!     abstract value already read from the frame; proving the pointed-to
 //!     frame is mapped/complete (interrupt-stub provenance) would need a
 //!     stack-provenance model this module does not have. The guards above
 //!     are the kernel's stated precondition for that read, nothing more.
-//!   - `deliver_pending` internals: ptrace stop (`tasks.rs:1980-1986`),
+//!   - `deliver_pending` internals: ptrace stop (`tasks.rs:2275-2281`),
 //!     signal-bit clearing exactly-once incl. sigqueue interplay
-//!     (`tasks.rs:1990-2011`), handler-frame construction. Only the gate
+//!     (`tasks.rs:2295-2306`), handler-frame construction. Only the gate
 //!     that decides whether `deliver_pending` is entered at all is modelled.
 //!   - Linkage to the kernel binary (audit C1): this remains a standalone
 //!     model; hand-copied constants are pinned against the kernel by
@@ -38,7 +38,7 @@ verus! {
 pub const USER_CODE_SELECTOR: u64 = 0x23;
 pub const KERNEL_CODE_SELECTOR: u64 = 0x8;
 
-/// Lower bound of `kernel_ptr_ok` (`tasks.rs:1622-1624`): a frame pointer
+/// Lower bound of `kernel_ptr_ok` (`tasks.rs:1879-1881`): a frame pointer
 /// must be a high-half HHDM kernel address before it may be dereferenced.
 pub const KERNEL_PTR_OK_MIN: u64 = 0xffff_8000_0000_0000;
 
@@ -69,12 +69,12 @@ pub enum Delivery {
     Stopped,
 }
 
-/// `kernel_ptr_ok` (`tasks.rs:1622-1624`): high-half HHDM address check.
+/// `kernel_ptr_ok` (`tasks.rs:1879-1881`): high-half HHDM address check.
 pub open spec fn kernel_ptr_ok_model(p: u64) -> bool {
     p >= KERNEL_PTR_OK_MIN
 }
 
-/// Faithful model of `can_deliver(frame_ptr)` (`tasks.rs:1596-1604`):
+/// Faithful model of `can_deliver(frame_ptr)` (`tasks.rs:1853-1861`):
 /// delivery is gated on ALL THREE of (a) `kernel_ptr_ok(frame_ptr)`,
 /// (b) 8-byte alignment, and (c) `ctx.cs == USER_CODE_SELECTOR`, where `cs`
 /// is the abstract value read from the frame (see module header for the
@@ -97,7 +97,7 @@ pub proof fn can_deliver_never_kernel(frame_ptr: u64, cs: u64)
 }
 
 /// `can_deliver` returns true for a user frame only when the pointer guards
-/// also hold (kernel `tasks.rs:1599-1603`): user CS alone is not sufficient.
+/// also hold (kernel `tasks.rs:1856-1860`): user CS alone is not sufficient.
 pub proof fn can_deliver_always_user(frame_ptr: u64, cs: u64)
     requires
         kernel_ptr_ok_model(frame_ptr),
@@ -110,8 +110,8 @@ pub proof fn can_deliver_always_user(frame_ptr: u64, cs: u64)
 }
 
 /// The direction the kernel actually relies on (`resume_with_signals` only
-/// calls `deliver_pending` after this gate passes, `tasks.rs:2216-2219`, and
-/// `deliver_pending` dereferences the frame on that basis, `tasks.rs:2051`):
+/// calls `deliver_pending` after this gate passes, `tasks.rs:2533-2536`, and
+/// `deliver_pending` dereferences the frame on that basis, `tasks.rs:2368`):
 /// if the gate passes, the frame IS a user frame and BOTH pointer guards
 /// held. Conjunction elimination over the three distinct inputs, not a
 /// restatement of a single-input definition.
@@ -126,7 +126,7 @@ pub proof fn can_deliver_implies_user_and_guards(frame_ptr: u64, cs: u64)
     assert(frame_ptr & 7 == 0);
 }
 
-/// Model of the `resume_with_signals` gate (`tasks.rs:2216-2219`): delivery
+/// Model of the `resume_with_signals` gate (`tasks.rs:2533-2536`): delivery
 /// is attempted only if `can_deliver` passes; otherwise the saved frame is
 /// resumed untouched (`Ok(sp)`, no `deliver_pending` call). Only the gate is
 /// modelled — `Die`/`Stopped`/`Handled` outcomes inside `deliver_pending`
@@ -146,7 +146,7 @@ pub open spec fn resume_decision_model(frame_ptr: u64, cs: u64) -> ResumeDecisio
 }
 
 /// Kernel-mode frames always skip delivery at the resume gate, whatever the
-/// frame pointer (`tasks.rs:2216-2218` early return). Composes the
+/// frame pointer (`tasks.rs:2533-2534` early return). Composes the
 /// `can_deliver_never_kernel` lemma rather than re-unfolding the CS equality.
 pub proof fn resume_decision_skips_kernel_frames(frame_ptr: u64, cs: u64)
     requires
@@ -160,7 +160,7 @@ pub proof fn resume_decision_skips_kernel_frames(frame_ptr: u64, cs: u64)
 
 /// The pointer guards are load-bearing, not vestigial: even a genuine user
 /// frame (CS == 0x23) skips delivery if the frame pointer is non-kernel or
-/// misaligned (`tasks.rs:1599-1601` returns false before the CS is read).
+/// misaligned (`tasks.rs:1856-1858` returns false before the CS is read).
 pub proof fn resume_decision_skips_invalid_ptr(frame_ptr: u64, cs: u64)
     requires
         cs == USER_CODE_SELECTOR,
