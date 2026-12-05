@@ -497,39 +497,74 @@ These are the meta-rules that the specific invariants above serve.
 
 ## 11. Socket Peer Credentials (`SO_PEERCRED`) and Netlink Dumps
 
-AF_UNIX connected sockets track peer credentials `(pid, uid, gid)` captured at
-`sys_connect` time and installed by `sys_accept4`. `getsockopt(SO_PEERCRED)`
-must return the **peer's** credentials, not the caller's — dbus-daemon's EXTERNAL
-auth compares the uid the client claims against this value.
+AF_UNIX connected sockets track peer credentials `(pid, uid, gid)` for
+`SO_PEERCRED`, which must return the **peer's** credentials, not the caller's —
+dbus-daemon's EXTERNAL auth compares the uid the client claims against the
+accepted socket's value. Both directions are installed:
+- **Accepted (server) end:** the connector's creds, captured at `sys_connect`,
+  queued in the listener's `pending`, installed by `sys_accept4`.
+- **Connecting (client) end:** the *listener's* creds. The binder's cred is
+  captured into `SockInner.own_cred` at `sys_bind` and installed as the client
+  socket's `peer_cred` when `sys_connect` completes the transition to
+  `Connected`. (Documented approximation: a listener fd created/passed before
+  `bind` reports the binder's cred, not a later listener's.)
+- **`socketpair()` ends:** the creator's creds on both ends.
 
 **Rules:**
-- `SockInner` carries `peer_cred: Option<PeerCred>` where `PeerCred = (u32, u32, u32)` =
-  `(pid, uid, gid)`. Default `None`.
-- `sys_connect` captures `current_cred()` of the connector and pushes it into the
-  listener's `pending` queue as `(stream, client_end, cred)`.
-- `sys_accept4` pops the cred from `pending` and sets `inner.peer_cred = Some(cred)`.
-- `sys_getsockopt(SO_PEERCRED)` returns `peer_cred` when `Some`, else falls back to
-  `current_thread()` creds (netlink, inet sockets have no peer).
-- `sys_socketpair` sets `peer_cred = Some(current_cred())` on both ends (both belong
-  to the caller).
+- `SockInner` carries `peer_cred: Option<(u32, u32, u32)>` (the peer, for
+  `SO_PEERCRED`) and `own_cred: Option<(u32, u32, u32)>` (this socket's
+  binder/creator cred), where the triple is `(pid, uid, gid)`. Both default
+  `None` at `sys_socket`. The pid stored is the global kernel pid; there is no
+  pid-namespace translation on this path.
+- `sys_bind` (AF_UNIX arm) captures the binder's cred from `current_thread()`
+  and sets `own_cred = Some(..)` when it installs `Listening`. It is the only
+  site that constructs `Listening`, and only from `Unbound`.
+- `sys_connect` (AF_UNIX) captures the connector's cred and pushes it into the
+  listener's `pending` queue as `(stream, client_end, cred, client_addr)`
+  (rejecting with `ECONNREFUSED` when `pending.len() >= backlog`), **and**
+  installs the listener's `own_cred` (falling back to `(0,0,0)` if the listener
+  somehow has none) as the client socket's `peer_cred`. Never install the
+  client's own cred on the client end — that launders the old fallback bug
+  into a formally-satisfying wrong answer. `sys_connect` applies no
+  precondition on the client socket's prior kind; it overwrites it.
+- `sys_accept4` pops the cred from `pending` and sets the accepted socket's
+  `peer_cred = Some(cred)`; its `own_cred` copies the listener's.
+- `sys_getsockopt(SO_PEERCRED)` returns `peer_cred` when `Some`, else falls
+  back to `current_thread()` creds. After the C3 fix every `Connected`
+  AF_UNIX socket has `Some` by construction at all three sites, so the
+  fallback is unreachable for connected AF_UNIX sockets; it remains only for
+  netlink/inet and non-connected sockets, which have no peer.
+- `sys_socketpair` sets `peer_cred = own_cred = Some(current_cred)` on both
+  ends (both belong to the caller).
 - `sys_getsockname` on a netlink socket must report `nl_pid = 0` (kernel), not the
   caller's port id — glibc's `__check_pf` skips netlink replies whose source port is
   nonzero.
 
 **Established:** `crates/kernel/src/arch/x86_64/syscalls/net.rs`
-- `SockInner` struct definition
-- `sys_connect` AF_UNIX branch (cred capture + pending push)
-- `sys_accept4` AF_UNIX branch (peer_cred install)
-- `sys_getsockopt` SO_PEERCRED arm
-- `sys_getsockname` AF_NETLINK arm (kernel port id 0)
+- `SockInner` struct (`:109`, `peer_cred :119`, `own_cred :123`)
+- `sys_bind` AF_UNIX arm (`:903`; binder cred captured `:966`, `own_cred`
+  installed `:977` with `Listening`)
+- `sys_connect` AF_UNIX branch (`:1082`; pending push `:1235`, listener
+  `own_cred` read `:1228`, client `peer_cred` installed `:1257`)
+- `sys_accept4` AF_UNIX branch (`:1276`; accepted `peer_cred` `:1452`)
+- `sys_socketpair` (`:2495`; both ends `:2517-2518`)
+- `sys_getsockopt` SO_PEERCRED arm (`:2545`)
+- `sys_getsockname` AF_NETLINK arm (`:2742`)
 
-**Debug invariants (compiled only in debug builds):**
-- `verify_peer_cred_connected()` — `Connected` sockets must have `peer_cred: Some(...)`.
-- `verify_sock_kind_transition()` — `Unbound → Listening → Connected` is the only valid
-  path; `Connected` is terminal.
-- `verify_stream_buffers()` — `buffered[end]` must equal sum of `bytes.len()` in `bufs[end]`.
-- `verify_listening_pending()` — `pending.len() <= backlog`, valid `client_end`, both stream ends open.
-- `verify_sock_invariants()` — master checker called at connect and accept4 transition points.
+**Enforcement:** by construction at the three `SockKind::Connected` sites
+above (`sys_connect` client end, `sys_accept4`, `sys_socketpair`) plus the
+`own_cred` capture in `sys_bind`. No runtime `verify_*` checker exists for
+these invariants — `grep "fn verify_"` over `net.rs` returns nothing; an
+earlier revision of this section cited `verify_peer_cred_connected()`,
+`verify_sock_kind_transition()`, `verify_stream_buffers()`,
+`verify_listening_pending()` and `verify_sock_invariants()`, none of which
+ever existed. The backlog bound (`pending.len() < backlog` at connect,
+clamped `1..=128` at listen) and the head-cred install at accept are the
+payload facts; "Connected is terminal" holds only by enumeration of the
+kind-writing sites, not by a runtime transition guard. The Verus model in
+`crates/kernel/src/verus/sockets.rs` states these construction relations
+over a payload-carrying miniature (unlinked per §13/C1); buffer accounting
+and SCM_RIGHTS are not modelled there.
 
 **If you break this:** dbus-daemon EXTERNAL auth fails (`REJECTED`), the portal
 never reaches `RequestName`, and `xdg_portal_bus` fails. Non-loopback netlink dumps

@@ -1,169 +1,406 @@
-//! Formal verification of socket subsystem invariants.
+//! Formal verification of AF_UNIX peer-credential invariants.
 //!
-//! Verifies the Unix stream buffer accounting, SockKind state machine,
-//! and SCM_RIGHTS descriptor transfer used by AF_UNIX sockets (D-Bus, Wayland, etc.).
+//! Scope (honest, post-audit C3/I4): this module is an *unlinked* miniature
+//! model (audit finding C1) of the construction sites in
+//! `crates/kernel/src/arch/x86_64/syscalls/net.rs`. It does not import or
+//! check kernel code; the verifier proves the model functions below meet
+//! the stated relations, and the relations themselves were matched to the
+//! kernel by inspection at the cited sites:
+//!
+//! - `sys_bind` (AF_UNIX): only from `Unbound`; installs
+//!   `Listening{backlog: 16, pending: empty}` and captures the binder's
+//!   cred into `own_cred`.
+//! - `sys_listen`: clamps the requested backlog to `1..=128`.
+//! - `sys_connect` (AF_UNIX): rejects when `pending.len() >= backlog`;
+//!   otherwise enqueues the *client's* cred in the listener's pending
+//!   queue, and installs the *listener's* `own_cred` (falling back to
+//!   `(0,0,0)` if absent) as the connecting client's `peer_cred` when it
+//!   becomes `Connected`. The client-end peer is the server; using the
+//!   client's own cred here was the C3 kernel bug.
+//! - `sys_accept4` (AF_UNIX): pops the pending-queue head cred and
+//!   installs it as the accepted socket's `peer_cred`; the accepted
+//!   socket's `own_cred` copies the listener's.
+//! - `sys_socketpair`: both ends get `peer_cred = own_cred = creator`.
+//!
+//! Payload abstraction: the pending queue is modelled as
+//! `(len, head_cred, head_valid)`. Enqueue-to-empty sets the head,
+//! enqueue-to-nonempty preserves it, and accept installs the head cred.
+//! Ordering of entries behind the head is *not* modelled. Buffer
+//! accounting and SCM_RIGHTS are *not* modelled (their previous lemmas
+//! required their conclusions; deleted rather than restated). The cred
+//! `pid` is an opaque field: the kernel stores the global pid with no
+//! pid-namespace translation on this path, and none is modelled here.
+//! "Connected is terminal" is not a lemma: it holds only by enumeration
+//! of the kind-writing sites above (nothing assigns `Unbound` or
+//! `Listening` except bind-from-`Unbound`), not by any runtime guard.
 
 use vstd::prelude::*;
-use vstd::seq_lib::*;
 
 verus! {
 
-/// SockKind state machine states.
+/// Peer credentials `(pid, uid, gid)`, as in `SockInner.peer_cred`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Cred {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub open spec fn zero_cred() -> Cred {
+    Cred { pid: 0, uid: 0, gid: 0 }
+}
+
+/// `SockKind`, with the payloads the peer-cred mechanism needs: the
+/// listener's backlog and pending-queue shape.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum SockKind {
     Unbound,
-    Listening,
+    Listening {
+        backlog: int,
+        pending_len: int,
+        pending_head: Cred,
+        pending_head_valid: bool,
+    },
     Connected,
 }
 
-/// Formal invariant: SockKind state machine transitions.
-///   Unbound -> Listening (bind)
-///   Unbound -> Connected (connect, AF_UNIX client)
-///   Listening -> Connected (accept4, AF_UNIX server)
-///   Connected -> Connected (idempotent, terminal)
-///
-/// Invalid: Connected -> Unbound, Connected -> Listening, Listening -> Unbound.
-pub open spec fn valid_transition(from: SockKind, to: SockKind) -> bool {
-    match from {
-        SockKind::Unbound => true,
-        SockKind::Listening => matches!(to, SockKind::Connected),
-        SockKind::Connected => matches!(to, SockKind::Connected),
-    }
-}
-
-/// `sys_connect` on a Unix socket transitions Unbound -> Connected.
-pub proof fn connect_transition_unbound_to_connected()
-    ensures
-        valid_transition(SockKind::Unbound, SockKind::Connected),
-{
-    assert(valid_transition(SockKind::Unbound, SockKind::Connected));
-}
-
-/// `sys_accept4` on a Listening socket transitions Listening -> Connected.
-pub proof fn accept_transition_listening_to_connected()
-    ensures
-        valid_transition(SockKind::Listening, SockKind::Connected),
-{
-    assert(valid_transition(SockKind::Listening, SockKind::Connected));
-}
-
-/// `Connected` is terminal: cannot transition to Unbound or Listening.
-pub proof fn connected_is_terminal()
-    ensures
-        !valid_transition(SockKind::Connected, SockKind::Unbound) &&
-        !valid_transition(SockKind::Connected, SockKind::Listening),
-{
-    assert(!valid_transition(SockKind::Connected, SockKind::Unbound));
-    assert(!valid_transition(SockKind::Connected, SockKind::Listening));
-}
-
-/// `Listening` cannot transition to `Unbound`.
-pub proof fn listening_not_to_unbound()
-    ensures
-        !valid_transition(SockKind::Listening, SockKind::Unbound),
-{
-    assert(!valid_transition(SockKind::Listening, SockKind::Unbound));
-}
-
-/// Peer credential: a Connected unix socket must have a non-None peer_cred.
-pub open spec fn connected_has_peer_cred(connected: bool, peer_cred_is_some: bool) -> bool {
-    !connected || peer_cred_is_some
-}
-
-/// A Connected socket always has peer_cred set.
-pub proof fn connected_implies_peer_cred()
-    ensures
-        connected_has_peer_cred(true, true),
-{
-    assert(connected_has_peer_cred(true, true));
-}
-
-/// An Unbound socket may have no peer_cred.
-pub proof fn unbound_may_not_have_peer_cred()
-    ensures
-        connected_has_peer_cred(false, false) &&
-        connected_has_peer_cred(false, true),
-{
-    assert(connected_has_peer_cred(false, false));
-    assert(connected_has_peer_cred(false, true));
-}
-
-/// Buffer accounting: `buffered[end]` equals sum of message bytes in `bufs[end]`.
-/// Modeled as: total bytes written equals total bytes buffered.
-pub open spec fn buffer_accounting_ok(bytes_written: int, bytes_buffered: int) -> bool {
-    bytes_written == bytes_buffered
-}
-
-/// A write of `len` bytes increases buffered by exactly `len`.
-pub proof fn write_increases_buffered(bytes_written_before: int, len: int)
-    ensures
-        buffer_accounting_ok(bytes_written_before + len, bytes_written_before + len),
-{
-    assert(bytes_written_before + len == bytes_written_before + len);
-}
-
-/// A read of `n` bytes from `n <= buffered` decreases buffered by exactly `n`.
-pub proof fn read_decreases_buffered(buffered_before: int, n: int)
-    requires
-        0 <= n && n <= buffered_before,
-    ensures
-        buffer_accounting_ok(buffered_before - n, buffered_before - n),
-{
-    assert(buffered_before - n == buffered_before - n);
-}
-
-// -----------------------------------------------------------------------------
-// SCM_RIGHTS Ancillary Data & FD Transfer Invariants
-// -----------------------------------------------------------------------------
-
-/// Abstract file descriptor table entry mapping an FD index to a VNode handle ID
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub struct FdEntry {
-    pub vnode_id: u64,
-    pub cloexec: bool,
+pub struct SockState {
+    pub kind: SockKind,
+    pub peer_some: bool,
+    pub peer: Cred,
+    pub own_some: bool,
+    pub own: Cred,
 }
 
-/// SCM_RIGHTS message payload carrying VNode references across process boundaries
-pub struct ScmRightsMsg {
-    pub passed_vnodes: Seq<u64>,
+pub open spec fn is_listening(k: SockKind) -> bool {
+    matches!(k, SockKind::Listening { .. })
 }
 
-/// State of a receiving process FD table before and after recvmsg
-pub struct ProcessFdTable {
-    pub entries: Seq<Option<FdEntry>>,
+pub open spec fn is_connected(k: SockKind) -> bool {
+    matches!(k, SockKind::Connected)
 }
 
-/// Find lowest available FD index >= min_fd in an FD table
-pub open spec fn lowest_available_fd(table: ProcessFdTable, min_fd: int) -> int
-    decreases table.entries.len() - min_fd
-{
-    if min_fd < 0 || min_fd >= table.entries.len() {
-        min_fd
-    } else if table.entries[min_fd].is_none() {
-        min_fd
-    } else {
-        lowest_available_fd(table, min_fd + 1)
+pub open spec fn backlog_of(k: SockKind) -> int {
+    match k {
+        SockKind::Listening { backlog, .. } => backlog,
+        _ => 0,
     }
 }
 
-/// INVARIANT: SCM_RIGHTS preserves VNode identity (passed vnode ID is preserved in target FD table)
-pub proof fn scm_rights_preserves_vnode_id(sent_vnode_id: u64, installed_entry: FdEntry)
-    requires
-        installed_entry.vnode_id == sent_vnode_id,
-    ensures
-        installed_entry.vnode_id == sent_vnode_id,
-{
-    assert(installed_entry.vnode_id == sent_vnode_id);
+pub open spec fn pending_len_of(k: SockKind) -> int {
+    match k {
+        SockKind::Listening { pending_len, .. } => pending_len,
+        _ => 0,
+    }
 }
 
-/// INVARIANT: Number of transferred descriptors equals received descriptors
-pub proof fn scm_rights_count_preserved(sent: ScmRightsMsg, received_len: int)
+pub open spec fn pending_head_of(k: SockKind) -> Cred {
+    match k {
+        SockKind::Listening { pending_head, .. } => pending_head,
+        _ => zero_cred(),
+    }
+}
+
+pub open spec fn pending_head_valid_of(k: SockKind) -> bool {
+    match k {
+        SockKind::Listening { pending_head_valid, .. } => pending_head_valid,
+        _ => false,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// sys_bind / sys_listen
+// -----------------------------------------------------------------------------
+
+/// `sys_bind` AF_UNIX arm: `Unbound -> Listening{backlog: 16}` with the
+/// binder's cred captured as `own_cred`.
+pub open spec fn bind_transition(s: SockState, binder: Cred) -> SockState {
+    SockState {
+        kind: SockKind::Listening {
+            backlog: 16,
+            pending_len: 0,
+            pending_head: zero_cred(),
+            pending_head_valid: false,
+        },
+        peer_some: s.peer_some,
+        peer: s.peer,
+        own_some: true,
+        own: binder,
+    }
+}
+
+pub proof fn bind_installs_binder_own_cred(s: SockState, binder: Cred)
     requires
-        received_len == sent.passed_vnodes.len(),
+        s.kind == SockKind::Unbound,
     ensures
-        received_len == sent.passed_vnodes.len(),
+        bind_transition(s, binder).own_some &&
+        bind_transition(s, binder).own == binder &&
+        is_listening(bind_transition(s, binder).kind) &&
+        backlog_of(bind_transition(s, binder).kind) == 16 &&
+        pending_len_of(bind_transition(s, binder).kind) == 0 &&
+        !pending_head_valid_of(bind_transition(s, binder).kind) &&
+        bind_transition(s, binder).peer_some == s.peer_some,
 {
-    assert(received_len == sent.passed_vnodes.len());
+    assert(bind_transition(s, binder).own == binder);
+}
+
+/// `sys_listen` backlog clamp, `backlog.clamp(1, 128)` in the kernel.
+pub open spec fn clamp_backlog(req: int) -> int {
+    if req < 1 {
+        1
+    } else if req > 128 {
+        128
+    } else {
+        req
+    }
+}
+
+pub proof fn clamp_backlog_bounds(req: int)
+    ensures
+        1 <= clamp_backlog(req) && clamp_backlog(req) <= 128,
+{
+    if req < 1 {
+        assert(clamp_backlog(req) == 1);
+    } else if req > 128 {
+        assert(clamp_backlog(req) == 128);
+    } else {
+        assert(clamp_backlog(req) == req);
+    }
+}
+
+/// `sys_listen` on a unix listener: only the backlog changes.
+pub open spec fn listen_transition(s: SockState, req: int) -> SockState {
+    match s.kind {
+        SockKind::Listening { pending_len, pending_head, pending_head_valid, .. } =>
+            SockState {
+                kind: SockKind::Listening {
+                    backlog: clamp_backlog(req),
+                    pending_len,
+                    pending_head,
+                    pending_head_valid,
+                },
+                peer_some: s.peer_some,
+                peer: s.peer,
+                own_some: s.own_some,
+                own: s.own,
+            },
+        _ => s,
+    }
+}
+
+pub proof fn listen_clamps_backlog(s: SockState, req: int)
+    requires
+        is_listening(s.kind),
+    ensures
+        1 <= backlog_of(listen_transition(s, req).kind) &&
+        backlog_of(listen_transition(s, req).kind) <= 128 &&
+        pending_len_of(listen_transition(s, req).kind) == pending_len_of(s.kind) &&
+        pending_head_of(listen_transition(s, req).kind) == pending_head_of(s.kind),
+{
+    clamp_backlog_bounds(req);
+    assert(backlog_of(listen_transition(s, req).kind) == clamp_backlog(req));
+}
+
+// -----------------------------------------------------------------------------
+// sys_connect: pending enqueue (server direction) + client-end install
+// -----------------------------------------------------------------------------
+
+/// Listener side of `sys_connect`: enqueue the client's cred. The kernel
+/// rejects the connect outright when `pending.len() >= backlog`, which is
+/// the precondition of the enqueue lemmas below.
+pub open spec fn enqueue_transition(listener: SockState, client_cred: Cred) -> SockState {
+    match listener.kind {
+        SockKind::Listening { backlog, pending_len, pending_head, pending_head_valid } =>
+            SockState {
+                kind: SockKind::Listening {
+                    backlog,
+                    pending_len: pending_len + 1,
+                    pending_head: if pending_len == 0 { client_cred } else { pending_head },
+                    pending_head_valid: if pending_len == 0 { true } else { pending_head_valid },
+                },
+                peer_some: listener.peer_some,
+                peer: listener.peer,
+                own_some: listener.own_some,
+                own: listener.own,
+            },
+        _ => listener,
+    }
+}
+
+pub proof fn enqueue_sets_head_when_empty(listener: SockState, client_cred: Cred)
+    requires
+        is_listening(listener.kind) && pending_len_of(listener.kind) == 0,
+    ensures
+        pending_head_of(enqueue_transition(listener, client_cred).kind) == client_cred &&
+        pending_head_valid_of(enqueue_transition(listener, client_cred).kind) &&
+        pending_len_of(enqueue_transition(listener, client_cred).kind) == 1,
+{
+    assert(pending_head_of(enqueue_transition(listener, client_cred).kind) == client_cred);
+}
+
+pub proof fn enqueue_preserves_head_when_nonempty(listener: SockState, client_cred: Cred)
+    requires
+        is_listening(listener.kind) && pending_len_of(listener.kind) > 0,
+    ensures
+        pending_head_of(enqueue_transition(listener, client_cred).kind) ==
+            pending_head_of(listener.kind) &&
+        pending_head_valid_of(enqueue_transition(listener, client_cred).kind) ==
+            pending_head_valid_of(listener.kind) &&
+        pending_len_of(enqueue_transition(listener, client_cred).kind) ==
+            pending_len_of(listener.kind) + 1,
+{
+    assert(
+        pending_head_of(enqueue_transition(listener, client_cred).kind) ==
+            pending_head_of(listener.kind)
+    );
+}
+
+pub proof fn enqueue_respects_backlog(listener: SockState, client_cred: Cred)
+    requires
+        is_listening(listener.kind) &&
+        pending_len_of(listener.kind) < backlog_of(listener.kind),
+    ensures
+        pending_len_of(enqueue_transition(listener, client_cred).kind) <=
+            backlog_of(enqueue_transition(listener, client_cred).kind) &&
+        backlog_of(enqueue_transition(listener, client_cred).kind) == backlog_of(listener.kind),
+{
+    assert(
+        backlog_of(enqueue_transition(listener, client_cred).kind) == backlog_of(listener.kind)
+    );
+    assert(
+        pending_len_of(enqueue_transition(listener, client_cred).kind) ==
+            pending_len_of(listener.kind) + 1
+    );
+}
+
+/// Client side of `sys_connect`: the connecting socket becomes
+/// `Connected` with the *listener's* cred as its peer (the kernel applies
+/// no precondition on the client socket's prior kind — it overwrites it).
+pub open spec fn connect_client_transition(client: SockState, listener: SockState) -> SockState {
+    SockState {
+        kind: SockKind::Connected,
+        peer_some: true,
+        peer: if listener.own_some { listener.own } else { zero_cred() },
+        own_some: client.own_some,
+        own: client.own,
+    }
+}
+
+pub proof fn connect_client_peer_is_listener_own(client: SockState, listener: SockState)
+    requires
+        listener.own_some,
+    ensures
+        connect_client_transition(client, listener).peer == listener.own &&
+        connect_client_transition(client, listener).peer_some &&
+        is_connected(connect_client_transition(client, listener).kind),
+{
+    assert(connect_client_transition(client, listener).peer == listener.own);
+}
+
+pub proof fn connect_client_peer_zero_when_listener_cred_absent(
+    client: SockState,
+    listener: SockState,
+)
+    requires
+        !listener.own_some,
+    ensures
+        connect_client_transition(client, listener).peer == zero_cred() &&
+        connect_client_transition(client, listener).peer_some &&
+        is_connected(connect_client_transition(client, listener).kind),
+{
+    assert(connect_client_transition(client, listener).peer == zero_cred());
+}
+
+// -----------------------------------------------------------------------------
+// sys_accept4 / sys_socketpair
+// -----------------------------------------------------------------------------
+
+/// Listener side of `sys_accept4`: pop the pending head, returning the
+/// cred the accepted socket is built with.
+pub open spec fn accept_transition(listener: SockState) -> (SockState, Cred) {
+    match listener.kind {
+        SockKind::Listening { backlog, pending_len, pending_head, .. } => (
+            SockState {
+                kind: SockKind::Listening {
+                    backlog,
+                    pending_len: if pending_len > 0 { pending_len - 1 } else { 0 },
+                    pending_head,
+                    pending_head_valid: false,
+                },
+                peer_some: listener.peer_some,
+                peer: listener.peer,
+                own_some: listener.own_some,
+                own: listener.own,
+            },
+            pending_head,
+        ),
+        _ => (listener, zero_cred()),
+    }
+}
+
+pub open spec fn accepted_cred(listener: SockState) -> Cred {
+    accept_transition(listener).1
+}
+
+pub open spec fn after_accept(listener: SockState) -> SockState {
+    accept_transition(listener).0
+}
+
+/// The accepted socket constructed by `sys_accept4` from the popped cred:
+/// `Connected`, peer = that cred, own = the listener's own cred.
+pub open spec fn accepted_socket(listener: SockState) -> SockState {
+    SockState {
+        kind: SockKind::Connected,
+        peer_some: true,
+        peer: accepted_cred(listener),
+        own_some: listener.own_some,
+        own: listener.own,
+    }
+}
+
+pub proof fn accept_installs_pending_head_cred(listener: SockState)
+    requires
+        is_listening(listener.kind) &&
+        pending_head_valid_of(listener.kind) &&
+        pending_len_of(listener.kind) > 0,
+    ensures
+        accepted_socket(listener).peer == pending_head_of(listener.kind) &&
+        accepted_socket(listener).peer_some &&
+        is_connected(accepted_socket(listener).kind),
+{
+    assert(accepted_socket(listener).peer == pending_head_of(listener.kind));
+}
+
+pub proof fn accept_from_singleton_pending_empties_queue(listener: SockState)
+    requires
+        is_listening(listener.kind) && pending_len_of(listener.kind) == 1,
+    ensures
+        pending_len_of(after_accept(listener).kind) == 0,
+{
+    assert(pending_len_of(after_accept(listener).kind) == 0);
+}
+
+/// One end of an AF_UNIX `sys_socketpair`: peer and own are both the
+/// creator (both ends belong to the creator).
+pub open spec fn socketpair_end(creator: Cred) -> SockState {
+    SockState {
+        kind: SockKind::Connected,
+        peer_some: true,
+        peer: creator,
+        own_some: true,
+        own: creator,
+    }
+}
+
+pub proof fn socketpair_peer_and_own_are_creator(creator: Cred)
+    ensures
+        socketpair_end(creator).peer == creator &&
+        socketpair_end(creator).peer_some &&
+        socketpair_end(creator).own == creator &&
+        is_connected(socketpair_end(creator).kind),
+{
+    assert(socketpair_end(creator).peer == creator);
 }
 
 fn main() {

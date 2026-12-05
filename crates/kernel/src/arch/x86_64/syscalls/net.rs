@@ -117,6 +117,10 @@ pub struct SockInner {
     pub netlink_rx: VecDeque<Vec<u8>>,
     /// Peer credentials (pid, uid, gid) for SO_PEERCRED.
     pub peer_cred: Option<(u32, u32, u32)>,
+    /// This socket's own (binder/creator) credentials. Set at `sys_bind`
+    /// for AF_UNIX listeners; a connecting client copies it into its
+    /// `peer_cred` at connect time — the client end's peer is the server.
+    pub own_cred: Option<(u32, u32, u32)>,
     /// Local address bound to this socket. Encoded as raw bytes:
     ///   - filesystem path: the path bytes (never starts with NUL)
     ///   - abstract name:   [0] + name bytes (always starts with NUL)
@@ -659,6 +663,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             netlink_proto: if domain == AF_NETLINK { _protocol as u16 } else { 0 },
             netlink_rx: VecDeque::new(),
             peer_cred: None,
+            own_cred: None,
             local_addr: None,
             peer_addr: None,
         };
@@ -955,11 +960,21 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
         Some(k) => k,
         None => return EINVAL,
     };
+    // Bind is the identity-establishing moment for a server socket:
+    // capture the binder's cred so a future connecting client's
+    // SO_PEERCRED reports the server, not itself.
+    let binder_cred = crate::tasks::current_thread()
+        .map(|t| {
+            let p = t.process.lock();
+            (p.pid as u32, p.uid, p.gid)
+        })
+        .unwrap_or((0, 0, 0));
     {
         let mut s = sock.lock();
         if !matches!(s.kind, SockKind::Unbound) {
             return EINVAL;
         }
+        s.own_cred = Some(binder_cred);
         s.local_addr = Some(key.clone());
         s.kind = SockKind::Listening {
             addr: key.clone(),
@@ -1198,6 +1213,10 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
 
     let stream = Arc::new(UnixStream::new());
     let mut dbus_log_pid: Option<u32> = None;
+    // Installed as the client end's peer_cred below: the *listener's*
+    // cred (captured at its bind), never `client_cred`.
+    let mut listener_cred: (u32, u32, u32) = (0, 0, 0);
+    let mut listener_local_addr: Vec<u8> = Vec::new();
     // Capture the client's own bound address (if any) before we overwrite the
     // socket kind; it becomes the peer address seen by the accepted socket.
     let client_local_addr = {
@@ -1206,6 +1225,8 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
     };
     {
         let mut l = listener.lock();
+        listener_cred = l.own_cred.unwrap_or((0, 0, 0));
+        listener_local_addr = l.local_addr.clone().unwrap_or_default();
         match &mut l.kind {
             SockKind::Listening { pending, backlog, addr: laddr, .. } => {
                 if pending.len() >= *backlog {
@@ -1229,7 +1250,11 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
         let mut s = sock.lock();
         // The peer (listener) address is what we connected to. The client's
         // own local address is whatever it was bound to before (None = unnamed).
-        s.peer_addr = Some(listener.lock().local_addr.clone().unwrap_or_default());
+        s.peer_addr = Some(listener_local_addr);
+        // Client end's peer is the server: install the listener's cred
+        // captured at its bind (read under the listener lock above, so no
+        // nested sock -> listener lock here).
+        s.peer_cred = Some(listener_cred);
         s.kind = SockKind::Connected(stream, 0);
     }
     0
@@ -1410,6 +1435,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
             };
             let _ = lpath;
             let mut s = sock.lock();
+            let listener_own_cred = s.own_cred;
             if let SockKind::Listening { pending, addr: laddr, .. } = &mut s.kind {
                 if let Some((stream, client_end, peer_cred, client_addr)) = pending.pop_front() {
                     let listener_addr = laddr.clone();
@@ -1424,6 +1450,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                         netlink_proto: 0,
                         netlink_rx: VecDeque::new(),
                         peer_cred: Some(peer_cred),
+                        own_cred: listener_own_cred,
                         local_addr: Some(listener_addr),
                         peer_addr: client_addr,
                     };
@@ -2488,6 +2515,7 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
             netlink_proto: 0,
             netlink_rx: VecDeque::new(),
             peer_cred: Some(current_cred),
+            own_cred: Some(current_cred),
             local_addr: None,
             peer_addr: None,
         }))
