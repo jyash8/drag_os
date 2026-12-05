@@ -282,31 +282,39 @@ tick off only when implemented and verified.
   weak, I3 epoll pipe/depth divergences, M1 AGENTS §13 stale counts.
   Integrated into the pid1/reaping plan as Task 7
   (`docs/superpowers/plans/2026-12-05-pid1-reaping.md`).
-- [ ] **Kernel bugs found by Verus Step 6 audit** — (a) `fs/ns.rs`
+- [x] **Kernel bugs found by Verus Step 6 audit** — FIXED 2026-12-05 (5bb9e01). (a) `fs/ns.rs`
   `map_uid`/`unmap_uid`/`map_gid` return identity for ANY empty map,
   contradicting the empty-child OVERFLOW_ID unit test/comment
   (`ns.rs:88-90,102-103,116-117,366-372`): fix mapping or fix test+comment
   to match intended semantics. (b) `sys_shmat` never increments
   `nattch` (`ipc/sysv.rs:196-245`; only creation + `fetch_sub` in
   `dec_nattch`): attach accounting broken, `shmdt` at nattch 0 wraps.
-- [ ] **TLB-shootdown wedge follow-up (gates bubblewrap acceptance)** —
-  Epiphany boots wedge (guest spin/silence ~15s in, no TLB-timeout lines,
-  no panic) on all post-0353b57 kernels; pre-serialization boots
-  (render1, 8g_fix) stayed responsive 218-225s (206b1e9-era evidence in
-  Task 6 report). ~65% attributed to commit 0353b57 (serialized shootdown:
-  unbounded `TLB_SHOOTDOWN_LOCK` acquire spin + ack budget raised
-  50k/1M→200M + IPI resend — lock-vs-budget NOT yet discriminated).
-  First step (mandatory before any redesign): discriminating boots —
-  lock-only revert vs budget-only revert — with Ctrl+Alt+F10 NMI hang
-  dump captured on wedge. No document may claim "boot smoke green"
-  until this lands; bubblewrap acceptance (item 5) is gated on it.
-- [ ] **Ptrace permission audit** — `PTRACE_ATTACH` has no
-  parent/uid/permission check (`misc.rs:859-883`); `PTRACE_KILL` /
-  detach-injected SIGKILL reach init via the pid=0 fail-open in the
-  PID-1 delivery guard (`tasks.rs` `queued_init_killstop_permitted`).
-  Pre-existing, found in Task 5 review. Fix: attach permission checks
-  + explicit kernel-sender encoding instead of pid=0 exemption.
-- [ ] **SA_NOCLDWAIT guest coverage** — auto-reap NoCldWait arm and
+- [ ] **Epiphany-boot wedge follow-up (gates bubblewrap acceptance)** —
+  UPDATED 2026-12-05 with captured evidence: the wedge is a kernel
+  PANIC in alloc BTreeMap `insert_recursing` (InotifyState.watches,
+  BTreeMap<i32,(String,u32)>) while holding the inotify spinlock —
+  node `len` corrupted to ~910 during leaf split at Epiphany startup.
+  Panicking core halts IF=0; other core spins forever in SpinLock::lock
+  on the held lock; one TLB-shootdown timeout line may appear (symptom,
+  core never acks). Earlier "~65% shootdown serialization" attribution
+  is SUPERSEDED: render2/smoke wedges are consistent with the same
+  panic (panic print blocked behind the lock). Frame double-alloc/free
+  guards (frame.rs) added permanently; slab poison/double-free
+  diagnostics added temporarily — neither fired in 4 boots (corruption
+  writer still unidentified; inotify storm probe passes in isolation).
+  Next steps: (1) heap-integrity instrumentation in fallback allocator
+  (LinkedListAllocator blocks >2048 not covered by slab checks);
+  (2) discriminate writer via targeted stress probes mixing inotify +
+  ext2 cache + DMA; (3) Ctrl+Alt+F10 NMI dump on next wedge.
+  No document may claim "boot smoke green" until this lands;
+  bubblewrap acceptance (item 5) is gated on it.
+- [ ] **Ptrace permission audit** — attach permission check LANDED
+  2026-12-05 (5bb9e01: ancestor-or-suid/sgid-match in PTRACE_ATTACH/SEIZE).
+  Remaining: `PTRACE_KILL` / detach-injected SIGKILL still reach init via
+  the pid=0 fail-open in the PID-1 delivery guard (`tasks.rs`
+  `queued_init_killstop_permitted`) — fix by explicit kernel-sender
+  encoding instead of pid=0 exemption. Pre-existing, found in Task 5 review.
+- [x] **SA_NOCLDWAIT guest coverage** — DONE 2026-12-05 (5bb9e01, probe case 3b). Auto-reap NoCldWait arm and
   adoption-time (site b) auto-reap arms are code-reviewed only; add a
   handler+SA_NOCLDWAIT probe case (handler runs, wait4→ECHILD,
   /proc gone) before sub-project sign-off claims full coverage.
