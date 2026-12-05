@@ -59,6 +59,9 @@ Out of scope (separate sub-projects, in planned order):
 3. Seccomp hardening audit.
 4. Cgroups v2 (today `CgroupNamespace` in `fs/ns.rs:411` is an empty
    placeholder — "no cgroup hierarchy exists in this kernel").
+5. Bubblewrap acceptance: stage `bwrap` + `libcap` and make an
+   unprivileged sandbox run end-to-end (see audit below); gap fixups
+   discovered there land in whichever sub-project owns the area.
 
 ## Design
 
@@ -237,6 +240,42 @@ Regression: `job_control`, `job_control_stop`, `epoll_basic`,
 `nginx_server` (fork-heavy), plus a normal boot smoke (mywima +
 Epiphany start; dbus-spawned orphans adopted and reaped by draginit
 rather than leaking).
+
+## Bubblewrap prerequisites (audit, 2026-12-05)
+
+Bubblewrap (`bwrap` 0.13.1 on the host; needs `libcap.so.2`) is the
+end-to-end acceptance test for this whole stack: it unshares
+user/mount/uts/ipc/net/pid namespaces, writes uid/gid maps, builds a
+tmpfs rootfs with bind mounts, `pivot_root(".", ".")`, remounts
+`/proc` for the new pid namespace, drops the capability bounding
+set, sets `PR_SET_NO_NEW_PRIVS`, installs a seccomp trap for
+post-setup namespace/mount syscalls, then execs the payload as
+pid 1 of the new namespace. Audit against today's tree (several
+bwrap-driven fixes already landed in earlier work):
+
+| Requirement | Status today | Remaining gap |
+|---|---|---|
+| `CLONE_NEWUSER/NEWNS/NEWUTS/NEWIPC/NEWNET/NEWPID/NEWCGROUP` via clone + unshare, incl. the `CAP_SYS_ADMIN`-in-userns exception | Present (`proc.rs`, `misc.rs` `sys_unshare`) | — |
+| `/proc/self/uid_map`·`gid_map`·`setgroups` writes | Present, single-extent only (`fs/procfs.rs`) — matches bwrap's single-line writes | Multi-extent maps return EINVAL (acceptable for bwrap) |
+| Mount-ns stacking, `pivot_root(".", ".")`, `umount2(MNT_DETACH)` | Present (AGENTS.md §12 invariants) | — |
+| tmpfs rootfs, device-node creation on tmpfs, devtmpfs | Present basic (`fs/tmpfs`, mount.rs) | Verify bwrap `--dev` binds during acceptance |
+| `MS_REC\|MS_SLAVE\|MS_PRIVATE` | Accepted no-ops (no propagation model) | — |
+| `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE` | Present (dumpable fix was bwrap-driven) | — |
+| `PR_CAPBSET_DROP/READ`, `capset` | Present | — |
+| Seccomp trap after setup (`SECCOMP_RET_KILL_PROCESS` enforced in dispatcher, unknown actions fail-closed) | Present (`syscalls/seccomp.rs`, `mod.rs` dispatch) | Install-path hardening audited in sub-project 3 |
+| Payload runs as pid-ns init; its exit is waitable by the outer supervisor; ns death SIGKILLs members; orphans inside the ns reparent to ns init | **Gap — covered by this sub-project** (§2 teardown, §4 ancestor rule, §5 non-global init must not panic) | This spec |
+| `/proc` remounted for the new pid namespace (`/proc/self`, numeric entries in local pids) | Partial: procfs is global-synthetic, `/proc/self/fd` readlink is faked in `sys_readlinkat` | Verify local-pid translation during acceptance; fix in acceptance gap-fixups |
+| `sethostname` (UTS ns), `setns`, rlimits | Present | — |
+| `devpts` mount | Unknown | Optional bwrap path (`--devpts`); check only if acceptance needs it |
+| bwrap binary staged in guest | **Absent** (host `/usr/bin/bwrap` 0.13.1 + `libcap.so.2` exist) | Stage via `stage_bin_with_libs` in acceptance sub-project |
+
+Acceptance test (sub-project 5): test-mode probe drops to uid 1000
+(bwrap's unprivileged path — as root it would skip userns entirely
+and prove nothing), then execs
+`bwrap --unshare-all --die-with-parent --proc /proc --dev /dev --ro-bind /usr /usr /bin/sh -c 'id; head -2 /proc/self/status; echo BWRAP_OK'`,
+asserting the markers reach COM1. Failures found there are fixed in
+the owning sub-project (or as small gap-fixups recorded against
+this section).
 
 ## Risks / open points baked into this design
 
