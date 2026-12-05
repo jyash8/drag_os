@@ -1194,6 +1194,15 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                         pid: child_pid,
                         value: 0,
                     });
+                    // A stopped victim must become dispatchable or the
+                    // queued SIGKILL is never delivered (pick_next skips
+                    // stopped threads forever). Mirrors sys_kill's
+                    // stopped branch: queue the signal, then clear the
+                    // stopped state so the scheduler reaches it.
+                    if p.status == ProcessStatus::Stopped {
+                        p.status = ProcessStatus::Running;
+                        p.stopped.store(false, Ordering::Release);
+                    }
                     killed_pids.push(p.pid);
                 }
             }
@@ -1209,22 +1218,63 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         // orphan is already a zombie, the adopter gets the standard
         // SIGCHLD via notify_child_exit — Task 4 gates that send on the
         // adopter's SIGCHLD disposition inside the helper.
+        //
+        // The adopter can die between resolve_adopter and the push (the
+        // fallback scan widens the window): pushing onto a zombie after
+        // its own exit-path drain would leak the orphan in a dead
+        // process's list. So liveness is rechecked *under the adopter
+        // lock, in the same hold as the push* — either the push lands
+        // before the adopter's Zombie marking (and its drain, which
+        // takes this same lock, sees the orphan and re-resolves it) or
+        // the check refuses. On refusal, re-resolve. Bounded retries:
+        // each failure means a distinct candidate died concurrently;
+        // after MAX_ADOPT_ATTEMPTS the orphan keeps its dead ppid, the
+        // spec §2 no-adopter edge case, rather than spinning here.
+        const MAX_ADOPT_ATTEMPTS: usize = 4;
         for orphan in &orphans {
-            if let Some(adopter) = resolve_adopter(orphan) {
-                let (orphan_pid, orphan_zombie) = {
+            for _attempt in 0..MAX_ADOPT_ATTEMPTS {
+                let Some(adopter) = resolve_adopter(orphan) else {
+                    break;
+                };
+                let (adopter_pid, orphan_pid, orphan_zombie) = {
                     let adopter_pid = adopter.lock().pid;
                     let mut op = orphan.lock();
                     let orphan_pid = op.pid;
                     op.ppid = adopter_pid;
                     let zombie = op.status == ProcessStatus::Zombie;
-                    (orphan_pid, zombie)
+                    (adopter_pid, orphan_pid, zombie)
                 };
-                adopter.lock().children.push(orphan.clone());
+                let pushed = {
+                    let mut ap = adopter.lock();
+                    if ap.status != ProcessStatus::Zombie {
+                        ap.children.push(orphan.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !pushed {
+                    // Adopter died after resolving (its ppid chain will
+                    // be walked past by the next resolve_adopter call,
+                    // zombies being skipped). Retry with a fresh resolve;
+                    // no SIGCHLD is sent to a dead adopter.
+                    continue;
+                }
                 if orphan_zombie {
                     notify_child_exit(&adopter, orphan_pid);
+                    // Lost-wakeup compensation: the orphan's own exit
+                    // already ran its CHILD_WAIT_QUEUE wake against its
+                    // *old* ppid, so an adopter parked in wait4 would
+                    // never be woken for this adopted zombie. Sweep its
+                    // wait queues by pid (no process lock held here —
+                    // wake_parked_for_pid takes SCHEDULER -> wait-queues
+                    // with try_lock, AGENTS.md §1).
+                    wake_parked_for_pid(adopter_pid);
                 }
+                break;
             }
-            // No adopter: orphan keeps its dead ppid (spec §2 edge case).
+            // No adopter (or retries exhausted): orphan keeps its dead
+            // ppid (spec §2 edge case).
         }
 
         // Global PID 1 exiting is fatal (spec §5): deterministic halt
