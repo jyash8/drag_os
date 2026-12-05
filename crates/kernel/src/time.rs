@@ -429,6 +429,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     let tick_start = unsafe { core::arch::x86_64::_rdtsc() };
     if crate::smp::current_cpu_id() == 0 {
         TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::vdso::tick_update();
         // Expire timed futex/epoll waits (parked, never spinning).
         crate::tasks::wake_expired_waiters(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
         // POSIX interval timers: expire due timers and queue their signals.

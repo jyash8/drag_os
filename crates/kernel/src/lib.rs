@@ -27,6 +27,7 @@ pub mod smp;
 pub mod net;
 pub mod tasks;
 pub mod time;
+pub mod vdso;
 pub mod trace;
 pub mod users;
 pub mod worker;

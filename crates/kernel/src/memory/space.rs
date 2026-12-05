@@ -225,6 +225,14 @@ pub fn fork_address_space_with_vmas(
                         *child_pt.entry_mut(pti) = pte;
                         continue;
                     }
+                    if crate::vdso::is_vdso_range(vaddr) {
+                        // Shared vDSO/vvar frames: copy verbatim, never
+                        // COW-accounted (kernel-owned for its lifetime;
+                        // freeing them on any process exit corrupts
+                        // every other address space mapping them).
+                        *child_pt.entry_mut(pti) = pte;
+                        continue;
+                    }
                     if pte.flags().contains(PageTableFlags::FILE_CACHE) {
                         // A forked process must not retain write access to a cached
                         // library page. Copy the parent PTE; if it is writable,
@@ -441,6 +449,9 @@ pub fn destroy_address_space_with_vmas(
                             | ((pdi as u64) << 21)
                             | ((pti as u64) << 12);
                         if is_device_vaddr(vmas, vaddr) {
+                            continue;
+                        }
+                        if crate::vdso::is_vdso_range(vaddr) {
                             continue;
                         }
                         if pte.flags().contains(PageTableFlags::FILE_CACHE) {
@@ -1170,6 +1181,10 @@ pub fn unmap_user_range(
 ) {
     let mut page = start;
     while page < end {
+        if crate::vdso::is_vdso_range(page) {
+            page += PAGE_SIZE;
+            continue;
+        }
         let entry_copy = leaf_entry_current(VirtAddr(page), phys_offset).cloned();
         let should_unmap = entry_copy.is_some();
         if let Some(e) = entry_copy {

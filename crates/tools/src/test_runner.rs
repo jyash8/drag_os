@@ -149,6 +149,15 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // vDSO: AT_SYSINFO_EHDR present, clock_gettime monotonic
+        // under vdso fast path, realtime/gettimeofday sanity.
+        TestCase {
+            name: "vdso_probe",
+            command: "/usr/bin/vdso_probe; echo VDSO_RC=$?",
+            expected: &["VDSO_PASS", "VDSO_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

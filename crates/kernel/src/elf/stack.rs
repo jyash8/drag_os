@@ -45,7 +45,7 @@ pub unsafe fn prepare_user_stack(
 
     rsp &= !0xF; // 16-byte align
 
-    let aux_pairs = if arg_count == 0 { 14 } else { 15 };
+    let aux_pairs = if arg_count == 0 { 16 } else { 17 };
     let items = 1 + (arg_count + 1) + (env_count + 1) + (aux_pairs * 2);
     unsafe {
         if items % 2 != 0 {
@@ -55,6 +55,13 @@ pub unsafe fn prepare_user_stack(
         // --- AUXILIARY VECTOR (Pushed in reverse order: Value, Type) ---
         push_u64(&mut rsp, 0);
         push_u64(&mut rsp, 0); // AT_NULL
+        {
+            let (vdso_ehdr, vdso_clock_gettime) = crate::vdso::auxv_addrs();
+            push_u64(&mut rsp, vdso_ehdr);
+            push_u64(&mut rsp, 33); // AT_SYSINFO_EHDR
+            push_u64(&mut rsp, vdso_clock_gettime);
+            push_u64(&mut rsp, 32); // AT_SYSINFO
+        }
         if arg_count != 0 {
             push_u64(&mut rsp, arg_addrs[0]);
             push_u64(&mut rsp, 31); // AT_EXECFN

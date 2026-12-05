@@ -71,6 +71,10 @@ fn listing_offset(listing: &str, label: &str) -> Option<usize> {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/arch/x86_64/trampoline.asm");
+    println!("cargo:rerun-if-changed=src/vdso_blob.rs");
+    println!("cargo:rerun-if-changed=vdso/link.ld");
+    println!("cargo:rerun-if-changed=vdso/vdso.lds");
+    build_vdso();
 
     let src = "src/arch/x86_64/trampoline.asm";
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
@@ -152,5 +156,48 @@ fn main() {
         ),
     )
     .expect("failed to write trampoline_offsets.rs");
+}
+
+/// Build the vDSO shared object (src/vdso_blob.rs) with the host
+/// rustc + GNU ld, mirroring Ferrite's vdso/build.sh. Emits
+/// `VDSO_BIN=<out>/vdso.so`; vdso.rs `include_bytes!`s it.
+fn build_vdso() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let obj = out.join("vdso_blob.o");
+    let so = out.join("vdso.so");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+
+    let status = Command::new(&rustc)
+        .args(["--edition", "2021", "--crate-type", "lib", "--emit=obj"])
+        .args(["--crate-name", "dragos_vdso"])
+        .args(["--target", "x86_64-unknown-linux-gnu"])
+        .args([
+            "-C", "panic=abort",
+            "-C", "opt-level=3",
+            "-C", "relocation-model=pic",
+            "-C", "debuginfo=0",
+            "-C", "codegen-units=1",
+        ])
+        .arg("-o")
+        .arg(&obj)
+        .arg(manifest.join("src/vdso_blob.rs"))
+        .status()
+        .expect("failed to run rustc for vdso blob");
+    assert!(status.success(), "vdso blob rustc failed");
+
+    let status = Command::new("ld")
+        .args(["-shared", "-nostdlib", "-zmax-page-size=4096", "--gc-sections"])
+        .arg(format!("--version-script={}", manifest.join("vdso/vdso.lds").display()))
+        .arg(format!("-T{}", manifest.join("vdso/link.ld").display()))
+        .args(["-soname=linux-vdso.so.1", "--hash-style=both", "--eh-frame-hdr", "-znorelro", "--build-id=none"])
+        .arg("-o")
+        .arg(&so)
+        .arg(&obj)
+        .status()
+        .expect("failed to run ld for vdso blob; is binutils installed?");
+    assert!(status.success(), "vdso blob ld failed");
+
+    println!("cargo:rustc-env=VDSO_BIN={}", so.display());
 }
 

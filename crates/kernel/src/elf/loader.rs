@@ -472,6 +472,12 @@ pub fn load_elf(
         core::ptr::write_bytes(random_ptr as *mut u8, 0x42, 16);
     }
 
+    // vDSO + shared time page (non-fatal if unavailable: auxv zeroes
+    // make glibc fall back to syscall timekeeping).
+    if !crate::vdso::map_into_current_space(allocator) {
+        crate::dprintln!("[vdso] mapping failed; auxv will carry null");
+    }
+
     let final_rsp = unsafe {
         prepare_user_stack(
             random_ptr,
