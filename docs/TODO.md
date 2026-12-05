@@ -288,3 +288,13 @@ tick off only when implemented and verified.
   lock-only revert vs budget-only revert — with Ctrl+Alt+F10 NMI hang
   dump captured on wedge. No document may claim "boot smoke green"
   until this lands; bubblewrap acceptance (item 5) is gated on it.
+- [ ] **Ptrace permission audit** — `PTRACE_ATTACH` has no
+  parent/uid/permission check (`misc.rs:859-883`); `PTRACE_KILL` /
+  detach-injected SIGKILL reach init via the pid=0 fail-open in the
+  PID-1 delivery guard (`tasks.rs` `queued_init_killstop_permitted`).
+  Pre-existing, found in Task 5 review. Fix: attach permission checks
+  + explicit kernel-sender encoding instead of pid=0 exemption.
+- [ ] **SA_NOCLDWAIT guest coverage** — auto-reap NoCldWait arm and
+  adoption-time (site b) auto-reap arms are code-reviewed only; add a
+  handler+SA_NOCLDWAIT probe case (handler runs, wait4→ECHILD,
+  /proc gone) before sub-project sign-off claims full coverage.
