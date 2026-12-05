@@ -1347,9 +1347,37 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     //   sys_wait4:        parent.process → child.process → PROCESS_TABLE
     //   exit (old/bad):   SCHEDULER → PROCESS_TABLE → parent.process  ← AB-BA
     //   exit (fixed):     PROCESS_TABLE (brief) → parent.process → SCHEDULER
+    // Stale-ppid race: `ppid` was captured when this process was marked
+    // Zombie, before the reparenting block and the fd/DRM teardown above
+    // — a long window. If the parent dies inside it, the parent's own
+    // exit drain adopts this (already-zombie) process at site (b): ppid
+    // rewritten to the adopter, pushed there or auto-reaped by it, and
+    // the adopter notified. Deciding from the captured ppid would act on
+    // a DEAD parent's disposition — including table-removing a child
+    // legitimately adopted by a `No` adopter and still waitable. So
+    // re-read the CURRENT ppid under this process's lock (alone):
+    //   - ppid changed ⇒ adoption already happened at site (b): it pushed
+    //     (or auto-reaped) and queued the single SIGCHLD (none when the
+    //     adopter Ignore-reaped). Skip BOTH removal and notification
+    //     here — notifying again would queue a second SigInfo for the
+    //     same death (the pending bit coalesces; the sigqueue does not).
+    //   - ppid unchanged ⇒ decide under the parent lock, and act ONLY on
+    //     a children position-hit in that same hold. Position miss ⇒ the
+    //     zombie was already handled elsewhere (the parent's wait4
+    //     reaped it, or its drain took the list — incl. the no-adopter
+    //     edge, where the child keeps its dead ppid): skip both removal
+    //     and notification rather than trusting a stale/dead parent.
+    //     The hit gate also closes the residual race where adoption
+    //     happens between the ppid re-read above and the parent lock:
+    //     by then the dead parent's list is drained, so we miss + skip.
+    let cur_ppid = if is_last_thread {
+        old_thread.process.lock().ppid
+    } else {
+        0
+    };
     let parent_arc: Option<alloc::sync::Arc<crate::arch::sync::spinlock::SpinLock<Process>>> =
-        if is_last_thread && ppid != 0 {
-            PROCESS_TABLE.lock().get(&ppid).cloned()
+        if is_last_thread && cur_ppid != 0 {
+            PROCESS_TABLE.lock().get(&cur_ppid).cloned()
             // PROCESS_TABLE lock dropped immediately at end of expression
         } else {
             None
@@ -1368,25 +1396,30 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // here; notify_child_exit drops the parent lock before waking
     // pipe waiters.
     if let Some(ref p) = parent_arc {
-        let reap = {
-            let mut pp = p.lock();
-            let disposition = parent_auto_reaps(&pp);
-            if disposition != AutoReap::No
-                && let Some(pos) =
-                    pp.children.iter().position(|c| Arc::ptr_eq(c, &old_thread.process))
-            {
-                pp.children.remove(pos);
-            }
-            disposition
-        };
-        match reap {
-            AutoReap::No => notify_child_exit(p, child_pid),
-            AutoReap::Ignore => {
-                PROCESS_TABLE.lock().remove(&child_pid);
-            }
-            AutoReap::NoCldWait => {
-                PROCESS_TABLE.lock().remove(&child_pid);
-                notify_child_exit(p, child_pid);
+        if cur_ppid == ppid {
+            let (disposition, hit) = {
+                let mut pp = p.lock();
+                let disposition = parent_auto_reaps(&pp);
+                let pos =
+                    pp.children.iter().position(|c| Arc::ptr_eq(c, &old_thread.process));
+                if disposition != AutoReap::No
+                    && let Some(pos) = pos
+                {
+                    pp.children.remove(pos);
+                }
+                (disposition, pos.is_some())
+            };
+            if hit {
+                match disposition {
+                    AutoReap::No => notify_child_exit(p, child_pid),
+                    AutoReap::Ignore => {
+                        PROCESS_TABLE.lock().remove(&child_pid);
+                    }
+                    AutoReap::NoCldWait => {
+                        PROCESS_TABLE.lock().remove(&child_pid);
+                        notify_child_exit(p, child_pid);
+                    }
+                }
             }
         }
     }
