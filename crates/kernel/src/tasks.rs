@@ -28,6 +28,7 @@ use crate::{
     memory::vma::VmaList,
 };
 
+use crate::fs::ns::PidNamespace;
 use crate::smp::CPUS;
 
 mod wait;
@@ -541,6 +542,79 @@ impl Process {
 /// caller may hold `members` when calling this.
 pub fn is_init_process(p: &Process) -> bool {
     p.namespaces.pidns.to_local(p.pid) == Some(1)
+}
+
+/// True iff `ancestor` is a strict ancestor of `ns` in the pid-namespace
+/// parent chain (`ns` itself does not count: a same-namespace sender is
+/// never an ancestor of its own namespace's init).
+///
+/// Compared by `id`, not `Arc::ptr_eq`: ids come from the monotonic
+/// `NEXT_PIDNS_ID` counter (fs/ns.rs), are unique per `PidNamespace`
+/// construction, and are never reused, so id equality is at least as
+/// strong as allocation identity. Parent links today do store
+/// `Arc::clone` of the parent allocation (clone NEWPID in proc.rs,
+/// unshare in misc.rs; fork shares via `Arc::clone` in `fork_from`), so
+/// `ptr_eq` would also work — but `id` stays correct even if a parent
+/// link is ever rebuilt as a fresh `Arc`. Takes no locks: `parent` is an
+/// immutable `Option<Arc>` set at construction.
+fn pidns_is_strict_ancestor(ancestor: &PidNamespace, ns: &PidNamespace) -> bool {
+    let mut cur = ns.parent.as_ref();
+    while let Some(a) = cur {
+        if a.id == ancestor.id {
+            return true;
+        }
+        cur = a.parent.as_ref();
+    }
+    false
+}
+
+/// PID-1 signal protection predicate (spec §4): may a sender in
+/// `sender_ns` deliver `sig` to `target`?
+///
+/// - Non-init target → always permitted.
+/// - `SIGCONT`/`SIGCHLD` → always permitted (the innocuous signals
+///   Linux lets through to init).
+/// - `SIGKILL`/`SIGSTOP` → permitted iff `sender_ns` is a strict
+///   ancestor of the target init's pid namespace. Same-namespace
+///   senders — including init signalling itself — are dropped.
+/// - Anything else → permitted iff a handler is installed on the
+///   target for `sig` (`sa_handler != SIG_DFL`; `SIG_IGN` counts as an
+///   installed disposition — permitted here, ignored at delivery).
+///
+/// Locks `target` alone, briefly. The caller must hold no process lock
+/// (AGENTS.md §1: the spinlock is non-reentrant, and `sender_ns` must be
+/// cloned-and-dropped beforehand for the same reason).
+pub fn signal_permitted_to(
+    target: &SpinLock<Process>,
+    sig: i32,
+    sender_ns: &Arc<PidNamespace>,
+) -> bool {
+    if !(1..=31).contains(&sig) {
+        return true; // callers validate the range; defer to their EINVAL
+    }
+    let p = target.lock();
+    if !is_init_process(&p) {
+        return true;
+    }
+    if sig == SIGCHLD || sig == SIGCONT {
+        return true;
+    }
+    if sig == SIGKILL || sig == SIGSTOP {
+        return pidns_is_strict_ancestor(sender_ns, &p.namespaces.pidns);
+    }
+    p.sigactions[(sig - 1) as usize].sa_handler != SIG_DFL
+}
+
+/// Clone `pid`'s pid namespace out of `PROCESS_TABLE`: brief table lock
+/// (Arc cloned, table dropped), then that process's lock alone — the
+/// established exit-path pattern. No lock is held on entry or exit, so
+/// this is safe to call from the delivery pre-pass after the target's
+/// lock has been dropped (AGENTS.md §1).
+fn sender_pidns(pid: u64) -> Option<Arc<PidNamespace>> {
+    let proc = PROCESS_TABLE.lock().get(&pid).cloned();
+    let proc = proc?;
+    let p = proc.lock();
+    Some(Arc::clone(&p.namespaces.pidns))
 }
 
 impl Drop for Process {
@@ -2003,16 +2077,27 @@ pub fn check_fatal_signal(sig: i32) {
         Some(t) => t,
         None => return,
     };
-    let (handler, masked, pending) = {
+    let (handler, masked, pending, init) = {
         let p = t.process.lock();
         (
             p.sigactions[(sig - 1) as usize].sa_handler,
             t.sigmask,
             (t.pending | p.pending) & (1u64 << (sig - 1)),
+            is_init_process(&p),
         )
     };
     if handler != crate::arch::x86_64::abi::SIG_DFL {
         return; // custom handler or SIG_IGN: tick path handles it
+    }
+    // PID-1 protection (spec §4): handler is SIG_DFL here (the check
+    // above returned otherwise), so a namespace init never dies from
+    // the synchronous self-check either — SIGKILL included: a self-send
+    // comes from its own namespace, never an ancestor. The pending bit
+    // stays queued and deliver_pending's guard drops it at the user
+    // boundary. SIGCHLD/SIGCONT already returned via
+    // sig_default_nonfatal; the explicit excludes keep the rule visible.
+    if init && sig != SIGCHLD && sig != SIGCONT {
+        return;
     }
     if masked & (1u64 << (sig - 1)) != 0 {
         return; // still blocked: stays queued
@@ -2081,6 +2166,54 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
 }
 
 pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
+    // ── PID-1 delivery guard, pre-pass (spec §4) ─────────────────────
+    // Delivery has no sender argument, but every queued signal carries
+    // its sender's global pid in `SigInfo.pid` (sys_kill/tgkill record
+    // `my_pid`). For a SIG_DFL SIGKILL/SIGSTOP aimed at a namespace
+    // init, resolve that sender's pid namespace here — with every
+    // process lock dropped first (TABLE brief → sender alone, §1) — so
+    // the guard below can re-apply the send-site rule at delivery:
+    // ancestor-sent 9/19 still kills/stops the init (probe case 5b),
+    // same-namespace 9/19 queued via an unguarded path is dropped.
+    // The verdict is keyed by sig; the application point re-checks
+    // is-init/handler under the lock and fails closed for 9/19 if the
+    // lowest ready sig changed in between.
+    let init_sender_permitted: Option<(i32, bool)> = {
+        let process = current.process.clone();
+        let p = process.lock();
+        let ready0 = (current.pending | p.pending) & !current.sigmask;
+        if ready0 == 0 || !is_init_process(&p) {
+            None
+        } else {
+            let sig0 = ready0.trailing_zeros() as i32 + 1;
+            let handler0 = p.sigactions[(sig0 - 1) as usize].sa_handler;
+            if handler0 != SIG_DFL || sig0 == SIGCHLD || sig0 == SIGCONT {
+                None
+            } else if sig0 == SIGKILL || sig0 == SIGSTOP {
+                let sender_pid = current
+                    .sigqueue
+                    .iter()
+                    .chain(p.sigqueue.iter())
+                    .find(|i| i.signo == sig0)
+                    .map(|i| i.pid);
+                let target_ns = Arc::clone(&p.namespaces.pidns);
+                drop(p);
+                let permitted = match sender_pid {
+                    // No queued sender (pid 0 / no entry): kernel-internal
+                    // sends — pidns teardown and PTRACE_KILL record
+                    // exactly that — retain their effect. Userspace sends
+                    // always record a sender pid >= 1.
+                    None | Some(0) => true,
+                    Some(sp) => sender_pidns(sp)
+                        .map(|sns| pidns_is_strict_ancestor(&sns, &target_ns))
+                        .unwrap_or(false),
+                };
+                Some((sig0, permitted))
+            } else {
+                Some((sig0, false))
+            }
+        }
+    };
     let process = current.process.clone();
     let mut p = process.lock();
     let ready = current.pending | p.pending;
@@ -2125,6 +2258,28 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             proc.pending &= !(1u64 << (sig - 1));
         }
     };
+
+    // PID-1 delivery guard (spec §4), applied before any Die/Stopped is
+    // produced (AGENTS.md §8): a namespace init with SIG_DFL for this
+    // signal drops it — SIGCHLD/SIGCONT exempt, and SIGKILL/SIGSTOP
+    // exempt only when the pre-pass proved an ancestor-namespace sender
+    // (keyed match on sig; a changed lowest-ready sig fails closed).
+    // SIG_IGN never reaches here (its own arm below ignores), and a
+    // custom handler is real delivery, which the send site already
+    // authorised. The pending bit is cleared so the signal does not
+    // re-fire on every subsequent dispatch.
+    if is_init_process(p)
+        && action.sa_handler == SIG_DFL
+        && sig != SIGCHLD
+        && sig != SIGCONT
+    {
+        let ancestor_permitted = (sig == SIGKILL || sig == SIGSTOP)
+            && matches!(init_sender_permitted, Some((gsig, true)) if gsig == sig);
+        if !ancestor_permitted {
+            clear_signal_bit(current, p);
+            return Delivery::None;
+        }
+    }
 
     match action.sa_handler {
         0 => {

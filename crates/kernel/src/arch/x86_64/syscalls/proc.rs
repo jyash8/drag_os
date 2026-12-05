@@ -1069,6 +1069,11 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
         return if table.contains_key(&(pid as u64)) { 0 } else { ESRCH };
     }
     let my_pid = with_current_process(|pp| pp.pid);
+    // Sender pidns for the PID-1 predicate (spec §4): cloned under the
+    // current process's lock, dropped before returning — the predicate
+    // locks the target itself, so no process lock may be held across
+    // the call (AGENTS.md §1).
+    let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
     let table = PROCESS_TABLE.lock();
     let mut resumed = false;
     // Save ppid before dropping p, for waking parent's waitpid(WCONTINUED)
@@ -1091,6 +1096,23 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
         None
     };
     if let Some(proc) = table.get(&(pid as u64)) {
+        // Brief zombie probe under the target lock, dropped before the
+        // PID-1 predicate re-locks the target alone (non-reentrant
+        // spinlock, AGENTS.md §1). PROCESS_TABLE stays held across both
+        // target locks: the established TABLE→process order.
+        {
+            let p = proc.lock();
+            if p.status == ProcessStatus::Zombie {
+                return 0;
+            }
+        }
+        // PID-1 protection (spec §4): after the zombie check, before
+        // the ptrace branch below — a traced init must not bypass it
+        // via the queue-and-stop shortcut. A dropped signal returns
+        // success, matching Linux's silent-ignore from the sender.
+        if !crate::tasks::signal_permitted_to(proc, sig, &sender_ns) {
+            return 0;
+        }
         let mut p = proc.lock();
         if p.status == ProcessStatus::Zombie {
             return 0;
@@ -1526,6 +1548,16 @@ pub(super) fn sys_tgkill(tgid: i64, tid: i64, sig: i32) -> u64 {
         }
     };
     let is_self = proc.lock().pid == my_pid;
+    // PID-1 protection (spec §4), before queue_signal_ptrace: its
+    // ptrace-stop shortcut must not bypass the predicate for a traced
+    // init. Sender ns cloned under the current process's lock and
+    // dropped (with_current_process) before the predicate locks the
+    // target alone (AGENTS.md §1). sys_tkill delegates here, so both
+    // entry points are covered. Dropped signals return success.
+    let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
+    if !crate::tasks::signal_permitted_to(&proc, sig, &sender_ns) {
+        return 0;
+    }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_USER, 0);
     if is_self {
         // ponytail: self-directed fatal signals (glibc abort() pattern) must
