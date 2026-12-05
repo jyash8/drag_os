@@ -35,6 +35,8 @@ mod wait;
 pub use wait::*;
 mod signal;
 pub use signal::*;
+mod mm_lock;
+pub use mm_lock::{MmLock, MmReadGuard, MmWriteGuard};
 
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 
@@ -353,6 +355,11 @@ pub struct Process {
     pub is_child_subreaper: bool,
     /// Installed seccomp filters (empty = no filtering).
     pub seccomp: Vec<alloc::sync::Arc<crate::arch::x86_64::syscalls::seccomp::SeccompFilter>>,
+    /// Per-process mm RW lock (mmap_lock analogue): page-fault paths
+    /// take it read-shared, fork/exec-teardown/munmap/mprotect take it
+    /// write-exclusive. See tasks/mm_lock.rs. Arc so fault paths can
+    /// clone it without holding process.lock().
+    pub mm_lock: alloc::sync::Arc<MmLock>,
     pub exe_path: String,
     pub threads_count: usize,
     /// Every thread belonging to this process, by tid.
@@ -453,6 +460,7 @@ impl Process {
             pdeath_sig: 0,
             is_child_subreaper: false,
             seccomp: Vec::new(),
+            mm_lock: alloc::sync::Arc::new(MmLock::new()),
             exe_path: String::new(),
             threads_count: 1,
             threads: BTreeMap::new(),
@@ -523,6 +531,8 @@ impl Process {
             // Seccomp filters are inherited across fork/clone (Linux):
             // the Vec<Arc<..>> clone shares the filter programs.
             seccomp: self.seccomp.clone(),
+            // Fresh mm lock for the child's own address space.
+            mm_lock: alloc::sync::Arc::new(MmLock::new()),
             exe_path: self.exe_path.clone(),
             threads_count: 1,
             threads: BTreeMap::new(),
@@ -704,6 +714,13 @@ impl Drop for Process {
 pub struct Thread {
     pub id: u64,
     pub process: Arc<SpinLock<Process>>, // Multiple threads can share one process
+    /// This process's mm RW-lock Arc, mirrored from
+    /// `Process.mm_lock` at construction so fault paths can take the
+    /// mm-lock without locking `process` (a fault taken while a
+    /// syscall holds `process.lock()` on this CPU — e.g. inside
+    /// `with_current_process` — would otherwise same-CPU re-enter).
+    /// Set once in `Thread::new`, never mutated on clones.
+    pub mm_lock: alloc::sync::Arc<MmLock>,
     // NOTE: `context` has been removed. The authoritative CPU context lives on
     // the kernel stack at `stack_ptr` as a `CpuContext`-shaped frame built by
     // the interrupt handler. Use `context_from_stack(thread.stack_ptr)` to
@@ -772,7 +789,10 @@ impl Thread {
         priority: u8,
         stack_limit: u64,
     ) -> Self {
-        let nice = process.lock().nice;
+        let (nice, mm_lock) = {
+            let p = process.lock();
+            (p.nice, p.mm_lock.clone())
+        };
         // INVARIANT: stack_ptr must point inside this thread's kernel stack,
         // at kernel_stack_top - THREAD_FRAME_SIZE (the CpuContext base).
         // A wrong value here corrupts user registers on iretq (e.g. rsp=0x58).
@@ -786,6 +806,7 @@ impl Thread {
         Self {
             id,
             process,
+            mm_lock,
             fs_base: 0,
             stack_ptr,
             stack_limit,
@@ -872,17 +893,80 @@ pub fn set_current_thread(t: Option<Thread>) {
 pub static FAULT_PROC: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
-/// Stash `p` for the fault path on this CPU. The Arc stays alive in the
-/// dispatcher's owned thread across resume, so the raw pointer is valid.
-pub fn fault_stash_set(p: &Arc<SpinLock<Process>>) {
+/// Per-CPU fault-path stash of the switching thread's mm-lock Arc and
+/// tid, alongside FAULT_PROC. Same lifetime/discipline: the Thread is
+/// owned by the dispatcher across resume, and Thread clones share the
+/// Arc, so the raw pointer stays valid. Lets fault-path mm-lock
+/// acquisition avoid both `process.lock()` (may be held by an outer
+/// syscall frame on this CPU) and `CPUS[me].lock()` via
+/// `current_thread()` (held across resume_with_signals).
+pub static FAULT_MM: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+pub static FAULT_TID: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+
+/// Stash `t`'s process/mm-lock/tid for the fault path on this CPU. The
+/// Arcs stay alive in the dispatcher's owned thread across resume, so
+/// the raw pointers are valid.
+pub fn fault_stash_set(t: &Thread) {
     let me = crate::smp::current_cpu_id() as usize;
-    FAULT_PROC[me].store(Arc::as_ptr(p) as u64, Ordering::Relaxed);
+    FAULT_PROC[me].store(Arc::as_ptr(&t.process) as u64, Ordering::Relaxed);
+    FAULT_MM[me].store(Arc::as_ptr(&t.mm_lock) as u64, Ordering::Relaxed);
+    FAULT_TID[me].store(t.id, Ordering::Relaxed);
 }
 
 /// Clear this CPU's fault stash (see above for discipline).
 pub fn fault_stash_clear() {
     let me = crate::smp::current_cpu_id() as usize;
     FAULT_PROC[me].store(0, Ordering::Relaxed);
+    FAULT_MM[me].store(0, Ordering::Relaxed);
+    FAULT_TID[me].store(0, Ordering::Relaxed);
+}
+
+/// Mm-lock Arc for fault-path acquisition, without touching
+/// `process.lock()`: stash first, else the installed current thread
+/// via CPUS try_lock. `None` only when CPUS[me] is held with no stash
+/// (caller skips the mm-lock, as fault_process() returning None does).
+pub fn fault_mm_lock() -> Option<Arc<MmLock>> {
+    let me = crate::smp::current_cpu_id() as usize;
+    let raw = FAULT_MM[me].load(Ordering::Relaxed);
+    if raw != 0 {
+        // SAFETY: reconstructed without disturbing the strong count
+        // (clone + forget nets zero); the Arc is alive in the dispatcher.
+        unsafe {
+            let a = Arc::from_raw(raw as *const MmLock);
+            let out = a.clone();
+            core::mem::forget(a);
+            Some(out)
+        }
+    } else {
+        match CPUS[me].try_lock() {
+            Some(slot) => slot
+                .as_ref()
+                .and_then(|c| c.current.as_ref())
+                .map(|t| t.mm_lock.clone()),
+            None => None,
+        }
+    }
+}
+
+/// Current tid for mm-lock owner checks, without `current_thread()`'s
+/// blocking CPUS lock: stash first, else CPUS try_lock. 0 = unknown
+/// (no reentrancy privileges, matching the old fallback).
+pub fn fault_tid() -> u64 {
+    let me = crate::smp::current_cpu_id() as usize;
+    let stashed = FAULT_TID[me].load(Ordering::Relaxed);
+    if stashed != 0 {
+        return stashed;
+    }
+    match CPUS[me].try_lock() {
+        Some(slot) => slot
+            .as_ref()
+            .and_then(|c| c.current.as_ref())
+            .map(|t| t.id)
+            .unwrap_or(0),
+        None => 0,
+    }
 }
 
 /// Process for fault-path demand paging: stashed (lock-free) if inside a
@@ -1755,7 +1839,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // resume_with_signals returns the stack pointer to iretq into, or None
             // if the signal's default action is to terminate the thread.
             // Stash for fault-path demand paging (see fault_process).
-            fault_stash_set(&next_thread.process);
+            fault_stash_set(&next_thread);
             match crate::tasks::resume_with_signals(&mut next_thread) {
                 Ok(sp) => {
                     set_current_thread(Some(next_thread));

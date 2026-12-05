@@ -383,8 +383,13 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             }
             return; // Dynamically allocated new stack page
         }
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        if crate::memory::space::demand_paging_fault_ext(cr2, is_write, &mut *alloc, HHDM_BASE.0) {
+        // NOTE: do not lock FRAME_ALLOCATOR here. demand_paging_fault_ext
+        // acquires the mm-lock read (whose wait loop enables interrupts,
+        // so the timer can preempt this CPU onto another thread); holding
+        // FRAME_ALLOCATOR across that wait makes the preempting thread's
+        // own FRAME_ALLOCATOR.lock() a same-CPU reentry panic. The ext
+        // path locks FRAME_ALLOCATOR itself, after the mm-read.
+        if crate::memory::space::demand_paging_fault_ext(cr2, is_write, HHDM_BASE.0) {
             if from_user {
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
             }

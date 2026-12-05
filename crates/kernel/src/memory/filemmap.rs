@@ -145,6 +145,9 @@ pub fn mmap_file(
     };
 
     if need_unmap {
+        // mm-write before FRAME_ALLOCATOR (unmap_user_range contract).
+        let mm_arc = crate::tasks::current_thread().map(|t| t.mm_lock.clone());
+        let _mm_guard = mm_arc.as_ref().map(|l| l.write());
         let mut alloc = FRAME_ALLOCATOR.lock();
         unmap_user_range(vaddr, vaddr + aligned_len, &mut *alloc, HHDM_BASE.0);
     }
@@ -465,6 +468,8 @@ pub fn file_demand_paging_fault(cr2: u64) -> bool {
 /// Returns false when not file-backed so the caller falls through to the
 /// anonymous `demand_paging_fault` path.
 pub fn dispatch_demand_fault(cr2: u64, _file_backed: bool) -> bool {
+    let mm_arc = crate::memory::space::fault_mm_lock_arc();
+    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
     if current_file_vma_for(cr2).is_some() || current_mapped_file_vma_for(cr2).is_some() {
         file_demand_paging_fault(cr2)
     } else {

@@ -290,24 +290,17 @@ tick off only when implemented and verified.
   `nattch` (`ipc/sysv.rs:196-245`; only creation + `fetch_sub` in
   `dec_nattch`): attach accounting broken, `shmdt` at nattch 0 wraps.
 - [ ] **Epiphany-boot wedge follow-up (gates bubblewrap acceptance)** —
-  UPDATED 2026-12-05 with captured evidence: the wedge is a kernel
-  PANIC in alloc BTreeMap `insert_recursing` (InotifyState.watches,
-  BTreeMap<i32,(String,u32)>) while holding the inotify spinlock —
-  node `len` corrupted to ~910 during leaf split at Epiphany startup.
-  Panicking core halts IF=0; other core spins forever in SpinLock::lock
-  on the held lock; one TLB-shootdown timeout line may appear (symptom,
-  core never acks). Earlier "~65% shootdown serialization" attribution
-  is SUPERSEDED: render2/smoke wedges are consistent with the same
-  panic (panic print blocked behind the lock). Frame double-alloc/free
-  guards (frame.rs) added permanently; slab poison/double-free
-  diagnostics added temporarily — neither fired in 4 boots (corruption
-  writer still unidentified; inotify storm probe passes in isolation).
-  Next steps: (1) heap-integrity instrumentation in fallback allocator
-  (LinkedListAllocator blocks >2048 not covered by slab checks);
-  (2) discriminate writer via targeted stress probes mixing inotify +
-  ext2 cache + DMA; (3) Ctrl+Alt+F10 NMI dump on next wedge.
-  No document may claim "boot smoke green" until this lands;
-  bubblewrap acceptance (item 5) is gated on it.
+  ROOT-CAUSE FIX LANDED 2026-12-05 (per-process mm-lock,
+  `tasks/mm_lock.rs`): fault paths take mm read, fork/exec-teardown/
+  munmap/mprotect take mm write, closing the fork-vs-COW-fault torn-PTE
+  race (and COW-count desync) that corrupted heap structures under
+  Epiphany startup load (mode-A BTreeMap panic in inotify watches;
+  slab poison + frame guards never fired because the writer was
+  page-table-level, not allocator-level). Verified: 5 boots with
+  TEMP-DIAG underflow panics armed — zero panics, zero underflows,
+  Epiphany reached (known VK swapchain leak remains a separate item);
+  diagnostics then reverted to clamp+log. Bubblewrap acceptance
+  (item 5) unblocked pending a final boot-smoke matrix.
 - [ ] **Ptrace permission audit** — attach permission check LANDED
   2026-12-05 (5bb9e01: ancestor-or-suid/sgid-match in PTRACE_ATTACH/SEIZE).
   Remaining: `PTRACE_KILL` / detach-injected SIGKILL still reach init via

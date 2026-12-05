@@ -276,6 +276,9 @@ pub fn sys_shmdt(shmaddr: u64) -> u64 {
     let seg_len = shm_lookup(shmid).map(|s| s.pages as u64 * PAGE_SIZE).unwrap_or(0);
 
     {
+        // mm-write before FRAME_ALLOCATOR (unmap_user_range contract).
+        let mm_arc = current_thread().map(|t| t.mm_lock.clone());
+        let _mm_guard = mm_arc.as_ref().map(|l| l.write());
         let mut alloc = FRAME_ALLOCATOR.lock();
         unmap_user_range(shmaddr, shmaddr + seg_len, &mut *alloc, shared::boot::boot_info::HHDM_BASE.0);
     }

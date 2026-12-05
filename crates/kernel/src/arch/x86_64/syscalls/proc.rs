@@ -441,7 +441,9 @@ pub(super) fn sys_clone(
             }
         }
 
+        let mm_arc = parent.process.lock().mm_lock.clone();
         let child_cr3 = {
+            let _mm_guard = mm_arc.write();
             let p = parent.process.lock();
             let mut alloc = FRAME_ALLOCATOR.lock();
             match crate::memory::space::fork_address_space_with_vmas(
@@ -612,6 +614,8 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
 
     let child_cr3 = {
         let parent = crate::tasks::current_thread().expect("fork: no current thread");
+        let mm_arc = parent.process.lock().mm_lock.clone();
+        let _mm_guard = mm_arc.write();
         let p = parent.process.lock();
         let mut alloc = FRAME_ALLOCATOR.lock();
         match crate::memory::space::fork_address_space_with_vmas(

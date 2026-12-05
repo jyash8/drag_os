@@ -706,7 +706,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // Stash the process for fault-path demand paging: resume may
                 // fault on user memory while SCHEDULER/CPUS are held, where
                 // current_thread() would self-deadlock (see fault_process).
-                crate::tasks::fault_stash_set(&next.process);
+                crate::tasks::fault_stash_set(&next);
                 // `None` = nothing left to dispatch (every remaining thread
                 // belongs to a stopped process). It must NOT become sp=0:
                 // the caller returns this straight to the naked handler, which
@@ -757,7 +757,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                             });
                                         }
                                         next = n;
-                                        crate::tasks::fault_stash_set(&next.process);
+                                        crate::tasks::fault_stash_set(&next);
                                         continue;
                                     }
                                     None => {
@@ -902,7 +902,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     // `current_stack_ptr` above), so resume it directly.
                     //
                     // Must NOT call current_thread() here — cpu_slot is already held.
-                    crate::tasks::fault_stash_set(&next.process);
+                    crate::tasks::fault_stash_set(&next);
                     let r = crate::tasks::resume_with_signals(&mut next);
                     match r {
                         Ok(sp) => {
@@ -967,7 +967,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
 
                 // Deliver pending signals before returning to user mode.
                 // Stash for fault-path demand paging (see fault_process).
-                crate::tasks::fault_stash_set(&next.process);
+                crate::tasks::fault_stash_set(&next);
                 let sp = match crate::tasks::resume_with_signals(&mut next) {
                     Ok(sp) => {
                         sp
@@ -1217,7 +1217,7 @@ fn run_thread_on_core(my_id: usize, t: Thread) -> bool {
         with_cpu_state(|st| st.kernel_stack = t.syscall_stack_top);
     }
     // Stash for fault-path demand paging (see fault_process).
-    crate::tasks::fault_stash_set(&t.process);
+    crate::tasks::fault_stash_set(&t);
     let sp = match crate::tasks::resume_with_signals(&mut t) {
         Ok(sp) => {
             crate::tasks::fault_stash_clear();

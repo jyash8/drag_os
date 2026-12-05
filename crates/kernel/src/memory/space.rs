@@ -359,8 +359,10 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
         // machine deadlock (see docs/virgl-vs-linux.md 25). So for now: report
         // it and *clamp to 1*, which keeps the frame alive instead of handing a
         // still-referenced page back to the allocator. Leaking is the safe
-        // direction; freeing it would be silent corruption. REVERT to the
-        // panic once the producer is found.
+        // direction; freeing it would be silent corruption. The producer
+        // (fork copying PTEs racing sibling-thread COW faults) is now
+        // serialized by the per-process mm-lock (tasks/mm_lock.rs);
+        // clamp+log stays as defense-in-depth.
         let c = match counts[frame].checked_sub(1) {
             Some(v) => v,
             None => {
@@ -402,6 +404,11 @@ pub fn destroy_address_space_with_vmas(
     pml4_phys: PhysAddr,
     vmas: Option<&crate::memory::vma::VmaList>,
 ) {
+    // Teardown is a writer vs fault installation on sibling threads
+    // of the same mm (exit path: siblings already purged; exec path:
+    // the exec'ing thread owns the transition).
+    let mm_arc = fault_mm_lock_arc();
+    let _mm_guard = mm_arc.as_ref().map(|l| l.write());
     // Revert the diagnostic no-op: the actual corruption root cause was
     // missing VMA insertion in load_image (fixed below). Restore real
     // destroy logic. [ponytail: this is the real function, previously
@@ -536,7 +543,19 @@ fn leaf_entry_cr3(cr3: PhysAddr, vaddr: VirtAddr) -> Option<&'static mut PageTab
     leaf_entry_mut(pml4, vaddr, HHDM_BASE.0)
 }
 
+/// Current process's mm-lock Arc for fault paths. Lock-free w.r.t.
+/// `process.lock()`: a fault taken inside a syscall frame holding
+/// `process.lock()` on this CPU (e.g. `with_current_process`) must
+/// not re-enter it — see `tasks::fault_mm_lock`.
+pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLock>> {
+    crate::tasks::fault_mm_lock()
+}
+
 pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
+    // Serialize against fork's table copy / teardown / mprotect:
+    // entry read + COW dec + PTE stores must be atomic w.r.t. them.
+    let mm_arc = fault_mm_lock_arc();
+    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
         Some(e) => e,
         None => return false,
@@ -810,8 +829,7 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
             let handled = if crate::memory::filemmap::dispatch_demand_fault(page, write) {
                 true
             } else {
-                let mut allocator = FRAME_ALLOCATOR.lock();
-                demand_paging_fault(page, &mut *allocator, HHDM_BASE.0)
+                demand_paging_fault(page, HHDM_BASE.0)
             };
             if !handled {
                 return false;
@@ -943,6 +961,8 @@ pub fn stack_demand_fault(
     cr2: u64,
     phys_offset: u64,
 ) -> bool {
+    let mm_arc = fault_mm_lock_arc();
+    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
     let proc = match crate::tasks::fault_process() {
         Some(p) => p,
         None => return false,
@@ -993,9 +1013,14 @@ pub fn stack_demand_fault(
 pub fn demand_paging_fault_ext(
     cr2: u64,
     is_write: bool,
-    allocator: &mut impl FrameAllocator,
     phys_offset: u64,
 ) -> bool {
+    let mm_arc = fault_mm_lock_arc();
+    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    // Lock FRAME_ALLOCATOR only after the mm-read (see interrupts.rs):
+    // the mm wait enables interrupts and may preempt this CPU.
+    let mut alloc_guard = FRAME_ALLOCATOR.lock();
+    let allocator = &mut *alloc_guard;
     if !is_write {
         let is_file_vma = match crate::tasks::fault_process() {
             Some(p) => match p.try_lock() {
@@ -1049,10 +1074,9 @@ pub fn demand_paging_fault_ext(
 
 pub fn demand_paging_fault(
     cr2: u64,
-    allocator: &mut impl FrameAllocator,
     phys_offset: u64,
 ) -> bool {
-    demand_paging_fault_ext(cr2, true, allocator, phys_offset)
+    demand_paging_fault_ext(cr2, true, phys_offset)
 }
 
 /// Allocates a frame for `cr2`, zero-filling it and optionally copying `fill`
@@ -1173,6 +1197,15 @@ pub fn pte_is_dirty(addr: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Unmap `[start, end)` in the current address space, returning frames.
+///
+/// CONTRACT: the caller must hold the process's mm-lock **write**
+/// (acquired before locking FRAME_ALLOCATOR — the mm wait enables
+/// interrupts and may preempt, so acquiring it while holding
+/// FRAME_ALLOCATOR or `process.lock()` invites same-CPU reentry
+/// panics in the preempting thread). Callers: `sys_munmap`,
+/// `sys_mmap`/`sys_mmap_file` MAP_FIXED replacement, `sys_brk`
+/// shrink, `sys_shmdt` — all take mm-write first.
 pub fn unmap_user_range(
     start: u64,
     end: u64,

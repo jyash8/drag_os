@@ -193,6 +193,29 @@ SCHEDULER  →  CPUS[k]  →  wait-queues (KEYBOARD/CHILD/PIPE/FUTEX)  →  proc
   makes the producer/park pair deadlock-free despite being "reversed".
   Established: `smp.rs` Keyboard + Input park branches;
   `ps2_mouse.rs` / `usb/xhci.rs` `push_event`.
+- **Per-process `mm_lock` (`tasks/mm_lock.rs`, `mmap_lock` analogue):**
+  outermost mm lock — order is `mm_lock` → `process.lock()` →
+  `FRAME_ALLOCATOR` → `COW_COUNTS`/`DSO_CACHE`. Fault-installation
+  paths (`cow_write_fault`, demand paging, `stack_demand_fault`,
+  `dispatch_demand_fault`) take it **read**; fork/clone table copy,
+  exec/exit teardown (`destroy_address_space_with_vmas`), `munmap`,
+  `mprotect` PTE updates and `unmap_user_range` take it **write**.
+  Never fetch the Arc with a blocking `process.lock()` on a fault
+  path — a fault taken inside `with_current_process` (`mod.rs:407`)
+  re-enters it same-CPU; use `Thread.mm_lock` /
+  `tasks::fault_mm_lock()` (FAULT_MM stash next to FAULT_PROC), and
+  the stash-aware `tasks::fault_tid()` for owner checks instead of
+  `current_thread()`. Wait loops spin with interrupts **enabled**
+  (the holder may be preempted on this core; IF=0 would starve it) —
+  corollary: **never acquire `mm_lock` while holding
+  `FRAME_ALLOCATOR` or `process.lock()`**. The enabled-interrupt wait
+  lets the timer preempt this CPU onto a thread that takes that same
+  spinlock → same-CPU reentry panic (hit 2026-12-05: PF handler held
+  FRAME_ALLOCATOR across `demand_paging_fault_ext`'s mm-read;
+  `unmap_user_range` therefore does *not* take the mm-lock itself —
+  callers take mm-write first, then FRAME_ALLOCATOR).
+  Established: `tasks/mm_lock.rs`; Epiphany-boot wedge root-cause fix
+  2026-12-05 (fork-vs-fault torn PTEs / COW desync).
 
 **Exception:** `exit_current_thread` takes `PROCESS_TABLE` briefly,
 drops it, then takes `process.lock()`, drops it, then takes `SCHEDULER`.

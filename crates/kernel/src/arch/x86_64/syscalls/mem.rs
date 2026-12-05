@@ -43,6 +43,9 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     };
 
     if need_unmap {
+        // mm-write before FRAME_ALLOCATOR (unmap_user_range contract).
+        let mm_arc = with_current_process(|p| p.mm_lock.clone());
+        let _mm_guard = mm_arc.write();
         let mut alloc = FRAME_ALLOCATOR.lock();
         unmap_user_range(vaddr, vaddr + aligned_len, &mut *alloc, HHDM_BASE.0);
     }
@@ -112,6 +115,8 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
 
     let pt_flags = prot_to_flags(prot);
     let mut mapper = mapper_for(cr3);
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
     for page in (start..end).step_by(PAGE_SIZE as usize) {
         let _ = mapper.update_prot_4k(VirtAddr(page), pt_flags);
         invlpg(page);
@@ -134,6 +139,8 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     // process rather than read_cr3(), which may be KERNEL_CR3 here.
     let cr3 = with_current_process(|p| p.cr3);
 
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
     let mut alloc = FRAME_ALLOCATOR.lock();
     for v in &removed {
         if let VmaKind::Device { phys } = v.kind {
@@ -329,7 +336,11 @@ pub(super) fn sys_mremap(
 }
 
 pub(super) fn sys_brk(addr: u64) -> u64 {
-    with_current_process(|p| {
+    // Shrink unmaps are deferred until after the closure: they need the
+    // mm-write, which must be taken before FRAME_ALLOCATOR and never
+    // while holding process.lock() (unmap_user_range contract). The
+    // grow path's map_demand_range stays inline (no mm acquisition).
+    let (ret, shrink_ranges) = with_current_process(|p| {
         if p.heap_brk.0 == 0 {
             let max_end = p.vmas.vmas.iter()
                 .filter(|v| v.kind != VmaKind::Stack && v.start < 0x7000_0000_0000)
@@ -339,11 +350,12 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             p.heap_brk = VirtAddr(max_end);
         }
         if addr == 0 {
-            return p.heap_brk.0;
+            return (p.heap_brk.0, Vec::new());
         }
         let current_brk = p.heap_brk.0;
         let _has_heap_vma = p.vmas.has_heap();
 
+        let mut shrink_ranges = Vec::new();
         if addr > current_brk {
             let start_page = align_down(current_brk, PAGE_SIZE);
             let end_page = align_up(addr, PAGE_SIZE);
@@ -370,18 +382,23 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             let start_page = align_up(addr, PAGE_SIZE);
             let end_page = align_up(current_brk, PAGE_SIZE);
             let removed = p.vmas.remove_range(start_page, end_page);
-            let mut alloc = FRAME_ALLOCATOR.lock();
-            for v in &removed {
-                unmap_user_range(v.start, v.end, &mut *alloc, HHDM_BASE.0);
-            }
-            drop(alloc);
+            shrink_ranges = removed.iter().map(|v| (v.start, v.end)).collect();
             if let Some(v) = p.vmas.heap_mut() {
                 v.end = addr;
             }
         }
         p.heap_brk = VirtAddr(addr);
-        addr
-    })
+        (addr, shrink_ranges)
+    });
+    if !shrink_ranges.is_empty() {
+        let mm_arc = with_current_process(|p| p.mm_lock.clone());
+        let _mm_guard = mm_arc.write();
+        let mut alloc = FRAME_ALLOCATOR.lock();
+        for (s, e) in &shrink_ranges {
+            unmap_user_range(*s, *e, &mut *alloc, HHDM_BASE.0);
+        }
+    }
+    ret
 }
 
 pub(super) fn sys_madvise(_addr: u64, _length: usize, _advice: i32) -> u64 {
