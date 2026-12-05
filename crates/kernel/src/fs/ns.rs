@@ -48,6 +48,10 @@ pub struct UserNamespace {
     pub gid_map: SpinLock<Vec<IdExtent>>,
     pub setgroups_allowed: AtomicBool,
     pub owner_kuid: u32,
+    /// True only for the initial (root) user namespace, whose empty map is
+    /// the identity mapping. A child namespace with an empty map has no
+    /// mapped ids: everything resolves to OVERFLOW_ID (Linux semantics).
+    pub is_root: bool,
 }
 
 /// Monotonic source of unique user-namespace IDs, in Linux's nsfs inode
@@ -65,6 +69,7 @@ impl UserNamespace {
             gid_map: SpinLock::new(Vec::new()),
             setgroups_allowed: AtomicBool::new(true),
             owner_kuid: 0,
+            is_root: true,
         })
     }
 
@@ -77,16 +82,18 @@ impl UserNamespace {
             gid_map: SpinLock::new(Vec::new()),
             setgroups_allowed: AtomicBool::new(false),
             owner_kuid,
+            is_root: false,
         })
     }
 
     /// Map a kernel uid to a namespace-visible uid using the uid map.
-    /// Returns `OVERFLOW_ID` when no extent matches (identity mapping when
-    /// the map is empty).
+    /// Returns `OVERFLOW_ID` when no extent matches. An empty map is the
+    /// identity mapping only for the root namespace; a child namespace
+    /// with no written map has no mapped ids (all overflow).
     pub fn map_uid(&self, kuid: u32) -> u32 {
         let map = self.uid_map.lock();
         if map.is_empty() {
-            return kuid; // identity mapping for the root namespace
+            return if self.is_root { kuid } else { OVERFLOW_ID };
         }
         for e in map.iter() {
             if kuid >= e.outside && kuid < e.outside + e.len {
@@ -100,7 +107,7 @@ impl UserNamespace {
     pub fn unmap_uid(&self, uid: u32) -> u32 {
         let map = self.uid_map.lock();
         if map.is_empty() {
-            return uid;
+            return if self.is_root { uid } else { OVERFLOW_ID };
         }
         for e in map.iter() {
             if uid >= e.inside && uid < e.inside + e.len {
@@ -114,7 +121,7 @@ impl UserNamespace {
     pub fn map_gid(&self, kgid: u32) -> u32 {
         let map = self.gid_map.lock();
         if map.is_empty() {
-            return kgid;
+            return if self.is_root { kgid } else { OVERFLOW_ID };
         }
         for e in map.iter() {
             if kgid >= e.outside && kgid < e.outside + e.len {
@@ -127,7 +134,7 @@ impl UserNamespace {
     pub fn unmap_gid(&self, gid: u32) -> u32 {
         let map = self.gid_map.lock();
         if map.is_empty() {
-            return gid;
+            return if self.is_root { gid } else { OVERFLOW_ID };
         }
         for e in map.iter() {
             if gid >= e.inside && gid < e.inside + e.len {
@@ -257,7 +264,13 @@ impl PidNamespace {
     }
 
     /// Register a global pid → local pid mapping. Returns the local pid.
+    /// Root namespace: translation is the identity (see `to_local`), so
+    /// registration is a no-op — recording sequential locals there would
+    /// create dead, divergent state that nothing may read.
     pub fn register(&self, global_pid: u64) -> u32 {
+        if self.parent.is_none() {
+            return global_pid as u32;
+        }
         let mut members = self.members.lock();
         if let Some(&local) = members.get(&global_pid) {
             return local;
@@ -265,6 +278,16 @@ impl PidNamespace {
         let local = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         members.insert(global_pid, local);
         local
+    }
+
+    /// Remove a global pid's registration (called when the process is
+    /// reaped, by every reap site). Without this, `to_local`/`to_global`
+    /// keep resolving dead pids in child namespaces forever.
+    pub fn unregister(&self, global_pid: u64) {
+        if self.parent.is_none() {
+            return;
+        }
+        self.members.lock().remove(&global_pid);
     }
 
     /// Translate a global pid to a namespace-local pid. Returns None if not a member.

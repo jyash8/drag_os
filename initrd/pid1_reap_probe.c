@@ -364,6 +364,67 @@ static int case3(void)
     return 0;
 }
 
+static volatile sig_atomic_t chld_seen;
+static void chld_handler(int sig)
+{
+    (void)sig;
+    chld_seen = 1;
+}
+
+/* Case 3b: SA_NOCLDWAIT auto-reap. Handler installed with
+ * SA_NOCLDWAIT: child is auto-reaped (wait4 -> ECHILD, /proc gone)
+ * but SIGCHLD is still delivered to the handler. */
+static int case3b(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = chld_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NOCLDWAIT;
+    if (sigaction(SIGCHLD, &sa, NULL) != 0)
+        CASE_FAIL(3, "sigaction NOCLDWAIT errno=%d (%s)", errno,
+                  strerror(errno));
+
+    chld_seen = 0;
+    pid_t pid = fork();
+    if (pid < 0)
+        CASE_FAIL(3, "fork errno=%d (%s)", errno, strerror(errno));
+    if (pid == 0)
+        _exit(44);
+
+    /* Poll for the handler (auto-reap queues SIGCHLD after removal). */
+    long deadline = now_ms() + 5000;
+    while (!chld_seen && now_ms() < deadline)
+        sleep_ms(10);
+    if (!chld_seen) {
+        signal(SIGCHLD, SIG_DFL);
+        CASE_FAIL(3, "SIGCHLD handler never ran (SA_NOCLDWAIT delivery)");
+    }
+
+    int st = 0;
+    errno = 0;
+    pid_t r = wait4(-1, &st, WNOHANG, NULL);
+    int e = errno;
+    if (r != -1 || e != ECHILD) {
+        signal(SIGCHLD, SIG_DFL);
+        CASE_FAIL(3, "wait4 want -1/ECHILD(%d) got ret=%ld errno=%d st=%d",
+                  ECHILD, (long)r, e, st);
+    }
+
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld", (long)pid);
+    errno = 0;
+    if (access(path, F_OK) == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        CASE_FAIL(3, "%s still exists for NOCLDWAIT child %ld",
+                  path, (long)pid);
+    }
+
+    signal(SIGCHLD, SIG_DFL);
+    printf("PID1_CASE3B_OK\n");
+    return 0;
+}
+
 /* Case 4: PID-1 survival. kill(1, SIGKILL) and kill(1, SIGTERM) both
  * return 0, and PID 1 is still alive afterwards. (On a kernel without
  * init protection the SIGKILL kills the test shell -- the expected red.) */
@@ -651,6 +712,8 @@ int main(void)
     if (case2() != 0)
         return 1;
     if (case3() != 0)
+        return 1;
+    if (case3b() != 0)
         return 1;
     if (case4() != 0)
         return 1;

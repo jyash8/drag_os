@@ -778,6 +778,10 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
                     // PROCESS_TABLE removal outside the parent lock: nesting it
                     // inside reverses sys_getpgid's PROCESS_TABLE->process order.
                     PROCESS_TABLE.lock().remove(&target_pid);
+                    {
+                        let cns = t.lock().namespaces.pidns.clone();
+                        cns.unregister(target_pid);
+                    }
                 } else if child_status == crate::tasks::ProcessStatus::Stopped {
                     // Stopped child: don't remove from children list or PROCESS_TABLE
                     // Just clear the pending bit and keep the child in the list

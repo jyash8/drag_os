@@ -240,6 +240,11 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
         aligned_len as usize,
         pt_flags,
     );
+    drop(alloc);
+    // Attach accounting: shmdt decrements on detach (and process exit
+    // drains shm_attachments via shm_dec_nattch); without this increment
+    // nattch stayed 0 forever and the first detach wrapped fetch_sub.
+    seg.nattch.fetch_add(1, Ordering::SeqCst);
 
     vaddr as u64
 }

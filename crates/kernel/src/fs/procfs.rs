@@ -281,7 +281,10 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         // via readdir (pid1_reap_probe case 6 scans /proc for the
         // grandchild's ppid). Global pids, matching stat_content.
         let mut entries = vec!["self".into(), "asound".into()];
-        for pid in PROCESS_TABLE.lock().keys() {
+        // Clone the pid set first, drop the table lock, then format: the
+        // guard must not live across per-pid String allocations.
+        let pids: Vec<u64> = PROCESS_TABLE.lock().keys().copied().collect();
+        for pid in pids {
             entries.push(pid.to_string());
         }
         return Some(ProcFile {

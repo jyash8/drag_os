@@ -364,6 +364,10 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
             return v as u64;
         }
         PR_SET_CHILD_SUBREAPER => {
+            // Linux: arg2 must be 0 or 1.
+            if arg2 > 1 {
+                return super::EINVAL;
+            }
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
                 None => return super::ESRCH,
@@ -864,6 +868,46 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                 Some(t) => t,
                 None => return ESRCH,
             };
+            // Permission (Linux __ptrace_may_access, simplified): the
+            // tracer must be an ancestor of the target, or match the
+            // target's saved uid/gid pair. Without this any process
+            // could attach to init and PTRACE_KILL it (the PID-1
+            // delivery guard deliberately preserves pid=0 kernel
+            // sends, so attach is the gate). No CAP_SYS_PTRACE exists
+            // in the capability model yet — ancestor/creds only.
+            {
+                let permitted = {
+                    let (my_euid, my_egid) = {
+                        let t = crate::tasks::current_thread().expect("ptrace: no current thread");
+                        let p = t.process.lock();
+                        (p.euid, p.egid)
+                    };
+                    let (t_suid, t_sgid, mut cur_ppid) = {
+                        let p = target.lock();
+                        (p.suid, p.sgid, p.ppid)
+                    };
+                    let mut ok = my_euid == t_suid && my_egid == t_sgid;
+                    let mut hops = 0;
+                    while !ok && cur_ppid != 0 && hops < 64 {
+                        hops += 1;
+                        let anc = crate::tasks::PROCESS_TABLE.lock().get(&cur_ppid).cloned();
+                        match anc {
+                            Some(a) => {
+                                let ap = a.lock();
+                                if ap.pid == me {
+                                    ok = true;
+                                }
+                                cur_ppid = ap.ppid;
+                            }
+                            None => break,
+                        }
+                    }
+                    ok
+                };
+                if !permitted {
+                    return EPERM;
+                }
+            }
             {
                 let mut p = target.lock();
                 if p.status == ProcessStatus::Zombie || p.tracer_pid != 0 {

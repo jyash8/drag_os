@@ -1348,15 +1348,41 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         // signal delivery (AGENTS.md §8) — a victim parked in pause()
         // is woken below and dies at its next delivery boundary.
         if dying_is_init && !dying_is_global_init {
-            let members: Vec<Arc<SpinLock<Process>>> =
-                PROCESS_TABLE.lock().values().cloned().collect();
+            // Victims: every live process in the dying namespace OR any
+            // descendant namespace (walk the candidate's pidns parent
+            // chain to the dying ns id — Linux kills the whole subtree).
+            // Rescan until a full pass finds no new victim: a process
+            // forked into the namespace after the snapshot would
+            // otherwise survive teardown. Each pass must kill at least
+            // one new pid to continue, so the loop terminates.
             let mut killed_pids: Vec<u64> = Vec::new();
-            for cand in &members {
-                let mut p = cand.lock();
-                if p.pid != child_pid
-                    && p.status != ProcessStatus::Zombie
-                    && Arc::ptr_eq(&p.namespaces.pidns, &dying_pidns)
-                {
+            for _pass in 0..8 {
+                let members: Vec<Arc<SpinLock<Process>>> =
+                    PROCESS_TABLE.lock().values().cloned().collect();
+                let mut new_kills = 0usize;
+                for cand in &members {
+                    let mut p = cand.lock();
+                    if p.pid == child_pid
+                        || p.status == ProcessStatus::Zombie
+                        || killed_pids.contains(&p.pid)
+                    {
+                        continue;
+                    }
+                    let mut in_scope = false;
+                    let mut cur = p.namespaces.pidns.clone();
+                    loop {
+                        if cur.id == dying_pidns.id {
+                            in_scope = true;
+                            break;
+                        }
+                        match &cur.parent {
+                            Some(par) => cur = par.clone(),
+                            None => break,
+                        }
+                    }
+                    if !in_scope {
+                        continue;
+                    }
                     p.pending |= 1u64 << (SIGKILL - 1);
                     p.sigqueue.push_back(SigInfo {
                         signo: SIGKILL,
@@ -1374,6 +1400,10 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                         p.stopped.store(false, Ordering::Release);
                     }
                     killed_pids.push(p.pid);
+                    new_kills += 1;
+                }
+                if new_kills == 0 {
+                    break;
                 }
             }
             // No process lock held here.
@@ -1408,13 +1438,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 let Some(adopter) = resolve_adopter(orphan) else {
                     break;
                 };
-                let (adopter_pid, orphan_pid, orphan_zombie) = {
+                let (adopter_pid, orphan_pid, orphan_zombie, orphan_pidns) = {
                     let adopter_pid = adopter.lock().pid;
                     let mut op = orphan.lock();
                     let orphan_pid = op.pid;
                     op.ppid = adopter_pid;
                     let zombie = op.status == ProcessStatus::Zombie;
-                    (adopter_pid, orphan_pid, zombie)
+                    let pidns = op.namespaces.pidns.clone();
+                    (adopter_pid, orphan_pid, zombie, pidns)
                 };
                 // Liveness + auto-reap disposition + push in ONE adopter
                 // lock hold: the disposition read and the push/removal
@@ -1424,7 +1455,10 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 // below, after this lock is dropped (sys_wait4's order:
                 // children entry first, table entry second, never both
                 // locks held).
-                let (pushed, adopt_reap) = {
+                // `handled` = the orphan was dealt with in this attempt:
+                // pushed onto the adopter, or auto-reaped by it (never
+                // pushed). Only a dead adopter makes it false (retry).
+                let (handled, adopt_reap) = {
                     let mut ap = adopter.lock();
                     if ap.status != ProcessStatus::Zombie {
                         let reap = if orphan_zombie {
@@ -1440,7 +1474,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                         (false, AutoReap::No)
                     }
                 };
-                if !pushed {
+                if !handled {
                     // Adopter died after resolving (its ppid chain will
                     // be walked past by the next resolve_adopter call,
                     // zombies being skipped). Retry with a fresh resolve;
@@ -1450,6 +1484,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 if orphan_zombie {
                     if adopt_reap != AutoReap::No {
                         PROCESS_TABLE.lock().remove(&orphan_pid);
+                        orphan_pidns.unregister(orphan_pid);
                         if adopt_reap == AutoReap::NoCldWait {
                             notify_child_exit(&adopter, orphan_pid);
                         }
@@ -1555,9 +1590,13 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     AutoReap::No => notify_child_exit(p, child_pid),
                     AutoReap::Ignore => {
                         PROCESS_TABLE.lock().remove(&child_pid);
+                        let dns = old_thread.process.lock().namespaces.pidns.clone();
+                        dns.unregister(child_pid);
                     }
                     AutoReap::NoCldWait => {
                         PROCESS_TABLE.lock().remove(&child_pid);
+                        let dns = old_thread.process.lock().namespaces.pidns.clone();
+                        dns.unregister(child_pid);
                         notify_child_exit(p, child_pid);
                     }
                 }
