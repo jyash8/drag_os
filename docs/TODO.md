@@ -265,3 +265,10 @@ tick off only when implemented and verified.
   weak, I3 epoll pipe/depth divergences, M1 AGENTS §13 stale counts.
   Integrated into the pid1/reaping plan as Task 7
   (`docs/superpowers/plans/2026-12-05-pid1-reaping.md`).
+- [ ] **Kernel bugs found by Verus Step 6 audit** — (a) `fs/ns.rs`
+  `map_uid`/`unmap_uid`/`map_gid` return identity for ANY empty map,
+  contradicting the empty-child OVERFLOW_ID unit test/comment
+  (`ns.rs:88-90,102-103,116-117,366-372`): fix mapping or fix test+comment
+  to match intended semantics. (b) `sys_shmat` never increments
+  `nattch` (`ipc/sysv.rs:196-245`; only creation + `fetch_sub` in
+  `dec_nattch`): attach accounting broken, `shmdt` at nattch 0 wraps.
