@@ -910,7 +910,7 @@ cat << 'EOF' > "$STAGING"/etc/draginit/35-epiphany.toml
 [daemon]
 name = "epiphany"
 path = "/bin/sh"
-args = ["-c", "exec /usr/bin/epiphany --new-window file:///root/test.html >/dev/ttyS0 2>&1"]
+args = ["-c", "exec /usr/bin/epiphany --new-window https://www.google.com >/dev/ttyS0 2>&1"]
 uid = 1000
 gid = 1000
 need = ["mywima"]
