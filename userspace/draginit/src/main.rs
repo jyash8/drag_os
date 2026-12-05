@@ -13,7 +13,7 @@ use std::ffi::CString;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONFIG_DIR: &str = "/etc/draginit";
 
@@ -377,6 +377,45 @@ fn exec_shell() -> ! {
 struct Running {
     cfg: Daemon,
     pid: i32,
+    spawned_at: Instant,
+    attempt: u32,
+}
+
+/// A service awaiting its restart deadline.
+struct Pending {
+    cfg: Daemon,
+    deadline: Instant,
+    attempt: u32,
+}
+
+/// Write end of the SIGCHLD self-pipe (read end polled in main loop).
+/// DragOS signalfd is a stub (sys_signalfd creates an eventfd that
+/// never delivers signals), so wakeups use the classic self-pipe.
+static SIGCHLD_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_sigchld(_sig: libc::c_int) {
+    let w = SIGCHLD_PIPE_W.load(std::sync::atomic::Ordering::Relaxed);
+    if w >= 0 {
+        let b = [1u8; 1];
+        unsafe { libc::write(w, b.as_ptr() as *const _, 1) };
+    }
+}
+
+/// Arm `fd` (timerfd) to fire at `deadline`; `None` disarms.
+fn arm_timer(fd: libc::c_int, deadline: Option<Instant>) {
+    if fd < 0 {
+        return;
+    }
+    let mut its: libc::itimerspec = unsafe { std::mem::zeroed() };
+    if let Some(d) = deadline {
+        let dur = d.saturating_duration_since(Instant::now());
+        its.it_value.tv_sec = dur.as_secs() as libc::time_t;
+        its.it_value.tv_nsec = dur.subsec_nanos() as libc::c_long;
+        if its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0 {
+            its.it_value.tv_nsec = 1;
+        }
+    }
+    unsafe { libc::timerfd_settime(fd, 0, &its, std::ptr::null_mut()) };
 }
 
 fn main() {
@@ -475,7 +514,7 @@ fn main() {
                         }
                     }
                     started_services.insert(d.name.clone());
-                    running.push(Running { cfg: d, pid });
+                    running.push(Running { cfg: d, pid, spawned_at: Instant::now(), attempt: 0 });
                 }
                 made_progress = true;
             } else {
@@ -489,31 +528,98 @@ fn main() {
         log(&format!("starting {} (fallback / unmet deps {:?})", d.name, d.need));
         if let Some(pid) = spawn_daemon(&d, true) {
             started_services.insert(d.name.clone());
-            running.push(Running { cfg: d, pid });
+            running.push(Running { cfg: d, pid, spawned_at: Instant::now(), attempt: 0 });
         }
     }
 
-    // Reap loop. waitpid(-1, WNOHANG) reaps, so no zombies. PID 1 never exits.
+    // Event-driven supervision loop. Wake sources: SIGCHLD self-pipe
+    // and a timerfd armed at the earliest restart deadline. Falls
+    // back to 100 ms poll ticks if pipe/timer setup fails. PID 1
+    // never exits: poll errors (EINTR) just re-loop.
+    let mut wake_r: libc::c_int = -1;
+    let mut timer_fd: libc::c_int = -1;
+    unsafe {
+        let mut fds = [0; 2];
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) == 0 {
+            wake_r = fds[0];
+            SIGCHLD_PIPE_W.store(fds[1], std::sync::atomic::Ordering::Relaxed);
+            libc::signal(libc::SIGCHLD, on_sigchld as usize);
+        } else {
+            log("failed to create SIGCHLD wake pipe; falling back to 100ms ticks");
+        }
+        let tfd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+        if tfd >= 0 {
+            timer_fd = tfd;
+        } else {
+            log("failed to create timerfd; falling back to 100ms ticks");
+        }
+    }
+    let mut pending_restarts: Vec<Pending> = Vec::new();
     loop {
+        let next_deadline = pending_restarts.iter().map(|p| p.deadline).min();
+        arm_timer(timer_fd, next_deadline);
+        let timeout_ms: libc::c_int = match next_deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as libc::c_int,
+            None => if timer_fd < 0 || wake_r < 0 { 100 } else { -1 },
+        };
+        let mut pfds = [
+            libc::pollfd { fd: wake_r, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: timer_fd, events: libc::POLLIN, revents: 0 },
+        ];
+        // Return value intentionally ignored: EINTR (SIGCHLD handler)
+        // and timeout expiry both converge on the scans below. No
+        // lost wakeup: a child exiting at any point leaves either a
+        // pipe byte (next poll returns instantly) or is caught by the
+        // unconditional reap drain.
+        unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout_ms) };
+
+        if wake_r >= 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(wake_r, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 { break; }
+            }
+        }
+        if timer_fd >= 0 {
+            let mut buf = [0u8; 8];
+            unsafe { libc::read(timer_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+        }
+
         while let Some((pid, code)) = reap_child() {
             if let Some(pos) = running.iter().position(|r| r.pid == pid) {
                 let r = running.remove(pos);
                 log(&format!("{} (pid {}) exited ({})", r.cfg.name, pid, code));
                 if r.cfg.restart == "always" {
-                    log(&format!("restarting {} in {}ms", r.cfg.name, r.cfg.restart_delay_ms));
-                    std::thread::sleep(Duration::from_millis(r.cfg.restart_delay_ms));
-                    if let Some(new_pid) = spawn_daemon(&r.cfg, false) {
-                        running.push(Running { cfg: r.cfg, pid: new_pid });
-                    }
+                    let delay = r.cfg.restart_delay_ms;
+                    log(&format!("restarting {} in {}ms", r.cfg.name, delay));
+                    pending_restarts.push(Pending {
+                        cfg: r.cfg,
+                        deadline: Instant::now() + Duration::from_millis(delay),
+                        attempt: r.attempt,
+                    });
                 }
-                // on-failure: ponytail: same as never for v1; crash loops
-                // belong in a supervisor with backoff, not here yet.
+                // on-failure/backoff lands in Task 2.
             } else {
                 log(&format!("reaped unknown pid {} ({})", pid, code));
             }
         }
-        // All daemons gone and none restarting: park, don't exit (PID 1
-        // exiting halts the guest).
-        std::thread::sleep(Duration::from_millis(100));
+
+        let now = Instant::now();
+        let mut i = 0;
+        while i < pending_restarts.len() {
+            if pending_restarts[i].deadline <= now {
+                let p = pending_restarts.remove(i);
+                if let Some(new_pid) = spawn_daemon(&p.cfg, false) {
+                    running.push(Running {
+                        cfg: p.cfg,
+                        pid: new_pid,
+                        spawned_at: Instant::now(),
+                        attempt: p.attempt,
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 }
