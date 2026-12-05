@@ -228,3 +228,29 @@ Summary of what was actually wrong (none of it was a compositor redraw bug):
   for the compositor to map, for every frame of an animation)
 - SDL test: handles `SDL_WINDOWEVENT_CLOSE` (close shortcut works)
 - Async submit: attempted, reverted (caused regressions); sync path with mitigations retained
+
+---
+
+## Tracked follow-up sub-projects (committed 2026-12-05)
+
+Spec: `docs/superpowers/specs/2026-12-05-pid1-reaping-design.md`
+(sub-project 1: PID 1 protection + reaping — in progress).
+The items below are out of scope for that spec but **must be
+scheduled and completed after it lands**, each with its own
+spec → plan → implementation cycle. Do not drop them silently;
+tick off only when implemented and verified.
+
+- [ ] **2. draginit supervisor rework** — event-driven reaping
+  (no 100 ms poll), per-service stdio/log routing, restart backoff
+  without stalling the reap loop, parallel supervision.
+- [ ] **3. Seccomp hardening** — audit install path
+  (`no_new_privs`, CAP_SYS_ADMIN, TSYNC, RET_TRAP/SIGSYS delivery,
+  USER_NOTIF decision) and tighten; extend Verus proofs.
+- [ ] **4. Cgroups v2** — real hierarchy replacing the empty
+  `CgroupNamespace` placeholder (`fs/ns.rs:411`): mountable
+  cgroup2 fs, mkdir/rmdir, `cgroup.procs`, pids/memory/cpu
+  controllers (minimum: enforcement + reads).
+- [ ] **5. Bubblewrap acceptance** — stage `bwrap` + `libcap.so.2`,
+  run an unprivileged sandbox end-to-end (`--unshare-all`, pivot_root,
+  /proc in new pidns, seccomp trap), fix gaps found (see the audit
+  table in the sub-project 1 spec).

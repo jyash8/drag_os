@@ -63,6 +63,13 @@ Out of scope (separate sub-projects, in planned order):
    unprivileged sandbox run end-to-end (see audit below); gap fixups
    discovered there land in whichever sub-project owns the area.
 
+These four follow-ups are **tracked commitments, not dropped scope**:
+each gets its own spec → plan → implementation cycle, scheduled
+after this sub-project lands, and they are recorded in
+`docs/TODO.md` under "Tracked follow-up sub-projects" so they cannot
+be silently forgotten. This programme is not complete until all
+four are done.
+
 ## Design
 
 ### 1. Process state additions (`tasks.rs`)
