@@ -18,6 +18,10 @@
 #            reserved mask: kernel-defined if present, otherwise derived as
 #            ~(ADDRESS_MASK|VALID_HARDWARE_BITS) -- bits 52-62, the exact
 #            complement of bits 0-11, 12-51 and 63.
+#   cred_mapping: OVERFLOW_ID in fs/ns.rs vs cred_mapping.rs.
+#   epoll:   EPOLL* consts + the `depth >= 4` literal in syscalls/epoll.rs
+#            vs epoll.rs (DEPTH_LIMIT).
+#   sysv_ipc: IPC_CREAT/EXCL/NOWAIT (octal) in ipc/sysv.rs vs sysv_ipc.rs.
 #
 # Constants that exist only on one side are reported as notes, not drift:
 # verus SIGQUIT (no named const in abi.rs) and kernel SA_* flags (no copy in
@@ -202,6 +206,47 @@ if "ADDRESS_MASK" in kpage and "VALID_HARDWARE_BITS" in kpage:
             check(f"paging {kname} (kernel-defined)",
                   "crates/kernel/src/verus/paging.rs vs shared/memory/page.rs",
                   vreserved, kpage[kname])
+
+# ---- cred_mapping: fs/ns.rs OVERFLOW_ID vs verus/cred_mapping.rs ----------
+kns_src = read("crates/kernel/src/fs/ns.rs")
+vcred = const_map(read("crates/kernel/src/verus/cred_mapping.rs"))
+kns = const_map(kns_src)
+if "OVERFLOW_ID" in kns:
+    check("OVERFLOW_ID", "crates/kernel/src/verus/cred_mapping.rs vs fs/ns.rs",
+          vcred.get("OVERFLOW_ID"), kns["OVERFLOW_ID"])
+else:
+    failures.append("OVERFLOW_ID: kernel const not found in fs/ns.rs")
+
+# ---- epoll: syscalls/epoll.rs EPOLL* + depth literal vs verus/epoll.rs -----
+kep_src = read("crates/kernel/src/arch/x86_64/syscalls/epoll.rs")
+kep = const_map(kep_src)
+vep = const_map(read("crates/kernel/src/verus/epoll.rs"))
+for name in ("EPOLLIN", "EPOLLOUT", "EPOLLERR", "EPOLLHUP", "EPOLLRDHUP"):
+    if name in kep:
+        check(name, "crates/kernel/src/verus/epoll.rs vs syscalls/epoll.rs",
+              vep.get(name), kep[name])
+    else:
+        failures.append(f"{name}: kernel const not found in syscalls/epoll.rs")
+dm = re.search(r"depth >= (\d+)", kep_src)
+if dm:
+    check("DEPTH_LIMIT", "crates/kernel/src/verus/epoll.rs vs syscalls/epoll.rs (depth literal)",
+          vep.get("DEPTH_LIMIT"), int(dm.group(1)))
+else:
+    failures.append("DEPTH_LIMIT: kernel depth literal not found in syscalls/epoll.rs")
+
+# ---- sysv_ipc: ipc/sysv.rs IPC_* (octal) vs verus/sysv_ipc.rs -------------
+def octal_const_map(src):
+    return {n: int(v, 8) for n, v in
+            re.findall(r"pub const (\w+):\s*\w+\s*=\s*(0o[0-7]+)\s*;", src)}
+
+ksys = octal_const_map(read("crates/kernel/src/ipc/sysv.rs"))
+vsys = octal_const_map(read("crates/kernel/src/verus/sysv_ipc.rs"))
+for name in ("IPC_CREAT", "IPC_EXCL", "IPC_NOWAIT"):
+    if name in ksys:
+        check(name, "crates/kernel/src/verus/sysv_ipc.rs vs ipc/sysv.rs",
+              vsys.get(name), ksys[name])
+    else:
+        failures.append(f"{name}: kernel const not found in ipc/sysv.rs")
 
 # ---- report ------------------------------------------------------------------
 print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")

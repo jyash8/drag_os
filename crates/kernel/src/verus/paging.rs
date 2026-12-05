@@ -110,7 +110,7 @@ pub proof fn lemma_pte_write_preserves_reserved_clear(old: u64, addr: u64, flags
 /// The user-facing theorem: the mapper pipeline — `hardware_flags` followed
 /// by a setter-mediated write — can never leave a reserved bit set, even
 /// though `hardware_flags` alone strips only bits 52-53.
-pub proof fn theorem_paging_no_reserved_bits_ever(old: u64, addr: u64, flags: u64)
+pub proof fn theorem_pte_write_no_reserved_bits(old: u64, addr: u64, flags: u64)
     ensures
         !has_reserved_bits(pte_write(old, addr, hardware_flags(flags))),
 {

@@ -96,7 +96,7 @@ pub proof fn can_deliver_never_kernel(frame_ptr: u64, cs: u64)
     assert(!can_deliver_model(frame_ptr, cs));
 }
 
-/// `can_deliver` returns true for a user frame only when the pointer guards
+/// `can_deliver` returns true for a user frame when the pointer guards
 /// also hold (kernel `tasks.rs:1856-1860`): user CS alone is not sufficient.
 pub proof fn can_deliver_always_user(frame_ptr: u64, cs: u64)
     requires

@@ -650,7 +650,7 @@ not affect the kernel binary).
 **Status:** 114 verified, 0 errors across all nine modules (2026-12-05, PID1/reaping
 Task 6 run). The modules remain standalone hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
-values by `scripts/verify-verus-pins.sh` (24 checked, 0 mismatched on 2026-12-05).
+values by `scripts/verify-verus-pins.sh` (34 checked, 0 mismatched on 2026-12-05).
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 
 **Rules:**
