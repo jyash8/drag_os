@@ -1055,11 +1055,18 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
 }
 
 pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
-    if sig < 1 || sig > 31 {
+    if sig < 0 || sig > 31 {
         return EINVAL;
     }
     if pid <= 0 {
         return 0;
+    }
+    // Existence probe (Linux kill(pid, 0)): success iff the process
+    // exists — zombies count as existing until reaped — ESRCH otherwise.
+    // Queues nothing.
+    if sig == 0 {
+        let table = PROCESS_TABLE.lock();
+        return if table.contains_key(&(pid as u64)) { 0 } else { ESRCH };
     }
     let my_pid = with_current_process(|pp| pp.pid);
     let table = PROCESS_TABLE.lock();
