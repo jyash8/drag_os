@@ -251,6 +251,13 @@ tick off only when implemented and verified.
 - [ ] **3. Seccomp hardening** — audit install path
   (`no_new_privs`, CAP_SYS_ADMIN, TSYNC, RET_TRAP/SIGSYS delivery,
   USER_NOTIF decision) and tighten; extend Verus proofs.
+  Progress 2026-12-05 (commit 0788d3f): audit Criticals/Highs fixed —
+  fork inheritance, real seccomp_data args/IP, RET_ERRNO sign,
+  RET_TRAP→SIGSYS, install range-validation + copy-first snapshot,
+  no_new_privs/CAP_SYS_ADMIN gate; guest probe `seccomp_probe` PASS.
+  Remaining: USER_NOTIF decision (currently fail-closed kill),
+  SECCOMP_GET_ACTION_AVAIL, filter-count limits, Verus evaluate()
+  modelling (I1).
 - [ ] **4. Cgroups v2** — real hierarchy replacing the empty
   `CgroupNamespace` placeholder (`fs/ns.rs:411`): mountable
   cgroup2 fs, mkdir/rmdir, `cgroup.procs`, pids/memory/cpu
