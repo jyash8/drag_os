@@ -101,6 +101,16 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // PID 1 protection + reaping: prctl subreaper, orphan adoption,
+        // SIGCHLD auto-reap, init survival, ancestor-ns signals, pidns
+        // teardown. Red against a kernel without those features (case 1).
+        TestCase {
+            name: "pid1_reap_probe",
+            command: "/usr/bin/pid1_reap_probe; echo PID1_RC=$?",
+            expected: &["PID1_PASS", "PID1_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // rt_sigsuspend(2): EINTR on a delivered signal, old mask restored.
         TestCase {
             name: "sigsuspend_probe",
