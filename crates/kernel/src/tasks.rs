@@ -898,6 +898,106 @@ pub fn exit_signal(sig: i32) -> ! {
     exit_group(128 + sig)
 }
 
+/// Send the standard SIGCHLD parent notification for `child_pid`'s exit:
+/// pending bit 1<<16 + queued `SigInfo`, lock dropped, then wake pipe
+/// waiters. This is the exit path's established parent-notification
+/// pattern, factored out so the direct-parent case and the
+/// adopted-already-zombie-orphan case below stay byte-identical.
+///
+/// Task 4 note: SIGCHLD auto-reap (parent disposition SIG_IGN or handler
+/// with SA_NOCLDWAIT) must gate the send for adopted zombies — condition
+/// it here, at this single send site, rather than at each call site.
+fn notify_child_exit(parent: &Arc<SpinLock<Process>>, child_pid: u64) {
+    {
+        let mut pp = parent.lock();
+        pp.pending |= 1 << 16;
+        // ponytail: queue carries readable siginfo; bitmask is fast check
+        pp.sigqueue.push_back(SigInfo { signo: 17, code: SI_USER, pid: child_pid, value: 0 });
+    }
+    // ponytail: wake any thread blocked in select()/poll() waiting on this
+    // signal (e.g. dropbear's main loop waiting for child exit via SIGCHLD).
+    // Without this, the parent stays blocked forever and the SSH session
+    // hangs after the command completes.
+    wake_pipe_waiters();
+}
+
+/// Find the process that adopts `orphan` now that its parent has died
+/// (spec §2). Walks the ppid chain upward from the orphan's parent,
+/// locking each candidate alone and holding PROCESS_TABLE only briefly
+/// to clone its Arc (AGENTS.md §1):
+///   1. nearest ancestor with `is_child_subreaper` resident in the
+///      orphan's pid namespace (`namespaces.pidns` Arc ptr-equal);
+///   2. the init (local pid 1) of the orphan's pid namespace;
+///   3. nearest subreaper ancestor above the namespace boundary — only
+///      reached when the namespace init itself is dead (pidns teardown),
+///      so orphans escape a dying namespace instead of leaking there;
+///   4. the global init (pid 1).
+/// Zombies are never adopters: the walk continues past them via their
+/// stored `ppid` (the dying process is already marked Zombie by the
+/// caller, so it is excluded by the same rule). A visited set breaks
+/// any ppid cycle. Returns None only if nothing alive qualifies; the
+/// caller then keeps the orphan's dead ppid (spec §2 edge case).
+fn resolve_adopter(orphan: &Arc<SpinLock<Process>>) -> Option<Arc<SpinLock<Process>>> {
+    let (orphan_pid, orphan_ppid, orphan_pidns) = {
+        let p = orphan.lock();
+        (p.pid, p.ppid, Arc::clone(&p.namespaces.pidns))
+    };
+
+    let mut visited: Vec<u64> = alloc::vec![orphan_pid];
+    let mut out_of_ns_subreaper: Option<Arc<SpinLock<Process>>> = None;
+    let mut next_pid = orphan_ppid;
+    while next_pid != 0 && !visited.contains(&next_pid) {
+        visited.push(next_pid);
+        let candidate = PROCESS_TABLE.lock().get(&next_pid).cloned();
+        let Some(candidate) = candidate else { break };
+        let (cand_ppid, cand_alive, cand_subreaper, cand_same_ns) = {
+            let p = candidate.lock();
+            (
+                p.ppid,
+                p.status != ProcessStatus::Zombie,
+                p.is_child_subreaper,
+                Arc::ptr_eq(&p.namespaces.pidns, &orphan_pidns),
+            )
+        };
+        if cand_alive {
+            if cand_subreaper && cand_same_ns {
+                return Some(candidate);
+            }
+            if cand_subreaper && out_of_ns_subreaper.is_none() {
+                out_of_ns_subreaper = Some(candidate);
+            }
+        }
+        next_pid = cand_ppid;
+    }
+
+    // Fallbacks, in precedence order: this namespace's init (2), the
+    // recorded out-of-namespace subreaper (3), the global init (4).
+    // Snapshot the Arcs under the table lock, then lock each alone.
+    let snapshot: Vec<Arc<SpinLock<Process>>> = PROCESS_TABLE.lock().values().cloned().collect();
+    let mut global_init: Option<Arc<SpinLock<Process>>> = None;
+    for cand in &snapshot {
+        let (pid, alive, same_ns, cand_is_init) = {
+            let p = cand.lock();
+            (
+                p.pid,
+                p.status != ProcessStatus::Zombie,
+                Arc::ptr_eq(&p.namespaces.pidns, &orphan_pidns),
+                is_init_process(&p),
+            )
+        };
+        if !alive {
+            continue;
+        }
+        if same_ns && cand_is_init && pid != orphan_pid {
+            return Some(cand.clone());
+        }
+        if pid == 1 && global_init.is_none() {
+            global_init = Some(cand.clone());
+        }
+    }
+    out_of_ns_subreaper.or(global_init)
+}
+
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
@@ -1046,6 +1146,96 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // the correct process instead of this dying one.
     fault_stash_clear();
 
+    // ── Reparenting, pidns teardown, global-init panic ──────────────────────
+    // Last thread only: the process is already marked Zombie and its fd
+    // table taken above. Lock discipline (AGENTS.md §1): PROCESS_TABLE is
+    // held only to clone Arc snapshots; process locks are taken one at a
+    // time and dropped before wake_* calls (which take SCHEDULER).
+    if is_last_thread {
+        // Drain the dying process's children and snapshot its namespace
+        // under its lock, alone.
+        let (orphans, dying_pidns, dying_is_init, dying_is_global_init) = {
+            let mut p = old_thread.process.lock();
+            // Root-ness via the pidns parent chain: the global namespace
+            // is the parentless root, and in it local pid == global pid
+            // (fs/ns.rs PidNamespace::to_local), so global init ⇔ init in
+            // a parentless ns ⇔ global pid 1. The pid==1 guard keeps any
+            // sequential-local false positive in a fresh root object from
+            // being mistaken for the global init.
+            let global_init = is_init_process(&p)
+                && p.namespaces.pidns.parent.is_none()
+                && p.pid == 1;
+            (
+                core::mem::take(&mut p.children),
+                Arc::clone(&p.namespaces.pidns),
+                is_init_process(&p),
+                global_init,
+            )
+        };
+
+        // Pidns teardown (spec §2/§5): a dying namespace init SIGKILLs
+        // every other member of its namespace. Queued through normal
+        // signal delivery (AGENTS.md §8) — a victim parked in pause()
+        // is woken below and dies at its next delivery boundary.
+        if dying_is_init && !dying_is_global_init {
+            let members: Vec<Arc<SpinLock<Process>>> =
+                PROCESS_TABLE.lock().values().cloned().collect();
+            let mut killed_pids: Vec<u64> = Vec::new();
+            for cand in &members {
+                let mut p = cand.lock();
+                if p.pid != child_pid
+                    && p.status != ProcessStatus::Zombie
+                    && Arc::ptr_eq(&p.namespaces.pidns, &dying_pidns)
+                {
+                    p.pending |= 1u64 << (SIGKILL - 1);
+                    p.sigqueue.push_back(SigInfo {
+                        signo: SIGKILL,
+                        code: SI_USER,
+                        pid: child_pid,
+                        value: 0,
+                    });
+                    killed_pids.push(p.pid);
+                }
+            }
+            // No process lock held here.
+            for pid in killed_pids {
+                wake_parked_for_pid(pid);
+                wake_blocked_for_pid(pid);
+            }
+            wake_pipe_waiters();
+        }
+
+        // Reparent each drained orphan to its adopter (spec §2). If an
+        // orphan is already a zombie, the adopter gets the standard
+        // SIGCHLD via notify_child_exit — Task 4 gates that send on the
+        // adopter's SIGCHLD disposition inside the helper.
+        for orphan in &orphans {
+            if let Some(adopter) = resolve_adopter(orphan) {
+                let (orphan_pid, orphan_zombie) = {
+                    let adopter_pid = adopter.lock().pid;
+                    let mut op = orphan.lock();
+                    let orphan_pid = op.pid;
+                    op.ppid = adopter_pid;
+                    let zombie = op.status == ProcessStatus::Zombie;
+                    (orphan_pid, zombie)
+                };
+                adopter.lock().children.push(orphan.clone());
+                if orphan_zombie {
+                    notify_child_exit(&adopter, orphan_pid);
+                }
+            }
+            // No adopter: orphan keeps its dead ppid (spec §2 edge case).
+        }
+
+        // Global PID 1 exiting is fatal (spec §5): deterministic halt
+        // after the reparenting/teardown steps above. No lock is held
+        // at this point. A non-global namespace init exits normally as
+        // a zombie for its ancestor-namespace parent to reap.
+        if dying_is_global_init {
+            panic!("Attempted to kill init");
+        }
+    }
+
     // ── Parent notification ───────────────────────────────────────────────────
     // LOCK ORDER INVARIANT: process/PROCESS_TABLE locks must never be held at
     // the same time as SCHEDULER.  Resolve the parent Arc and signal it *before*
@@ -1061,18 +1251,11 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             None
         };
 
-    // Signal parent (pending bit + queue) — no SCHEDULER held.
+    // Signal parent (pending bit + queue) — no SCHEDULER held. Identical
+    // to the pre-refactor block: notify_child_exit drops the parent lock
+    // before waking pipe waiters.
     if let Some(ref p) = parent_arc {
-        let mut pp = p.lock();
-        pp.pending |= 1 << 16;
-        // ponytail: queue carries readable siginfo; bitmask is fast check
-        pp.sigqueue.push_back(SigInfo { signo: 17, code: SI_USER, pid: child_pid, value: 0 });
-        // ponytail: wake any thread blocked in select()/poll() waiting on this
-        // signal (e.g. dropbear's main loop waiting for child exit via SIGCHLD).
-        // Without this, the parent stays blocked forever and the SSH session
-        // hangs after the command completes.
-        drop(pp);
-        crate::tasks::wake_pipe_waiters();
+        notify_child_exit(p, child_pid);
     }
 
     // ── DRM display restoration on last-thread exit ──────────────────────────
