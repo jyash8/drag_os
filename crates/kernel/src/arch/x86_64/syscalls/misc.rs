@@ -332,10 +332,11 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 ) {
                     return super::EFAULT;
                 }
-                let filter = match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog) {
-                    Ok(f) => f,
-                    Err(e) => return e,
-                };
+                let filter =
+                    match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog, None) {
+                        Ok(f) => f,
+                        Err(e) => return e,
+                    };
                 let mut p = thread.process.lock();
                 p.seccomp.push(alloc::sync::Arc::new(filter));
                 drop(p);
@@ -457,6 +458,7 @@ fn seccomp_install_permitted(thread: &crate::tasks::Thread) -> bool {
 }
 
 pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
+    use crate::arch::x86_64::syscalls::seccomp as sc;
     const SECCOMP_SET_MODE_STRICT: i32 = 0;
     const SECCOMP_SET_MODE_FILTER: i32 = 1;
 
@@ -471,6 +473,7 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
                     jf: 0,
                     k: crate::arch::x86_64::syscalls::seccomp::SECCOMP_RET_KILL_PROCESS,
                 }],
+                listener: None,
             };
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
@@ -485,39 +488,104 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
             0
         }
         SECCOMP_SET_MODE_FILTER => {
-            if flags & 1 != 0 {
+            // Known flags: TSYNC (accepted as a no-op — filters are
+            // process-wide in our model, so TSYNC's cross-thread
+            // synchronisation is satisfied by construction) and
+            // NEW_LISTENER. Anything else is EINVAL, as in Linux.
+            const KNOWN_FLAGS: i32 = sc::SECCOMP_FILTER_FLAG_TSYNC as i32
+                | sc::SECCOMP_FILTER_FLAG_NEW_LISTENER as i32;
+            if flags & !KNOWN_FLAGS != 0 {
                 return super::EINVAL;
             }
             if args == 0 {
                 return super::EFAULT;
             }
-            if !validate_user_read_range(args, core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFprog>()) {
+            if !validate_user_read_range(args, core::mem::size_of::<sc::SockFprog>()) {
                 return super::EFAULT;
             }
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            if !seccomp_install_permitted(&thread) {
+                return super::EACCES;
+            }
+            // Allocate the listener fd BEFORE installing: a trapped
+            // thread must never park on a listener nobody holds.
+            let (listener, listener_fd) = if flags & sc::SECCOMP_FILTER_FLAG_NEW_LISTENER as i32 != 0 {
+                let l = sc::SeccompListener::new();
+                match super::epoll::alloc_fd_for_vnode(
+                    crate::fs::vfs::VNode::SeccompListener(l.clone()),
+                    0,
+                ) {
+                    Ok((_, fd)) => (Some(l), Some(fd)),
+                    Err(e) => return e,
+                }
+            } else {
+                (None, None)
+            };
             unsafe {
-                let prog = &*(args as *const crate::arch::x86_64::syscalls::seccomp::SockFprog);
+                let prog = &*(args as *const sc::SockFprog);
                 if !validate_user_read_range(
                     prog.filter as u64,
-                    prog.len as usize * core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFilter>(),
+                    prog.len as usize * core::mem::size_of::<sc::SockFilter>(),
                 ) {
+                    if let Some(fd) = listener_fd {
+                        super::fsio::close_opened_fd(fd as i32);
+                    }
                     return super::EFAULT;
                 }
-                let filter = match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog) {
+                let filter = match sc::SeccompFilter::install(prog, listener) {
                     Ok(f) => f,
-                    Err(e) => return e,
+                    Err(e) => {
+                        if let Some(fd) = listener_fd {
+                            super::fsio::close_opened_fd(fd as i32);
+                        }
+                        return e;
+                    }
                 };
-                let thread = match crate::tasks::current_thread() {
-                    Some(t) => t,
-                    None => return super::ESRCH,
-                };
-                if !seccomp_install_permitted(&thread) {
-                    return super::EACCES;
-                }
                 let mut p = thread.process.lock();
                 p.seccomp.push(alloc::sync::Arc::new(filter));
                 drop(p);
-                0
+                // NEW_LISTENER: return the listener fd (≥0), else 0.
+                listener_fd.map(|fd| fd as u64).unwrap_or(0)
             }
+        }
+        sc::SECCOMP_GET_ACTION_AVAIL => {
+            // args → u32 action value. 0 if available, -EOPNOTSUPP else.
+            if args == 0 || !validate_user_read_range(args, 4) {
+                return super::EFAULT;
+            }
+            let action = unsafe { core::ptr::read_unaligned(args as *const u32) };
+            let available = matches!(
+                action & sc::SECCOMP_RET_ACTION_MASK,
+                sc::SECCOMP_RET_KILL_PROCESS
+                    | sc::SECCOMP_RET_KILL_THREAD
+                    | sc::SECCOMP_RET_TRAP
+                    | sc::SECCOMP_RET_ERRNO
+                    | sc::SECCOMP_RET_USER_NOTIF
+                    | sc::SECCOMP_RET_LOG
+                    | sc::SECCOMP_RET_ALLOW
+            );
+            if available {
+                0
+            } else {
+                (-95i64) as u64 // -EOPNOTSUPP
+            }
+        }
+        sc::SECCOMP_GET_NOTIF_SIZES => {
+            // struct seccomp_notif_sizes { u16 seccomp_notif; u16
+            // seccomp_notif_resp; u16 seccomp_data; } (6 bytes).
+            if args == 0 || !validate_user_write_range(args, 6) {
+                return super::EFAULT;
+            }
+            unsafe {
+                let out = args as *mut u16;
+                *out = core::mem::size_of::<sc::SeccompNotifUapi>() as u16;
+                *out.add(1) = core::mem::size_of::<sc::SeccompNotifRespUapi>() as u16;
+                *out.add(2) = 64; // sizeof(struct seccomp_data)
+            }
+            0
         }
         _ => super::EINVAL,
     }

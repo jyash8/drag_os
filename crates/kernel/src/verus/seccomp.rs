@@ -7,9 +7,17 @@ verus! {
 // This is the Verus model of the DragOS seccomp stack:
 //   * crates/kernel/src/arch/x86_64/syscalls/seccomp.rs (`SeccompFilter::evaluate`,
 //     `SeccompAction::from_ret`, `install` validation)
-//   * the dispatcher loop in crates/kernel/src/arch/x86_64/syscalls/mod.rs:524-551
+//   * the dispatcher loop in crates/kernel/src/arch/x86_64/syscalls/mod.rs:525-625
 //     ("Evaluate all installed seccomp filters before dispatching. Fail-closed:
 //     any non-ALLOW result short-circuits the syscall.")
+//   * USER_NOTIF delegation to a listener supervisor, the cBPF
+//     interpreter's instruction sequencing (LD/JMP/ALU execution), and
+//     install-time validation are NOT modelled here (audit I1 scope):
+//     `filter_action` abstracts each filter's per-nr verdict. What IS
+//     modelled: the from_ret action mapping (incl. LOG→Allow and
+//     USER_NOTIF as a non-Allow, non-kill kind 6), the stack
+//     short-circuit, and the seccomp_data byte-load semantics
+//     (`le_load` below, mirroring kernel `load_abs`).
 //   * the stack itself: `Process::seccomp: Vec<Arc<SeccompFilter>>`
 //     (crates/kernel/src/tasks.rs:355).
 //
@@ -24,9 +32,11 @@ verus! {
 // ── Action ──────────────────────────────────────────────────────────────────
 
 /// One evaluated action. `kind` is the action class:
-///   0 = ALLOW, 1 = ERRNO, 2 = TRAP, 3 = KILL_PROCESS, 4 = KILL_THREAD,
+///   0 = ALLOW (also LOG — kernel maps LOG to Allow: no log sink exists),
+///   1 = ERRNO, 2 = TRAP, 3 = KILL_PROCESS, 4 = KILL_THREAD,
 ///   5 = UNKNOWN (conservative fallback for filters that do not cover a
-///   syscall number).
+///   syscall number), 6 = USER_NOTIF (delegates to the listener
+///   supervisor — non-Allow at the stack, but NOT a kill).
 struct Action {
     kind: u32,
     /// Payload: the errno data for ERRNO.
@@ -67,6 +77,12 @@ spec fn from_ret(ret: u32) -> Action {
     } else if action == 0x0000_0000 {
         // SECCOMP_RET_KILL_THREAD
         Action { kind: 4, data: 0 }
+    } else if action == 0x7ff0_0000 {
+        // SECCOMP_RET_LOG (kernel: Allow — no log sink plumbed)
+        Action { kind: 0, data: 0 }
+    } else if action == 0x7fc0_0000 {
+        // SECCOMP_RET_USER_NOTIF (kernel: delegate to listener)
+        Action { kind: 6, data: 0 }
     } else {
         // Unknown action bits: fail closed (kernel maps to KillProcess).
         Action { kind: 5, data: 0 }
@@ -78,6 +94,68 @@ spec fn from_ret(ret: u32) -> Action {
 spec fn action_bits_known(bits: u32) -> bool {
     bits == 0x7fff_0000 || bits == 0x0005_0000 || bits == 0x0003_0000
         || bits == 0x8000_0000 || bits == 0x0000_0000
+        || bits == 0x7ff0_0000 || bits == 0x7fc0_0000
+}
+
+spec fn is_user_notif(a: Action) -> bool {
+    a.kind == 6
+}
+
+// USER_NOTIF short-circuits the filter chain (the supervisor decides
+// the syscall's fate) but is not a kill.
+proof fn from_ret_user_notif(ret: u32)
+    requires ret & 0xffff_0000 == 0x7fc0_0000
+    ensures is_user_notif(from_ret(ret)) && !is_allow(from_ret(ret)) && !is_kill(from_ret(ret))
+{
+    assert(is_user_notif(from_ret(ret)));
+}
+
+// ── seccomp_data loads (kernel `load_abs`) ──────────────────────────────────
+
+/// Little-endian byte assembly of a `seccomp_data` load: `n` bytes at
+/// `off`, mirroring the kernel interpreter's load loop
+/// (`v |= data[off+i] << 8*i`). Install validation rejects loads that
+/// would cross the 64-byte struct, hence the bounds precondition.
+spec fn le_load(data: Seq<u8>, off: int, n: int) -> u32
+    decreases n
+{
+    if n <= 0 || off < 0 || off >= data.len() {
+        0
+    } else {
+        (data[off] as u32) | (le_load(data, off + 1, n - 1) << 8)
+    }
+}
+
+spec fn pow256(n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        1
+    } else {
+        256 * pow256(n - 1)
+    }
+}
+
+/// An `n`-byte LE load is `< 256^n` — the kernel's u32 accumulator
+/// cannot overflow for W/H/B loads (n ≤ 4), and B/H loads zero-extend
+/// exactly as the interpreter's size masking does.
+proof fn le_load_bound(data: Seq<u8>, off: int, n: int)
+    requires 0 <= off, 0 <= n, n <= 4, off + n <= data.len()
+    ensures (le_load(data, off, n) as int) < pow256(n)
+    decreases n
+{
+    if n == 0 {
+        assert(le_load(data, off, n) == 0);
+    } else {
+        le_load_bound(data, off + 1, n - 1);
+        let rest = le_load(data, off + 1, n - 1);
+        let b = data[off] as u32;
+        assert(le_load(data, off, n) == b | (rest << 8));
+        assert(((b | (rest << 8)) as int) <= (b as int) + (rest as int) * 256) by (bit_vector);
+        assert(pow256(n) == 256 * pow256(n - 1));
+        assert((data[off] as int) < 256);
+        assert((rest as int) * 256 < pow256(n));
+    }
 }
 
 // ── Filter stack ────────────────────────────────────────────────────────────

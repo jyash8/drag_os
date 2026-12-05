@@ -4,7 +4,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
     let mut st = Stat::default();
     st.st_dev = 0;
     match vnode {
-        crate::fs::vfs::VNode::IoUring { .. } => {
+        crate::fs::vfs::VNode::IoUring { .. } | crate::fs::vfs::VNode::SeccompListener(_) => {
             st.st_mode = 0o140000 | 0o600; // S_IFCHR | 0600
             st.st_nlink = 1;
             st.st_size = 0;

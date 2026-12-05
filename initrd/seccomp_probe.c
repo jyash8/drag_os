@@ -20,8 +20,10 @@
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,6 +218,170 @@ static void case_e_child(void)
     _exit(0);
 }
 
+/* G (parent, unfiltered): GET_ACTION_AVAIL + GET_NOTIF_SIZES. */
+static int case_g(void)
+{
+    unsigned int action = SECCOMP_RET_ALLOW;
+    long r = syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action);
+    if (r != 0) {
+        printf("SECCOMP_CASE_G_FAIL action_avail ALLOW ret=%ld errno=%d\n",
+               r, errno);
+        return 1;
+    }
+    action = 0x12340000u;
+    errno = 0;
+    r = syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action);
+    if (!(r == -1 && errno == EOPNOTSUPP)) {
+        printf("SECCOMP_CASE_G_FAIL action_avail bogus ret=%ld errno=%d\n",
+               r, errno);
+        return 1;
+    }
+    struct seccomp_notif_sizes sizes;
+    memset(&sizes, 0, sizeof(sizes));
+    r = syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes);
+    if (r != 0 || sizes.seccomp_notif != 88 ||
+        sizes.seccomp_notif_resp != 24 || sizes.seccomp_data != 64) {
+        printf("SECCOMP_CASE_G_FAIL sizes ret=%ld notif=%u resp=%u data=%u\n",
+               r, sizes.seccomp_notif, sizes.seccomp_notif_resp,
+               sizes.seccomp_data);
+        return 1;
+    }
+    printf("SECCOMP_CASE_G_OK\n");
+    return 0;
+}
+
+static int install_notif_filter(int *listener_fd_out)
+{
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 39 },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_USER_NOTIF },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+    };
+    struct sock_fprog pf = { .len = 4, .filter = prog };
+    long fd = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                      SECCOMP_FILTER_FLAG_NEW_LISTENER, &pf);
+    if (fd < 0)
+        return -1;
+    *listener_fd_out = (int)fd;
+    return 0;
+}
+
+/* Modern (88-byte, with flags) USER_NOTIF ABI layouts, defined
+ * locally: host headers may carry the older 80-byte seccomp_notif,
+ * which computes different _IOWR numbers than the kernel's. */
+struct notif88 {
+    unsigned long long id;
+    unsigned int pid;
+    unsigned int tid;
+    unsigned long long flags;
+    struct seccomp_data data;
+};
+struct resp24 {
+    unsigned long long id;
+    int error;
+    int val;
+    unsigned int flags;
+};
+#define MY_IOCTL_NOTIF_RECV _IOWR('!', 0, struct notif88)
+#define MY_IOCTL_NOTIF_SEND _IOWR('!', 1, struct resp24)
+#define MY_IOCTL_NOTIF_ID_VALID _IOWR('!', 2, unsigned long long)
+
+/* F (parent becomes supervisor): child getpid delegated via
+ * RECV -> ID_VALID -> SEND val=4242. */
+static int case_f(void)
+{
+    int lfd = -1;
+    if (install_notif_filter(&lfd) != 0) {
+        printf("SECCOMP_CASE_F_FAIL install errno=%d\n", errno);
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(lfd); /* child's copy; parent holds the listener */
+        long r = syscall(SYS_getpid);
+        _exit(r == 4242 ? 0 : 1);
+    }
+    struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+    if (poll(&pfd, 1, 5000) != 1 || !(pfd.revents & POLLIN)) {
+        printf("SECCOMP_CASE_F_FAIL poll revents=%d errno=%d\n",
+               pfd.revents, errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    struct notif88 notif;
+    memset(&notif, 0, sizeof(notif));
+    if (ioctl(lfd, MY_IOCTL_NOTIF_RECV, &notif) != 0) {
+        printf("SECCOMP_CASE_F_FAIL recv errno=%d\n", errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    if (notif.data.nr != 39 || notif.pid != (unsigned int)pid) {
+        printf("SECCOMP_CASE_F_FAIL notif nr=%d pid=%u want 39/%ld\n",
+               notif.data.nr, notif.pid, (long)pid);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    unsigned long long id = notif.id;
+    if (ioctl(lfd, MY_IOCTL_NOTIF_ID_VALID, &id) != 0) {
+        printf("SECCOMP_CASE_F_FAIL id_valid-before errno=%d\n", errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    struct resp24 resp = {
+        .id = notif.id, .error = 0, .val = 4242, .flags = 0,
+    };
+    if (ioctl(lfd, MY_IOCTL_NOTIF_SEND, &resp) != 0) {
+        printf("SECCOMP_CASE_F_FAIL send errno=%d\n", errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    if (ioctl(lfd, MY_IOCTL_NOTIF_ID_VALID, &id) != -1 ||
+        errno != ENOENT) {
+        printf("SECCOMP_CASE_F_FAIL id_valid-after errno=%d\n", errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    int st;
+    if (waitpid(pid, &st, 0) < 0 ||
+        !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
+        printf("SECCOMP_CASE_F_FAIL child st=%d\n", st);
+        return 1;
+    }
+    close(lfd);
+    printf("SECCOMP_CASE_F_OK\n");
+    return 0;
+}
+
+/* H: closing the listener completes the pending notification with
+ * -ENOSYS instead of stranding the trapped thread. */
+static int case_h(void)
+{
+    int lfd = -1;
+    if (install_notif_filter(&lfd) != 0) {
+        printf("SECCOMP_CASE_H_FAIL install errno=%d\n", errno);
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(lfd);
+        errno = 0;
+        long r = syscall(SYS_getpid);
+        _exit(r == -1 && errno == ENOSYS ? 0 : 1);
+    }
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&ts, NULL); /* let the child trap and park */
+    close(lfd);           /* last ref (child closed its copy) */
+    int st;
+    if (waitpid(pid, &st, 0) < 0 ||
+        !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
+        printf("SECCOMP_CASE_H_FAIL child st=%d\n", st);
+        return 1;
+    }
+    printf("SECCOMP_CASE_H_OK\n");
+    return 0;
+}
+
 static int run_child(void (*fn)(void), const char *name)
 {
     pid_t pid = fork();
@@ -270,6 +436,15 @@ int main(void)
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
         printf("SECCOMP_CASE_E_OK\n");
     else { printf("SECCOMP_CASE_E_FAIL st=%d\n", st); fails++; }
+
+    if (case_g() != 0)
+        fails++;
+
+    /* F/H install filters in the parent itself — run them last. */
+    if (case_f() != 0)
+        fails++;
+    if (case_h() != 0)
+        fails++;
 
     if (fails) {
         printf("SECCOMP_FAILURES=%d\n", fails);

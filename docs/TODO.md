@@ -255,9 +255,14 @@ tick off only when implemented and verified.
   fork inheritance, real seccomp_data args/IP, RET_ERRNO sign,
   RET_TRAP→SIGSYS, install range-validation + copy-first snapshot,
   no_new_privs/CAP_SYS_ADMIN gate; guest probe `seccomp_probe` PASS.
-  Remaining: USER_NOTIF decision (currently fail-closed kill),
-  SECCOMP_GET_ACTION_AVAIL, filter-count limits, Verus evaluate()
-  modelling (I1).
+  Remaining: filter-count limits (decided: keep Linux's per-prog
+  4096-insn cap only; no invented process-wide cap), Verus cBPF
+  interpreter sequencing (load semantics + LOG/USER_NOTIF mapping
+  modelled 2026-12-05; LD/JMP/ALU execution still unmodelled, I1).
+  Done since: USER_NOTIF full listener protocol (NEW_LISTENER fd,
+  RECV/SEND/ID_VALID ioctls, poll/epoll readiness, close-unblocks
+  with -ENOSYS), SECCOMP_GET_ACTION_AVAIL + GET_NOTIF_SIZES ops,
+  TSYNC accepted (filters are process-wide by construction).
 - [ ] **4. Cgroups v2** — real hierarchy replacing the empty
   `CgroupNamespace` placeholder (`fs/ns.rs:411`): mountable
   cgroup2 fs, mkdir/rmdir, `cgroup.procs`, pids/memory/cpu

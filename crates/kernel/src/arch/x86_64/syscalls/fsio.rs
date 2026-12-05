@@ -485,6 +485,7 @@ pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
         match &vnode_kind {
             VNode::PtyMaster(pty) => crate::fs::pty::pty_release(pty, true),
             VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
+            VNode::SeccompListener(l) => l.close(),
             _ => {}
         }
     }

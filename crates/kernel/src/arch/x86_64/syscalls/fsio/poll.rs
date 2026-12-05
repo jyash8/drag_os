@@ -165,6 +165,15 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     revents |= POLLOUT;
                                 }
                             }
+                            VNode::SeccompListener(l) => {
+                                if entry.events & POLLIN != 0 {
+                                    if l.has_pending() {
+                                        revents |= POLLIN;
+                                    } else {
+                                        watch_pipe = true;
+                                    }
+                                }
+                            }
                             VNode::TimerFd(t) => {
                                 let mut st = t.lock();
                                 st.update_expirations(super::epoll::monotonic_now_ns());

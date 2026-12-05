@@ -347,6 +347,13 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
                 }
                 return super::ENOTTY;
             }
+            crate::fs::vfs::VNode::SeccompListener(listener) => {
+                let listener = listener.clone();
+                drop(open_file);
+                return crate::arch::x86_64::syscalls::seccomp::listener_ioctl(
+                    &listener, cmd, argp,
+                );
+            }
             crate::fs::vfs::VNode::InputEventDevice { minor }
             | crate::fs::vfs::VNode::InputMiceDevice { minor } => {
                 // ponytail: per-device caps from the live table; node freed

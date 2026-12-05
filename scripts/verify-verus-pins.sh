@@ -147,7 +147,8 @@ ksec = const_map(ksec_src, r"pub\(crate\) const (\w+):\s*u32\s*=\s*(0x[0-9a-fA-F
 branch = {n: num(v) for v, n in re.findall(
     r"action == (0x[0-9a-fA-F_]+)\s*\{\s*//\s*(SECCOMP_RET_\w+)", vsec)}
 ret_names = ("SECCOMP_RET_ALLOW", "SECCOMP_RET_ERRNO", "SECCOMP_RET_TRAP",
-             "SECCOMP_RET_KILL_PROCESS", "SECCOMP_RET_KILL_THREAD")
+             "SECCOMP_RET_KILL_PROCESS", "SECCOMP_RET_KILL_THREAD",
+             "SECCOMP_RET_LOG", "SECCOMP_RET_USER_NOTIF")
 for name in ret_names:
     if name not in ksec:
         failures.append(f"{name}: kernel const not found in syscalls/seccomp.rs"); continue
@@ -163,7 +164,7 @@ for label, pat, kname in (
     check(f"seccomp {label}", "crates/kernel/src/verus/seccomp.rs vs syscalls/seccomp.rs",
           num(mm.group(1)) if mm else None, ksec.get(kname, 0))
 
-# action_bits_known must list exactly the five known action values.
+# action_bits_known must list exactly the known action values.
 m = re.search(r"spec fn action_bits_known\(bits: u32\) -> bool \{(.*?)\}", vsec, re.S)
 if not m:
     failures.append("seccomp action_bits_known: function not found in verus/seccomp.rs")

@@ -529,6 +529,7 @@ pub extern "C" fn syscall_rust_handler(
         let sc_ip = crate::smp::with_cpu_state(|s| s.user_rip);
         let mut p = t.process.lock();
         let mut trap = false;
+        let mut notif_listener: Option<Option<alloc::sync::Arc<seccomp::SeccompListener>>> = None;
         for filter in p.seccomp.iter() {
             match filter.evaluate(sys_no as u32, &sc_args, sc_ip) {
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::Allow => {}
@@ -538,6 +539,10 @@ pub extern "C" fn syscall_rust_handler(
                 }
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::Trap => {
                     trap = true;
+                    break;
+                }
+                crate::arch::x86_64::syscalls::seccomp::SeccompAction::UserNotif => {
+                    notif_listener = Some(filter.listener.clone());
                     break;
                 }
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::KillProcess
@@ -568,6 +573,53 @@ pub extern "C" fn syscall_rust_handler(
             // custom SIGSYS handler; DFL already died above.
             crate::tasks::deliver_self_signal_sync((-38i64) as u64);
             return (-38i64) as u64; // -ENOSYS
+        }
+        if let Some(maybe_listener) = notif_listener {
+            // USER_NOTIF: hand the syscall to the supervisor and park
+            // until it responds (futex on the entry's done word —
+            // race-free against SEND/close completions). No listener
+            // (prctl-installed filter) or closed listener: -ENOSYS.
+            let (my_pid, my_tid) = (p.pid, t.id);
+            let entry = maybe_listener.and_then(|l| {
+                l.enqueue(
+                    my_pid as u32,
+                    my_tid as u32,
+                    sys_no as u32,
+                    seccomp::AUDIT_ARCH_X86_64,
+                    sc_ip,
+                    sc_args,
+                )
+            });
+            // Listener with a queued notification is pollable: wake
+            // pipe waiters so a supervisor parked in poll/epoll on the
+            // listener fd rechecks (poll's watch_pipe path).
+            if entry.is_some() {
+                drop(p);
+                crate::tasks::wake_pipe_waiters();
+                let entry = entry.unwrap();
+                let done_addr = seccomp::entry_done_addr(&entry);
+                loop {
+                    if entry.done.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                        break;
+                    }
+                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Futex {
+                        uaddr: done_addr,
+                        expected: 0,
+                        deadline: u64::MAX,
+                        pid: my_pid,
+                        private: false,
+                    });
+                }
+                let e = entry.error.load(core::sync::atomic::Ordering::Acquire);
+                let v = entry.val.load(core::sync::atomic::Ordering::Acquire);
+                return if e != 0 {
+                    (-(e as i64)) as u64
+                } else {
+                    v as i64 as u64
+                };
+            }
+            drop(p);
+            return (-38i64) as u64; // -ENOSYS: no/closed listener
         }
         drop(p);
     }

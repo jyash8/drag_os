@@ -546,6 +546,9 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                     rev |= EPOLLOUT;
                     rev
                 }
+                VNode::SeccompListener(l) => {
+                    if l.has_pending() { EPOLLIN } else { 0 }
+                }
                 VNode::TimerFd(t) => {
                     let mut st = t.lock();
                     st.update_expirations(monotonic_now_ns());

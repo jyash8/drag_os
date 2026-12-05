@@ -227,6 +227,8 @@ pub enum VNode {
     UdpSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::UdpInner>>),
     EventFd(Arc<SpinLock<EventFdState>>),
     TimerFd(Arc<SpinLock<TimerFdState>>),
+    /// seccomp USER_NOTIF listener fd (SECCOMP_FILTER_FLAG_NEW_LISTENER).
+    SeccompListener(Arc<crate::arch::x86_64::syscalls::seccomp::SeccompListener>),
     Inotify(Arc<SpinLock<InotifyState>>),
     /// `/dev/fuse`: the FUSE (Filesystem in Userspace) communication channel.
     /// Userspace FUSE daemons open this device, then mount and serve a
@@ -452,6 +454,7 @@ impl VNode {
                 }
                 Err(e) => Err(e),
             },
+            VNode::SeccompListener(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
             VNode::Directory { .. } => Err(crate::arch::x86_64::syscalls::EISDIR),
             VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::NullDevice | VNode::SndPlaybackDevice | VNode::SndControlDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
             VNode::ZeroDevice => {
@@ -745,7 +748,7 @@ impl VNode {
                     -1
                 }
             }
-            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) => 0,
+            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) => 0,
         }
     }
 

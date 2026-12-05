@@ -645,12 +645,13 @@ not affect the kernel binary).
   semantics (C6).
 - `sysv_ipc.rs` (15) — System V IPC errno/nowait alignment with `ipc/sysv.rs` (C7).
 - `epoll.rs` (25) — epoll readiness probe and interest filter, inotify arm (I3).
-- `seccomp.rs` (7) — Seccomp filter stack, fail-closed model.
+- `seccomp.rs` (12) — Seccomp filter stack, fail-closed model; LOG/USER_NOTIF
+  action mapping + seccomp_data load bound (interpreter sequencing unmodelled).
 
-**Status:** 114 verified, 0 errors across all nine modules (2026-12-05, PID1/reaping
-Task 6 run). The modules remain standalone hand-copied models — not compiled or linked
+**Status:** 119 verified, 0 errors across all nine modules (2026-12-05, PID1/reaping
+Task 6 run + seccomp USER_NOTIF modelling). The modules remain standalone hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
-values by `scripts/verify-verus-pins.sh` (34 checked, 0 mismatched on 2026-12-05).
+values by `scripts/verify-verus-pins.sh` (36 checked, 0 mismatched on 2026-12-05).
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 
 **Rules:**

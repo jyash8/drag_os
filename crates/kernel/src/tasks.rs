@@ -1284,6 +1284,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 match &vnode_kind {
                     crate::fs::vfs::VNode::PtyMaster(pty) => crate::fs::pty::pty_release(pty, true),
                     crate::fs::vfs::VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
+                    crate::fs::vfs::VNode::SeccompListener(l) => l.close(),
                     crate::fs::vfs::VNode::InputEventDevice { .. }
                     | crate::fs::vfs::VNode::InputMiceDevice { .. } => {
                         crate::drivers::keyboard::input_unregister(alloc::sync::Arc::as_ptr(&v) as usize);

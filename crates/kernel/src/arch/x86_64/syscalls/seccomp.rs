@@ -3,7 +3,12 @@
 //! Validates and executes seccomp BPF programs (sock_fprog) against a syscall
 //! number. Honest fail-closed semantics: unknown actions kill the process.
 
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+
+use crate::arch::sync::spinlock::SpinLock;
 
 // ────────────────────────────────────────────────────────────────────────────
 // cBPF instruction constants (from <linux/filter.h>)
@@ -70,7 +75,50 @@ pub(crate) const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 pub(crate) const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
 pub(crate) const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
 pub(crate) const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+pub(crate) const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+pub(crate) const SECCOMP_RET_LOG: u32 = 0x7ff0_0000;
 pub(crate) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+// seccomp() ops and flags (linux/seccomp.h)
+pub(crate) const SECCOMP_GET_ACTION_AVAIL: i32 = 2;
+pub(crate) const SECCOMP_GET_NOTIF_SIZES: i32 = 3;
+pub(crate) const SECCOMP_FILTER_FLAG_TSYNC: u32 = 0x1;
+pub(crate) const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 0x8;
+
+/// SECCOMP_IOCTL_NOTIF_* — _IOWR('!', nr, size):
+/// RECV  = _IOWR('!',0,struct seccomp_notif)      size 88
+/// SEND  = _IOWR('!',1,struct seccomp_notif_resp) size 24
+/// ID_VALID = _IOWR('!',2,__u64)                  size 8
+pub(crate) const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xC058_2100;
+pub(crate) const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xC018_2101;
+pub(crate) const SECCOMP_IOCTL_NOTIF_ID_VALID: u64 = 0xC008_2102;
+
+/// `struct seccomp_notif` (88 bytes) as exchanged with userspace.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SeccompNotifUapi {
+    pub id: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub flags: u64,
+    pub nr: u32,
+    pub arch: u32,
+    pub ip: u64,
+    pub args: [u64; 6],
+}
+
+/// `struct seccomp_notif_resp` (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SeccompNotifRespUapi {
+    pub id: u64,
+    pub error: i32,
+    pub val: i32,
+    pub flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SeccompNotifUapi>() == 88);
+const _: () = assert!(core::mem::size_of::<SeccompNotifRespUapi>() == 24);
 
 pub(crate) const SECCOMP_RET_ACTION_MASK: u32 = 0xffff_0000;
 pub(crate) const SECCOMP_RET_DATA_MASK: u32 = 0x0000_ffff;
@@ -81,7 +129,7 @@ const OFFSET_ARCH: u32 = 4;
 const OFFSET_INSTRUCTION_POINTER: u32 = 8;
 const OFFSET_ARGS: u32 = 16;
 // AUDIT_ARCH_X86_64 = EM_X86_64 | (__AUDIT_ARCH_LE << 16) = 0x3e | 0x80000000.
-const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+pub(crate) const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 
 // ────────────────────────────────────────────────────────────────────────────
 // cBPF instruction
@@ -118,6 +166,8 @@ pub enum SeccompAction {
     Errno(u32),
     /// Deliver SIGSYS to the calling thread.
     Trap,
+    /// Hand the syscall to the USER_NOTIF listener supervisor.
+    UserNotif,
     /// Kill the calling process immediately.
     KillProcess,
     /// Kill the calling thread immediately.
@@ -130,8 +180,12 @@ impl SeccompAction {
         let data = ret & SECCOMP_RET_DATA_MASK;
         match action {
             SECCOMP_RET_ALLOW => SeccompAction::Allow,
+            // LOG is ALLOW without a kernel log sink plumbed; the
+            // syscall still runs (Linux logs then allows).
+            SECCOMP_RET_LOG => SeccompAction::Allow,
             SECCOMP_RET_ERRNO => SeccompAction::Errno(data),
             SECCOMP_RET_TRAP => SeccompAction::Trap,
+            SECCOMP_RET_USER_NOTIF => SeccompAction::UserNotif,
             SECCOMP_RET_KILL_PROCESS => SeccompAction::KillProcess,
             SECCOMP_RET_KILL_THREAD => SeccompAction::KillThread,
             _ => SeccompAction::KillProcess, // fail-closed: unknown → kill
@@ -146,6 +200,246 @@ impl SeccompAction {
 /// A validated, installed seccomp filter program.
 pub struct SeccompFilter {
     pub(crate) instructions: Vec<SockFilter>,
+    /// USER_NOTIF listener this filter reports to (NEW_LISTENER installs
+    /// only); `None` for prctl/plain installs — a USER_NOTIF verdict
+    /// then completes with -ENOSYS instead of delegating.
+    pub(crate) listener: Option<Arc<SeccompListener>>,
+}
+
+/// One in-flight USER_NOTIF notification. Shared between the listener
+/// queue (supervisor side) and the trapped thread (parked on `done`,
+/// woken via futex on that word — race-free vs lost pipe wakes).
+pub struct SeccompNotifEntry {
+    pub id: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub nr: u32,
+    pub arch: u32,
+    pub ip: u64,
+    pub args: [u64; 6],
+    pub done: AtomicI32,
+    pub error: AtomicI32,
+    pub val: AtomicI32,
+}
+
+struct ListenerInner {
+    pending: BTreeMap<u64, Arc<SeccompNotifEntry>>,
+    order: VecDeque<u64>,
+}
+
+/// A USER_NOTIF listener: the fd returned by
+/// `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER)`.
+/// Supervisors recv/send on it via the SECCOMP_IOCTL_NOTIF_* ioctls.
+pub struct SeccompListener {
+    inner: SpinLock<ListenerInner>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl SeccompListener {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: SpinLock::new(ListenerInner {
+                pending: BTreeMap::new(),
+                order: VecDeque::new(),
+            }),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Queue a notification for the supervisor. Returns None if the
+    /// listener is closed (trapped thread then gets -ENOSYS).
+    pub fn enqueue(
+        &self,
+        pid: u32,
+        tid: u32,
+        nr: u32,
+        arch: u32,
+        ip: u64,
+        args: [u64; 6],
+    ) -> Option<Arc<SeccompNotifEntry>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let entry = Arc::new(SeccompNotifEntry {
+            id,
+            pid,
+            tid,
+            nr,
+            arch,
+            ip,
+            args,
+            done: AtomicI32::new(0),
+            error: AtomicI32::new(0),
+            val: AtomicI32::new(0),
+        });
+        let mut inner = self.inner.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        inner.pending.insert(id, entry.clone());
+        inner.order.push_back(id);
+        Some(entry)
+    }
+
+    /// Pop the oldest not-yet-received notification (RECV side).
+    pub fn recv(&self) -> Option<Arc<SeccompNotifEntry>> {
+        let mut inner = self.inner.lock();
+        loop {
+            let id = inner.order.pop_front()?;
+            if let Some(e) = inner.pending.get(&id) {
+                return Some(e.clone());
+            }
+            // Stale id (completed before recv): skip.
+        }
+    }
+
+    /// Complete a notification (SEND side). Returns false for an
+    /// unknown/already-responded id (→ ENOENT for the supervisor).
+    pub fn complete(&self, id: u64, error: i32, val: i32) -> bool {
+        let entry = {
+            let mut inner = self.inner.lock();
+            inner.pending.remove(&id)
+        };
+        match entry {
+            Some(e) => {
+                e.error.store(error, Ordering::Release);
+                e.val.store(val, Ordering::Release);
+                e.done.store(1, Ordering::Release);
+                wake_entry(&e);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn id_valid(&self, id: u64) -> bool {
+        e_pending_contains(self, id)
+    }
+
+    /// Any not-yet-received notification queued (poll readability).
+    pub fn has_pending(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.order.iter().any(|id| inner.pending.contains_key(id))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Last fd closed: fail every pending notification with -ENOSYS
+    /// (trapped threads return that errno) and wake them.
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let entries: Vec<Arc<SeccompNotifEntry>> = {
+            let mut inner = self.inner.lock();
+            let v: Vec<_> = inner.pending.values().cloned().collect();
+            inner.pending.clear();
+            inner.order.clear();
+            v
+        };
+        for e in &entries {
+            e.error.store(38, Ordering::Release); // ENOSYS
+            e.val.store(0, Ordering::Release);
+            e.done.store(1, Ordering::Release);
+        }
+        for e in &entries {
+            wake_entry(e);
+        }
+        crate::tasks::wake_pipe_waiters();
+    }
+}
+
+fn e_pending_contains(l: &SeccompListener, id: u64) -> bool {
+    l.inner.lock().pending.contains_key(&id)
+}
+
+/// Kernel address of an entry's `done` word (its futex key) + wake.
+pub fn entry_done_addr(e: &SeccompNotifEntry) -> u64 {
+    core::ptr::addr_of!(e.done) as u64
+}
+
+fn wake_entry(e: &SeccompNotifEntry) {
+    crate::tasks::wake_futex_waiters(entry_done_addr(e), 1, 0, false);
+}
+
+/// `SECCOMP_IOCTL_NOTIF_*` dispatch (called from sys_ioctl with no
+/// locks held). Linux semantics: RECV with an empty queue returns
+/// -EAGAIN (supervisors poll first); SEND/ID_VALID on an unknown or
+/// already-answered id return -ENOENT; other ioctls -ENOTTY.
+pub(crate) fn listener_ioctl(listener: &SeccompListener, cmd: u64, argp: u64) -> u64 {
+    // Decode by nr+type, ignoring direction/size bits: supervisors
+    // built against different header vintages compute different
+    // _IOWR encodings (e.g. ID_VALID direction, 80- vs 88-byte
+    // seccomp_notif) for the same operations.
+    if (cmd >> 8) & 0xff != 0x21 {
+        return (-25i64) as u64; // -ENOTTY
+    }
+    match cmd & 0xff {
+        0 => { // SECCOMP_IOCTL_NOTIF_RECV
+            if !crate::memory::space::validate_user_write_range(argp, 88) {
+                return super::EFAULT;
+            }
+            match listener.recv() {
+                None => (-11i64) as u64, // -EAGAIN
+                Some(e) => {
+                    let uapi = SeccompNotifUapi {
+                        id: e.id,
+                        pid: e.pid,
+                        tid: e.tid,
+                        flags: 0,
+                        nr: e.nr,
+                        arch: e.arch,
+                        ip: e.ip,
+                        args: e.args,
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            &uapi as *const SeccompNotifUapi as *const u8,
+                            argp as *mut u8,
+                            88,
+                        );
+                    }
+                    0
+                }
+            }
+        }
+        1 => { // SECCOMP_IOCTL_NOTIF_SEND
+            if !crate::memory::space::validate_user_read_range(argp, 24) {
+                return super::EFAULT;
+            }
+            let resp: SeccompNotifRespUapi = unsafe {
+                let mut tmp = core::mem::MaybeUninit::<SeccompNotifRespUapi>::uninit();
+                core::ptr::copy_nonoverlapping(
+                    argp as *const u8,
+                    tmp.as_mut_ptr() as *mut u8,
+                    24,
+                );
+                tmp.assume_init()
+            };
+            if listener.complete(resp.id, resp.error, resp.val) {
+                0
+            } else {
+                (-2i64) as u64 // -ENOENT
+            }
+        }
+        2 => { // SECCOMP_IOCTL_NOTIF_ID_VALID
+            if !crate::memory::space::validate_user_read_range(argp, 8) {
+                return super::EFAULT;
+            }
+            let id = unsafe { core::ptr::read_unaligned(argp as *const u64) };
+            if listener.id_valid(id) {
+                0
+            } else {
+                (-2i64) as u64 // -ENOENT
+            }
+        }
+        _ => (-25i64) as u64, // -ENOTTY
+    }
 }
 
 impl SeccompFilter {
@@ -153,7 +447,10 @@ impl SeccompFilter {
     ///
     /// Returns `EINVAL` if the program is malformed (bad length, invalid
     //  instructions, out-of-bounds jumps).
-    pub fn install(prog: &SockFprog) -> Result<Self, u64> {
+    pub fn install(
+        prog: &SockFprog,
+        listener: Option<Arc<SeccompListener>>,
+    ) -> Result<Self, u64> {
         if prog.len == 0 || prog.len > 4096 {
             return Err(super::EINVAL);
         }
@@ -180,7 +477,10 @@ impl SeccompFilter {
             return Err(super::EINVAL);
         }
 
-        Ok(Self { instructions: filter })
+        Ok(Self {
+            instructions: filter,
+            listener,
+        })
     }
 
     /// Evaluate the filter against a syscall's `seccomp_data`.
@@ -454,7 +754,7 @@ mod tests {
             k: SECCOMP_RET_ALLOW,
         }];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         assert_eq!(f.evaluate_nr(0), SeccompAction::Allow);
         assert_eq!(f.evaluate_nr(42), SeccompAction::Allow);
         assert_eq!(f.evaluate_nr(u32::MAX), SeccompAction::Allow);
@@ -470,7 +770,7 @@ mod tests {
             k: SECCOMP_RET_ERRNO | 1, // EPERM = 1
         }];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         assert_eq!(
             f.evaluate_nr(0),
             SeccompAction::Errno(1),
@@ -487,7 +787,7 @@ mod tests {
             k: SECCOMP_RET_TRAP,
         }];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         assert_eq!(f.evaluate_nr(0), SeccompAction::Trap);
     }
 
@@ -500,7 +800,7 @@ mod tests {
             k: SECCOMP_RET_KILL_PROCESS,
         }];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         assert_eq!(f.evaluate_nr(0), SeccompAction::KillProcess);
     }
 
@@ -514,7 +814,7 @@ mod tests {
             k: 0xdead_beef, // not a valid seccomp action
         }];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         assert_eq!(f.evaluate_nr(0), SeccompAction::KillProcess);
     }
 
@@ -525,7 +825,7 @@ mod tests {
             filter: core::ptr::null(),
         };
         assert_eq!(
-            SeccompFilter::install(&prog),
+            SeccompFilter::install(&prog, None),
             Err(super::super::EINVAL),
             "empty filter should be rejected"
         );
@@ -550,7 +850,7 @@ mod tests {
         ];
         let prog = make_filter(&insns);
         assert_eq!(
-            SeccompFilter::install(&prog),
+            SeccompFilter::install(&prog, None),
             Err(super::super::EINVAL),
             "non-RET last instruction should be rejected"
         );
@@ -590,7 +890,7 @@ mod tests {
             },
         ];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         assert_eq!(f.evaluate_nr(0), SeccompAction::Allow);
         assert_eq!(
             f.evaluate_nr(1),
@@ -610,7 +910,7 @@ mod tests {
         }];
         let prog = make_filter(&insns);
         assert_eq!(
-            SeccompFilter::install(&prog),
+            SeccompFilter::install(&prog, None),
             Err(super::super::EINVAL),
             "filter without RET should be rejected"
         );
@@ -628,7 +928,7 @@ mod tests {
             SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
         ];
         let prog = make_filter(&insns);
-        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let f = SeccompFilter::install(&prog, None).expect("install should succeed");
         let hit = [42u64, 0, 0, 0, 0, 0];
         let miss = [41u64, 0, 0, 0, 0, 0];
         assert_eq!(f.evaluate(2, &hit, 0), SeccompAction::Allow);
@@ -647,7 +947,7 @@ mod tests {
         ];
         let prog = make_filter(&insns);
         assert_eq!(
-            SeccompFilter::install(&prog),
+            SeccompFilter::install(&prog, None),
             Err(super::super::EINVAL),
             "ABS load past seccomp_data must be rejected"
         );
