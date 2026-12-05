@@ -116,6 +116,13 @@ Edge cases:
   namespace (Linux: namespace death kills all members). Those deaths
   go through the normal exit/reparent path; no kernel panic unless
   the dying init is the global PID 1.
+- Dead-namespace fallback: if the orphan's namespace init is
+  dead/absent (the teardown case above), adoption escapes the dead
+  namespace to the nearest living subreaper ancestor outside it,
+  else the global init — mirroring Linux's `zap_pid_ns_processes`
+  outcome (zombies reap out of the dead namespace rather than
+  stranding there). Same-namespace subreaper and a live ns init
+  always take precedence over this fallback.
 - No adopter found (should be impossible while the global init
   lives): orphan keeps its dead `ppid`; behaviour degrades to
   today's leak rather than corrupting another process's list.
