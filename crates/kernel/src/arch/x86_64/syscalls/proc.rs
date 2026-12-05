@@ -1316,6 +1316,13 @@ pub(super) fn sys_sigqueue(pid: i64, sig: i32, value: i64) -> u64 {
     if proc.lock().status == ProcessStatus::Zombie {
         return 0;
     }
+    // PID-1 protection (spec §4): same predicate as sys_kill — sender
+    // ns cloned-and-dropped, predicate locks the target alone (§1).
+    // Dropped signals return success, this site's convention.
+    let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
+    if !crate::tasks::signal_permitted_to(&proc, sig, &sender_ns) {
+        return 0;
+    }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_QUEUE, value);
     if (pid as u64) == my_pid {
         crate::tasks::check_fatal_signal(sig);
@@ -1345,6 +1352,13 @@ pub(super) fn sys_rt_sigqueueinfo(pid: i64, sig: i32, uinfo: u64) -> u64 {
         }
     };
     if proc.lock().status == ProcessStatus::Zombie {
+        return 0;
+    }
+    // PID-1 protection (spec §4): same predicate as sys_kill — sender
+    // ns cloned-and-dropped, predicate locks the target alone (§1).
+    // Dropped signals return success, this site's convention.
+    let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
+    if !crate::tasks::signal_permitted_to(&proc, sig, &sender_ns) {
         return 0;
     }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_QUEUE, value);
@@ -1495,10 +1509,33 @@ pub(super) fn sys_rt_tgsigqueueinfo(tgid: i64, tid: i64, sig: i32, uinfo: u64) -
         0
     };
     let my_pid = with_current_process(|pp| pp.pid);
+    // Sender pidns for the PID-1 predicate (spec §4): cloned under the
+    // current process's lock and dropped before returning (§1).
+    let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
     let table = PROCESS_TABLE.lock();
     // Find the target thread (by tid). In our model, threads are processes
     // sharing a thread group; tid is the thread's pid.
     if let Some(proc) = table.get(&(tid as u64)) {
+        // Brief zombie probe under the target lock, dropped before the
+        // PID-1 predicate re-locks the target alone (non-reentrant
+        // spinlock, §1) — same restructure as sys_kill. This site
+        // pushes directly instead of queue_signal_ptrace, so the
+        // predicate is applied here explicitly; the direct-push
+        // semantics below are otherwise unchanged.
+        {
+            let p = proc.lock();
+            if p.status == ProcessStatus::Zombie {
+                drop(p);
+                drop(table);
+                return 0;
+            }
+        }
+        // PID-1 protection (spec §4). Dropped signals return success,
+        // this site's convention.
+        if !crate::tasks::signal_permitted_to(proc, sig, &sender_ns) {
+            drop(table);
+            return 0;
+        }
         let mut p = proc.lock();
         if p.status == ProcessStatus::Zombie {
             drop(p);

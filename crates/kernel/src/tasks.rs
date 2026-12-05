@@ -617,6 +617,73 @@ fn sender_pidns(pid: u64) -> Option<Arc<PidNamespace>> {
     Some(Arc::clone(&p.namespaces.pidns))
 }
 
+/// Queued-sender permission for a SIGKILL/SIGSTOP already queued to a
+/// namespace init (spec §4 delivery rule): permitted iff the sender's
+/// pid namespace is a strict ancestor of `target_ns`. `sender_pid` is
+/// the pid recorded in the queued `SigInfo`; `None`/`Some(0)` means no
+/// userspace sender (kernel-internal sends — pidns teardown and
+/// PTRACE_KILL record exactly that) and retains its effect. Identical
+/// semantics at both delivery boundaries (`deliver_pending` and
+/// `apply_pending_signals_sync`) via this one helper — the deferred
+/// ptrace follow-up must change it in exactly one place.
+///
+/// The caller must hold **no** process lock (`sender_pidns` takes
+/// `PROCESS_TABLE` briefly, then the sender's lock alone; §1).
+pub(crate) fn queued_init_killstop_permitted(
+    sender_pid: Option<u64>,
+    target_ns: &PidNamespace,
+) -> bool {
+    match sender_pid {
+        None | Some(0) => true,
+        Some(sp) => sender_pidns(sp)
+            .map(|sns| pidns_is_strict_ancestor(&sns, target_ns))
+            .unwrap_or(false),
+    }
+}
+
+/// First queued sender pid for `sig` (thread queue first, then process
+/// queue — the same precedence `deliver_pending` pops with). Caller
+/// holds `p`'s lock (or another guarantee the queues are stable).
+fn peek_queued_sender_pid(t: &Thread, p: &Process, sig: i32) -> Option<u64> {
+    t.sigqueue
+        .iter()
+        .chain(p.sigqueue.iter())
+        .find(|i| i.signo == sig)
+        .map(|i| i.pid)
+}
+
+/// Delivery-time PID-1 verdict for one pending `sig` on `t`'s process
+/// (spec §4), shared by `deliver_pending` and
+/// `apply_pending_signals_sync` so the two boundaries cannot diverge:
+///
+/// - `None` — the guard does not apply (not an init, a handler is
+///   installed, or `sig` ∈ {SIGCHLD, SIGCONT}): normal handling.
+/// - `Some(true)` — SIGKILL/SIGSTOP from an ancestor namespace (or a
+///   kernel-internal send): delivery may act.
+/// - `Some(false)` — init with SIG_DFL and no permission: delivery
+///   must drop/defer, never die/stop.
+///
+/// Takes only brief internal locks and holds none on return; the
+/// caller must hold no process lock on entry (§1). The verdict is a
+/// snapshot — callers re-check init/handler under their own lock at
+/// the application point and fail closed (see `deliver_pending`).
+pub(crate) fn init_delivery_verdict(t: &Thread, sig: i32) -> Option<bool> {
+    if !(1..=32).contains(&sig) || sig == SIGCHLD || sig == SIGCONT {
+        return None;
+    }
+    let p = t.process.lock();
+    if !is_init_process(&p) || p.sigactions[(sig - 1) as usize].sa_handler != SIG_DFL {
+        return None;
+    }
+    if sig == SIGKILL || sig == SIGSTOP {
+        let sender_pid = peek_queued_sender_pid(t, &p, sig);
+        let target_ns = Arc::clone(&p.namespaces.pidns);
+        drop(p);
+        return Some(queued_init_killstop_permitted(sender_pid, &target_ns));
+    }
+    Some(false)
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // Detach any shared-memory segments still attached, decrementing their
@@ -2182,36 +2249,15 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
         let process = current.process.clone();
         let p = process.lock();
         let ready0 = (current.pending | p.pending) & !current.sigmask;
-        if ready0 == 0 || !is_init_process(&p) {
+        if ready0 == 0 {
             None
         } else {
             let sig0 = ready0.trailing_zeros() as i32 + 1;
-            let handler0 = p.sigactions[(sig0 - 1) as usize].sa_handler;
-            if handler0 != SIG_DFL || sig0 == SIGCHLD || sig0 == SIGCONT {
-                None
-            } else if sig0 == SIGKILL || sig0 == SIGSTOP {
-                let sender_pid = current
-                    .sigqueue
-                    .iter()
-                    .chain(p.sigqueue.iter())
-                    .find(|i| i.signo == sig0)
-                    .map(|i| i.pid);
-                let target_ns = Arc::clone(&p.namespaces.pidns);
-                drop(p);
-                let permitted = match sender_pid {
-                    // No queued sender (pid 0 / no entry): kernel-internal
-                    // sends — pidns teardown and PTRACE_KILL record
-                    // exactly that — retain their effect. Userspace sends
-                    // always record a sender pid >= 1.
-                    None | Some(0) => true,
-                    Some(sp) => sender_pidns(sp)
-                        .map(|sns| pidns_is_strict_ancestor(&sns, &target_ns))
-                        .unwrap_or(false),
-                };
-                Some((sig0, permitted))
-            } else {
-                Some((sig0, false))
-            }
+            drop(p);
+            // Shared resolution (init/handler re-checked inside): the
+            // syscall-boundary path in apply_pending_signals_sync uses
+            // the same helper, so the two boundaries cannot diverge.
+            init_delivery_verdict(current, sig0).map(|v| (sig0, v))
         }
     };
     let process = current.process.clone();

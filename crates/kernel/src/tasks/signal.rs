@@ -178,6 +178,50 @@ pub(crate) fn apply_pending_signals_sync() {
             Some(t) => t,
             None => return,
         };
+        // PID-1 sync guard, pre-pass (spec §4): resolve the delivery
+        // verdicts for the fatal/stop candidates this iteration would
+        // act on, with no lock held (init_delivery_verdict takes only
+        // brief internal locks; sender resolution drops ours first).
+        // The candidate scan below mirrors the pre-pass scan — the
+        // verdicts are keyed by sig and the application point re-checks
+        // is-init under the lock, failing closed, so a diverged scan
+        // (concurrent queue/collect race) can only defer, never kill.
+        // The ptrace branch in the main block still takes precedence
+        // when it traps; the verdicts are then simply unused.
+        let (fatal_verdict, stop_verdict) = {
+            let p = t.process.lock();
+            let ready0 = (t.pending | p.pending) & !t.sigmask;
+            let mut stop0 = 0i32;
+            let mut fatal0 = 0i32;
+            let mut bits = ready0;
+            while bits != 0 {
+                let s = bits.trailing_zeros() as i32 + 1;
+                bits &= bits - 1;
+                if p.sigactions[(s - 1) as usize].sa_handler != SIG_DFL {
+                    continue;
+                }
+                if sig_default_nonfatal(s) {
+                    if matches!(s, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && stop0 == 0 {
+                        stop0 = s;
+                    }
+                } else if fatal0 == 0 {
+                    fatal0 = s;
+                }
+            }
+            drop(p);
+            (
+                if fatal0 != 0 {
+                    init_delivery_verdict(&t, fatal0).map(|v| (fatal0, v))
+                } else {
+                    None
+                },
+                if stop0 != 0 {
+                    init_delivery_verdict(&t, stop0).map(|v| (stop0, v))
+                } else {
+                    None
+                },
+            )
+        };
         let ppid = {
             let mut p = t.process.lock();
             let ready = (t.pending | p.pending) & !t.sigmask;
@@ -249,6 +293,31 @@ pub(crate) fn apply_pending_signals_sync() {
                     // the tick path (the SIGCHLD bit is also waitpid's wake bit).
                 } else if fatal == 0 {
                     fatal = s;
+                }
+            }
+            // PID-1 guard (spec §4), mirroring deliver_pending: a
+            // namespace init with SIG_DFL (established by the scan
+            // above) must not die or stop here unless the pre-pass
+            // proved an ancestor-namespace sender for SIGKILL/SIGSTOP
+            // (keyed match; kernel-internal pid-0 sends keep their
+            // deliver_pending semantics via the shared helper).
+            // Blocked candidates are deferred — the pending bits stay
+            // queued for the tick path's guarded delivery to drop —
+            // instead of exit_signal / stop+park. A permitted stop
+            // still acts if only the fatal candidate was blocked.
+            let init_now = is_init_process(&p);
+            if init_now && fatal != 0 {
+                let permitted = fatal == SIGKILL
+                    && matches!(fatal_verdict, Some((s, true)) if s == fatal);
+                if !permitted {
+                    fatal = 0; // defer to the tick-path guard
+                }
+            }
+            if init_now && stop != 0 {
+                let permitted = stop == SIGSTOP
+                    && matches!(stop_verdict, Some((s, true)) if s == stop);
+                if !permitted {
+                    return; // defer; bits stay queued for deliver_pending
                 }
             }
             if fatal != 0 {
