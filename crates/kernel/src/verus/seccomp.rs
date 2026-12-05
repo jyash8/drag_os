@@ -7,11 +7,11 @@ verus! {
 // This is the Verus model of the DragOS seccomp stack:
 //   * crates/kernel/src/arch/x86_64/syscalls/seccomp.rs (`SeccompFilter::evaluate`,
 //     `SeccompAction::from_ret`, `install` validation)
-//   * the dispatcher loop in crates/kernel/src/arch/x86_64/syscalls/mod.rs:501-518
+//   * the dispatcher loop in crates/kernel/src/arch/x86_64/syscalls/mod.rs:524-551
 //     ("Evaluate all installed seccomp filters before dispatching. Fail-closed:
 //     any non-ALLOW result short-circuits the syscall.")
 //   * the stack itself: `Process::seccomp: Vec<Arc<SeccompFilter>>`
-//     (crates/kernel/src/tasks.rs:306).
+//     (crates/kernel/src/tasks.rs:355).
 //
 // Properties proven here (plan Task V.3):
 //   1. `non_allow_blocks` — if any filter returns non-ALLOW, the syscall

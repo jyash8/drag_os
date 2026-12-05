@@ -6,8 +6,10 @@
 #
 # Checked, per constant, kernel value vs the value in crates/kernel/src/verus/:
 #   signals: SIG*/SA_* in arch/x86_64/abi.rs (plus USER/KERNEL_CODE_SELECTOR
-#            evaluated from arch/x86_64/gdt.rs, e.g. `32 | 3`) vs signals.rs,
-#            including the hard-coded numbers in `sig_default_nonfatal`.
+#            evaluated from arch/x86_64/gdt.rs, e.g. `32 | 3`, plus
+#            KERNEL_PTR_OK_MIN vs the `kernel_ptr_ok` threshold in tasks.rs)
+#            vs signals.rs, including the hard-coded numbers in
+#            `sig_default_nonfatal`.
 #   seccomp: SECCOMP_RET_* + ACTION/DATA masks in syscalls/seccomp.rs vs the
 #            literals in seccomp.rs `from_ret` / `action_bits_known`.
 #   paging:  ADDRESS_MASK / VALID_HARDWARE_BITS in
@@ -121,6 +123,16 @@ for name in ("USER_CODE_SELECTOR", "KERNEL_CODE_SELECTOR"):
         kval |= num(tok.strip())
     vval = vabi.get(name)
     check(name, "crates/kernel/src/verus/signals.rs vs gdt.rs", vval, kval)
+
+# KERNEL_PTR_OK_MIN: verus copy vs the `kernel_ptr_ok` threshold in tasks.rs
+# (`p >= 0xffff_8000_0000_0000`, the HHDM base).
+ktasks = read("crates/kernel/src/tasks.rs")
+km = re.search(r"fn kernel_ptr_ok\(p: u64\) -> bool \{\s*p >= (0x[0-9a-fA-F_]+)", ktasks)
+if not km:
+    failures.append("KERNEL_PTR_OK_MIN: kernel_ptr_ok threshold not found in tasks.rs")
+else:
+    check("KERNEL_PTR_OK_MIN", "crates/kernel/src/verus/signals.rs vs tasks.rs (kernel_ptr_ok)",
+          vabi.get("KERNEL_PTR_OK_MIN"), num(km.group(1)))
 
 # ---- seccomp: syscalls/seccomp.rs vs verus/seccomp.rs ----------------------
 ksec_src = read("crates/kernel/src/arch/x86_64/syscalls/seccomp.rs")

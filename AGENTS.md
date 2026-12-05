@@ -425,7 +425,7 @@ Signals are delivered only when the saved interrupt frame has
 - `stop_not_kill()` — job-control stop signals are not SIGKILL.
 - `sigcont_not_kill()` — SIGCONT is not fatal.
 - `die_codes_distinct()` — distinct fatal signals have distinct die codes.
-- 26 proofs, 0 errors.
+- 30 proofs, 0 errors.
 
 **If you break this:** either signals are delivered in kernel mode
 (corrupting the kernel stack) or the wrong exit code is reported.
@@ -536,9 +536,12 @@ accepted socket's value. Both directions are installed:
   netlink/inet and non-connected sockets, which have no peer.
 - `sys_socketpair` sets `peer_cred = own_cred = Some(current_cred)` on both
   ends (both belong to the caller).
-- `sys_getsockname` on a netlink socket must report `nl_pid = 0` (kernel), not the
-  caller's port id — glibc's `__check_pf` skips netlink replies whose source port is
-  nonzero.
+- `sys_getsockname` on a netlink socket reports the socket's own bound port id:
+  the AF_NETLINK arm writes `nl_pid` = the current process's pid (autobind) and
+  `nl_groups = 1`. The `nl_pid == 0` rule applies instead to the *source* address
+  of kernel-sent messages: both recv paths fill `pid = 0` (and `groups = 0`) —
+  the `recvfrom` source address and the `recvmsg` message name — which is what
+  glibc's `__check_pf` filters (it skips replies whose source port is nonzero).
 
 **Established:** `crates/kernel/src/arch/x86_64/syscalls/net.rs`
 - `SockInner` struct (`:109`, `peer_cred :119`, `own_cred :123`)
@@ -549,7 +552,10 @@ accepted socket's value. Both directions are installed:
 - `sys_accept4` AF_UNIX branch (`:1276`; accepted `peer_cred` `:1452`)
 - `sys_socketpair` (`:2495`; both ends `:2517-2518`)
 - `sys_getsockopt` SO_PEERCRED arm (`:2545`)
-- `sys_getsockname` AF_NETLINK arm (`:2742`)
+- `sys_getsockname` AF_NETLINK arm (`:2793-2806`; function at `:2742`) — own
+  `nl_pid` = current pid, `nl_groups = 1`
+- netlink source-address fill (`pid = 0`, `groups = 0`): `sys_recvfrom`
+  (`:1775-1779`), `sys_recvmsg` (`:2295-2299`)
 
 **Enforcement:** by construction at the three `SockKind::Connected` sites
 above (`sys_connect` client end, `sys_accept4`, `sys_socketpair`) plus the
@@ -644,8 +650,8 @@ not affect the kernel binary).
 **Status:** 114 verified, 0 errors across all nine modules (2026-12-05, PID1/reaping
 Task 6 run). The modules remain standalone hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
-values by `scripts/verify-verus-pins.sh` (23 checked, 0 mismatched on 2026-12-05).
-Task 7 Steps 7-8 (full docs sweep) remain open and may adjust these deltas.
+values by `scripts/verify-verus-pins.sh` (24 checked, 0 mismatched on 2026-12-05).
+Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 
 **Rules:**
 - Verus modules use `verus!` blocks with `use vstd::prelude::*;`.
