@@ -525,18 +525,20 @@ pub extern "C" fn syscall_rust_handler(
     // Evaluate all installed seccomp filters before dispatching. Fail-closed:
     // any non-ALLOW result short-circuits the syscall.
     if let Some(t) = crate::tasks::current_thread() {
-        let p = t.process.lock();
+        let sc_args = [arg1, arg2, arg3, arg4, arg5, arg6];
+        let sc_ip = crate::smp::with_cpu_state(|s| s.user_rip);
+        let mut p = t.process.lock();
+        let mut trap = false;
         for filter in p.seccomp.iter() {
-            match filter.evaluate(sys_no as u32) {
+            match filter.evaluate(sys_no as u32, &sc_args, sc_ip) {
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::Allow => {}
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::Errno(e) => {
                     drop(p);
-                    return e as i64 as u64;
+                    return (-(e as i64)) as u64;
                 }
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::Trap => {
-                    drop(p);
-                    // Deliver SIGSYS to the calling thread
-                    return -(12i64) as u64; // SIGSYS = 12, return as syscall result
+                    trap = true;
+                    break;
                 }
                 crate::arch::x86_64::syscalls::seccomp::SeccompAction::KillProcess
                 | crate::arch::x86_64::syscalls::seccomp::SeccompAction::KillThread => {
@@ -546,6 +548,26 @@ pub extern "C" fn syscall_rust_handler(
                     return 0; // unreachable
                 }
             }
+        }
+        if trap {
+            // Deliver SIGSYS (31) like Linux: queue it, then run the
+            // synchronous boundary — DFL dies via exit_signal, a handler
+            // is delivered on the tick path. The trapped syscall itself
+            // does not run; return -ENOSYS if a handler catches it.
+            p.pending |= 1u64 << (31 - 1);
+            p.sigqueue.push_back(crate::tasks::SigInfo {
+                signo: 31,
+                code: 1, // SYS_SECCOMP
+                pid: 0,
+                value: 0,
+            });
+            drop(p);
+            crate::tasks::apply_pending_signals_sync();
+            // Handler case: deliver now (tick-only delivery starves
+            // parked/syscall-looping threads). No-op without a
+            // custom SIGSYS handler; DFL already died above.
+            crate::tasks::deliver_self_signal_sync((-38i64) as u64);
+            return (-38i64) as u64; // -ENOSYS
         }
         drop(p);
     }
@@ -1095,6 +1117,13 @@ pub extern "C" fn syscall_rust_handler(
     // see `apply_pending_signals_sync`. `result` is preserved across a stop.
     if pending_seen {
         crate::tasks::apply_pending_signals_sync();
+        // Custom-handler signals otherwise deliver only on tick
+        // preemption in user mode, which a syscall-looping or
+        // parked thread can starve indefinitely (observed with
+        // seccomp RET_TRAP SIGSYS delivery). Deliver synchronously
+        // here too: no-op without a custom handler pending, and
+        // `result` becomes the handler frame's rax.
+        crate::tasks::deliver_self_signal_sync(result);
     }
     // ponytail: sc-exit is debug spam (slows --gl by 3x); gate behind trace feature
     #[cfg(feature = "trace_syscalls")]

@@ -129,6 +129,17 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Seccomp hardening: arg-keyed filters see real syscall args,
+        // RET_ERRNO returns -errno, RET_TRAP delivers SIGSYS (handler
+        // and DFL), filters inherit across fork, install gate
+        // (no_new_privs or CAP_SYS_ADMIN).
+        TestCase {
+            name: "seccomp_probe",
+            command: "/usr/bin/seccomp_probe; echo SECCOMP_RC=$?",
+            expected: &["SECCOMP_PASS", "SECCOMP_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

@@ -1,0 +1,280 @@
+/* seccomp_probe: guest tests for the seccomp hardening fixes.
+ *
+ * A: argument-keyed filter sees REAL syscall args (seccomp_data):
+ *    write(424242,...) allowed (-> EBADF), write(41,...) -> EPERM.
+ *    (Placeholder load_abs returned nr for arg0, so this flipped.)
+ * B: RET_ERRNO returns -errno (was +errno, fake success).
+ * C: RET_TRAP delivers SIGSYS: handler runs; DFL variant dies by 31.
+ * D: filters are inherited across fork (fork_from used to drop them).
+ * E: install gate: without no_new_privs and without CAP_SYS_ADMIN,
+ *    FILTER install is EACCES; after PR_SET_NO_NEW_PRIVS it succeeds.
+ *
+ * Every case runs in a forked child so installs never pollute the
+ * probe parent. Parent prints SECCOMP_CASE<n>_OK per pass.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void die_case(const char *what, int e)
+{
+    fprintf(stderr, "SECCOMP_FAIL: %s errno=%d (%s)\n", what, e,
+            strerror(e));
+    _exit(1);
+}
+
+static int install_filter(struct sock_filter *prog, unsigned short len)
+{
+    struct sock_fprog pf = { .len = len, .filter = prog };
+    /* Raw syscall: glibc's seccomp() wrapper declaration varies. */
+    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &pf);
+}
+
+#define RET_ALLOW_Q SECCOMP_RET_ALLOW
+#define RET_ERRNO_Q(e) (SECCOMP_RET_ERRNO | (e))
+#define RET_TRAP_Q SECCOMP_RET_TRAP
+
+/* A: write-only arg0 gate. ALLOW if arg0==424242 or arg0==1 (stdout),
+ * ERRNO(EPERM) for other write fds, ALLOW for non-write syscalls. */
+static void case_a_child(void)
+{
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },                 /* nr */
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 4, .k = 1 }, /* nr==write */
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 16 },                /* args[0] lo */
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 2, .jf = 0, .k = 424242 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = 1 },
+        { .code = BPF_RET | BPF_K, .k = RET_ERRNO_Q(EPERM) },
+        { .code = BPF_RET | BPF_K, .k = RET_ALLOW_Q },
+    };
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("A install", errno);
+
+    errno = 0;
+    ssize_t r = write(424242, "x", 1);
+    if (!(r == -1 && errno == EBADF))
+        die_case("A write(424242) want EBADF through ALLOW", errno);
+
+    errno = 0;
+    r = write(41, "x", 1);
+    if (!(r == -1 && errno == EPERM))
+        die_case("A write(41) want EPERM from filter", errno);
+    _exit(0);
+}
+
+/* B: RET_ERRNO sign. getpid -> ERRNO(EACCES); raw return must be -13. */
+static void case_b_child(void)
+{
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 39 },
+        { .code = BPF_RET | BPF_K, .k = RET_ERRNO_Q(EACCES) },
+        { .code = BPF_RET | BPF_K, .k = RET_ALLOW_Q },
+    };
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("B install", errno);
+    /* glibc syscall() translates kernel -errno rax to -1 + errno.
+     * Pre-fix kernel returned +13 (fake success pid 13); post-fix
+     * must be -1/EACCES. */
+    errno = 0;
+    long r = syscall(SYS_getpid);
+    if (!(r == -1 && errno == EACCES)) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: B getpid ret=%ld errno=%d want -1/EACCES(%d)\n",
+                r, errno, EACCES);
+        _exit(1);
+    }
+    _exit(0);
+}
+
+static volatile sig_atomic_t trap_seen;
+static void sys_handler(int sig)
+{
+    (void)sig;
+    trap_seen = 1;
+}
+
+/* C1: RET_TRAP with handler -> handler runs (exit 77). */
+static void case_c_handler_child(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sys_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSYS, &sa, NULL) != 0)
+        die_case("C sigaction", errno);
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 39 },
+        { .code = BPF_RET | BPF_K, .k = RET_TRAP_Q },
+        { .code = BPF_RET | BPF_K, .k = RET_ALLOW_Q },
+    };
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("C install", errno);
+    (void)syscall(SYS_getpid);
+    /* Custom-handler delivery happens on the tick/user-frame path,
+     * not synchronously at the trapped syscall: give it boundaries. */
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+    for (int i = 0; i < 100 && !trap_seen; i++)
+        nanosleep(&ts, NULL);
+    if (!trap_seen) {
+        fprintf(stderr, "SECCOMP_FAIL: C trap handler never ran\n");
+        _exit(78);
+    }
+    _exit(77);
+}
+
+/* C2: RET_TRAP with SIG_DFL -> killed by SIGSYS (parent asserts). */
+static void case_c_dfl_child(void)
+{
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 39 },
+        { .code = BPF_RET | BPF_K, .k = RET_TRAP_Q },
+        { .code = BPF_RET | BPF_K, .k = RET_ALLOW_Q },
+    };
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("C2 install", errno);
+    (void)syscall(SYS_getpid);
+    _exit(79); /* survived the trap: wrong */
+}
+
+/* D: fork inheritance. Installer child installs write-fd41 EPERM
+ * filter, forks grandchild; grandchild must still be filtered. */
+static void case_d_grandchild(void)
+{
+    errno = 0;
+    ssize_t r = write(41, "x", 1);
+    if (r == -1 && errno == EPERM)
+        _exit(0);
+    _exit(1);
+}
+
+static void case_d_child(void)
+{
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 3, .k = 1 },
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 16 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = 41 },
+        { .code = BPF_RET | BPF_K, .k = RET_ERRNO_Q(EPERM) },
+        { .code = BPF_RET | BPF_K, .k = RET_ALLOW_Q },
+    };
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("D install", errno);
+    pid_t pid = fork();
+    if (pid == 0)
+        case_d_grandchild();
+    int st;
+    if (waitpid(pid, &st, 0) < 0)
+        die_case("D waitpid", errno);
+    _exit(WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1);
+}
+
+/* E: install gate. Drop all caps -> EACCES; set no_new_privs -> OK. */
+static void case_e_child(void)
+{
+    struct __user_cap_header_struct hdr = {
+        .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0,
+    };
+    struct __user_cap_data_struct data[2];
+    memset(data, 0, sizeof(data));
+    if (syscall(SYS_capset, &hdr, data) != 0)
+        die_case("E capset drop", errno);
+
+    struct sock_filter prog[] = {
+        { .code = BPF_RET | BPF_K, .k = RET_ALLOW_Q },
+    };
+    errno = 0;
+    int r = install_filter(prog, sizeof(prog) / sizeof(prog[0]));
+    if (!(r == -1 && errno == EACCES)) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: E install without nnp/caps ret=%d errno=%d want EACCES\n",
+                r, errno);
+        _exit(1);
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        die_case("E set no_new_privs", errno);
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("E install after nnp", errno);
+    _exit(0);
+}
+
+static int run_child(void (*fn)(void), const char *name)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "SECCOMP_FAIL: fork for %s errno=%d\n", name, errno);
+        return -1;
+    }
+    if (pid == 0) {
+        fn();
+        _exit(70);
+    }
+    int st;
+    if (waitpid(pid, &st, 0) < 0) {
+        fprintf(stderr, "SECCOMP_FAIL: waitpid %s errno=%d\n", name, errno);
+        return -1;
+    }
+    return st;
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    alarm(30);
+    int fails = 0;
+
+    int st = run_child(case_a_child, "A");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_CASE_A_OK\n");
+    else { printf("SECCOMP_CASE_A_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_b_child, "B");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_CASE_B_OK\n");
+    else { printf("SECCOMP_CASE_B_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_c_handler_child, "C1");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 77)
+        printf("SECCOMP_CASE_C1_OK\n");
+    else { printf("SECCOMP_CASE_C1_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_c_dfl_child, "C2");
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS)
+        printf("SECCOMP_CASE_C2_OK\n");
+    else { printf("SECCOMP_CASE_C2_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_d_child, "D");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_CASE_D_OK\n");
+    else { printf("SECCOMP_CASE_D_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_e_child, "E");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_CASE_E_OK\n");
+    else { printf("SECCOMP_CASE_E_FAIL st=%d\n", st); fails++; }
+
+    if (fails) {
+        printf("SECCOMP_FAILURES=%d\n", fails);
+        return 1;
+    }
+    printf("SECCOMP_PASS\n");
+    return 0;
+}

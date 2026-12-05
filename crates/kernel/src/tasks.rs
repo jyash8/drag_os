@@ -520,7 +520,9 @@ impl Process {
             pdeath_sig: self.pdeath_sig,
             // Children do not inherit the subreaper flag (Linux semantics).
             is_child_subreaper: false,
-            seccomp: Vec::new(),
+            // Seccomp filters are inherited across fork/clone (Linux):
+            // the Vec<Arc<..>> clone shares the filter programs.
+            seccomp: self.seccomp.clone(),
             exe_path: self.exe_path.clone(),
             threads_count: 1,
             threads: BTreeMap::new(),

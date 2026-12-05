@@ -321,8 +321,17 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
             if !validate_user_read_range(arg3, core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFprog>()) {
                 return super::EFAULT;
             }
+            if !seccomp_install_permitted(&thread) {
+                return super::EACCES;
+            }
             unsafe {
                 let prog = &*(arg3 as *const crate::arch::x86_64::syscalls::seccomp::SockFprog);
+                if !validate_user_read_range(
+                    prog.filter as u64,
+                    prog.len as usize * core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFilter>(),
+                ) {
+                    return super::EFAULT;
+                }
                 let filter = match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog) {
                     Ok(f) => f,
                     Err(e) => return e,
@@ -440,6 +449,13 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
     }
 }
 
+/// Linux install gate for seccomp filters: `no_new_privs` must be set
+/// or the caller holds CAP_SYS_ADMIN (in its user namespace).
+fn seccomp_install_permitted(thread: &crate::tasks::Thread) -> bool {
+    let p = thread.process.lock();
+    p.no_new_privs || p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN != 0
+}
+
 pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
     const SECCOMP_SET_MODE_STRICT: i32 = 0;
     const SECCOMP_SET_MODE_FILTER: i32 = 1;
@@ -460,6 +476,9 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
                 Some(t) => t,
                 None => return super::ESRCH,
             };
+            if !seccomp_install_permitted(&thread) {
+                return super::EACCES;
+            }
             let mut p = thread.process.lock();
             p.seccomp.push(alloc::sync::Arc::new(filter));
             drop(p);
@@ -477,6 +496,12 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
             }
             unsafe {
                 let prog = &*(args as *const crate::arch::x86_64::syscalls::seccomp::SockFprog);
+                if !validate_user_read_range(
+                    prog.filter as u64,
+                    prog.len as usize * core::mem::size_of::<crate::arch::x86_64::syscalls::seccomp::SockFilter>(),
+                ) {
+                    return super::EFAULT;
+                }
                 let filter = match crate::arch::x86_64::syscalls::seccomp::SeccompFilter::install(prog) {
                     Ok(f) => f,
                     Err(e) => return e,
@@ -485,6 +510,9 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
                     Some(t) => t,
                     None => return super::ESRCH,
                 };
+                if !seccomp_install_permitted(&thread) {
+                    return super::EACCES;
+                }
                 let mut p = thread.process.lock();
                 p.seccomp.push(alloc::sync::Arc::new(filter));
                 drop(p);

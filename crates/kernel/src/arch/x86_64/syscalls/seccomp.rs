@@ -80,6 +80,8 @@ const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const OFFSET_INSTRUCTION_POINTER: u32 = 8;
 const OFFSET_ARGS: u32 = 16;
+// AUDIT_ARCH_X86_64 = EM_X86_64 | (__AUDIT_ARCH_LE << 16) = 0x3e | 0x80000000.
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 
 // ────────────────────────────────────────────────────────────────────────────
 // cBPF instruction
@@ -156,7 +158,16 @@ impl SeccompFilter {
             return Err(super::EINVAL);
         }
 
-        let filter = unsafe { core::slice::from_raw_parts(prog.filter, prog.len as usize) };
+        // Snapshot the program from userspace FIRST, then validate the
+        // snapshot. Validating through the user pointer and copying
+        // afterwards would let a racing thread rewrite instructions
+        // between check and copy (SMP TOCTOU). Callers must have
+        // range-validated `prog.filter` (validate_user_read_range)
+        // before reaching here.
+        let filter: Vec<SockFilter> = unsafe {
+            core::slice::from_raw_parts(prog.filter, prog.len as usize)
+        }
+        .to_vec();
 
         // Validate every instruction.
         for (i, insn) in filter.iter().enumerate() {
@@ -169,15 +180,29 @@ impl SeccompFilter {
             return Err(super::EINVAL);
         }
 
-        Ok(Self {
-            instructions: filter.to_vec(),
-        })
+        Ok(Self { instructions: filter })
     }
 
-    /// Evaluate the filter against syscall number `nr`.
+    /// Evaluate the filter against a syscall's `seccomp_data`.
+    ///
+    /// `args` are the syscall's six arguments (rdi, rsi, rdx, r10, r8, r9)
+    /// and `ip` is the userspace instruction pointer — the real values,
+    /// so argument-keyed filters (`LD ABS` on args[n], IP, arch) decide
+    /// on the actual syscall the way Linux's `seccomp_data` does.
     ///
     /// No allocation; bounded loop over instructions.
-    pub fn evaluate(&self, nr: u32) -> SeccompAction {
+    pub fn evaluate(&self, nr: u32, args: &[u64; 6], ip: u64) -> SeccompAction {
+        // struct seccomp_data (64 bytes on x86-64):
+        //   nr@0 (u32), arch@4 (u32), instruction_pointer@8 (u64),
+        //   args[0..6]@16 (u64 each, 8-byte stride).
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_le_bytes());
+        data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+        data[8..16].copy_from_slice(&ip.to_le_bytes());
+        for (i, a) in args.iter().enumerate() {
+            data[16 + i * 8..24 + i * 8].copy_from_slice(&a.to_le_bytes());
+        }
+
         let mut a: u32 = 0;
         let mut x: u32 = 0;
         let mut mem: [u32; 16] = [0; 16];
@@ -192,22 +217,38 @@ impl SeccompFilter {
                 BPF_LD => {
                     let mode = insn.code & 0xe0;
                     let size = insn.code & 0x18;
+                    let nbytes = match size {
+                        BPF_W => 4,
+                        BPF_H => 2,
+                        BPF_B => 1,
+                        _ => return SeccompAction::KillProcess,
+                    };
                     let val = match mode {
                         BPF_IMM => insn.k,
-                        BPF_ABS => load_abs(insn.k, nr),
+                        BPF_ABS => match load_abs(&data, insn.k, nbytes) {
+                            Some(v) => v,
+                            None => return SeccompAction::KillProcess,
+                        },
                         BPF_MEM => mem[insn.k as usize % 16],
                         _ => return SeccompAction::KillProcess, // invalid → fail closed
                     };
-                    match size {
-                        BPF_W => a = val,
-                        BPF_H => a = (val & 0xffff) as u32,
-                        BPF_B => a = (val & 0xff) as u32,
-                        _ => return SeccompAction::KillProcess,
-                    }
+                    a = val;
                 }
                 BPF_LDX => {
                     let mode = insn.code & 0xe0;
+                    let size = insn.code & 0x18;
+                    let nbytes = match size {
+                        BPF_W => 4,
+                        BPF_H => 2,
+                        BPF_B => 1,
+                        _ => return SeccompAction::KillProcess,
+                    };
                     let val = match mode {
+                        BPF_IMM => insn.k,
+                        BPF_ABS => match load_abs(&data, insn.k, nbytes) {
+                            Some(v) => v,
+                            None => return SeccompAction::KillProcess,
+                        },
                         BPF_MEM => mem[insn.k as usize % 16],
                         _ => return SeccompAction::KillProcess,
                     };
@@ -287,10 +328,20 @@ fn validate_insn(insn: &SockFilter, idx: usize, total: usize) -> Result<(), u64>
         BPF_LD | BPF_LDX => {
             let mode = insn.code & 0xe0;
             let size = insn.code & 0x18;
-            if !matches!(mode, BPF_IMM | BPF_ABS | BPF_MEM | BPF_LEN | BPF_MSH) {
+            // Seccomp cBPF loads come from IMM, the seccomp_data buffer
+            // (ABS), or scratch memory (MEM). LEN/MSH (packet-protocol
+            // modes) are meaningless here and rejected by Linux too.
+            if !matches!(mode, BPF_IMM | BPF_ABS | BPF_MEM) {
                 return Err(super::EINVAL);
             }
-            if !matches!(size, BPF_W | BPF_H | BPF_B) {
+            let nbytes: u32 = match size {
+                BPF_W => 4,
+                BPF_H => 2,
+                BPF_B => 1,
+                _ => return Err(super::EINVAL),
+            };
+            if mode == BPF_ABS && insn.k.saturating_add(nbytes) > 64 {
+                // Load would read past struct seccomp_data (64 bytes).
                 return Err(super::EINVAL);
             }
         }
@@ -359,29 +410,26 @@ impl JumpTarget for SockFilter {
     }
 }
 
-/// Load a 32-bit value from an absolute offset in the seccomp_data buffer.
-///
-/// The buffer is `struct seccomp_data`:
-///   [0..4]   nr
-///   [4..8]   arch
-///   [8..16]  instruction_pointer
-///   [16..22] args[0..5] (each 8 bytes, packed at 8-byte intervals)
-///   [104..]  (more args on some arches)
-fn load_abs(offset: u32, nr: u32) -> u32 {
-    match offset {
-        OFFSET_NR => nr,
-        OFFSET_ARCH => 0xc000003e, // EM_X86_64
-        OFFSET_INSTRUCTION_POINTER => 0,
-        off if off >= OFFSET_ARGS && off < OFFSET_ARGS + 48 => {
-            // args[0..5] at offsets 16, 24, 32, 40, 48, 56 (8 bytes each)
-            // We only return the low 32 bits of arg N.
-            let arg_idx = ((off - OFFSET_ARGS) / 8) as usize;
-            match arg_idx {
-                0 => nr, // placeholder: real args not available in this context
-                _ => 0,
-            }
-        }
-        _ => 0,
+/// Load `nbytes` (1/2/4) little-endian bytes from the `seccomp_data`
+/// buffer at absolute `offset`. Returns None outside the 64-byte
+/// struct — install-time validation rejects such loads; the eval-time
+/// None is fail-closed defence in depth.
+fn load_abs(data: &[u8; 64], offset: u32, nbytes: usize) -> Option<u32> {
+    let off = offset as usize;
+    if off + nbytes > data.len() {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for i in 0..nbytes {
+        v |= (data[off + i] as u32) << (8 * i);
+    }
+    Some(v)
+}
+
+#[cfg(test)]
+impl SeccompFilter {
+    fn evaluate_nr(&self, nr: u32) -> SeccompAction {
+        self.evaluate(nr, &[0; 6], 0)
     }
 }
 
@@ -407,9 +455,9 @@ mod tests {
         }];
         let prog = make_filter(&insns);
         let f = SeccompFilter::install(&prog).expect("install should succeed");
-        assert_eq!(f.evaluate(0), SeccompAction::Allow);
-        assert_eq!(f.evaluate(42), SeccompAction::Allow);
-        assert_eq!(f.evaluate(u32::MAX), SeccompAction::Allow);
+        assert_eq!(f.evaluate_nr(0), SeccompAction::Allow);
+        assert_eq!(f.evaluate_nr(42), SeccompAction::Allow);
+        assert_eq!(f.evaluate_nr(u32::MAX), SeccompAction::Allow);
     }
 
     #[test]
@@ -424,7 +472,7 @@ mod tests {
         let prog = make_filter(&insns);
         let f = SeccompFilter::install(&prog).expect("install should succeed");
         assert_eq!(
-            f.evaluate(0),
+            f.evaluate_nr(0),
             SeccompAction::Errno(1),
             "should return Errno(EPERM)"
         );
@@ -440,7 +488,7 @@ mod tests {
         }];
         let prog = make_filter(&insns);
         let f = SeccompFilter::install(&prog).expect("install should succeed");
-        assert_eq!(f.evaluate(0), SeccompAction::Trap);
+        assert_eq!(f.evaluate_nr(0), SeccompAction::Trap);
     }
 
     #[test]
@@ -453,7 +501,7 @@ mod tests {
         }];
         let prog = make_filter(&insns);
         let f = SeccompFilter::install(&prog).expect("install should succeed");
-        assert_eq!(f.evaluate(0), SeccompAction::KillProcess);
+        assert_eq!(f.evaluate_nr(0), SeccompAction::KillProcess);
     }
 
     #[test]
@@ -467,7 +515,7 @@ mod tests {
         }];
         let prog = make_filter(&insns);
         let f = SeccompFilter::install(&prog).expect("install should succeed");
-        assert_eq!(f.evaluate(0), SeccompAction::KillProcess);
+        assert_eq!(f.evaluate_nr(0), SeccompAction::KillProcess);
     }
 
     #[test]
@@ -543,9 +591,9 @@ mod tests {
         ];
         let prog = make_filter(&insns);
         let f = SeccompFilter::install(&prog).expect("install should succeed");
-        assert_eq!(f.evaluate(0), SeccompAction::Allow);
+        assert_eq!(f.evaluate_nr(0), SeccompAction::Allow);
         assert_eq!(
-            f.evaluate(1),
+            f.evaluate_nr(1),
             SeccompAction::Errno(38),
             "non-zero should return ENOSYS"
         );
@@ -565,6 +613,43 @@ mod tests {
             SeccompFilter::install(&prog),
             Err(super::super::EINVAL),
             "filter without RET should be rejected"
+        );
+    }
+
+    #[test]
+    fn arg_keyed_filter_uses_real_args() {
+        // LD ABS args[0] low32; == 42 → ALLOW, else ERRNO(EPERM=1).
+        // This is the case the placeholder load_abs got wrong (arg0
+        // returned nr): the same nr must flip with the argument.
+        let insns = [
+            SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_ARGS },
+            SockFilter { code: BPF_JMP | BPF_JEQ, jt: 1, jf: 0, k: 42 },
+            SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | 1 },
+            SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+        ];
+        let prog = make_filter(&insns);
+        let f = SeccompFilter::install(&prog).expect("install should succeed");
+        let hit = [42u64, 0, 0, 0, 0, 0];
+        let miss = [41u64, 0, 0, 0, 0, 0];
+        assert_eq!(f.evaluate(2, &hit, 0), SeccompAction::Allow);
+        assert_eq!(f.evaluate(2, &miss, 0), SeccompAction::Errno(1));
+        // High half of arg0 via ABS offset+4 must not match low word 42.
+        let high = [0x2a_u64 << 32, 0, 0, 0, 0, 0];
+        assert_eq!(f.evaluate(2, &high, 0), SeccompAction::Errno(1));
+    }
+
+    #[test]
+    fn abs_load_past_seccomp_data_rejected() {
+        // LD ABS at offset 62 with W size reads 62..66 > 64 → EINVAL.
+        let insns = [
+            SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 62 },
+            SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+        ];
+        let prog = make_filter(&insns);
+        assert_eq!(
+            SeccompFilter::install(&prog),
+            Err(super::super::EINVAL),
+            "ABS load past seccomp_data must be rejected"
         );
     }
 }
