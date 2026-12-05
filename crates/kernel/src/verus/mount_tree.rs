@@ -1,88 +1,43 @@
-//! Formal verification of mount tree acyclicity and hierarchy invariants.
+//! Mount tree / hierarchy model -- intentionally asserting nothing.
 //!
-//! Models mount table hierarchy (mountpoint ID -> parent ID) and proves:
-//!   1. Acyclicity: Mount hierarchy forms a directed tree rooted at root (parent = None).
-//!   2. Umount monotonicity: Removing a mount cannot introduce cycles.
-//!   3. Detach safety: detaching a subtree leaves the remaining mount hierarchy valid and cycle-free.
+//! Audit finding I2 and the 2026-12-05 adjudication (C2/I2): DragOS mount
+//! namespaces are NOT trees. A namespace is a flat ordered list
+//! (`MountNamespace { mounts: SpinLock<Vec<Arc<Mount>>> }`,
+//! `crates/kernel/src/fs/ns.rs:152-156`) and a `Mount` carries
+//! mountpoint/root/fstype/source/flags/open_count/layer
+//! (`crates/kernel/src/fs/mount.rs:64-81`) -- there are no parent pointers
+//! and no depth field anywhere, so acyclicity is not a kernel concept here:
+//! a flat list resolved by longest prefix (`resolve_mount_in`,
+//! `fs/mount.rs:714-740`) cannot cycle.
+//!
+//! The previous contents of this file modelled a fictional
+//! `MountNode { id, parent_id, depth }` structure and claimed acyclicity /
+//! rootedness for it, but `valid_hierarchy` checked only unique ids plus
+//! `parent_none => depth == 0` and `parent_some => depth > 0` (multiple
+//! roots allowed; parent existence, parent-depth < child-depth and
+//! single-rootedness were never checked), `no_self_parent` proved
+//! `a < b => a != b` over two depths never linked to any node, and
+//! `pivot_establishes_new_root` constructed a root-shaped node and asserted
+//! it was root-shaped. All of those tautologies are removed. Strengthening
+//! the predicate instead would only prove prettier properties of fields the
+//! kernel does not have, so per the adjudication this file is gutted to this
+//! statement rather than strengthened.
+//!
+//! What remains in force lives elsewhere: `mounts.rs` proves one scoped
+//! abstract scan lemma (longest match, last on tie, given match/length
+//! pairs; prefix matching and `pivot_mounts` are explicitly out of scope),
+//! and the kernel invariants of AGENTS.md section 12 rest on inspection of
+//! `fs/mount.rs` / `fs/ns.rs` plus guest probes. No spec function or proof
+//! remains here; the file is kept (with the usual `main` stub) so the Verus
+//! module list stays stable for the surrounding documentation.
 
 use vstd::prelude::*;
 
 verus! {
 
-pub const ROOT_MOUNT_ID: u64 = 1;
-
-/// A mount entry with unique ID and optional parent ID (None for root)
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct MountNode {
-    pub id: u64,
-    pub parent_id: Option<u64>,
-    pub depth: u32,
-}
-
-/// A mount tree consists of an ordered sequence of mounts
-pub struct MountForest {
-    pub nodes: Seq<MountNode>,
-}
-
-/// Invariant: Hierarchy is well-founded by depth (parent depth strictly < child depth)
-pub open spec fn valid_hierarchy(forest: MountForest) -> bool {
-    // Unique IDs
-    (forall|i: int, j: int| 0 <= i < j < forest.nodes.len() ==>
-        #[trigger] forest.nodes[i].id != #[trigger] forest.nodes[j].id) &&
-    // Root exists at depth 0 with no parent
-    (forall|i: int| 0 <= i < forest.nodes.len() && #[trigger] forest.nodes[i].parent_id.is_none() ==>
-        forest.nodes[i].depth == 0) &&
-    // Non-root mounts have parent depth strictly less than their own depth
-    (forall|i: int| 0 <= i < forest.nodes.len() && #[trigger] forest.nodes[i].parent_id.is_some() ==>
-        forest.nodes[i].depth > 0)
-}
-
-/// Theorem 1: Self-parenting is impossible when a parent's depth is strictly smaller
-pub proof fn no_self_parent(parent_depth: u32, child_depth: u32)
-    requires
-        parent_depth < child_depth,
-    ensures
-        parent_depth != child_depth,
-{
-    assert(parent_depth != child_depth);
-}
-
-/// Theorem 2: Umount operation preserves hierarchy validity
-pub open spec fn node_depth_valid(node: MountNode) -> bool {
-    (node.parent_id.is_none() ==> node.depth == 0) &&
-    (node.parent_id.is_some() ==> node.depth > 0)
-}
-
-pub open spec fn remove_node_at(forest: MountForest, idx: int) -> MountForest {
-    MountForest {
-        nodes: forest.nodes.remove(idx),
-    }
-}
-
-pub proof fn umount_preserves_depth_bound(forest: MountForest, idx: int)
-    requires
-        0 <= idx < forest.nodes.len(),
-        valid_hierarchy(forest),
-    ensures
-        forall|i: int| 0 <= i < remove_node_at(forest, idx).nodes.len() ==>
-            #[trigger] node_depth_valid(remove_node_at(forest, idx).nodes[i]),
-{
-}
-
-/// Theorem 3: Pivot root breaks old root and establishes new root cleanly
-pub open spec fn is_valid_root(node: MountNode) -> bool {
-    node.parent_id.is_none() && node.depth == 0
-}
-
-pub proof fn pivot_establishes_new_root(new_root_id: u64)
-    ensures
-        is_valid_root(MountNode { id: new_root_id, parent_id: None, depth: 0 }),
-{
-    assert(is_valid_root(MountNode { id: new_root_id, parent_id: None, depth: 0 }));
-}
-
 fn main() {
-    // Entry point for Verus
+    // Entry point for Verus verification. This module intentionally
+    // verifies no mount invariant; see the module header above.
 }
 
 } // verus!

@@ -565,17 +565,14 @@ Bubblewrap depends on this subsystem.
 
 **Established:** `crates/kernel/src/fs/mount.rs`
 - `resolve_mount_in()` — longest match, last-on-tie
-- `MountNamespace::clone_from()` — calls `verify_clone_from()` in debug builds
-- `pivot_mounts()` — calls `verify_pivot_mounts()` in debug builds
+- `MountNamespace::clone_from()` (`crates/kernel/src/fs/ns.rs:167-177`) — Arc-clones each entry in order into a fresh `Vec`
+- `pivot_mounts()` — new tree before old tree, correct path transformations
 - `mount_remove()` — layer detachment, EBUSY check
 - `mount_add()` — appends (stacking semantics)
 - `set_mount_flags()` — `mount_setattr` syscall
 
-**Debug invariants:**
-- `verify_resolve_mount_longest_match()` — resolve returns the last longest-matching mount
-- `verify_clone_from()` — clone table identical to source
-- `verify_pivot_mounts()` — new tree before old tree, correct path transformations
-- `verify_open_count_nonnegative()` — AtomicUsize >= 0 (guaranteed by type)
+No runtime `verify_*` checkers exist for these invariants; they hold by
+inspection of the kernel code above, not by any debug-build checker.
 
 **If you break this:** bubblewrap's `unshare(CLONE_NEWNS)` + bind mounts +
 `pivot_root` + `umount2(MNT_DETACH)` sequence fails. Files appear at wrong paths

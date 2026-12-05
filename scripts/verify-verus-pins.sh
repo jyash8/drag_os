@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Verify constants hand-copied into the standalone Verus models against the
+# kernel sides they name (audit finding C1: every Verus model is a disconnected
+# hand copy, so "constants currently match" was a manual audit result, not a
+# guarantee -- these pins turn it back into a check).
+#
+# Checked, per constant, kernel value vs the value in crates/kernel/src/verus/:
+#   signals: SIG*/SA_* in arch/x86_64/abi.rs (plus USER/KERNEL_CODE_SELECTOR
+#            evaluated from arch/x86_64/gdt.rs, e.g. `32 | 3`) vs signals.rs,
+#            including the hard-coded numbers in `sig_default_nonfatal`.
+#   seccomp: SECCOMP_RET_* + ACTION/DATA masks in syscalls/seccomp.rs vs the
+#            literals in seccomp.rs `from_ret` / `action_bits_known`.
+#   paging:  ADDRESS_MASK / VALID_HARDWARE_BITS in
+#            crates/shared/src/memory/page.rs (the actual location; there is
+#            no crates/kernel/src/memory/page.rs) vs paging.rs, and the
+#            reserved mask: kernel-defined if present, otherwise derived as
+#            ~(ADDRESS_MASK|VALID_HARDWARE_BITS) -- bits 52-62, the exact
+#            complement of bits 0-11, 12-51 and 63.
+#
+# Constants that exist only on one side are reported as notes, not drift:
+# verus SIGQUIT (no named const in abi.rs) and kernel SA_* flags (no copy in
+# the model yet; if one is added it is pinned from then on).
+#
+# Usage:  scripts/verify-verus-pins.sh [tree-root]
+#         VERUS_PINS_ROOT=<dir> scripts/verify-verus-pins.sh
+# Exit:   0 all pinned constants match, 1 drift/missing pin, 2 could not run.
+set -uo pipefail
+
+ROOT="${1:-${VERUS_PINS_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}}"
+[ -d "$ROOT" ] || { echo "tree root not found: $ROOT" >&2; exit 2; }
+command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
+
+python3 - "$ROOT" <<'PYEOF'
+import os, re, sys
+
+root = sys.argv[1]
+failures, notes = [], []
+checked = 0
+
+def read(rel):
+    path = os.path.join(root, rel)
+    if not os.path.isfile(path):
+        print(f"missing {rel} (under {root})", file=sys.stderr); sys.exit(2)
+    return open(path).read()
+
+def num(tok):
+    return int(tok.replace("_", ""), 0)
+
+def check(label, where, got, want):
+    """One pinned constant. `got` is the verus-side value, `want` kernel-side."""
+    global checked
+    checked += 1
+    if got is None:
+        failures.append(f"{label}: missing/unparseable in {where} (kernel value {want:#x})")
+    elif got != want:
+        failures.append(f"{label}: verus value {got:#x} != kernel value {want:#x} ({where})")
+
+# ---- signals: abi.rs vs verus/signals.rs -----------------------------------
+abi = read("crates/kernel/src/arch/x86_64/abi.rs")
+vsig = read("crates/kernel/src/verus/signals.rs")
+
+def const_map(src, pat=r"pub const (\w+):\s*\w+\s*=\s*(0x[0-9a-fA-F_]+|[0-9][0-9_]*)\s*;"):
+    return {n: num(v) for n, v in re.findall(pat, src)}
+
+kabi, vabi = const_map(abi), const_map(vsig)
+
+# Named SIG*/SA_* copies in the model must equal the kernel consts.
+for name, vval in sorted(vabi.items()):
+    if name.startswith(("SIG", "SA_")):
+        if name in kabi:
+            check(name, "crates/kernel/src/verus/signals.rs vs abi.rs", vval, kabi[name])
+        else:
+            notes.append(f"{name}: verus-only value {vval} has no abi.rs const; unpinned")
+
+# The presently modelled signals must stay modelled -- silently deleting one
+# would otherwise shrink the intersection above and pass vacuously.
+for name in ("SIGINT", "SIGKILL", "SIGTERM", "SIGSTOP",
+             "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU"):
+    if name not in vabi:
+        failures.append(f"{name}: expected pinned copy missing from verus/signals.rs")
+        checked += 1
+    if name not in kabi:
+        notes.append(f"{name}: no abi.rs const to pin against")
+
+# Kernel SA_* flags: pin any copy the model gains; absence is a note.
+modelled_sa = [n for n in vabi if n.startswith("SA_")]
+for name in sorted(kabi):
+    if name.startswith("SA_") and name not in modelled_sa:
+        notes.append(f"{name}: kernel SA_* flag not copied into verus/signals.rs; nothing to pin")
+
+# sig_default_nonfatal hard-codes numbers, with the names in trailing comments
+# (SIGCHLD, SIGURG, SIGWINCH, SIGIO, SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN,
+# SIGTTOU). Compare the number set against abi.rs values for those names.
+m = re.search(r"sig_default_nonfatal\(sig: u64\) -> bool \{(.*?)\}", vsig, re.S)
+if not m:
+    failures.append("sig_default_nonfatal: function not found in verus/signals.rs")
+else:
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    got = {num(t) for t in re.findall(r"sig == ([0-9]+)", body)}
+    names = ("SIGCHLD", "SIGURG", "SIGWINCH", "SIGIO",
+             "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU")
+    missing = [n for n in names if n not in kabi]
+    if missing:
+        failures.append(f"sig_default_nonfatal: no abi.rs value for {', '.join(missing)}")
+    else:
+        want = {kabi[n] for n in names}
+        checked += 1
+        if got != want:
+            failures.append(
+                f"sig_default_nonfatal numbers: verus {sorted(got)} != abi.rs "
+                f"{sorted(want)} for {', '.join(names)}")
+
+# Selectors: kernel writes expressions like `32 | 3`; evaluate the OR of ints.
+gdt = read("crates/kernel/src/arch/x86_64/gdt.rs")
+for name in ("USER_CODE_SELECTOR", "KERNEL_CODE_SELECTOR"):
+    km = re.search(rf"pub const {name}:\s*u16\s*=\s*([^;]+);", gdt)
+    if not km:
+        failures.append(f"{name}: kernel const not found in gdt.rs"); continue
+    kval = 0
+    for tok in km.group(1).split("|"):
+        kval |= num(tok.strip())
+    vval = vabi.get(name)
+    check(name, "crates/kernel/src/verus/signals.rs vs gdt.rs", vval, kval)
+
+# ---- seccomp: syscalls/seccomp.rs vs verus/seccomp.rs ----------------------
+ksec_src = read("crates/kernel/src/arch/x86_64/syscalls/seccomp.rs")
+vsec = read("crates/kernel/src/verus/seccomp.rs")
+ksec = const_map(ksec_src, r"pub\(crate\) const (\w+):\s*u32\s*=\s*(0x[0-9a-fA-F_]+)\s*;")
+
+# from_ret branches: `action == 0x... { // SECCOMP_RET_X`
+branch = {n: num(v) for v, n in re.findall(
+    r"action == (0x[0-9a-fA-F_]+)\s*\{\s*//\s*(SECCOMP_RET_\w+)", vsec)}
+ret_names = ("SECCOMP_RET_ALLOW", "SECCOMP_RET_ERRNO", "SECCOMP_RET_TRAP",
+             "SECCOMP_RET_KILL_PROCESS", "SECCOMP_RET_KILL_THREAD")
+for name in ret_names:
+    if name not in ksec:
+        failures.append(f"{name}: kernel const not found in syscalls/seccomp.rs"); continue
+    check(f"seccomp {name} (from_ret branch)",
+          "crates/kernel/src/verus/seccomp.rs vs syscalls/seccomp.rs",
+          branch.get(name), ksec[name])
+
+# Masks applied to the raw return value in from_ret.
+for label, pat, kname in (
+        ("SECCOMP_RET_ACTION_MASK", r"let action = ret & (0x[0-9a-fA-F_]+)", "SECCOMP_RET_ACTION_MASK"),
+        ("SECCOMP_RET_DATA_MASK", r"let data = ret & (0x[0-9a-fA-F_]+)", "SECCOMP_RET_DATA_MASK")):
+    mm = re.search(pat, vsec)
+    check(f"seccomp {label}", "crates/kernel/src/verus/seccomp.rs vs syscalls/seccomp.rs",
+          num(mm.group(1)) if mm else None, ksec.get(kname, 0))
+
+# action_bits_known must list exactly the five known action values.
+m = re.search(r"spec fn action_bits_known\(bits: u32\) -> bool \{(.*?)\}", vsec, re.S)
+if not m:
+    failures.append("seccomp action_bits_known: function not found in verus/seccomp.rs")
+else:
+    got = {num(t) for t in re.findall(r"0x[0-9a-fA-F_]+", m.group(1))}
+    want = {ksec[n] for n in ret_names if n in ksec}
+    checked += 1
+    if got != want:
+        failures.append(
+            f"seccomp action_bits_known set: verus {[hex(x) for x in sorted(got)]} "
+            f"!= kernel {[hex(x) for x in sorted(want)]}")
+
+# ---- paging: shared/src/memory/page.rs vs verus/paging.rs ------------------
+kpage_src = read("crates/shared/src/memory/page.rs")
+vpage = read("crates/kernel/src/verus/paging.rs")
+kpage = const_map(kpage_src)
+
+def spec_fn_value(src, fname):
+    mm = re.search(rf"spec fn {fname}\(\) -> u64 \{{ (0x[0-9a-fA-F_]+) \}}", src)
+    # the model writes `{ 0x... }` on one line; fall back to a looser search
+    if not mm:
+        mm = re.search(rf"spec fn {fname}\(\) -> u64 \{{?\s*(0x[0-9a-fA-F_]+)", src)
+    return num(mm.group(1)) if mm else None
+
+for fname, kname in (("address_mask", "ADDRESS_MASK"),
+                     ("valid_hardware_bits", "VALID_HARDWARE_BITS")):
+    if kname not in kpage:
+        failures.append(f"paging {kname}: kernel const not found in shared/memory/page.rs"); continue
+    check(f"paging {kname}", "crates/kernel/src/verus/paging.rs vs shared/memory/page.rs",
+          spec_fn_value(vpage, fname), kpage[kname])
+
+if "ADDRESS_MASK" in kpage and "VALID_HARDWARE_BITS" in kpage:
+    derived_reserved = (~(kpage["ADDRESS_MASK"] | kpage["VALID_HARDWARE_BITS"])) & (2**64 - 1)
+    vreserved = spec_fn_value(vpage, "reserved_bits")
+    check("paging RESERVED_BITS (derived: bits 52-62)",
+          "crates/kernel/src/verus/paging.rs vs shared/memory/page.rs",
+          vreserved, derived_reserved)
+    for kname in ("RESERVED_BITS", "RESERVED_MASK"):
+        if kname in kpage:
+            check(f"paging {kname} (kernel-defined)",
+                  "crates/kernel/src/verus/paging.rs vs shared/memory/page.rs",
+                  vreserved, kpage[kname])
+
+# ---- report ------------------------------------------------------------------
+print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")
+for n in notes:
+    print(f"  note: {n}")
+if failures:
+    print("\nDRIFT (verus copy != kernel const):")
+    for f in failures:
+        print(f"  {f}")
+    sys.exit(1)
+print("verus-pins: all pinned constants match kernel values")
+PYEOF
