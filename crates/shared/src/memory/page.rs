@@ -60,6 +60,13 @@ impl PageTableEntry {
     /// Bits 52-62: RESERVED (must be 0)
     /// Bit 63: NX (Execute Disable)
     pub const VALID_HARDWARE_BITS: u64 = 0x8000_0000_0000_0FFF;
+    /// Bits 52-62: RESERVED on x86-64, must be zero in a hardware PTE.
+    /// `set_address`/`set_flags` clear these on every write (below) so a
+    /// rewrite of an existing entry cannot preserve stale reserved bits
+    /// and fault with RSVD on access. Only these bits are cleared; every
+    /// architectural bit (flags 0-11, address 12-51, NX 63) is preserved
+    /// exactly as the existing setter semantics allow.
+    pub const RESERVED_BITS: u64 = 0x7FF0_0000_0000_0000;
 
     pub const fn new() -> Self {
         Self(0)
@@ -70,11 +77,12 @@ impl PageTableEntry {
     }
 
     pub fn set_address(&mut self, addr: PhysAddr) {
-        self.0 &= !Self::ADDRESS_MASK;
+        self.0 &= !(Self::ADDRESS_MASK | Self::RESERVED_BITS);
         self.0 |= addr.0 & Self::ADDRESS_MASK;
     }
 
     pub fn set_flags(&mut self, flags: PageTableFlags) {
+        self.0 &= !Self::RESERVED_BITS;
         self.0 |= flags.bits() & Self::VALID_HARDWARE_BITS;
     }
     pub fn clear_flags(&mut self, flags: PageTableFlags) {

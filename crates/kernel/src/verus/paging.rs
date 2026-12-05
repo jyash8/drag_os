@@ -15,6 +15,20 @@
 //! masked write / the ownership gate" rather than "verify every PTE write by
 //! hand".
 //!
+//! Scope (C5, 2026-12-05 audit/adjudication): the `pte_write` model states
+//! the masking of the shared setters in
+//! `crates/shared/src/memory/page.rs` (`set_address` clears
+//! `ADDRESS_MASK | RESERVED_BITS` from the old entry; `set_flags` clears
+//! `RESERVED_BITS` and ORs `VALID_HARDWARE_BITS`-masked flags). It claims
+//! that property for setter-mediated writes only — wholesale entry copies
+//! (`*dst = *src`, e.g. fork/kernel-half copies) are not `pte_write` and
+//! are not claimed to clear reserved bits. The mapper's `hardware_flags`
+//! strips only bits 52-53; exclusion of bits 54-62 comes from composition
+//! with `set_flags`. The ownership section states the model predicate
+//! `can_free` only; the kernel `free_leaf` has further gates (present,
+//! MMIO/SHARED/FILE_CACHE, zero page, COW refcount/`cow_oob`) that are not
+//! modelled here.
+//!
 //! Run: `/home/jyash8/.cargo/bin/verus crates/kernel/src/verus/paging.rs --verify-root`
 
 use vstd::prelude::*;
@@ -34,44 +48,73 @@ pub open spec fn has_reserved_bits(v: u64) -> bool {
     (v & reserved_bits()) != 0
 }
 
-/// `hardware_flags(flags)` masks out the MMIO/SHARED software flags that live
-/// in the reserved region (as in crates/shared/src/memory/mapper.rs).
+/// Bits 52 (MMIO) and 53 (SHARED): the only bits the kernel mapper's
+/// `hardware_flags` strips (`crates/shared/src/memory/mapper.rs`).
+pub open spec fn mmio_shared_bits() -> u64 { 0x0030_0000_0000_0000 }
+
+/// An MMIO/SHARED bit (52 or 53) is set in `v`.
+pub open spec fn has_mmio_shared_bits(v: u64) -> bool {
+    (v & mmio_shared_bits()) != 0
+}
+
+/// `hardware_flags(flags)` masks out only the MMIO/SHARED software flags
+/// (bits 52 and 53), exactly as in
+/// `crates/shared/src/memory/mapper.rs`. It does not strip address bits
+/// or reserved bits 54-62; the full 52-62 exclusion in a hardware PTE
+/// comes from composition with `set_flags` (see `pte_write`).
 pub open spec fn hardware_flags(flags: u64) -> u64 {
-    flags & !(address_mask() | reserved_bits())
+    flags & !mmio_shared_bits()
 }
 
-/// `set_address`/`set_flags` clear the reserved region before applying the
-/// address/flags bits (as in crates/shared/src/memory/page.rs).
-pub open spec fn pte_write(old: u64, new_bits: u64) -> u64 {
-    (old & !reserved_bits()) | (new_bits & (valid_hardware_bits() | address_mask()))
+/// Setter-mediated PTE write, mirroring the composition in
+/// `crates/shared/src/memory/page.rs` after reserved-bit hardening:
+/// `set_address` does `&= !(ADDRESS_MASK | RESERVED_BITS)` then ORs
+/// `addr & ADDRESS_MASK`; `set_flags` then does `&= !RESERVED_BITS` and
+/// ORs `flags & VALID_HARDWARE_BITS`. `addr` is the address supplied to
+/// `set_address` (the old address, for a `set_flags`-only rewrite);
+/// `flags` is what is supplied to `set_flags` (already through the
+/// mapper's `hardware_flags` where the kernel does so). Wholesale entry
+/// copies are not this function and are not claimed reserved-clear.
+pub open spec fn pte_write(old: u64, addr: u64, flags: u64) -> u64 {
+    (((old & !(address_mask() | reserved_bits())) | (addr & address_mask()))
+        & !reserved_bits())
+        | (flags & valid_hardware_bits())
 }
 
 // ---------------------------------------------------------------------------
-// Lemma 1: hardware_flags never leaves a reserved bit set.
+// Lemma 1: hardware_flags clears the MMIO/SHARED bits (52-53) — the only
+// reserved bits the mapper function itself strips. Bits 54-62 are excluded
+// only after composition with set_flags (Lemma 2), not by this function.
 // ---------------------------------------------------------------------------
-pub proof fn lemma_hardware_flags_reserved_clear(flags: u64)
+pub proof fn lemma_hardware_flags_clears_mmio_shared(flags: u64)
     ensures
-        !has_reserved_bits(hardware_flags(flags)),
+        !has_mmio_shared_bits(hardware_flags(flags)),
 {
-    assert((((flags & !(address_mask() | reserved_bits())) & reserved_bits()) == 0)) by (bit_vector);
+    assert((((flags & !mmio_shared_bits()) & mmio_shared_bits()) == 0)) by (bit_vector);
 }
 
 // ---------------------------------------------------------------------------
-// Lemma 2: pte_write always clears reserved bits (52-62) regardless of `old`.
+// Lemma 2: a setter-mediated write (set_address then set_flags, as in
+// page.rs) always clears reserved bits (52-62), regardless of any stale
+// reserved bits in `old`, because both setters clear RESERVED_BITS from
+// the old entry and neither input can introduce them (addr is masked to
+// ADDRESS_MASK, flags to VALID_HARDWARE_BITS).
 // ---------------------------------------------------------------------------
-pub proof fn lemma_pte_write_preserves_reserved_clear(old: u64, new_bits: u64)
+pub proof fn lemma_pte_write_preserves_reserved_clear(old: u64, addr: u64, flags: u64)
     ensures
-        !has_reserved_bits(pte_write(old, new_bits)),
+        !has_reserved_bits(pte_write(old, addr, flags)),
 {
-    assert((((old & !reserved_bits()) | (new_bits & (valid_hardware_bits() | address_mask()))) & reserved_bits()) == 0) by (bit_vector);
+    assert(((((old & !(address_mask() | reserved_bits())) | (addr & address_mask())) & !reserved_bits()) | (flags & valid_hardware_bits())) & reserved_bits() == 0) by (bit_vector);
 }
 
-/// The user-facing theorem: a masked PTE write can never introduce reserved bits.
-pub proof fn theorem_paging_no_reserved_bits_ever(old: u64, new_bits: u64)
+/// The user-facing theorem: the mapper pipeline — `hardware_flags` followed
+/// by a setter-mediated write — can never leave a reserved bit set, even
+/// though `hardware_flags` alone strips only bits 52-53.
+pub proof fn theorem_paging_no_reserved_bits_ever(old: u64, addr: u64, flags: u64)
     ensures
-        !has_reserved_bits(pte_write(old, new_bits)),
+        !has_reserved_bits(pte_write(old, addr, hardware_flags(flags))),
 {
-    lemma_pte_write_preserves_reserved_clear(old, new_bits);
+    lemma_pte_write_preserves_reserved_clear(old, addr, hardware_flags(flags));
 }
 
 // ---------------------------------------------------------------------------
@@ -124,13 +167,16 @@ pub open spec fn is_unowned(o: FrameOwnership) -> bool {
     match o { FrameOwnership::Unowned => true, _ => false }
 }
 
-/// Combined theorem: a paging subsystem that (a) only writes masked PTEs and
-/// (b) only frees unowned frames satisfies both safety properties simultaneously.
-pub proof fn theorem_paging_and_ownership_safe(old: u64, new_bits: u64)
+/// Setter-write theorem (renamed from `theorem_paging_and_ownership_safe`,
+/// audit M4): this states only the reserved-bits property of a
+/// setter-mediated write. It does not state any frame-ownership property;
+/// the ownership contract above is `lemma_free_leaf_frees_only_unowned`
+/// over the model predicate `can_free`, scoped as noted in the header.
+pub proof fn theorem_pte_setter_write_no_reserved_bits(old: u64, addr: u64, flags: u64)
     ensures
-        !has_reserved_bits(pte_write(old, new_bits)),
+        !has_reserved_bits(pte_write(old, addr, flags)),
 {
-    theorem_paging_no_reserved_bits_ever(old, new_bits);
+    lemma_pte_write_preserves_reserved_clear(old, addr, flags);
 }
 
 fn main() {
