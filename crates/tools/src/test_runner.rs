@@ -140,6 +140,15 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Inotify/BTreeMap corruption reproducer: multi-threaded
+        // add_watch/rm_watch storm + heap churn (Epiphany wedge root).
+        TestCase {
+            name: "inotify_storm_probe",
+            command: "/usr/bin/inotify_storm_probe; echo STORM_RC=$?",
+            expected: &["INOTIFY_STORM_OK", "STORM_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

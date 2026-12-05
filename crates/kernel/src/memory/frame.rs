@@ -62,6 +62,26 @@ impl BootInfoFrameAllocator {
             .sum()
     }
 
+    /// Does `[addr, addr+count)` overlap any current free run or the
+    /// single-page free stack? (Double-alloc/double-free guard: a
+    /// frame handed out twice — or freed twice — silently aliases
+    /// live memory over heap/page-table pages; panic at the source
+    /// instead of corrupting unrelated structures later.)
+    fn range_is_free_overlap(&self, addr: u64, count: u64) -> bool {
+        let end = addr + count * PAGE_SIZE;
+        for &(f_addr, f_count) in self.free.iter().take(self.free_count) {
+            if f_count > 0 && addr < f_addr + f_count * PAGE_SIZE && f_addr < end {
+                return true;
+            }
+        }
+        for &sf in self.single_free.iter().take(self.single_count) {
+            if sf >= addr && sf < end {
+                return true;
+            }
+        }
+        false
+    }
+
     fn alloc_from_free(&mut self, count: usize) -> Option<PhysAddr> {
         for i in 0..self.free_count {
             let (addr, size) = self.free[i];
@@ -74,6 +94,9 @@ impl BootInfoFrameAllocator {
                         addr + (count as u64) * PAGE_SIZE,
                         size - count as u64,
                     );
+                }
+                if self.range_is_free_overlap(addr, count as u64) {
+                    panic!("FRAME DOUBLE ALLOC addr={:#x} count={}", addr, count);
                 }
                 return Some(PhysAddr(addr));
             }
@@ -141,6 +164,9 @@ impl FrameAllocator for BootInfoFrameAllocator {
         if count == 1 && self.single_count > 0 {
             self.single_count -= 1;
             let addr = self.single_free[self.single_count];
+            if self.range_is_free_overlap(addr, 1) {
+                panic!("FRAME DOUBLE ALLOC (single stack) addr={:#x}", addr);
+            }
             self.alloc_count += 1;
             return Ok(PhysAddr(addr));
         }
@@ -180,6 +206,9 @@ impl FrameAllocator for BootInfoFrameAllocator {
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
         self.dealloc_count += pages as u64;
+        if self.range_is_free_overlap(addr.as_u64(), pages as u64) {
+            panic!("FRAME DOUBLE FREE addr={:#x} pages={}", addr.as_u64(), pages);
+        }
         if pages == 1 && self.single_count < 1024 {
             // Fast path: push 1-page frees onto the LIFO single-page stack.
             self.single_free[self.single_count] = addr.as_u64();
