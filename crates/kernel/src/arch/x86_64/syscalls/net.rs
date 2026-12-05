@@ -1377,6 +1377,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                 ) {
                     Ok((_, nfd)) => {
                         set_fd_cloexec(nfd as usize, cloexec);
+                        super::epoll::note_accept_drained(fd as i32);
                         return nfd as u64;
                     }
                     Err(e) => return e,
@@ -1413,6 +1414,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                 if let Some((stream, client_end, peer_cred, client_addr)) = pending.pop_front() {
                     let listener_addr = laddr.clone();
                     drop(s);
+                    super::epoll::note_accept_drained(fd as i32);
                     // Build the accepted socket's inner, recording both its own
                     // address (the listener's) and the peer's (the client's).
                     let inner = SockInner {

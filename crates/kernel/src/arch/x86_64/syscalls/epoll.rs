@@ -441,6 +441,33 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
     res
 }
 
+/// Clear the ET `last_reported` state for `listener_fd` in every epoll
+/// instance the caller owns. accept4 calls this after draining a listener:
+/// Linux queues a fresh edge when the next connection arrives (poll
+/// callback), but DragOS's scan-based ET only notices transitions between
+/// waits — if the listener goes ready→drained→ready with no intervening
+/// wait scan, the second edge is lost. Clearing on accept restores it.
+pub fn note_accept_drained(listener_fd: i32) {
+    let instances: Vec<alloc::sync::Arc<SpinLock<EpollInstance>>> = {
+        let Some(t) = crate::tasks::current_thread() else { return };
+        let p = t.process.lock();
+        p.fd_table
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .filter_map(|arc| {
+                let g = arc.lock();
+                match &g.vnode {
+                    VNode::Epoll(ep) => Some(ep.clone()),
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+    for ep in instances {
+        ep.lock().last_reported_events.remove(&listener_fd);
+    }
+}
+
 fn check_fd_readiness(_pid: u64, fd: i32) -> u32 {
     check_fd_readiness_depth(_pid, fd, 0)
 }
@@ -451,7 +478,25 @@ fn check_fd_readiness(_pid: u64, fd: i32) -> u32 {
 /// cycles (Linux rejects those with ELOOP at ADD time; we bound instead).
 fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
     let ufd = fd as usize;
-    if ufd == 0 {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EPOLLERR,
+    };
+    let (vnode_opt, fd_len) = {
+        let p = thread.process.lock();
+        (p.fd_table.get(ufd).cloned().flatten(), p.fd_table.len())
+    };
+
+    // fd 0/1/2 shortcuts are only valid when the descriptor is empty or a
+    // plain VT console. A reused numeric fd (dbus-daemon's accepted socket
+    // landed on fd 0 after it closed stdin) must go through the fd-table
+    // match below — the unconditional shortcut reported VT keyboard input
+    // for a socket fd and the daemon never read its AUTH greeting.
+    let is_console_desc = match &vnode_opt {
+        None => true,
+        Some(v) => matches!(v.lock().vnode, VNode::TtyDevice { .. }),
+    };
+    if ufd == 0 && is_console_desc {
         // Per-VT queues now, not the old global STDIN_BUFFER. Probe every VT:
         // epoll has no idea which one this descriptor names, and reporting
         // ready when any VT has input is the conservative answer for a
@@ -463,18 +508,9 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
         } else {
             0
         };
-    } else if ufd == 1 || ufd == 2 {
+    } else if (ufd == 1 || ufd == 2) && is_console_desc {
         return EPOLLOUT;
     }
-
-    let thread = match crate::tasks::current_thread() {
-        Some(t) => t,
-        None => return EPOLLERR,
-    };
-    let (vnode_opt, fd_len) = {
-        let p = thread.process.lock();
-        (p.fd_table.get(ufd).cloned().flatten(), p.fd_table.len())
-    };
 
     match vnode_opt {
         None => {

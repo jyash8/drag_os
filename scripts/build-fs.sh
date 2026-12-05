@@ -1426,7 +1426,7 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe; do
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
       chmod +x "$ROOT/initrd/$probe"
@@ -2068,7 +2068,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")
@@ -2164,7 +2164,7 @@ _manifest_sig_new() {
   done
   for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
                  usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
-                 usr/share/glib-2.0/schemas/org.gnome.epiphany.enums.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.Epiphany.enums.xml \
                  usr/share/glib-2.0/schemas/gschemas.compiled \
                  usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
     if [ -f "$STAGING/$epifile" ]; then
@@ -2727,7 +2727,7 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphan
   done
   for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
                  usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
-                 usr/share/glib-2.0/schemas/org.gnome.epiphany.enums.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.Epiphany.enums.xml \
                  usr/share/glib-2.0/schemas/gschemas.compiled \
                  usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
     if [ -f "$STAGING/$epifile" ]; then

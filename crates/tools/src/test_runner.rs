@@ -109,6 +109,16 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Two sequential AF_UNIX clients against one epoll listener
+        // (level + edge): the dbus-daemon/Epiphany second-connection stall
+        // pattern in isolation.
+        TestCase {
+            name: "unix2conn_probe",
+            command: "/usr/bin/unix2conn_probe; echo UNIX2CONN_RC=$?",
+            expected: &["UNIX2CONN_PASS", "UNIX2CONN_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {
