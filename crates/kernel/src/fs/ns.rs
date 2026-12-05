@@ -269,11 +269,25 @@ impl PidNamespace {
 
     /// Translate a global pid to a namespace-local pid. Returns None if not a member.
     pub fn to_local(&self, global_pid: u64) -> Option<u32> {
+        // Root namespace (parent chain terminated): local pid == global pid,
+        // exactly as Linux. The members map assigns sequential locals, which
+        // lag the global pid sequence whenever a pid was allocated without a
+        // registration (e.g. sys_fork never registers) — so root translation
+        // must NOT consult it, or getpid() disagrees with fork()'s return
+        // value and kill(leaf_local) resolves to an unrelated global pid
+        // (observed: leaf reported local 5, kill(5) hit the probe itself,
+        // global pid 5, in pid1_reap_probe case 2).
+        if self.parent.is_none() {
+            return Some(global_pid as u32);
+        }
         self.members.lock().get(&global_pid).copied()
     }
 
     /// Translate a namespace-local pid to a global pid. Returns None if not found.
     pub fn to_global(&self, local_pid: u32) -> Option<u64> {
+        if self.parent.is_none() {
+            return Some(local_pid as u64);
+        }
         self.members.lock().iter().find_map(|(g, l)| if *l == local_pid { Some(*g) } else { None })
     }
 }
