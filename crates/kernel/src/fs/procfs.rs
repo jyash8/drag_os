@@ -275,8 +275,17 @@ pub enum ProcNode {
 pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
     let parts: Vec<&str> = clean.split('/').filter(|c| !c.is_empty()).collect();
     if parts.is_empty() {
+        // Enumerate numeric pid entries alongside the static ones:
+        // /proc/<pid>/stat already resolves by number below, but a
+        // directory listing that omits them makes processes undiscoverable
+        // via readdir (pid1_reap_probe case 6 scans /proc for the
+        // grandchild's ppid). Global pids, matching stat_content.
+        let mut entries = vec!["self".into(), "asound".into()];
+        for pid in PROCESS_TABLE.lock().keys() {
+            entries.push(pid.to_string());
+        }
         return Some(ProcFile {
-            node: ProcNode::Dir(vec!["self".into(), "asound".into()]),
+            node: ProcNode::Dir(entries),
         });
     }
 
