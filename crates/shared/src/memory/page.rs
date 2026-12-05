@@ -219,4 +219,23 @@ mod tests {
         // NO_EXECUTE (bit 63) is valid in hardware
         assert_eq!(e.0 & (1 << 63), 1 << 63, "NO_EXECUTE bit 63 should be in hardware PTE");
     }
+
+    #[test]
+    fn setters_clear_stale_reserved_bits_preserve_nx() {
+        // C5 regression: a setter rewrite must clear pre-existing reserved
+        // bits 52-62 while preserving NX (bit 63) and architectural bits.
+        let mut e = PageTableEntry::new();
+        e.0 |= PageTableEntry::RESERVED_BITS | (1 << 63);
+        e.set_address(PhysAddr(0x2000));
+        assert_eq!(e.0 & PageTableEntry::RESERVED_BITS, 0, "set_address must clear stale reserved bits");
+        assert_eq!(e.0 & (1 << 63), 1 << 63, "set_address must preserve NX");
+        assert_eq!(e.address(), PhysAddr(0x2000));
+
+        let mut e = PageTableEntry::new();
+        e.0 |= PageTableEntry::RESERVED_BITS | (1 << 63);
+        e.set_flags(PageTableFlags::PRESENT);
+        assert_eq!(e.0 & PageTableEntry::RESERVED_BITS, 0, "set_flags must clear stale reserved bits");
+        assert_eq!(e.0 & (1 << 63), 1 << 63, "set_flags must preserve NX");
+        assert!(e.is_present());
+    }
 }
