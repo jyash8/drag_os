@@ -318,6 +318,14 @@ tick off only when implemented and verified.
   adoption-time (site b) auto-reap arms are code-reviewed only; add a
   handler+SA_NOCLDWAIT probe case (handler runs, wait4→ECHILD,
   /proc gone) before sub-project sign-off claims full coverage.
+- [ ] **LinuxKPI deferred items** (explicitly deferred 2026-12-05 per
+  `2026-12-05-linuxkpi-support-list.md` §Non-goals — do not build in
+  KPI v1): loadable module loader phase 2 (also reconcile the
+  `module/mod.rs` header vs dispatcher wiring discrepancy noted
+  there), IOMMU support, true RCU grace semantics, threaded IRQs
+  with dedicated threads, SR-IOV/RDMA/auxbus/PM driver stubs,
+  `vmalloc`/`kvmalloc` large-object semantics. Revisit only when a
+  concrete driver requires one.
 - [ ] **Mount propagation (proper Linux peer-group model)** — today
   `MS_SHARED/MS_SLAVE/MS_PRIVATE` are accepted no-ops (`fs/mount.rs`
   constants only, no propagation). Implement peer groups + master
