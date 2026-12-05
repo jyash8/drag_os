@@ -253,6 +253,34 @@ pub(crate) fn stat_internal(path: &str, st: &mut Stat) -> u64 {
     }
 }
 
+/// `stat` without following the final symlink (`lstat`, and `newfstatat` with
+/// `AT_SYMLINK_NOFOLLOW`).
+///
+/// The whole-path lookup resolves symlinks at every component including the
+/// last, so a link reports the target's inode and mode. Looking the leaf up in
+/// its parent directory is the only route that yields the link itself. As in
+/// `sys_readlinkat`, synthetic nodes that are only produced by whole-path
+/// lookup (`/dev/input/event0`, `/proc/self`, ...) have no parent entry, so
+/// fall back to the resolving lookup rather than reporting ENOENT.
+pub(crate) fn stat_internal_nofollow(path: &str, st: &mut Stat) -> u64 {
+    let trimmed = path.trim_end_matches('/');
+    let (parent_path, leaf) = match trimmed.rfind('/') {
+        Some(0) => ("/", &trimmed[1..]),
+        Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
+        None => ("/", trimmed),
+    };
+    if !leaf.is_empty() && leaf != "." && leaf != ".." {
+        if let Ok(crate::fs::vfs::VNode::FsNode { node, .. }) = crate::fs::lookup_checked(parent_path) {
+            if let Ok(entry) = node.lookup(leaf) {
+                let vnode = crate::fs::vfs::VNode::FsNode { node: entry, cursor: 0 };
+                fill_stat_from_vnode(st as *mut Stat, &vnode);
+                return 0;
+            }
+        }
+    }
+    stat_internal(path, st)
+}
+
 pub(crate) fn fstat_internal(fd: usize, st: &mut Stat) -> u64 {
     if fd <= 2 {
         st.st_mode = 0o020000 | 0o666;
@@ -294,6 +322,25 @@ pub(crate) fn sys_stat_path(path_ptr: u64, statbuf: *mut Stat) -> u64 {
     };
     let mut st = Stat::default();
     let ret = stat_internal(&path, &mut st);
+    if ret == 0 {
+        unsafe {
+            core::ptr::write(statbuf, st);
+        }
+    }
+    ret
+}
+
+/// `lstat(2)` (x86-64 6): stat the link itself, not what it points at.
+pub(crate) fn sys_lstat_path(path_ptr: u64, statbuf: *mut Stat) -> u64 {
+    if !validate_user_write_range(statbuf as u64, core::mem::size_of::<Stat>()) {
+        return EFAULT;
+    }
+    let path = match read_user_cstring(path_ptr) {
+        Some(path) => path,
+        None => return EFAULT,
+    };
+    let mut st = Stat::default();
+    let ret = stat_internal_nofollow(&path, &mut st);
     if ret == 0 {
         unsafe {
             core::ptr::write(statbuf, st);
@@ -345,7 +392,11 @@ pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statx
             Some(p) => p,
             None => return EBADF,
         };
-        stat_internal(&full_path, &mut st)
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            stat_internal_nofollow(&full_path, &mut st)
+        } else {
+            stat_internal(&full_path, &mut st)
+        }
     };
 
     if ret != 0 {

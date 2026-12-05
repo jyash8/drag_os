@@ -137,6 +137,8 @@ pub struct VirtgpuResource3d {
     pub phys: PhysAddr,
     pub pages: usize,
     pub last_fence_id: u64,
+    /// Reference count for GEM handles / PRIME imports.
+    pub refcount: u32,
     /// True for host-allocated (HOST3D) blobs: phys/pages are unused, the
     /// memory lives in the hostmem window at hostmem_offset once mapped.
     pub is_host_blob: bool,
@@ -647,6 +649,7 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
             phys,
             pages,
             last_fence_id: 0,
+            refcount: 1,
             is_host_blob: false,
             blob_mem: 0,
             hostmem_offset: u64::MAX,
@@ -2365,6 +2368,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
             phys,
             pages,
             last_fence_id: 0,
+            refcount: 1,
             is_host_blob,
             blob_mem: req.blob_mem,
             hostmem_offset: u64::MAX,
@@ -2537,13 +2541,16 @@ pub fn handle_virtgpu_transfer_to_host(argp: u64) -> u64 {
         return EFAULT;
     }
     let req = unsafe { &*(argp as *const DrmVirtgpu3dTransfer) };
-    let res_id = {
+    let (res_id, res_size, ctx_id) = {
         let mgr = VIRTGPU_MANAGER.lock();
         match mgr.resources.get(&req.bo_handle) {
-            Some(r) => r.res_id,
+            Some(r) => (r.res_id, r.size, r.ctx_id),
             None => return ENOENT,
         }
     };
+    if res_size > 0 && (req.offset as u64) >= res_size {
+        return EINVAL;
+    }
     let box_ = VirtioGpuBox {
         x: req.box_.x,
         y: req.box_.y,
@@ -2561,7 +2568,7 @@ pub fn handle_virtgpu_transfer_to_host(argp: u64) -> u64 {
     let ok = {
         let mut gpu = GLOBAL_VIRTIO_GPU.lock();
         if let Some(g) = gpu.as_mut() {
-            g.transfer_to_host_3d(res_id, box_, req.offset as u64, req.level, req.stride, req.layer_stride)
+            g.transfer_to_host_3d(ctx_id, res_id, box_, req.offset as u64, req.level, req.stride, req.layer_stride)
         } else {
             false
         }
@@ -2574,13 +2581,16 @@ pub fn handle_virtgpu_transfer_from_host(argp: u64) -> u64 {
         return EFAULT;
     }
     let req = unsafe { &*(argp as *const DrmVirtgpu3dTransfer) };
-    let res_id = {
+    let (res_id, res_size, ctx_id) = {
         let mgr = VIRTGPU_MANAGER.lock();
         match mgr.resources.get(&req.bo_handle) {
-            Some(r) => r.res_id,
+            Some(r) => (r.res_id, r.size, r.ctx_id),
             None => return ENOENT,
         }
     };
+    if res_size > 0 && (req.offset as u64) >= res_size {
+        return EINVAL;
+    }
     let box_ = VirtioGpuBox {
         x: req.box_.x,
         y: req.box_.y,

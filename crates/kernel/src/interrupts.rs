@@ -439,7 +439,15 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
         }).unwrap_or((alloc::vec::Vec::new(), shared::memory::address::PhysAddr(0), 0, [crate::arch::x86_64::abi::SigAction::default(); 32], 0));
         // For non-sh null derefs (e.g., ls), don't spam verbose VMA dump; just exit quietly
         if cr2 == 0x0 {
-            crate::println!("[NULL-DEREF] pid={} rip={:#x} -> SIGSEGV", pid, stack_frame.instruction_pointer);
+            let rsp = stack_frame.stack_pointer;
+            let tid = crate::tasks::fault_process().map(|_| 0u64).unwrap_or(0);
+            let _ = tid;
+            let ret0 = if rsp >= 0x1000 && rsp < 0x7fff_ffff_f000 && (rsp & 7) == 0 {
+                unsafe { *(rsp as *const u64) }
+            } else {
+                0
+            };
+            crate::println!("[NULL-DEREF] pid={} rip={:#x} rsp={:#x} [rsp]={:#x} -> SIGSEGV", pid, stack_frame.instruction_pointer, rsp, ret0);
             crate::tasks::exit_signal(11);
         }
         crate::println!(

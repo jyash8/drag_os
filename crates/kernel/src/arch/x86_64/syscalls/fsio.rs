@@ -444,7 +444,15 @@ pub(super) fn sys_close(fd: usize) -> u64 {
     let vnode_arc = {
         let mut p = proc.lock();
         if fd < p.fd_table.len() {
-            p.fd_table[fd].take()
+            let taken = p.fd_table[fd].take();
+            if taken.is_some() {
+                for entry in p.fd_table.iter().flatten() {
+                    if let crate::fs::vfs::VNode::Epoll(ep) = &entry.lock().vnode {
+                        ep.lock().interest.remove(&(fd as i32));
+                    }
+                }
+            }
+            taken
         } else {
             None
         }
@@ -815,6 +823,26 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             crate::tasks::set_current_thread(Some(t));
             result
         }
+        // F_SETOWN (8) / F_GETOWN (9): record/report the SIGIO recipient.
+        //
+        // SIGIO is not delivered by this kernel (see FIOASYNC in
+        // fsio/tty.rs), so the owner is accepted and reported as 0. The call
+        // must succeed: nginx calls F_SETOWN on the master<->worker channel
+        // right after FIOASYNC and aborts worker spawn if either fails.
+        8 => {
+            let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
+            let result = {
+                let p = t.process.lock();
+                if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
+                    0
+                } else {
+                    EBADF
+                }
+            };
+            crate::tasks::set_current_thread(Some(t));
+            result
+        }
+        9 => 0,
         1033 => {
             // F_ADD_SEALS: seals on memfd / file
             let thread = match crate::tasks::current_thread() {
@@ -1446,10 +1474,31 @@ pub(super) fn sys_renameat(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64) -
 }
 
 pub(super) fn sys_renameat2(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64, flags: u32) -> u64 {
-    // renameat2 with no flags == renameat; RENAME_EXCHANGE/RENAME_NOREPLACE
-    // are not yet supported (Linux returns EINVAL for unknown flags).
-    if flags != 0 {
+    const RENAME_NOREPLACE: u32 = 1;
+    const RENAME_EXCHANGE: u32 = 2;
+    const RENAME_WHITEOUT: u32 = 4;
+
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
         return EINVAL;
+    }
+    // Exchange and whiteout need filesystem support this VFS does not have;
+    // Linux answers EINVAL for a filesystem that cannot honour the flag
+    // rather than performing a plain rename and dropping it.
+    if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+        return EINVAL;
+    }
+    if flags & RENAME_NOREPLACE != 0 {
+        let path = match read_user_cstring(newpath) {
+            Some(p) => p,
+            None => return EFAULT,
+        };
+        let full_path = match resolve_dirfd_path(newfd, &path) {
+            Some(p) => p,
+            None => return EBADF,
+        };
+        if crate::fs::lookup(&full_path).is_some() {
+            return EEXIST;
+        }
     }
     sys_renameat(oldfd, oldpath, newfd, newpath)
 }
@@ -1680,7 +1729,11 @@ pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, statbuf: *mut Stat, flags: 
                 return EBADF;
             }
         };
-        stat_internal(&full_path, &mut st)
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            stat_internal_nofollow(&full_path, &mut st)
+        } else {
+            stat_internal(&full_path, &mut st)
+        }
     };
     if ret == 0 {
         unsafe {
@@ -1738,6 +1791,184 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
     match crate::fs::create(&full_path, true, mode as u32 & 0o7777) {
         Some(_) => 0,
         None => ENOENT,
+    }
+}
+
+/// `sendfile(2)` (40): copy a regular file to a writable fd (usually a
+/// socket), optionally at an explicit file offset.
+///
+/// This is deliberately a buffered copy, not a zero-copy page-cache splice:
+/// there is no page-cache-to-socket path in this kernel, and a copy that reads
+/// through the same VFS the rest of the kernel uses is auditable. The 64 KiB
+/// chunk keeps the heap buffer bounded and is the size nginx's sendfile path
+/// is comfortable with.
+pub(super) fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: usize) -> u64 {
+    const CHUNK: usize = 64 * 1024;
+
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EBADF,
+    };
+    let (in_file, out_file) = {
+        let p = thread.process.lock();
+        let i = match p.fd_table.get(in_fd).cloned().flatten() {
+            Some(f) => f,
+            None => return EBADF,
+        };
+        let o = match p.fd_table.get(out_fd).cloned().flatten() {
+            Some(f) => f,
+            None => return EBADF,
+        };
+        (i, o)
+    };
+
+    // `in_fd` must name a regular file. Sockets, pipes and devices are not
+    // sendfile sources.
+    if !{
+        let f = in_file.lock();
+        matches!(
+            f.vnode,
+            crate::fs::vfs::VNode::FsNode { .. }
+                | crate::fs::vfs::VNode::InitrdFile { .. }
+                | crate::fs::vfs::VNode::BlockFile { .. }
+        )
+    } {
+        return EINVAL;
+    }
+
+    let explicit_offset = offset_ptr != 0;
+    let mut offset: u64 = 0;
+    if explicit_offset {
+        if !validate_user_read_range(offset_ptr, core::mem::size_of::<u64>())
+            || !validate_user_write_range(offset_ptr, core::mem::size_of::<u64>())
+        {
+            return EFAULT;
+        }
+        offset = unsafe { *(offset_ptr as *const u64) };
+    }
+
+    if count == 0 {
+        return 0;
+    }
+
+    let mut buf = alloc::vec![0u8; core::cmp::min(count, CHUNK)];
+    let mut total: usize = 0;
+
+    while total < count {
+        let want = core::cmp::min(count - total, buf.len());
+        let chunk = &mut buf[..want];
+
+        let read_res = if explicit_offset {
+            read_regular_at(&in_file, offset as usize, chunk)
+        } else {
+            crate::fs::vfs::OpenFile::read_file(&in_file, chunk)
+        };
+
+        let n = match read_res {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                if total > 0 {
+                    break;
+                }
+                return e;
+            }
+        };
+
+        let written = match crate::fs::vfs::OpenFile::write_file(&out_file, &buf[..n]) {
+            Ok(w) => w,
+            Err(e) if e == EAGAIN => {
+                // A non-blocking destination with buffer room missing: report
+                // what has already been transferred, or EAGAIN if nothing.
+                if total == 0 && !explicit_offset {
+                    unread_regular(&in_file, n);
+                }
+                if total > 0 {
+                    break;
+                }
+                return EAGAIN;
+            }
+            Err(e) if e == EPIPE => return super::handle_sigpipe(),
+            Err(e) => {
+                if total == 0 && !explicit_offset {
+                    unread_regular(&in_file, n);
+                }
+                if total > 0 {
+                    break;
+                }
+                return e;
+            }
+        };
+
+        total += written;
+        if explicit_offset {
+            offset += written as u64;
+        }
+        if written < n {
+            // Short write: the file position must only advance by what the
+            // destination actually took, or the unwritten tail is lost.
+            if !explicit_offset {
+                unread_regular(&in_file, n - written);
+            }
+            break;
+        }
+    }
+
+    if explicit_offset {
+        unsafe {
+            *(offset_ptr as *mut u64) = offset;
+        }
+    }
+    total as u64
+}
+
+/// Read `buf.len()` bytes at `offset` from a regular-file `OpenFile` without
+/// moving its cursor (the explicit-offset `sendfile` path).
+fn read_regular_at(
+    file: &alloc::sync::Arc<crate::arch::sync::spinlock::SpinLock<crate::fs::vfs::OpenFile>>,
+    offset: usize,
+    buf: &mut [u8],
+) -> Result<usize, u64> {
+    let mut f = file.lock();
+    // BlockFile has no positioned read, so borrow its cursor briefly, use the
+    // cursor-advancing VNode::read, then restore. Done before the match below
+    // so the two borrows of `f.vnode` cannot overlap.
+    if let crate::fs::vfs::VNode::BlockFile { cursor, .. } = &mut f.vnode {
+        let saved = *cursor;
+        *cursor = offset;
+        let res = f.vnode.read(buf);
+        if let crate::fs::vfs::VNode::BlockFile { cursor, .. } = &mut f.vnode {
+            *cursor = saved;
+        }
+        return res;
+    }
+    match &mut f.vnode {
+        crate::fs::vfs::VNode::FsNode { node, .. } => node.read_at(offset, buf),
+        crate::fs::vfs::VNode::InitrdFile { data, .. } => {
+            if offset >= data.len() {
+                return Ok(0);
+            }
+            let n = core::cmp::min(data.len() - offset, buf.len());
+            buf[..n].copy_from_slice(&data[offset..offset + n]);
+            Ok(n)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// Put `n` bytes back on a regular file's cursor after a short write.
+fn unread_regular(
+    file: &alloc::sync::Arc<crate::arch::sync::spinlock::SpinLock<crate::fs::vfs::OpenFile>>,
+    n: usize,
+) {
+    let mut f = file.lock();
+    match &mut f.vnode {
+        crate::fs::vfs::VNode::FsNode { cursor, .. }
+        | crate::fs::vfs::VNode::InitrdFile { cursor, .. }
+        | crate::fs::vfs::VNode::BlockFile { cursor, .. } => {
+            *cursor = cursor.saturating_sub(n);
+        }
+        _ => {}
     }
 }
 

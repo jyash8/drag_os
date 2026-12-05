@@ -82,6 +82,33 @@ TestCase {
             timeout_secs: 15,
             gl_only: false,
         },
+        // Linux ABI conformance (handoff.md §2 P0): timerfd_gettime,
+        // signalfd, seccomp, capget, getpgrp, lstat, renameat2, mlockall,
+        // fanotify, io_pgetevents all through the glibc wrappers.
+        TestCase {
+            name: "abi_probe",
+            command: "/usr/bin/abi_probe; echo ABI_RC=$?",
+            expected: &["ABI_PASS", "ABI_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // sendfile(2): explicit offset, NULL offset (cursor advance), EOF,
+        // short stream transfer and EINVAL for a non-file source.
+        TestCase {
+            name: "sendfile_probe",
+            command: "/usr/bin/sendfile_probe; echo SENDFILE_RC=$?",
+            expected: &["SENDFILE_PASS", "SENDFILE_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // rt_sigsuspend(2): EINTR on a delivered signal, old mask restored.
+        TestCase {
+            name: "sigsuspend_probe",
+            command: "/usr/bin/sigsuspend_probe; echo SUSPEND_RC=$?",
+            expected: &["SUSPEND_PASS", "SUSPEND_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {
@@ -534,6 +561,28 @@ TestCase {
             timeout_secs: 60,
             gl_only: true,
         },
+        // nginx milestone: real master+worker, static files over sendfile,
+        // and 9 concurrent requests. The assertions are the guest's own
+        // access log on /dev/ttyS0; the host driver below only generates the
+        // traffic.
+        TestCase {
+            name: "nginx_server",
+            command: "/usr/bin/nginx -p /etc/nginx -c /etc/nginx/nginx.conf",
+            expected: &[
+                "start worker process",
+                "200 17 GET /index.html HTTP/1.1",
+                "200 9 GET /c1.txt HTTP/1.1",
+                "200 9 GET /c2.txt HTTP/1.1",
+                "200 9 GET /c3.txt HTTP/1.1",
+                "200 9 GET /c4.txt HTTP/1.1",
+                "200 9 GET /c5.txt HTTP/1.1",
+                "200 9 GET /c6.txt HTTP/1.1",
+                "200 9 GET /c7.txt HTTP/1.1",
+                "200 9 GET /c8.txt HTTP/1.1",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // The Venus path, end to end without a compositor: context init with
         // the Venus capset, a blob round-trip, and an out-ring submit.
         //
@@ -609,6 +658,90 @@ fn spawn_net_fixture() -> bool {
 
 /// One-time guard so the fixture binds at most once per process.
 static NET_FIXTURE: std::sync::Once = std::sync::Once::new();
+
+/// Issue one HTTP/1.1 GET to nginx on the host-forwarded port and verify the
+/// status line and a body marker.
+fn nginx_get(port: u16, path: &str, marker: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    // SLIRP accepts the host-side connection before the guest has a listener,
+    // so `connect()` succeeding proves nothing: nginx may still be starting
+    // and the guest then answers with RST. Retry the whole request until the
+    // deadline, which is what handoff §1.6 requires ("Retry on refused/reset
+    // for up to the test timeout").
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    loop {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut resp = Vec::new();
+                if stream.read_to_end(&mut resp).is_ok() {
+                    let text = String::from_utf8_lossy(&resp);
+                    if text.starts_with("HTTP/1.1 200") && text.contains(marker) {
+                        return true;
+                    }
+                    if !resp.is_empty() {
+                        eprintln!(
+                            "[nginx_driver] {path} bad response ({} bytes): {:?}",
+                            resp.len(),
+                            text.chars().take(120).collect::<String>()
+                        );
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!("[nginx_driver] {path}: gave up after 30s");
+            return false;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Host-side client for `nginx_server`: wait for the forwarded port to accept,
+/// fetch the index, then issue 8 parallel static-file requests. This is the
+/// same shape as nginx's own acceptance test and exercises the listener pool
+/// (the 8 SYNs arrive while earlier connections wait to be accepted).
+fn drive_nginx_requests() {
+    use std::net::{SocketAddr, TcpStream};
+
+    const PORT: u16 = 8080;
+    let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+            Ok(_) => break,
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    eprintln!("[nginx_driver] gave up connecting: {e}");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    if !nginx_get(PORT, "/index.html", "HELLO_FROM_NGINX") {
+        eprintln!("[nginx_driver] index request failed");
+    }
+
+    let mut workers = Vec::new();
+    for i in 1..=8u32 {
+        let path = format!("/c{i}.txt");
+        let marker = format!("NGINX_C{i}");
+        workers.push(thread::spawn(move || nginx_get(PORT, &path, &marker)));
+    }
+    let ok = workers
+        .into_iter()
+        .filter_map(|w| w.join().ok())
+        .filter(|&b| b)
+        .count();
+    println!("[nginx_driver] {ok}/8 concurrent requests verified");
+}
 
 pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: bool) -> Result<(), String> {
     let all = all_tests();
@@ -746,6 +879,12 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
                         let _ = stdin.flush();
                         command_sent = true;
                         shell_ready_at = Some(Instant::now());
+                        // nginx only serves once it is running, so the driver
+                        // starts after the command is sent. It waits for the
+                        // listener to accept rather than relying on a sleep.
+                        if tc.name == "nginx_server" {
+                            thread::spawn(drive_nginx_requests);
+                        }
                     }
                     
                     for (i, expected) in tc.expected.iter().enumerate() {

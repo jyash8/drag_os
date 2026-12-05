@@ -21,7 +21,7 @@
 #define SYS_IOCTL       16
 #define SYS_NANOSLEEP   35
 #define SYS_EXIT        60
-#define SYS_GET_FB_INFO 333
+#define SYS_GET_FB_INFO 501
 
 static long syscall1(long n, long a1) {
     long ret;

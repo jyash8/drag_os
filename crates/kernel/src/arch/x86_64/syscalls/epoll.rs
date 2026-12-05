@@ -409,6 +409,8 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
                 EFAULT
             } else {
                 let ev = unsafe { core::ptr::read_unaligned(event) };
+                let ev_events = unsafe { core::ptr::read_unaligned(event as *const u32) };
+                crate::dprintln!("[epoll-add] fd={} events={:#x} pid={}", fd, ev_events, current_pid_and_thread().map(|x| x.0).unwrap_or(0));
                 ep.interest.insert(fd, ev);
                 0
             }
@@ -426,6 +428,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
             }
         }
         EPOLL_CTL_DEL => {
+            crate::dprintln!("[epoll-del] fd={} pid={}", fd, current_pid_and_thread().map(|x| x.0).unwrap_or(0));
             if ep.interest.remove(&fd).is_none() {
                 crate::arch::x86_64::syscalls::ENOENT
             } else {
@@ -468,13 +471,16 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
         Some(t) => t,
         None => return EPOLLERR,
     };
-    let vnode_opt = {
+    let (vnode_opt, fd_len) = {
         let p = thread.process.lock();
-        p.fd_table.get(ufd).cloned().flatten()
+        (p.fd_table.get(ufd).cloned().flatten(), p.fd_table.len())
     };
 
     match vnode_opt {
-        None => EPOLLERR | EPOLLNVAL,
+        None => {
+            crate::dprintln!("[epoll-ready] fd={} missing (pid={}, fd_len={})", ufd, _pid, fd_len);
+            0
+        }
         Some(v) => {
             let vn = v.lock();
             match &vn.vnode {
@@ -628,6 +634,100 @@ fn earliest_timerfd_deadline(epoll_arc: &Arc<SpinLock<EpollInstance>>) -> Option
     best
 }
 
+/// Shared `epoll_pwait`/`epoll_pwait2` core. Linux validates `sigsetsize`
+/// only when `sigmask` is non-NULL (`fs/eventpoll.c`:
+/// `if (sigmask && sigsetsize != sizeof(sigset_t)) return -EINVAL;`); a NULL
+/// mask is exactly `epoll_wait` and the size argument is ignored. Checking
+/// the size first broke every NULL-mask caller that passes 0 (rustix's
+/// linux_raw `epoll_wait` does exactly that).
+fn epoll_wait_with_mask(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout_ms: i32,
+    mask_ptr: u64,
+    sigsetsize: usize,
+) -> u64 {
+    if mask_ptr == 0 {
+        return sys_epoll_wait(epfd, events, maxevents, timeout_ms);
+    }
+    if sigsetsize != 8 {
+        return EINVAL;
+    }
+    if !validate_user_read_range(mask_ptr, core::mem::size_of::<u64>()) {
+        return EFAULT;
+    }
+    let new_mask = unsafe { *(mask_ptr as *const u64) };
+
+    let saved = match crate::tasks::current_thread() {
+        Some(mut t) => {
+            let saved = t.sigmask;
+            t.sigmask = new_mask;
+            crate::tasks::set_current_thread(Some(t));
+            saved
+        }
+        None => return ESRCH,
+    };
+
+    let ret = sys_epoll_wait(epfd, events, maxevents, timeout_ms);
+
+    // Every return path restores the caller's mask, including the ones taken
+    // after the wait was parked and resumed.
+    if let Some(mut t) = crate::tasks::current_thread() {
+        t.sigmask = saved;
+        crate::tasks::set_current_thread(Some(t));
+    }
+    // Restoring the mask can release a signal that arrived while blocked.
+    crate::tasks::check_any_fatal();
+    ret
+}
+
+/// `epoll_pwait(2)` (281). Linux applies the supplied signal mask for the
+/// duration of the wait and restores the caller's mask on return.
+pub fn sys_epoll_pwait(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout: i32,
+    mask_ptr: u64,
+    sigsetsize: usize,
+) -> u64 {
+    epoll_wait_with_mask(epfd, events, maxevents, timeout, mask_ptr, sigsetsize)
+}
+
+/// `epoll_pwait2(2)` (441). Like `epoll_pwait` but the timeout is a
+/// `struct timespec *` (NULL = infinite). Negative fields or
+/// `tv_nsec >= 1e9` are EINVAL, matching Linux.
+pub fn sys_epoll_pwait2(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout_ptr: u64,
+    mask_ptr: u64,
+    sigsetsize: usize,
+) -> u64 {
+    let timeout_ms: i32 = if timeout_ptr == 0 {
+        -1
+    } else {
+        if !validate_user_read_range(timeout_ptr, 16) {
+            return EFAULT;
+        }
+        let sec = unsafe { *(timeout_ptr as *const i64) };
+        let nsec = unsafe { *((timeout_ptr + 8) as *const i64) };
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL;
+        }
+        // Round up to whole ms so a sub-ms timeout still waits a tick rather
+        // than busy-returning (Linux waits the full nanoseconds; our tick is
+        // ~1ms, so rounding down would return early for any <1ms timeout).
+        let ms = (sec as u64)
+            .saturating_mul(1000)
+            .saturating_add(((nsec as u64) + 999_999) / 1_000_000);
+        ms.min(i32::MAX as u64) as i32
+    };
+    epoll_wait_with_mask(epfd, events, maxevents, timeout_ms, mask_ptr, sigsetsize)
+}
+
 pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> u64 {
     if maxevents <= 0 {
         return EINVAL;
@@ -746,6 +846,9 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                 }
             }
 
+            if report && (effective_ready & EPOLLERR) != 0 {
+                crate::dprintln!("[epoll-err] fd={} ready={:#x} interest={:#x}", target_fd, ready, interest_events);
+            }
             if report {
                 // effective_ready is guaranteed non-zero here (both branches
                 // check it before setting report=true), so out_ev.events != 0.

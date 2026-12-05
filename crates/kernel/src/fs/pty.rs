@@ -166,6 +166,16 @@ impl PtyPair {
     /// PROCESS_TABLE → SCHEDULER, and its exit_group path re-takes the
     /// OpenFile/pty locks (non-reentrant) — signaling under them deadlocks.
     pub fn set_winsize(&mut self, ws: WinSize) -> i32 {
+        // Linux tty_set_winsize signals only on an actual change; sending
+        // SIGWINCH for an unchanged size makes a handler that re-issues
+        // TIOCSWINSZ (bash's winsize_change) recurse without bound.
+        if self.winsize.ws_row == ws.ws_row
+            && self.winsize.ws_col == ws.ws_col
+            && self.winsize.ws_xpixel == ws.ws_xpixel
+            && self.winsize.ws_ypixel == ws.ws_ypixel
+        {
+            return 0;
+        }
         self.winsize = ws;
         self.pgrp
     }

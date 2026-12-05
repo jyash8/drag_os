@@ -358,12 +358,12 @@ pub(super) fn sys_clone(
         let child_initial_rdx = if sys_no == 435 { arg3 } else { 0 };
         let child_initial_r8 = if sys_no == 435 { arg5 } else { 0 };
 
-    let user_rip = crate::smp::with_cpu_state(|state| state.user_rip);
-    let user_rflags = crate::smp::with_cpu_state(|state| state.user_rflags);
+    let user_rip = regs.user_rip;
+    let user_rflags = regs.user_rflags;
     let user_rsp = if new_user_rsp != 0 {
         new_user_rsp
     } else {
-        crate::smp::with_cpu_state(|state| state.user_stack)
+        regs.user_stack
     };
 
     let parent = crate::tasks::current_thread().expect("sys_clone: no current thread");
@@ -593,6 +593,7 @@ pub(super) fn sys_clone(
 }
 
 pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
+    crate::dprintln!("[fork] enter");
     let user_rip = crate::smp::with_cpu_state(|state| state.user_rip);
     let user_rflags = crate::smp::with_cpu_state(|state| state.user_rflags);
     let user_rsp = crate::smp::with_cpu_state(|state| state.user_stack);
@@ -674,6 +675,7 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
     }
 
     SCHEDULER.lock().push_back(new_thread);
+    crate::dprintln!("[fork] done pid={}", new_pid);
 
     new_pid
 }
@@ -871,15 +873,35 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     // syscall path never saw. Linux's rule applies here and only here: a
     // program's environment comes from its parent, so `envp` is passed through
     // unchanged and no variables are invented.
+    // The register closure below overwrites process.cr3 with the new table
+    // for the duration of the load, so capture the pre-exec CR3 here: the
+    // success path must destroy THIS table, and the failure path must
+    // restore it as process.cr3 (load_image only restores hardware CR3).
+    let pre_exec_cr3 = crate::tasks::current_thread()
+        .map(|t| t.process.lock().cr3)
+        .unwrap_or(shared::memory::address::PhysAddr(0));
     let (image, _file, _interp) = match crate::exec::load_image(
         &path,
         &args_ref,
         &envs_ref,
-        |_| {},
+        |new_pml4| {
+            // Record the new CR3 on the process *before* load_image switches
+            // to it (exec.rs register() contract). The previous no-op closure
+            // meant a timer preempt during the (long, for big binaries) load
+            // restored the OLD cr3 on resume, so the stack map_range in
+            // load_elf landed in the previous image's table and failed with
+            // AlreadyMapped — intermittent BadElf on large binaries.
+            if let Some(t) = crate::tasks::current_thread() {
+                t.process.lock().cr3 = new_pml4;
+            }
+        },
     ) {
         Ok(v) => v,
         Err((err, _)) => {
             // `load_image` restored the old CR3 itself.
+            if let Some(t) = crate::tasks::current_thread() {
+                t.process.lock().cr3 = pre_exec_cr3;
+            }
             crate::print!("[execve] load_image failed: {}\n", err.describe());
             return err.errno();
         }
@@ -964,7 +986,9 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     let mut cloexec_fds: Vec<Arc<SpinLock<crate::fs::vfs::OpenFile>>> = Vec::new();
     {
         let mut old_p = t.process.lock();
-        old_cr3_to_destroy = old_p.cr3;
+        // process.cr3 already holds new_pml4 (set by the register closure);
+        // the table to destroy is the pre-exec one captured before the load.
+        old_cr3_to_destroy = pre_exec_cr3;
         old_p.cr3 = new_pml4;
         old_p.heap_brk = VirtAddr(main_bin_end);
         old_p.mmap_base = VirtAddr(0x0000_7000_0000_0000);

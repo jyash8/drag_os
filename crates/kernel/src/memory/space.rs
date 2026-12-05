@@ -980,6 +980,19 @@ pub fn demand_paging_fault_ext(
     phys_offset: u64,
 ) -> bool {
     if !is_write {
+        let is_file_vma = match crate::tasks::fault_process() {
+            Some(p) => match p.try_lock() {
+                Some(guard) => matches!(
+                    guard.vmas.find(cr2).map(|v| &v.kind),
+                    Some(crate::memory::vma::VmaKind::File { .. })
+                ),
+                None => false,
+            },
+            None => false,
+        };
+        if is_file_vma {
+            return false;
+        }
         if let Some(zero_frame) = get_or_init_zero_frame(allocator) {
             let pml4_phys = read_cr3();
             if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {

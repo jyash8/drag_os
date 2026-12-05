@@ -703,11 +703,19 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         return 0;
     }
     // TIOCGPGRP = 0x540F, TIOCSPGRP = 0x5410
+    //
+    // The foreground pgid is stored globally, but the ioctl must return it in
+    // the caller's pid namespace — the same translation sys_getpgid applies.
+    // Returning the raw global pid here made tcgetpgrp() disagree with
+    // getpgrp() for every exec'd process (each gets a fresh root namespace
+    // where it registers as local pid 1), so bash's initialize_job_control
+    // looped 17 times on SIGTTIN and gave up with
+    // "no job control in background". TIOCSPGRP translates the other way.
     if cmd == 0x540F {
         if !validate_user_write_range(argp, core::mem::size_of::<i32>()) {
             return EFAULT;
         }
-        let pgid = if let Some(arc_vnode) = &arc_opt {
+        let global_fg: u64 = if let Some(arc_vnode) = &arc_opt {
             let of = arc_vnode.lock();
             match &of.vnode {
                 crate::fs::vfs::VNode::TtyDevice { vt } => {
@@ -715,24 +723,35 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                     drop(of);
                     let g = crate::tty::get_fg_pgid(vt);
                     if g > 0 {
-                        g
+                        g as u64
                     } else {
-                        with_current_process(|p| p.pid) as i32
+                        with_current_process(|p| p.pid)
                     }
                 }
                 crate::fs::vfs::VNode::PtyMaster(pty) | crate::fs::vfs::VNode::PtySlave(pty) => {
                     let p = pty.lock().pgrp;
                     drop(of);
-                    if p != 0 { p } else { with_current_process(|p| p.pid) as i32 }
+                    if p != 0 {
+                        p as u64
+                    } else {
+                        with_current_process(|p| p.pid)
+                    }
                 }
                 _ => {
                     drop(of);
-                    with_current_process(|p| p.pid) as i32
+                    with_current_process(|p| p.pid)
                 }
             }
         } else {
-            with_current_process(|p| p.pid) as i32
+            with_current_process(|p| p.pid)
         };
+        let pgid = with_current_process(|p| {
+            p.namespaces
+                .pidns
+                .to_local(global_fg)
+                .map(|l| l as i32)
+                .unwrap_or(global_fg as i32)
+        });
         unsafe {
             *(argp as *mut i32) = pgid;
         }
@@ -742,7 +761,21 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         if !validate_user_read_range(argp, core::mem::size_of::<i32>()) {
             return EFAULT;
         }
-        let new_pgid = unsafe { *(argp as *const i32) };
+        let new_pgid_local = unsafe { *(argp as *const i32) };
+        // Userspace passes a pgid in its own pid namespace; the tty stores
+        // global pgids (is_foreground compares against Process::pgid), so
+        // translate local -> global here, mirroring TIOCGPGRP above.
+        let new_pgid = with_current_process(|p| {
+            if new_pgid_local > 0 {
+                p.namespaces
+                    .pidns
+                    .to_global(new_pgid_local as u32)
+                    .map(|g| g as i32)
+                    .unwrap_or(new_pgid_local)
+            } else {
+                new_pgid_local
+            }
+        });
         if let Some(arc_vnode) = &arc_opt {
             let of = arc_vnode.lock();
             if let crate::fs::vfs::VNode::TtyDevice { vt } = &of.vnode {
@@ -820,10 +853,17 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
             if let crate::fs::vfs::VNode::TtyDevice { vt } = &of.vnode {
                 let vt = *vt;
                 drop(of);
+                let old_ws = crate::tty::winsize(vt);
+                let changed = old_ws.ws_row != ws.ws_row
+                    || old_ws.ws_col != ws.ws_col
+                    || old_ws.ws_xpixel != ws.ws_xpixel
+                    || old_ws.ws_ypixel != ws.ws_ypixel;
                 crate::tty::set_winsize(vt, ws);
-                let pgid = crate::tty::get_fg_pgid(vt);
-                if pgid > 0 {
-                    crate::arch::x86_64::syscalls::proc::sys_kill(pgid as i64, 28);
+                if changed {
+                    let pgid = crate::tty::get_fg_pgid(vt);
+                    if pgid > 0 {
+                        crate::arch::x86_64::syscalls::proc::sys_kill(pgid as i64, 28);
+                    }
                 }
                 return 0;
             }
@@ -867,6 +907,29 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                 crate::fs::vfs::VNode::UnixSocket(sock) => sock.lock().nonblock = nonblock,
                 crate::fs::vfs::VNode::InetSocket(inet) => inet.lock().nonblock = nonblock,
                 _ => {}
+            }
+        }
+        return 0;
+    }
+    // FIOASYNC = 0x5452: set/clear O_ASYNC, i.e. request SIGIO on readiness.
+    //
+    // This kernel does not deliver SIGIO, so the flag is recorded for
+    // F_GETFL/F_SETFL parity but has no notification effect. The call must
+    // still succeed: nginx sets it on the master<->worker channel socketpair
+    // and aborts `ngx_spawn_process` if it fails, so a listener never gets a
+    // worker. Static serving does not depend on the notification itself.
+    if cmd == 0x5452 {
+        if !validate_user_read_range(argp, core::mem::size_of::<i32>()) {
+            return EFAULT;
+        }
+        let on = unsafe { *(argp as *const i32) } != 0;
+        if let Some(arc_vnode) = &arc_opt {
+            let mut of = arc_vnode.lock();
+            const O_ASYNC: u64 = 0x2000;
+            if on {
+                of.flags |= O_ASYNC;
+            } else {
+                of.flags &= !O_ASYNC;
             }
         }
         return 0;

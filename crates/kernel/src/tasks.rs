@@ -596,6 +596,12 @@ pub struct Thread {
     /// its length, ss_flags SS_DISABLE means no alternate stack. Zero-initialised
     /// means the thread uses its normal stack for signal handlers.
     pub alt_stack: crate::arch::x86_64::abi::StackT,
+    /// User GPRs captured at the most recent syscall entry, in CpuContext
+    /// slot order [rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15].
+    /// Used by deliver_self_signal_sync to build a sigframe whose captured
+    /// context is the interrupted user state — without it, callee-saved
+    /// registers (rbp above all) were zeroed across handler return.
+    pub syscall_user_regs: [u64; 15],
 }
 
 impl Thread {
@@ -640,6 +646,7 @@ impl Thread {
             fpu: FpuBuf::init(),
             uc_fpu: FpuBuf::init(),
             alt_stack: crate::arch::x86_64::abi::StackT::default(),
+            syscall_user_regs: [0; 15],
         }
     }
 
@@ -1689,9 +1696,14 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
         return;
     }
     // Build a 20-u64 CpuContext + iretq frame on the heap-allocated scratch
-    // (or kernel stack) — 160 bytes.
+    // (or kernel stack) — 160 bytes. GPR slots come from the entry snapshot
+    // (slot order [rax,rbx,rcx,rdx,rsi,rdi,rbp,r8..r15]); the previous code
+    // zeroed them all and put ret_val in slot 14 (r15), so rt_sigreturn
+    // restored rbp/rbx/r12-r15 as 0 and the interrupted function faulted at
+    // its `leave`.
     let mut frame = [0u64; 20];
-    frame[14] = ret_val; // rax
+    frame[0..15].copy_from_slice(&t.syscall_user_regs);
+    frame[0] = ret_val; // rax — the syscall return value at the interruption point
     frame[15] = user_rip;
     frame[16] = crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64;
     frame[17] = user_rflags;

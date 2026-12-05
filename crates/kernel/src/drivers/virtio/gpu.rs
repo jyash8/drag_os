@@ -2025,6 +2025,7 @@ impl VirtioGpuDriver {
     /// Transfers data from guest backing memory to a 3D host resource.
     pub fn transfer_to_host_3d(
         &mut self,
+        ctx_id: u32,
         resource_id: u32,
         box_: VirtioGpuBox,
         offset: u64,
@@ -2035,6 +2036,7 @@ impl VirtioGpuDriver {
         self.ensure_bufs(core::mem::size_of::<VirtioGpuTransferHost3d>(), 64);
         let mut cmd = VirtioGpuTransferHost3d::default();
         cmd.hdr.hdr_type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D;
+        cmd.hdr.ctx_id = ctx_id;
         cmd.resource_id = resource_id;
         cmd.box_ = box_;
         cmd.offset = offset;

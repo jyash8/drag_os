@@ -231,6 +231,15 @@ use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
 pub struct InetInner {
     pub handle: SocketHandle,
+    /// Additional listening sockets on the same port (listeners only).
+    ///
+    /// smoltcp dispatches an incoming SYN to the first socket that accepts it,
+    /// and a listener with a completed handshake (`SynReceived`) has a 4-tuple
+    /// and therefore does not accept other SYNs. So while an accepted
+    /// connection waits for `accept4`, the *primary* listen socket can no
+    /// longer queue new connections unless other sockets are listening on the
+    /// same port. This pool is that set of spare listeners.
+    pub spares: Vec<SocketHandle>,
     pub nonblock: bool,
     pub bound_port: Option<u16>,
     pub is_listener: bool,
@@ -256,12 +265,18 @@ impl Drop for InetInner {
             if let Some(set) = guard.as_mut() {
                 let sock = set.get_mut::<TcpSocket>(self.handle);
                 sock.close();
+                for spare in &self.spares {
+                    set.get_mut::<TcpSocket>(*spare).close();
+                }
             }
         }
         crate::net::poll();
         if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
             if let Some(set) = guard.as_mut() {
                 let _ = set.remove(self.handle);
+                for spare in &self.spares {
+                    let _ = set.remove(*spare);
+                }
             }
         }
         crate::tasks::wake_pipe_waiters();
@@ -542,27 +557,47 @@ pub fn udp_write(udp: &Arc<SpinLock<UdpInner>>, buf: &[u8], nonblock_flag: bool)
 
 
 pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
-    // Use try_lock to avoid deadlock in poll context (fsio.rs holds process lock then calls readiness).
-    let (handle, is_listener) = {
-        // try to copy fields without blocking if inet lock contended
-        if let Some(g) = inet.try_lock() {
-            (g.handle, g.is_listener)
-        } else {
-            return 0;
+    // Use try_lock to avoid deadlock in poll context (fsio.rs holds process
+    // lock then calls readiness). Lock order is SOCKETS -> InetInner, so the
+    // listener pool is copied out first (fixed array, no allocation) and the
+    // inner lock released before SOCKETS is taken.
+    let (mut pool, pool_len, is_listener) = {
+        match inet.try_lock() {
+            Some(g) => {
+                // 1 primary + up to 16 spares, matching sys_listen.
+                let mut pool = [g.handle; 17];
+                let mut n = 1;
+                for &h in g.spares.iter() {
+                    if n == pool.len() {
+                        break;
+                    }
+                    pool[n] = h;
+                    n += 1;
+                }
+                (pool, n, g.is_listener)
+            }
+            None => return 0,
         }
     };
     let Some(mut guard) = crate::net::SOCKETS.try_lock() else { return 0; };
     let Some(set) = guard.as_mut() else { return 0; };
-    let sock = set.get_mut::<TcpSocket>(handle);
     if is_listener {
         let mut rev = 0;
-        let readable = sock.state() == smoltcp::socket::tcp::State::Established
-            || (sock.is_active()
-                && sock.state() != smoltcp::socket::tcp::State::Listen
-                && sock.state() != smoltcp::socket::tcp::State::SynReceived);
-        if readable { rev |= EPOLLIN; }
+        for &handle in pool.iter().take(pool_len) {
+            let sock = set.get_mut::<TcpSocket>(handle);
+            let readable = sock.state() == smoltcp::socket::tcp::State::Established
+                || (sock.is_active()
+                    && sock.state() != smoltcp::socket::tcp::State::Listen
+                    && sock.state() != smoltcp::socket::tcp::State::SynReceived);
+            if readable {
+                rev |= EPOLLIN;
+                break;
+            }
+        }
         return rev;
     }
+    let handle = pool[0];
+    let sock = set.get_mut::<TcpSocket>(handle);
     let state = sock.state();
     let mut rev = 0;
     let readable = sock.can_recv() || !sock.is_open();
@@ -710,6 +745,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
         };
         let inner = InetInner {
             handle,
+            spares: Vec::new(),
             nonblock: sock_type & SOCK_NONBLOCK != 0,
             bound_port: None,
             is_listener: false,
@@ -947,30 +983,67 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
 /// 50
 pub fn sys_listen(fd: u64, backlog: i32) -> u64 {
     if let Some(inet) = get_inet(fd as i32) {
-        let mut inner = inet.lock();
-        let port = inner.bound_port.unwrap_or_else(|| {
-            let p = NEXT_EPHEMERAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            inner.bound_port = Some(p);
-            p
-        });
-        let handle = inner.handle;
-        let reuse_addr = inner.reuse_addr;
-        let mut sockets_guard = match crate::net::SOCKETS.lock() {
-            guard if guard.is_some() => guard,
-            _ => return super::ENOMEM,
+        // Lock order: SOCKETS before InetInner. Copy what is needed out of the
+        // inner first, then drop it, then take SOCKETS (the old code held the
+        // two in the opposite order from accept4, which is a cross-core
+        // deadlock).
+        let (is_listener, port_opt, reuse_addr, handle) = {
+            let inner = inet.lock();
+            (inner.is_listener, inner.bound_port, inner.reuse_addr, inner.handle)
         };
-        let sockets = sockets_guard.as_mut().unwrap();
-        let sock = sockets.get_mut::<TcpSocket>(handle);
-        if let Err(_) = sock.listen(port) {
-            // SO_REUSEADDR/SO_REUSEPORT: allow binding a port that a previous
-            // (possibly still-lingering) socket holds — the server-restart
-            // case. Without reuse_addr we report EADDRINUSE as before.
-            if !reuse_addr {
-                return super::EADDRINUSE;
+        // nginx calls listen(2) twice on the same fd; the second call must
+        // succeed and just update the backlog.
+        if is_listener {
+            inet.lock().backlog = backlog.clamp(1, 128) as usize;
+            return 0;
+        }
+        let port = match port_opt {
+            Some(p) => p,
+            None => {
+                let p = NEXT_EPHEMERAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let p = if p == 0 { 49152 } else { p };
+                inet.lock().bound_port = Some(p);
+                p
+            }
+        };
+
+        // One socket per queued connection is what lets smoltcp keep
+        // accepting while earlier connections wait for accept4. 16 spares is
+        // ~512 KiB of rx/tx buffers at the current 16 KiB per direction.
+        let pool_size = (backlog.clamp(1, 128) as usize).clamp(1, 16);
+        let mut spares: Vec<SocketHandle> = Vec::new();
+        {
+            let mut sockets_guard = match crate::net::SOCKETS.lock() {
+                guard if guard.is_some() => guard,
+                _ => return super::ENOMEM,
+            };
+            let sockets = sockets_guard.as_mut().unwrap();
+            let sock = sockets.get_mut::<TcpSocket>(handle);
+            if sock.listen(port).is_err() {
+                // SO_REUSEADDR/SO_REUSEPORT: allow binding a port that a
+                // previous (possibly still-lingering) socket holds — the
+                // server-restart case. Without reuse_addr we report EADDRINUSE.
+                if !reuse_addr {
+                    return super::EADDRINUSE;
+                }
+            }
+            for _ in 1..pool_size {
+                let rx = SocketBuffer::new(alloc::vec![0u8; 16384]);
+                let tx = SocketBuffer::new(alloc::vec![0u8; 16384]);
+                let mut spare = TcpSocket::new(rx, tx);
+                spare.set_nagle_enabled(false);
+                if spare.listen(port).is_err() {
+                    break;
+                }
+                spares.push(sockets.add(spare));
             }
         }
-        inner.is_listener = true;
-        inner.backlog = backlog.clamp(1, 128) as usize;
+        {
+            let mut inner = inet.lock();
+            inner.is_listener = true;
+            inner.backlog = backlog.clamp(1, 128) as usize;
+            inner.spares = spares;
+        }
         return 0;
     }
     if get_udp(fd as i32).is_some() {
@@ -1185,22 +1258,49 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
         let port = inet.lock().bound_port.unwrap_or(0);
         loop {
             crate::net::poll();
-            let mut accept_res: Option<(SocketHandle, Option<IpEndpoint>)> = None;
+
+            // Snapshot the listener pool. 1 + 16 is the maximum `sys_listen`
+            // can create; a fixed array keeps the readiness/accept path free of
+            // heap allocation.
+            let mut pool = [inet.lock().handle; 17];
+            let pool_len = {
+                let inner = inet.lock();
+                pool[0] = inner.handle;
+                let mut n = 1;
+                for &h in inner.spares.iter() {
+                    if n == pool.len() {
+                        break;
+                    }
+                    pool[n] = h;
+                    n += 1;
+                }
+                n
+            };
+
+            let mut accept_res: Option<(SocketHandle, Option<IpEndpoint>, SocketHandle)> = None;
             {
                 let mut sockets_guard = match crate::net::SOCKETS.lock() {
                     guard if guard.is_some() => guard,
                     _ => return super::ENOMEM,
                 };
                 let sockets = sockets_guard.as_mut().unwrap();
-                let current_handle = inet.lock().handle;
-                let sock = sockets.get_mut::<TcpSocket>(current_handle);
-                let is_connected = sock.state() == smoltcp::socket::tcp::State::Established
-                    || (sock.is_active()
-                        && sock.state() != smoltcp::socket::tcp::State::Listen
-                        && sock.state() != smoltcp::socket::tcp::State::SynReceived);
-                if is_connected {
+
+                // The pool is what makes this work: a socket that has finished
+                // its handshake has a 4-tuple and no longer accepts other SYNs,
+                // so smoltcp queues new connections on the next listening cue.
+                for &handle in pool.iter().take(pool_len) {
+                    let sock = sockets.get_mut::<TcpSocket>(handle);
+                    let is_connected = sock.state() == smoltcp::socket::tcp::State::Established
+                        || (sock.is_active()
+                            && sock.state() != smoltcp::socket::tcp::State::Listen
+                            && sock.state() != smoltcp::socket::tcp::State::SynReceived);
+                    if !is_connected {
+                        continue;
+                    }
                     let remote = sock.remote_endpoint();
-                    // Allocate a replacement TcpSocket to keep listening on this port
+
+                    // Refill the freed slot with a fresh listener so the pool
+                    // never shrinks below the size sys_listen created.
                     let rx = SocketBuffer::new(alloc::vec![0u8; 16384]);
                     let tx = SocketBuffer::new(alloc::vec![0u8; 16384]);
                     let mut new_listener = TcpSocket::new(rx, tx);
@@ -1208,13 +1308,25 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     let _ = new_listener.listen(port);
                     let new_handle = sockets.add(new_listener);
 
-                    // Update the listener's active handle
-                    inet.lock().handle = new_handle;
-                    accept_res = Some((current_handle, remote));
+                    // Publish the swap while SOCKETS is still held, so a
+                    // concurrent accept cannot pick the same established
+                    // socket twice. Lock order is SOCKETS -> InetInner.
+                    {
+                        let mut inner = inet.lock();
+                        if inner.handle == handle {
+                            inner.handle = new_handle;
+                        } else if let Some(slot) =
+                            inner.spares.iter_mut().find(|h| **h == handle)
+                        {
+                            *slot = new_handle;
+                        }
+                    }
+                    accept_res = Some((handle, remote, new_handle));
+                    break;
                 }
             }
 
-            if let Some((client_handle, remote_opt)) = accept_res {
+            if let Some((client_handle, remote_opt, _replacement)) = accept_res {
                 // If caller requested peer address, write sockaddr_in
                 if addr != 0 && addr_len_ptr != 0 {
                     if crate::memory::space::validate_user_write_range(addr, 16)
@@ -1247,6 +1359,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
 
                 let client_inner = InetInner {
                     handle: client_handle,
+                    spares: Vec::new(),
                     nonblock: flags & SOCK_NONBLOCK != 0,
                     bound_port: Some(port),
                     is_listener: false,
@@ -1712,6 +1825,13 @@ pub fn sock_read(
                     let n_log = n;
                     drop(q);
                     drop(s);
+                    // A writer that found the ring full parked on PipeWait.
+                    // Draining is what makes room, so this is its wake-up; a
+                    // blocking write larger than the ring (sendfile) never
+                    // completes without it.
+                    if !peek {
+                        crate::tasks::wake_pipe_waiters();
+                    }
                     if do_log {
                         crate::dprintln!("[dbus-read] n={} preview={:?}", n_log, &buf[..n_log.min(32)]);
                     }

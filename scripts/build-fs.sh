@@ -909,8 +909,8 @@ EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-epiphany.toml
 [daemon]
 name = "epiphany"
-path = "/usr/bin/epiphany"
-args = ["--new-window", "file:///root/test.html"]
+path = "/bin/sh"
+args = ["-c", "exec /usr/bin/epiphany --new-window file:///root/test.html >/dev/ttyS0 2>&1"]
 uid = 1000
 gid = 1000
 need = ["mywima"]
@@ -929,6 +929,7 @@ USER = "user"
 XDG_CONFIG_HOME = "/home/user/.config"
 XDG_CACHE_HOME = "/home/user/.cache"
 XDG_DATA_HOME = "/home/user/.local/share"
+XDG_DATA_DIRS = "/usr/share"
 LD_LIBRARY_PATH = "/usr/lib/epiphany:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
@@ -1362,6 +1363,55 @@ if [ -f "$ROOT/initrd/getcpu_probe.c" ] && command -v gcc >/dev/null 2>&1; then
   fi
 fi
 
+# nginx 1.26.3 (built on the host with --without-http_rewrite_module
+# --without-pcre --without-http_gzip_module; see handoff.md §1.6).
+#
+# The access log goes to /dev/ttyS0 so the test harness can assert on the
+# status/byte-count markers; daemon off keeps the master in the foreground of
+# the serial-attached shell.
+if [ -f "$ROOT/initrd/nginx" ]; then
+  stage_bin_with_libs "$ROOT/initrd/nginx"
+  mkdir -p "$STAGING/etc/nginx/logs" "$STAGING/usr/share/nginx/html"
+  # Temp paths live under the nginx root, not /tmp: /tmp is a runtime tmpfs and
+  # nginx creates only the leaf directory, so a missing parent fails at startup.
+  mkdir -p "$STAGING/usr/share/nginx/tmp/client_body" \
+           "$STAGING/usr/share/nginx/tmp/proxy" \
+           "$STAGING/usr/share/nginx/tmp/fastcgi" \
+           "$STAGING/usr/share/nginx/tmp/uwsgi" \
+           "$STAGING/usr/share/nginx/tmp/scgi"
+  : > "$STAGING/etc/nginx/logs/error.log"
+  cat > "$STAGING/etc/nginx/nginx.conf" <<'NGINX_CONF'
+daemon off;
+master_process on;
+user root;
+worker_processes 1;
+error_log /dev/ttyS0 notice;
+pid /tmp/nginx.pid;
+events { worker_connections 64; }
+http {
+    sendfile on;
+    log_format marker '$status $body_bytes_sent $request';
+    access_log /dev/ttyS0 marker;
+    client_body_temp_path /usr/share/nginx/tmp/client_body;
+    proxy_temp_path       /usr/share/nginx/tmp/proxy;
+    fastcgi_temp_path     /usr/share/nginx/tmp/fastcgi;
+    uwsgi_temp_path       /usr/share/nginx/tmp/uwsgi;
+    scgi_temp_path        /usr/share/nginx/tmp/scgi;
+    server {
+        listen 80;
+        root /usr/share/nginx/html;
+    }
+}
+NGINX_CONF
+  printf 'HELLO_FROM_NGINX\n' > "$STAGING/usr/share/nginx/html/index.html"
+  n=1
+  while [ "$n" -le 8 ]; do
+    printf 'NGINX_C%s\n' "$n" > "$STAGING/usr/share/nginx/html/c$n.txt"
+    n=$((n + 1))
+  done
+  echo "[build-fs] nginx staged with config and static files"
+fi
+
 # POSIX per-process timer probe (syscalls 222-226).
 if [ -f "$ROOT/initrd/timer_probe.c" ] && command -v gcc >/dev/null 2>&1; then
   if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/timer_probe" "$ROOT/initrd/timer_probe.c" 2>/dev/null; then
@@ -1376,7 +1426,7 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe; do
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
       chmod +x "$ROOT/initrd/$probe"
@@ -1691,14 +1741,39 @@ if [ -d /tmp/opencode/ephy_extract ]; then
     chmod +x "$STAGING"/epiphany
     if [ -d /tmp/opencode/ephy_extract/usr/lib/epiphany ]; then
         mkdir -p "$STAGING"/usr/lib/epiphany
-        cp -p /tmp/opencode/ephy_extract/usr/lib/epiphany/*.so* "$STAGING"/usr/lib/epiphany/ 2>/dev/null || true
+        cp -a /tmp/opencode/ephy_extract/usr/lib/epiphany/. "$STAGING"/usr/lib/epiphany/ 2>/dev/null || true
         chmod +x "$STAGING"/usr/lib/epiphany/*.so* 2>/dev/null || true
+        chmod +x "$STAGING"/usr/lib/epiphany/ephy-profile-migrator 2>/dev/null || true
     fi
     if [ -d /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0 ]; then
         mkdir -p "$STAGING"/usr/lib/webkitgtk-6.0
         cp -a /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0/* "$STAGING"/usr/lib/webkitgtk-6.0/ 2>/dev/null || true
     fi
     cp -a /tmp/opencode/ephy_extract/usr/lib/lib* "$STAGING"/usr/lib/ 2>/dev/null || true
+    # Data files Epiphany/WebKit need at runtime (desktop entry, GSettings
+    # schema, icon, default bookmarks). Without the schema, GLib logs
+    # criticals and profile setup fails before any window appears.
+    if [ -d /tmp/opencode/ephy_extract/usr/share/epiphany ]; then
+        mkdir -p "$STAGING"/usr/share/epiphany
+        cp -a /tmp/opencode/ephy_extract/usr/share/epiphany/. "$STAGING"/usr/share/epiphany/ 2>/dev/null || true
+    fi
+    if [ -f /tmp/opencode/ephy_extract/usr/share/applications/org.gnome.Epiphany.desktop ]; then
+        mkdir -p "$STAGING"/usr/share/applications
+        cp -p /tmp/opencode/ephy_extract/usr/share/applications/org.gnome.Epiphany.desktop "$STAGING"/usr/share/applications/
+    fi
+    if [ -d /tmp/opencode/ephy_extract/usr/share/glib-2.0/schemas ]; then
+        mkdir -p "$STAGING"/usr/share/glib-2.0/schemas
+        cp -a /tmp/opencode/ephy_extract/usr/share/glib-2.0/schemas/. "$STAGING"/usr/share/glib-2.0/schemas/ 2>/dev/null || true
+        if command -v glib-compile-schemas >/dev/null 2>&1; then
+            glib-compile-schemas "$STAGING"/usr/share/glib-2.0/schemas 2>/dev/null || true
+        fi
+    fi
+    if [ -f /tmp/opencode/ephy_extract/usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg ]; then
+        mkdir -p "$STAGING"/usr/share/icons/hicolor/scalable/apps
+        cp -p /tmp/opencode/ephy_extract/usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg "$STAGING"/usr/share/icons/hicolor/scalable/apps/
+    fi
+else
+    echo "[build-fs] WARNING: /tmp/opencode/ephy_extract missing — epiphany will NOT be staged (35-epiphany unit will fail at exec)" >&2
 fi
 
 # Root compatibility symlinks/copies
@@ -1883,7 +1958,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli; do
+for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphany sdl_vulkan_test pure_vulkan_test dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli; do
       if [ -f "$STAGING/usr/bin/$bin" ]; then
         echo "rm /usr/bin/$bin"
         echo "write $STAGING/usr/bin/$bin /usr/bin/$bin"
@@ -1993,7 +2068,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")
@@ -2008,7 +2083,29 @@ _manifest_sig_new() {
       fi
     }
   done
-  debugfs -w -R "mkdir /usr/share" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  # nginx config, static root and temp paths (handoff.md §1.6). The disk image
+  # is patched per file, not rebuilt from $STAGING, so each one is copied here.
+  for d in /etc/nginx /etc/nginx/logs /usr/share/nginx /usr/share/nginx/html \
+           /usr/share/nginx/tmp /usr/share/nginx/tmp/client_body \
+           /usr/share/nginx/tmp/proxy /usr/share/nginx/tmp/fastcgi \
+           /usr/share/nginx/tmp/uwsgi /usr/share/nginx/tmp/scgi; do
+    debugfs -w -R "mkdir $d" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  done
+  if [ -f "$STAGING/etc/nginx/nginx.conf" ]; then
+    debugfs -w -R "rm /etc/nginx/nginx.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/etc/nginx/nginx.conf /etc/nginx/nginx.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
+  : > "$STAGING/etc/nginx/logs/error.log"
+  debugfs -w -R "rm /etc/nginx/logs/error.log" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "write $STAGING/etc/nginx/logs/error.log /etc/nginx/logs/error.log" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -d "$STAGING/usr/share/nginx/html" ]; then
+    for f in "$STAGING/usr/share/nginx/html"/*; do
+      [ -f "$f" ] || continue
+      _b=$(basename "$f")
+      debugfs -w -R "rm /usr/share/nginx/html/$_b" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $f /usr/share/nginx/html/$_b" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    done
+  fi
   debugfs -w -R "mkdir /usr/share/libinput" "$ROOT/disk.img" >/dev/null 2>&1 || true
   if [ -d "$STAGING/usr/share/libinput" ]; then
     for f in $(ls "$STAGING/usr/share/libinput"); do
@@ -2050,6 +2147,33 @@ _manifest_sig_new() {
       debugfs -w -R "write $STAGING/usr/share/glvnd/egl_vendor.d/$f /usr/share/glvnd/egl_vendor.d/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
     done
   fi
+  # Epiphany/WebKit libraries and data (binary itself is synced by the BATCH
+  # bin list above; these are the private lib dirs and /usr/share payloads).
+  for epidir in usr/lib/epiphany usr/lib/webkitgtk-6.0 usr/share/epiphany; do
+    if [ -d "$STAGING/$epidir" ]; then
+      find "$STAGING/$epidir" -type d | while read d; do
+        rel="${d#$STAGING/}"
+        debugfs -w -R "mkdir $rel" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      done
+      find "$STAGING/$epidir" -type f | while read f; do
+        rel="${f#$STAGING/}"
+        debugfs -w -R "rm $rel" "$ROOT/disk.img" >/dev/null 2>&1 || true
+        debugfs -w -R "write $f $rel" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      done
+    fi
+  done
+  for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
+                 usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.epiphany.enums.xml \
+                 usr/share/glib-2.0/schemas/gschemas.compiled \
+                 usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
+    if [ -f "$STAGING/$epifile" ]; then
+      epidir=$(dirname "$epifile")
+      debugfs -w -R "mkdir $epidir" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "rm $epifile" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $STAGING/$epifile $epifile" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    fi
+  done
   # Sync XKB keymap config (xkeyboard-config-2) - required by libxkbcommon
   if [ -d "$STAGING/usr/share/xkeyboard-config-2" ]; then
     debugfs -w -R "mkdir /usr/share/xkeyboard-config-2" "$ROOT/disk.img" >/dev/null 2>&1 || true
@@ -2427,7 +2551,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli; do
+for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphany sdl_vulkan_test pure_vulkan_test dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli; do
       if [ -f "$STAGING/usr/bin/$bin" ]; then
         echo "rm /usr/bin/$bin"
         echo "write $STAGING/usr/bin/$bin /usr/bin/$bin"
@@ -2522,7 +2646,29 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
       fi
     }
   done
-  debugfs -w -R "mkdir /usr/share" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  # nginx config, static root and temp paths (handoff.md §1.6). The disk image
+  # is patched per file, not rebuilt from $STAGING, so each one is copied here.
+  for d in /etc/nginx /etc/nginx/logs /usr/share/nginx /usr/share/nginx/html \
+           /usr/share/nginx/tmp /usr/share/nginx/tmp/client_body \
+           /usr/share/nginx/tmp/proxy /usr/share/nginx/tmp/fastcgi \
+           /usr/share/nginx/tmp/uwsgi /usr/share/nginx/tmp/scgi; do
+    debugfs -w -R "mkdir $d" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  done
+  if [ -f "$STAGING/etc/nginx/nginx.conf" ]; then
+    debugfs -w -R "rm /etc/nginx/nginx.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/etc/nginx/nginx.conf /etc/nginx/nginx.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
+  : > "$STAGING/etc/nginx/logs/error.log"
+  debugfs -w -R "rm /etc/nginx/logs/error.log" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "write $STAGING/etc/nginx/logs/error.log /etc/nginx/logs/error.log" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -d "$STAGING/usr/share/nginx/html" ]; then
+    for f in "$STAGING/usr/share/nginx/html"/*; do
+      [ -f "$f" ] || continue
+      _b=$(basename "$f")
+      debugfs -w -R "rm /usr/share/nginx/html/$_b" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $f /usr/share/nginx/html/$_b" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    done
+  fi
   debugfs -w -R "mkdir /usr/share/libinput" "$ROOT/disk.img" >/dev/null 2>&1 || true
   if [ -d "$STAGING/usr/share/libinput" ]; then
     for f in $(ls "$STAGING/usr/share/libinput"); do
@@ -2564,6 +2710,33 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
       debugfs -w -R "write $STAGING/usr/share/glvnd/egl_vendor.d/$f /usr/share/glvnd/egl_vendor.d/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
     done
   fi
+  # Epiphany/WebKit libraries and data (binary itself is synced by the BATCH
+  # bin list above; these are the private lib dirs and /usr/share payloads).
+  for epidir in usr/lib/epiphany usr/lib/webkitgtk-6.0 usr/share/epiphany; do
+    if [ -d "$STAGING/$epidir" ]; then
+      find "$STAGING/$epidir" -type d | while read d; do
+        rel="${d#$STAGING/}"
+        debugfs -w -R "mkdir $rel" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      done
+      find "$STAGING/$epidir" -type f | while read f; do
+        rel="${f#$STAGING/}"
+        debugfs -w -R "rm $rel" "$ROOT/disk.img" >/dev/null 2>&1 || true
+        debugfs -w -R "write $f $rel" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      done
+    fi
+  done
+  for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
+                 usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
+                 usr/share/glib-2.0/schemas/org.gnome.epiphany.enums.xml \
+                 usr/share/glib-2.0/schemas/gschemas.compiled \
+                 usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
+    if [ -f "$STAGING/$epifile" ]; then
+      epidir=$(dirname "$epifile")
+      debugfs -w -R "mkdir $epidir" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "rm $epifile" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $STAGING/$epifile $epifile" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    fi
+  done
   # Sync XKB keymap config (xkeyboard-config-2) - required by libxkbcommon
   if [ -d "$STAGING/usr/share/xkeyboard-config-2" ]; then
     debugfs -w -R "mkdir /usr/share/xkeyboard-config-2" "$ROOT/disk.img" >/dev/null 2>&1 || true

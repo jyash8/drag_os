@@ -117,7 +117,12 @@ impl KmsBackend for VirtioGpuBackend {
 
         // The host's verdict on the scanout is what decides whether this flip
         // is real; the transfer/flush afterwards only matter if it is.
-        let mut ok = true;
+        //
+        // An unknown physical address is not a dumb buffer: fail rather than
+        // inventing resource 1 (the old fallback transferred into rid 1 with
+        // the caller's rect, which the host rejected with "IOV data size
+        // exceeds resource capacity" whenever the rect exceeded rid 1).
+        let mut ok = false;
         if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             let rect = crate::drivers::virtio::gpu::VirtioGpuRect { x: 0, y: 0, width, height };
             if let Some(rid) = rid_opt {
@@ -125,27 +130,16 @@ impl KmsBackend for VirtioGpuBackend {
                 if ok {
                     ok = g.transfer_to_host_2d(rid, rect, 0) && g.flush_resource(rid, rect);
                 }
-            } else {
-                ok = g.transfer_to_host_2d(1, rect, 0) && g.flush_resource(1, rect);
             }
         }
-        if let Some(fb) = unsafe { crate::graphics::FRAMEBUFFER_INFO } {
-            let blit_w = width.min(fb.width as u32) as usize;
-            let blit_h = height.min(fb.height as u32) as usize;
-            let dst_pitch = (fb.stride * 4) as usize;
-            let src_pitch = pitch as usize;
-            let src = (HHDM_BASE.0 + fb_phys) as *const u8;
-            let dst = (HHDM_BASE.0 + fb.address.0) as *mut u8;
-            for row in 0..blit_h {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.add(row * src_pitch),
-                        dst.add(row * dst_pitch),
-                        blit_w * 4,
-                    );
-                }
-            }
-        }
+        // No GOP shadow blit here. Linux's virtio-gpu driver never copies
+        // scanout pixels through the CPU direct map: the host scans the
+        // virtio resource directly (SET_SCANOUT + FLUSH in
+        // virtio_gpu_primary_plane_update). The old blit read
+        // `HHDM_BASE + fb_phys` as guest RAM, which faults when fb_phys is
+        // the firmware GOP address (not usable RAM) and writes into GOP
+        // memory the host is not scanning. GOP-only presentation lives in
+        // GopBridge and in handle_set_crtc's !virtio_done branch.
         ok
     }
 

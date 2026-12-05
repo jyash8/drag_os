@@ -4,7 +4,7 @@
 #include <sys/mman.h>
 #include <stdint.h>
 
-#define SYS_GET_FB_INFO 333
+#define SYS_GET_FB_INFO 501
 #define MAP_DEVICE 0x40
 
 struct FbInfoSys {

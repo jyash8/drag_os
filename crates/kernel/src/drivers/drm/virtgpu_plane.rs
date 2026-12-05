@@ -317,6 +317,22 @@ pub fn primary_plane_update(
         return false;
     };
 
+    // Linux uploads dumb-buffer contents *before* programming scanout
+    // (virtio_gpu_update_dumb_bo, then the conditional cmd_set_scanout, then
+    // resource_flush). Uploading after set_scanout briefly scans out the
+    // stale host copy; the trailing flush hides it only if it lands before
+    // the next vsync, which is not guaranteed.
+    if !bo.is_3d && !bo.is_blob && bo.res_id != 0 {
+        let transfer_rect = VirtioGpuRect {
+            x: damage.x1 as u32,
+            y: damage.y1 as u32,
+            width: damage.width(),
+            height: damage.height(),
+        };
+        let off = (damage.x1 as u64) * 4 + (damage.y1 as u64) * (bo.pitch as u64);
+        vgdev.transfer_to_host_2d(bo.res_id, transfer_rect, off);
+    }
+
     // (C) set_scanout gate.
     let scanout_changed = new_state.fb != old_state.fb
         || new_state.src_w != old_state.src_w
@@ -371,18 +387,6 @@ pub fn primary_plane_update(
                 return false;
             }
         }
-    }
-
-    // 2D dumb buffer: transfer guest backing memory to host before flushing.
-    if !bo.is_3d && !bo.is_blob && bo.res_id != 0 {
-        let transfer_rect = VirtioGpuRect {
-            x: damage.x1 as u32,
-            y: damage.y1 as u32,
-            width: damage.width(),
-            height: damage.height(),
-        };
-        let off = (damage.x1 as u64) * 4 + (damage.y1 as u64) * (bo.pitch as u64);
-        vgdev.transfer_to_host_2d(bo.res_id, transfer_rect, off);
     }
 
     // virtio_gpu_resource_flush(plane, rect.x1, rect.y1,

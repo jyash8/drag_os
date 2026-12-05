@@ -1603,8 +1603,12 @@ fn handle_set_plane(argp: u64) -> u64 {
             let width = (if p.crtc_w > 0 { p.crtc_w } else { fb_w }).min(mode_w);
             let height = (if p.crtc_h > 0 { p.crtc_h } else { fb_h }).min(mode_h);
             let pitch = if db.pitch > 0 { db.pitch } else { width * 4 };
-            if let Some(backend) = kms::KMS_BACKEND.lock().as_ref() {
-                backend.set_scanout(db.phys.as_u64(), width, height, pitch);
+            // primary_plane_update above already presented this buffer via
+            // the virtio queue (Linux sends no second presentation). Only a
+            // rid-less dumb buffer still needs the GOP fallback blit, exactly
+            // as in handle_set_crtc's !virtio_done branch.
+            if db.virtio_rid.is_none() {
+                blit_dumb_to_gop(db.phys, width, height, pitch);
             }
         }
     }
@@ -2034,8 +2038,10 @@ fn handle_atomic_commit(argp: u64) -> u64 {
                 let width = (if c.new_state.crtc_w > 0 { c.new_state.crtc_w } else { c.fb_w }).min(mode_w);
                 let height = (if c.new_state.crtc_h > 0 { c.new_state.crtc_h } else { c.fb_h }).min(mode_h);
                 let pitch = if db.pitch > 0 { db.pitch } else { width * 4 };
-                if let Some(backend) = kms::KMS_BACKEND.lock().as_ref() {
-                    backend.set_scanout(db.phys.as_u64(), width, height, pitch);
+                // primary_plane_update above already presented this buffer;
+                // only the rid-less GOP fallback remains (see handle_set_plane).
+                if db.virtio_rid.is_none() {
+                    blit_dumb_to_gop(db.phys, width, height, pitch);
                 }
             }
         }
@@ -3624,36 +3630,33 @@ pub(crate) fn handle_set_master(_argp: u64) -> u64 {
 
 pub(crate) fn handle_drop_master(_argp: u64) -> u64 {
     let pid = crate::tasks::get_current_pid();
-    // Release GLOBAL_DRM before touching the KMS backend: `set_scanout`
-    // re-acquires it to resolve the framebuffer, and SpinLock is
-    // non-reentrant, so holding both would be a same-CPU reentry panic. It
-    // would also invert the AGENTS.md order (device lock outside backend).
-    let restore_scanout = {
-        let mut dev = GLOBAL_DRM.lock();
-        match dev.as_mut() {
-            Some(device) if device.master_pid == Some(pid) => {
-                device.master_pid = None;
-                // The DRM master going away is the other way a graphical client
-                // hands the console back, so drop the binding it took at
-                // VT_ACTIVATE. Without this, a compositor that exits leaves
-                // GRAPHICAL_VT set and the next Ctrl+Alt+F<n> "reclaims" a
-                // console nobody holds. release_graphical takes only atomics,
-                // so calling it under GLOBAL_DRM adds no lock edge.
-                let active = crate::graphics::vt::active_vt_number();
-                crate::graphics::vt::release_graphical(active);
-                crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
-                crate::arch::x86_64::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
-                crate::graphics::terminal::WRITER.lock().clear();
-                // SAFETY: set once at boot, read-only afterwards.
-                unsafe { crate::graphics::FRAMEBUFFER_INFO }.map(|fb| fb.address.0)
-            }
-            _ => None,
+    // Linux's drm_dropmaster_ioctl (drm_auth.c) only clears the master (via
+    // the optional driver ->master_drop hook, which virtio-gpu does not set);
+    // it does not restore a firmware/GOP scanout. The previous code called
+    // backend.page_flip(GOP phys) here, which on the virtio backend read the
+    // GOP address through HHDM as if it were a dumb buffer: rid lookup missed,
+    // resource 1 was transferred with the backend's 1536x864 rect (host:
+    // "IOV data size exceeds resource capacity"), and the fallback blit then
+    // page-faulted at HHDM+0xc0400000, panicking the kernel on compositor
+    // exit. Match Linux: drop the master, release the VT binding, done. The
+    // last scanout resource stays programmed, as on Linux.
+    let mut dev = GLOBAL_DRM.lock();
+    match dev.as_mut() {
+        Some(device) if device.master_pid == Some(pid) => {
+            device.master_pid = None;
+            // The DRM master going away is the other way a graphical client
+            // hands the console back, so drop the binding it took at
+            // VT_ACTIVATE. Without this, a compositor that exits leaves
+            // GRAPHICAL_VT set and the next Ctrl+Alt+F<n> "reclaims" a
+            // console nobody holds. release_graphical takes only atomics,
+            // so calling it under GLOBAL_DRM adds no lock edge.
+            let active = crate::graphics::vt::active_vt_number();
+            crate::graphics::vt::release_graphical(active);
+            crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
+            crate::arch::x86_64::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
+            crate::graphics::terminal::WRITER.lock().clear();
         }
-    }; // GLOBAL_DRM released here
-    if let Some(fb_phys) = restore_scanout {
-        if let Some(backend) = crate::drivers::drm::kms::KMS_BACKEND.lock().as_ref() {
-            backend.page_flip(fb_phys);
-        }
+        _ => {}
     }
     0
 }
@@ -4009,10 +4012,32 @@ fn handle_gem_close(argp: u64) -> u64 {
     // table ends at CONTEXT_INIT = 0x0b), so GEM_CLOSE is the sole reclaim
     // path. A compositor churning buffers leaked 4 MB per resource, ~200
     // resources per 90 s. So the page release below stays.
-    let mgr_res = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
-        .lock()
-        .resources
-        .remove(&handle);
+    let still_referenced = {
+        let drm = GLOBAL_DRM.lock();
+        drm.as_ref().map(|dev| {
+            dev.framebuffers.values().any(|fb| fb.handle == handle)
+                || dev.find_dumb(handle).map(|d| d.map_count > 0).unwrap_or(false)
+        }).unwrap_or(false)
+    };
+    if still_referenced {
+        crate::dprintln!("[DRM] gem_close handle={} deferred (still referenced by FB/dma-buf/mmap)", handle);
+        return 0;
+    }
+
+    let mgr_res = {
+        let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        if let Some(r) = mgr.resources.get_mut(&handle) {
+            r.refcount = r.refcount.saturating_sub(1);
+            if r.refcount > 0 {
+                crate::dprintln!(
+                    "[DRM] gem_close handle={} decremented refcount -> {} (kept alive)",
+                    handle, r.refcount
+                );
+                return 0;
+            }
+        }
+        mgr.resources.remove(&handle)
+    };
 
     // A generic GEM_CREATE object (dev.gem_objects) is guest-backed RAM with
     // no host resource: GEM_CLOSE must release its frames back to the
@@ -4216,6 +4241,14 @@ fn handle_prime_fd_to_handle(argp: u64) -> u64 {
     };
     drop(p);
     crate::tasks::set_current_thread(Some(t));
+
+    if let Some(r) = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
+        .lock()
+        .resources
+        .get_mut(&handle)
+    {
+        r.refcount += 1;
+    }
 
     // Attach the underlying host resource to the caller's context so that
     // the caller's GL/EGL context can access the blob memory. Without this,

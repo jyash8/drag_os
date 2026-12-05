@@ -11,7 +11,7 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 
-#define SYS_GET_FB_INFO 333
+#define SYS_GET_FB_INFO 501
 
 struct FbInfoSys {
     uint64_t phys_addr;
