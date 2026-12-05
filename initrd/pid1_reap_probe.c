@@ -236,8 +236,6 @@ static int case2(void)
         CASE_FAIL(2, "fork middle errno=%d (%s)", errno, strerror(errno));
     if (middle == 0) {
         /* middle: fork leaf, wait for its readiness, then exit. */
-        close(ready[0]); close(go[0]); close(go[1]);
-        close(ppid_pipe[0]); close(ppid_pipe[1]);
         if (fork() == 0) {
             /* leaf */
             close(ready[0]);
@@ -255,6 +253,10 @@ static int case2(void)
             for (;;)
                 pause();
         }
+        /* middle: drop the leaf's ends (now only leaf's copies remain),
+         * keep ready[0] to await leaf readiness. */
+        close(ready[1]); close(go[0]); close(go[1]);
+        close(ppid_pipe[0]); close(ppid_pipe[1]);
         char c;
         if (read_exact_timeout(ready[0], &c, 1, 10000) != 0)
             _exit(93);
