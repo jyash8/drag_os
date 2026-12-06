@@ -65,6 +65,12 @@ pub trait FileNode: Send + Sync {
     fn rename(&self, _new_name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn rename_child(&self, _old_name: &str, _new_name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn link(&self, _name: &str, _target: alloc::sync::Arc<dyn FileNode>) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    /// Downcast hook for filesystems that need their concrete node type
+    /// (tmpfs hardlink recovery). Default: opaque unit.
+    fn as_any(&self) -> &dyn core::any::Any {
+        static UNIT: () = ();
+        &UNIT
+    }
     fn symlink(&self, _name: &str, _target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn chmod(&self, _mode: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn chown(&self, _uid: u32, _gid: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }

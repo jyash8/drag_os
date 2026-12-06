@@ -847,6 +847,137 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
 }
 
 
+/// waitid(2) core for IORING_OP_WAITID: idtype P_ALL=0/P_PID=1/P_PGID=2.
+/// Fills the Linux x86-64 siginfo_t (128B): si_signo@0, si_errno@4,
+/// si_code@8 (CLD_*), si_pid@16, si_uid@20, si_status@24. Options use
+/// waitid bits: WNOHANG=1, WSTOPPED=2 (exited is always eligible,
+/// matching sys_wait4's default; WNOWAIT unsupported -> EINVAL).
+pub(super) fn sys_waitid(idtype: u32, id: u32, infop: u64, options: u32) -> u64 {
+    const P_ALL: u32 = 0;
+    const P_PID: u32 = 1;
+    const P_PGID: u32 = 2;
+    if idtype > P_PGID {
+        return EINVAL;
+    }
+    if options & 0x0100_0000 != 0 {
+        return EINVAL; // WNOWAIT
+    }
+    if infop == 0 || !validate_user_write_range(infop, 128) {
+        return EFAULT;
+    }
+    let want_stopped = (options & 0x2) != 0;
+    let want_continued = (options & 0x8) != 0;
+    loop {
+        let thread = match crate::tasks::current_thread() {
+            Some(t) => t,
+            None => return ESRCH,
+        };
+        let children = {
+            let p = thread.process.lock();
+            if p.children.is_empty() {
+                return ECHILD;
+            }
+            p.children.clone()
+        };
+        let mut target = None;
+        let mut target_pid = 0u64;
+        let mut target_uid = 0u32;
+        let mut target_code = 0i32;
+        let mut target_death = 0i32;
+        let mut target_status: crate::tasks::ProcessStatus = crate::tasks::ProcessStatus::Zombie;
+        let mut has_matching = false;
+        for child_arc in &children {
+            let child = child_arc.lock();
+            let matches = match idtype {
+                P_PID => child.pid == id as u64,
+                P_PGID => child.pgid == id as u64,
+                _ => true, // P_ALL
+            };
+            if !matches {
+                continue;
+            }
+            has_matching = true;
+            let eligible = child.status == crate::tasks::ProcessStatus::Zombie
+                || (child.status == crate::tasks::ProcessStatus::Stopped && want_stopped)
+                || (child.continued && want_continued);
+            if eligible {
+                target_pid = child.pid;
+                target_uid = child.uid;
+                target_code = child.exit_code;
+                target_death = child.death_signal;
+                target_status = child.status;
+                target = Some(child_arc.clone());
+                break;
+            }
+            drop(child);
+        }
+        if target.is_none() && !has_matching {
+            return ECHILD;
+        }
+        if let Some(t) = target {
+            // Claim by identity under the parent lock (same shape as
+            // sys_wait4 Phase C; zombies leave the table, others don't).
+            let stop_sig_code = t.lock().stop_signal;
+            let mut p = thread.process.lock();
+            let pos = p.children.iter().position(|c| Arc::ptr_eq(c, &t));
+            match pos {
+                Some(pos) => {
+                    let child_status = t.lock().status;
+                    if child_status == crate::tasks::ProcessStatus::Zombie {
+                        p.children.remove(pos);
+                        p.pending &= !(1u64 << 16);
+                        drop(p);
+                        PROCESS_TABLE.lock().remove(&target_pid);
+                        let cns = t.lock().namespaces.pidns.clone();
+                        cns.unregister(target_pid);
+                    } else if child_status == crate::tasks::ProcessStatus::Stopped {
+                        p.pending &= !(1u64 << 16);
+                        drop(p);
+                    } else {
+                        t.lock().continued = false;
+                        p.pending &= !(1u64 << 16);
+                        drop(p);
+                    }
+                    // CLD_EXITED=1, CLD_KILLED=2, CLD_STOPPED=5, CLD_CONTINUED=6
+                    let (si_code, si_status) = match child_status {
+                        crate::tasks::ProcessStatus::Zombie => {
+                            if target_death != 0 {
+                                (2, target_death)
+                            } else {
+                                (1, target_code)
+                            }
+                        }
+                        crate::tasks::ProcessStatus::Stopped => (5, stop_sig_code),
+                        _ => (6, 18), // SIGCONT
+                    };
+                    let _ = target_status;
+                    unsafe {
+                        core::ptr::write_bytes(infop as *mut u8, 0, 128);
+                        core::ptr::write_unaligned(infop as *mut i32, 17); // SIGCHLD
+                        core::ptr::write_unaligned((infop + 8) as *mut i32, si_code);
+                        core::ptr::write_unaligned((infop + 16) as *mut i32, target_pid as i32);
+                        core::ptr::write_unaligned((infop + 20) as *mut u32, target_uid);
+                        core::ptr::write_unaligned((infop + 24) as *mut i32, si_status);
+                    }
+                    return 0;
+                }
+                None => continue, // lost the race; rescan
+            }
+        }
+        if (options & 1) != 0 {
+            return 0; // WNOHANG: nothing to report
+        }
+        let pending = crate::tasks::current_thread()
+            .map(|t| t.process.lock().pending & (1u64 << 16) != 0)
+            .unwrap_or(false);
+        if pending {
+            continue;
+        }
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::ChildWait);
+    }
+}
+
+
 pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     let path = match read_user_cstring(arg1) {
         Some(p) => p,

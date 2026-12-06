@@ -2784,6 +2784,43 @@ pub(super) fn sys_link(oldpath_ptr: u64, newpath_ptr: u64) -> u64 {
         Some(p) => p,
         None => return EFAULT,
     };
+    link_paths(&oldpath, &newpath)
+}
+
+/// linkat(2): dirfd-relative hardlink (io_uring LINKAT + syscall 265).
+/// AT_SYMLINK_FOLLOW is accepted and ignored (we link the resolved node,
+/// matching sys_link's existing follow behaviour).
+pub(super) fn sys_linkat(
+    olddfd: i32,
+    oldpath_ptr: u64,
+    newdfd: i32,
+    newpath_ptr: u64,
+    flags: u32,
+) -> u64 {
+    const AT_SYMLINK_FOLLOW: u32 = 0x400;
+    if flags & !AT_SYMLINK_FOLLOW != 0 {
+        return EINVAL;
+    }
+    let oldpath = match read_user_cstring(oldpath_ptr) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    let newpath = match read_user_cstring(newpath_ptr) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    let old_full = match resolve_dirfd_path(olddfd, &oldpath) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    let new_full = match resolve_dirfd_path(newdfd, &newpath) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    link_paths(&old_full, &new_full)
+}
+
+fn link_paths(oldpath: &str, newpath: &str) -> u64 {
     let creds = match crate::fs::perm::current_creds() {
         Some(c) => c,
         None => return EPERM,
@@ -2800,7 +2837,7 @@ pub(super) fn sys_link(oldpath_ptr: u64, newpath_ptr: u64) -> u64 {
         let parent = if idx == 0 { "/" } else { &newpath[..idx] };
         (parent, &newpath[idx + 1..])
     } else {
-        ("/", newpath.as_str())
+        ("/", newpath)
     };
     let parent_node = match crate::fs::lookup_checked(parent_path) {
         Ok(crate::fs::vfs::VNode::FsNode { node, .. }) => node,

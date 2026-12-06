@@ -1223,8 +1223,10 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
                     *(ent as *mut u8) = i as u8;
                     let supported = matches!(i,
                         0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
-                        | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32
-                        | 34 | 40 | 45 | 47 | 48 | 49 | 55 | 56 | 57 | 58 | 60 | 61 | 62);
+                        | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29
+                        | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43
+                        | 44 | 45 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58
+                        | 59 | 60 | 61 | 62);
                     if supported {
                         *((ent + 2) as *mut u16) = 1; // IO_URING_OP_SUPPORTED
                     }
@@ -1655,7 +1657,353 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
         IORING_OP_URING_CMD | IORING_OP_URING_CMD128 | IORING_OP_NOP128 => {
             EOPNOTSUPP as i64
         }
+        // ── Coverage group (final 19 opcodes) ──
+        IORING_OP_FILES_UPDATE => {
+            // addr=fds array, len=nr_fds, off=offset (sqe form of the
+            // REGISTER_FILES_UPDATE operation).
+            let offset = sqe.off as usize;
+            let nr = sqe.len as usize;
+            if sqe.addr == 0 || !validate_user_read_range(sqe.addr, nr * 4) {
+                return EFAULT as i64;
+            }
+            let mut inner = ctx.inner.lock();
+            let need = offset + nr;
+            if inner.registered_files.len() < need {
+                inner.registered_files.resize(need, -1);
+            }
+            for i in 0..nr {
+                let f = unsafe {
+                    core::ptr::read_unaligned((sqe.addr + (i * 4) as u64) as *const i32)
+                };
+                inner.registered_files[offset + i] = f;
+            }
+            nr as i64
+        }
+        IORING_OP_EPOLL_CTL => super::epoll::sys_epoll_ctl(
+            target_fd(ctx, sqe),
+            sqe.len as i32,
+            sqe.off as i32,
+            sqe.addr as *mut super::epoll::EpollEvent,
+        ) as i64,
+        IORING_OP_EPOLL_WAIT => super::epoll::sys_epoll_wait(
+            target_fd(ctx, sqe),
+            sqe.addr as *mut super::epoll::EpollEvent,
+            sqe.len as i32,
+            -1,
+        ) as i64,
+        IORING_OP_SPLICE => splice_impl(owner, ctx, sqe),
+        IORING_OP_TEE => tee_impl(owner, ctx, sqe),
+        IORING_OP_RENAMEAT => super::fsio::sys_renameat2(
+            sqe.fd,
+            sqe.addr,
+            sqe.len as i32,
+            sqe.off,
+            sqe.rw_flags,
+        ) as i64,
+        IORING_OP_UNLINKAT => {
+            super::fsio::sys_unlinkat(target_fd(ctx, sqe), sqe.addr, sqe.rw_flags) as i64
+        }
+        IORING_OP_MKDIRAT => {
+            super::fsio::sys_mkdirat(target_fd(ctx, sqe), sqe.addr, sqe.len) as i64
+        }
+        IORING_OP_SYMLINKAT => {
+            super::fsio::sys_symlinkat(sqe.addr, target_fd(ctx, sqe), sqe.off) as i64
+        }
+        IORING_OP_LINKAT => super::fsio::sys_linkat(
+            sqe.fd,
+            sqe.addr,
+            sqe.len as i32,
+            sqe.off,
+            sqe.rw_flags,
+        ) as i64,
+        // No xattr storage on any fs here: Linux answers -EOPNOTSUPP
+        // for filesystems without xattr support.
+        IORING_OP_FSETXATTR | IORING_OP_SETXATTR | IORING_OP_FGETXATTR
+        | IORING_OP_GETXATTR => EOPNOTSUPP as i64,
+        IORING_OP_WAITID => super::proc::sys_waitid(
+            sqe.len,
+            sqe.fd as u32,
+            sqe.off,
+            sqe.file_index,
+        ) as i64,
+        IORING_OP_FUTEX_WAIT => {
+            // fd = futex op flags (PRIVATE/CLOCKRT), addr = uaddr,
+            // off = val, addr3 = mask, rw_flags = IORING_FUTEX_*.
+            let uaddr = sqe.addr;
+            if uaddr == 0 || !validate_user_read_range(uaddr, 4) {
+                return EFAULT as i64;
+            }
+            let mask = sqe.addr3 as u32;
+            let cur = unsafe { core::ptr::read_volatile(uaddr as *const u32) };
+            let val = sqe.off as u32;
+            if cur & mask != val & mask {
+                return EAGAIN_NEG;
+            }
+            super::misc::sys_futex(
+                uaddr as *mut u32,
+                sqe.fd & 0x180, // FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME
+                cur,
+                0,
+                core::ptr::null_mut(),
+                0,
+            ) as i64
+        }
+        IORING_OP_FUTEX_WAKE => {
+            let uaddr = sqe.addr;
+            if uaddr == 0 || !validate_user_read_range(uaddr, 4) {
+                return EFAULT as i64;
+            }
+            let wr = super::misc::sys_futex(
+                uaddr as *mut u32,
+                1 | (sqe.fd & 0x180), // FUTEX_WAKE
+                sqe.off as u32,
+                0,
+                core::ptr::null_mut(),
+                0,
+            ) as i64;
+            wr
+        }
+        IORING_OP_FUTEX_WAITV => {
+            // addr = futex_waitv[nr] {u64 val; u64 uaddr; u32 flags;
+            // u32 resv}. Approximation: value-check every word, then
+            // park on the first via plain FUTEX_WAIT (multi-word wake
+            // matching simplified to the first entry).
+            let nr = sqe.len as usize;
+            if nr == 0 || nr > 128 {
+                return EINVAL as i64;
+            }
+            if sqe.addr == 0 || !validate_user_read_range(sqe.addr, nr * 24) {
+                return EFAULT as i64;
+            }
+            let mut first: Option<(u64, u32, u32)> = None;
+            for i in 0..nr {
+                let base = sqe.addr + (i * 24) as u64;
+                let val = unsafe { core::ptr::read_unaligned(base as *const u64) } as u32;
+                let uaddr = unsafe { core::ptr::read_unaligned((base + 8) as *const u64) };
+                let aflags = unsafe { core::ptr::read_unaligned((base + 16) as *const u32) };
+                if uaddr == 0 || !validate_user_read_range(uaddr, 4) {
+                    return EFAULT as i64;
+                }
+                let cur = unsafe { core::ptr::read_volatile(uaddr as *const u32) };
+                if cur != val {
+                    return EAGAIN_NEG;
+                }
+                if first.is_none() {
+                    first = Some((uaddr, val, aflags));
+                }
+            }
+            let (uaddr, val, aflags) = first.unwrap();
+            super::misc::sys_futex(
+                uaddr as *mut u32,
+                (aflags & 0x180) as i32,
+                val,
+                0,
+                core::ptr::null_mut(),
+                0,
+            ) as i64
+        }
+        IORING_OP_FIXED_FD_INSTALL => {
+            // Source: fixed-table entry if IOSQE_FIXED_FILE names a
+            // live slot, else sqe.fd as a real descriptor (liburing's
+            // prep sets FIXED_FILE with a real fd for first install;
+            // both readings are accepted). Destination: file_index,
+            // or first free/appended slot for IORING_FILE_INDEX_ALLOC.
+            let mut src = -1i32;
+            if sqe.flags & IOSQE_FIXED_FILE != 0 {
+                if let Some(f) = ctx
+                    .inner
+                    .lock()
+                    .registered_files
+                    .get(sqe.fd as usize)
+                    .copied()
+                {
+                    if f >= 0 {
+                        src = f;
+                    }
+                }
+            }
+            if src < 0 {
+                src = sqe.fd;
+            }
+            if src < 0 {
+                return EBADF as i64;
+            }
+            {
+                let p = owner.lock();
+                if p.fd_table.get(src as usize).cloned().flatten().is_none() {
+                    return EBADF as i64;
+                }
+            }
+            let mut inner = ctx.inner.lock();
+            let idx = if sqe.file_index == u32::MAX {
+                match inner.registered_files.iter().position(|&f| f < 0) {
+                    Some(p) => p,
+                    None => {
+                        inner.registered_files.push(-1);
+                        inner.registered_files.len() - 1
+                    }
+                }
+            } else {
+                let d = sqe.file_index as usize;
+                if inner.registered_files.len() <= d {
+                    inner.registered_files.resize(d + 1, -1);
+                }
+                d
+            };
+            inner.registered_files[idx] = src;
+            idx as i64
+        }
         _ => EINVAL as i64,
+    }
+}
+
+fn open_file_by_num(
+    owner: &Arc<SpinLock<crate::tasks::Process>>,
+    fd: i32,
+) -> Option<Arc<SpinLock<OpenFile>>> {
+    if fd < 0 {
+        return None;
+    }
+    let p = owner.lock();
+    p.fd_table.get(fd as usize).cloned().flatten()
+}
+
+fn fs_node_of(arc: &Arc<SpinLock<OpenFile>>) -> Option<Arc<dyn crate::fs::vfs::FileNode>> {
+    let of = arc.lock();
+    match &of.vnode {
+        crate::fs::vfs::VNode::FsNode { node, .. } => Some(node.clone()),
+        _ => None,
+    }
+}
+
+fn pipe_shared_of(arc: &Arc<SpinLock<OpenFile>>) -> Option<Arc<SpinLock<crate::fs::vfs::PipeBuffer>>> {
+    let of = arc.lock();
+    match &of.vnode {
+        crate::fs::vfs::VNode::Pipe { shared, .. } => Some(shared.clone()),
+        _ => None,
+    }
+}
+
+/// SPLICE (30): fd = fd_out, file_index = splice_fd_in, addr =
+/// splice_off_in, off = off_out, len = nbytes, rw_flags =
+/// splice_flags (bit31 = SPLICE_F_FD_IN_FIXED). Implemented as a
+/// kernel-buffered copy: read_at/read_file from the source, then
+/// write_at/write_file to the destination (offset -1 = cursor).
+fn splice_impl(
+    owner: &Arc<SpinLock<crate::tasks::Process>>,
+    ctx: &RingContext,
+    sqe: &IoUringSqe,
+) -> i64 {
+    let fd_out = target_fd(ctx, sqe);
+    let mut fd_in = sqe.file_index as i32;
+    if sqe.rw_flags & (1u32 << 31) != 0 {
+        fd_in = ctx
+            .inner
+            .lock()
+            .registered_files
+            .get(fd_in as usize)
+            .copied()
+            .unwrap_or(-1);
+    }
+    let in_arc = match open_file_by_num(owner, fd_in) {
+        Some(f) => f,
+        None => return EBADF as i64,
+    };
+    let out_arc = match open_file_by_num(owner, fd_out) {
+        Some(f) => f,
+        None => return EBADF as i64,
+    };
+    let nbytes = sqe.len as usize;
+    if nbytes == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; nbytes];
+    let off_in = sqe.addr as i64;
+    let read_res = match fs_node_of(&in_arc) {
+        Some(node) if off_in >= 0 => node.read_at(off_in as usize, &mut buf),
+        _ => OpenFile::read_file(&in_arc, &mut buf),
+    };
+    let n = match read_res {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    if n == 0 {
+        return 0;
+    }
+    let off_out = sqe.off as i64;
+    let write_res = match fs_node_of(&out_arc) {
+        Some(node) if off_out >= 0 => node.write_at(off_out as usize, &buf[..n]),
+        _ => OpenFile::write_file(&out_arc, &buf[..n]),
+    };
+    match write_res {
+        Ok(w) => w as i64,
+        Err(e) => e as i64,
+    }
+}
+
+/// TEE (33): fd = fd_out pipe, file_index = fd_in pipe, len = nbytes.
+/// Both ends must be pipes (Linux requirement). Copies without
+/// consuming the input; locks taken sequentially (never nested).
+fn tee_impl(
+    owner: &Arc<SpinLock<crate::tasks::Process>>,
+    ctx: &RingContext,
+    sqe: &IoUringSqe,
+) -> i64 {
+    let fd_out = target_fd(ctx, sqe);
+    let fd_in = sqe.file_index as i32;
+    let in_arc = match open_file_by_num(owner, fd_in) {
+        Some(f) => f,
+        None => return EBADF as i64,
+    };
+    let out_arc = match open_file_by_num(owner, fd_out) {
+        Some(f) => f,
+        None => return EBADF as i64,
+    };
+    let in_shared = match pipe_shared_of(&in_arc) {
+        Some(s) => s,
+        None => return EINVAL as i64,
+    };
+    let out_shared = match pipe_shared_of(&out_arc) {
+        Some(s) => s,
+        None => return EINVAL as i64,
+    };
+    let want = sqe.len as usize;
+    let nonblock = sqe.rw_flags & 1 != 0; // SPLICE_F_NONBLOCK
+    loop {
+        let space = {
+            let ob = out_shared.lock();
+            ob.capacity.saturating_sub(ob.buffer.len())
+        };
+        let mut chunk: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let at_eof = {
+            let ib = in_shared.lock();
+            if ib.buffer.is_empty() {
+                Arc::strong_count(&ib.write_token) == 1
+            } else {
+                let n = want.min(ib.buffer.len()).min(space);
+                chunk.extend(ib.buffer.iter().take(n).copied());
+                false
+            }
+        };
+        if at_eof {
+            return 0;
+        }
+        if chunk.is_empty() {
+            if nonblock {
+                return EAGAIN_NEG;
+            }
+            crate::tasks::block_current_thread(crate::tasks::PendingBlock::PipeWait);
+            continue;
+        }
+        let n = chunk.len();
+        {
+            let mut ob = out_shared.lock();
+            for b in chunk {
+                ob.buffer.push_back(b);
+            }
+        }
+        crate::tasks::wake_pipe_waiters();
+        return n as i64;
     }
 }
 

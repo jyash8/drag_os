@@ -15,6 +15,8 @@
 #include <time.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
+#include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <sys/un.h>
@@ -1315,6 +1317,378 @@ int main(void) {
             int st = 0;
             while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
             }
+        }
+    }
+
+    /* Case 9 (coverage): remaining 6.12 opcodes — FILES_UPDATE,
+     * EPOLL_CTL/WAIT, SPLICE, TEE, RENAMEAT/UNLINKAT/MKDIRAT/
+     * SYMLINKAT/LINKAT, xattr group (-EOPNOTSUPP on this fs), WAITID,
+     * FUTEX_WAIT/WAKE/WAITV, FIXED_FD_INSTALL. */
+    {
+        struct io_uring_sqe *sqe;
+        struct io_uring_cqe cqe;
+        int ok;
+
+        /* FILES_UPDATE (op 20): addr=fds len=nr off=offset. */
+        {
+            int sv[2] = {-1, -1};
+            ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+            int files[1] = {sv[0]};
+            long r = syscall(__NR_io_uring_register, ring_fd, 2, files, 1);
+            int upd[1] = {sv[1]};
+            sqe = get_sqe();
+            sqe->opcode = 20;
+            sqe->fd = -1;
+            sqe->addr = (uint64_t)upd;
+            sqe->len = 1;
+            sqe->off = 0;
+            sqe->user_data = 900;
+            char b[8] = {0};
+            ok = ok && r == 1 && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(900, &cqe) == 0 && cqe.res == 1;
+            sqe = get_sqe();
+            sqe->opcode = 26; /* SEND */
+            sqe->flags = 1;
+            sqe->fd = 0;
+            sqe->addr = (uint64_t)"fu9";
+            sqe->len = 3;
+            sqe->user_data = 901;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(901, &cqe) == 0 && cqe.res == 3 &&
+                 read(sv[0], b, 3) == 3 && memcmp(b, "fu9", 3) == 0;
+            check("FILES_UPDATE_OP", ok);
+            if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
+        }
+
+        /* EPOLL_CTL (29) + EPOLL_WAIT (59). */
+        {
+            int epfd = epoll_create1(0);
+            int pf9[2] = {-1, -1};
+            ok = epfd >= 0 && pipe(pf9) == 0;
+            struct epoll_event ev = { .events = EPOLLIN, .data = { .u64 = 0x1234 } };
+            sqe = get_sqe();
+            sqe->opcode = 29; /* EPOLL_CTL */
+            sqe->fd = epfd;
+            sqe->addr = (uint64_t)&ev;
+            sqe->len = 1; /* EPOLL_CTL_ADD */
+            sqe->off = pf9[0];
+            sqe->user_data = 902;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(902, &cqe) == 0 && cqe.res == 0;
+            check("EPOLL_CTL", ok);
+
+            static struct epoll_event evs[2];
+            sqe = get_sqe();
+            sqe->opcode = 59; /* EPOLL_WAIT */
+            sqe->fd = epfd;
+            sqe->addr = (uint64_t)evs;
+            sqe->len = 2;
+            sqe->user_data = 903;
+            ok = enter_submit(1, 0, 0) == 1 && write(pf9[1], "e", 1) == 1 &&
+                 wait_ud(903, &cqe) == 0 && cqe.res == 1 &&
+                 evs[0].data.u64 == 0x1234;
+            check("EPOLL_WAIT", ok);
+            if (pf9[0] >= 0) { close(pf9[0]); close(pf9[1]); }
+            if (epfd >= 0)
+                close(epfd);
+        }
+
+        /* SPLICE (30): file -> pipe. fd=fd_out(file_index=fd_in). */
+        {
+            int pf9[2] = {-1, -1};
+            int tfd = open("/tmp/iou_splice.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
+            ok = tfd >= 0 && pipe(pf9) == 0 &&
+                 write(tfd, "splice-data", 11) == 11 && lseek(tfd, 0, SEEK_SET) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 30;
+            sqe->fd = pf9[1];
+            sqe->addr = 0; /* splice_off_in */
+            sqe->len = 11;
+            sqe->off = (uint64_t)-1; /* off_out ignored for pipe */
+            sqe->file_index = tfd;   /* splice_fd_in */
+            sqe->user_data = 904;
+            char b[16] = {0};
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(904, &cqe) == 0 && cqe.res == 11 &&
+                 read(pf9[0], b, 11) == 11 && memcmp(b, "splice-data", 11) == 0;
+            check("SPLICE_OP", ok);
+            if (tfd >= 0)
+                close(tfd);
+            if (pf9[0] >= 0) { close(pf9[0]); close(pf9[1]); }
+        }
+
+        /* TEE (33): pipe -> pipe, input preserved. */
+        {
+            int pin[2] = {-1, -1}, pout[2] = {-1, -1};
+            ok = pipe(pin) == 0 && pipe(pout) == 0 &&
+                 write(pin[1], "tee!", 4) == 4;
+            sqe = get_sqe();
+            sqe->opcode = 33;
+            sqe->fd = pout[1];
+            sqe->len = 4;
+            sqe->file_index = pin[0];
+            sqe->user_data = 905;
+            char b1[8] = {0}, b2[8] = {0};
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(905, &cqe) == 0 && cqe.res == 4 &&
+                 read(pin[0], b1, 4) == 4 && memcmp(b1, "tee!", 4) == 0 &&
+                 read(pout[0], b2, 4) == 4 && memcmp(b2, "tee!", 4) == 0;
+            check("TEE_OP", ok);
+            if (pin[0] >= 0) { close(pin[0]); close(pin[1]); }
+            if (pout[0] >= 0) { close(pout[0]); close(pout[1]); }
+        }
+
+        /* Pathname group: RENAMEAT/MKDIRAT/SYMLINKAT/LINKAT/UNLINKAT. */
+        {
+            int tfd = open("/tmp/iou_old.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
+            ok = tfd >= 0;
+            if (tfd >= 0)
+                close(tfd);
+
+            sqe = get_sqe();
+            sqe->opcode = 35; /* RENAMEAT */
+            sqe->fd = -100;
+            sqe->addr = (uint64_t)"/tmp/iou_old.txt";
+            sqe->len = (uint32_t)-100;
+            sqe->off = (uint64_t)"/tmp/iou_new.txt";
+            sqe->user_data = 906;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(906, &cqe) == 0 && cqe.res == 0 &&
+                 access("/tmp/iou_new.txt", F_OK) == 0;
+            check("RENAMEAT_OP", ok);
+
+            sqe = get_sqe();
+            sqe->opcode = 37; /* MKDIRAT */
+            sqe->fd = -100;
+            sqe->addr = (uint64_t)"/tmp/iou_dir";
+            sqe->len = 0755;
+            sqe->user_data = 907;
+            struct stat st;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(907, &cqe) == 0 && cqe.res == 0 &&
+                 stat("/tmp/iou_dir", &st) == 0 && S_ISDIR(st.st_mode);
+            check("MKDIRAT_OP", ok);
+
+            sqe = get_sqe();
+            sqe->opcode = 38; /* SYMLINKAT: addr=target off=linkpath */
+            sqe->fd = -100;
+            sqe->addr = (uint64_t)"/tmp/iou_new.txt";
+            sqe->off = (uint64_t)"/tmp/iou_link";
+            sqe->user_data = 908;
+            char lb[64] = {0};
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(908, &cqe) == 0 && cqe.res == 0 &&
+                 readlink("/tmp/iou_link", lb, sizeof(lb) - 1) > 0 &&
+                 strcmp(lb, "/tmp/iou_new.txt") == 0;
+            check("SYMLINKAT_OP", ok);
+
+            sqe = get_sqe();
+            sqe->opcode = 39; /* LINKAT */
+            sqe->fd = -100;
+            sqe->addr = (uint64_t)"/tmp/iou_new.txt";
+            sqe->len = (uint32_t)-100;
+            sqe->off = (uint64_t)"/tmp/iou_hard";
+            sqe->user_data = 909;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(909, &cqe) == 0 && cqe.res == 0 &&
+                 access("/tmp/iou_hard", F_OK) == 0;
+            check("LINKAT_OP", ok);
+
+            sqe = get_sqe();
+            sqe->opcode = 36; /* UNLINKAT */
+            sqe->fd = -100;
+            sqe->addr = (uint64_t)"/tmp/iou_new.txt";
+            sqe->user_data = 910;
+            errno = 0;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(910, &cqe) == 0 && cqe.res == 0 &&
+                 access("/tmp/iou_new.txt", F_OK) != 0 && errno == ENOENT;
+            check("UNLINKAT_OP", ok);
+        }
+
+        /* xattr group: no xattr support on this fs -> -EOPNOTSUPP. */
+        {
+            int xf = open("/tmp/iou_hard", O_RDWR);
+            char vb[8] = {0};
+            ok = xf >= 0;
+            sqe = get_sqe();
+            sqe->opcode = 41; /* FSETXATTR */
+            sqe->fd = xf;
+            sqe->addr = (uint64_t)"user.x";
+            sqe->off = (uint64_t)"v";
+            sqe->len = 1;
+            sqe->user_data = 911;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(911, &cqe) == 0 && cqe.res == -95;
+            sqe = get_sqe();
+            sqe->opcode = 43; /* FGETXATTR */
+            sqe->fd = xf;
+            sqe->addr = (uint64_t)"user.x";
+            sqe->off = (uint64_t)vb;
+            sqe->len = sizeof(vb);
+            sqe->user_data = 912;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(912, &cqe) == 0 && cqe.res == -95;
+            sqe = get_sqe();
+            sqe->opcode = 42; /* SETXATTR */
+            sqe->fd = 0;
+            sqe->addr = (uint64_t)"user.x";
+            sqe->off = (uint64_t)"v";
+            sqe->len = 1;
+            sqe->addr3 = (uint64_t)"/tmp/iou_hard";
+            sqe->user_data = 913;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(913, &cqe) == 0 && cqe.res == -95;
+            sqe = get_sqe();
+            sqe->opcode = 44; /* GETXATTR */
+            sqe->fd = 0;
+            sqe->addr = (uint64_t)"user.x";
+            sqe->off = (uint64_t)vb;
+            sqe->len = sizeof(vb);
+            sqe->addr3 = (uint64_t)"/tmp/iou_hard";
+            sqe->user_data = 914;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(914, &cqe) == 0 && cqe.res == -95;
+            check("XATTR_OPS", ok);
+            if (xf >= 0)
+                close(xf);
+        }
+
+        /* WAITID (50): P_PID child exits 42. */
+        {
+            /* volatile: the kernel fills this via the sqe pointer;
+             * without it the compiler may cache the zero-init. */
+            static volatile uint8_t si[128];
+            for (int i = 0; i < 128; i++)
+                si[i] = 0xFF;
+            pid_t c = fork();
+            if (c == 0)
+                _exit(42);
+            sqe = get_sqe();
+            sqe->opcode = 50;
+            sqe->fd = (int32_t)c;
+            sqe->len = 1; /* P_PID */
+            sqe->off = (uint64_t)si;
+            sqe->file_index = 4; /* WEXITED */
+            sqe->user_data = 915;
+            ok = c > 0 && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(915, &cqe) == 0 && cqe.res == 0 &&
+                 *(int32_t *)si == 17 && *(int32_t *)(si + 8) == 1 &&
+                 *(int32_t *)(si + 16) == (int32_t)c &&
+                 *(int32_t *)(si + 24) == 42;
+            check("WAITID_OP", ok);
+        }
+
+        /* FUTEX_WAIT (51) woken by ring FUTEX_WAKE (52). Wakes are
+         * edge-triggered: retry until the waiter CQE lands (a wake
+         * that lands before the worker parks is legitimately lost). */
+        {
+            static uint32_t fw;
+            sqe = get_sqe();
+            sqe->opcode = 51;
+            sqe->fd = 128; /* FUTEX_PRIVATE_FLAG */
+            sqe->addr = (uint64_t)&fw;
+            sqe->off = 0;
+            sqe->addr3 = ~0ULL;
+            sqe->user_data = 916;
+            ok = enter_submit(1, 0, 0) == 1;
+            int wok = 0, maxwake = 0;
+            struct io_uring_cqe cw;
+            for (int a = 0; a < 12 && !wok; a++) {
+                struct io_uring_cqe t;
+                if (wait_cqe(&t, 100) == 0) {
+                    if (t.user_data == 916) {
+                        wok = 1;
+                        cqe = t;
+                    } else if (stash_n < 16) {
+                        stash[stash_n++] = t;
+                    }
+                }
+                if (wok)
+                    break;
+                sqe = get_sqe();
+                sqe->opcode = 52; /* FUTEX_WAKE */
+                sqe->fd = 128;
+                sqe->addr = (uint64_t)&fw;
+                sqe->off = 1;
+                sqe->addr3 = ~0ULL;
+                sqe->user_data = 920 + a;
+                if (enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                    wait_ud(920 + a, &cw) == 0 && cw.res > maxwake)
+                    maxwake = cw.res;
+            }
+            if (!wok && wait_ud(916, &cqe) == 0 && cqe.res == 0)
+                wok = 1;
+            check("FUTEX_WAKE", ok && wok && maxwake == 1);
+            check("FUTEX_WAIT", ok && wok && cqe.res == 0);
+        }
+
+        /* FUTEX_WAITV (53) woken by a plain futex(2) WAKE. */
+        {
+            static uint32_t fw2;
+            struct { uint64_t val; uint64_t uaddr; uint32_t flags; uint32_t resv; } wv;
+            memset(&wv, 0, sizeof(wv));
+            wv.val = 0;
+            wv.uaddr = (uint64_t)&fw2;
+            wv.flags = 128;
+            sqe = get_sqe();
+            sqe->opcode = 53;
+            sqe->addr = (uint64_t)&wv;
+            sqe->len = 1;
+            sqe->user_data = 918;
+            ok = enter_submit(1, 0, 0) == 1;
+            int wok2 = 0;
+            for (int a = 0; a < 12 && !wok2; a++) {
+                struct io_uring_cqe t;
+                if (wait_cqe(&t, 100) == 0) {
+                    if (t.user_data == 918) {
+                        wok2 = 1;
+                        cqe = t;
+                    } else if (stash_n < 16) {
+                        stash[stash_n++] = t;
+                    }
+                }
+                if (wok2)
+                    break;
+                syscall(202, &fw2, 129, 1, (void *)0, (void *)0, 0);
+            }
+            if (!wok2 && wait_ud(918, &cqe) == 0 && cqe.res == 0)
+                wok2 = 1;
+            ok = ok && wok2 && cqe.res == 0;
+            check("FUTEX_WAITV", ok);
+        }
+
+        /* FIXED_FD_INSTALL (54): install sv[1] (alloc slot), then
+         * SEND through the fixed slot. */
+        {
+            int sv[2] = {-1, -1};
+            ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 54;
+            sqe->flags = 1; /* IOSQE_FIXED_FILE (liburing prep style) */
+            sqe->fd = sv[1];
+            sqe->file_index = ~0u;
+            sqe->user_data = 919;
+            int idx = -1;
+            int er919 = enter_submit(1, 1, IORING_ENTER_GETEVENTS);
+            int w919 = ok && er919 == 1 && wait_ud(919, &cqe) == 0;
+            if (w919 && cqe.res >= 0)
+                idx = cqe.res;
+            ok = ok && w919 && idx >= 0;
+            char b[8] = {0};
+            sqe = get_sqe();
+            sqe->opcode = 26; /* SEND */
+            sqe->flags = 1;
+            sqe->fd = idx;
+            sqe->addr = (uint64_t)"ffi";
+            sqe->len = 3;
+            sqe->user_data = 920;
+            ok = ok && idx >= 0 &&
+                 enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(920, &cqe) == 0 && cqe.res == 3 &&
+                 read(sv[0], b, 3) == 3 && memcmp(b, "ffi", 3) == 0;
+            check("FIXED_FD_INSTALL_OP", ok);
+            if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
         }
     }
 

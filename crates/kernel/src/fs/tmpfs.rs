@@ -30,6 +30,9 @@ pub struct TmpFsNode {
     /// then parsed from another file's bytes. An identity from a counter is
     /// never reused, so the cache cannot confuse two files.
     cache_id: u64,
+    /// Weak self-reference, registered once wrapped in Arc; lets
+    /// link() recover the concrete node from a trait object.
+    me: SpinLock<Option<Weak<TmpFsNode>>>,
 }
 
 fn next_cache_id() -> u64 {
@@ -84,6 +87,7 @@ impl TmpFsNode {
     pub fn new_dir(uid: u32, gid: u32, mode: u32) -> Self {
         Self {
             cache_id: next_cache_id(),
+            me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Dir,
                 size: 0,
@@ -101,6 +105,7 @@ impl TmpFsNode {
     fn new_file(uid: u32, gid: u32, mode: u32) -> Self {
         Self {
             cache_id: next_cache_id(),
+            me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::File,
                 size: 0,
@@ -119,6 +124,7 @@ impl TmpFsNode {
         let target_len = target.len();
         Self {
             cache_id: next_cache_id(),
+            me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Symlink(target),
                 size: target_len,
@@ -136,6 +142,7 @@ impl TmpFsNode {
     pub fn new_device(uid: u32, gid: u32, mode: u32, kind: DevKind) -> Self {
         Self {
             cache_id: next_cache_id(),
+            me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Device(kind),
                 size: 0,
@@ -151,11 +158,19 @@ impl TmpFsNode {
     }
 
     pub fn new_file_node() -> Arc<dyn FileNode> {
-        Arc::new(Self::new_file(0, 0, 0o644))
+        let n = Arc::new(Self::new_file(0, 0, 0o644));
+        register_me(&n);
+        n
     }
     pub fn new_dir_node() -> Arc<dyn FileNode> {
-        Arc::new(Self::new_dir(0, 0, 0o755))
+        let n = Arc::new(Self::new_dir(0, 0, 0o755));
+        register_me(&n);
+        n
     }
+}
+
+fn register_me(node: &Arc<TmpFsNode>) {
+    *node.me.lock() = Some(Arc::downgrade(node));
 }
 
 static TMPFS_ROOT: SpinLock<Option<Arc<TmpFsNode>>> = SpinLock::new(None);
@@ -166,6 +181,7 @@ fn root() -> Arc<TmpFsNode> {
         return r.clone();
     }
     let r = Arc::new(TmpFsNode::new_dir(0, 0, 0o755));
+    register_me(&r);
     *g = Some(r.clone());
     r
 }
@@ -232,6 +248,7 @@ fn resolve_with_depth(
                 // intermediate components always as dirs.
                 if !last || create_dirs {
                     let d = Arc::new(TmpFsNode::new_dir(0, 0, 0o755));
+                    register_me(&d);
                     {
                         let mut din = d.inner.lock();
                         din.parent = Some(Arc::downgrade(&current));
@@ -241,6 +258,7 @@ fn resolve_with_depth(
                     current = d;
                 } else if last && create_file {
                     let f = Arc::new(TmpFsNode::new_file(0, 0, 0o644));
+                    register_me(&f);
                     {
                         let mut fin = f.inner.lock();
                         fin.parent = Some(Arc::downgrade(&current));
@@ -364,9 +382,53 @@ impl FileNode for TmpFsNode {
         } else {
             TmpFsNode::new_file(uid, gid, mode)
         });
-        node.inner.lock().name = String::from(name);
+        register_me(&node);
+        {
+            let mut ni = node.inner.lock();
+            ni.name = String::from(name);
+            ni.parent = self.me.lock().clone();
+        }
         inner.children.insert(String::from(name), node.clone());
         Ok(node)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn link(&self, name: &str, target: Arc<dyn FileNode>) -> Result<(), u64> {
+        // Recover the concrete target node via its parent's children
+        // map (the parent Weak upgrade gives us the owning directory).
+        let concrete: Arc<TmpFsNode> = {
+            let tref = target.as_any().downcast_ref::<TmpFsNode>()
+                .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+            if tref.is_dir() {
+                return Err(crate::arch::x86_64::syscalls::EPERM);
+            }
+            // Fast path: the node's registered weak self.
+            let via_me = tref.me.lock().as_ref().and_then(|w| w.upgrade());
+            match via_me {
+                Some(c) => c,
+                None => {
+                    // Fallback: recover via the parent's children map.
+                    let (parent_weak, tname) = {
+                        let ti = tref.inner.lock();
+                        (ti.parent.clone(), ti.name.clone())
+                    };
+                    let parent = parent_weak
+                        .and_then(|w| w.upgrade())
+                        .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                    parent.inner.lock().children.get(&tname).cloned()
+                        .ok_or(crate::arch::x86_64::syscalls::ENOENT)?
+                }
+            }
+        };
+        let mut inner = self.inner.lock();
+        if inner.children.contains_key(name) {
+            return Err(crate::arch::x86_64::syscalls::EEXIST);
+        }
+        inner.children.insert(String::from(name), concrete);
+        Ok(())
     }
 
     fn truncate(&self, size: usize) -> Result<(), u64> {
@@ -462,7 +524,12 @@ impl FileNode for TmpFsNode {
             return Err(crate::arch::x86_64::syscalls::EEXIST);
         }
         let node = Arc::new(TmpFsNode::new_symlink(0, 0, 0o777, String::from(target)));
-        node.inner.lock().name = String::from(name);
+        register_me(&node);
+        {
+            let mut ni = node.inner.lock();
+            ni.name = String::from(name);
+            ni.parent = self.me.lock().clone();
+        }
         inner.children.insert(String::from(name), node.clone());
         Ok(node)
     }
@@ -516,9 +583,13 @@ impl FileNode for TmpFsNode {
 
 // Expose constructors for external use (e.g. mount --dev /dev)
 pub fn new_symlink_node(uid: u32, gid: u32, mode: u32, target: &str) -> Arc<dyn FileNode> {
-    Arc::new(TmpFsNode::new_symlink(uid, gid, mode, target.to_string()))
+    let n = Arc::new(TmpFsNode::new_symlink(uid, gid, mode, target.to_string()));
+    register_me(&n);
+    n
 }
 
 pub fn new_device_node(uid: u32, gid: u32, mode: u32, kind: DevKind) -> Arc<dyn FileNode> {
-    Arc::new(TmpFsNode::new_device(uid, gid, mode, kind))
+    let n = Arc::new(TmpFsNode::new_device(uid, gid, mode, kind));
+    register_me(&n);
+    n
 }

@@ -371,10 +371,16 @@ tick off only when implemented and verified.
   multishot/MSG_RING/ASYNC_CANCEL opcode groups, SINGLE_MMAP + CQE32,
   register audit (PROBE/RESTRICTIONS/EVENTFD/ENABLE_RINGS/
   FILES_UPDATE/UNREGISTER_*; constants corrected to Linux numbering),
-  `-EOPNOTSUPP` for URING_CMD. Guest probe `io_uring_probe` covers
-  ~50 markers incl. CQ overflow backpressure, fork during in-flight
-  read, and close-cancel; regressions green (pid1_reap, seccomp,
-  vdso, job_control, epoll_basic, sendfile). Known v1 simplifications:
+  `-EOPNOTSUPP` for URING_CMD. Final coverage pass added the last 19
+  opcodes (FILES_UPDATE, EPOLL_CTL/WAIT, SPLICE/TEE, the *AT pathname
+  group via new `sys_linkat`, xattr group -> `-EOPNOTSUPP` on this fs,
+  WAITID via new `sys_waitid`, FUTEX_WAIT/WAKE/WAITV, FIXED_FD_INSTALL)
+  plus tmpfs hardlink support (`FileNode::link` + weak-self recovery);
+  all 65 opcodes now have handling. Guest probe `io_uring_probe`
+  covers ~70 markers incl. CQ overflow backpressure, fork during
+  in-flight read, and close-cancel; regressions green (pid1_reap,
+  seccomp, vdso, job_control, epoll_basic, sendfile). Known v1
+  simplifications:
   LINK_TIMEOUT chain expiry approximated as a plain timeout; SQPOLL
   poll granularity is 1 tick (`sq_thread_idle` not honoured as a park
   duration); the shared pbuf-ring mmap page is not populated (buffer
