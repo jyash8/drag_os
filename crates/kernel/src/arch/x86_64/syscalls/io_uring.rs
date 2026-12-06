@@ -249,22 +249,29 @@ const CQ_OVERFLOW: u64 = 0x10;
 const CQ_FLAGS: u64 = 0x14;
 const CQ_CQES: u64 = 0x18;
 
-/// One io_uring ring context.
-#[derive(Clone)]
-struct RingContext {
+/// One io_uring ring context. Immutable geometry + owner outside the
+/// lock; mutable kernel-side ring state inside `inner` so workers
+/// (Task 3) and enter can share one `Arc<RingContext>` without cloning
+/// the whole context through the registry (the old clone-on-every-call
+/// design also lost concurrent sq_head/cq_tail updates).
+pub struct RingContext {
     sq_entries: u32,
     cq_entries: u32,
-    /// Physical base of the SQ ring page.
     sq_ring_phys: u64,
-    /// Physical base of the CQ ring page.
     cq_ring_phys: u64,
-    /// Physical base of the SQE array.
     sqes_phys: u64,
-    /// Userspace virtual address of the SQ ring page (0 until mmap'd).
+    /// Owning process (pinned for worker mm switches, Task 3).
+    owner: Arc<SpinLock<crate::tasks::Process>>,
+    /// Set when the ring fd is closed / owner exits: workers drain and
+    /// exit; new submissions are refused. (Task 3 wires the drain.)
+    released: core::sync::atomic::AtomicBool,
+    inner: SpinLock<RingInner>,
+}
+
+struct RingInner {
+    /// Userspace virtual addresses (0 until mmap'd).
     sq_ring_uaddr: u64,
-    /// Userspace virtual address of the CQ ring page (0 until mmap'd).
     cq_ring_uaddr: u64,
-    /// Userspace virtual address of the SQE array (0 until mmap'd).
     sqes_uaddr: u64,
     /// Registered fixed files (IOSQE_FIXED_FILE). Index -> fd.
     registered_files: alloc::vec::Vec<i32>,
@@ -276,8 +283,32 @@ struct RingContext {
     frames: Vec<u64>,
 }
 
-/// Global registry of ring contexts, indexed by a small integer.
-static RING_CTX: SpinLock<alloc::vec::Vec<Option<RingContext>>> =
+impl RingContext {
+    fn new(sq_entries: u32, cq_entries: u32, sq_ring_phys: u64, cq_ring_phys: u64,
+           sqes_phys: u64, owner: Arc<SpinLock<crate::tasks::Process>>, frames: Vec<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            sq_entries,
+            cq_entries,
+            sq_ring_phys,
+            cq_ring_phys,
+            sqes_phys,
+            owner,
+            released: core::sync::atomic::AtomicBool::new(false),
+            inner: SpinLock::new(RingInner {
+                sq_ring_uaddr: 0,
+                cq_ring_uaddr: 0,
+                sqes_uaddr: 0,
+                registered_files: alloc::vec::Vec::new(),
+                sq_head: 0,
+                cq_tail: 0,
+                frames,
+            }),
+        })
+    }
+}
+
+/// Global registry of ring contexts: slot -> shared ring.
+static RING_CTX: SpinLock<alloc::vec::Vec<Option<Arc<RingContext>>>> =
     SpinLock::new(alloc::vec::Vec::new());
 
 fn alloc_ring_slot() -> u32 {
@@ -291,12 +322,12 @@ fn alloc_ring_slot() -> u32 {
     (rings.len() - 1) as u32
 }
 
-fn ring_get(slot: u32) -> Option<RingContext> {
+fn ring_get(slot: u32) -> Option<Arc<RingContext>> {
     let rings = RING_CTX.lock();
     rings.get(slot as usize).and_then(|s| s.as_ref().cloned())
 }
 
-fn ring_put(slot: u32, ctx: RingContext) {
+fn ring_put(slot: u32, ctx: Arc<RingContext>) {
     let mut rings = RING_CTX.lock();
     if (slot as usize) < rings.len() {
         rings[slot as usize] = Some(ctx);
@@ -550,25 +581,19 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
 
     let slot = alloc_ring_slot();
 
-    let ctx = RingContext {
+    let owner = match crate::tasks::current_thread() {
+        Some(t) => t.process.clone(),
+        None => return EBADF,
+    };
+    let ctx = RingContext::new(
         sq_entries,
         cq_entries,
-        sq_ring_phys: sq_frames[0],
-        cq_ring_phys: cq_frames[0],
-        sqes_phys: sqe_frames[0],
-        sq_ring_uaddr: 0,
-        cq_ring_uaddr: 0,
-        sqes_uaddr: 0,
-        registered_files: alloc::vec::Vec::new(),
-        sq_head: 0,
-        cq_tail: 0,
-        frames: sq_frames
-            .iter()
-            .chain(cq_frames.iter())
-            .chain(sqe_frames.iter())
-            .copied()
-            .collect(),
-    };
+        sq_frames[0],
+        cq_frames[0],
+        sqe_frames[0],
+        owner,
+        sq_frames.iter().chain(cq_frames.iter()).chain(sqe_frames.iter()).copied().collect(),
+    );
 
     let ret_params = build_params(sq_entries, cq_entries);
 
@@ -626,8 +651,8 @@ pub(super) fn is_ring_fd(fd: usize) -> bool {
     }
 }
 
-/// Look up the RingContext for an io_uring fd.
-fn ring_from_fd(fd: usize) -> Option<RingContext> {
+/// Look up the shared RingContext for an io_uring fd.
+fn ring_from_fd(fd: usize) -> Option<Arc<RingContext>> {
     let t = crate::tasks::current_thread()?;
     let p = t.process.lock();
     let open = p.fd_table.get(fd).cloned().flatten()?;
@@ -667,7 +692,7 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
         _ => return EINVAL,
     };
 
-    let mut ctx = match ring_from_fd(fd) {
+    let ctx = match ring_from_fd(fd) {
         Some(c) => c,
         None => return EBADF,
     };
@@ -771,23 +796,20 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
     }
 
     // Record the mapping in the ring context.
-    match region {
-        0 => ctx.sq_ring_uaddr = uaddr,
-        1 => ctx.cq_ring_uaddr = uaddr,
-        _ => ctx.sqes_uaddr = uaddr,
+    {
+        let mut inner = ctx.inner.lock();
+        match region {
+            0 => inner.sq_ring_uaddr = uaddr,
+            1 => inner.cq_ring_uaddr = uaddr,
+            _ => inner.sqes_uaddr = uaddr,
+        }
     }
-    let slot = match fd_slot_from_fd(fd) {
-        Some(s) => s,
-        None => return uaddr,
-    };
-    ring_put(slot, ctx);
-
     uaddr
 }
 
 /// sys_io_uring_register(fd, opcode, arg, nr_args) -> count
 pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32) -> u64 {
-    let mut ctx = match ring_from_fd(fd as usize) {
+    let ctx = match ring_from_fd(fd as usize) {
         Some(c) => c,
         None => return EBADF,
     };
@@ -806,13 +828,7 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
                 let f = unsafe { core::ptr::read_unaligned((arg + (i * 4) as u64) as *const i32) };
                 fds.push(f);
             }
-            ctx.registered_files = fds;
-
-            let slot = match fd_slot_from_fd(fd as usize) {
-                Some(s) => s,
-                None => return EBADF,
-            };
-            ring_put(slot, ctx);
+            ctx.inner.lock().registered_files = fds;
             nr_args as u64
         }
         IORING_REGISTER_EVENTFD => {
@@ -828,6 +844,109 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
     }
 }
 
+/// Resolve one SQE's target fd to a shared OpenFile: fixed-file table
+/// first (IOSQE_FIXED_FILE), then the OWNER's fd table (brief
+/// process.lock(), dropped before any IO). None => EBADF at the call site.
+fn resolve_open_file(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, sqe: &IoUringSqe) -> Option<Arc<SpinLock<OpenFile>>> {
+    let target_fd = if sqe.flags & IOSQE_FIXED_FILE != 0 {
+        ctx.inner.lock().registered_files.get(sqe.fd as usize).copied().unwrap_or(-1)
+    } else {
+        sqe.fd
+    };
+    if target_fd < 0 {
+        return None;
+    }
+    let p = owner.lock();
+    p.fd_table.get(target_fd as usize).cloned().flatten()
+}
+
+/// Execute one SQE against the owner process WITHOUT holding
+/// process.lock() across IO (each op snapshots its OpenFile first).
+/// Shared by the inline fast path here and the per-ring workers
+/// (Task 3), which additionally pin the owner mm around the call.
+/// Returns the CQE `res` value.
+fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, sqe: &IoUringSqe) -> i64 {
+    match sqe.opcode {
+        IORING_OP_NOP => 0,
+        IORING_OP_READV => {
+            match resolve_open_file(owner, ctx, sqe) {
+                Some(f) => match do_read(&f, sqe.addr, sqe.len) {
+                    Ok(n) => n as i64,
+                    Err(e) => e as i64,
+                },
+                None => -(EBADF as i64),
+            }
+        }
+        IORING_OP_WRITEV => {
+            match resolve_open_file(owner, ctx, sqe) {
+                Some(f) => match do_write(&f, sqe.addr, sqe.len) {
+                    Ok(n) => n as i64,
+                    Err(e) => e as i64,
+                },
+                None => -(EBADF as i64),
+            }
+        }
+        IORING_OP_FSYNC => 0,
+        IORING_OP_FALLOCATE => 0,
+        IORING_OP_READ => {
+            match resolve_open_file(owner, ctx, sqe) {
+                Some(f) => match do_read_at(&f, sqe.addr, sqe.len, sqe.off) {
+                    Ok(n) => n as i64,
+                    Err(e) => e as i64,
+                },
+                None => -(EBADF as i64),
+            }
+        }
+        IORING_OP_WRITE => {
+            match resolve_open_file(owner, ctx, sqe) {
+                Some(f) => match do_write_at(&f, sqe.addr, sqe.len, sqe.off) {
+                    Ok(n) => n as i64,
+                    Err(e) => e as i64,
+                },
+                None => -(EBADF as i64),
+            }
+        }
+        _ => -(EINVAL as i64),
+    }
+}
+
+/// Post one CQE at the ring's kernel tail. Caller must have claimed the
+/// slot (enter's inline path claims to_submit slots in a batch; workers
+/// claim under `inner`). Never overwrites unconsumed CQEs: returns
+/// false when the CQ ring is full (caller keeps the SQE pending —
+/// Task 2 decision: inline path reports via SQ_DROPPED accounting in
+/// `enter`; full backpressure semantics land with the probe in Task 8).
+fn post_cqe(ctx: &RingContext, user_data: u64, res: i64, flags: u32) -> bool {
+    // NOTE: caller holds no lock; serialization is via the claim in
+    // `inner` (cq_tail advanced under lock before the user-memory write).
+    let cq_uaddr = ctx.inner.lock().cq_ring_uaddr;
+    if cq_uaddr == 0 {
+        return false;
+    }
+    let cq_mask = ctx.cq_entries - 1;
+    let tail = ctx.inner.lock().cq_tail;
+    // Capacity check against the user-visible head.
+    let head = unsafe { core::ptr::read_volatile((cq_uaddr + CQ_HEAD) as *const u32) };
+    if tail.wrapping_sub(head) & cq_mask >= ctx.cq_entries - 1 {
+        // overflow bookkeeping (CQ_OVERFLOW word)
+        unsafe {
+            let p = (cq_uaddr + CQ_OVERFLOW) as *mut u32;
+            core::ptr::write_volatile(p, core::ptr::read_volatile(p).wrapping_add(1));
+        }
+        return false;
+    }
+    let idx = tail & cq_mask;
+    unsafe {
+        core::ptr::write_unaligned(
+            (cq_uaddr + CQ_CQES + idx as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
+            IoUringCqe { user_data, res: res as i32, flags },
+        );
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        core::ptr::write_volatile((cq_uaddr + CQ_TAIL) as *mut u32, tail.wrapping_add(1));
+    }
+    true
+}
+
 /// sys_io_uring_enter(fd, to_submit, min_complete, flags, sig) -> submitted
 pub(super) fn sys_io_uring_enter(
     fd: u64,
@@ -836,192 +955,119 @@ pub(super) fn sys_io_uring_enter(
     flags: u32,
     _sig: u64,
 ) -> u64 {
-    let mut ctx = match ring_from_fd(fd as usize) {
+    let ctx = match ring_from_fd(fd as usize) {
         Some(c) => c,
         None => return EBADF,
     };
 
-    if ctx.sq_ring_uaddr == 0 || ctx.cq_ring_uaddr == 0 || ctx.sqes_uaddr == 0 {
+    let (sq_ring_uaddr, cq_ring_uaddr, sqes_uaddr, sq_head) = {
+        let inner = ctx.inner.lock();
+        (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr, inner.sq_head)
+    };
+    if sq_ring_uaddr == 0 || cq_ring_uaddr == 0 || sqes_uaddr == 0 {
         // The rings have not been mapped yet; there is nothing to submit.
         return 0;
     }
 
     let sq_mask = ctx.sq_entries - 1;
-    let cq_mask = ctx.cq_entries - 1;
 
-    // Read the SQ tail the user wrote.
     let sq_tail = unsafe {
-        core::ptr::read_volatile((ctx.sq_ring_uaddr + SQ_TAIL) as *const u32)
+        core::ptr::read_volatile((sq_ring_uaddr + SQ_TAIL) as *const u32)
     };
-
-    let available = (sq_tail.wrapping_sub(ctx.sq_head)) & sq_mask;
+    let available = (sq_tail.wrapping_sub(sq_head)) & sq_mask;
     let to_submit = to_submit.min(available);
     if to_submit == 0 {
         return 0;
     }
 
-    // Read the SQEs. The SQ ring's `array[]` maps each ring slot to an SQE
-    // index, so the kernel must follow it -- reading SQEs sequentially is
-    // only correct when the client happened to fill them in order.
+    // Snapshot SQEs first (brief validation only; execution happens
+    // per-op below with NO locks held across IO).
     let sqe_array_size = (to_submit as usize) * SQE_SIZE;
-    if !validate_user_read_range(ctx.sqes_uaddr, sqe_array_size) {
+    if !validate_user_read_range(sqes_uaddr, sqe_array_size) {
         return EFAULT;
     }
-    if !validate_user_read_range(ctx.sq_ring_uaddr + SQ_ARRAY, 4) {
+    if !validate_user_read_range(sq_ring_uaddr + SQ_ARRAY, 4) {
         return EFAULT;
     }
     let mut sqes: alloc::vec::Vec<IoUringSqe> = alloc::vec::Vec::with_capacity(to_submit as usize);
     for i in 0..to_submit {
-        let slot = (ctx.sq_head.wrapping_add(i)) & sq_mask;
+        let slot = (sq_head.wrapping_add(i)) & sq_mask;
         let sqe_index = unsafe {
-            core::ptr::read_volatile((ctx.sq_ring_uaddr + SQ_ARRAY + slot as u64 * 4) as *const u32)
+            core::ptr::read_volatile((sq_ring_uaddr + SQ_ARRAY + slot as u64 * 4) as *const u32)
         } & sq_mask;
         let sqe = unsafe {
             core::ptr::read_unaligned(
-                (ctx.sqes_uaddr + sqe_index as u64 * SQE_SIZE as u64) as *const IoUringSqe,
+                (sqes_uaddr + sqe_index as u64 * SQE_SIZE as u64) as *const IoUringSqe,
             )
         };
         sqes.push(sqe);
     }
 
-    // Process each SQE.
-    let mut cqes: alloc::vec::Vec<IoUringCqe> = alloc::vec::Vec::with_capacity(to_submit as usize);
-    let t = match crate::tasks::current_thread() {
-        Some(t) => t,
-        None => return EBADF,
+    // Execute inline, one by one. Claim CQ slots in batch under `inner`
+    // so concurrent workers (Task 3) cannot interleave tails: reserve
+    // `to_submit` slots, then post into them in order. Overflow beyond
+    // free CQ space: remaining SQEs stay pending (sq_head does not
+    // advance past posted ones) and SQ_DROPPED accounts the rest.
+    let mut claimed = 0u32;
+    {
+        let mut inner = ctx.inner.lock();
+        let head = unsafe { core::ptr::read_volatile((cq_ring_uaddr + CQ_HEAD) as *const u32) };
+        let cq_mask = ctx.cq_entries - 1;
+        let used = inner.cq_tail.wrapping_sub(head) & cq_mask;
+        let free_slots = ctx.cq_entries - 1 - used;
+        claimed = to_submit.min(free_slots);
+        if claimed < to_submit {
+            unsafe {
+                let p = (sq_ring_uaddr + SQ_DROPPED) as *mut u32;
+                core::ptr::write_volatile(p, core::ptr::read_volatile(p).wrapping_add(to_submit - claimed));
+            }
+        }
+        inner.cq_tail = inner.cq_tail.wrapping_add(claimed);
+    }
+    let cq_mask = ctx.cq_entries - 1;
+    let first_cqe = {
+        let inner = ctx.inner.lock();
+        inner.cq_tail.wrapping_sub(claimed)
     };
-    let p = t.process.lock();
-
-    for sqe in &sqes {
-        let res: i64 = match sqe.opcode {
-            IORING_OP_NOP => 0,
-            IORING_OP_READV => {
-                let target_fd = if sqe.flags & IOSQE_FIXED_FILE != 0 {
-                    ctx.registered_files
-                        .get(sqe.fd as usize)
-                        .copied()
-                        .unwrap_or(-1)
-                } else {
-                    sqe.fd
-                };
-                match do_read(&p, target_fd, sqe.addr, sqe.len) {
-                    Ok(n) => n as i64,
-                    Err(e) => e as i64,
-                }
-            }
-            IORING_OP_WRITEV => {
-                let target_fd = if sqe.flags & IOSQE_FIXED_FILE != 0 {
-                    ctx.registered_files
-                        .get(sqe.fd as usize)
-                        .copied()
-                        .unwrap_or(-1)
-                } else {
-                    sqe.fd
-                };
-                match do_write(&p, target_fd, sqe.addr, sqe.len) {
-                    Ok(n) => n as i64,
-                    Err(e) => e as i64,
-                }
-            }
-            IORING_OP_FSYNC => 0,
-            IORING_OP_FALLOCATE => 0,
-            IORING_OP_READ => {
-                // IORING_OP_READ carries an explicit offset; it is not a
-                // positional read.
-                let target_fd = if sqe.flags & IOSQE_FIXED_FILE != 0 {
-                    ctx.registered_files
-                        .get(sqe.fd as usize)
-                        .copied()
-                        .unwrap_or(-1)
-                } else {
-                    sqe.fd
-                };
-                match do_read_at(&p, target_fd, sqe.addr, sqe.len, sqe.off) {
-                    Ok(n) => n as i64,
-                    Err(e) => e as i64,
-                }
-            }
-            IORING_OP_WRITE => {
-                let target_fd = if sqe.flags & IOSQE_FIXED_FILE != 0 {
-                    ctx.registered_files
-                        .get(sqe.fd as usize)
-                        .copied()
-                        .unwrap_or(-1)
-                } else {
-                    sqe.fd
-                };
-                match do_write_at(&p, target_fd, sqe.addr, sqe.len, sqe.off) {
-                    Ok(n) => n as i64,
-                    Err(e) => e as i64,
-                }
-            }
-            _ => -(EINVAL as i64),
-        };
-        cqes.push(IoUringCqe {
-            user_data: sqe.user_data,
-            res: res as i32,
-            flags: 0,
-        });
-    }
-
-    drop(p);
-
-    // Write the CQEs into the CQ ring at the kernel's tail position.
-    let cqe_array_size = cqes.len() * CQE_SIZE;
-    if !validate_user_write_range(ctx.cq_ring_uaddr + CQ_CQES, cqe_array_size) {
-        return EFAULT;
-    }
-    for (i, cqe) in cqes.iter().enumerate() {
+    let mut posted = 0u32;
+    for (i, sqe) in sqes.iter().take(claimed as usize).enumerate() {
+        let res = execute_sqe(&ctx.owner, &ctx, sqe);
         unsafe {
             core::ptr::write_unaligned(
-                (ctx.cq_ring_uaddr + CQ_CQES + i as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
-                *cqe,
+                (cq_ring_uaddr + CQ_CQES + ((first_cqe + i as u32) & cq_mask) as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
+                IoUringCqe { user_data: sqe.user_data, res: res as i32, flags: 0 },
             );
         }
+        posted += 1;
     }
-
-    // Publish the new CQ tail, then advance the SQ head.
-    let new_cq_tail = ctx.cq_tail.wrapping_add(cqes.len() as u32) & cq_mask;
     unsafe {
-        core::ptr::write_volatile((ctx.cq_ring_uaddr + CQ_TAIL) as *mut u32, new_cq_tail);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        core::ptr::write_volatile((cq_ring_uaddr + CQ_TAIL) as *mut u32, first_cqe.wrapping_add(claimed));
         core::ptr::write_volatile(
-            (ctx.sq_ring_uaddr + SQ_HEAD) as *mut u32,
-            ctx.sq_head.wrapping_add(to_submit) & sq_mask,
+            (sq_ring_uaddr + SQ_HEAD) as *mut u32,
+            sq_head.wrapping_add(posted) & sq_mask,
         );
     }
-    ctx.cq_tail = new_cq_tail;
-    ctx.sq_head = ctx.sq_head.wrapping_add(to_submit) & sq_mask;
-
-    let slot = match fd_slot_from_fd(fd as usize) {
-        Some(s) => s,
-        None => return to_submit as u64,
-    };
-    ring_put(slot, ctx);
-
-    crate::tasks::set_current_thread(Some(t));
+    {
+        let mut inner = ctx.inner.lock();
+        inner.sq_head = sq_head.wrapping_add(posted) & sq_mask;
+    }
 
     let _ = flags;
-    to_submit as u64
+    posted as u64
 }
 
-/// Read `len` bytes from `fd` into the userspace buffer `addr`.
-fn do_read(p: &crate::tasks::Process, fd: i32, addr: u64, len: u32) -> Result<usize, u64> {
-    if fd < 0 {
-        return Err(EBADF);
-    }
-    let open_opt = p.fd_table.get(fd as usize).cloned().flatten();
-    let Some(open_arc) = open_opt else {
-        return Err(EBADF);
-    };
+/// Read `len` bytes via a resolved OpenFile into the userspace buffer
+/// `addr`. No process lock is held (fd resolution happened in
+/// `resolve_open_file`).
+fn do_read(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<usize, u64> {
     let mut open = open_arc.lock();
-
     if addr == 0 || len == 0 {
         return Ok(0);
     }
     if !validate_user_write_range(addr, len as usize) {
         return Err(EFAULT);
     }
-
     let mut buf = vec![0u8; len as usize];
     let n = open.read(&mut buf, 0)?;
     if n > 0 {
@@ -1032,52 +1078,35 @@ fn do_read(p: &crate::tasks::Process, fd: i32, addr: u64, len: u32) -> Result<us
     Ok(n)
 }
 
-/// Write `len` bytes from the userspace buffer `addr` to `fd`.
-fn do_write(p: &crate::tasks::Process, fd: i32, addr: u64, len: u32) -> Result<usize, u64> {
-    if fd < 0 {
-        return Err(EBADF);
-    }
-    let open_opt = p.fd_table.get(fd as usize).cloned().flatten();
-    let Some(open_arc) = open_opt else {
-        return Err(EBADF);
-    };
+/// Write `len` bytes from the userspace buffer `addr` via a resolved
+/// OpenFile. Copies to a kernel buffer first: workers may park mid-op
+/// with the owner mm pinned, and the copy keeps the source stable.
+fn do_write(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<usize, u64> {
     let mut open = open_arc.lock();
-
     if addr == 0 || len == 0 {
         return Ok(0);
     }
     if !validate_user_read_range(addr, len as usize) {
         return Err(EFAULT);
     }
-
-    let buf = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) };
-    open.write(buf)
+    let buf = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) }.to_vec();
+    open.write(&buf)
 }
 
-/// Read `len` bytes from `fd` at `offset` into the userspace buffer `addr`.
+/// Read `len` bytes via a resolved OpenFile at `offset` into `addr`.
 fn do_read_at(
-    p: &crate::tasks::Process,
-    fd: i32,
+    open_arc: &Arc<SpinLock<OpenFile>>,
     addr: u64,
     len: u32,
     offset: u64,
 ) -> Result<usize, u64> {
-    if fd < 0 {
-        return Err(EBADF);
-    }
-    let open_opt = p.fd_table.get(fd as usize).cloned().flatten();
-    let Some(open_arc) = open_opt else {
-        return Err(EBADF);
-    };
     let open = open_arc.lock();
-
     if addr == 0 || len == 0 {
         return Ok(0);
     }
     if !validate_user_write_range(addr, len as usize) {
         return Err(EFAULT);
     }
-
     let mut buf = vec![0u8; len as usize];
     let n = match &open.vnode {
         crate::fs::vfs::VNode::FsNode { node, .. } => {
@@ -1103,30 +1132,21 @@ fn do_read_at(
     Ok(n)
 }
 
-/// Write `len` bytes from the userspace buffer `addr` to `fd` at `offset`.
+/// Write `len` bytes from `addr` via a resolved OpenFile at `offset`.
 fn do_write_at(
-    p: &crate::tasks::Process,
-    fd: i32,
+    open_arc: &Arc<SpinLock<OpenFile>>,
     addr: u64,
     len: u32,
     offset: u64,
 ) -> Result<usize, u64> {
-    if fd < 0 {
-        return Err(EBADF);
-    }
-    let open_opt = p.fd_table.get(fd as usize).cloned().flatten();
-    let Some(open_arc) = open_opt else {
-        return Err(EBADF);
-    };
-
     if addr == 0 || len == 0 {
         return Ok(0);
     }
     if !validate_user_read_range(addr, len as usize) {
         return Err(EFAULT);
     }
-    let buf = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) };
-
+    let buf_owned = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) }.to_vec();
+    let buf: &[u8] = &buf_owned;
     let mut open = open_arc.lock();
     match &mut open.vnode {
         crate::fs::vfs::VNode::FsNode { node, .. } => match node.write_at(offset as usize, buf) {
