@@ -279,6 +279,10 @@ struct RingInner {
     sq_head: u32,
     /// Kernel's write position in the CQ ring.
     cq_tail: u32,
+    /// SQEs handed to per-ring workers (Task 3). Guarded by `inner`.
+    work_queue: alloc::collections::VecDeque<IoUringSqe>,
+    /// Number of kernel workers spawned for this ring (lazy, max 2).
+    workers_spawned: u32,
     /// Backing frames, kept so they are not freed while the ring lives.
     frames: Vec<u64>,
 }
@@ -301,6 +305,8 @@ impl RingContext {
                 registered_files: alloc::vec::Vec::new(),
                 sq_head: 0,
                 cq_tail: 0,
+                work_queue: alloc::collections::VecDeque::new(),
+                workers_spawned: 0,
                 frames,
             }),
         })
@@ -910,41 +916,139 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
     }
 }
 
-/// Post one CQE at the ring's kernel tail. Caller must have claimed the
-/// slot (enter's inline path claims to_submit slots in a batch; workers
-/// claim under `inner`). Never overwrites unconsumed CQEs: returns
-/// false when the CQ ring is full (caller keeps the SQE pending —
-/// Task 2 decision: inline path reports via SQ_DROPPED accounting in
-/// `enter`; full backpressure semantics land with the probe in Task 8).
-fn post_cqe(ctx: &RingContext, user_data: u64, res: i64, flags: u32) -> bool {
-    // NOTE: caller holds no lock; serialization is via the claim in
-    // `inner` (cq_tail advanced under lock before the user-memory write).
-    let cq_uaddr = ctx.inner.lock().cq_ring_uaddr;
-    if cq_uaddr == 0 {
-        return false;
+/// Snapshot up to `n` SQEs starting at `sq_head` (following the ring
+/// array indirection). Caller validated the ranges. Shared by enter
+/// (inline path) and workers.
+fn snapshot_sqes(ctx: &RingContext, sq_ring_uaddr: u64, sqes_uaddr: u64, sq_head: u32, n: u32) -> alloc::vec::Vec<IoUringSqe> {
+    let sq_mask = ctx.sq_entries - 1;
+    let mut out = alloc::vec::Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let slot = (sq_head.wrapping_add(i)) & sq_mask;
+        let sqe_index = unsafe {
+            core::ptr::read_volatile((sq_ring_uaddr + SQ_ARRAY + slot as u64 * 4) as *const u32)
+        } & sq_mask;
+        let sqe = unsafe {
+            core::ptr::read_unaligned(
+                (sqes_uaddr + sqe_index as u64 * SQE_SIZE as u64) as *const IoUringSqe,
+            )
+        };
+        out.push(sqe);
     }
-    let cq_mask = ctx.cq_entries - 1;
-    let tail = ctx.inner.lock().cq_tail;
-    // Capacity check against the user-visible head.
-    let head = unsafe { core::ptr::read_volatile((cq_uaddr + CQ_HEAD) as *const u32) };
-    if tail.wrapping_sub(head) & cq_mask >= ctx.cq_entries - 1 {
-        // overflow bookkeeping (CQ_OVERFLOW word)
-        unsafe {
-            let p = (cq_uaddr + CQ_OVERFLOW) as *mut u32;
-            core::ptr::write_volatile(p, core::ptr::read_volatile(p).wrapping_add(1));
+    out
+}
+
+/// Per-ring worker entry (Task 3, `fn(u64) -> !` over `arg = ring_id`).
+/// Drains the ring's work queue, pinning the owner's mm around each
+/// item, posting CQEs, parking on IoWait when empty. Exits when the
+/// ring is released and the queue is drained. Resolution of `arg`
+/// (phys base) back to the RingContext goes through the registry.
+fn ring_worker(ring_id: u64) -> ! {
+    let ctx = match ring_ctx_by_id(ring_id) {
+        Some(c) => c,
+        None => loop {
+            crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id });
+        },
+    };
+    loop {
+        let item = ctx.inner.lock().work_queue.pop_front();
+        match item {
+            Some(sqe) => {
+                let owner_cr3 = ctx.owner.lock().cr3;
+                unsafe {
+                    crate::arch::x86_64::cpu::write_cr3(owner_cr3);
+                }
+                let res = execute_sqe(&ctx.owner, &ctx, &sqe);
+                post_cqe(&ctx, sqe.user_data, res, 0);
+                unsafe {
+                    crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
+                }
+            }
+            None => {
+                if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id });
+            }
         }
-        return false;
     }
-    let idx = tail & cq_mask;
+    // Worker exit: retire this Thread. Threads are never reaped by
+    // PID 1 (no PROCESS_TABLE entry); exit_current_thread parks it on
+    // the next dispatch forever — acceptable for the bounded worker
+    // lifetime (rings are long-lived; Task 8 counts them).
+    crate::tasks::exit_current_thread(0);
+}
+
+/// Find a live ring by its stable id (SQ ring phys base).
+fn ring_ctx_by_id(ring_id: u64) -> Option<Arc<RingContext>> {
+    let rings = RING_CTX.lock();
+    rings.iter().filter_map(|s| s.as_ref()).find(|c| c.ring_id() == ring_id).cloned()
+}
+
+/// Lazily spawn up to 2 workers for `ctx` (once mappings exist).
+fn ensure_workers(ctx: &Arc<RingContext>) {
+    let spawn = {
+        let mut inner = ctx.inner.lock();
+        if inner.workers_spawned >= 2 || inner.sq_ring_uaddr == 0 {
+            false
+        } else {
+            inner.workers_spawned += 1;
+            true
+        }
+    };
+    if spawn {
+        crate::tasks::kthread_spawn(ring_worker, ctx.ring_id());
+    }
+}
+
+/// Post one CQE. Claims the next CQ slot under `inner` (so concurrent
+/// posters — inline enter + workers — can never interleave tails),
+/// writes the entry at the claimed index, then publishes the new tail.
+/// Returns false when the CQ ring is full (CQ_OVERFLOW bumped; caller
+/// keeps the work pending — full backpressure semantics in Task 8).
+fn post_cqe(ctx: &RingContext, user_data: u64, res: i64, flags: u32) -> bool {
+    let cq_mask = ctx.cq_entries - 1;
+    let (cq_uaddr, idx) = {
+        let mut inner = ctx.inner.lock();
+        if inner.cq_ring_uaddr == 0 {
+            return false;
+        }
+        let head = unsafe { core::ptr::read_volatile((inner.cq_ring_uaddr + CQ_HEAD) as *const u32) };
+        if inner.cq_tail.wrapping_sub(head) & cq_mask >= ctx.cq_entries - 1 {
+            unsafe {
+                let p = (inner.cq_ring_uaddr + CQ_OVERFLOW) as *mut u32;
+                core::ptr::write_volatile(p, core::ptr::read_volatile(p).wrapping_add(1));
+            }
+            return false;
+        }
+        let idx = inner.cq_tail & cq_mask;
+        inner.cq_tail = inner.cq_tail.wrapping_add(1);
+        (inner.cq_ring_uaddr, idx)
+    };
     unsafe {
         core::ptr::write_unaligned(
             (cq_uaddr + CQ_CQES + idx as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
             IoUringCqe { user_data, res: res as i32, flags },
         );
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        core::ptr::write_volatile((cq_uaddr + CQ_TAIL) as *mut u32, tail.wrapping_add(1));
+        let new_tail = {
+            let inner = ctx.inner.lock();
+            inner.cq_tail
+        };
+        core::ptr::write_volatile((cq_uaddr + CQ_TAIL) as *mut u32, new_tail);
     }
+    // Wake GETEVENTS waiters (Task 3 Step 3; harmless before that —
+    // no thread parks with a ring key yet).
+    crate::tasks::wake_io_waiters(ctx.ring_id());
     true
+}
+
+impl RingContext {
+    /// Stable ring id for IoWait keys: physical SQ ring base (unique
+    /// per ring — frames are never reused while the ring lives, and
+    /// the registry slot is not stable across close/reuse).
+    fn ring_id(&self) -> u64 {
+        self.sq_ring_phys
+    }
 }
 
 /// sys_io_uring_enter(fd, to_submit, min_complete, flags, sig) -> submitted
@@ -989,19 +1093,7 @@ pub(super) fn sys_io_uring_enter(
     if !validate_user_read_range(sq_ring_uaddr + SQ_ARRAY, 4) {
         return EFAULT;
     }
-    let mut sqes: alloc::vec::Vec<IoUringSqe> = alloc::vec::Vec::with_capacity(to_submit as usize);
-    for i in 0..to_submit {
-        let slot = (sq_head.wrapping_add(i)) & sq_mask;
-        let sqe_index = unsafe {
-            core::ptr::read_volatile((sq_ring_uaddr + SQ_ARRAY + slot as u64 * 4) as *const u32)
-        } & sq_mask;
-        let sqe = unsafe {
-            core::ptr::read_unaligned(
-                (sqes_uaddr + sqe_index as u64 * SQE_SIZE as u64) as *const IoUringSqe,
-            )
-        };
-        sqes.push(sqe);
-    }
+    let sqes = snapshot_sqes(&ctx, sq_ring_uaddr, sqes_uaddr, sq_head, to_submit);
 
     // Execute inline, one by one. Claim CQ slots in batch under `inner`
     // so concurrent workers (Task 3) cannot interleave tails: reserve
