@@ -1509,6 +1509,319 @@ fn netlink_reply_pid() -> u32 {
         .unwrap_or(0)
 }
 
+/// Append a netlink attribute (header + payload, 4-byte aligned) to `out`.
+fn nl_attr(out: &mut alloc::vec::Vec<u8>, attr_type: u16, payload: &[u8]) {
+    let len = (4 + payload.len()) as u16;
+    out.extend_from_slice(&len.to_ne_bytes());
+    out.extend_from_slice(&attr_type.to_ne_bytes());
+    out.extend_from_slice(payload);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// Build an RTM_NEWLINK message for one interface (ifinfomsg + attrs).
+fn build_newlink(
+    seq: u32,
+    pid: u32,
+    index: i32,
+    flags: u32,
+    ifi_type: u16,
+    name: &str,
+    mtu: u32,
+) -> alloc::vec::Vec<u8> {
+    let mut attrs: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut name_nul = name.as_bytes().to_vec();
+    name_nul.push(0);
+    nl_attr(&mut attrs, 3, &name_nul); // IFLA_IFNAME
+    nl_attr(&mut attrs, 2, &mtu.to_ne_bytes()); // IFLA_MTU
+    nl_attr(&mut attrs, 16, &[6u8]); // IFLA_OPERSTATE = IF_OPER_UP
+    let total = 32 + attrs.len();
+    let mut m = alloc::vec![0u8; total];
+    m[0..4].copy_from_slice(&(total as u32).to_ne_bytes());
+    m[4..6].copy_from_slice(&16u16.to_ne_bytes()); // RTM_NEWLINK
+    m[6..8].copy_from_slice(&2u16.to_ne_bytes()); // NLM_F_MULTI
+    m[8..12].copy_from_slice(&seq.to_ne_bytes());
+    m[12..16].copy_from_slice(&pid.to_ne_bytes());
+    // ifinfomsg @16: family=0 (AF_UNSPEC), pad, type, index, flags, change.
+    m[18..20].copy_from_slice(&ifi_type.to_ne_bytes());
+    m[20..24].copy_from_slice(&index.to_ne_bytes());
+    m[24..28].copy_from_slice(&flags.to_ne_bytes());
+    m[28..32].copy_from_slice(&flags.to_ne_bytes());
+    m[32..].copy_from_slice(&attrs);
+    m
+}
+
+/// Build an RTM_NEWADDR message for one IPv4 address (ifaddrmsg + attrs).
+fn build_newaddr(
+    seq: u32,
+    pid: u32,
+    prefixlen: u8,
+    scope: u8,
+    index: i32,
+    addr: [u8; 4],
+) -> alloc::vec::Vec<u8> {
+    let mut attrs: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    nl_attr(&mut attrs, 1, &addr); // IFA_ADDRESS
+    nl_attr(&mut attrs, 2, &addr); // IFA_LOCAL
+    let total = 24 + attrs.len();
+    let mut m = alloc::vec![0u8; total];
+    m[0..4].copy_from_slice(&(total as u32).to_ne_bytes());
+    m[4..6].copy_from_slice(&20u16.to_ne_bytes()); // RTM_NEWADDR
+    m[6..8].copy_from_slice(&2u16.to_ne_bytes()); // NLM_F_MULTI
+    m[8..12].copy_from_slice(&seq.to_ne_bytes());
+    m[12..16].copy_from_slice(&pid.to_ne_bytes());
+    // ifaddrmsg @16: family=AF_INET, prefixlen, flags=0, scope, index.
+    m[16] = 2;
+    m[17] = prefixlen;
+    m[19] = scope;
+    m[20..24].copy_from_slice(&index.to_ne_bytes());
+    m[24..].copy_from_slice(&attrs);
+    m
+}
+
+/// Interface ioctls on socket fds (SIOCGIF* family, numbers from
+/// <linux/sockios.h>): `lo` (index 1) exists in every netns; `eth0`
+/// (index 2, the root ns's virtio-net) only in the root netns.
+/// Returns None when `fd` is not a socket or `cmd` is not an interface
+/// ioctl (caller falls through to ENOTTY). bwrap's loopback setup
+/// starts with SIOCGIFINDEX("lo") — ENOTTY there was fatal.
+pub fn interface_ioctl(fd: i32, cmd: u64, argp: u64) -> Option<u64> {
+    if get_sock(fd).is_none() && get_inet(fd).is_none() && get_udp(fd).is_none() {
+        return None;
+    }
+    let netns = crate::tasks::current_thread()?.process.lock().namespaces.netns.clone();
+    let is_root = netns.is_root;
+
+    struct IfInfo {
+        index: i32,
+        flags: u32,
+        mtu: i32,
+        addr: [u8; 4],
+        netmask: [u8; 4],
+        hw_type: u16,
+    }
+    let resolve = |name: &str| -> Option<IfInfo> {
+        match name {
+            "lo" => Some(IfInfo {
+                index: 1,
+                flags: netns.lo_flags.load(core::sync::atomic::Ordering::Relaxed),
+                mtu: 65536,
+                addr: [127, 0, 0, 1],
+                netmask: [255, 0, 0, 0],
+                hw_type: 772, // ARPHRD_LOOPBACK
+            }),
+            "eth0" if is_root => Some(IfInfo {
+                index: 2,
+                flags: 0x1043, // UP|BROADCAST|RUNNING|MULTICAST
+                mtu: 1500,
+                addr: [10, 0, 2, 15],
+                netmask: [255, 255, 255, 0],
+                hw_type: 1, // ARPHRD_ETHER (no MAC accessor yet: zero addr)
+            }),
+            _ => None,
+        }
+    };
+    // struct ifreq is 32 bytes: name[16] @0, union @16.
+    if !crate::memory::space::validate_user_read_range(argp, 32)
+        || !crate::memory::space::validate_user_write_range(argp, 32)
+    {
+        return Some(super::EFAULT);
+    }
+    let read_name = || -> Option<alloc::string::String> {
+        let bytes = unsafe { core::slice::from_raw_parts(argp as *const u8, 16) };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(16);
+        alloc::string::String::from_utf8(bytes[..end].to_vec()).ok()
+    };
+    let write_sockaddr_in = |off: u64, addr: [u8; 4]| unsafe {
+        let p = argp.wrapping_add(off) as *mut u8;
+        core::ptr::write_bytes(p, 0, 16);
+        *(p as *mut u16) = 2; // AF_INET
+        core::ptr::copy_nonoverlapping(addr.as_ptr(), p.add(4), 4);
+    };
+
+    match cmd {
+        0x8933 => {
+            // SIOCGIFINDEX
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(i) => {
+                    unsafe { *(argp.wrapping_add(16) as *mut i32) = i.index };
+                    Some(0)
+                }
+                None => Some(super::ENODEV),
+            }
+        }
+        0x8910 => {
+            // SIOCGIFNAME
+            let index = unsafe { *(argp.wrapping_add(16) as *const i32) };
+            let name = match index {
+                1 => "lo",
+                2 if is_root => "eth0",
+                _ => return Some(super::ENODEV),
+            };
+            unsafe {
+                let p = argp as *mut u8;
+                core::ptr::write_bytes(p, 0, 16);
+                core::ptr::copy_nonoverlapping(name.as_ptr(), p, name.len());
+            }
+            Some(0)
+        }
+        0x8913 => {
+            // SIOCGIFFLAGS
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(i) => {
+                    unsafe { *(argp.wrapping_add(16) as *mut u16) = i.flags as u16 };
+                    Some(0)
+                }
+                None => Some(super::ENODEV),
+            }
+        }
+        0x8914 => {
+            // SIOCSIFFLAGS
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(_) => {
+                    let flags = unsafe { *(argp.wrapping_add(16) as *const u16) } as u32;
+                    if name == "lo" {
+                        netns.lo_flags.store(flags, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some(0)
+                }
+                None => Some(super::ENODEV),
+            }
+        }
+        0x8915 => {
+            // SIOCGIFADDR
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(i) => {
+                    write_sockaddr_in(16, i.addr);
+                    Some(0)
+                }
+                None => Some(super::ENODEV),
+            }
+        }
+        0x8916 => {
+            // SIOCSIFADDR (accepted, recorded nowhere — v1)
+            let name = read_name()?;
+            if resolve(&name).is_some() {
+                Some(0)
+            } else {
+                Some(super::ENODEV)
+            }
+        }
+        0x891b => {
+            // SIOCGIFNETMASK
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(i) => {
+                    write_sockaddr_in(16, i.netmask);
+                    Some(0)
+                }
+                None => Some(super::ENODEV),
+            }
+        }
+        0x8921 => {
+            // SIOCGIFMTU
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(i) => {
+                    unsafe { *(argp.wrapping_add(16) as *mut i32) = i.mtu };
+                    Some(0)
+                }
+                None => Some(super::ENODEV),
+            }
+        }
+        0x8927 => {
+            // SIOCGIFHWADDR
+            let name = read_name()?;
+            match resolve(&name) {
+                Some(i) => unsafe {
+                    let p = argp.wrapping_add(16) as *mut u8;
+                    core::ptr::write_bytes(p, 0, 16);
+                    *(p as *mut u16) = i.hw_type;
+                },
+                None => return Some(super::ENODEV),
+            }
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+/// Route a NETLINK_ROUTE (proto 0) send payload: dump enumeration
+/// (GETLINK/GETADDR) and ACK replies queued on the socket. Shared by
+/// sys_sendto and sys_sendmsg — bwrap's rtnl helpers use sendmsg, and
+/// without this branch they got EPIPE and fell back to failing ioctls.
+fn netlink_route_send(sock: &Arc<SpinLock<SockInner>>, data: &[u8]) {
+    if sock.lock().netlink_proto != 0 || data.len() < 16 {
+        return;
+    }
+    let msg_len = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let msg_type = u16::from_ne_bytes([data[4], data[5]]);
+    let msg_flags = u16::from_ne_bytes([data[6], data[7]]);
+    let msg_seq = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
+    if msg_flags & 0x300 != 0 {
+        // NLM_F_DUMP (NLM_F_ROOT|NLM_F_MATCH): enumerate this netns's
+        // interfaces/addresses, then NLMSG_DONE. The terminator is
+        // load-bearing: glibc's __check_pf (getaddrinfo) loops until
+        // DONE, and bwrap's loopback setup looks up `lo` via this dump
+        // first (ioctl only as fallback). Loopback always exists; eth0
+        // (the root ns's virtio-net, 10.0.2.15/24) only in root.
+        // IFLA_ADDRESS omitted for eth0 (no MAC accessor yet).
+        let reply_pid = netlink_reply_pid();
+        let (is_root_ns, lo_flags) = crate::tasks::current_thread()
+            .map(|t| {
+                let n = t.process.lock().namespaces.netns.clone();
+                let f = n.lo_flags.load(core::sync::atomic::Ordering::Relaxed);
+                (n.is_root, f | if f & 0x1 != 0 { 0x40 } else { 0 })
+            })
+            .unwrap_or((true, 0x49));
+        let mut replies: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+        if msg_type == 18 {
+            // RTM_GETLINK: lo flags from netns state (+RUNNING when UP),
+            // ARPHRD_LOOPBACK.
+            replies.push(build_newlink(msg_seq, reply_pid, 1, lo_flags, 772, "lo", 65536));
+            if is_root_ns {
+                replies.push(build_newlink(msg_seq, reply_pid, 2, 0x1043, 1, "eth0", 1500));
+            }
+        } else if msg_type == 22 {
+            // RTM_GETADDR: lo 127.0.0.1/8 host-scope; eth0 /24.
+            replies.push(build_newaddr(msg_seq, reply_pid, 8, 254, 1, [127, 0, 0, 1]));
+            if is_root_ns {
+                replies.push(build_newaddr(msg_seq, reply_pid, 24, 0, 2, [10, 0, 2, 15]));
+            }
+        }
+        for r in replies {
+            sock.lock().netlink_rx.push_back(r);
+        }
+        let mut done = alloc::vec![0u8; 20];
+        done[0..4].copy_from_slice(&(20u32).to_ne_bytes());
+        done[4..6].copy_from_slice(&(3u16).to_ne_bytes()); // NLMSG_DONE
+        done[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
+        done[12..16].copy_from_slice(&reply_pid.to_ne_bytes());
+        // done[16..20] = 0: nlmsgerr.error = 0, "no error".
+        sock.lock().netlink_rx.push_back(done);
+        crate::tasks::wake_pipe_waiters();
+    } else if msg_flags & 0x4 != 0 {
+        // NLM_F_ACK: reply with NLMSG_ERROR carrying error 0 and the
+        // echoed request header, which is what `rtnl_do_request` reads
+        // to decide the request succeeded.
+        let mut ack = alloc::vec![0u8; 36];
+        ack[0..4].copy_from_slice(&(36u32).to_ne_bytes());
+        ack[4..6].copy_from_slice(&(2u16).to_ne_bytes()); // NLMSG_ERROR
+        ack[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
+        ack[12..16].copy_from_slice(&netlink_reply_pid().to_ne_bytes());
+        // ack[16..20] = 0: nlmsgerr.error = 0 at offset 16.
+        let copy = msg_len.min(16).min(data.len());
+        ack[20..20 + copy].copy_from_slice(&data[..copy]);
+        sock.lock().netlink_rx.push_back(ack);
+        crate::tasks::wake_pipe_waiters();
+    }
+}
+
 pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_len: u64) -> u64 {
     // Real UDP via smoltcp.
     if let Some(udp) = get_udp(fd as i32) {
@@ -1588,40 +1901,8 @@ pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_
                 return super::EFAULT;
             }
             let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len as usize) };
-            if proto == 0 && data.len() >= 16 {
-                let msg_len = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
-                let msg_type = u16::from_ne_bytes([data[4], data[5]]);
-                let msg_flags = u16::from_ne_bytes([data[6], data[7]]);
-                let msg_seq = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
-                if msg_flags & 0x300 != 0 {
-                    // NLM_F_DUMP (NLM_F_ROOT|NLM_F_MATCH): we have no route or
-                    // address table to enumerate, but the caller's receive loop
-                    // runs until it sees NLMSG_DONE. glibc's __check_pf (called
-                    // from getaddrinfo) issues RTM_GETLINK/RTM_GETADDR dumps and
-                    // would otherwise block forever waiting for a terminator.
-                    let mut done = alloc::vec![0u8; 20];
-                    done[0..4].copy_from_slice(&(20u32).to_ne_bytes());
-                    done[4..6].copy_from_slice(&(3u16).to_ne_bytes()); // NLMSG_DONE
-                    done[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
-                    done[12..16].copy_from_slice(&netlink_reply_pid().to_ne_bytes());
-                    // done[16..20] = 0: nlmsgerr.error = 0, "no error".
-                    sock.lock().netlink_rx.push_back(done);
-                    crate::tasks::wake_pipe_waiters();
-                } else if msg_flags & 0x4 != 0 {
-                    // NLM_F_ACK: reply with NLMSG_ERROR carrying error 0 and
-                    // the echoed request header, which is what `rtnl_do_request`
-                    // reads to decide the request succeeded.
-                    let mut ack = alloc::vec![0u8; 36];
-                    ack[0..4].copy_from_slice(&(36u32).to_ne_bytes());
-                    ack[4..6].copy_from_slice(&(2u16).to_ne_bytes()); // NLMSG_ERROR
-                    ack[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
-                    ack[12..16].copy_from_slice(&netlink_reply_pid().to_ne_bytes());
-                    // nlmsgerr.error = 0 at offset 16.
-                    let copy = msg_len.min(16).min(data.len());
-                    ack[20..20 + copy].copy_from_slice(&data[..copy]);
-                    sock.lock().netlink_rx.push_back(ack);
-                    crate::tasks::wake_pipe_waiters();
-                }
+            if proto == 0 {
+                netlink_route_send(&sock, data);
             }
             return len;
         }
@@ -2120,6 +2401,13 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         c += clen.div_ceil(8) * 8;
     }
     let _ = open_file;
+
+    // Netlink route sockets: dump/ACK routing. bwrap's rtnl helpers use
+    // sendmsg; without this they got EPIPE below and fell back to ioctls.
+    if sock.lock().is_netlink && sock.lock().netlink_proto == 0 {
+        netlink_route_send(&sock, &payload);
+        return payload.len() as u64;
+    }
 
     loop {
         {

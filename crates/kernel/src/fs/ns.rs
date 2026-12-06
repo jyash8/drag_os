@@ -52,6 +52,10 @@ pub struct UserNamespace {
     /// the identity mapping. A child namespace with an empty map has no
     /// mapped ids: everything resolves to OVERFLOW_ID (Linux semantics).
     pub is_root: bool,
+    /// Parent namespace (None for root). Extent `outside` ids are in the
+    /// parent's id space, so kuid conversion recurses through here
+    /// (nested userns — bwrap creates two levels).
+    pub parent: Option<Arc<UserNamespace>>,
 }
 
 /// Monotonic source of unique user-namespace IDs, in Linux's nsfs inode
@@ -70,12 +74,13 @@ impl UserNamespace {
             setgroups_allowed: AtomicBool::new(true),
             owner_kuid: 0,
             is_root: true,
+            parent: None,
         })
     }
 
     /// New child user namespace: empty maps (all ids overflow until written),
     /// setgroups denied until `/proc/self/setgroups` is written.
-    pub fn new_child(owner_kuid: u32) -> Arc<Self> {
+    pub fn new_child(owner_kuid: u32, parent: Option<Arc<UserNamespace>>) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_USRNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             uid_map: SpinLock::new(Vec::new()),
@@ -83,65 +88,105 @@ impl UserNamespace {
             setgroups_allowed: AtomicBool::new(false),
             owner_kuid,
             is_root: false,
+            parent,
         })
     }
 
-    /// Map a kernel uid to a namespace-visible uid using the uid map.
-    /// Returns `OVERFLOW_ID` when no extent matches. An empty map is the
-    /// identity mapping only for the root namespace; a child namespace
-    /// with no written map has no mapped ids (all overflow).
+    /// Map a kernel uid to a namespace-visible uid. Extents' `outside`
+    /// ids are in the PARENT namespace's id space: convert kuid to a
+    /// parent-ns id first (recursively), then apply own extents.
+    /// Returns `OVERFLOW_ID` when no extent matches. An empty map is
+    /// the identity mapping only for the root namespace; a child
+    /// namespace with no written map has no mapped ids (all overflow).
     pub fn map_uid(&self, kuid: u32) -> u32 {
+        let parent_id = match &self.parent {
+            Some(p) => p.map_uid(kuid),
+            None => kuid,
+        };
+        if parent_id == OVERFLOW_ID && self.parent.is_some() {
+            return OVERFLOW_ID;
+        }
         let map = self.uid_map.lock();
         if map.is_empty() {
             return if self.is_root { kuid } else { OVERFLOW_ID };
         }
         for e in map.iter() {
-            if kuid >= e.outside && kuid < e.outside + e.len {
-                return e.inside + (kuid - e.outside);
+            if parent_id >= e.outside && parent_id < e.outside + e.len {
+                return e.inside + (parent_id - e.outside);
             }
         }
         OVERFLOW_ID
     }
 
-    /// Map a namespace-visible uid back to a kernel uid.
+    /// Map a namespace-visible uid back to a kernel uid (inverse of
+    /// `map_uid`, recursing through the parent chain).
     pub fn unmap_uid(&self, uid: u32) -> u32 {
-        let map = self.uid_map.lock();
-        if map.is_empty() {
-            return if self.is_root { uid } else { OVERFLOW_ID };
-        }
-        for e in map.iter() {
-            if uid >= e.inside && uid < e.inside + e.len {
-                return e.outside + (uid - e.inside);
+        let parent_id = {
+            let map = self.uid_map.lock();
+            if map.is_empty() {
+                return if self.is_root { uid } else { OVERFLOW_ID };
             }
+            let mut found = OVERFLOW_ID;
+            for e in map.iter() {
+                if uid >= e.inside && uid < e.inside + e.len {
+                    found = e.outside + (uid - e.inside);
+                    break;
+                }
+            }
+            found
+        };
+        if parent_id == OVERFLOW_ID {
+            return OVERFLOW_ID;
         }
-        OVERFLOW_ID
+        match &self.parent {
+            Some(p) => p.unmap_uid(parent_id),
+            None => parent_id,
+        }
     }
 
     /// Same for gids.
     pub fn map_gid(&self, kgid: u32) -> u32 {
+        let parent_id = match &self.parent {
+            Some(p) => p.map_gid(kgid),
+            None => kgid,
+        };
+        if parent_id == OVERFLOW_ID && self.parent.is_some() {
+            return OVERFLOW_ID;
+        }
         let map = self.gid_map.lock();
         if map.is_empty() {
             return if self.is_root { kgid } else { OVERFLOW_ID };
         }
         for e in map.iter() {
-            if kgid >= e.outside && kgid < e.outside + e.len {
-                return e.inside + (kgid - e.outside);
+            if parent_id >= e.outside && parent_id < e.outside + e.len {
+                return e.inside + (parent_id - e.outside);
             }
         }
         OVERFLOW_ID
     }
 
     pub fn unmap_gid(&self, gid: u32) -> u32 {
-        let map = self.gid_map.lock();
-        if map.is_empty() {
-            return if self.is_root { gid } else { OVERFLOW_ID };
-        }
-        for e in map.iter() {
-            if gid >= e.inside && gid < e.inside + e.len {
-                return e.outside + (gid - e.inside);
+        let parent_id = {
+            let map = self.gid_map.lock();
+            if map.is_empty() {
+                return if self.is_root { gid } else { OVERFLOW_ID };
             }
+            let mut found = OVERFLOW_ID;
+            for e in map.iter() {
+                if gid >= e.inside && gid < e.inside + e.len {
+                    found = e.outside + (gid - e.inside);
+                    break;
+                }
+            }
+            found
+        };
+        if parent_id == OVERFLOW_ID {
+            return OVERFLOW_ID;
         }
-        OVERFLOW_ID
+        match &self.parent {
+            Some(p) => p.unmap_gid(parent_id),
+            None => parent_id,
+        }
     }
 }
 
@@ -339,6 +384,11 @@ impl IpcNamespace {
 /// config. A new namespace owns a loopback stack and no external interface.
 pub struct NetNamespace {
     pub id: u64,
+    /// True only for the initial namespace (owns the virtio-net device).
+    pub is_root: bool,
+    /// IFF_* flags word for the loopback interface (SIOCSIFFLAGS target;
+    /// fresh netns lo starts down: IFF_LOOPBACK only).
+    pub lo_flags: core::sync::atomic::AtomicU32,
     pub iface: SpinLock<Option<Interface>>,
     pub sockets: SpinLock<Option<SocketSet<'static>>>,
 }
@@ -352,6 +402,8 @@ impl NetNamespace {
     pub fn new_root() -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_NETNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            is_root: true,
+            lo_flags: core::sync::atomic::AtomicU32::new(0x8), // IFF_LOOPBACK
             iface: SpinLock::new(None),
             sockets: SpinLock::new(None),
         })
@@ -360,6 +412,8 @@ impl NetNamespace {
     pub fn new_child() -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_NETNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            is_root: false,
+            lo_flags: core::sync::atomic::AtomicU32::new(0x8), // IFF_LOOPBACK
             iface: SpinLock::new(None),
             sockets: SpinLock::new(None),
         })
@@ -387,7 +441,7 @@ mod tests {
 
     #[test]
     fn child_userns_maps_unmapped_to_overflow() {
-        let ns = UserNamespace::new_child(0);
+        let ns = UserNamespace::new_child(0, None);
         // Empty child map => unmapped ids overflow.
         assert_eq!(ns.map_uid(0), OVERFLOW_ID);
         assert_eq!(ns.map_gid(0), OVERFLOW_ID);
@@ -396,7 +450,7 @@ mod tests {
 
     #[test]
     fn userns_extent_mapping() {
-        let ns = UserNamespace::new_child(0);
+        let ns = UserNamespace::new_child(0, None);
         // Manually insert one extent: inside 1000..2000 maps from outside 0..1000.
         ns.uid_map.lock().push(IdExtent {
             inside: 1000,

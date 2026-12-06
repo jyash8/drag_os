@@ -412,12 +412,45 @@ pub(super) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<alloc::string
     let slot = p.fd_table.get(dirfd as usize)?.as_ref()?;
     let file = slot.lock();
     let base = file.path.clone();
+    let fd_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> = match &file.vnode {
+        crate::fs::vfs::VNode::FsNode { node, .. } => Some(node.clone()),
+        _ => None,
+    };
     drop(file);
     drop(p);
     if base.is_empty() || !base.starts_with('/') {
         return None;
     }
-    Some(crate::fs::canonicalize_path(&base, path))
+    let candidate = crate::fs::canonicalize_path(&base, path);
+    // Fast path: remembered string still resolves to the fd's inode.
+    let same_inode = |p: &str| -> bool {
+        match (&fd_node, crate::fs::lookup(p)) {
+            (Some(want), Some(crate::fs::vfs::VNode::FsNode { node, .. })) => {
+                alloc::sync::Arc::ptr_eq(want, &node)
+            }
+            (None, _) => false,
+            _ => false,
+        }
+    };
+    if same_inode(&base) {
+        return Some(candidate);
+    }
+    // Stale pre-pivot path string: the fd's inode now lives at a
+    // shallower path after pivot_root rewrote the mount table (fd
+    // opened on "/tmp/newroot" pre-pivot is "/" post-pivot). Find the
+    // suffix of the remembered base whose lookup returns the fd's
+    // actual node, and rebase onto it. (Identity check, not mere
+    // existence: a suffix may resolve to a different directory that
+    // happens to exist in the new namespace.)
+    let comps: Vec<&str> = base.split('/').filter(|c| !c.is_empty()).collect();
+    for skip in 1..=comps.len() {
+        let suffix_base = alloc::format!("/{}", comps[skip..].join("/"));
+        if same_inode(&suffix_base) {
+            let r = crate::fs::canonicalize_path(&suffix_base, path);
+            return Some(r);
+        }
+    }
+    Some(candidate)
 }
 
 /// `openat(dirfd, path, flags, mode)`.
@@ -434,6 +467,109 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -> u6
         None => return EBADF,
     };
     open_path(full_path.clone(), flags, mode)
+}
+
+/// `openat2(2)` (x86-64 437): openat with `struct open_how` + RESOLVE_*
+/// confinement. bubblewrap's dirfd-relative helpers (mkdir parents,
+/// bind sources) use RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS; undispatched
+/// it returned ENOSYS and bwrap died at its first helper call.
+pub(super) fn sys_openat2(dirfd: i32, path_ptr: u64, how_ptr: u64, size: usize) -> u64 {
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    const RESOLVE_KNOWN: u64 = 0x3f;
+    if size < 24 {
+        return EINVAL;
+    }
+    if !crate::memory::space::validate_user_read_range(how_ptr, 24) {
+        return EFAULT;
+    }
+    let flags = unsafe { core::ptr::read_unaligned(how_ptr as *const u64) };
+    let mode = unsafe { core::ptr::read_unaligned(how_ptr.wrapping_add(8) as *const u64) };
+    let resolve = unsafe { core::ptr::read_unaligned(how_ptr.wrapping_add(16) as *const u64) };
+    if resolve & !RESOLVE_KNOWN != 0 {
+        return EINVAL;
+    }
+    let path = match read_user_cstring(path_ptr) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    if path.is_empty() {
+        return ENOENT;
+    }
+    // Confinement base: the dirfd directory (or cwd for AT_FDCWD).
+    let base: alloc::string::String = if dirfd == -100 {
+        crate::fs::canonicalize_user(".")
+    } else {
+        match resolve_dirfd_path(dirfd, ".") {
+            Some(p) => p,
+            None => return EBADF,
+        }
+    };
+    let is_under = |p: &str| -> bool {
+        base == "/" || p == base || p.starts_with(&alloc::format!("{}/", base.trim_end_matches('/')))
+    };
+    let abs_path: alloc::string::String = if resolve & RESOLVE_IN_ROOT != 0 {
+        // Treat dirfd as root: strip leading '/', clamp ".." at base.
+        let rel = path.trim_start_matches('/');
+        let mut parts: Vec<&str> = base.split('/').filter(|c| !c.is_empty()).collect();
+        for comp in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            if comp == ".." {
+                parts.pop();
+            } else {
+                parts.push(comp);
+            }
+        }
+        let mut s = alloc::string::String::from("/");
+        s.push_str(&parts.join("/"));
+        s
+    } else if resolve & RESOLVE_BENEATH != 0 {
+        if path.starts_with('/') {
+            return EXDEV;
+        }
+        let joined = crate::fs::canonicalize_path(&base, &path);
+        if !is_under(&joined) {
+            return EXDEV;
+        }
+        joined
+    } else {
+        match resolve_dirfd_path(dirfd, &path) {
+            Some(p) => p,
+            None => return EBADF,
+        }
+    };
+    if resolve & RESOLVE_NO_SYMLINKS != 0 && openat2_has_symlink(&abs_path) {
+        return ELOOP;
+    }
+    let r = open_path(abs_path.clone(), flags, mode);
+    r
+}
+
+/// True if any component of `abs` (final included) is a symlink node.
+/// Walks parent-by-parent so intermediate links are seen as links,
+/// not as their targets.
+fn openat2_has_symlink(abs: &str) -> bool {
+    let parts: Vec<&str> = abs.split('/').filter(|c| !c.is_empty()).collect();
+    for i in 0..parts.len() {
+        let parent_path = if i == 0 {
+            alloc::string::String::from("/")
+        } else {
+            alloc::format!("/{}", parts[..i].join("/"))
+        };
+        let parent_node = match crate::fs::lookup(&parent_path) {
+            Some(crate::fs::vfs::VNode::FsNode { node, .. }) => node,
+            _ => return false,
+        };
+        match parent_node.lookup(parts[i]) {
+            Ok(child) => {
+                if child.stat().st_mode & 0o170000 == 0o120000 {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 pub(super) fn sys_close(fd: usize) -> u64 {
@@ -1009,6 +1145,36 @@ pub(super) fn sys_chdir(path_ptr: u64) -> u64 {
     ENOENT
 }
 
+/// `fchdir(2)` (x86-64 94): change cwd to the directory named by `fd`.
+/// bubblewrap enters its new root via fchdir on an O_DIRECTORY fd; the
+/// syscall was undispatched (ENOSYS), so its cwd never moved and the
+/// subsequent pivot_root(".", ".") pivoted the wrong directory.
+pub(super) fn sys_fchdir(fd: usize) -> u64 {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    let file_path = {
+        let p = thread.process.lock();
+        match p.fd_table.get(fd).and_then(|s| s.as_ref().cloned()) {
+            Some(of) => {
+                let of = of.lock();
+                if !vnode_is_dir(&of.vnode) {
+                    return ENOTDIR;
+                }
+                of.path.clone()
+            }
+            _ => return EBADF,
+        }
+    };
+    // OpenFile.path may be relative (opened relative to an older cwd);
+    // canonicalize_user resolves it against the current cwd/root.
+    let new_cwd = crate::fs::canonicalize_user(&file_path);
+    let mut p = thread.process.lock();
+    p.cwd = new_cwd;
+    0
+}
+
 /// 161: `chroot(path)`.
 /// ponytail: validates like chdir (ENOENT/ENOTDIR) but does NOT confine path
 /// resolution — no per-process root yet. Enough for sshd privsep staging
@@ -1571,6 +1737,19 @@ pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, _mode: u32, _flags: u32) 
     }
 }
 
+/// `faccessat2(2)` (x86-64 439): faccessat with flag validation.
+/// Mode checking shares sys_faccessat's existence-only stub semantics;
+/// AT_EACCESS is accepted (effective-id checking is not modelled).
+pub(super) fn sys_faccessat2(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) -> u64 {
+    const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+    const AT_EACCESS: u32 = 0x200;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
+        return EINVAL;
+    }
+    sys_faccessat(dirfd, path_ptr, mode, flags)
+}
+
 pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> u64 {
     const AT_REMOVEDIR: u32 = 0x200;
     if flags & !AT_REMOVEDIR != 0 {
@@ -1785,13 +1964,16 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
     // owner are applied inside fs::create.
     let creds = crate::fs::perm::current_creds();
     if let Some(creds) = creds.as_ref() {
-        if check_create_dir(&full_path, creds) != 0 {
-            return EACCES;
+        let rc = check_create_dir(&full_path, creds);
+        if rc != 0 {
+            return rc;
         }
     }
     match crate::fs::create(&full_path, true, mode as u32 & 0o7777) {
         Some(_) => 0,
-        None => ENOENT,
+        None => {
+            ENOENT
+        }
     }
 }
 

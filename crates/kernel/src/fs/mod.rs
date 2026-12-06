@@ -340,16 +340,30 @@ fn lookup_relative_to_checked_inner(
                 } else if mnt.fstype == "sysfs" {
                     clean_owned = Some(alloc::format!("sys/{}", rel));
                 } else if !matches!(mnt.root, crate::fs::mount::MountRoot::Proc) {
-                    // The root filesystem mount ("/") covers every path. When it
-                    // returns NotFound the kernel's synthetic paths (/run/udev,
-                    // /dev/input, /sys, /proc, /tmp) must still be reachable
-                    // through the legacy hardcoded arms below. Only bail early
-                    // for non-root mounts whose fs has exclusive ownership of
-                    // the namespace it covers.
-                    if mnt.mountpoint != "/" {
+                    // The boot root filesystem mount ("/", ext4/ext2) covers
+                    // every path. When it returns NotFound the kernel's
+                    // synthetic paths (/run/udev, /dev/input, /sys, /proc,
+                    // /tmp) must still be reachable through the legacy
+                    // hardcoded arms below. Only bail early for non-root
+                    // mounts whose fs has exclusive ownership of the
+                    // namespace it covers — and for a pivoted-in tmpfs/other
+                    // root at "/": falling through there leaks the synthetic
+                    // /proc into every new root (bwrap's mkdir("proc") in its
+                    // tmpfs root found the host /proc and died EEXIST).
+                    // A bind mount at /proc shadows the procfs mount for
+                    // ordinary entries, but magic links under it
+                    // (/proc/self/fd/N — bwrap's bind src/tgt) must still
+                    // resolve through the legacy procfs arms.
+                    let proc_bind_shadow = mnt.mountpoint == "/proc"
+                        && canonical.starts_with("/proc");
+                    if (mnt.mountpoint != "/" && !proc_bind_shadow)
+                        || (mnt.mountpoint == "/"
+                            && mnt.fstype != "ext4"
+                            && mnt.fstype != "ext2")
+                    {
                         return Err(LookupError::NotFound);
                     }
-                    // root mount: fall through to the hardcoded arms.
+                    // boot root mount: fall through to the hardcoded arms.
                 }
             }
         }
@@ -785,6 +799,28 @@ pub fn create(path: &str, is_dir: bool, mode: u32) -> Option<VNode> {
                             }
                         }
                         Some(current)
+                    }
+                    // Bind mounts: create inside the bound subtree root.
+                    // (Phase 1 previously returned None here, so creating
+                    // under any bind mount — e.g. bwrap's /newroot/proc
+                    // after pivot — failed ENOENT.)
+                    crate::fs::mount::MountRoot::VNode(crate::fs::vfs::VNode::FsNode { node, .. }) => {
+                        let mut current: Arc<dyn FileNode> = node.clone();
+                        let mut ok = true;
+                        for p in parent_rel {
+                            match current.lookup(p) {
+                                Ok(n) => current = n,
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            Some(current)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };

@@ -374,6 +374,11 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
         }
     }
 
+    // Interface ioctls on socket fds (SIOCGIFINDEX/FLAGS/ADDR/...).
+    if let Some(r) = crate::arch::x86_64::syscalls::net::interface_ioctl(fd as i32, cmd, argp) {
+        return r;
+    }
+
     // Framebuffer ioctls: FBIOGET_VSCREENINFO = 0x4600, FBPUT_VSCREENINFO = 0x4601, FBIOGET_FSCREENINFO = 0x4602
     if cmd == 0x4600 || cmd == 0x4601 {
         if !validate_user_write_range(argp, 28) {

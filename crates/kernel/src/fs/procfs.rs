@@ -114,6 +114,59 @@ pub fn write_setgroups(userns: &Arc<crate::fs::ns::UserNamespace>, buf: &[u8]) -
     }
 }
 
+/// Map content for an arbitrary userns (empty map renders identity,
+/// matching uid_map_content/gid_map_content behaviour).
+fn map_content_for(userns: &crate::fs::ns::UserNamespace, is_gid: bool) -> String {
+    let map = if is_gid {
+        userns.gid_map.lock()
+    } else {
+        userns.uid_map.lock()
+    };
+    if map.is_empty() {
+        "0 0 4294967295\n".to_string()
+    } else {
+        let mut s = String::new();
+        for e in map.iter() {
+            s.push_str(&map_entry(e.inside, e.outside, e.len));
+        }
+        s
+    }
+}
+
+/// Target process's userns by global pid (None if reaped/unknown).
+fn pid_userns(pid: u64) -> Option<Arc<crate::fs::ns::UserNamespace>> {
+    let proc = PROCESS_TABLE.lock().get(&pid)?.clone();
+    Some(proc.lock().namespaces.userns.clone())
+}
+
+/// (euid, egid) of a pid for proc stat ownership (0,0 if unknown).
+fn pid_owner_ids(pid: u64) -> (u32, u32) {
+    match PROCESS_TABLE.lock().get(&pid) {
+        Some(p) => {
+            let p = p.lock();
+            (p.euid, p.egid)
+        }
+        None => (0, 0),
+    }
+}
+
+/// Linux idmap-write permission, reduced to DragOS's cred model:
+/// self-write, CAP_SETUID, or userns creator (owner_kuid == writer euid).
+fn idmap_write_permitted(target_pid: u64, userns: &crate::fs::ns::UserNamespace) -> bool {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return false,
+    };
+    let p = thread.process.lock();
+    if p.pid == target_pid {
+        return true;
+    }
+    if p.cap_effective & (1 << 7) != 0 {
+        return true; // CAP_SETUID
+    }
+    userns.owner_kuid == p.euid
+}
+
 /// /proc/<pid>/stat — process status with CPU time.
 ///
 /// Fields (space-separated, Linux-compatible):
@@ -269,6 +322,17 @@ pub enum ProcNode {
     AsoundVersion,
     /// /proc/<pid>/stat — process status with CPU time (utime/stime in ticks).
     ProcStat { pid: u64 },
+    /// /proc/<pid>/uid_map — parent-written maps (bubblewrap flow).
+    PidUidMap { pid: u64 },
+    /// /proc/<pid>/gid_map
+    PidGidMap { pid: u64 },
+    /// /proc/<pid>/setgroups
+    PidSetGroups { pid: u64 },
+    /// /proc/sys/kernel/overflowuid — nobody uid (65534). Read by
+    /// bubblewrap before userns setup; ENOENT is fatal to it.
+    SysKernelOverflowUid,
+    /// /proc/sys/kernel/overflowgid — nobody gid (65534).
+    SysKernelOverflowGid,
 }
 
 /// Resolve a cleaned /proc path (without the "proc/" prefix) to a ProcFile.
@@ -280,7 +344,7 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         // directory listing that omits them makes processes undiscoverable
         // via readdir (pid1_reap_probe case 6 scans /proc for the
         // grandchild's ppid). Global pids, matching stat_content.
-        let mut entries = vec!["self".into(), "asound".into()];
+        let mut entries = vec!["self".into(), "asound".into(), "sys".into()];
         // Clone the pid set first, drop the table lock, then format: the
         // guard must not live across per-pid String allocations.
         let pids: Vec<u64> = PROCESS_TABLE.lock().keys().copied().collect();
@@ -346,6 +410,12 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::Dir(vec![]) })
             } else if parts[1] == "stat" {
                 Some(ProcFile { node: ProcNode::ProcStat { pid } })
+            } else if parts[1] == "uid_map" {
+                Some(ProcFile { node: ProcNode::PidUidMap { pid } })
+            } else if parts[1] == "gid_map" {
+                Some(ProcFile { node: ProcNode::PidGidMap { pid } })
+            } else if parts[1] == "setgroups" {
+                Some(ProcFile { node: ProcNode::PidSetGroups { pid } })
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidNsDir { pid } })
@@ -360,6 +430,23 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                         _ => unreachable!(),
                     };
                     Some(ProcFile { node: ProcNode::PidNsEntry { pid, name: parts[2].into(), target_ino: ino } })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        "sys" => {
+            if parts.len() == 1 {
+                Some(ProcFile { node: ProcNode::Dir(vec!["kernel".into()]) })
+            } else if parts[1] == "kernel" {
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::Dir(vec!["overflowuid".into(), "overflowgid".into()]) })
+                } else if parts[2] == "overflowuid" {
+                    Some(ProcFile { node: ProcNode::SysKernelOverflowUid })
+                } else if parts[2] == "overflowgid" {
+                    Some(ProcFile { node: ProcNode::SysKernelOverflowGid })
                 } else {
                     None
                 }
@@ -394,6 +481,7 @@ impl FileNode for ProcNode {
             | ProcNode::PidNsDir { .. }
             | ProcNode::SelfNsEntry { .. }
             | ProcNode::PidNsEntry { .. } => String::new(),
+            ProcNode::SysKernelOverflowUid | ProcNode::SysKernelOverflowGid => "65534\n".to_string(),
             ProcNode::SelfExe => {
                 let thread = match crate::tasks::current_thread() {
                     Some(t) => t,
@@ -421,6 +509,24 @@ impl FileNode for ProcNode {
             }
             ProcNode::UidMap => uid_map_content(),
             ProcNode::GidMap => gid_map_content(),
+            ProcNode::PidUidMap { pid } => match pid_userns(*pid) {
+                Some(u) => map_content_for(&u, false),
+                None => String::new(),
+            },
+            ProcNode::PidGidMap { pid } => match pid_userns(*pid) {
+                Some(u) => map_content_for(&u, true),
+                None => String::new(),
+            },
+            ProcNode::PidSetGroups { pid } => match pid_userns(*pid) {
+                Some(u) => {
+                    if u.setgroups_allowed.load(core::sync::atomic::Ordering::Relaxed) {
+                        "allow\n".into()
+                    } else {
+                        "deny\n".into()
+                    }
+                }
+                None => String::new(),
+            },
             ProcNode::ProcStat { pid } => match stat_content(*pid) {
                 Some(s) => s,
                 None => String::new(),
@@ -505,6 +611,49 @@ impl FileNode for ProcNode {
                 write_setgroups(&p.namespaces.userns, buf)?;
                 Ok(buf.len())
             }
+            ProcNode::PidUidMap { pid } => {
+                let userns = match pid_userns(*pid) {
+                    Some(u) => u,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                if !idmap_write_permitted(*pid, &userns) {
+                    return Err(crate::arch::x86_64::syscalls::EACCES);
+                }
+                write_id_map(&userns, buf, false)?;
+                Ok(buf.len())
+            }
+            ProcNode::PidGidMap { pid } => {
+                let userns = match pid_userns(*pid) {
+                    Some(u) => u,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                if !idmap_write_permitted(*pid, &userns) {
+                    return Err(crate::arch::x86_64::syscalls::EACCES);
+                }
+                // Unprivileged gid_map writes require setgroups=deny first
+                // (Linux rule; bwrap writes "deny" before gid_map).
+                let cap_setgid = crate::tasks::current_thread()
+                    .map(|t| t.process.lock().cap_effective & (1 << 6) != 0)
+                    .unwrap_or(false);
+                if !cap_setgid
+                    && userns.setgroups_allowed.load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(crate::arch::x86_64::syscalls::EACCES);
+                }
+                write_id_map(&userns, buf, true)?;
+                Ok(buf.len())
+            }
+            ProcNode::PidSetGroups { pid } => {
+                let userns = match pid_userns(*pid) {
+                    Some(u) => u,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                if !idmap_write_permitted(*pid, &userns) {
+                    return Err(crate::arch::x86_64::syscalls::EACCES);
+                }
+                write_setgroups(&userns, buf)?;
+                Ok(buf.len())
+            }
             _ => Err(crate::arch::x86_64::syscalls::EROFS),
         }
     }
@@ -517,9 +666,38 @@ impl FileNode for ProcNode {
             ProcNode::SelfFd { .. } => 0o120000 | 0o777, // symlink
             ProcNode::SelfNsEntry { .. } | ProcNode::PidNsEntry { .. } => 0o120000 | 0o777, // symlink
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
+            ProcNode::PidUidMap { .. } | ProcNode::PidGidMap { .. } | ProcNode::PidSetGroups { .. } => 0o100000 | 0o644,
             ProcNode::ProcStat { .. } => 0o100000 | 0o444,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
+            ProcNode::SysKernelOverflowUid | ProcNode::SysKernelOverflowGid => 0o100000 | 0o444,
         };
+        // Map files are owned by the target process (Linux proc inodes
+        // carry the task's euid/egid) so the creating parent passes the
+        // VFS write check for /proc/<pid>/uid_map.
+        let owner = match self {
+            ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => {
+                // Owner is the *mapped* uid: inside a fresh userns (pre-
+                // map) creds report overflow 65534, and DAC compares
+                // against the mapped view (perm::current_creds). Using
+                // kuid here made bwrap's in-child self-map write fail
+                // EACCES at open. Post-map both sides agree on 0.
+                crate::tasks::current_thread().map(|t| {
+                    let p = t.process.lock();
+                    (
+                        p.namespaces.userns.map_uid(p.euid),
+                        p.namespaces.userns.map_gid(p.egid),
+                    )
+                })
+            }
+            ProcNode::PidUidMap { pid }
+            | ProcNode::PidGidMap { pid }
+            | ProcNode::PidSetGroups { pid } => Some(pid_owner_ids(*pid)),
+            _ => None,
+        };
+        if let Some((u, g)) = owner {
+            st.st_uid = u;
+            st.st_gid = g;
+        }
         st
     }
 

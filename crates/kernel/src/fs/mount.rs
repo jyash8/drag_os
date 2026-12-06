@@ -113,7 +113,16 @@ impl Mount {
             .map(String::from)
             .collect();
         match &self.root {
-            MountRoot::Fs(node) => {
+            // Bind mounts of a directory node resolve their subtree like
+            // Fs mounts (previously VNode mounts resolved only the exact
+            // mountpoint, so every child path under a bind — e.g.
+            // /newroot/proc after pivot — returned NotFound).
+            MountRoot::Fs(_) | MountRoot::VNode(VNode::FsNode { .. }) => {
+                let node: Arc<dyn FileNode> = match &self.root {
+                    MountRoot::Fs(n) => n.clone(),
+                    MountRoot::VNode(VNode::FsNode { node, .. }) => node.clone(),
+                    _ => unreachable!(),
+                };
                 let mut current: Arc<dyn FileNode> = node.clone();
                 let mut depth = 0u32;
                 let mut i = 0usize;
@@ -339,9 +348,12 @@ fn is_pseudo(fstype: &str) -> bool {
 
 pub fn mount_add(m: Mount) -> Result<(), u64> {
     let ns = current_ns();
-    let mut mounts = ns.mounts.lock();
-    // stacking: allow multiple mounts on the same point (top wins)
-    mounts.push(Arc::new(m));
+    {
+        let mut mounts = ns.mounts.lock();
+        // stacking: allow multiple mounts on the same point (top wins)
+        mounts.push(Arc::new(m));
+    }
+    crate::fs::dentry_clear();
     Ok(())
 }
 
@@ -375,12 +387,16 @@ pub fn mount_remove(mountpoint: &str, flags: u64) -> Result<(), u64> {
             // the whole layer at once, not just the visible entry, so the new
             // root is revealed instead of another old mount at "/".
             mounts.retain(|m| m.layer != layer);
+            drop(mounts);
+            crate::fs::dentry_clear();
             return Ok(());
         }
         if idxs.len() < 2 {
             return Err(crate::arch::x86_64::syscalls::EINVAL);
         }
         mounts.remove(i);
+        drop(mounts);
+        crate::fs::dentry_clear();
         return Ok(());
     }
 
@@ -399,6 +415,8 @@ pub fn mount_remove(mountpoint: &str, flags: u64) -> Result<(), u64> {
                 let prefix = alloc::format!("{}/", mountpoint.trim_end_matches('/'));
                 mounts.retain(|m| !m.mountpoint.starts_with(&prefix));
             }
+            drop(mounts);
+            crate::fs::dentry_clear();
             Ok(())
         }
         None => Err(crate::arch::x86_64::syscalls::EINVAL),
@@ -416,6 +434,46 @@ pub fn mount_remove(mountpoint: &str, flags: u64) -> Result<(), u64> {
 /// The rebuild keeps the new-root tree *first* and the old-root tree *last*:
 /// `resolve` prefers the last mount on a length tie, so the old root is on top
 /// (as Linux stacks it), and `mount_remove("/")` removes that top layer.
+/// Synthesize the new "/" mount when `nr` is strictly inside an existing
+/// Fs/VNode mount (see pivot_mounts). None when nr is itself a mountpoint
+/// (handled by prefix stripping) or no covering Fs mount exists.
+fn synth_root_mount(old: &[Arc<Mount>], nr: &str) -> Option<Arc<Mount>> {
+    let mut best: Option<(usize, Arc<Mount>)> = None;
+    for m in old {
+        let mp = m.mountpoint.as_str();
+        if mp == nr {
+            continue;
+        }
+        if fs_core::path::covers(mp, nr) {
+            let len = mp.len();
+            if best.as_ref().map_or(true, |(bl, _)| len >= *bl) {
+                best = Some((len, Arc::clone(m)));
+            }
+        }
+    }
+    let (len, m) = best?;
+    let mut cur: Arc<dyn FileNode> = match &m.root {
+        MountRoot::Fs(n) => n.clone(),
+        MountRoot::VNode(VNode::FsNode { node, .. }) => node.clone(),
+        _ => return None,
+    };
+    let rel = nr[len..].trim_start_matches('/');
+    if !rel.is_empty() {
+        for comp in rel.split('/').filter(|c| !c.is_empty()) {
+            cur = cur.lookup(comp).ok()?;
+        }
+    }
+    Some(Arc::new(Mount {
+        mountpoint: String::from("/"),
+        root: MountRoot::Fs(cur),
+        fstype: m.fstype,
+        source: m.source.clone(),
+        flags: m.flags,
+        open_count: AtomicUsize::new(0),
+        layer: 0,
+    }))
+}
+
 pub fn pivot_mounts(new_root: &str, put_old: &str) {
     let ns = current_ns();
     let mut mounts = ns.mounts.lock();
@@ -440,6 +498,8 @@ pub fn pivot_mounts(new_root: &str, put_old: &str) {
     } else {
         0
     };
+    // Computed before the consuming loop below drains `old`.
+    let synth = synth_root_mount(&old, nr);
 
     let mut new_tree: Vec<Arc<Mount>> = Vec::new();
     let mut old_tree: Vec<Arc<Mount>> = Vec::new();
@@ -458,9 +518,19 @@ pub fn pivot_mounts(new_root: &str, put_old: &str) {
             // on top of the new tree until the whole layer is detached.
             mp.to_string()
         } else {
-            // Move the whole old tree under put_old. `put_old == "/"` leaves
-            // the paths unchanged (stacked on top of the new tree).
-            let mut s = String::from(po);
+            // Move the whole old tree under put_old, expressed in the NEW
+            // root: strip the new_root prefix ("/tmp/oldroot" under new
+            // "/tmp" becomes "/oldroot"). `put_old == "/"` (stacking, above)
+            // leaves paths unchanged.
+            let po_base = if fs_core::path::covers(nr, po) {
+                let suffix = if po == nr { "" } else { &po[nr.len()..] };
+                let mut b = String::from("/");
+                b.push_str(suffix.trim_start_matches('/'));
+                b
+            } else {
+                po.to_string()
+            };
+            let mut s = po_base;
             if mp != "/" {
                 if !s.ends_with('/') {
                     s.push('/');
@@ -485,12 +555,26 @@ pub fn pivot_mounts(new_root: &str, put_old: &str) {
         }
     }
 
+    // If new_root is strictly inside an existing mount (not itself a
+    // mountpoint), synthesize the new "/" mount rooted at that subtree:
+    // Linux pivot_root makes the covering mount the root mount with its
+    // root dentry at new_root. Without this, pivoting to a plain
+    // directory leaves no mount at "/" and absolute lookups fall off
+    // the mount table onto legacy arms.
+    if let Some(synth) = synth {
+        new_tree.insert(0, synth);
+    }
+
     // The old tree is stacked *on top* at `put_old`, so it must come last:
     // `resolve_mount_in` prefers the last mount on a length tie. For the
     // non-stacking pivot the two trees occupy disjoint paths and order is
     // irrelevant.
     mounts.extend(new_tree);
     mounts.extend(old_tree);
+    drop(mounts);
+    // The dentry cache is keyed by canonical path only (no mount/ns
+    // component): a pivot invalidates every cached resolution.
+    crate::fs::dentry_clear();
 }
 
 pub enum MountSource {

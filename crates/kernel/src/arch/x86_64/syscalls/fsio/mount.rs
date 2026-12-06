@@ -13,21 +13,70 @@ pub(crate) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
     if src == "none" {
         src.clear();
     }
-    let tgt = match read_user_cstring(target) {
+    let tgt_raw = match read_user_cstring(target) {
         Some(s) => s,
         None => return crate::arch::x86_64::syscalls::EFAULT,
     };
-    let ft = match read_user_cstring(fstype) {
-        Some(s) => s,
-        None => return crate::arch::x86_64::syscalls::EFAULT,
+    // Store the canonical absolute mountpoint: bwrap mounts tmpfs at a
+    // relative "newroot", and a verbatim relative mountpoint never
+    // matches later absolute lookups under it (falls through to the
+    // host rootfs — e.g. mkdir("proc") inside the tmpfs found /proc).
+    let tgt = {
+        let cwd = crate::tasks::current_thread()
+            .map(|t| t.process.lock().cwd.clone())
+            .unwrap_or_else(|| alloc::string::String::from("/"));
+        crate::fs::canonicalize_path(&cwd, &tgt_raw)
+    };
+    // NULL fstype is legal for remount/propagation/bind changes (bwrap
+    // calls mount(NULL, "/", NULL, MS_REC|MS_SLAVE)) — treat as empty.
+    let ft = if fstype == 0 {
+        alloc::string::String::new()
+    } else {
+        match read_user_cstring(fstype) {
+            Some(s) => s,
+            None => return crate::arch::x86_64::syscalls::EFAULT,
+        }
+    };
+
+    // Magic-link mount target (/proc/self/fd/N): mount through the fd's
+    // directory (bwrap mounts procfs and bind-mounts sysfs this way).
+    // Resolve via the fd with post-pivot rebasing, for ALL mount kinds
+    // (bind included — the rewrite used to sit after the bind branch,
+    // so bind targets stayed literal magic strings).
+    let tgt = if let Some(rest) = tgt.strip_prefix("/proc/self/fd/") {
+        match rest.parse::<i32>() {
+            Ok(n) => match resolve_dirfd_path(n, ".") {
+                Some(rebased) => rebased,
+                None => tgt,
+            },
+            Err(_) => tgt,
+        }
+    } else {
+        tgt
     };
 
     // ── No-op / accepted-but-ignored flags ────────────────────────────────
-    // DragOS has no mount propagation, so MS_SLAVE/MS_PRIVATE/MS_REC are
-    // accepted as no-ops. bwrap calls mount(NULL, "/", NULL, MS_REC|MS_SLAVE)
-    // to "make root slave" — returning 0 is the honest answer.
-    if src.is_empty() && tgt == "/" && flags & (crate::fs::mount::MS_SLAVE | crate::fs::mount::MS_PRIVATE | crate::fs::mount::MS_REC) != 0 {
-        return 0;
+    // DragOS has no mount propagation model yet (TODO item), so
+    // propagation-only changes (make-{r,}private/-slave/-shared/
+    // -unbindable, no MS_BIND, no fstype) are accepted no-ops when the
+    // target exists. bwrap calls these on "/" (make root slave) and on
+    // the old root before detaching it (make old root rprivate).
+    // (source string is ignored for propagation-only changes — bwrap
+    // passes the oldroot path there)
+    if ft.is_empty()
+        && flags & crate::fs::mount::MS_BIND == 0
+        && flags
+            & (crate::fs::mount::MS_SLAVE
+                | crate::fs::mount::MS_SHARED
+                | crate::fs::mount::MS_PRIVATE
+                | crate::fs::mount::MS_UNBINDABLE)
+            != 0
+    {
+        return if crate::fs::lookup(&tgt).is_some() {
+            0
+        } else {
+            crate::arch::x86_64::syscalls::ENOENT
+        };
     }
 
     // ── Bind mount ────────────────────────────────────────────────────────
@@ -144,9 +193,17 @@ pub(crate) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
 }
 
 pub(crate) fn sys_umount2(target: u64, flags: u64) -> u64 {
-    let tgt = match read_user_cstring(target) {
+    let tgt_raw = match read_user_cstring(target) {
         Some(s) => s,
         None => return crate::arch::x86_64::syscalls::EFAULT,
+    };
+    // Canonicalize like sys_mount (bwrap passes "." for the stacked
+    // old root after pivot_root(".", ".")).
+    let tgt = {
+        let cwd = crate::tasks::current_thread()
+            .map(|t| t.process.lock().cwd.clone())
+            .unwrap_or_else(|| alloc::string::String::from("/"));
+        crate::fs::canonicalize_path(&cwd, &tgt_raw)
     };
     match crate::fs::mount::mount_remove(&tgt, flags) {
         Ok(()) => 0,
@@ -208,7 +265,26 @@ pub(crate) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
 
     {
         let mut p = thread.process.lock();
-        p.root = new_root_canonical;
+        // cwd under the new root rebases onto it ("/tmp/newroot/x" -> "/x");
+        // cwd elsewhere (old root) stays — Linux moves such refs to the
+        // put_old location, but callers chdir("/") right after pivot.
+        if fs_core::path::covers(&new_root_canonical, &p.cwd) {
+            let suffix = if p.cwd == new_root_canonical {
+                ""
+            } else {
+                &p.cwd[new_root_canonical.len()..]
+            };
+            let mut s = alloc::string::String::from("/");
+            s.push_str(suffix.trim_start_matches('/'));
+            p.cwd = s;
+        }
+        // Post-pivot the namespace root IS "/": mountpoints were rewritten
+        // by pivot_mounts. Keeping the old-namespace absolute path here
+        // makes lookup() double-prefix absolute paths ("/tmp/newroot" +
+        // "/proc" -> "/tmp/newroot/proc" against a "/" mount), which
+        // broke every absolute resolution after pivot (bwrap's mkdir
+        // of "proc" in its new root died EACCES via ENOENT flattening).
+        p.root = alloc::string::String::from("/");
     }
 
     0
@@ -253,8 +329,14 @@ pub(crate) fn sys_mount_setattr(
         return EINVAL;
     }
 
-    // Validate flags.
-    const VALID_FLAGS: u32 = AT_EMPTY_PATH | 0x6000; // AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW accepted-but-ignored
+    // Validate flags. AT_SYMLINK_NOFOLLOW (0x100) / AT_NO_AUTOMOUNT
+    // (0x800) accepted-but-ignored; AT_RECURSIVE (0x8000) accepted —
+    // applied to the top mount only in v1 (recursive propagation of
+    // attributes needs the propagation model, TODO item).
+    const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+    const AT_NO_AUTOMOUNT: u32 = 0x800;
+    const AT_RECURSIVE: u32 = 0x8000;
+    const VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_RECURSIVE;
     if flags & !VALID_FLAGS != 0 {
         return EINVAL;
     }
@@ -295,7 +377,13 @@ pub(crate) fn sys_mount_setattr(
             if base.is_empty() || !base.starts_with('/') {
                 return EBADF;
             }
-            base
+            // Rebase through dirfd resolution: the stored string may be
+            // pre-pivot stale ("/newroot/...") while the inode lives at
+            // "/" post-pivot. resolve_dirfd_path handles the rebase.
+            match resolve_dirfd_path(dfd, ".") {
+                Some(rebased) => rebased,
+                None => base,
+            }
         }
     } else {
         let path = match read_user_cstring(path_ptr) {

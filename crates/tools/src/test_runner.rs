@@ -580,6 +580,18 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Real bubblewrap acceptance: uid-1000 --unshare-all sandbox
+        // end-to-end (userns maps, pivot_root, pidns /proc, payload
+        // as pid 1). Plan B Task 2.
+        TestCase {
+            name: "bwrap_accept",
+            command: "/usr/bin/bwrap_accept; echo ACCEPT_RC=$?",
+            // PID=2 matches host bwrap 0.13.1 ground truth (ns init is
+            // pid 1, payload is its child).
+            expected: &["BWRAP_ACCEPT_OK", "uid=1000", "PID=2", "BWRAP_ACCEPT_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         TestCase {
             name: "virgl_probe",
             command: "/virglprobe",
