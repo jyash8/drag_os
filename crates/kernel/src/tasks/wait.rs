@@ -7,6 +7,12 @@ pub static INPUT_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("INPUT
 pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("PIPE_WAIT_QUEUE", VecDeque::new());
 pub static FUTEX_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("FUTEX_WAIT_QUEUE", VecDeque::new());
 pub static SYNCOBJ_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("SYNCOBJ_WAIT_QUEUE", VecDeque::new());
+pub static IO_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("IO_WAIT_QUEUE", VecDeque::new());
+
+/// Monotonic count of io-worker wakeups (per-ring). Same lost-wakeup
+/// closure shape as PIPE_WAKE_SEQ: a worker records the sequence when
+/// it finds its ring queue empty; the park branch re-checks it.
+pub static IO_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic count of pipe/pty/socket broadcast wakeups.
 ///
@@ -53,6 +59,10 @@ pub enum PendingBlock {
     Sleep { deadline: u64 },
     // ponytail: DRM syncobj wait. Parked on SYNCOBJ_WAIT_QUEUE; wake on signal.
     Syncobj { handle: u32, deadline: u64, pid: u64 },
+    // Kernel-thread (io_uring worker) park on its ring's work queue.
+    // Lives on IO_WAIT_QUEUE; woken by `wake_io_waiters(ring_id)` with
+    // the PIPE_WAKE_SEQ-style lost-wakeup re-check in the park branch.
+    IoWait { ring_id: u64 },
 }
 
 /// Dump every thread's scheduling state: runnable, running, and blocked (with
@@ -91,6 +101,9 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait".to_string(),
             Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
                 alloc::format!("Syncobj{{handle={handle}}}")
+            }
+            Some(crate::tasks::PendingBlock::IoWait { ring_id }) => {
+                alloc::format!("IoWait{{ring={ring_id}}}")
             }
             // No catch-all `Some(_)`: every variant is listed, so a new
             // `PendingBlock` becomes a *compile error* here rather than
@@ -166,6 +179,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
     dump_q!(CHILD_WAIT_QUEUE, "CHILD_WAIT_QUEUE");
     dump_q!(FUTEX_WAIT_QUEUE, "FUTEX_WAIT_QUEUE");
     dump_q!(SYNCOBJ_WAIT_QUEUE, "SYNCOBJ_WAIT_QUEUE");
+    dump_q!(IO_WAIT_QUEUE, "IO_WAIT_QUEUE");
 }
 
 /// Pull a set of threads out of the run queue *and* every wait queue.
@@ -242,6 +256,28 @@ pub(crate) fn wake_pipe_waiters() {
         t.pipe_seq_baseline = seq;
         sched.enqueue_with_boost(t, 4);
     }
+}
+
+/// Wake kernel threads parked on `ring_id`'s IO_WAIT_QUEUE entries.
+/// Same sequence discipline as `wake_pipe_waiters`: advance the seq
+/// under SCHEDULER first, clear mid-park currents, then drain matching
+/// waiters onto the run queue with the new baseline.
+pub(crate) fn wake_io_waiters(ring_id: u64) {
+    let mut sched = SCHEDULER.lock();
+    let seq = IO_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    wake_midpark_cpus(|p| matches!(p, PendingBlock::IoWait { ring_id: r } if *r == ring_id));
+    let mut wq = IO_WAIT_QUEUE.lock();
+    let mut kept: VecDeque<Thread> = VecDeque::new();
+    while let Some(mut t) = wq.pop_front() {
+        if matches!(t.pending_block, Some(PendingBlock::IoWait { ring_id: r }) if r == ring_id) {
+            t.pending_block = None;
+            t.pipe_seq_baseline = seq;
+            sched.enqueue_with_boost(t, 4);
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
 }
 
 pub(crate) fn wake_input_waiters() {

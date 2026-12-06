@@ -140,6 +140,80 @@ pub fn build_child_kernel_stack(
     (base, stack_top, syscall_stack_top)
 }
 
+/// Build a resume frame for a pure kernel thread: same CpuContext layout
+/// as `build_child_kernel_stack`, but CS/SS are the kernel selectors and
+/// RSP is the kernel stack top minus 8 (SysV entry alignment: rsp%16==8
+/// at function entry, as if a call had pushed a return address).
+/// RDI (slot 5) carries the entry argument.
+pub fn build_kernel_thread_stack(entry_addr: u64, arg: u64) -> (u64, u64, u64) {
+    let stack_top = alloc_kernel_stack();
+    let syscall_stack_top = alloc_syscall_stack();
+    let base = stack_top - THREAD_FRAME_SIZE;
+    let frame = base as *mut u64;
+    unsafe {
+        for i in 0..15 {
+            *frame.add(i) = 0;
+        }
+        *frame.add(5) = arg; // rdi
+        *frame.add(15) = entry_addr; // rip
+        *frame.add(16) = crate::arch::x86_64::gdt::KERNEL_CODE_SELECTOR as u64;
+        *frame.add(17) = 0x202; // rflags IF=1
+        *frame.add(18) = stack_top - 8; // rsp (fake return slot)
+        *frame.add(19) = crate::arch::x86_64::gdt::KERNEL_DATA_SELECTOR as u64;
+    }
+    (base, stack_top, syscall_stack_top)
+}
+
+/// Shared dummy process for kernel threads: never inserted into
+/// PROCESS_TABLE (PID 1 must never see/reap these), cr3 = kernel.
+static KERNEL_THREAD_PROC: SpinLock<Option<Arc<SpinLock<Process>>>> =
+    SpinLock::new(None);
+
+pub fn kernel_thread_proc() -> Arc<SpinLock<Process>> {
+    let mut g = KERNEL_THREAD_PROC.lock();
+    if g.is_none() {
+        let p = Process::new(
+            next_pid(),
+            0,
+            // SAFETY: KERNEL_CR3 is set once during early boot init,
+            // before any kthread can be spawned.
+            unsafe { crate::arch::x86_64::cpu::KERNEL_CR3 },
+            10,
+        );
+        *g = Some(Arc::new(SpinLock::new(p)));
+    }
+    g.clone().unwrap()
+}
+
+/// Spawn a parkable kernel thread running `entry(arg)`.
+///
+/// The thread is a plain `Thread` on a dummy kernel process (never in
+/// PROCESS_TABLE, never signal-delivered: `can_deliver` requires a user
+/// CS, and this thread's resume frame is kernel CS). It parks via
+/// `block_current_thread(PendingBlock::IoWait { ring_id })` and is
+/// woken by `wake_io_waiters(ring_id)`. The wake-seq baseline is
+/// captured HERE at spawn time so a wake racing the first park is not
+/// lost. Entry functions must not return (wrap work in a park loop);
+/// returning would resume into garbage — a `-> !` type enforces it.
+pub fn kthread_spawn(entry: fn(u64) -> !, arg: u64) -> u64 {
+    let tid = next_tid();
+    let (stack_ptr, kernel_stack_top, syscall_stack_top) =
+        build_kernel_thread_stack(entry as usize as u64, arg);
+    let mut thread = Thread::new(
+        tid,
+        kernel_thread_proc(),
+        stack_ptr,
+        kernel_stack_top,
+        syscall_stack_top,
+        10,
+        0,
+    );
+    thread.pipe_seq_baseline = IO_WAKE_SEQ.load(Ordering::Relaxed);
+    SCHEDULER.lock().enqueue(thread);
+    tid
+}
+
+
 #[rustfmt::skip]
 #[derive(Debug, Default, Clone,Copy)]
 #[repr(C)]

@@ -219,6 +219,7 @@ fn nmi_block_tag(pb: &Option<crate::tasks::PendingBlock>) -> &'static str {
         Some(crate::tasks::PendingBlock::Sleep { .. }) => "sleep",
         Some(crate::tasks::PendingBlock::Syncobj { .. }) => "syncobj",
         Some(crate::tasks::PendingBlock::JobControl) => "jobctl",
+        Some(crate::tasks::PendingBlock::IoWait { .. }) => "iowait",
     }
 }
 

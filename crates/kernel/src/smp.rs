@@ -659,6 +659,20 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     }
                     drop(wq);
                 }
+                // IoWait: kernel-worker park on its ring queue, with the
+                // PipeWait lost-wakeup re-check (seq advanced since the
+                // worker last looked → resume so it re-checks its queue).
+                crate::tasks::PendingBlock::IoWait { .. } => {
+                    let seq = crate::tasks::IO_WAKE_SEQ
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    if seq != current.pipe_seq_baseline {
+                        current.pipe_seq_baseline = seq;
+                        current.pending_block = None;
+                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        return current_stack_ptr;
+                    }
+                    crate::tasks::IO_WAIT_QUEUE.lock().push_back(current);
+                }
             }
 
             if let Some(mut next) = queue.pop_front() {
