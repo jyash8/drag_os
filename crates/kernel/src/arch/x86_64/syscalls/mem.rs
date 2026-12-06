@@ -176,12 +176,19 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
             // the allocator in `handle_destroy_dumb` only once `map_count`
             // reaches zero (so a buffer destroyed while still mapped is not
             // handed back while userspace PTEs still point at it).
+            let mut retry_handle: Option<u32> = None;
             if let Some(db) = crate::drivers::drm::GLOBAL_DRM
                 .lock()
                 .as_mut()
                 .and_then(|dev| dev.find_dumb_by_phys_mut(phys))
             {
                 db.map_count = db.map_count.saturating_sub(1);
+                if db.map_count == 0 {
+                    retry_handle = Some(db.id);
+                }
+            }
+            if let Some(h) = retry_handle {
+                crate::drivers::drm::retry_deferred_close(h);
             }
             let dev_phys = phys;
             drop(alloc);

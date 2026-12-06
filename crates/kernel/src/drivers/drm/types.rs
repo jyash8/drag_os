@@ -1,6 +1,6 @@
 #![allow(unused)]
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, sync::Arc, vec::Vec};
 use core::mem::size_of;
 use crate::arch::sync::spinlock::SpinLock;
 use shared::memory::address::PhysAddr;
@@ -145,6 +145,17 @@ impl Drop for DmaBufFile {
                     db.map_count = db.map_count.saturating_sub(1);
                 }
             }
+            // Exporting this fd took a manager reference (HANDLE_TO_FD
+            // does refcount += 1); dropping the fd releases it, then a
+            // pending deferred close may finally proceed.
+            if let Some(r) = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
+                .lock()
+                .resources
+                .get_mut(&self.handle)
+            {
+                r.refcount = r.refcount.saturating_sub(1);
+            }
+            crate::drivers::drm::retry_deferred_close(self.handle);
         }
     }
 }
@@ -194,6 +205,11 @@ pub struct DrmDevice {
     pub next_mmap_offset: u64,
     /// Maps synthetic offset -> (phys, size, owner_file_id).
     pub mmap_offsets: BTreeMap<u64, (u64, u64, u64)>,
+    /// Handles with a GEM_CLOSE/DESTROY_DUMB close whose accounting is
+    /// pending because an FB or a live mmap still references them.
+    /// Retried from RMFB / munmap-to-zero / dma-buf fd drop
+    /// (mod.rs `release_handle` / `retry_deferred_close`).
+    pub deferred_closes: BTreeSet<u32>,
 }
 
 impl DrmDevice {
@@ -216,6 +232,7 @@ pub fn new() -> Self {
             atomic_enabled: false,
             next_mmap_offset: 0x1_0000_0000,
             mmap_offsets: BTreeMap::new(),
+            deferred_closes: BTreeSet::new(),
         }
     }
 

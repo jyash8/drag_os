@@ -2831,14 +2831,20 @@ fn handle_rm_fb(argp: u64) -> u64 {
     }
     let fb_id = unsafe { *(argp as *const u32) };
 
-    let mut drm = GLOBAL_DRM.lock();
-    let dev = match drm.as_mut() {
-        Some(d) => d,
-        None => return EINVAL,
+    let handle = {
+        let mut drm = GLOBAL_DRM.lock();
+        let dev = match drm.as_mut() {
+            Some(d) => d,
+            None => return EINVAL,
+        };
+        match dev.framebuffers.remove(&fb_id) {
+            Some(fb) => fb.handle,
+            None => return ENOENT,
+        }
     };
-    if dev.framebuffers.remove(&fb_id).is_none() {
-        return ENOENT;
-    }
+    // The FB may have been the last reference keeping a deferred
+    // GEM_CLOSE pending — retry it now that the FB row is gone.
+    retry_deferred_close(handle);
     0
 }
 
@@ -3853,82 +3859,203 @@ fn handle_map_dumb(argp: u64) -> u64 {
 
 // ── DRM_IOCTL_MODE_DESTROY_DUMB ──────────────────────────────────────────────
 
-fn handle_destroy_dumb(argp: u64) -> u64 {
-    // Set when the destroyed buffer still has a host resource to release. The
-    // GPU lock is taken only after `drm` is dropped, never while it is held:
-    // GLOBAL_DRM -> GLOBAL_VIRTIO_GPU is the reverse of what the execbuffer
-    // path used to do, and both are cli()-taking SpinLocks, so the pair can
-    // deadlock (AGENTS.md §1).
-    let mut pending_rid_unref: Option<u32> = None;
-    if !vr_read(argp, core::mem::size_of::<DrmModeDestroyDumb>()) {
-        return EFAULT;
-    }
-    let req = unsafe { &*(argp as *const DrmModeDestroyDumb) };
+enum ReleaseOutcome {
+    Freed,
+    Deferred,
+    Decremented,
+    NotFound,
+}
 
-    let mut drm = GLOBAL_DRM.lock();
-    let dev = match drm.as_mut() {
-        Some(d) => d,
-        None => return EINVAL,
-    };
-
-    let freed = match dev.dumb_buffers.remove(&req.handle) {
-        Some(b) => b,
-        None => return ENOENT,
-    };
-
-    // Release GLOBAL_DRM before taking the allocator: two unrelated locks,
-    // neither of which may be nested under the device lock.
-    let (phys, pages) = {
-        let db = &freed;
-        if let Some(rid) = db.virtio_rid {
-            // Diagnostic only. The ledger is a leaf lock: it is taken under
-            // GLOBAL_DRM here and nothing ever takes GLOBAL_DRM while
-            // holding it, so this cannot form a cycle.
-            crate::drivers::drm::virtgpu::note_rid_unref(
-                rid, crate::drivers::drm::virtgpu::RID_KIND_2D, "dumb-destroy");
-            // Take the GPU lock only after GLOBAL_DRM is released (below).
-            // Holding GLOBAL_DRM across GLOBAL_VIRTIO_GPU here is the
-            // reverse of the execbuffer path's historical order, and both
-            // are cli()-taking SpinLocks -- an ABBA cycle that deadlocks
-            // the loser with interrupts off (AGENTS.md §1). The rid is a
-            // plain copy, so nothing here needs the DRM lock held.
-            pending_rid_unref = Some(rid);
+/// Unified GEM handle release shared by GEM_CLOSE, MODE_DESTROY_DUMB and
+/// deferred-close retries (RMFB / munmap-to-zero / dma-buf fd drop).
+/// One host unref and one page-free per handle, exactly once:
+///
+/// - Entries are PEEKED first; nothing is removed until the decision to
+///   free is made (the old GEM_CLOSE removed the dumb mirror before the
+///   FB check, stranding deferred closes invisibly — investigation H1).
+/// - Still referenced by an FB or a live mmap: record in
+///   `deferred_closes` (when `consume_close`) and return Deferred; the
+///   retry triggers call `retry_deferred_close`, which consumes the
+///   pending accounting exactly once.
+/// - `consume_close` = this call accounts one manager reference (a real
+///   userspace close/destroy). PRIME exports took references
+///   (`refcount += 1` at HANDLE_TO_FD); dma-buf fd drop releases its
+///   own reference separately before retrying.
+/// - Free path removes dumb + manager + gem-object entries, unrefs the
+///   host rid once (manager id preferred — both tables carry the same
+///   id for 3D resources), and frees guest pages once (manager entry
+///   authoritative when present; the dumb mirror shares the backing).
+///
+/// Lock scoping mirrors the previous code: PC/GLOBAL_DRM/manager locks
+/// are taken briefly and never nested across the GPU lock.
+fn release_handle(handle: u32, consume_close: bool) -> ReleaseOutcome {
+    let (pool_rid, pool_phys, pool_pages, map_count, has_dumb) = {
+        let drm = GLOBAL_DRM.lock();
+        match drm.as_ref() {
+            Some(dev) => match dev.dumb_buffers.get(&handle) {
+                Some(db) => (db.virtio_rid, db.phys, db.pages, db.map_count, true),
+                None => (None, shared::memory::address::PhysAddr(0), 0, 0, false),
+            },
+            None => return ReleaseOutcome::NotFound,
         }
-        (db.phys.0, db.pages)
     };
-    drop(drm);
-    if let Some(rid) = pending_rid_unref {
+    let mgr_refcount: Option<u32> = {
+        let mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        mgr.resources.get(&handle).map(|r| r.refcount)
+    };
+    let has_gem = {
+        let drm = GLOBAL_DRM.lock();
+        drm.as_ref().map(|d| d.gem_objects.contains_key(&handle)).unwrap_or(false)
+    };
+    if !has_dumb && mgr_refcount.is_none() && !has_gem {
+        return ReleaseOutcome::NotFound;
+    }
+    let fb_ref = {
+        let drm = GLOBAL_DRM.lock();
+        drm.as_ref()
+            .map(|dev| dev.framebuffers.values().any(|fb| fb.handle == handle))
+            .unwrap_or(false)
+    };
+    let pending = {
+        let drm = GLOBAL_DRM.lock();
+        drm.as_ref().map(|d| d.deferred_closes.contains(&handle)).unwrap_or(false)
+    };
+    if fb_ref || map_count > 0 {
+        if consume_close {
+            let mut drm = GLOBAL_DRM.lock();
+            if let Some(dev) = drm.as_mut() {
+                dev.deferred_closes.insert(handle);
+            }
+        }
+        return ReleaseOutcome::Deferred;
+    }
+    // Unreferenced: consume one close accounting if this call is a close
+    // or a deferred close is pending.
+    if consume_close || pending {
+        if let Some(rc) = mgr_refcount {
+            let new_rc = rc.saturating_sub(1);
+            {
+                let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+                if let Some(r) = mgr.resources.get_mut(&handle) {
+                    r.refcount = new_rc;
+                }
+            }
+            if pending {
+                let mut drm = GLOBAL_DRM.lock();
+                if let Some(dev) = drm.as_mut() {
+                    dev.deferred_closes.remove(&handle);
+                }
+            }
+            if new_rc > 0 {
+                return ReleaseOutcome::Decremented;
+            }
+        } else if pending {
+            let mut drm = GLOBAL_DRM.lock();
+            if let Some(dev) = drm.as_mut() {
+                dev.deferred_closes.remove(&handle);
+            }
+        }
+    } else if let Some(rc) = mgr_refcount {
+        if rc > 0 {
+            return ReleaseOutcome::Decremented;
+        }
+    }
+
+    // Free path: remove every table entry exactly once.
+    let dumb = {
+        let mut drm = GLOBAL_DRM.lock();
+        drm.as_mut().and_then(|dev| dev.dumb_buffers.remove(&handle))
+    };
+    let mgr_res = {
+        let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        mgr.resources.remove(&handle)
+    };
+    let gem_obj = {
+        let mut drm = GLOBAL_DRM.lock();
+        drm.as_mut().and_then(|dev| dev.gem_objects.remove(&handle))
+    };
+    {
+        let mut drm = GLOBAL_DRM.lock();
+        if let Some(dev) = drm.as_mut() {
+            dev.deferred_closes.remove(&handle);
+        }
+    }
+
+    let rid = mgr_res.as_ref().map(|r| r.res_id).or(pool_rid);
+    if let Some(rid) = rid {
+        crate::drivers::drm::virtgpu::note_rid_unref(
+            rid,
+            if mgr_res.is_some() {
+                crate::drivers::drm::virtgpu::RID_KIND_3D
+            } else {
+                crate::drivers::drm::virtgpu::RID_KIND_2D
+            },
+            "release-handle",
+        );
         if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             g.unref_resource(rid);
         }
     }
 
-    // Return the backing frames to the allocator, but only when no userspace
-    // mmap PTEs still point at them. Reclaiming while mapped is a
-    // use-after-free: the frames go back to the allocator, a later allocation
-    // reuses them, and the stale mapping silently reads/writes the wrong
-    // memory. A buffer destroyed while still mapped is leaked rather than
-    // handed back dangling (its frames are never reused since the buffer is
-    // gone from `dumb_buffers` and no new mapping can resolve to it).
-    if pages > 0 && freed.map_count == 0 {
-        crate::dprintln!(
-            "[dumb-destroy] phys={:#x} pages={} bytes={:#x} RECLAIMED",
-            phys,
-            pages,
-            pages * 4096
-        );
-        let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-        alloc.dealloc_pages(shared::memory::address::PhysAddr(phys), pages);
-    } else if pages > 0 {
-        crate::dprintln!(
-            "[dumb-destroy] phys={:#x} pages={} bytes={:#x} map_count={} SKIP RECLAIM (live mapping)",
-            phys,
-            pages,
-            pages * 4096,
-            freed.map_count
-        );
+    // Guest pages exactly once: manager entry authoritative when present
+    // (the dumb mirror shares its backing), else the dumb entry.
+    if let Some(res) = &mgr_res {
+        if !res.is_host_blob && res.pages > 0 {
+            unsafe {
+                crate::memory::FRAME_ALLOCATOR
+                    .lock()
+                    .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
+            }
+        }
+    } else if pool_pages > 0 {
+        unsafe {
+            crate::memory::FRAME_ALLOCATOR
+                .lock()
+                .dealloc_pages(shared::memory::address::PhysAddr(pool_phys.0), pool_pages);
+        }
     }
-    0
+    if let Some(go) = gem_obj {
+        if go.pages > 0 {
+            unsafe {
+                crate::memory::FRAME_ALLOCATOR
+                    .lock()
+                    .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
+            }
+        }
+    }
+    let _ = dumb;
+    ReleaseOutcome::Freed
+}
+
+/// Retry a previously deferred close (RMFB / munmap-to-zero / dma-buf
+/// drop). No-op unless the handle is in `deferred_closes`.
+pub fn retry_deferred_close(handle: u32) {
+    let pending = GLOBAL_DRM
+        .lock()
+        .as_ref()
+        .map(|d| d.deferred_closes.contains(&handle))
+        .unwrap_or(false);
+    if pending {
+        release_handle(handle, true);
+    }
+}
+
+fn handle_destroy_dumb(argp: u64) -> u64 {
+    if !vr_read(argp, core::mem::size_of::<DrmModeDestroyDumb>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &*(argp as *const DrmModeDestroyDumb) };
+    // Unified with GEM_CLOSE (investigation §2.3): a 3D resource mirrored
+    // in dumb_buffers must not be freed twice across the two ioctls, and
+    // a still-mapped buffer defers its page release instead of leaking.
+    match release_handle(req.handle, true) {
+        ReleaseOutcome::NotFound => ENOENT,
+        ReleaseOutcome::Freed => {
+            crate::dprintln!("[dumb-destroy] handle={} released", req.handle);
+            0
+        }
+        ReleaseOutcome::Deferred | ReleaseOutcome::Decremented => 0,
+    }
 }
 
 fn handle_gem_create(argp: u64) -> u64 {
@@ -3991,144 +4118,15 @@ fn handle_gem_close(argp: u64) -> u64 {
     }
     let handle = unsafe { *(argp as *const u32) };
     gem_close_total.fetch_add(1, Ordering::Relaxed);
-    // FIXME (docs/epiphany-swapchain-investigation.md H1; fix order #1/#7,
-    // deliberately NOT done in this pass): the dumb mirror is removed
-    // unconditionally below, BEFORE the FB/refcount checks. A close then
-    // deferred by a still-referenced FB returns 0 with the manager entry,
-    // host rid and guest pages stranded -- nothing retries it on RMFB or
-    // munmap-to-zero, and process-exit cleanup below only reclaims the
-    // manager entry once its owner exits and no FB still references it.
-    // Restructure to peek (not remove) first and only remove when
-    // actually freeing, ideally one unified `release_handle` shared
-    // with MODE_DESTROY_DUMB.
-    //
-    // A 3D or blob resource is registered in BOTH tables, and both records carry
-    // the SAME host resource id: the pool entry exists so mmap and ADDFB can
-    // find the pages, and the manager entry exists so submits can find the
-    // virgl bookkeeping. So take both records, then release the host copy
-    // exactly ONCE.
-    //
-    // Releasing from both -- which this did -- sent a second RESOURCE_UNREF for
-    // an id the host had already dropped, and the host rejected it:
-    //   virtio_gpu_virgl_process_cmd: ctrl 0x102, error 0x1203
-    // (0x1203 is RESP_ERR_INVALID_RESOURCE_ID). ~470 of those per 90 s run, one
-    // per 3D close. The guest-side ledger named the cause exactly: every one was
-    // "rid created as 3D, unref'd via the dumb path, then unref'd again as 3D".
-    //
-    // Note the ordering: GLOBAL_DRM is scoped and released before the manager
-    // and the virtio device are locked. The previous code held GLOBAL_DRM across
-    // detach_backing_and_unref, nesting GLOBAL_DRM -> GLOBAL_VIRTIO_GPU for no
-    // reason.
-    let pool_rid = {
-        let mut drm = GLOBAL_DRM.lock();
-        let dev = match drm.as_mut() {
-            Some(d) => d,
-            None => return EINVAL,
-        };
-        dev.dumb_buffers
-            .remove(&handle)
-            .and_then(|db| db.virtio_rid)
-    };
-
-    // GEM_CLOSE is the only path that can release a 3D resource, and it used to
-    // do the opposite: it dropped the bookkeeping entry and returned success, so
-    // the client believed the buffer was freed while its guest backing pages
-    // stayed consumed by the allocator *and* the record of them was gone.
-    // There is no VIRTGPU_RESOURCE_UNREF ioctl in upstream Linux (the ioctl
-    // table ends at CONTEXT_INIT = 0x0b), so GEM_CLOSE is the sole reclaim
-    // path. A compositor churning buffers leaked 4 MB per resource, ~200
-    // resources per 90 s. So the page release below stays.
-    let still_referenced = {
-        let drm = GLOBAL_DRM.lock();
-        drm.as_ref().map(|dev| {
-            dev.framebuffers.values().any(|fb| fb.handle == handle)
-                || dev.find_dumb(handle).map(|d| d.map_count > 0).unwrap_or(false)
-        }).unwrap_or(false)
-    };
-    if still_referenced {
-        gem_close_deferred.fetch_add(1, Ordering::Relaxed);
-        crate::dprintln!("[DRM] gem_close handle={} deferred (still referenced by FB/dma-buf/mmap)", handle);
-        return 0;
-    }
-
-    let mgr_res = {
-        let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
-        if let Some(r) = mgr.resources.get_mut(&handle) {
-            r.refcount = r.refcount.saturating_sub(1);
-            if r.refcount > 0 {
-                crate::dprintln!(
-                    "[DRM] gem_close handle={} decremented refcount -> {} (kept alive)",
-                    handle, r.refcount
-                );
-                return 0;
-            }
+    match release_handle(handle, true) {
+        ReleaseOutcome::Deferred => {
+            gem_close_deferred.fetch_add(1, Ordering::Relaxed);
+            crate::dprintln!("[DRM] gem_close handle={} deferred (still referenced by FB/dma-buf/mmap)", handle);
+            0
         }
-        mgr.resources.remove(&handle)
-    };
-
-    // A generic GEM_CREATE object (dev.gem_objects) is guest-backed RAM with
-    // no host resource: GEM_CLOSE must release its frames back to the
-    // allocator, exactly like a 2D dumb buffer's `MODE_DESTROY_DUMB`. Without
-    // this, churning GEM_CREATE buffers leaks pages and strands the registry
-    // entry under a handle that can never be reused.
-    let gem_obj = {
-        let mut drm = GLOBAL_DRM.lock();
-        drm.as_mut().and_then(|dev| dev.gem_objects.remove(&handle))
-    };
-    if let Some(go) = gem_obj {
-        if go.pages > 0 {
-            unsafe {
-                crate::memory::FRAME_ALLOCATOR
-                    .lock()
-                    .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
-            }
-        }
-        crate::dprintln!(
-            "[DRM] gem_close handle={} released GEM object size={} pages={}",
-            handle, go.size, go.pages
-        );
-        return 0;
+        ReleaseOutcome::Freed | ReleaseOutcome::Decremented => 0,
+        ReleaseOutcome::NotFound => EINVAL,
     }
-
-    // One host release for this close, whichever table the id came from.
-    let rid = mgr_res.as_ref().map(|r| r.res_id).or(pool_rid);
-    if let Some(rid) = rid {
-        crate::drivers::drm::virtgpu::note_rid_unref(
-            rid,
-            if mgr_res.is_some() {
-                crate::drivers::drm::virtgpu::RID_KIND_3D
-            } else {
-                crate::drivers::drm::virtgpu::RID_KIND_2D
-            },
-            "gem-close",
-        );
-        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
-            g.unref_resource(rid);
-        }
-    }
-
-    if let Some(res) = mgr_res {
-        // Host-allocated (HOST3D) blobs have no guest backing: phys/pages are
-        // unused and the memory lives in the hostmem window.
-        if !res.is_host_blob && res.pages > 0 {
-            unsafe {
-                crate::memory::FRAME_ALLOCATOR
-                    .lock()
-                    .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
-            }
-        }
-        crate::dprintln!(
-            "[DRM] gem_close handle={} released 3D rid={} pages={}",
-            handle, res.res_id, res.pages
-        );
-        return 0;
-    }
-    if let Some(rid) = pool_rid {
-        crate::dprintln!("[DRM] gem_close handle={} released 2D rid={}", handle, rid);
-        return 0;
-    }
-    crate::dprintln!("[DRM] gem_close handle={} (no record)", handle);
-    EINVAL
 }
 
 // ── DRM_IOCTL_PRIME_HANDLE_TO_FD ─────────────────────────────────────────────
@@ -4768,6 +4766,7 @@ pub fn cleanup_process_resources(pid: u64) {
             let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
             if let Some(dev) = drm.as_mut() {
                 dev.dumb_buffers.remove(&handle);
+                dev.deferred_closes.remove(&handle);
             }
         }
         crate::drivers::drm::virtgpu::note_rid_unref(
@@ -4810,8 +4809,10 @@ pub fn cleanup_process_resources(pid: u64) {
         }
         let removed = {
             let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
-            drm.as_mut()
-                .and_then(|dev| dev.dumb_buffers.remove(&snap.id))
+            drm.as_mut().and_then(|dev| {
+                dev.deferred_closes.remove(&snap.id);
+                dev.dumb_buffers.remove(&snap.id)
+            })
         };
         let db = match removed {
             Some(db) => db,
