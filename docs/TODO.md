@@ -350,14 +350,17 @@ tick off only when implemented and verified.
   Sweep: audit every partial handler against Linux 6.12, fix by
   impact; stage a small LTP subset (like bwrap staging) and record
   pass/skip/fail per category here. No measured LTP % exists yet.
-- [ ] **Epiphany graphics/WebProcess debug** — window renders, page
-  blank; logs show repeated `vkCreateSwapchainKHR():
-  VK_ERROR_TOO_MANY_OBJECTS (-10)` + `Web process crashed` loops
-  (vv1–vv3 boots, identical at 4G/8G RAM — not memory). Isolate via
-  env matrix in the epiphany unit: `GSK_RENDERER=cairo|gl`,
-  `WEBKIT_DISABLE_DMABUF_RENDERER=1`,
-  `WEBKIT_DISABLE_COMPOSITING_MODE=1`, `LIBGL_ALWAYS_SOFTWARE=1`,
-  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`; instrument virtgpu
-  GEM/swapchain create+destroy counts. Likely GDK/Mesa WSI ↔
-  virtio-gpu DRM lifecycle; upstream virtio-gpu via LinuxKPI may be
-  the long-term fix.
+- [ ] **Browser graphics/content debug (Firefox now; Epiphany removed
+  2026-12-06, 9c461b8)** — Epiphany/WebKit had `VK_ERROR_TOO_MANY_OBJECTS`
+  + WebProcess crash loops; root causes found in
+  `docs/epiphany-swapchain-investigation.md` (H4 frame-allocator
+  free-list exhaustion was primary — fixed via sorted full coalescing;
+  H1 deferred GEM_CLOSE ruled out by counters, H5/cleanup/counters
+  landed 96427d6). Firefox (official tarball) now staged instead:
+  launches clean (wrapper → firefox-bin, no panic/crash in 110 s
+  boots), page content not yet verified — guest has no TLS backend
+  ("TLS support is not available" in logs killed HTTPS loads; stage
+  glib-networking + TLS provider next), and startup still shows
+  occasional `VK_ERROR_TOO_MANY_OBJECTS` during GDK/Vulkan probe.
+  Env matrix if needed: `GSK_RENDERER=cairo|gl`,
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1`, `LIBGL_ALWAYS_SOFTWARE=1`.
