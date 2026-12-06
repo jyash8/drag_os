@@ -1611,7 +1611,7 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
                 // IORING_MSG_RING_FLAGS_PASS: file_index -> cqe->flags
                 cqe_flags = sqe.file_index;
             }
-            post_cqe(&target_ctx, sqe.off, sqe.len as i64, cqe_flags);
+            post_cqe_retry(&target_ctx, sqe.off, sqe.len as i64, cqe_flags);
             0
         }
         IORING_OP_ASYNC_CANCEL => {
@@ -1634,7 +1634,7 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
                     inner.timeouts_active.remove(&target);
                     inner.poll_active.remove(&target);
                     drop(inner);
-                    post_cqe(ctx, target, ECANCELED, 0);
+                    post_cqe_retry(ctx, target, ECANCELED, 0);
                     return 0;
                 }
             }
@@ -1739,12 +1739,12 @@ fn ring_worker(ring_id: u64) -> ! {
                     attempt.rw_flags |= 0o4000; // SOCK_NONBLOCK
                     loop {
                         if ctx.inner.lock().multishot_cancel.contains(&ud) {
-                            post_cqe(&ctx, ud, ECANCELED, 0);
+                            post_cqe_retry(&ctx, ud, ECANCELED, 0);
                             break;
                         }
                         let res = execute_sqe(&ctx.owner, &ctx, &attempt, resolved_file.as_ref());
                         if res >= 0 {
-                            post_cqe(&ctx, ud, res, IORING_CQE_F_MORE);
+                            post_cqe_retry(&ctx, ud, res, IORING_CQE_F_MORE);
                             continue;
                         }
                         if res == EAGAIN_NEG {
@@ -1760,13 +1760,13 @@ fn ring_worker(ring_id: u64) -> ! {
                             crate::tasks::fault_stash_set_process(&ctx.owner);
                             continue;
                         }
-                        post_cqe(&ctx, ud, res, 0);
+                        post_cqe_retry(&ctx, ud, res, 0);
                         break;
                     }
                     ctx.inner.lock().multishot_cancel.remove(&ud);
                 } else {
                     let res = execute_sqe(&ctx.owner, &ctx, &sqe, resolved_file.as_ref());
-                    post_cqe(&ctx, sqe.user_data, res, 0);
+                    post_cqe_retry(&ctx, sqe.user_data, res, 0);
                 }
                 ctx.inner.lock().active_requests.remove(&ud_copy);
                 if let Some(t) = saved_thread {
@@ -1848,7 +1848,7 @@ fn handle_timeout(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
     let flags = sqe.rw_flags;
     let abs = flags & IORING_TIMEOUT_ABS != 0;
     let bad = |ctx: &RingContext, ud: u64, e: i64| {
-        post_cqe(ctx, ud, e, 0);
+        post_cqe_retry(ctx, ud, e, 0);
         ctx.inner.lock().timeouts_active.remove(&ud);
     };
     let deadline: u64 = if flags & IORING_TIMEOUT_IMMEDIATE_ARG != 0 {
@@ -1877,7 +1877,7 @@ fn handle_timeout(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
         let now = now_ticks();
         if now >= deadline {
             let res = if flags & IORING_TIMEOUT_ETIME_SUCCESS != 0 { 0 } else { ETIME_NEG };
-            post_cqe(ctx, ud, res, 0);
+            post_cqe_retry(ctx, ud, res, 0);
             ctx.inner.lock().timeouts_active.remove(&ud);
             return;
         }
@@ -1898,19 +1898,19 @@ fn handle_poll(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
     let multi = sqe.len & IORING_POLL_ADD_MULTI != 0;
     let fd = target_fd(ctx, sqe);
     if fd < 0 {
-        post_cqe(ctx, ud, EBADF as i64, 0);
+        post_cqe_retry(ctx, ud, EBADF as i64, 0);
         ctx.inner.lock().poll_active.remove(&ud);
         return;
     }
     'outer: loop {
         if is_cancelled(ctx, ud) {
             clear_cancel(ctx, ud);
-            post_cqe(ctx, ud, ECANCELED, 0);
+            post_cqe_retry(ctx, ud, ECANCELED, 0);
             break;
         }
         let rev = super::epoll::check_fd_readiness(0, fd);
         if rev & mask != 0 {
-            post_cqe(ctx, ud, rev as i64, if multi { IORING_CQE_F_MORE } else { 0 });
+            post_cqe_retry(ctx, ud, rev as i64, if multi { IORING_CQE_F_MORE } else { 0 });
             if !multi {
                 break;
             }
@@ -1946,31 +1946,31 @@ fn handle_multishot_read(
     let file = match resolved.cloned().or_else(|| resolve_open_file(&ctx.owner, ctx, sqe)) {
         Some(f) => f,
         None => {
-            post_cqe(ctx, ud, EBADF as i64, 0);
+            post_cqe_retry(ctx, ud, EBADF as i64, 0);
             return;
         }
     };
     loop {
         if is_cancelled(ctx, ud) {
             clear_cancel(ctx, ud);
-            post_cqe(ctx, ud, ECANCELED, 0);
+            post_cqe_retry(ctx, ud, ECANCELED, 0);
             break;
         }
         let (bid, baddr, blen) = match pop_buffer(ctx, bgid) {
             Some(b) => b,
             None => {
-                post_cqe(ctx, ud, ENOBUFS_NEG, 0);
+                post_cqe_retry(ctx, ud, ENOBUFS_NEG, 0);
                 break;
             }
         };
         let n = sqe.len.min(blen);
         match do_read_at(&file, baddr, n, sqe.off) {
             Ok(0) => {
-                post_cqe(ctx, ud, 0, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
+                post_cqe_retry(ctx, ud, 0, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
                 break;
             }
             Ok(v) => {
-                post_cqe(
+                post_cqe_retry(
                     ctx,
                     ud,
                     v as i64,
@@ -1979,7 +1979,7 @@ fn handle_multishot_read(
             }
             Err(e) => {
                 push_buffer_front(ctx, bgid, (bid, baddr, blen));
-                post_cqe(ctx, ud, e as i64, 0);
+                post_cqe_retry(ctx, ud, e as i64, 0);
                 break;
             }
         }
@@ -1996,19 +1996,19 @@ fn handle_multishot_recv(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAdd
     let bgid = sqe.buf_index;
     let eff = target_fd(ctx, sqe);
     if eff < 0 {
-        post_cqe(ctx, ud, EBADF as i64, 0);
+        post_cqe_retry(ctx, ud, EBADF as i64, 0);
         return;
     }
     loop {
         if is_cancelled(ctx, ud) {
             clear_cancel(ctx, ud);
-            post_cqe(ctx, ud, ECANCELED, 0);
+            post_cqe_retry(ctx, ud, ECANCELED, 0);
             break;
         }
         let (bid, baddr, blen) = match pop_buffer(ctx, bgid) {
             Some(b) => b,
             None => {
-                post_cqe(ctx, ud, ENOBUFS_NEG, 0);
+                post_cqe_retry(ctx, ud, ENOBUFS_NEG, 0);
                 break;
             }
         };
@@ -2028,14 +2028,14 @@ fn handle_multishot_recv(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAdd
         }
         if res < 0 {
             push_buffer_front(ctx, bgid, (bid, baddr, blen));
-            post_cqe(ctx, ud, res, 0);
+            post_cqe_retry(ctx, ud, res, 0);
             break;
         }
         if res == 0 {
-            post_cqe(ctx, ud, 0, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
+            post_cqe_retry(ctx, ud, 0, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
             break;
         }
-        post_cqe(
+        post_cqe_retry(
             ctx,
             ud,
             res,
@@ -2051,12 +2051,12 @@ fn handle_buffered_recv(ctx: &RingContext, sqe: &IoUringSqe) {
     let bgid = sqe.buf_index;
     let eff = target_fd(ctx, sqe);
     if eff < 0 {
-        post_cqe(ctx, ud, EBADF as i64, 0);
+        post_cqe_retry(ctx, ud, EBADF as i64, 0);
         return;
     }
     match pop_buffer(ctx, bgid) {
         None => {
-            post_cqe(ctx, ud, ENOBUFS_NEG, 0);
+            post_cqe_retry(ctx, ud, ENOBUFS_NEG, 0);
         }
         Some((bid, baddr, blen)) => {
             let n = (sqe.len as u64).min(blen as u64);
@@ -2070,9 +2070,9 @@ fn handle_buffered_recv(ctx: &RingContext, sqe: &IoUringSqe) {
             ) as i64;
             if res < 0 {
                 push_buffer_front(ctx, bgid, (bid, baddr, blen));
-                post_cqe(ctx, ud, res, 0);
+                post_cqe_retry(ctx, ud, res, 0);
             } else {
-                post_cqe(ctx, ud, res, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
+                post_cqe_retry(ctx, ud, res, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
             }
         }
     }
@@ -2146,6 +2146,31 @@ fn post_cqe(ctx: &RingContext, user_data: u64, res: i64, flags: u32) -> bool {
     crate::tasks::wake_io_waiters(ctx.ring_id());
     signal_eventfd(ctx);
     true
+}
+
+/// Worker-context CQE post with backpressure: retries (1-tick Sleep
+/// slices, owner mm re-pinned after each wake) until the CQ has room
+/// or the ring is released. Used for every completion posted from a
+/// worker; the inline consume path keeps single-attempt post_cqe so
+/// submission can stop at a full CQ instead of blocking the enterer.
+/// Overflow accounting still bumps once per failed attempt inside
+/// post_cqe (Linux surfaces this via CQ_OVERFLOW).
+fn post_cqe_retry(ctx: &RingContext, user_data: u64, res: i64, flags: u32) {
+    loop {
+        if post_cqe(ctx, user_data, res, flags) {
+            return;
+        }
+        if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let owner_cr3 = ctx.owner.lock().cr3;
+        let deadline = now_ticks().saturating_add(1);
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
+        unsafe {
+            crate::arch::x86_64::cpu::write_cr3(owner_cr3);
+        }
+        crate::tasks::fault_stash_set_process(&ctx.owner);
+    }
 }
 
 /// Signal the registered eventfd (if any) on a posted CQE, mirroring

@@ -364,3 +364,18 @@ tick off only when implemented and verified.
   occasional `VK_ERROR_TOO_MANY_OBJECTS` during GDK/Vulkan probe.
   Env matrix if needed: `GSK_RENDERER=cairo|gl`,
   `WEBKIT_DISABLE_DMABUF_RENDERER=1`, `LIBGL_ALWAYS_SOFTWARE=1`.
+- [x] **io_uring completion (2026-12-06)** — Linux 6.12 opcode surface
+  done: Hybrid C execution (inline NOP/restriction fast path in
+  `consume_sq`, per-ring kernel workers with owner-mm pinning,
+  SQPOLL poller thread), file/network/timeout/poll/buffer-ring/
+  multishot/MSG_RING/ASYNC_CANCEL opcode groups, SINGLE_MMAP + CQE32,
+  register audit (PROBE/RESTRICTIONS/EVENTFD/ENABLE_RINGS/
+  FILES_UPDATE/UNREGISTER_*; constants corrected to Linux numbering),
+  `-EOPNOTSUPP` for URING_CMD. Guest probe `io_uring_probe` covers
+  ~50 markers incl. CQ overflow backpressure, fork during in-flight
+  read, and close-cancel; regressions green (pid1_reap, seccomp,
+  vdso, job_control, epoll_basic, sendfile). Known v1 simplifications:
+  LINK_TIMEOUT chain expiry approximated as a plain timeout; SQPOLL
+  poll granularity is 1 tick (`sq_thread_idle` not honoured as a park
+  duration); the shared pbuf-ring mmap page is not populated (buffer
+  ids come from CQE flags only); SQE128/NO_MMAP setups return -EINVAL.

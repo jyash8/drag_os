@@ -12,6 +12,10 @@
 - **145** Linux numbers are not handled (return ENOSYS via the catch-all).
 - Of those, most are newer kernel API (io_uring, pidfd, mount API, landlock,
   futex_waitv) or obsolete/legacy aliases. The classic POSIX core is covered.
+- Note (2026-12-06): 425–427 (io_uring) are implemented to the Linux 6.12
+  opcode surface (Hybrid C workers + SQPOLL, SINGLE_MMAP/CQE32, full
+  register audit; `io_uring_probe` guest test green). This audit counts
+  syscall *numbers*, so the totals above are unchanged by that work.
 
 ## Implemented syscalls (non-trivial handlers)
 

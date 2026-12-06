@@ -1144,6 +1144,180 @@ int main(void) {
         }
     }
 
+    /* Case 8 (Task 8): SQE submission accounting, fork during an
+     * in-flight blocking read, CQ overflow backpressure (child ring),
+     * close(ring fd) cancelling queued work (child ring). */
+    {
+        struct io_uring_sqe *sqe;
+        struct io_uring_cqe cqe;
+
+        /* enter(to_submit=0) submits nothing; enter(to_submit=8)
+         * with one SQE pending submits exactly 1. */
+        sqe = get_sqe();
+        sqe->opcode = 0; /* NOP */
+        sqe->user_data = 830;
+        int r0 = enter_submit(0, 0, 0);
+        int r1 = enter_submit(8, 1, IORING_ENTER_GETEVENTS);
+        int ok = r0 == 0 && r1 == 1 && wait_ud(830, &cqe) == 0 && cqe.res == 0;
+        check("SQE_ACCOUNTING", ok);
+
+        /* Fork while a READV on an empty pipe is in flight in a
+         * worker: child exits immediately; parent's read completes
+         * with data written after the fork. */
+        {
+            static char fbuf[32];
+            int pf4[2] = {-1, -1};
+            ok = pipe(pf4) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 1; /* READV */
+            sqe->fd = pf4[0];
+            sqe->addr = (uint64_t)fbuf;
+            sqe->len = sizeof(fbuf);
+            sqe->user_data = 810;
+            ok = ok && enter_submit(1, 0, 0) == 1;
+            pid_t pid = fork();
+            if (pid == 0)
+                _exit(7);
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+            ok = ok && write(pf4[1], "forkdata", 8) == 8 &&
+                 wait_ud(810, &cqe) == 0 && cqe.res == 8 &&
+                 memcmp(fbuf, "forkdata", 8) == 0;
+            check("FORK_INFLIGHT", ok);
+            if (pf4[0] >= 0) { close(pf4[0]); close(pf4[1]); }
+        }
+
+        /* CQ overflow: 8-entry CQ, 8 NOPs. First enter posts what
+         * fits (overflow counter bumps, nothing dropped); after
+         * draining, the rest posts. Every ud arrives exactly once. */
+        {
+            pid_t pid = fork();
+            if (pid == 0) {
+                struct io_uring_params p2;
+                memset(&p2, 0, sizeof(p2));
+                p2.flags = 8; /* IORING_SETUP_CQSIZE */
+                p2.cq_entries = 8;
+                int fd2 = syscall(__NR_io_uring_setup, 8, &p2);
+                int ok = fd2 >= 0;
+                char *b2 = MAP_FAILED;
+                struct io_uring_sqe *sq2 = MAP_FAILED;
+                if (ok) {
+                    int sz = (int)((p2.cq_off.cqes + p2.cq_entries * 16 + 4095) & ~4095u);
+                    b2 = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQ_RING);
+                    sq2 = mmap(NULL, 8 * sizeof(*sq2), PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQES);
+                    ok = b2 != MAP_FAILED && sq2 != MAP_FAILED;
+                }
+                int seen[8] = {0};
+                int nseen = 0;
+                uint32_t overflow1 = 0;
+                long er1 = -1, er2 = -1;
+                if (ok) {
+                    uint32_t *arr = (uint32_t *)(b2 + p2.sq_off.array);
+                    for (int i = 0; i < 8; i++) {
+                        arr[i] = i;
+                        memset(&sq2[i], 0, sizeof(sq2[i]));
+                        sq2[i].opcode = 0;
+                        sq2[i].user_data = 800 + i;
+                    }
+                    *(uint32_t *)(b2 + p2.sq_off.tail) = 8;
+                    er1 = syscall(__NR_io_uring_enter, fd2, 8, 0, 0, (void *)0);
+                    overflow1 = *(uint32_t *)(b2 + p2.cq_off.overflow);
+                    struct io_uring_cqe *cq = (void *)(b2 + p2.cq_off.cqes);
+                    uint32_t cm = *(uint32_t *)(b2 + p2.cq_off.ring_mask);
+                    uint32_t ch = 0;
+                    for (int phase = 0; phase < 2; phase++) {
+                        uint32_t tail = *(uint32_t *)(b2 + p2.cq_off.tail);
+                        while (ch != tail) {
+                            struct io_uring_cqe c = cq[ch & cm];
+                            if (c.user_data >= 800 && c.user_data < 808 &&
+                                !seen[c.user_data - 800]) {
+                                seen[c.user_data - 800] = 1;
+                                nseen++;
+                            }
+                            ch++;
+                        }
+                        *(uint32_t *)(b2 + p2.cq_off.head) = ch;
+                        if (phase == 0)
+                            er2 = syscall(__NR_io_uring_enter, fd2, 8, 0, 0, (void *)0);
+                    }
+                    ok = er1 >= 1 && er2 >= 1 && nseen == 8 && overflow1 > 0;
+                }
+                printf("IOU_CQ_OVERFLOW %s\n", ok ? "PASS" : "FAIL");
+                fflush(stdout);
+                _exit(ok ? 0 : 1);
+            }
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+        }
+
+        /* close(ring fd) with queued work: the still-queued third
+         * READV completes -ECANCELED on the (still mapped) CQ. */
+        {
+            pid_t pid = fork();
+            if (pid == 0) {
+                static char cbuf[64];
+                struct io_uring_params p2;
+                memset(&p2, 0, sizeof(p2));
+                int fd2 = syscall(__NR_io_uring_setup, 8, &p2);
+                int ok = fd2 >= 0;
+                char *b2 = MAP_FAILED;
+                struct io_uring_sqe *sq2 = MAP_FAILED;
+                int pf5[2] = {-1, -1};
+                if (ok) {
+                    int sz = (int)((p2.cq_off.cqes + p2.cq_entries * 16 + 4095) & ~4095u);
+                    b2 = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQ_RING);
+                    sq2 = mmap(NULL, 8 * sizeof(*sq2), PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQES);
+                    ok = b2 != MAP_FAILED && sq2 != MAP_FAILED && pipe(pf5) == 0;
+                }
+                long er = -1;
+                int found = 0;
+                if (ok) {
+                    uint32_t *arr = (uint32_t *)(b2 + p2.sq_off.array);
+                    for (int i = 0; i < 3; i++) {
+                        arr[i] = i;
+                        memset(&sq2[i], 0, sizeof(sq2[i]));
+                        sq2[i].opcode = 1; /* READV */
+                        sq2[i].fd = pf5[0];
+                        sq2[i].addr = (uint64_t)(cbuf + i * 16);
+                        sq2[i].len = 16;
+                        sq2[i].user_data = 820 + i;
+                    }
+                    *(uint32_t *)(b2 + p2.sq_off.tail) = 3;
+                    er = syscall(__NR_io_uring_enter, fd2, 3, 0, 0, (void *)0);
+                    usleep(100000);
+                    close(fd2);
+                    struct io_uring_cqe *cq = (void *)(b2 + p2.cq_off.cqes);
+                    uint32_t cm = *(uint32_t *)(b2 + p2.cq_off.ring_mask);
+                    uint32_t ch = 0;
+                    for (int iter = 0; iter < 200 && !found; iter++) {
+                        uint32_t tail = *(uint32_t *)(b2 + p2.cq_off.tail);
+                        while (ch != tail) {
+                            struct io_uring_cqe c = cq[ch & cm];
+                            if (c.user_data == 822 && c.res == -125)
+                                found = 1;
+                            ch++;
+                        }
+                        if (!found)
+                            usleep(10000);
+                    }
+                    ok = er == 3 && found;
+                }
+                printf("IOU_CLOSE_CANCEL %s\n", ok ? "PASS" : "FAIL");
+                fflush(stdout);
+                _exit(ok ? 0 : 1);
+            }
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+        }
+    }
+
 done:
     printf("IOU_DONE failures=%d\n", failures);
     fflush(stdout);
