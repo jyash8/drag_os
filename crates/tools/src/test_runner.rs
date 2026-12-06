@@ -163,7 +163,7 @@ TestCase {
         TestCase {
             name: "io_uring_probe",
             command: "/usr/bin/io_uring_probe; echo IOU_RC=$?",
-            expected: &["IOU_NOP PASS", "IOU_WRITEV_WORKER PASS", "IOU_READV_WORKER PASS", "IOU_GETEVENTS PASS", "IOU_DONE failures=0", "IOU_RC=0"],
+            expected: &["IOU_NOP PASS", "IOU_WRITEV_WORKER PASS", "IOU_READV_WORKER PASS", "IOU_GETEVENTS PASS", "IOU_REGISTER_BUFFERS PASS", "IOU_OPENAT PASS", "IOU_WRITE_FIXED PASS", "IOU_READ_FIXED PASS", "IOU_FTRUNCATE PASS", "IOU_STATX PASS", "IOU_SYNC_FILE_RANGE PASS", "IOU_CLOSE_OP PASS", "IOU_DONE failures=0", "IOU_RC=0"],
             timeout_secs: 60,
             gl_only: false,
         },

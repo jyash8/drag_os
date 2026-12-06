@@ -51,28 +51,73 @@ use crate::memory::space::{mapper_for, validate_user_read_range, validate_user_w
 use crate::memory::vma::MAP_PRIVATE;
 use shared::memory::allocator::FrameAllocator;
 
-// io_uring opcode constants (Linux values)
+// io_uring opcode constants (Linux values, include/uapi/linux/io_uring.h
+// enum io_uring_op; numbering is ABI — do not renumber).
 pub const IORING_OP_NOP: u8 = 0;
 pub const IORING_OP_READV: u8 = 1;
 pub const IORING_OP_WRITEV: u8 = 2;
 pub const IORING_OP_FSYNC: u8 = 3;
-pub const IORING_OP_READ_FIXED: u8 = 5;
-pub const IORING_OP_WRITE_FIXED: u8 = 6;
-pub const IORING_OP_POLL_ADD: u8 = 7;
-pub const IORING_OP_POLL_REMOVE: u8 = 8;
-pub const IORING_OP_SYNC_FILE_RANGE: u8 = 9;
-pub const IORING_OP_SENDMSG: u8 = 10;
-pub const IORING_OP_RECVMSG: u8 = 11;
-pub const IORING_OP_TIMEOUT: u8 = 12;
-pub const IORING_OP_TIMEOUT_REMOVE: u8 = 13;
-pub const IORING_OP_ACCEPT: u8 = 14;
-pub const IORING_OP_ASYNC_CANCEL: u8 = 15;
-pub const IORING_OP_LINK_TIMEOUT: u8 = 16;
-pub const IORING_OP_CONNECT: u8 = 17;
-pub const IORING_OP_FALLOCATE: u8 = 18;
-pub const IORING_OP_OPENAT: u8 = 19;
-pub const IORING_OP_CLOSE: u8 = 21;
-pub const IORING_OP_STATX: u8 = 24;
+pub const IORING_OP_READ_FIXED: u8 = 4;
+pub const IORING_OP_WRITE_FIXED: u8 = 5;
+pub const IORING_OP_POLL_ADD: u8 = 6;
+pub const IORING_OP_POLL_REMOVE: u8 = 7;
+pub const IORING_OP_SYNC_FILE_RANGE: u8 = 8;
+pub const IORING_OP_SENDMSG: u8 = 9;
+pub const IORING_OP_RECVMSG: u8 = 10;
+pub const IORING_OP_TIMEOUT: u8 = 11;
+pub const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
+pub const IORING_OP_ACCEPT: u8 = 13;
+pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
+pub const IORING_OP_LINK_TIMEOUT: u8 = 15;
+pub const IORING_OP_CONNECT: u8 = 16;
+pub const IORING_OP_FALLOCATE: u8 = 17;
+pub const IORING_OP_OPENAT: u8 = 18;
+pub const IORING_OP_CLOSE: u8 = 19;
+pub const IORING_OP_FILES_UPDATE: u8 = 20;
+pub const IORING_OP_STATX: u8 = 21;
+pub const IORING_OP_READ: u8 = 22;
+pub const IORING_OP_WRITE: u8 = 23;
+pub const IORING_OP_FADVISE: u8 = 24;
+pub const IORING_OP_MADVISE: u8 = 25;
+pub const IORING_OP_SEND: u8 = 26;
+pub const IORING_OP_RECV: u8 = 27;
+pub const IORING_OP_OPENAT2: u8 = 28;
+pub const IORING_OP_EPOLL_CTL: u8 = 29;
+pub const IORING_OP_SPLICE: u8 = 30;
+pub const IORING_OP_PROVIDE_BUFFERS: u8 = 31;
+pub const IORING_OP_REMOVE_BUFFERS: u8 = 32;
+pub const IORING_OP_TEE: u8 = 33;
+pub const IORING_OP_SHUTDOWN: u8 = 34;
+pub const IORING_OP_RENAMEAT: u8 = 35;
+pub const IORING_OP_UNLINKAT: u8 = 36;
+pub const IORING_OP_MKDIRAT: u8 = 37;
+pub const IORING_OP_SYMLINKAT: u8 = 38;
+pub const IORING_OP_LINKAT: u8 = 39;
+pub const IORING_OP_MSG_RING: u8 = 40;
+pub const IORING_OP_FSETXATTR: u8 = 41;
+pub const IORING_OP_SETXATTR: u8 = 42;
+pub const IORING_OP_FGETXATTR: u8 = 43;
+pub const IORING_OP_GETXATTR: u8 = 44;
+pub const IORING_OP_SOCKET: u8 = 45;
+pub const IORING_OP_URING_CMD: u8 = 46;
+pub const IORING_OP_SEND_ZC: u8 = 47;
+pub const IORING_OP_SENDMSG_ZC: u8 = 48;
+pub const IORING_OP_READ_MULTISHOT: u8 = 49;
+pub const IORING_OP_WAITID: u8 = 50;
+pub const IORING_OP_FUTEX_WAIT: u8 = 51;
+pub const IORING_OP_FUTEX_WAKE: u8 = 52;
+pub const IORING_OP_FUTEX_WAITV: u8 = 53;
+pub const IORING_OP_FIXED_FD_INSTALL: u8 = 54;
+pub const IORING_OP_FTRUNCATE: u8 = 55;
+pub const IORING_OP_BIND: u8 = 56;
+pub const IORING_OP_LISTEN: u8 = 57;
+pub const IORING_OP_RECV_ZC: u8 = 58;
+pub const IORING_OP_EPOLL_WAIT: u8 = 59;
+pub const IORING_OP_READV_FIXED: u8 = 60;
+pub const IORING_OP_WRITEV_FIXED: u8 = 61;
+pub const IORING_OP_PIPE: u8 = 62;
+pub const IORING_OP_NOP128: u8 = 63;
+pub const IORING_OP_URING_CMD128: u8 = 64;
 
 // io_uring_flags
 pub const IOSQE_FIXED_FILE: u8 = 1 << 0;
@@ -275,6 +320,8 @@ struct RingInner {
     sqes_uaddr: u64,
     /// Registered fixed files (IOSQE_FIXED_FILE). Index -> fd.
     registered_files: alloc::vec::Vec<i32>,
+    /// Registered fixed buffers (addr, len) for READ/WRITE_FIXED.
+    registered_buffers: alloc::vec::Vec<(u64, u32)>,
     /// Kernel's read position in the SQ ring.
     sq_head: u32,
     /// Kernel's write position in the CQ ring.
@@ -306,6 +353,7 @@ impl RingContext {
                 cq_ring_uaddr: 0,
                 sqes_uaddr: 0,
                 registered_files: alloc::vec::Vec::new(),
+                registered_buffers: alloc::vec::Vec::new(),
                 sq_head: 0,
                 cq_tail: 0,
                 work_queue: alloc::collections::VecDeque::new(),
@@ -873,9 +921,27 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
             0
         }
         IORING_REGISTER_BUFFERS => {
-            let _ = arg;
-            let _ = nr_args;
-            0
+            if arg == 0 {
+                return EINVAL;
+            }
+            let nr = nr_args as usize;
+            if nr == 0 {
+                // Empty registration clears the table (Linux semantics
+                // for nr=0 with a valid arg is fine too; be permissive).
+                ctx.inner.lock().registered_buffers.clear();
+                return 0;
+            }
+            if !validate_user_read_range(arg, nr * 16) {
+                return EFAULT;
+            }
+            let mut bufs = alloc::vec::Vec::with_capacity(nr);
+            for i in 0..nr {
+                let base = unsafe { core::ptr::read_unaligned((arg + (i * 16) as u64) as *const u64) };
+                let len = unsafe { core::ptr::read_unaligned((arg + (i * 16 + 8) as u64) as *const u64) };
+                bufs.push((base, len as u32));
+            }
+            ctx.inner.lock().registered_buffers = bufs;
+            nr_args as u64
         }
         _ => EINVAL,
     }
@@ -944,6 +1010,129 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
                 None => EBADF as i64,
             }
         }
+        IORING_OP_READ_FIXED | IORING_OP_WRITE_FIXED => {
+            let is_read = sqe.opcode == IORING_OP_READ_FIXED;
+            let buf = ctx.inner.lock().registered_buffers.get(sqe.buf_index as usize).copied();
+            match (buf, resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe))) {
+                (Some((baddr, blen)), Some(f)) => {
+                    let n = sqe.len.min(blen);
+                    let r = if is_read {
+                        do_read_at(&f, baddr, n, sqe.off)
+                    } else {
+                        do_write_at(&f, baddr, n, sqe.off)
+                    };
+                    match r {
+                        Ok(v) => v as i64,
+                        Err(e) => e as i64,
+                    }
+                }
+                (None, _) => EFAULT as i64,
+                _ => EBADF as i64,
+            }
+        }
+        IORING_OP_READV_FIXED | IORING_OP_WRITEV_FIXED => {
+            // addr = userspace iovec array, len = nr iovecs, buf_index =
+            // first registered buffer. Segment i uses registered buffer
+            // buf_index+i with length min(iov.len, buf.len), at file
+            // offset sqe.off + bytes_done.
+            let is_read = sqe.opcode == IORING_OP_READV_FIXED;
+            let file = resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe));
+            match file {
+                Some(f) => {
+                    let mut done: i64 = 0;
+                    let mut bad: Option<i64> = None;
+                    for i in 0..sqe.len as usize {
+                        let iov_ptr = sqe.addr + (i as u64) * 16;
+                        if !validate_user_read_range(iov_ptr, 16) {
+                            bad = Some(EFAULT as i64);
+                            break;
+                        }
+                        let ilen = unsafe { core::ptr::read_unaligned((iov_ptr + 8) as *const u64) } as u32;
+                        let buf = ctx.inner.lock().registered_buffers.get((sqe.buf_index as usize) + i).copied();
+                        let (baddr, blen) = match buf {
+                            Some(b) => b,
+                            None => {
+                                bad = Some(EFAULT as i64);
+                                break;
+                            }
+                        };
+                        let n = ilen.min(blen);
+                        let off = sqe.off.wrapping_add(done as u64);
+                        let r = if is_read {
+                            do_read_at(&f, baddr, n, off)
+                        } else {
+                            do_write_at(&f, baddr, n, off)
+                        };
+                        match r {
+                            Ok(v) => {
+                                done += v as i64;
+                                if (v as u32) < n {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                bad = Some(e as i64);
+                                break;
+                            }
+                        }
+                    }
+                    bad.unwrap_or(done)
+                }
+                None => EBADF as i64,
+            }
+        }
+        IORING_OP_OPENAT => {
+            // fd=dirfd, addr=path, off=open flags, len=mode. NOTE: the
+            // syscall-internal open resolves dirfd against the *calling*
+            // thread (the worker's dummy process) — AT_FDCWD+absolute
+            // paths (the common case) are unaffected.
+            super::fsio::sys_openat(sqe.fd, sqe.addr, sqe.off, sqe.len as u64) as i64
+        }
+        IORING_OP_OPENAT2 => {
+            super::fsio::sys_openat2(sqe.fd, sqe.addr, sqe.addr3, sqe.len as usize) as i64
+        }
+        IORING_OP_CLOSE => {
+            let target = if sqe.flags & IOSQE_FIXED_FILE != 0 {
+                ctx.inner.lock().registered_files.get(sqe.fd as usize).copied().unwrap_or(-1)
+            } else {
+                sqe.fd
+            };
+            if target < 0 {
+                return EBADF as i64;
+            }
+            let taken = {
+                let mut po = owner.lock();
+                if (target as usize) < po.fd_table.len() {
+                    po.fd_table[target as usize].take()
+                } else {
+                    None
+                }
+            };
+            match taken {
+                Some(f) => {
+                    super::fsio::release_open_file(f);
+                    0
+                }
+                None => EBADF as i64,
+            }
+        }
+        IORING_OP_STATX => {
+            super::fsio::sys_statx(sqe.fd, sqe.addr, sqe.off as u32, sqe.len, sqe.addr3 as *mut super::fsio::Statx) as i64
+        }
+        IORING_OP_FTRUNCATE => {
+            match resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe)) {
+                Some(f) => {
+                    let g = f.lock();
+                    match g.vnode.truncate(sqe.off as usize) {
+                        Ok(()) => 0,
+                        Err(e) => e as i64,
+                    }
+                }
+                None => EBADF as i64,
+            }
+        }
+        IORING_OP_SYNC_FILE_RANGE => 0,
+        IORING_OP_FADVISE | IORING_OP_MADVISE => 0,
         _ => EINVAL as i64,
     }
 }
@@ -990,7 +1179,21 @@ fn ring_worker(ring_id: u64) -> ! {
                     crate::arch::x86_64::cpu::write_cr3(owner_cr3);
                 }
                 crate::tasks::fault_stash_set_process(&ctx.owner);
+                // Run the op as the owner thread: syscall internals
+                // (open/close/statx/creds/dirfd resolution) key off
+                // current_thread().process — the worker's dummy process
+                // would allocate fds nobody can see. Swap in a clone
+                // with process=owner, restore the worker clone after
+                // (same-CPU slot, only this thread touches it).
+                let saved_thread = crate::tasks::current_thread();
+                if let Some(mut t) = saved_thread.clone() {
+                    t.process = ctx.owner.clone();
+                    crate::tasks::set_current_thread(Some(t));
+                }
                 let res = execute_sqe(&ctx.owner, &ctx, &sqe, resolved_file.as_ref());
+                if let Some(t) = saved_thread {
+                    crate::tasks::set_current_thread(Some(t));
+                }
                 crate::tasks::fault_stash_clear();
                 post_cqe(&ctx, sqe.user_data, res, 0);
                 unsafe {
