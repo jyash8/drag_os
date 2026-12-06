@@ -8,7 +8,7 @@ use crate::fs::vfs::FileNode;
 use alloc::sync::Arc;
 #[allow(unused_imports)]
 use alloc::vec;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// One char device known to the kernel's devtmpfs-equivalent path matcher.
@@ -127,6 +127,7 @@ pub fn sysfs_init() {
 
 pub struct SysFile {
     pub data: Vec<u8>,
+    pub writable: bool,
 }
 
 pub struct SysDir {
@@ -151,8 +152,12 @@ impl FileNode for SysFile {
         buf[..n].copy_from_slice(&self.data[offset..offset + n]);
         Ok(n)
     }
-    fn write_at(&self, _off: usize, _buf: &[u8]) -> Result<usize, u64> {
-        Err(0)
+    fn write_at(&self, _off: usize, buf: &[u8]) -> Result<usize, u64> {
+        if self.writable {
+            Ok(buf.len())
+        } else {
+            Err(0)
+        }
     }
     fn lookup(&self, _: &str) -> Result<Arc<dyn FileNode>, u64> {
         Err(0)
@@ -164,7 +169,11 @@ impl FileNode for SysFile {
         Err(0)
     }
     fn stat(&self) -> Stat {
-        stat_node(false, self.data.len())
+        let mut st = stat_node(false, self.data.len());
+        if self.writable {
+            st.st_mode = 0o100644;
+        }
+        st
     }
     fn is_dir(&self) -> bool {
         false
@@ -283,7 +292,35 @@ fn dir(children: Vec<(&str, Arc<dyn FileNode>)>) -> Arc<dyn FileNode> {
 fn file(content: &str) -> Arc<dyn FileNode> {
     Arc::new(SysFile {
         data: content.as_bytes().to_vec(),
+        writable: false,
     })
+}
+
+/// Writable sysfs file (write accepted and discarded; e.g. power/state).
+fn wfile(content: &str) -> Arc<dyn FileNode> {
+    Arc::new(SysFile {
+        data: content.as_bytes().to_vec(),
+        writable: true,
+    })
+}
+
+fn net_iface(
+    addr: &str,
+    mtu: u32,
+    flags: &str,
+    operstate: &str,
+    ifindex: u32,
+) -> Arc<dyn FileNode> {
+    dir(vec![
+        ("address", file(&alloc::format!("{}\n", addr))),
+        ("broadcast", file("00:00:00:00:00:00\n")),
+        ("mtu", file(&alloc::format!("{}\n", mtu))),
+        ("flags", file(&alloc::format!("{}\n", flags))),
+        ("operstate", file(&alloc::format!("{}\n", operstate))),
+        ("type", file("1\n")),
+        ("ifindex", file(&alloc::format!("{}\n", ifindex))),
+        ("uevent", file("")),
+    ])
 }
 
 fn symlink(target: &str) -> Arc<dyn FileNode> {
@@ -315,12 +352,45 @@ fn dev_dir(d: &CharDev) -> Arc<dyn FileNode> {
         }
         _ => alloc::format!("../../../devices/virtual/mem/null"),
     };
-    dir(vec![
+    let mut kids: Vec<(&str, Arc<dyn FileNode>)> = vec![
         ("uevent", file(uevent.as_str())),
         ("dev", file(dev.as_str())),
         ("subsystem", symlink(sub_target.as_str())),
         ("device", symlink(dev_target.as_str())),
-    ])
+    ];
+    if d.subsystem == "drm" && d.minor == 0 {
+        kids.push(("status", file("connected\n")));
+        kids.push(("enabled", file("enabled\n")));
+        kids.push(("dpms", file("On\n")));
+    }
+    if d.subsystem == "sound" && d.devname.contains("control") {
+        kids.push(("id", file("AC97\n")));
+    }
+    if d.subsystem == "input" {
+        // capabilities/<kind> parsed from the caps uevent text.
+        let cap = |key: &str| -> String {
+            for line in d.caps.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k == key {
+                        return alloc::format!("{}\n", v);
+                    }
+                }
+            }
+            String::new()
+        };
+        let caps_dir = dir(vec![
+            ("ev", file(cap("EV").as_str())),
+            ("key", file(cap("KEY").as_str())),
+            ("rel", file(cap("REL").as_str())),
+            ("abs", file(cap("ABS").as_str())),
+            ("msc", file(cap("MSC").as_str())),
+            ("led", file(cap("LED").as_str())),
+            ("snd", file(cap("SND").as_str())),
+            ("ff", file(cap("FF").as_str())),
+        ]);
+        kids.push(("capabilities", caps_dir));
+    }
+    dir(kids)
 }
 
 // ── tree construction ───────────────────────────────────────────────────────
@@ -393,7 +463,22 @@ pub fn root() -> Arc<dyn FileNode> {
         .map(|(n, d)| (n.as_str(), d.clone()))
         .collect();
     let virtual_input = dir(virtual_input_children);
-    let virtual_dir = dir(vec![("input", virtual_input)]);
+    let net_lo = net_iface("00:00:00:00:00:00", 65536, "0x9", "unknown", 1);
+    let net_eth0 = net_iface("00:00:00:00:00:00", 1500, "0x1003", "up", 2);
+    let mut virtual_kids: Vec<(&str, Arc<dyn FileNode>)> = vec![
+        ("input", virtual_input),
+        (
+            "net",
+            dir(vec![
+                ("lo", net_lo.clone()),
+                ("eth0", net_eth0.clone()),
+            ]),
+        ),
+    ];
+    if let Some(mem_dev) = devs.iter().find(|d| d.subsystem == "mem") {
+        virtual_kids.push(("mem", dir(vec![("null", dev_dir(mem_dev))])));
+    }
+    let virtual_dir = dir(virtual_kids);
 
     let pci_gpu_uevent = "DRIVER=virtio-pci\nPCI_CLASS=30000\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1100\nPCI_SLOT_NAME=0000:00:02.0\nMODALIAS=pci:v00001AF4d00001050sv00001AF4sd00001100bc03sc00i00\n";
     let pci_gpu_drm = dir(vec![
@@ -414,9 +499,27 @@ pub fn root() -> Arc<dyn FileNode> {
     ]);
     let pci_root_dir = dir(vec![("0000:00:02.0", pci_gpu_dir)]);
 
+    let ncpu = crate::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let cpu_range = if ncpu > 1 {
+        alloc::format!("0-{}\n", ncpu - 1)
+    } else {
+        "0\n".to_string()
+    };
+    let system_dir = dir(vec![(
+        "cpu",
+        dir(vec![
+            ("online", file(cpu_range.as_str())),
+            ("offline", file("")),
+            ("present", file(cpu_range.as_str())),
+            ("possible", file(cpu_range.as_str())),
+            ("kernel_max", file(&alloc::format!("{}\n", ncpu - 1))),
+            ("cpu0", dir(vec![])),
+        ]),
+    )]);
     let devices_dir = dir(vec![
         ("virtual", virtual_dir),
         ("pci0000:00", pci_root_dir),
+        ("system", system_dir),
     ]);
 
     dir(vec![
@@ -428,10 +531,19 @@ pub fn root() -> Arc<dyn FileNode> {
             "bus",
             dir(vec![(
                 "pci",
-                dir(vec![(
-                    "drivers",
-                    dir(vec![("virtio-pci", dir(vec![("uevent", file("DRIVER=virtio-pci\n"))]))]),
-                )]),
+                dir(vec![
+                    (
+                        "drivers",
+                        dir(vec![("virtio-pci", dir(vec![("uevent", file("DRIVER=virtio-pci\n"))]))]),
+                    ),
+                    (
+                        "devices",
+                        dir(vec![(
+                            "0000:00:02.0",
+                            symlink("../../../devices/pci0000:00/0000:00:02.0"),
+                        )]),
+                    ),
+                ]),
             )]),
         ),
         ("class", dir(vec![
@@ -440,8 +552,39 @@ pub fn root() -> Arc<dyn FileNode> {
             ("sound", dir(sound_kids)),
             ("graphics", dir(gfx_kids)),
             ("mem", dir(mem_kids)),
+            (
+                "net",
+                dir(vec![("lo", net_lo), ("eth0", net_eth0)]),
+            ),
+            ("block", dir(vec![])),
         ])),
         ("devices", devices_dir),
+        (
+            "kernel",
+            dir(vec![
+                ("uevent_seqnum", file("1\n")),
+                ("debug", dir(vec![])),
+                ("mm", dir(vec![("hugepages", dir(vec![]))])),
+            ]),
+        ),
+        (
+            "power",
+            dir(vec![
+                ("state", wfile("freeze mem disk\n")),
+                ("type", file("Mains\n")),
+                ("wakeup_count", file("0\n")),
+            ]),
+        ),
+        ("firmware", dir(vec![])),
+        (
+            "fs",
+            dir(vec![
+                ("cgroup", dir(vec![])),
+                ("ext4", dir(vec![])),
+                ("fuse", dir(vec![])),
+                ("binfmt_misc", dir(vec![])),
+            ]),
+        ),
     ])
 }
 

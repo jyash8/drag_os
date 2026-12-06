@@ -2317,6 +2317,23 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
         return ENOENT;
     }
 
+    // Generic /proc symlink targets (cwd/root/exe/ns/...): ask the
+    // procfs node itself instead of the whole-path lookup below,
+    // which would resolve through the symlink to its target vnode.
+    if full_path.starts_with("/proc/") {
+        let rel = full_path.trim_start_matches("/proc/");
+        if let Some(pf) = crate::fs::procfs::resolve_proc(rel) {
+            if let Ok(target) = pf.node.read_link() {
+                let bytes = target.as_bytes();
+                let len = bytes.len().min(bufsiz);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
+                }
+                return len as u64;
+            }
+        }
+    }
+
     let trimmed = full_path.trim_end_matches('/');
     let (parent_path, leaf) = match trimmed.rfind('/') {
         Some(idx) => {

@@ -368,6 +368,7 @@ pub(super) fn sys_clone(
 
     let parent = crate::tasks::current_thread().expect("sys_clone: no current thread");
     let parent_fs = parent.fs_base;
+    let parent_gs = parent.gs_base;
     let parent_sigmask = parent.sigmask;
 
     // ── Namespace transitions (clone(CLONE_NEW*)) ────────────────────────
@@ -528,6 +529,7 @@ pub(super) fn sys_clone(
             child_stack_top,
         );
         new_thread.fs_base = if (flags & CLONE_SETTLS) != 0 { tls_val } else { parent_fs };
+        new_thread.gs_base = parent_gs;
         new_thread.sigmask = parent_sigmask;
 
         if (flags & CLONE_CHILD_CLEARTID) != 0 {
@@ -574,6 +576,7 @@ pub(super) fn sys_clone(
             child_stack_top,
         );
         new_thread.fs_base = if (flags & CLONE_SETTLS) != 0 { tls_val } else { parent_fs };
+        new_thread.gs_base = parent_gs;
         new_thread.sigmask = parent_sigmask;
 
         if (flags & CLONE_PARENT_SETTID) != 0 && validate_user_write_range(ptid_ptr, 4) {
@@ -615,10 +618,10 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
     let user_rflags = crate::smp::with_cpu_state(|state| state.user_rflags);
     let user_rsp = crate::smp::with_cpu_state(|state| state.user_stack);
 
-    let (parent_cr3, parent_fs, parent_sigmask) = {
+    let (parent_cr3, parent_fs, parent_sigmask, parent_gs) = {
         let parent = crate::tasks::current_thread().expect("fork: no current thread");
         let p = parent.process.lock();
-        (p.cr3, parent.fs_base, parent.sigmask)
+        (p.cr3, parent.fs_base, parent.sigmask, parent.gs_base)
     };
 
     let child_cr3 = {
@@ -690,6 +693,7 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
         child_stack_top, // stack_limit: placeholder
     );
     new_thread.fs_base = parent_fs;
+    new_thread.gs_base = parent_gs;
     new_thread.sigmask = parent_sigmask;
 
     {
@@ -1150,6 +1154,15 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
         let cwd = t.process.lock().cwd.clone();
         crate::fs::resolve_symlink_path(&crate::fs::canonicalize_path(&cwd, &path))
     };
+    // /proc/<pid>/cmdline + environ: NUL-joined argv/envp as passed.
+    let cmdline_bytes: Vec<u8> = argv
+        .iter()
+        .flat_map(|s| s.as_bytes().iter().copied().chain(core::iter::once(0u8)))
+        .collect();
+    let environ_bytes: Vec<u8> = envp
+        .iter()
+        .flat_map(|s| s.as_bytes().iter().copied().chain(core::iter::once(0u8)))
+        .collect();
     {
         let mut old_p = t.process.lock();
         // process.cr3 already holds new_pml4 (set by the register closure);
@@ -1159,6 +1172,8 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
         old_p.heap_brk = VirtAddr(main_bin_end);
         old_p.mmap_base = VirtAddr(0x0000_7000_0000_0000);
         old_p.exe_path = exe_resolved;
+        old_p.cmdline = cmdline_bytes;
+        old_p.environ = environ_bytes;
         // Preserve open file descriptors across execve, ensuring fd 0, 1, 2 default to TtyDevice
         let tty_vnode = || Arc::new(SpinLock::new(crate::fs::vfs::OpenFile {
             vnode: crate::fs::vfs::VNode::TtyDevice { vt: 0 },
@@ -1190,6 +1205,7 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
         super::fsio::release_open_file(v);
     }
     t.fs_base = 0;
+    t.gs_base = 0;
     t.pending = 0;
     t.sigqueue.clear();
     t.stack_ptr = frame;
@@ -1597,18 +1613,62 @@ pub(super) fn sys_setdomainname(name_ptr: u64, len: usize) -> u64 {
 }
 
 pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
+    const ARCH_SET_GS: u64 = 0x1001;
     const ARCH_SET_FS: u64 = 0x1002;
-    if code == ARCH_SET_FS {
-        unsafe {
-            wrmsr(IA32_FS_BASE, addr);
+    const ARCH_GET_FS: u64 = 0x1003;
+    const ARCH_GET_GS: u64 = 0x1004;
+    const ARCH_GET_CPUID: u64 = 0x1012;
+    match code {
+        ARCH_SET_FS | ARCH_SET_GS => {
+            // In syscall context GS_BASE holds the per-CPU pointer and
+            // KERNEL_GS_BASE holds the user GS slot (swapgs convention):
+            // WRMSR IA32_KERNEL_GS_BASE writes the inactive user slot —
+            // exactly where the matching swapgs on return will read it.
+            // (Writing IA32_GS_BASE here would clobber the per-CPU ptr.)
+            let msr = if code == ARCH_SET_FS {
+                IA32_FS_BASE
+            } else {
+                crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE
+            };
+            unsafe {
+                wrmsr(msr, addr);
+            }
+            if let Some(mut t) = crate::tasks::current_thread() {
+                let base = if code == ARCH_SET_FS {
+                    t.fs_base = addr;
+                    addr
+                } else {
+                    t.gs_base = addr;
+                    addr
+                };
+                let _ = base;
+                crate::tasks::set_current_thread(Some(t));
+            }
+            0
         }
-        if let Some(mut t) = crate::tasks::current_thread() {
-            t.fs_base = addr;
-            crate::tasks::set_current_thread(Some(t));
+        ARCH_GET_FS | ARCH_GET_GS => {
+            if !validate_user_write_range(addr, 8) {
+                return EFAULT;
+            }
+            let v = crate::tasks::current_thread()
+                .map(|t| if code == ARCH_GET_FS { t.fs_base } else { t.gs_base })
+                .unwrap_or(0);
+            unsafe {
+                core::ptr::write_unaligned(addr as *mut u64, v);
+            }
+            0
         }
-        return 0;
+        ARCH_GET_CPUID => {
+            if !validate_user_write_range(addr, 8) {
+                return EFAULT;
+            }
+            unsafe {
+                core::ptr::write_unaligned(addr as *mut u64, 1);
+            }
+            0
+        }
+        _ => EINVAL,
     }
-    EINVAL
 }
 
 pub(super) fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) -> u64 {

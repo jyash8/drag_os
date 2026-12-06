@@ -1155,6 +1155,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
             buf[19] = ctx.rsp;
             buf[20] = ctx.ss;
             buf[21] = t.fs_base; // fs_base
+            buf[22] = t.gs_base; // gs_base
             buf[22] = 0;         // gs_base
             buf[23] = 0;         // ds
             buf[24] = 0;         // es
@@ -1241,6 +1242,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                 tmp[19] = ctx.rsp;
                 tmp[20] = ctx.ss;
                 tmp[21] = t.fs_base;
+                tmp[22] = t.gs_base;
                 let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u64, cap / 8) };
                 buf.copy_from_slice(&tmp[..buf.len()]);
                 // Report the number of bytes copied back through the iovec.

@@ -21,7 +21,7 @@ use crate::{
         },
         cpu::{KERNEL_CR3, read_cr3, write_cr3},
         gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
-        msr::{IA32_FS_BASE, wrmsr},
+        msr::{IA32_FS_BASE, IA32_KERNEL_GS_BASE, wrmsr},
         tss::set_rsp0,
     },
     fs::vfs::OpenFile,
@@ -443,6 +443,10 @@ pub struct Process {
     /// clone it without holding process.lock().
     pub mm_lock: alloc::sync::Arc<MmLock>,
     pub exe_path: String,
+    /// /proc/<pid>/cmdline + environ contents (NUL-joined strings with
+    /// trailing NUL, captured at execve; empty for kernel-spawned procs).
+    pub cmdline: Vec<u8>,
+    pub environ: Vec<u8>,
     pub threads_count: usize,
     /// Every thread belonging to this process, by tid.
     ///
@@ -545,6 +549,8 @@ impl Process {
             seccomp: Vec::new(),
             mm_lock: alloc::sync::Arc::new(MmLock::new()),
             exe_path: String::new(),
+            cmdline: Vec::new(),
+            environ: Vec::new(),
             threads_count: 1,
             threads: BTreeMap::new(),
             utime: 0,
@@ -618,6 +624,8 @@ impl Process {
             // Fresh mm lock for the child's own address space.
             mm_lock: alloc::sync::Arc::new(MmLock::new()),
             exe_path: self.exe_path.clone(),
+            cmdline: self.cmdline.clone(),
+            environ: self.environ.clone(),
             threads_count: 1,
             threads: BTreeMap::new(),
             utime: 0,
@@ -814,6 +822,7 @@ pub struct Thread {
     // read or mutate it. A separate `context` copy-field would create two
     // contradictory representations of the same architectural state.
     pub fs_base: u64,           // For Thread Local Storage
+    pub gs_base: u64,           // User GS base (arch_prctl ARCH_SET_GS)
     pub stack_ptr: u64,         // Saved RSP pointing at the in-kernel CpuContext frame
     pub stack_limit: u64,       // Lowest valid user/RSP address (guard page base - 1)
     pub kernel_stack_top: u64,  // Top of the thread's Ring 0 stack
@@ -895,6 +904,7 @@ impl Thread {
             process,
             mm_lock,
             fs_base: 0,
+            gs_base: 0,
             stack_ptr,
             stack_limit,
             kernel_stack_top,
@@ -1924,6 +1934,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             let mut next_thread = next.unwrap();
             unsafe {
                 wrmsr(IA32_FS_BASE, next_thread.fs_base);
+                wrmsr(IA32_KERNEL_GS_BASE, next_thread.gs_base);
                 crate::smp::with_cpu_tss(|tss| set_rsp0(tss, next_thread.kernel_stack_top));
             }
             crate::smp::with_cpu_state(|state| state.kernel_stack = next_thread.syscall_stack_top);

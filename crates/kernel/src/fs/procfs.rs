@@ -239,6 +239,10 @@ impl core::fmt::Debug for ProcStat {
 }
 
 pub fn stat_content(pid: u64) -> Option<String> {
+    stat_content_disp(pid, pid)
+}
+
+pub fn stat_content_disp(pid: u64, disp: u64) -> Option<String> {
     let target = PROCESS_TABLE.lock().get(&pid).map(Arc::clone)?;
     let p = target.lock();
 
@@ -259,7 +263,7 @@ pub fn stat_content(pid: u64) -> Option<String> {
     Some(format!(
         "{:?}",
         ProcStat {
-            pid: p.pid,
+            pid: disp,
             comm,
             state,
             ppid: p.ppid,
@@ -285,6 +289,363 @@ pub fn stat_content(pid: u64) -> Option<String> {
             rss: 0,
         }
     ))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Content generators for top-level and per-process files
+// ────────────────────────────────────────────────────────────────────────────
+
+fn proc_by_pid(pid: u64) -> Option<Arc<SpinLock<crate::tasks::Process>>> {
+    PROCESS_TABLE.lock().get(&pid).cloned()
+}
+
+fn all_procs() -> Vec<Arc<SpinLock<crate::tasks::Process>>> {
+    PROCESS_TABLE.lock().values().cloned().collect()
+}
+
+fn top_stat_content() -> String {
+    let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    let procs = all_procs();
+    let (mut user, mut system, mut running, mut blocked, mut max_pid) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for p in &procs {
+        let g = p.lock();
+        user += g.utime;
+        system += g.stime;
+        max_pid = max_pid.max(g.pid);
+        match g.status {
+            crate::tasks::ProcessStatus::Running => running += 1,
+            crate::tasks::ProcessStatus::Stopped => blocked += 1,
+            crate::tasks::ProcessStatus::Zombie => {}
+        }
+    }
+    let ncpu = crate::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed).max(1) as u64;
+    let total_idle = ticks.saturating_sub(user + system);
+    let mut s = String::new();
+    let cpu_line = |name: &str, u: u64, sy: u64, idle: u64| -> String {
+        format!("{} {} 0 {} {} 0 0 0 0 0 0\n", name, u, sy, idle)
+    };
+    s.push_str(&cpu_line("cpu", user, system, total_idle));
+    for i in 0..ncpu {
+        s.push_str(&cpu_line(
+            &format!("cpu{}", i),
+            user / ncpu,
+            system / ncpu,
+            total_idle / ncpu,
+        ));
+    }
+    let now_sec = crate::time::realtime_nanos() / 1_000_000_000;
+    let btime = now_sec.saturating_sub((ticks / 1000) as i64);
+    s.push_str(&format!(
+        "processes {}\nprocs_running {}\nprocs_blocked {}\nbtime {}\n",
+        max_pid, running, blocked, btime
+    ));
+    s
+}
+
+fn meminfo_content() -> String {
+    let (total_bytes, usable_bytes) = crate::memory::FRAME_ALLOCATOR.lock().memory_stats();
+    let free_kib = crate::memory::FRAME_ALLOCATOR.lock().free_frames() * 4;
+    let total_kib = usable_bytes / 1024;
+    let _ = total_bytes;
+    // Anon committed across all processes (same accounting as cgroup
+    // memory.current, summed over the whole table).
+    let mut anon: u64 = 0;
+    for p in all_procs() {
+        let g = p.lock();
+        for v in g.vmas.vmas.iter() {
+            if matches!(v.kind, crate::memory::vma::VmaKind::Anonymous | crate::memory::vma::VmaKind::Heap) {
+                anon += v.end.saturating_sub(v.start);
+            }
+        }
+    }
+    format!(
+        "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:        0 kB\nCached:         0 kB\nSwapCached:     0 kB\nActive:         0 kB\nInactive:       0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nDirty:          0 kB\nWriteback:      0 kB\nAnonPages:      {} kB\nMapped:         0 kB\nShmem:          0 kB\nSlab:           0 kB\nSReclaimable:   0 kB\nSUnreclaim:     0 kB\nPageTables:     0 kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\nVmallocTotal:   0 kB\n",
+        total_kib,
+        free_kib,
+        free_kib,
+        anon / 1024,
+        total_kib,
+        anon / 1024
+    )
+}
+
+fn uptime_content() -> String {
+    let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as f64;
+    let up = ticks / 100.0;
+    format!("{:.2} {:.2}\n", up, up)
+}
+
+fn loadavg_content() -> String {
+    let (mut running, mut threads) = (0u64, 0u64);
+    for p in all_procs() {
+        let g = p.lock();
+        threads += g.threads.len().max(1) as u64;
+        if matches!(g.status, crate::tasks::ProcessStatus::Running) {
+            running += 1;
+        }
+    }
+    format!("0.00 0.00 0.00 {}/{}\n", running, threads)
+}
+
+fn cpu_brand() -> String {
+    unsafe {
+        let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max < 0x8000_0004 {
+            return "DragOS Virtual CPU".to_string();
+        }
+        let mut bytes = [0u8; 48];
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+            let r = core::arch::x86_64::__cpuid(*leaf);
+            bytes[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
+            bytes[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
+            bytes[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
+            bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
+        }
+        let s = String::from_utf8_lossy(&bytes);
+        let s = s.trim_matches(char::from(0)).trim();
+        if s.is_empty() {
+            "DragOS Virtual CPU".to_string()
+        } else {
+            s.to_string()
+        }
+    }
+}
+
+fn cpuinfo_content() -> String {
+    let ncpu = crate::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let brand = cpu_brand();
+    let mut s = String::new();
+    for i in 0..ncpu {
+        s.push_str(&format!(
+            "processor\t: {}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: {}\ncpu MHz\t\t: 2000.000\ncache size\t: 0 KB\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc\n\n",
+            i, brand
+        ));
+    }
+    s
+}
+
+fn mounts_content(target: &Arc<SpinLock<crate::tasks::Process>>, info: bool) -> String {
+    let mounts: Vec<Arc<crate::fs::mount::Mount>> = {
+        let p = target.lock();
+        p.namespaces.mntns.mounts.lock().clone()
+    };
+    let mut s = String::new();
+    for (i, m) in mounts.iter().enumerate() {
+        let src = m.source.clone().unwrap_or_else(|| m.fstype.to_string());
+        let mut opts: Vec<&str> = Vec::new();
+        opts.push(if m.flags & crate::fs::mount::MS_RDONLY != 0 { "ro" } else { "rw" });
+        if m.flags & crate::fs::mount::MS_NOSUID != 0 {
+            opts.push("nosuid");
+        }
+        if m.flags & crate::fs::mount::MS_NODEV != 0 {
+            opts.push("nodev");
+        }
+        if m.flags & crate::fs::mount::MS_NOEXEC != 0 {
+            opts.push("noexec");
+        }
+        let opts_s = opts.join(",");
+        if info {
+            s.push_str(&format!(
+                "{} 0 0:0 / {} {} - {} {} -\n",
+                i + 1,
+                m.mountpoint,
+                opts_s,
+                m.fstype,
+                src
+            ));
+        } else {
+            s.push_str(&format!(
+                "{} {} {} {} 0 0\n",
+                src, m.mountpoint, m.fstype, opts_s
+            ));
+        }
+    }
+    s
+}
+
+fn vma_totals(p: &crate::tasks::Process) -> (u64, u64, u64, u64) {
+    // (total, resident-ish, text, data) in pages; resident counts
+    // anon+heap+file-backed committed bytes (no RSS walk available).
+    let (mut total, mut resident, mut text, mut data) = (0u64, 0u64, 0u64, 0u64);
+    for v in p.vmas.vmas.iter() {
+        let pages = (v.end.saturating_sub(v.start)) / 4096;
+        total += pages;
+        match &v.kind {
+            crate::memory::vma::VmaKind::Anonymous | crate::memory::vma::VmaKind::Heap => {
+                resident += pages;
+                data += pages;
+            }
+            crate::memory::vma::VmaKind::File { .. } | crate::memory::vma::VmaKind::MappedFile { .. } => {
+                resident += pages;
+                text += pages;
+            }
+            _ => {}
+        }
+    }
+    (total, resident, text, data)
+}
+
+fn status_content(pid: u64) -> Option<String> {
+    let target = proc_by_pid(pid)?;
+    let p = target.lock();
+    let comm_full = p.exe_path.split('/').last().unwrap_or("");
+    let comm: String = comm_full.chars().take(15).collect();
+    let (state_word, state_char) = match p.status {
+        crate::tasks::ProcessStatus::Running => ("R (running)", 'R'),
+        crate::tasks::ProcessStatus::Stopped => ("T (stopped)", 'T'),
+        crate::tasks::ProcessStatus::Zombie => ("Z (zombie)", 'Z'),
+    };
+    let _ = state_char;
+    let (total, resident, _text, _data) = vma_totals(&p);
+    let mut sig_cgt: u64 = 0;
+    let mut sig_ign: u64 = 0;
+    for (i, a) in p.sigactions.iter().enumerate() {
+        if a.sa_handler == 1 {
+            sig_ign |= 1u64 << i;
+        } else if a.sa_handler != 0 {
+            sig_cgt |= 1u64 << i;
+        }
+    }
+    let groups: Vec<String> = p.groups.iter().map(|g| g.to_string()).collect();
+    Some(format!(
+        "Name:\t{}\nUmask:\t{:04o}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\nVmPeak:\t{} kB\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nSigBlk:\t0000000000000000\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\n",
+        comm,
+        p.umask,
+        state_word,
+        p.pid,
+        p.pid,
+        p.ppid,
+        p.tracer_pid,
+        p.uid,
+        p.euid,
+        p.suid,
+        p.euid,
+        p.gid,
+        p.egid,
+        p.sgid,
+        p.egid,
+        p.fd_table.len(),
+        groups.join(" "),
+        total * 4,
+        total * 4,
+        resident * 4,
+        p.threads.len(),
+        p.pending,
+        sig_ign,
+        sig_cgt,
+        p.cap_inheritable,
+        p.cap_permitted,
+        p.cap_effective,
+        p.cap_permitted,
+    ))
+}
+
+fn maps_content(pid: u64) -> Option<String> {
+    let target = proc_by_pid(pid)?;
+    let p = target.lock();
+    let mut vmas: Vec<crate::memory::vma::Vma> = p.vmas.vmas.clone();
+    vmas.sort_by_key(|v| v.start);
+    let mut s = String::new();
+    for v in &vmas {
+        let prot = v.prot;
+        let perms = format!(
+            "{}{}{}{}",
+            if prot & 1 != 0 { 'r' } else { '-' },
+            if prot & 2 != 0 { 'w' } else { '-' },
+            if prot & 4 != 0 { 'x' } else { '-' },
+            if v.flags & crate::memory::vma::MAP_SHARED != 0 { 's' } else { 'p' }
+        );
+        let (offset, inode, path) = match &v.kind {
+            crate::memory::vma::VmaKind::File { file, offset } => {
+                (*offset, 0u64, file.lock().path.clone())
+            }
+            crate::memory::vma::VmaKind::MappedFile { inode, offset } => (*offset, *inode, String::new()),
+            crate::memory::vma::VmaKind::Heap => (0, 0, "[heap]".to_string()),
+            crate::memory::vma::VmaKind::Stack => (0, 0, "[stack]".to_string()),
+            _ => (0, 0, String::new()),
+        };
+        s.push_str(&format!(
+            "{:x}-{:x} {} {:08x} 00:00 {} {}\n",
+            v.start, v.end, perms, offset, inode, path
+        ));
+    }
+    Some(s)
+}
+
+fn statm_content(pid: u64) -> Option<String> {
+    let target = proc_by_pid(pid)?;
+    let p = target.lock();
+    let (total, resident, text, data) = vma_totals(&p);
+    Some(format!("{} {} 0 {} 0 {} 0\n", total, resident, text, data))
+}
+
+fn limits_content(pid: u64) -> Option<String> {
+    let target = proc_by_pid(pid)?;
+    let p = target.lock();
+    const NAMES: [&str; 16] = [
+        "Max cpu time", "Max file size", "Max data size", "Max stack size",
+        "Max core file size", "Max resident set", "Max processes", "Max open files",
+        "Max locked memory", "Max address space", "Max file locks", "Max pending signals",
+        "Max msgqueue size", "Max nice priority", "Max realtime priority", "Max realtime timeout",
+    ];
+    const UNITS: [&str; 16] = [
+        "seconds", "bytes", "bytes", "bytes", "bytes", "bytes", "", "files",
+        "bytes", "bytes", "locks", "signals", "bytes", "priority", "priority", "microseconds",
+    ];
+    let fmt = |v: u64| -> String {
+        if v == crate::tasks::RLIM_INFINITY {
+            "unlimited".to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    let mut s = String::new();
+    s.push_str("Limit                     Soft Limit           Hard Limit           Units\n");
+    for (i, r) in p.rlimits.iter().enumerate() {
+        let unit = UNITS.get(i).copied().unwrap_or("");
+        s.push_str(&format!(
+            "{:<25} {:<20} {:<20} {}\n",
+            NAMES.get(i).copied().unwrap_or("Limit"),
+            fmt(r.rlim_cur),
+            fmt(r.rlim_max),
+            unit
+        ));
+    }
+    Some(s)
+}
+
+fn boot_id_string() -> String {
+    static BOOT_ID: SpinLock<Option<String>> = SpinLock::new(None);
+    let mut g = BOOT_ID.lock();
+    if let Some(s) = g.as_ref() {
+        return s.clone();
+    }
+    let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    let seed = ticks ^ 0xA076_1D64_78BD_642F;
+    let s = format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        (seed & 0xFFFF_FFFF) as u32,
+        ((seed >> 32) & 0xFFFF) as u16,
+        ((seed >> 16) & 0x0FFF) as u16,
+        (((seed >> 8) & 0x3FFF) | 0x8000) as u16,
+        seed & 0xFFFF_FFFF_FFFF
+    );
+    *g = Some(s.clone());
+    s
+}
+
+fn fdinfo_content(pid: u64, fd: i32) -> Option<String> {
+    let target = proc_by_pid(pid)?;
+    let slot = {
+        let p = target.lock();
+        p.fd_table.get(fd as usize).cloned().flatten()?
+    };
+    let of = slot.lock();
+    let pos = match &of.vnode {
+        crate::fs::vfs::VNode::FsNode { cursor, .. } => *cursor as u64,
+        _ => 0,
+    };
+    Some(format!("pos:\t{}\nflags:\t{:o}\n", pos, of.flags))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -326,6 +687,41 @@ pub enum ProcNode {
     SelfCgroup,
     /// /proc/<pid>/cgroup.
     PidCgroup { pid: u64 },
+    /// Top-level generated files.
+    TopStat,
+    TopMeminfo,
+    TopUptime,
+    TopLoadavg,
+    TopVersion,
+    TopCpuinfo,
+    TopFilesystems,
+    TopCmdline,
+    TopKallsyms,
+    /// /proc/net directory + dev file.
+    NetDir,
+    NetDev,
+    /// /proc/sys/kernel directory + files (hostname/domainname writable).
+    SysKernelDir,
+    SysKernelFile { name: String },
+    /// Per-process files (self variants resolve to the current pid).
+    PidStatus { pid: u64 },
+    PidCmdline { pid: u64 },
+    PidEnviron { pid: u64 },
+    PidExe { pid: u64 },
+    SelfCwd,
+    PidCwd { pid: u64 },
+    SelfRoot,
+    PidRoot { pid: u64 },
+    SelfFdDir,
+    PidFdDir { pid: u64 },
+    SelfFdInfo { fd: i32 },
+    PidFdInfo { pid: u64, fd: i32 },
+    PidMaps { pid: u64 },
+    PidStatm { pid: u64 },
+    PidLimits { pid: u64 },
+    MountsFile { pid: Option<u64>, info: bool },
+    PidTaskDir { pid: u64 },
+    PidTaskStat { pid: u64, tid: u64 },
     /// /proc/<pid>/uid_map — parent-written maps (bubblewrap flow).
     PidUidMap { pid: u64 },
     /// /proc/<pid>/gid_map
@@ -348,7 +744,23 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         // directory listing that omits them makes processes undiscoverable
         // via readdir (pid1_reap_probe case 6 scans /proc for the
         // grandchild's ppid). Global pids, matching stat_content.
-        let mut entries = vec!["self".into(), "asound".into(), "sys".into()];
+        let mut entries = vec![
+            "self".into(),
+            "asound".into(),
+            "sys".into(),
+            "stat".into(),
+            "meminfo".into(),
+            "uptime".into(),
+            "loadavg".into(),
+            "version".into(),
+            "cpuinfo".into(),
+            "mounts".into(),
+            "mountinfo".into(),
+            "filesystems".into(),
+            "cmdline".into(),
+            "kallsyms".into(),
+            "net".into(),
+        ];
         // Clone the pid set first, drop the table lock, then format: the
         // guard must not live across per-pid String allocations.
         let pids: Vec<u64> = PROCESS_TABLE.lock().keys().copied().collect();
@@ -372,7 +784,7 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                         None
                     }
                 } else {
-                    Some(ProcFile { node: ProcNode::Dir(vec![]) }) // /proc/self/fd directory
+                    Some(ProcFile { node: ProcNode::SelfFdDir }) // /proc/self/fd directory
                 }
             } else if parts[1] == "uid_map" {
                 Some(ProcFile { node: ProcNode::UidMap })
@@ -382,6 +794,50 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::SetGroups })
             } else if parts[1] == "cgroup" {
                 Some(ProcFile { node: ProcNode::SelfCgroup })
+            } else if parts[1] == "stat" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::ProcStat { pid } })
+            } else if parts[1] == "exe" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::SelfExe })
+            } else if parts[1] == "cwd" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::SelfCwd })
+            } else if parts[1] == "root" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::SelfRoot })
+            } else if parts[1] == "status" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::PidStatus { pid } })
+            } else if parts[1] == "cmdline" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::PidCmdline { pid } })
+            } else if parts[1] == "environ" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::PidEnviron { pid } })
+            } else if parts[1] == "maps" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::PidMaps { pid } })
+            } else if parts[1] == "statm" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::PidStatm { pid } })
+            } else if parts[1] == "limits" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::PidLimits { pid } })
+            } else if parts[1] == "mounts" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: false } })
+            } else if parts[1] == "mountinfo" && parts.len() == 2 {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: true } })
+            } else if parts[1] == "fdinfo" && parts.len() == 3 {
+                parts[2].parse::<i32>().ok().map(|fd| ProcFile { node: ProcNode::SelfFdInfo { fd } })
+            } else if parts[1] == "task" {
+                let pid = crate::tasks::current_thread()?.process.lock().pid;
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::PidTaskDir { pid } })
+                } else if parts.len() == 4 && parts[3] == "stat" {
+                    parts[2].parse::<u64>().ok().map(|tid| ProcFile { node: ProcNode::PidTaskStat { pid, tid } })
+                } else {
+                    None
+                }
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::SelfNsDir })
@@ -424,6 +880,46 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::PidSetGroups { pid } })
             } else if parts[1] == "cgroup" {
                 Some(ProcFile { node: ProcNode::PidCgroup { pid } })
+            } else if parts[1] == "status" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidStatus { pid } })
+            } else if parts[1] == "cmdline" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidCmdline { pid } })
+            } else if parts[1] == "environ" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidEnviron { pid } })
+            } else if parts[1] == "exe" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidExe { pid } })
+            } else if parts[1] == "cwd" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidCwd { pid } })
+            } else if parts[1] == "root" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidRoot { pid } })
+            } else if parts[1] == "maps" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidMaps { pid } })
+            } else if parts[1] == "statm" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidStatm { pid } })
+            } else if parts[1] == "limits" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidLimits { pid } })
+            } else if parts[1] == "mounts" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: false } })
+            } else if parts[1] == "mountinfo" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: true } })
+            } else if parts[1] == "fd" {
+                if parts.len() == 3 {
+                    parts[2].parse::<usize>().ok().map(|fd| ProcFile { node: ProcNode::SelfFd { fd } })
+                } else if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::PidFdDir { pid } })
+                } else {
+                    None
+                }
+            } else if parts[1] == "fdinfo" && parts.len() == 3 {
+                parts[2].parse::<i32>().ok().map(|fd| ProcFile { node: ProcNode::PidFdInfo { pid, fd } })
+            } else if parts[1] == "task" {
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::PidTaskDir { pid } })
+                } else if parts.len() == 4 && parts[3] == "stat" {
+                    parts[2].parse::<u64>().ok().map(|tid| ProcFile { node: ProcNode::PidTaskStat { pid, tid } })
+                } else {
+                    None
+                }
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidNsDir { pid } })
@@ -450,11 +946,21 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::Dir(vec!["kernel".into()]) })
             } else if parts[1] == "kernel" {
                 if parts.len() == 2 {
-                    Some(ProcFile { node: ProcNode::Dir(vec!["overflowuid".into(), "overflowgid".into()]) })
-                } else if parts[2] == "overflowuid" {
+                    Some(ProcFile { node: ProcNode::SysKernelDir })
+                } else if parts.len() == 3 && parts[2] == "overflowuid" {
                     Some(ProcFile { node: ProcNode::SysKernelOverflowUid })
-                } else if parts[2] == "overflowgid" {
+                } else if parts.len() == 3 && parts[2] == "overflowgid" {
                     Some(ProcFile { node: ProcNode::SysKernelOverflowGid })
+                } else if parts.len() == 3
+                    && matches!(
+                        parts[2],
+                        "hostname" | "domainname" | "ostype" | "osrelease" | "version"
+                            | "pid_max" | "threads-max" | "panic" | "boot_id"
+                    )
+                {
+                    Some(ProcFile {
+                        node: ProcNode::SysKernelFile { name: parts[2].to_string() },
+                    })
                 } else {
                     None
                 }
@@ -473,6 +979,30 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::AsoundPcm })
             } else if parts[1] == "version" {
                 Some(ProcFile { node: ProcNode::AsoundVersion })
+            } else {
+                None
+            }
+        }
+        "stat" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopStat }),
+        "meminfo" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopMeminfo }),
+        "uptime" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopUptime }),
+        "loadavg" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopLoadavg }),
+        "version" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopVersion }),
+        "cpuinfo" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopCpuinfo }),
+        "filesystems" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopFilesystems }),
+        "cmdline" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopCmdline }),
+        "kallsyms" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopKallsyms }),
+        "mounts" if parts.len() == 1 => {
+            Some(ProcFile { node: ProcNode::MountsFile { pid: None, info: false } })
+        }
+        "mountinfo" if parts.len() == 1 => {
+            Some(ProcFile { node: ProcNode::MountsFile { pid: None, info: true } })
+        }
+        "net" => {
+            if parts.len() == 1 {
+                Some(ProcFile { node: ProcNode::NetDir })
+            } else if parts.len() == 2 && parts[1] == "dev" {
+                Some(ProcFile { node: ProcNode::NetDev })
             } else {
                 None
             }
@@ -569,6 +1099,86 @@ impl FileNode for ProcNode {
                     None => String::new(),
                 }
             }
+            ProcNode::TopStat => top_stat_content(),
+            ProcNode::TopMeminfo => meminfo_content(),
+            ProcNode::TopUptime => uptime_content(),
+            ProcNode::TopLoadavg => loadavg_content(),
+            ProcNode::TopVersion => {
+                "Linux version 6.12.0-dragos (gcc) #1 SMP PREEMPT_DYNAMIC DragOS\n".to_string()
+            }
+            ProcNode::TopCpuinfo => cpuinfo_content(),
+            ProcNode::TopFilesystems => {
+                "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tcgroup2\nnodev\tdevtmpfs\nnodev\tdevpts\n\text4\n\text2\nnodev\tvfat\n".to_string()
+            }
+            ProcNode::TopCmdline => String::new(),
+            ProcNode::TopKallsyms => String::new(),
+            ProcNode::NetDir | ProcNode::SysKernelDir => String::new(),
+            ProcNode::NetDev => {
+                "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n  eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n".to_string()
+            }
+            ProcNode::SysKernelFile { name } => match name.as_str() {
+                "hostname" | "domainname" => {
+                    let thread = crate::tasks::current_thread();
+                    match thread {
+                        Some(t) => {
+                            let p = t.process.lock();
+                            let v = if name == "hostname" {
+                                p.namespaces.utsns.hostname.lock().clone()
+                            } else {
+                                p.namespaces.utsns.domainname.lock().clone()
+                            };
+                            format!("{}\n", v)
+                        }
+                        None => String::new(),
+                    }
+                }
+                "ostype" => "Linux\n".to_string(),
+                "osrelease" => "6.12.0-dragos\n".to_string(),
+                "version" => "#1 SMP PREEMPT_DYNAMIC DragOS\n".to_string(),
+                "pid_max" | "threads-max" => "4194304\n".to_string(),
+                "panic" => "0\n".to_string(),
+                "boot_id" => format!("{}\n", boot_id_string()),
+                _ => String::new(),
+            },
+            ProcNode::PidStatus { pid } => status_content(*pid).unwrap_or_default(),
+            ProcNode::PidCmdline { pid } => match proc_by_pid(*pid) {
+                Some(t) => String::from_utf8_lossy(&t.lock().cmdline).into_owned(),
+                None => String::new(),
+            },
+            ProcNode::PidEnviron { pid } => match proc_by_pid(*pid) {
+                Some(t) => String::from_utf8_lossy(&t.lock().environ).into_owned(),
+                None => String::new(),
+            },
+            ProcNode::PidMaps { pid } => maps_content(*pid).unwrap_or_default(),
+            ProcNode::PidStatm { pid } => statm_content(*pid).unwrap_or_default(),
+            ProcNode::PidLimits { pid } => limits_content(*pid).unwrap_or_default(),
+            ProcNode::MountsFile { pid, info } => {
+                let target = match pid {
+                    Some(p) => proc_by_pid(*p),
+                    None => crate::tasks::current_thread().map(|t| t.process.clone()),
+                };
+                match target {
+                    Some(t) => mounts_content(&t, *info),
+                    None => String::new(),
+                }
+            }
+            ProcNode::SelfFdInfo { fd } => {
+                let pid = crate::tasks::current_thread().map(|t| t.process.lock().pid);
+                match pid {
+                    Some(p) => fdinfo_content(p, *fd).unwrap_or_default(),
+                    None => String::new(),
+                }
+            }
+            ProcNode::PidFdInfo { pid, fd } => fdinfo_content(*pid, *fd).unwrap_or_default(),
+            ProcNode::PidTaskStat { pid, tid } => stat_content_disp(*pid, *tid).unwrap_or_default(),
+            ProcNode::PidExe { .. }
+            | ProcNode::SelfCwd
+            | ProcNode::PidCwd { .. }
+            | ProcNode::SelfRoot
+            | ProcNode::PidRoot { .. }
+            | ProcNode::SelfFdDir
+            | ProcNode::PidFdDir { .. }
+            | ProcNode::PidTaskDir { .. } => String::new(),
             ProcNode::AsoundCards => {
                 core::str::from_utf8(b" 0 [AC97          ]: AC97 - Intel 82801AA-ICH\n                      Intel 82801AA-ICH with ALC203 at irq 5\n")
                     .unwrap_or("")
@@ -680,6 +1290,25 @@ impl FileNode for ProcNode {
                 write_setgroups(&userns, buf)?;
                 Ok(buf.len())
             }
+            ProcNode::SysKernelFile { name } if name == "hostname" || name == "domainname" => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Err(crate::arch::x86_64::syscalls::ESRCH),
+                };
+                let text = core::str::from_utf8(buf)
+                    .map_err(|_| crate::arch::x86_64::syscalls::EINVAL)?;
+                let v = text.trim_end_matches(['\n', '\0']);
+                if v.len() > 64 {
+                    return Err(crate::arch::x86_64::syscalls::EINVAL);
+                }
+                let p = thread.process.lock();
+                if name == "hostname" {
+                    *p.namespaces.utsns.hostname.lock() = v.to_string();
+                } else {
+                    *p.namespaces.utsns.domainname.lock() = v.to_string();
+                }
+                Ok(buf.len())
+            }
             _ => Err(crate::arch::x86_64::syscalls::EROFS),
         }
     }
@@ -687,14 +1316,47 @@ impl FileNode for ProcNode {
     fn stat(&self) -> Stat {
         let mut st = Stat::default();
         st.st_mode = match self {
-            ProcNode::Dir(_) | ProcNode::SelfNsDir | ProcNode::PidNsDir { .. } => 0o40000 | 0o755,
+            ProcNode::Dir(_)
+            | ProcNode::SelfNsDir
+            | ProcNode::PidNsDir { .. }
+            | ProcNode::SysKernelDir
+            | ProcNode::NetDir
+            | ProcNode::SelfFdDir
+            | ProcNode::PidFdDir { .. }
+            | ProcNode::PidTaskDir { .. } => 0o40000 | 0o755,
             ProcNode::SelfExe => 0o120000 | 0o777, // symlink
+            ProcNode::PidExe { .. }
+            | ProcNode::SelfCwd
+            | ProcNode::PidCwd { .. }
+            | ProcNode::SelfRoot
+            | ProcNode::PidRoot { .. } => 0o120000 | 0o777, // symlink
             ProcNode::SelfFd { .. } => 0o120000 | 0o777, // symlink
             ProcNode::SelfNsEntry { .. } | ProcNode::PidNsEntry { .. } => 0o120000 | 0o777, // symlink
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
             ProcNode::PidUidMap { .. } | ProcNode::PidGidMap { .. } | ProcNode::PidSetGroups { .. } => 0o100000 | 0o644,
             ProcNode::ProcStat { .. } => 0o100000 | 0o444,
             ProcNode::SelfCgroup | ProcNode::PidCgroup { .. } => 0o100000 | 0o444,
+            ProcNode::SysKernelFile { .. } => 0o100000 | 0o644,
+            ProcNode::TopStat
+            | ProcNode::TopMeminfo
+            | ProcNode::TopUptime
+            | ProcNode::TopLoadavg
+            | ProcNode::TopVersion
+            | ProcNode::TopCpuinfo
+            | ProcNode::TopFilesystems
+            | ProcNode::TopCmdline
+            | ProcNode::TopKallsyms
+            | ProcNode::NetDev
+            | ProcNode::PidStatus { .. }
+            | ProcNode::PidCmdline { .. }
+            | ProcNode::PidEnviron { .. }
+            | ProcNode::PidMaps { .. }
+            | ProcNode::PidStatm { .. }
+            | ProcNode::PidLimits { .. }
+            | ProcNode::MountsFile { .. }
+            | ProcNode::SelfFdInfo { .. }
+            | ProcNode::PidFdInfo { .. }
+            | ProcNode::PidTaskStat { .. } => 0o100000 | 0o444,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
             ProcNode::SysKernelOverflowUid | ProcNode::SysKernelOverflowGid => 0o100000 | 0o444,
         };
@@ -729,7 +1391,17 @@ impl FileNode for ProcNode {
     }
 
     fn is_dir(&self) -> bool {
-        matches!(self, ProcNode::Dir(_) | ProcNode::SelfNsDir | ProcNode::PidNsDir { .. })
+        matches!(
+            self,
+            ProcNode::Dir(_)
+                | ProcNode::SelfNsDir
+                | ProcNode::PidNsDir { .. }
+                | ProcNode::SysKernelDir
+                | ProcNode::NetDir
+                | ProcNode::SelfFdDir
+                | ProcNode::PidFdDir { .. }
+                | ProcNode::PidTaskDir { .. }
+        )
     }
 
     fn size(&self) -> usize {
@@ -747,6 +1419,58 @@ impl FileNode for ProcNode {
                     ("net".into(), false),
                 ])
             }
+            ProcNode::SelfFdDir => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Ok(Vec::new()),
+                };
+                Ok(thread
+                    .process
+                    .lock()
+                    .fd_table
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_some())
+                    .map(|(i, _)| (i.to_string(), false))
+                    .collect())
+            }
+            ProcNode::PidFdDir { pid } => match proc_by_pid(*pid) {
+                Some(t) => Ok(t
+                    .lock()
+                    .fd_table
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_some())
+                    .map(|(i, _)| (i.to_string(), false))
+                    .collect()),
+                None => Ok(Vec::new()),
+            }
+            ProcNode::PidTaskDir { pid } => match proc_by_pid(*pid) {
+                Some(t) => Ok(t
+                    .lock()
+                    .threads
+                    .keys()
+                    .map(|tid| (tid.to_string(), true))
+                    .collect()),
+                None => Ok(Vec::new()),
+            }
+            ProcNode::SysKernelDir => Ok([
+                "hostname",
+                "domainname",
+                "ostype",
+                "osrelease",
+                "version",
+                "pid_max",
+                "threads-max",
+                "panic",
+                "boot_id",
+                "overflowuid",
+                "overflowgid",
+            ]
+            .iter()
+            .map(|n| (n.to_string(), false))
+            .collect()),
+            ProcNode::NetDir => Ok(vec![("dev".into(), false)]),
             _ => Ok(Vec::new()),
         }
     }
@@ -770,6 +1494,34 @@ impl FileNode for ProcNode {
                 }
                 Ok(alloc::string::String::from("/bin/mywima"))
             }
+            ProcNode::PidExe { pid } => match proc_by_pid(*pid) {
+                Some(t) => Ok(t.lock().exe_path.clone()),
+                None => Err(crate::arch::x86_64::syscalls::ENOENT),
+            },
+            ProcNode::SelfCwd => {
+                if let Some(thread) = crate::tasks::current_thread() {
+                    return Ok(thread.process.lock().cwd.clone());
+                }
+                Err(crate::arch::x86_64::syscalls::ENOENT)
+            }
+            ProcNode::PidCwd { pid } => match proc_by_pid(*pid) {
+                Some(t) => Ok(t.lock().cwd.clone()),
+                None => Err(crate::arch::x86_64::syscalls::ENOENT),
+            },
+            ProcNode::SelfRoot => {
+                if let Some(thread) = crate::tasks::current_thread() {
+                    let r = thread.process.lock().root.clone();
+                    return Ok(if r.is_empty() { "/".to_string() } else { r });
+                }
+                Err(crate::arch::x86_64::syscalls::ENOENT)
+            }
+            ProcNode::PidRoot { pid } => match proc_by_pid(*pid) {
+                Some(t) => {
+                    let r = t.lock().root.clone();
+                    Ok(if r.is_empty() { "/".to_string() } else { r })
+                }
+                None => Err(crate::arch::x86_64::syscalls::ENOENT),
+            },
             ProcNode::SelfFd { fd } => {
                 if let Some(thread) = crate::tasks::current_thread() {
                     let p = thread.process.lock();

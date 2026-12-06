@@ -176,6 +176,35 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // /proc + /sys completeness: top-level files, per-process
+        // status/cmdline/maps/statm/limits/fd/task, sysctl kernel
+        // files, /sys kernel/power/cpu/net/drm/input/pci additions.
+        TestCase {
+            name: "proc_sys_probe",
+            command: "/usr/bin/proc_sys_probe; echo PS_RC=$?",
+            expected: &["PS_TOP_STAT PASS", "PS_MEMINFO PASS", "PS_UPTIME PASS", "PS_LOADAVG PASS", "PS_VERSION PASS", "PS_CPUINFO PASS", "PS_MOUNTS PASS", "PS_MOUNTINFO PASS", "PS_FILESYSTEMS PASS", "PS_TOP_FILES_EXIST PASS", "PS_NET_DEV PASS", "PS_SELF_STATUS PASS", "PS_SELF_CMDLINE PASS", "PS_SELF_ENVIRON PASS", "PS_SELF_EXE PASS", "PS_SELF_CWD PASS", "PS_SELF_ROOT PASS", "PS_SELF_MAPS PASS", "PS_SELF_STATM PASS", "PS_SELF_LIMITS PASS", "PS_SELF_FD_FDINFO PASS", "PS_SELF_TASK_STAT PASS", "PS_PID_STATUS PASS", "PS_SYSCTL_HOSTNAME PASS", "PS_SYSCTL_FILES PASS", "PS_SYS_KERNEL PASS", "PS_SYS_POWER PASS", "PS_SYS_CPU_ONLINE PASS", "PS_SYS_NET PASS", "PS_SYS_FS_FIRMWARE PASS", "PS_SYS_DRM_STATUS PASS", "PS_SYS_INPUT_CAPS PASS", "PS_SYS_PCI_DEVICES PASS", "PS_SYS_PCI_VENDOR PASS", "PS_DONE failures=0", "PS_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // gfxtest standalone with LD_DEBUG libs+symbols (diagnostic
+        // probe for the firefox_headless gfxtest crash): success =
+        // the program runs to a clean exit/signal line on COM1.
+        TestCase {
+            name: "gfxtest_probe",
+            command: "/usr/bin/gfxtest_probe; echo GFXP_RC=$?",
+            expected: &["GFX_START", "GFX_RC="],
+            timeout_secs: 120,
+            gl_only: true,
+        },
+        // vulkansmoke: Vulkan instance + physical device enumeration
+        // against the virtio (Venus) ICD. Needs the GL VM (virgl/Venus).
+        TestCase {
+            name: "vulkansmoke",
+            command: "/usr/bin/vulkansmoke; echo VK_RC=$?",
+            expected: &["[vulkansmoke] dev[0]:", "VK_RC=0"],
+            timeout_secs: 60,
+            gl_only: true,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {
@@ -623,7 +652,7 @@ TestCase {
             command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
             expected: &["Example Domain", "FFH_RC=0"],
             timeout_secs: 120,
-            gl_only: false,
+            gl_only: true,
         },
         // binfmt_script: #! script execs interpreter with rewritten argv.
         TestCase {

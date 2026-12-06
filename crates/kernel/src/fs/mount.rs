@@ -274,6 +274,58 @@ impl Mount {
                             MountResolve::NotFound
                         }
                     }
+                    // exe/cwd/root symlinks (self + per-pid): opening
+                    // them traverses to the target, like Linux.
+                    crate::fs::procfs::ProcNode::PidExe { pid }
+                    | crate::fs::procfs::ProcNode::PidCwd { pid }
+                    | crate::fs::procfs::ProcNode::PidRoot { pid } => {
+                        let target = PROCESS_TABLE.lock().get(pid).cloned();
+                        let path = match target {
+                            Some(t) => {
+                                let p = t.lock();
+                                match &pf.node {
+                                    crate::fs::procfs::ProcNode::PidExe { .. } => p.exe_path.clone(),
+                                    crate::fs::procfs::ProcNode::PidCwd { .. } => p.cwd.clone(),
+                                    _ => {
+                                        let r = p.root.clone();
+                                        if r.is_empty() { "/".to_string() } else { r }
+                                    }
+                                }
+                            }
+                            None => return MountResolve::NotFound,
+                        };
+                        if !path.is_empty() {
+                            if let Some(vnode) = crate::fs::lookup(&path) {
+                                MountResolve::Found(vnode)
+                            } else {
+                                MountResolve::NotFound
+                            }
+                        } else {
+                            MountResolve::NotFound
+                        }
+                    }
+                    crate::fs::procfs::ProcNode::SelfCwd
+                    | crate::fs::procfs::ProcNode::SelfRoot => {
+                        let thread = match crate::tasks::current_thread() {
+                            Some(t) => t,
+                            None => return MountResolve::NotFound,
+                        };
+                        let path = {
+                            let p = thread.process.lock();
+                            match &pf.node {
+                                crate::fs::procfs::ProcNode::SelfCwd => p.cwd.clone(),
+                                _ => {
+                                    let r = p.root.clone();
+                                    if r.is_empty() { "/".to_string() } else { r }
+                                }
+                            }
+                        };
+                        if let Some(vnode) = crate::fs::lookup(&path) {
+                            MountResolve::Found(vnode)
+                        } else {
+                            MountResolve::NotFound
+                        }
+                    }
                     _ => MountResolve::Found(VNode::FsNode {
                         node: Arc::new(pf),
                         cursor: 0,

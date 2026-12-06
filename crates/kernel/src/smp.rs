@@ -710,6 +710,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         crate::arch::x86_64::cpu::write_cr3(next_cr3);
                     }
                     crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, next.fs_base);
+                    crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE, next.gs_base);
                     crate::arch::x86_64::tss::set_rsp0(
                         &mut cpu_slot.as_mut().unwrap().tss,
                         next.kernel_stack_top,
@@ -761,6 +762,10 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                             crate::arch::x86_64::msr::wrmsr(
                                                 crate::arch::x86_64::msr::IA32_FS_BASE,
                                                 n.fs_base,
+                                            );
+                                            crate::arch::x86_64::msr::wrmsr(
+                                                crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,
+                                                n.gs_base,
                                             );
                                             crate::arch::x86_64::tss::set_rsp0(
                                                 &mut cpu_slot.as_mut().unwrap().tss,
@@ -961,6 +966,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         crate::arch::x86_64::cpu::write_cr3(next_cr3);
                     }
                     crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, next.fs_base);
+                    crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE, next.gs_base);
                     crate::arch::x86_64::tss::set_rsp0(
                         &mut cpu_slot.as_mut().unwrap().tss,
                         next.kernel_stack_top,
@@ -1212,6 +1218,10 @@ fn run_thread_on_core(my_id: usize, t: Thread) -> bool {
         crate::arch::x86_64::msr::wrmsr(
             crate::arch::x86_64::msr::IA32_FS_BASE,
             t.fs_base,
+        );
+        crate::arch::x86_64::msr::wrmsr(
+            crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,
+            t.gs_base,
         );
         crate::arch::x86_64::tss::set_rsp0(
             &mut cpu_slot.as_mut().unwrap().tss,
