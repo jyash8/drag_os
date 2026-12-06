@@ -942,7 +942,6 @@ XDG_DATA_DIRS = "/usr/share"
 LD_LIBRARY_PATH = "/usr/lib/firefox:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
-LD_DEBUG = "libs,files"
 EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-fixed-size-test.toml
 [daemon]
@@ -1436,7 +1435,7 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -1982,11 +1981,20 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
 for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
-      if [ -f "$STAGING/usr/bin/$bin" ]; then
+      # Symlinks must be created as symlinks: debugfs write materializes
+      # the target content as a regular file, breaking /proc/self/exe
+      # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
+      if [ -L "$STAGING/usr/bin/$bin" ]; then
+        echo "rm /usr/bin/$bin"
+        echo "symlink /usr/bin/$bin $(readlink "$STAGING/usr/bin/$bin")"
+      elif [ -f "$STAGING/usr/bin/$bin" ]; then
         echo "rm /usr/bin/$bin"
         echo "write $STAGING/usr/bin/$bin /usr/bin/$bin"
       fi
-      if [ -f "$STAGING/usr/sbin/$bin" ]; then
+      if [ -L "$STAGING/usr/sbin/$bin" ]; then
+        echo "rm /usr/sbin/$bin"
+        echo "symlink /usr/sbin/$bin $(readlink "$STAGING/usr/sbin/$bin")"
+      elif [ -f "$STAGING/usr/sbin/$bin" ]; then
         echo "rm /usr/sbin/$bin"
         echo "write $STAGING/usr/sbin/$bin /usr/sbin/$bin"
       fi
@@ -2091,7 +2099,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept shebang_probe.sh nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")
@@ -2574,11 +2582,20 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
 for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
-      if [ -f "$STAGING/usr/bin/$bin" ]; then
+      # Symlinks must be created as symlinks: debugfs write materializes
+      # the target content as a regular file, breaking /proc/self/exe
+      # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
+      if [ -L "$STAGING/usr/bin/$bin" ]; then
+        echo "rm /usr/bin/$bin"
+        echo "symlink /usr/bin/$bin $(readlink "$STAGING/usr/bin/$bin")"
+      elif [ -f "$STAGING/usr/bin/$bin" ]; then
         echo "rm /usr/bin/$bin"
         echo "write $STAGING/usr/bin/$bin /usr/bin/$bin"
       fi
-      if [ -f "$STAGING/usr/sbin/$bin" ]; then
+      if [ -L "$STAGING/usr/sbin/$bin" ]; then
+        echo "rm /usr/sbin/$bin"
+        echo "symlink /usr/sbin/$bin $(readlink "$STAGING/usr/sbin/$bin")"
+      elif [ -f "$STAGING/usr/sbin/$bin" ]; then
         echo "rm /usr/sbin/$bin"
         echo "write $STAGING/usr/sbin/$bin /usr/sbin/$bin"
       fi
