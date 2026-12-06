@@ -163,6 +163,10 @@ pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
 /// AIO/`timer_create` completion (Linux `SI_TIMER`).
 pub const SI_TIMER: i32 = -2;
+/// Explicit kernel-internal send. The PID-1 delivery guard keys
+/// permission on this code instead of the old `pid == 0` fail-open
+/// (ptrace-injected signals recorded pid 0 and bypassed the guard).
+pub const SI_KERNEL: i32 = -128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessStatus {
@@ -630,38 +634,41 @@ fn sender_pidns(pid: u64) -> Option<Arc<PidNamespace>> {
 }
 
 /// Queued-sender permission for a SIGKILL/SIGSTOP already queued to a
-/// namespace init (spec §4 delivery rule): permitted iff the sender's
-/// pid namespace is a strict ancestor of `target_ns`. `sender_pid` is
-/// the pid recorded in the queued `SigInfo`; `None`/`Some(0)` means no
-/// userspace sender (kernel-internal sends — pidns teardown and
-/// PTRACE_KILL record exactly that) and retains its effect. Identical
-/// semantics at both delivery boundaries (`deliver_pending` and
-/// `apply_pending_signals_sync`) via this one helper — the deferred
-/// ptrace follow-up must change it in exactly one place.
+/// namespace init (spec §4 delivery rule): permitted iff the sender is
+/// explicit kernel-internal (`SI_KERNEL`) or its pid namespace is a
+/// strict ancestor of `target_ns`. User sends record the sender's real
+/// pid (ptrace injection sites included — they used to record pid 0 and
+/// fail open here; fixed by recording the tracer pid + `SI_KERNEL` for
+/// genuine kernel sends). `None` (pending bit with no queued SigInfo —
+/// legacy kernel paths) retains its effect. Identical semantics at
+/// both delivery boundaries (`deliver_pending` and
+/// `apply_pending_signals_sync`) via this one helper.
 ///
 /// The caller must hold **no** process lock (`sender_pidns` takes
 /// `PROCESS_TABLE` briefly, then the sender's lock alone; §1).
 pub(crate) fn queued_init_killstop_permitted(
-    sender_pid: Option<u64>,
+    sender: Option<(u64, i32)>,
     target_ns: &PidNamespace,
 ) -> bool {
-    match sender_pid {
-        None | Some(0) => true,
-        Some(sp) => sender_pidns(sp)
+    match sender {
+        None => true,
+        Some((_, code)) if code == SI_KERNEL => true,
+        Some((sp, _)) => sender_pidns(sp)
             .map(|sns| pidns_is_strict_ancestor(&sns, target_ns))
             .unwrap_or(false),
     }
 }
 
-/// First queued sender pid for `sig` (thread queue first, then process
-/// queue — the same precedence `deliver_pending` pops with). Caller
-/// holds `p`'s lock (or another guarantee the queues are stable).
-fn peek_queued_sender_pid(t: &Thread, p: &Process, sig: i32) -> Option<u64> {
+/// First queued sender `(pid, code)` for `sig` (thread queue first,
+/// then process queue — the same precedence `deliver_pending` pops
+/// with). Caller holds `p`'s lock (or another guarantee the queues are
+/// stable).
+fn peek_queued_sender_pid(t: &Thread, p: &Process, sig: i32) -> Option<(u64, i32)> {
     t.sigqueue
         .iter()
         .chain(p.sigqueue.iter())
         .find(|i| i.signo == sig)
-        .map(|i| i.pid)
+        .map(|i| (i.pid, i.code))
 }
 
 /// Delivery-time PID-1 verdict for one pending `sig` on `t`'s process

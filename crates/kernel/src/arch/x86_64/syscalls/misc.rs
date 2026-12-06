@@ -797,7 +797,7 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
         let mut ns = p.namespaces.clone();
 
         if (ns_flags & CLONE_NEWUSER) != 0 {
-            ns.userns = crate::fs::ns::UserNamespace::new_child(owner_kuid);
+            ns.userns = crate::fs::ns::UserNamespace::new_child(owner_kuid, Some(Arc::clone(&ns.userns)));
         }
         if (ns_flags & CLONE_NEWNS) != 0 {
             ns.mntns = crate::fs::ns::MountNamespace::clone_from(&ns.mntns, Arc::clone(&ns.userns));
@@ -1063,7 +1063,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                     return 0;
                 }
             }
-            ptrace_resume(&target, data as i32, request == PTRACE_DETACH);
+            ptrace_resume(&target, data as i32, request == PTRACE_DETACH, me);
             0
         }
 
@@ -1084,7 +1084,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                     return 0;
                 }
             }
-            ptrace_kill(&target);
+            ptrace_kill(&target, me);
             0
         }
 
@@ -1466,10 +1466,11 @@ fn ptrace_stop(target: &Arc<SpinLock<Process>>, sig: i32) {
         p.ptrace_sig = sig;
         p.pending |= 1u64 << (sig - 1);
         p.sigqueue.retain(|i| i.signo != sig);
+        let tracer_pid = p.tracer_pid;
         p.sigqueue.push_back(crate::tasks::SigInfo {
             signo: sig,
             code: crate::tasks::SI_USER,
-            pid: 0,
+            pid: tracer_pid,
             value: 0,
         });
         p.ptrace_thread = Some(crate::tasks::current_thread().expect("ptrace_stop thread"));
@@ -1483,7 +1484,7 @@ fn ptrace_stop(target: &Arc<SpinLock<Process>>, sig: i32) {
 /// Resume `target` from a stop (`PTRACE_CONT` / `PTRACE_DETACH`). If `sig`
 /// is nonzero it is re-delivered (the consumed trap signal). `detach` clears
 /// the tracer relationship.
-fn ptrace_resume(target: &Arc<SpinLock<Process>>, sig: i32, detach: bool) {
+fn ptrace_resume(target: &Arc<SpinLock<Process>>, sig: i32, detach: bool, tracer_pid: u64) {
     let pid = target.lock().pid;
     {
         let mut p = target.lock();
@@ -1495,7 +1496,7 @@ fn ptrace_resume(target: &Arc<SpinLock<Process>>, sig: i32, detach: bool) {
             p.sigqueue.push_back(crate::tasks::SigInfo {
                 signo: sig,
                 code: crate::tasks::SI_USER,
-                pid: 0,
+                pid: tracer_pid,
                 value: 0,
             });
         }
@@ -1515,7 +1516,7 @@ fn ptrace_resume(target: &Arc<SpinLock<Process>>, sig: i32, detach: bool) {
 
 /// Kill a tracee (`PTRACE_KILL`): SIGKILL is always fatal, so queue it and
 /// force the process runnable so the scheduler reaches the fatal-signal check.
-fn ptrace_kill(target: &Arc<SpinLock<Process>>) {
+fn ptrace_kill(target: &Arc<SpinLock<Process>>, tracer_pid: u64) {
     let pid = target.lock().pid;
     {
         let mut p = target.lock();
@@ -1523,7 +1524,7 @@ fn ptrace_kill(target: &Arc<SpinLock<Process>>) {
         p.sigqueue.push_back(crate::tasks::SigInfo {
             signo: crate::arch::x86_64::abi::SIGKILL,
             code: crate::tasks::SI_USER,
-            pid: 0,
+            pid: tracer_pid,
             value: 0,
         });
         p.ptrace_thread = None;
