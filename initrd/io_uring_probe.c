@@ -13,6 +13,10 @@
 #include <sys/mman.h>
 #include <poll.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #ifndef __NR_io_uring_setup
 #define __NR_io_uring_setup 425
@@ -135,6 +139,19 @@ static int wait_cqe(struct io_uring_cqe *out, int timeout_ms) {
     *out = cqes[head & cq_mask];
     *(uint32_t *)((char *)cq_ring + p.cq_off.head) = head + 1;
     return 0;
+}
+
+/* Wait for a CQE with a specific user_data (skips others, e.g. ZC
+ * notifications). ~4.8s budget in 300ms slices. */
+static int wait_ud(uint64_t ud, struct io_uring_cqe *out) {
+    for (int i = 0; i < 16; i++) {
+        struct io_uring_cqe tmp;
+        if (wait_cqe(&tmp, 300) == 0 && tmp.user_data == ud) {
+            *out = tmp;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int main(void) {
@@ -322,6 +339,246 @@ int main(void) {
             ok = n == 1 && wait_cqe(&cqe, 5000) == 0 && cqe.res == 0;
             check("CLOSE_OP", ok);
         }
+    }
+
+    /* Case 5 (Task 5): network group over an AF_UNIX stream pair
+     * (in-kernel loopback: this stack's smoltcp has no local delivery
+     * to 127.0.0.1/own-IP, so inet connect-to-self never completes).
+     * SOCKET/BIND/LISTEN via ops, CONNECT+ACCEPT racing, SEND/RECV
+     * echo, SENDMSG/RECVMSG, SEND_ZC/RECV_ZC fallback, PIPE, SHUTDOWN,
+     * multishot ACCEPT (F_MORE CQEs; cancelled in Task 6's case). */
+    {
+        struct sockaddr_un la;
+        memset(&la, 0, sizeof(la));
+        la.sun_family = AF_UNIX;
+        strcpy(la.sun_path, "/tmp/iou.sock");
+        socklen_t la_len = (socklen_t)(2 + strlen(la.sun_path) + 1);
+        struct io_uring_sqe *sqe;
+        struct io_uring_cqe cqe;
+
+        sqe = get_sqe();
+        sqe->opcode = 45; /* SOCKET: fd=domain off=type len=protocol */
+        sqe->fd = AF_UNIX;
+        sqe->off = SOCK_STREAM;
+        sqe->len = 0;
+        sqe->user_data = 400;
+        int lsock = -1;
+        int ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(400, &cqe) == 0 && cqe.res >= 0;
+        if (ok)
+            lsock = cqe.res;
+        check("SOCKET", lsock >= 0);
+
+        sqe = get_sqe();
+        sqe->opcode = 56; /* BIND */
+        sqe->fd = lsock;
+        sqe->addr = (uint64_t)&la;
+        sqe->len = la_len;
+        sqe->user_data = 401;
+        ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+             wait_ud(401, &cqe) == 0 && cqe.res == 0;
+        check("BIND", ok);
+
+        sqe = get_sqe();
+        sqe->opcode = 57; /* LISTEN */
+        sqe->fd = lsock;
+        sqe->len = 4;
+        sqe->user_data = 402;
+        ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+             wait_ud(402, &cqe) == 0 && cqe.res == 0;
+        check("LISTEN_OP", ok);
+
+        sqe = get_sqe();
+        sqe->opcode = 45; /* SOCKET (client) */
+        sqe->fd = AF_UNIX;
+        sqe->off = SOCK_STREAM;
+        sqe->len = 0;
+        sqe->user_data = 403;
+        int csock = -1;
+        ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+             wait_ud(403, &cqe) == 0 && cqe.res >= 0;
+        if (ok)
+            csock = cqe.res;
+        check("SOCKET2", csock >= 0);
+
+        /* CONNECT and ACCEPT in flight together. */
+        sqe = get_sqe();
+        sqe->opcode = 16; /* CONNECT */
+        sqe->fd = csock;
+        sqe->addr = (uint64_t)&la;
+        sqe->len = la_len;
+        sqe->user_data = 404;
+        sqe = get_sqe();
+        sqe->opcode = 13; /* ACCEPT */
+        sqe->fd = lsock;
+        sqe->addr = 0;
+        sqe->addr3 = 0;
+        sqe->user_data = 405;
+        int asock = -1;
+        int conn_res = -9999;
+        ok = enter_submit(2, 0, 0) == 2;
+        if (ok) {
+            struct io_uring_cqe c1, c2;
+            if (wait_ud(404, &c1) == 0 && wait_ud(405, &c2) == 0) {
+                conn_res = c1.res;
+                asock = c2.res;
+                ok = conn_res == 0 && asock >= 0;
+            } else {
+                ok = 0;
+            }
+        }
+        check("CONNECT", ok && conn_res == 0);
+        check("ACCEPT", asock >= 0);
+
+        if (csock >= 0 && asock >= 0) {
+            /* SEND + RECV echo pair in flight together. */
+            const char *msg = "ping-uring";
+            char buf[32] = {0};
+            sqe = get_sqe();
+            sqe->opcode = 26; /* SEND */
+            sqe->fd = csock;
+            sqe->addr = (uint64_t)msg;
+            sqe->len = strlen(msg);
+            sqe->user_data = 406;
+            sqe = get_sqe();
+            sqe->opcode = 27; /* RECV */
+            sqe->fd = asock;
+            sqe->addr = (uint64_t)buf;
+            sqe->len = sizeof(buf);
+            sqe->user_data = 407;
+            struct io_uring_cqe c1, c2;
+            ok = enter_submit(2, 0, 0) == 2 && wait_ud(406, &c1) == 0 &&
+                 wait_ud(407, &c2) == 0 && c1.res == (int)strlen(msg) &&
+                 c2.res == (int)strlen(msg) && memcmp(buf, msg, strlen(msg)) == 0;
+            check("SEND_RECV", ok);
+
+            /* SENDMSG/RECVMSG with iovecs. */
+            const char *m2 = "msg-tail";
+            char buf2[32] = {0};
+            struct iovec siov = { .iov_base = (void *)m2, .iov_len = strlen(m2) };
+            struct iovec riov = { .iov_base = buf2, .iov_len = sizeof(buf2) };
+            struct msghdr smsg = {0}, rmsg = {0};
+            smsg.msg_iov = &siov;
+            smsg.msg_iovlen = 1;
+            rmsg.msg_iov = &riov;
+            rmsg.msg_iovlen = 1;
+            sqe = get_sqe();
+            sqe->opcode = 9; /* SENDMSG */
+            sqe->fd = csock;
+            sqe->addr = (uint64_t)&smsg;
+            sqe->user_data = 408;
+            sqe = get_sqe();
+            sqe->opcode = 10; /* RECVMSG */
+            sqe->fd = asock;
+            sqe->addr = (uint64_t)&rmsg;
+            sqe->user_data = 409;
+            ok = enter_submit(2, 0, 0) == 2 && wait_ud(408, &c1) == 0 &&
+                 wait_ud(409, &c2) == 0 && c1.res == (int)strlen(m2) &&
+                 c2.res == (int)strlen(m2) && memcmp(buf2, m2, strlen(m2)) == 0;
+            check("SENDMSG_RECVMSG", ok);
+
+            /* SEND_ZC/RECV_ZC: our fallback is plain send/recv. */
+            const char *m3 = "zc-data";
+            char buf3[32] = {0};
+            sqe = get_sqe();
+            sqe->opcode = 47; /* SEND_ZC */
+            sqe->fd = asock;
+            sqe->addr = (uint64_t)m3;
+            sqe->len = strlen(m3);
+            sqe->user_data = 410;
+            sqe = get_sqe();
+            sqe->opcode = 58; /* RECV_ZC */
+            sqe->fd = csock;
+            sqe->addr = (uint64_t)buf3;
+            sqe->len = sizeof(buf3);
+            sqe->user_data = 411;
+            ok = enter_submit(2, 0, 0) == 2 && wait_ud(410, &c1) == 0 &&
+                 wait_ud(411, &c2) == 0 && c1.res == (int)strlen(m3) &&
+                 c2.res == (int)strlen(m3) && memcmp(buf3, m3, strlen(m3)) == 0;
+            check("SEND_ZC_RECV_ZC", ok);
+
+            /* SHUTDOWN (how in sqe->len). */
+            sqe = get_sqe();
+            sqe->opcode = 34; /* SHUTDOWN */
+            sqe->fd = csock;
+            sqe->len = SHUT_WR;
+            sqe->user_data = 413;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(413, &cqe) == 0 && cqe.res == 0;
+            check("SHUTDOWN_OP", ok);
+        }
+
+        /* PIPE op. */
+        {
+            int pfd[2] = {-1, -1};
+            sqe = get_sqe();
+            sqe->opcode = 62; /* PIPE */
+            sqe->addr = (uint64_t)pfd;
+            sqe->user_data = 412;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(412, &cqe) == 0 && cqe.res == 0 && pfd[0] >= 0 &&
+                 pfd[1] >= 0 && write(pfd[1], "x", 1) == 1;
+            char ch = 0;
+            ok = ok && read(pfd[0], &ch, 1) == 1 && ch == 'x';
+            check("PIPE_OP", ok);
+            if (pfd[0] >= 0)
+                close(pfd[0]);
+            if (pfd[1] >= 0)
+                close(pfd[1]);
+        }
+
+        /* Multishot ACCEPT: two connects -> two F_MORE CQEs on ud 420.
+         * The stream stays open; Task 6 cancels it via ASYNC_CANCEL. */
+        {
+            int l2 = socket(AF_UNIX, SOCK_STREAM, 0);
+            struct sockaddr_un la2;
+            memset(&la2, 0, sizeof(la2));
+            la2.sun_family = AF_UNIX;
+            strcpy(la2.sun_path, "/tmp/iou2.sock");
+            socklen_t la2_len = (socklen_t)(2 + strlen(la2.sun_path) + 1);
+            int lok = l2 >= 0 && bind(l2, (struct sockaddr *)&la2, la2_len) == 0 &&
+                      listen(l2, 4) == 0;
+            check("MULTISHOT_SETUP", lok);
+            if (lok) {
+                sqe = get_sqe();
+                sqe->opcode = 13; /* ACCEPT */
+                sqe->fd = l2;
+                sqe->addr = 0;
+                sqe->addr3 = 0;
+                sqe->ioprio = 1; /* IORING_ACCEPT_MULTISHOT */
+                sqe->user_data = 420;
+                if (enter_submit(1, 0, 0) == 1) {
+                    int acc[2] = {-1, -1};
+                    for (int i = 0; i < 2; i++) {
+                        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+                        if (c >= 0 && connect(c, (struct sockaddr *)&la2, la2_len) == 0) {
+                            struct io_uring_cqe mc;
+                            if (wait_ud(420, &mc) == 0 && mc.res >= 0 &&
+                                (mc.flags & 2) != 0) /* F_MORE */
+                                acc[i] = mc.res;
+                        }
+                        if (c >= 0)
+                            close(c);
+                    }
+                    check("ACCEPT_MULTI", acc[0] >= 0 && acc[1] >= 0);
+                    if (acc[0] >= 0)
+                        close(acc[0]);
+                    if (acc[1] >= 0)
+                        close(acc[1]);
+                } else {
+                    check("ACCEPT_MULTI", 0);
+                }
+            }
+            if (l2 >= 0)
+                close(l2);
+        }
+
+        if (asock >= 0)
+            close(asock);
+        if (csock >= 0)
+            close(csock);
+        if (lsock >= 0)
+            close(lsock);
     }
 
 done:

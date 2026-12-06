@@ -127,6 +127,14 @@ pub const IOSQE_IO_HARDLINK: u8 = 1 << 3;
 pub const IOSQE_ASYNC: u8 = 1 << 4;
 pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 
+pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+
+// Negative errnos posted in CQE res (values from asm-generic/errno.h).
+pub const ECANCELED: i64 = -125;
+pub const EAGAIN_NEG: i64 = -11;
+pub const ETIME_NEG: i64 = -62;
+pub const ENOBUFS_NEG: i64 = -105;
+
 // io_uring_setup flags
 pub const IORING_SETUP_IOPOLL: u32 = 1 << 0;
 pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
@@ -331,6 +339,9 @@ struct RingInner {
     /// the fd may be closed by the time a worker runs, and Linux pins
     /// the file reference at submission.)
     work_queue: alloc::collections::VecDeque<(IoUringSqe, Option<Arc<SpinLock<OpenFile>>>)>,
+    /// user_data values with a pending ASYNC_CANCEL (multishot loops
+    /// check between iterations).
+    multishot_cancel: alloc::collections::BTreeSet<u64>,
     /// Number of kernel workers spawned for this ring (lazy, max 2).
     workers_spawned: u32,
     /// Backing frames, kept so they are not freed while the ring lives.
@@ -357,6 +368,7 @@ impl RingContext {
                 sq_head: 0,
                 cq_tail: 0,
                 work_queue: alloc::collections::VecDeque::new(),
+                multishot_cancel: alloc::collections::BTreeSet::new(),
                 workers_spawned: 0,
                 frames,
             }),
@@ -964,6 +976,17 @@ fn resolve_open_file(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingCon
     r
 }
 
+/// Effective fd for opcodes that call the socket syscall internals
+/// (which take a numeric fd): fixed-file index translation, mirroring
+/// resolve_open_file but returning the real descriptor number.
+fn target_fd(ctx: &RingContext, sqe: &IoUringSqe) -> i32 {
+    if sqe.flags & IOSQE_FIXED_FILE != 0 {
+        ctx.inner.lock().registered_files.get(sqe.fd as usize).copied().unwrap_or(-1)
+    } else {
+        sqe.fd
+    }
+}
+
 /// Execute one SQE against the owner process WITHOUT holding
 /// process.lock() across IO (each op snapshots its OpenFile first).
 /// Shared by the inline fast path here and the per-ring workers
@@ -1133,6 +1156,52 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
         }
         IORING_OP_SYNC_FILE_RANGE => 0,
         IORING_OP_FADVISE | IORING_OP_MADVISE => 0,
+        // ── Network group (Task 5). All route through the existing
+        // socket syscall internals against the owner (worker thread
+        // swap makes current_thread() == owner during execution).
+        IORING_OP_SOCKET => {
+            super::net::sys_socket(sqe.fd as u64, sqe.off, sqe.len as u64) as i64
+        }
+        IORING_OP_BIND => super::net::sys_bind(target_fd(ctx, sqe) as u64, sqe.addr, sqe.len as u64) as i64,
+        IORING_OP_LISTEN => super::net::sys_listen(target_fd(ctx, sqe) as u64, sqe.len as i32) as i64,
+        IORING_OP_CONNECT => super::net::sys_connect(target_fd(ctx, sqe) as u64, sqe.addr, sqe.len as u64) as i64,
+        IORING_OP_ACCEPT => {
+            // accept_flags live in the rw_flags union (liburing
+            // io_uring_prep_accept); IORING_ACCEPT_DONTWAIT may also
+            // arrive via ioprio. Map both onto accept4's SOCK_* bits.
+            // The multishot bit(s) are handled by the worker loop and
+            // never reach accept4.
+            const SOCK_NONBLOCK_F: u32 = 0o4000;
+            const SOCK_CLOEXEC_F: u32 = 0o2000000;
+            let mut f = sqe.rw_flags & (SOCK_NONBLOCK_F | SOCK_CLOEXEC_F);
+            if sqe.rw_flags & 2 != 0 || sqe.ioprio & 2 != 0 {
+                f |= SOCK_NONBLOCK_F;
+            }
+            super::net::sys_accept4(target_fd(ctx, sqe) as u64, sqe.addr, sqe.addr3, f as u64) as i64
+        }
+        IORING_OP_SEND | IORING_OP_SEND_ZC => {
+            super::net::sys_sendto(target_fd(ctx, sqe) as u64, sqe.addr, sqe.len as u64, sqe.rw_flags as u64, 0, 0) as i64
+        }
+        IORING_OP_RECV | IORING_OP_RECV_ZC => {
+            super::net::sys_recvfrom(target_fd(ctx, sqe) as u64, sqe.addr, sqe.len as u64, sqe.rw_flags as u64, 0, 0) as i64
+        }
+        IORING_OP_SENDMSG | IORING_OP_SENDMSG_ZC => {
+            super::net::sys_sendmsg(target_fd(ctx, sqe) as u64, sqe.addr, sqe.rw_flags as u64) as i64
+        }
+        IORING_OP_RECVMSG => {
+            super::net::sys_recvmsg(target_fd(ctx, sqe) as u64, sqe.addr, sqe.rw_flags as u64) as i64
+        }
+        // liburing prep_shutdown: how is sqe->len, not sqe->off.
+        IORING_OP_SHUTDOWN => super::net::sys_shutdown(target_fd(ctx, sqe) as u64, sqe.len as u64) as i64,
+        IORING_OP_PIPE => {
+            const O_NONBLOCK_F: u32 = 0o4000;
+            const O_CLOEXEC_F: u32 = 0o2000000;
+            super::fsio::sys_pipe(
+                sqe.addr as *mut i32,
+                sqe.rw_flags & O_NONBLOCK_F != 0,
+                sqe.rw_flags & O_CLOEXEC_F != 0,
+            ) as i64
+        }
         _ => EINVAL as i64,
     }
 }
@@ -1190,12 +1259,55 @@ fn ring_worker(ring_id: u64) -> ! {
                     t.process = ctx.owner.clone();
                     crate::tasks::set_current_thread(Some(t));
                 }
-                let res = execute_sqe(&ctx.owner, &ctx, &sqe, resolved_file.as_ref());
+                // Multishot accept (IORING_ACCEPT_MULTISHOT in ioprio,
+                // or bit0 of accept_flags): non-blocking attempts,
+                // F_MORE per accepted fd, terminal CQE (-ECANCELED on
+                // cancel, the errno otherwise) without F_MORE. Between
+                // attempts the worker parks on PipeWait — woken by a
+                // connect's wake_pipe_waiters or by ASYNC_CANCEL — so
+                // cancellation lands promptly instead of on the next
+                // connection.
+                let multishot_accept = sqe.opcode == IORING_OP_ACCEPT
+                    && ((sqe.ioprio & 1) != 0 || (sqe.rw_flags & 1) != 0);
+                if multishot_accept {
+                    let ud = sqe.user_data;
+                    let mut attempt = sqe;
+                    attempt.rw_flags |= 0o4000; // SOCK_NONBLOCK
+                    loop {
+                        if ctx.inner.lock().multishot_cancel.contains(&ud) {
+                            post_cqe(&ctx, ud, ECANCELED, 0);
+                            break;
+                        }
+                        let res = execute_sqe(&ctx.owner, &ctx, &attempt, resolved_file.as_ref());
+                        if res >= 0 {
+                            post_cqe(&ctx, ud, res, IORING_CQE_F_MORE);
+                            continue;
+                        }
+                        if res == EAGAIN_NEG {
+                            if let Some(mut t) = crate::tasks::current_thread() {
+                                t.pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ
+                                    .load(core::sync::atomic::Ordering::Relaxed);
+                                crate::tasks::set_current_thread(Some(t));
+                            }
+                            crate::tasks::block_current_thread(crate::tasks::PendingBlock::PipeWait);
+                            unsafe {
+                                crate::arch::x86_64::cpu::write_cr3(owner_cr3);
+                            }
+                            crate::tasks::fault_stash_set_process(&ctx.owner);
+                            continue;
+                        }
+                        post_cqe(&ctx, ud, res, 0);
+                        break;
+                    }
+                    ctx.inner.lock().multishot_cancel.remove(&ud);
+                } else {
+                    let res = execute_sqe(&ctx.owner, &ctx, &sqe, resolved_file.as_ref());
+                    post_cqe(&ctx, sqe.user_data, res, 0);
+                }
                 if let Some(t) = saved_thread {
                     crate::tasks::set_current_thread(Some(t));
                 }
                 crate::tasks::fault_stash_clear();
-                post_cqe(&ctx, sqe.user_data, res, 0);
                 unsafe {
                     crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
                 }

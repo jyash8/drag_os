@@ -317,13 +317,26 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         }
 
         if let Some(rid) = watch_io_ring {
-            // Record baseline before parking (lost-wakeup closure in
-            // the IoWait park branch compares IO_WAKE_SEQ).
-            if let Some(mut t) = crate::tasks::current_thread() {
-                t.pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
-                crate::tasks::set_current_thread(Some(t));
+            if timeout > 0 {
+                // IoWait has no deadline expiry (wake_expired_waiters
+                // sweeps Sleep/EpollWait/Futex only), so a timed ring
+                // poll parked on IoWait would sleep past its timeout
+                // whenever no CQE arrives. Park in bounded Sleep
+                // slices instead and re-check pending CQEs on wake;
+                // post_cqe also wakes Sleep? No — the 5ms slice bounds
+                // the latency added on top of the caller's timeout.
+                let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+                let wake = (now + 5).min(deadline);
+                block_current_thread(PendingBlock::Sleep { deadline: wake });
+            } else {
+                // Record baseline before parking (lost-wakeup closure in
+                // the IoWait park branch compares IO_WAKE_SEQ).
+                if let Some(mut t) = crate::tasks::current_thread() {
+                    t.pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+                    crate::tasks::set_current_thread(Some(t));
+                }
+                block_current_thread(PendingBlock::IoWait { ring_id: rid });
             }
-            block_current_thread(PendingBlock::IoWait { ring_id: rid });
         } else if watch_pipe || watch_stdin {
             block_current_thread(PendingBlock::EpollWait { deadline });
         } else if watch_input {
