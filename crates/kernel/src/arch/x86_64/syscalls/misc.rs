@@ -815,7 +815,8 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
             ns.netns = crate::fs::ns::NetNamespace::new_child();
         }
         if (ns_flags & CLONE_NEWCGROUP) != 0 {
-            ns.cgroupns = crate::fs::ns::CgroupNamespace::new();
+            // New cgroup ns roots at the caller's current cgroup.
+            ns.cgroupns = crate::fs::ns::CgroupNamespace::for_cgroup(p.cgroup.clone());
         }
         ns
     };

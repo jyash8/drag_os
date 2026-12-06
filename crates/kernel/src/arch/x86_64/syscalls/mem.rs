@@ -15,6 +15,15 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     }
     let aligned_len = align_up(len as u64, PAGE_SIZE);
 
+    // cgroup v2 memory controller: anonymous charge against the
+    // caller's cgroup chain (ENOMEM at the limit, Linux-style).
+    {
+        let cg = with_current_process(|p| p.cgroup.clone());
+        if !crate::fs::cgroup::check_memory_charge(&cg, aligned_len) {
+            return ENOMEM;
+        }
+    }
+
     let (vaddr, need_unmap, cr3) = match with_current_process(|p| {
         let (vaddr, need_unmap) = if (flags & MAP_FIXED) != 0 {
             let removed = p.vmas.remove_range(addr, addr + aligned_len);
@@ -343,6 +352,17 @@ pub(super) fn sys_mremap(
 }
 
 pub(super) fn sys_brk(addr: u64) -> u64 {
+    // cgroup v2 memory controller: growth charge (failure returns the
+    // current brk, per brk(2) semantics).
+    if addr != 0 {
+        let (cur, cg) = with_current_process(|p| (p.heap_brk.0, p.cgroup.clone()));
+        if cur != 0 && addr > cur {
+            let add = align_up(addr, PAGE_SIZE).saturating_sub(align_up(cur, PAGE_SIZE));
+            if add > 0 && !crate::fs::cgroup::check_memory_charge(&cg, add) {
+                return cur;
+            }
+        }
+    }
     // Shrink unmaps are deferred until after the closure: they need the
     // mm-write, which must be taken before FRAME_ALLOCATOR and never
     // while holding process.lock() (unmap_user_range contract). The

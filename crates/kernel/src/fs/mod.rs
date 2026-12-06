@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use shared::memory::allocator::FrameAllocator;
 use vfs::{FileNode, VNode};
 
+pub mod cgroup;
 pub mod devdri;
 pub mod devinput;
 pub mod dirent;

@@ -167,6 +167,15 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // cgroup v2: hierarchy at /sys/fs/cgroup, procs moves,
+        // pids/memory enforcement, cpu files, subtree_control.
+        TestCase {
+            name: "cgroup_probe",
+            command: "/usr/bin/cgroup_probe; echo CG_RC=$?",
+            expected: &["CG_PROC_SELF_CGROUP PASS", "CG_MOUNT PASS", "CG_MKDIR_PIDS_MAX PASS", "CG_PROCS_MOVE PASS", "CG_PIDS_CURRENT PASS", "CG_PIDS_ENFORCE PASS", "CG_MEMORY_ENFORCE PASS", "CG_CPU_FILES PASS", "CG_SUBTREE_CONTROL PASS", "CG_RMDIR_SUB PASS", "CG_RMDIR PASS", "CG_DONE failures=0", "CG_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {
@@ -596,6 +605,13 @@ TestCase {
             command: "/usr/lib/firefox/firefox-bin --version; echo FFV_RC=$?",
             expected: &["Mozilla Firefox", "FFV_RC=0"],
             timeout_secs: 120,
+            gl_only: false,
+        },
+        TestCase {
+            name: "gfxtest",
+            command: "/usr/lib/firefox/gfxtest; echo GFX_RC=$?",
+            expected: &["GFX_RC="],
+            timeout_secs: 30,
             gl_only: false,
         },
         // Firefox headless page load: proves XPCOM + NSS TLS + network

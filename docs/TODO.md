@@ -270,10 +270,22 @@ tick off only when implemented and verified.
   RECV/SEND/ID_VALID ioctls, poll/epoll readiness, close-unblocks
   with -ENOSYS), SECCOMP_GET_ACTION_AVAIL + GET_NOTIF_SIZES ops,
   TSYNC accepted (filters are process-wide by construction).
-- [ ] **4. Cgroups v2** — real hierarchy replacing the empty
-  `CgroupNamespace` placeholder (`fs/ns.rs:411`): mountable
-  cgroup2 fs, mkdir/rmdir, `cgroup.procs`, pids/memory/cpu
-  controllers (minimum: enforcement + reads).
+- [x] **4. Cgroups v2** — DONE 2026-12-06: one global hierarchy
+  (`fs/cgroup.rs`) with a mountable cgroup2 fs (boot-mounted at
+  `/sys/fs/cgroup`; `mount -t cgroup2` roots at the caller's cgroup
+  namespace, which CLONE_NEWCGROUP roots at the current cgroup).
+  mkdir/rmdir, `cgroup.procs`/`threads` moves (membership computed
+  by PROCESS_TABLE scan — nothing stored to desync),
+  `cgroup.controllers`/`subtree_control` (with the no-internal-process
+  rule), `cgroup.events`/`kill`/`freeze`, `/proc/self/cgroup`.
+  Controllers: pids (max enforced at fork with -EAGAIN), memory
+  (max enforced at anon mmap/brk with -ENOMEM; current = hierarchical
+  anon+heap VMA bytes), cpu (weight/max stored + reported, stat
+  usage accounted per tick; bandwidth throttling not enforced).
+  Controller files are always present (Linux gates visibility on
+  subtree_control enablement in the parent — deviation noted).
+  Guest probe `cgroup_probe` PASS; regressions incl. bwrap_accept
+  and io_uring_probe PASS.
 - [x] **5. Bubblewrap acceptance** — DONE 2026-12-06 (4e717bb):
   `bwrap_stage` + `bwrap_accept` PASS — real host bwrap 0.13.1 runs an
   unprivileged (uid 1000) `--unshare-all --die-with-parent` sandbox

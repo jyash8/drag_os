@@ -417,7 +417,9 @@ pub(super) fn sys_clone(
             ns.netns = crate::fs::ns::NetNamespace::new_child();
         }
         if (ns_flags & CLONE_NEWCGROUP) != 0 {
-            ns.cgroupns = crate::fs::ns::CgroupNamespace::new();
+            // New cgroup ns roots at the parent's current cgroup.
+            let pcg = parent.process.lock().cgroup.clone();
+            ns.cgroupns = crate::fs::ns::CgroupNamespace::for_cgroup(pcg);
         }
         Some(ns)
     } else {
@@ -425,6 +427,13 @@ pub(super) fn sys_clone(
     };
 
     if (flags & CLONE_THREAD) == 0 {
+        // cgroup v2 pids controller: fork fails -EAGAIN at the limit.
+        {
+            let pcg = parent.process.lock().cgroup.clone();
+            if !crate::fs::cgroup::check_pids_limit(&pcg) {
+                return EAGAIN;
+            }
+        }
         // Fork / posix_spawn: separate address space and new process
         let new_tid = next_tid();
         let new_pid = crate::tasks::next_pid();

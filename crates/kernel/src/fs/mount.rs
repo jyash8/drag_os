@@ -343,7 +343,7 @@ pub static ROOT_NS_MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new())
 static NEXT_LAYER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 fn is_pseudo(fstype: &str) -> bool {
-    matches!(fstype, "proc" | "sysfs" | "devtmpfs" | "tmpfs")
+    matches!(fstype, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "cgroup2")
 }
 
 pub fn mount_add(m: Mount) -> Result<(), u64> {
@@ -604,6 +604,7 @@ pub fn mount_fs(name: &str, source: MountSource, flags: u64) -> Result<Arc<dyn F
 
 pub struct ProcFs;
 pub struct SysFs;
+pub struct Cgroup2Fs;
 pub struct DevTmpFs;
 pub struct TmpFs;
 pub struct DevPtsFs;
@@ -615,6 +616,17 @@ impl Filesystem for ProcFs {
     fn name(&self) -> &'static str { "proc" }
     fn mount(&self, _source: MountSource, _flags: u64) -> Result<Arc<dyn FileNode>, u64> {
         Ok(TmpFsNode::new_dir_node())
+    }
+}
+
+impl Filesystem for Cgroup2Fs {
+    fn name(&self) -> &'static str { "cgroup2" }
+    fn mount(&self, _source: MountSource, _flags: u64) -> Result<Arc<dyn FileNode>, u64> {
+        // Rooted at the caller's cgroup namespace root (Linux semantics).
+        let root = crate::tasks::current_thread()
+            .map(|t| t.process.lock().namespaces.cgroupns.root.clone())
+            .unwrap_or_else(crate::fs::cgroup::global_root);
+        Ok(crate::fs::cgroup::dir_node_for(root))
     }
 }
 
@@ -695,6 +707,7 @@ impl Filesystem for FuseFilesystem {
 pub fn register_default_filesystems() {
     let mut fs = FILESYSTEMS.lock();
     fs.push(Box::new(ProcFs));
+    fs.push(Box::new(Cgroup2Fs));
     fs.push(Box::new(SysFs));
     fs.push(Box::new(DevTmpFs));
     fs.push(Box::new(TmpFs));
@@ -731,6 +744,15 @@ pub fn register_pseudo_mounts() {
         };
         let _ = mount_add(m);
     }
+    let _ = mount_add(Mount {
+        mountpoint: String::from("/sys/fs/cgroup"),
+        root: MountRoot::Fs(crate::fs::cgroup::root_dir_node()),
+        fstype: "cgroup2",
+        source: None,
+        flags: 0,
+        open_count: AtomicUsize::new(0),
+        layer: 0,
+    });
     let m = Mount {
         mountpoint: String::from("/proc/modules"),
         root: MountRoot::Fs(crate::module::proc_modules_node()),

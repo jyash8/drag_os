@@ -513,6 +513,12 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     }
     crate::arch::x86_64::apic::lapic_eoi();
     crate::arch::x86_64::apic::lapic_timer_rearm(crate::arch::x86_64::apic::lapic_period_us());
+    // cgroup v2 cpu.stat accounting: 1 tick = 1ms of runtime charged
+    // to the running thread's cgroup (subtree sums computed at read).
+    if let Some(t) = crate::tasks::current_thread() {
+        let cg = t.process.lock().cgroup.clone();
+        crate::fs::cgroup::account_tick(&cg);
+    }
     crate::net::poll();
     let r = crate::smp::timer_tick_on_core(current_stack_ptr);
     verify_locks_clear("timer");

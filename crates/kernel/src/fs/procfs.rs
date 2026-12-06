@@ -322,6 +322,10 @@ pub enum ProcNode {
     AsoundVersion,
     /// /proc/<pid>/stat — process status with CPU time (utime/stime in ticks).
     ProcStat { pid: u64 },
+    /// /proc/self/cgroup — "0::/<path>" (unified hierarchy line).
+    SelfCgroup,
+    /// /proc/<pid>/cgroup.
+    PidCgroup { pid: u64 },
     /// /proc/<pid>/uid_map — parent-written maps (bubblewrap flow).
     PidUidMap { pid: u64 },
     /// /proc/<pid>/gid_map
@@ -376,6 +380,8 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::GidMap })
             } else if parts[1] == "setgroups" {
                 Some(ProcFile { node: ProcNode::SetGroups })
+            } else if parts[1] == "cgroup" {
+                Some(ProcFile { node: ProcNode::SelfCgroup })
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::SelfNsDir })
@@ -416,6 +422,8 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::PidGidMap { pid } })
             } else if parts[1] == "setgroups" {
                 Some(ProcFile { node: ProcNode::PidSetGroups { pid } })
+            } else if parts[1] == "cgroup" {
+                Some(ProcFile { node: ProcNode::PidCgroup { pid } })
             } else if parts[1] == "ns" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidNsDir { pid } })
@@ -543,6 +551,24 @@ impl FileNode for ProcNode {
                     "deny\n".into()
                 }
             }
+            ProcNode::SelfCgroup => {
+                let thread = match crate::tasks::current_thread() {
+                    Some(t) => t,
+                    None => return Ok(0),
+                };
+                let p = thread.process.lock();
+                format!("0::{}\n", p.cgroup.path_relative_to(&p.namespaces.cgroupns.root))
+            }
+            ProcNode::PidCgroup { pid } => {
+                let target = PROCESS_TABLE.lock().get(pid).cloned();
+                match target {
+                    Some(t) => {
+                        let p = t.lock();
+                        format!("0::{}\n", p.cgroup.path_relative_to(&p.namespaces.cgroupns.root))
+                    }
+                    None => String::new(),
+                }
+            }
             ProcNode::AsoundCards => {
                 core::str::from_utf8(b" 0 [AC97          ]: AC97 - Intel 82801AA-ICH\n                      Intel 82801AA-ICH with ALC203 at irq 5\n")
                     .unwrap_or("")
@@ -668,6 +694,7 @@ impl FileNode for ProcNode {
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
             ProcNode::PidUidMap { .. } | ProcNode::PidGidMap { .. } | ProcNode::PidSetGroups { .. } => 0o100000 | 0o644,
             ProcNode::ProcStat { .. } => 0o100000 | 0o444,
+            ProcNode::SelfCgroup | ProcNode::PidCgroup { .. } => 0o100000 | 0o444,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
             ProcNode::SysKernelOverflowUid | ProcNode::SysKernelOverflowGid => 0o100000 | 0o444,
         };

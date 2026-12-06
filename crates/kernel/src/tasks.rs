@@ -424,6 +424,10 @@ pub struct Process {
     pub root: String,
     /// All namespaces for this process. Cloned on fork, replaced on unshare.
     pub namespaces: crate::fs::ns::NamespaceSet,
+    /// This process's cgroup (v2). Inherited on fork; moved by writes
+    /// to cgroup.procs/cgroup.threads. Membership for controller
+    /// accounting is computed by scanning PROCESS_TABLE (fs/cgroup.rs).
+    pub cgroup: alloc::sync::Arc<crate::fs::cgroup::Cgroup>,
     /// `PR_SET_NO_NEW_PRIVS` — once set, cannot be cleared.
     pub no_new_privs: bool,
     /// `PR_SET_PDEATHSIG` — signal sent when the parent dies.
@@ -534,6 +538,7 @@ impl Process {
             cwd: String::from("/"),
             root: String::from("/"),
             namespaces: crate::fs::ns::NamespaceSet::new_root(),
+            cgroup: crate::fs::cgroup::global_root(),
             no_new_privs: false,
             pdeath_sig: 0,
             is_child_subreaper: false,
@@ -602,6 +607,7 @@ impl Process {
             cwd: self.cwd.clone(),
             root: self.root.clone(),
             namespaces: crate::fs::ns::NamespaceSet::fork_from(&self.namespaces),
+            cgroup: self.cgroup.clone(),
             no_new_privs: self.no_new_privs,
             pdeath_sig: self.pdeath_sig,
             // Children do not inherit the subreaper flag (Linux semantics).

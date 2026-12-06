@@ -499,16 +499,25 @@ mod tests {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Cgroup namespace (placeholder — no cgroup hierarchy exists in this kernel)
+// Cgroup namespace: a rooted view of the one global cgroup hierarchy.
+// The initial namespace roots at the hierarchy root; CLONE_NEWCGROUP
+// roots the new namespace at the caller's current cgroup (Linux
+// semantics). Mounting cgroup2 exposes this namespace's root.
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Cgroup namespace: owns an empty hierarchy. `mount -t cgroup2` returns
-/// `ENODEV` rather than pretending.
-pub struct CgroupNamespace;
+pub struct CgroupNamespace {
+    pub root: Arc<crate::fs::cgroup::Cgroup>,
+}
 
 impl CgroupNamespace {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self)
+        Arc::new(Self {
+            root: crate::fs::cgroup::global_root(),
+        })
+    }
+
+    pub fn for_cgroup(cg: Arc<crate::fs::cgroup::Cgroup>) -> Arc<Self> {
+        Arc::new(Self { root: cg })
     }
 }
 
