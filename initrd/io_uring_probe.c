@@ -80,6 +80,7 @@ static void check(const char *name, int ok) {
 }
 
 static int ring_fd = -1;
+static int multishot_listener = -1; /* Case-5 l2, closed after Case-6 cancel */
 static struct io_uring_params p;
 static uint32_t *sq_ring, *cq_ring;
 static struct io_uring_sqe *sqes;
@@ -141,14 +142,30 @@ static int wait_cqe(struct io_uring_cqe *out, int timeout_ms) {
     return 0;
 }
 
-/* Wait for a CQE with a specific user_data (skips others, e.g. ZC
- * notifications). ~4.8s budget in 300ms slices. */
+/* Wait for a CQE with a specific user_data. Non-matching CQEs are
+ * stashed (not discarded) so out-of-order completions — cancel vs
+ * terminal CQE races in the multishot cases — survive. ~4.8s budget
+ * in 300ms slices. */
+static struct io_uring_cqe stash[16];
+static int stash_n;
 static int wait_ud(uint64_t ud, struct io_uring_cqe *out) {
+    for (int i = 0; i < stash_n; i++) {
+        if (stash[i].user_data == ud) {
+            *out = stash[i];
+            stash[i] = stash[stash_n - 1];
+            stash_n--;
+            return 0;
+        }
+    }
     for (int i = 0; i < 16; i++) {
         struct io_uring_cqe tmp;
-        if (wait_cqe(&tmp, 300) == 0 && tmp.user_data == ud) {
-            *out = tmp;
-            return 0;
+        if (wait_cqe(&tmp, 300) == 0) {
+            if (tmp.user_data == ud) {
+                *out = tmp;
+                return 0;
+            }
+            if (stash_n < 16)
+                stash[stash_n++] = tmp;
         }
     }
     return -1;
@@ -569,8 +586,9 @@ int main(void) {
                     check("ACCEPT_MULTI", 0);
                 }
             }
-            if (l2 >= 0)
-                close(l2);
+            /* Keep l2 open: closing it terminates the multishot
+             * stream (ENOTSOCK) before Case 6 can cancel it. */
+            multishot_listener = l2;
         }
 
         if (asock >= 0)
@@ -579,6 +597,327 @@ int main(void) {
             close(csock);
         if (lsock >= 0)
             close(lsock);
+    }
+
+    /* Case 6 (Task 6): ASYNC_CANCEL of the Case-5 multishot accept,
+     * TIMEOUT/TIMEOUT_REMOVE/LINK_TIMEOUT, POLL_ADD/POLL_REMOVE,
+     * PROVIDE/REMOVE_BUFFERS + BUFFER_SELECT recv, READ_MULTISHOT,
+     * RECV_MULTISHOT, MSG_RING (self), URING_CMD -> -EOPNOTSUPP. */
+    {
+        struct io_uring_sqe *sqe;
+        struct io_uring_cqe cqe;
+
+        /* Cancel the still-running multishot accept (ud 420). */
+        sqe = get_sqe();
+        sqe->opcode = 14; /* ASYNC_CANCEL */
+        sqe->fd = -1;
+        sqe->addr = 420;
+        sqe->user_data = 600;
+        int ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(600, &cqe) == 0 && cqe.res == 0;
+        check("ASYNC_CANCEL", ok);
+        ok = wait_ud(420, &cqe) == 0 && cqe.res == -125 && (cqe.flags & 2) == 0;
+        check("ACCEPT_CANCELLED", ok);
+        if (multishot_listener >= 0) {
+            close(multishot_listener);
+            multishot_listener = -1;
+        }
+
+        /* TIMEOUT 75ms relative, ETIME_SUCCESS -> res 0. */
+        {
+            struct { int64_t sec; int64_t nsec; } ts = {0, 75 * 1000 * 1000};
+            sqe = get_sqe();
+            sqe->opcode = 11; /* TIMEOUT */
+            sqe->fd = -1;
+            sqe->addr = (uint64_t)&ts;
+            sqe->len = 1;
+            sqe->off = 1;
+            sqe->rw_flags = 1 << 5; /* IORING_TIMEOUT_ETIME_SUCCESS */
+            sqe->user_data = 601;
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int n = enter_submit(1, 1, IORING_ENTER_GETEVENTS);
+            ok = n == 1 && wait_ud(601, &cqe) == 0 && cqe.res == 0;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+                      (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            check("TIMEOUT", ok && ms >= 50 && ms < 3000);
+        }
+
+        /* TIMEOUT_REMOVE of a 5s timeout: remove res 0, no CQE for ud. */
+        {
+            struct { int64_t sec; int64_t nsec; } ts = {5, 0};
+            sqe = get_sqe();
+            sqe->opcode = 11; /* TIMEOUT */
+            sqe->fd = -1;
+            sqe->addr = (uint64_t)&ts;
+            sqe->len = 1;
+            sqe->off = 1;
+            sqe->rw_flags = 1 << 5;
+            sqe->user_data = 602;
+            ok = enter_submit(1, 0, 0) == 1;
+            usleep(50000);
+            sqe = get_sqe();
+            sqe->opcode = 12; /* TIMEOUT_REMOVE */
+            sqe->fd = -1;
+            sqe->addr = 602;
+            sqe->user_data = 603;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(603, &cqe) == 0 && cqe.res == 0;
+            /* No CQE for 602 within ~600ms (stash-aware). */
+            int seen602 = 0;
+            for (int i = 0; i < stash_n; i++)
+                if (stash[i].user_data == 602)
+                    seen602 = 1;
+            if (!seen602) {
+                struct io_uring_cqe t;
+                if (wait_cqe(&t, 300) == 0) {
+                    if (t.user_data == 602)
+                        seen602 = 1;
+                    else if (stash_n < 16)
+                        stash[stash_n++] = t;
+                }
+            }
+            check("TIMEOUT_REMOVE", ok && !seen602);
+        }
+
+        /* LINK_TIMEOUT chained after a linked NOP: NOP res 0, link
+         * timeout res -ETIME (no ETIME_SUCCESS). */
+        {
+            struct { int64_t sec; int64_t nsec; } ts = {0, 60 * 1000 * 1000};
+            sqe = get_sqe();
+            sqe->opcode = 0; /* NOP */
+            sqe->flags = 4;  /* IOSQE_IO_LINK */
+            sqe->user_data = 604;
+            sqe = get_sqe();
+            sqe->opcode = 15; /* LINK_TIMEOUT */
+            sqe->fd = -1;
+            sqe->addr = (uint64_t)&ts;
+            sqe->len = 1;
+            sqe->user_data = 605;
+            struct io_uring_cqe c1, c2;
+            ok = enter_submit(2, 0, 0) == 2 && wait_ud(604, &c1) == 0 &&
+                 wait_ud(605, &c2) == 0 && c1.res == 0 && c2.res < 0;
+            check("LINK_TIMEOUT", ok);
+        }
+
+        /* POLL_ADD fires when the pipe becomes readable. */
+        int pf[2] = {-1, -1};
+        ok = pipe(pf) == 0;
+        if (ok) {
+            sqe = get_sqe();
+            sqe->opcode = 6; /* POLL_ADD */
+            sqe->fd = pf[0];
+            sqe->rw_flags = 1; /* POLLIN (poll32_events) */
+            sqe->user_data = 606;
+            ok = enter_submit(1, 0, 0) == 1 && write(pf[1], "z", 1) == 1 &&
+                 wait_ud(606, &cqe) == 0 && cqe.res != 0 && (cqe.res & 1) != 0;
+        }
+        check("POLL_ADD", ok);
+
+        /* POLL_REMOVE cancels a pending poll (-ECANCELED terminal). */
+        int pf2[2] = {-1, -1};
+        ok = pipe(pf2) == 0;
+        if (ok) {
+            sqe = get_sqe();
+            sqe->opcode = 6; /* POLL_ADD */
+            sqe->fd = pf2[0];
+            sqe->rw_flags = 1;
+            sqe->user_data = 607;
+            ok = enter_submit(1, 0, 0) == 1;
+            usleep(30000);
+            sqe = get_sqe();
+            sqe->opcode = 7; /* POLL_REMOVE */
+            sqe->fd = -1;
+            sqe->addr = 607;
+            sqe->user_data = 608;
+            struct io_uring_cqe c2;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(608, &cqe) == 0 && cqe.res == 0 &&
+                 wait_ud(607, &c2) == 0 && c2.res == -125;
+        }
+        check("POLL_REMOVE", ok);
+        if (pf[0] >= 0) { close(pf[0]); close(pf[1]); }
+        if (pf2[0] >= 0) { close(pf2[0]); close(pf2[1]); }
+
+        /* Buffer rings: provide 2x64 at bgid 3, buffered RECV takes
+         * id 0; remove 1 (the tail, id 1); next buffered RECV gets
+         * -ENOBUFS. */
+        {
+            static char pool[256];
+            int sv[2] = {-1, -1};
+            ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 31; /* PROVIDE_BUFFERS: fd=nr len off=bid */
+            sqe->fd = 2;
+            sqe->addr = (uint64_t)pool;
+            sqe->len = 64;
+            sqe->off = 0;
+            sqe->buf_index = 3;
+            sqe->user_data = 610;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(610, &cqe) == 0 && cqe.res == 0;
+            check("PROVIDE_BUFFERS", ok);
+
+            ok = ok && write(sv[1], "bufdata", 7) == 7;
+            sqe = get_sqe();
+            sqe->opcode = 27; /* RECV */
+            sqe->flags = 32;  /* IOSQE_BUFFER_SELECT */
+            sqe->fd = sv[0];
+            sqe->buf_index = 3;
+            sqe->len = 64;
+            sqe->user_data = 611;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(611, &cqe) == 0 && cqe.res == 7 &&
+                 (cqe.flags & 1) != 0 && (cqe.flags >> 16) == 0 &&
+                 memcmp(pool, "bufdata", 7) == 0;
+            check("BUFFER_SELECT_RECV", ok);
+
+            sqe = get_sqe();
+            sqe->opcode = 32; /* REMOVE_BUFFERS: fd=nr */
+            sqe->fd = 1;
+            sqe->buf_index = 3;
+            sqe->user_data = 612;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(612, &cqe) == 0 && cqe.res >= 0;
+            check("REMOVE_BUFFERS", ok);
+
+            ok = ok && write(sv[1], "zz", 2) == 2;
+            sqe = get_sqe();
+            sqe->opcode = 27; /* RECV */
+            sqe->flags = 32;
+            sqe->fd = sv[0];
+            sqe->buf_index = 3;
+            sqe->len = 64;
+            sqe->user_data = 613;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(613, &cqe) == 0 && cqe.res == -105; /* ENOBUFS */
+            check("BUFFER_RECV_ENOBUFS", ok);
+            if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
+        }
+
+        /* READ_MULTISHOT on a pipe: two chunks F_MORE, cancel, one
+         * last chunk wakes the blocked read, terminal -ECANCELED. */
+        {
+            static char pool2[512];
+            int pf3[2] = {-1, -1};
+            ok = pipe(pf3) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 31; /* PROVIDE_BUFFERS bgid 9, 4x64 */
+            sqe->fd = 4;
+            sqe->addr = (uint64_t)pool2;
+            sqe->len = 64;
+            sqe->off = 0;
+            sqe->buf_index = 9;
+            sqe->user_data = 620;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(620, &cqe) == 0 && cqe.res == 0;
+
+            sqe = get_sqe();
+            sqe->opcode = 49; /* READ_MULTISHOT */
+            sqe->flags = 32;  /* IOSQE_BUFFER_SELECT */
+            sqe->fd = pf3[0];
+            sqe->len = 64;
+            sqe->off = 0;
+            sqe->buf_index = 9;
+            sqe->user_data = 621;
+            /* Pre-fill: first chunk must not depend on the worker's
+             * blocking pipe read racing our write. */
+            ok = ok && write(pf3[1], "AAAA", 4) == 4 && enter_submit(1, 0, 0) == 1;
+
+            struct io_uring_cqe c1, c2, c3, c4, cc;
+            ok = ok &&
+                 wait_ud(621, &c1) == 0 && c1.res == 4 &&
+                 (c1.flags & 3) == 3 && (c1.flags >> 16) == 0 &&
+                 memcmp(pool2, "AAAA", 4) == 0;
+            ok = ok && write(pf3[1], "BBBB", 4) == 4 &&
+                 wait_ud(621, &c2) == 0 && c2.res == 4 &&
+                 (c2.flags >> 16) == 1 && memcmp(pool2 + 64, "BBBB", 4) == 0;
+            check("READ_MULTISHOT", ok);
+
+            sqe = get_sqe();
+            sqe->opcode = 14; /* ASYNC_CANCEL */
+            sqe->fd = -1;
+            sqe->addr = 621;
+            sqe->user_data = 622;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(622, &cc) == 0 && cc.res == 0 &&
+                 write(pf3[1], "CCCC", 4) == 4 &&
+                 wait_ud(621, &c3) == 0 && c3.res == 4 &&
+                 wait_ud(621, &c4) == 0 && c4.res == -125;
+            check("READ_MULTISHOT_CANCEL", ok);
+            if (pf3[0] >= 0) { close(pf3[0]); close(pf3[1]); }
+        }
+
+        /* RECV_MULTISHOT (ioprio bit1) on a socketpair. */
+        {
+            static char pool3[256];
+            int sv2[2] = {-1, -1};
+            ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 31; /* PROVIDE_BUFFERS bgid 8, 2x64 */
+            sqe->fd = 2;
+            sqe->addr = (uint64_t)pool3;
+            sqe->len = 64;
+            sqe->off = 0;
+            sqe->buf_index = 8;
+            sqe->user_data = 630;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(630, &cqe) == 0 && cqe.res == 0;
+
+            sqe = get_sqe();
+            sqe->opcode = 27; /* RECV */
+            sqe->flags = 32;  /* IOSQE_BUFFER_SELECT */
+            sqe->ioprio = 2;  /* IORING_RECV_MULTISHOT */
+            sqe->fd = sv2[0];
+            sqe->len = 64;
+            sqe->buf_index = 8;
+            sqe->user_data = 631;
+            ok = ok && enter_submit(1, 0, 0) == 1 &&
+                 write(sv2[1], "hello", 5) == 5 &&
+                 wait_ud(631, &cqe) == 0 && cqe.res == 5 &&
+                 (cqe.flags & 3) == 3 && (cqe.flags >> 16) == 0 &&
+                 memcmp(pool3, "hello", 5) == 0;
+
+            sqe = get_sqe();
+            sqe->opcode = 14; /* ASYNC_CANCEL */
+            sqe->fd = -1;
+            sqe->addr = 631;
+            sqe->user_data = 632;
+            struct io_uring_cqe ct;
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(632, &cqe) == 0 && cqe.res == 0 &&
+                 wait_ud(631, &ct) == 0 && ct.res == -125;
+            check("RECV_MULTISHOT", ok);
+            if (sv2[0] >= 0) { close(sv2[0]); close(sv2[1]); }
+        }
+
+        /* MSG_RING to self: source CQE res 0, target CQE off/res. */
+        {
+            sqe = get_sqe();
+            sqe->opcode = 40; /* MSG_RING */
+            sqe->fd = ring_fd;
+            sqe->addr = 0;   /* IORING_MSG_DATA */
+            sqe->len = 777;  /* value -> target res */
+            sqe->off = 999;  /* target user_data */
+            sqe->user_data = 640;
+            struct io_uring_cqe ct;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(640, &cqe) == 0 && cqe.res == 0 &&
+                 wait_ud(999, &ct) == 0 && ct.res == 777;
+            check("MSG_RING", ok);
+        }
+
+        /* URING_CMD unsupported -> -EOPNOTSUPP. */
+        {
+            sqe = get_sqe();
+            sqe->opcode = 46; /* URING_CMD */
+            sqe->fd = pf[0];
+            sqe->user_data = 641;
+            ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(641, &cqe) == 0 && cqe.res == -95;
+            check("URING_CMD_EOPNOTSUPP", ok);
+        }
     }
 
 done:

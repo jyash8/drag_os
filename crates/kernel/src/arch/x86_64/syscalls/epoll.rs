@@ -468,7 +468,7 @@ pub fn note_accept_drained(listener_fd: i32) {
     }
 }
 
-fn check_fd_readiness(_pid: u64, fd: i32) -> u32 {
+pub(crate) fn check_fd_readiness(_pid: u64, fd: i32) -> u32 {
     check_fd_readiness_depth(_pid, fd, 0)
 }
 

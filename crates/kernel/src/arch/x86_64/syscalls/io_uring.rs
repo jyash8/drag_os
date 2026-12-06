@@ -128,6 +128,17 @@ pub const IOSQE_ASYNC: u8 = 1 << 4;
 pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 
 pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+pub const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+
+// sqe->timeout_flags (rw_flags union)
+pub const IORING_TIMEOUT_ABS: u32 = 1 << 0;
+pub const IORING_TIMEOUT_ETIME_SUCCESS: u32 = 1 << 5;
+pub const IORING_TIMEOUT_IMMEDIATE_ARG: u32 = 1 << 7;
+
+// POLL_ADD: multishot bit is in sqe->len; mask is poll32_events (rw_flags).
+pub const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
+// RECV multishot bit lives in sqe->ioprio.
+pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
 
 // Negative errnos posted in CQE res (values from asm-generic/errno.h).
 pub const ECANCELED: i64 = -125;
@@ -321,6 +332,16 @@ pub struct RingContext {
     inner: SpinLock<RingInner>,
 }
 
+/// One provided-buffer group (Linux buffer ring, kernel-side list;
+/// the shared pbuf mmap page is not populated — clients learn buffer
+/// ids from CQE flags, which is all liburing's fast path needs).
+struct PbufRing {
+    bgid: u16,
+    /// (buffer_id, addr, len), consumed FIFO.
+    entries: alloc::collections::VecDeque<(u32, u64, u32)>,
+    next_id: u32,
+}
+
 struct RingInner {
     /// Userspace virtual addresses (0 until mmap'd).
     sq_ring_uaddr: u64,
@@ -342,6 +363,16 @@ struct RingInner {
     /// user_data values with a pending ASYNC_CANCEL (multishot loops
     /// check between iterations).
     multishot_cancel: alloc::collections::BTreeSet<u64>,
+    /// user_data of worker-queued requests still in flight (ASYNC_CANCEL
+    /// targeting + cleanup). Inserted at queue time in enter.
+    active_requests: alloc::collections::BTreeSet<u64>,
+    /// user_data of in-flight TIMEOUT/LINK_TIMEOUT requests
+    /// (TIMEOUT_REMOVE matches against this).
+    timeouts_active: alloc::collections::BTreeSet<u64>,
+    /// user_data of in-flight POLL_ADD requests (POLL_REMOVE target).
+    poll_active: alloc::collections::BTreeSet<u64>,
+    /// Provided-buffer groups for IOSQE_BUFFER_SELECT / multishot reads.
+    buffer_rings: alloc::vec::Vec<PbufRing>,
     /// Number of kernel workers spawned for this ring (lazy, max 2).
     workers_spawned: u32,
     /// Backing frames, kept so they are not freed while the ring lives.
@@ -369,6 +400,10 @@ impl RingContext {
                 cq_tail: 0,
                 work_queue: alloc::collections::VecDeque::new(),
                 multishot_cancel: alloc::collections::BTreeSet::new(),
+                active_requests: alloc::collections::BTreeSet::new(),
+                timeouts_active: alloc::collections::BTreeSet::new(),
+                poll_active: alloc::collections::BTreeSet::new(),
+                buffer_rings: alloc::vec::Vec::new(),
                 workers_spawned: 0,
                 frames,
             }),
@@ -1202,6 +1237,143 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
                 sqe.rw_flags & O_CLOEXEC_F != 0,
             ) as i64
         }
+        // ── Task 6 group. Timeout/poll-add/read-multishot are
+        // intercepted by ring_worker (they park); reaching execute_sqe
+        // for them means a dispatch bug, so fail loudly-ish.
+        IORING_OP_TIMEOUT | IORING_OP_LINK_TIMEOUT | IORING_OP_POLL_ADD
+        | IORING_OP_READ_MULTISHOT => EOPNOTSUPP as i64,
+        IORING_OP_TIMEOUT_REMOVE => {
+            let target = sqe.addr;
+            let mut inner = ctx.inner.lock();
+            if inner.timeouts_active.remove(&target) {
+                inner.multishot_cancel.insert(target);
+                0
+            } else {
+                -2 // ENOENT
+            }
+        }
+        IORING_OP_POLL_REMOVE => {
+            let target = sqe.addr;
+            let mut inner = ctx.inner.lock();
+            if inner.poll_active.remove(&target) {
+                inner.multishot_cancel.insert(target);
+                0
+            } else {
+                -2 // ENOENT
+            }
+        }
+        IORING_OP_PROVIDE_BUFFERS => {
+            // liburing prep: fd=nr buffers, len=each len, off=start id,
+            // buf_index=bgid, addr=base.
+            let bgid = sqe.buf_index;
+            let nr = sqe.fd;
+            let blen = sqe.len;
+            if nr <= 0 || blen == 0 || sqe.addr == 0 {
+                return EINVAL as i64;
+            }
+            let mut inner = ctx.inner.lock();
+            let ring = match inner.buffer_rings.iter_mut().find(|r| r.bgid == bgid) {
+                Some(r) => r,
+                None => {
+                    inner.buffer_rings.push(PbufRing {
+                        bgid,
+                        entries: alloc::collections::VecDeque::new(),
+                        next_id: sqe.off as u32,
+                    });
+                    inner.buffer_rings.last_mut().unwrap()
+                }
+            };
+            for i in 0..nr as u64 {
+                let id = ring.next_id;
+                ring.next_id = ring.next_id.wrapping_add(1);
+                ring.entries.push_back((id, sqe.addr + i * blen as u64, blen));
+            }
+            0
+        }
+        IORING_OP_REMOVE_BUFFERS => {
+            let bgid = sqe.buf_index;
+            let nr = sqe.fd;
+            if nr < 0 {
+                return EINVAL as i64;
+            }
+            let mut inner = ctx.inner.lock();
+            match inner.buffer_rings.iter_mut().find(|r| r.bgid == bgid) {
+                Some(ring) => {
+                    for _ in 0..nr {
+                        if ring.entries.pop_back().is_none() {
+                            break;
+                        }
+                    }
+                    0
+                }
+                None => 0,
+            }
+        }
+        IORING_OP_MSG_RING => {
+            // addr = command (0 = DATA; SEND_FD unsupported in v1).
+            // fd = target ring fd, len = res value, off = target user_data.
+            if sqe.addr != 0 {
+                return EOPNOTSUPP as i64;
+            }
+            let target_ctx = match ring_from_fd(target_fd(ctx, sqe) as usize) {
+                Some(c) => c,
+                None => return EBADF as i64,
+            };
+            // Linux requires same uid; compare peer owner uid to ours.
+            let peer_uid = target_ctx.owner.lock().uid;
+            let my_uid = owner.lock().uid;
+            if peer_uid != my_uid {
+                return (-1i64) as i64; // EPERM
+            }
+            let mut cqe_flags = 0u32;
+            if sqe.rw_flags & 2 != 0 {
+                // IORING_MSG_RING_FLAGS_PASS: file_index -> cqe->flags
+                cqe_flags = sqe.file_index;
+            }
+            post_cqe(&target_ctx, sqe.off, sqe.len as i64, cqe_flags);
+            0
+        }
+        IORING_OP_ASYNC_CANCEL => {
+            // Default mode keys on user_data (sqe->addr). Queued items
+            // are removed and completed -ECANCELED immediately;
+            // in-flight multishot/timeout/poll streams get the cancel
+            // flag and post their own terminal CQE.
+            let target = sqe.addr;
+            let queued_pos = {
+                let inner = ctx.inner.lock();
+                inner
+                    .work_queue
+                    .iter()
+                    .position(|(w, _)| { let u = w.user_data; u == target })
+            };
+            if let Some(pos) = queued_pos {
+                let mut inner = ctx.inner.lock();
+                if inner.work_queue.remove(pos).is_some() {
+                    inner.active_requests.remove(&target);
+                    inner.timeouts_active.remove(&target);
+                    inner.poll_active.remove(&target);
+                    drop(inner);
+                    post_cqe(ctx, target, ECANCELED, 0);
+                    return 0;
+                }
+            }
+            let mut inner = ctx.inner.lock();
+            if inner.active_requests.contains(&target) {
+                inner.multishot_cancel.insert(target);
+                drop(inner);
+                // The target stream's worker may be parked (PipeWait
+                // between multishot-accept attempts, IoWait, ...):
+                // wake broadly so it observes the cancel promptly.
+                crate::tasks::wake_pipe_waiters();
+                crate::tasks::wake_io_waiters(ctx.ring_id());
+                0
+            } else {
+                -2 // ENOENT
+            }
+        }
+        IORING_OP_URING_CMD | IORING_OP_URING_CMD128 | IORING_OP_NOP128 => {
+            EOPNOTSUPP as i64
+        }
         _ => EINVAL as i64,
     }
 }
@@ -1269,7 +1441,18 @@ fn ring_worker(ring_id: u64) -> ! {
                 // connection.
                 let multishot_accept = sqe.opcode == IORING_OP_ACCEPT
                     && ((sqe.ioprio & 1) != 0 || (sqe.rw_flags & 1) != 0);
-                if multishot_accept {
+                let ud_copy = sqe.user_data;
+                if sqe.opcode == IORING_OP_TIMEOUT || sqe.opcode == IORING_OP_LINK_TIMEOUT {
+                    handle_timeout(&ctx, &sqe, owner_cr3);
+                } else if sqe.opcode == IORING_OP_POLL_ADD {
+                    handle_poll(&ctx, &sqe, owner_cr3);
+                } else if sqe.opcode == IORING_OP_READ_MULTISHOT {
+                    handle_multishot_read(&ctx, &sqe, owner_cr3, resolved_file.as_ref());
+                } else if sqe.opcode == IORING_OP_RECV && (sqe.ioprio & IORING_RECV_MULTISHOT) != 0 {
+                    handle_multishot_recv(&ctx, &sqe, owner_cr3);
+                } else if sqe.opcode == IORING_OP_RECV && (sqe.flags & IOSQE_BUFFER_SELECT) != 0 {
+                    handle_buffered_recv(&ctx, &sqe);
+                } else if multishot_accept {
                     let ud = sqe.user_data;
                     let mut attempt = sqe;
                     attempt.rw_flags |= 0o4000; // SOCK_NONBLOCK
@@ -1304,6 +1487,7 @@ fn ring_worker(ring_id: u64) -> ! {
                     let res = execute_sqe(&ctx.owner, &ctx, &sqe, resolved_file.as_ref());
                     post_cqe(&ctx, sqe.user_data, res, 0);
                 }
+                ctx.inner.lock().active_requests.remove(&ud_copy);
                 if let Some(t) = saved_thread {
                     crate::tasks::set_current_thread(Some(t));
                 }
@@ -1325,6 +1509,292 @@ fn ring_worker(ring_id: u64) -> ! {
     // the next dispatch forever — acceptable for the bounded worker
     // lifetime (rings are long-lived; Task 8 counts them).
     crate::tasks::exit_current_thread(0);
+}
+
+fn now_ticks() -> u64 {
+    crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
+}
+
+fn repin_owner(ctx: &RingContext, owner_cr3: PhysAddr) {
+    unsafe {
+        crate::arch::x86_64::cpu::write_cr3(owner_cr3);
+    }
+    crate::tasks::fault_stash_set_process(&ctx.owner);
+}
+
+/// Park the worker for `ms` ticks (Sleep deadline; the tick sweep
+/// wakes it), then re-pin the owner mm. Used by the self-paced
+/// multishot/poll/timeout loops, which re-check their condition
+/// (data, cancellation, expiry) after every wake.
+fn park_sleep(ctx: &RingContext, owner_cr3: PhysAddr, ms: u64) {
+    let deadline = now_ticks().saturating_add(ms);
+    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
+    repin_owner(ctx, owner_cr3);
+}
+
+fn is_cancelled(ctx: &RingContext, ud: u64) -> bool {
+    ctx.inner.lock().multishot_cancel.contains(&ud)
+}
+
+fn clear_cancel(ctx: &RingContext, ud: u64) {
+    ctx.inner.lock().multishot_cancel.remove(&ud);
+}
+
+fn pop_buffer(ctx: &RingContext, bgid: u16) -> Option<(u32, u64, u32)> {
+    let mut inner = ctx.inner.lock();
+    inner
+        .buffer_rings
+        .iter_mut()
+        .find(|r| r.bgid == bgid)
+        .and_then(|r| r.entries.pop_front())
+}
+
+fn push_buffer_front(ctx: &RingContext, bgid: u16, e: (u32, u64, u32)) {
+    let mut inner = ctx.inner.lock();
+    if let Some(r) = inner.buffer_rings.iter_mut().find(|r| r.bgid == bgid) {
+        r.entries.push_front(e);
+    }
+}
+
+/// TIMEOUT / LINK_TIMEOUT (worker-intercepted): sleep in slices until
+/// the deadline, a TIMEOUT_REMOVE/ASYNC_CANCEL, then post. Expiry res
+/// is 0 with IORING_TIMEOUT_ETIME_SUCCESS, else -ETIME (Linux).
+/// LINK_TIMEOUT chain semantics are approximated: it behaves as a
+/// plain timeout on this ring (the linked predecessor has usually
+/// already completed by execution time in this dispatch design).
+fn handle_timeout(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
+    let ud = sqe.user_data;
+    let flags = sqe.rw_flags;
+    let abs = flags & IORING_TIMEOUT_ABS != 0;
+    let bad = |ctx: &RingContext, ud: u64, e: i64| {
+        post_cqe(ctx, ud, e, 0);
+        ctx.inner.lock().timeouts_active.remove(&ud);
+    };
+    let deadline: u64 = if flags & IORING_TIMEOUT_IMMEDIATE_ARG != 0 {
+        let ms = sqe.addr / 1_000_000;
+        if abs { ms } else { now_ticks().saturating_add(ms) }
+    } else {
+        if sqe.addr == 0 || !validate_user_read_range(sqe.addr, 16) {
+            bad(ctx, ud, EFAULT as i64);
+            return;
+        }
+        let sec = unsafe { core::ptr::read_unaligned(sqe.addr as *const i64) };
+        let nsec = unsafe { core::ptr::read_unaligned((sqe.addr + 8) as *const i64) };
+        if sec < 0 || nsec < 0 {
+            bad(ctx, ud, EINVAL as i64);
+            return;
+        }
+        let ms = (sec as u64).saturating_mul(1000) + (nsec as u64) / 1_000_000;
+        if abs { ms } else { now_ticks().saturating_add(ms) }
+    };
+    loop {
+        if is_cancelled(ctx, ud) {
+            clear_cancel(ctx, ud);
+            ctx.inner.lock().timeouts_active.remove(&ud);
+            return;
+        }
+        let now = now_ticks();
+        if now >= deadline {
+            let res = if flags & IORING_TIMEOUT_ETIME_SUCCESS != 0 { 0 } else { ETIME_NEG };
+            post_cqe(ctx, ud, res, 0);
+            ctx.inner.lock().timeouts_active.remove(&ud);
+            return;
+        }
+        let slice = (deadline - now).min(5);
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+            deadline: now.saturating_add(slice),
+        });
+        repin_owner(ctx, owner_cr3);
+    }
+}
+
+/// POLL_ADD (worker-intercepted): readiness sampled via the epoll
+/// probe in 2ms slices until the mask hits, cancelled, or (multishot,
+/// sqe->len bit0) the fd goes unready again. CQE res = revents.
+fn handle_poll(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
+    let ud = sqe.user_data;
+    let mask = sqe.rw_flags;
+    let multi = sqe.len & IORING_POLL_ADD_MULTI != 0;
+    let fd = target_fd(ctx, sqe);
+    if fd < 0 {
+        post_cqe(ctx, ud, EBADF as i64, 0);
+        ctx.inner.lock().poll_active.remove(&ud);
+        return;
+    }
+    'outer: loop {
+        if is_cancelled(ctx, ud) {
+            clear_cancel(ctx, ud);
+            post_cqe(ctx, ud, ECANCELED, 0);
+            break;
+        }
+        let rev = super::epoll::check_fd_readiness(0, fd);
+        if rev & mask != 0 {
+            post_cqe(ctx, ud, rev as i64, if multi { IORING_CQE_F_MORE } else { 0 });
+            if !multi {
+                break;
+            }
+            // Multishot is edge-ish here: re-arm only once unready.
+            loop {
+                if is_cancelled(ctx, ud) {
+                    continue 'outer;
+                }
+                if super::epoll::check_fd_readiness(0, fd) & mask == 0 {
+                    break;
+                }
+                park_sleep(ctx, owner_cr3, 2);
+            }
+            continue;
+        }
+        park_sleep(ctx, owner_cr3, 2);
+    }
+    ctx.inner.lock().poll_active.remove(&ud);
+}
+
+/// READ_MULTISHOT (worker-intercepted): repeated reads into provided
+/// buffers (buf_index = bgid), F_MORE|F_BUFFER per chunk, terminal
+/// CQE on cancel (-ECANCELED), error, EOF (res 0), or buffer
+/// exhaustion (-ENOBUFS).
+fn handle_multishot_read(
+    ctx: &RingContext,
+    sqe: &IoUringSqe,
+    _owner_cr3: PhysAddr,
+    resolved: Option<&Arc<SpinLock<OpenFile>>>,
+) {
+    let ud = sqe.user_data;
+    let bgid = sqe.buf_index;
+    let file = match resolved.cloned().or_else(|| resolve_open_file(&ctx.owner, ctx, sqe)) {
+        Some(f) => f,
+        None => {
+            post_cqe(ctx, ud, EBADF as i64, 0);
+            return;
+        }
+    };
+    loop {
+        if is_cancelled(ctx, ud) {
+            clear_cancel(ctx, ud);
+            post_cqe(ctx, ud, ECANCELED, 0);
+            break;
+        }
+        let (bid, baddr, blen) = match pop_buffer(ctx, bgid) {
+            Some(b) => b,
+            None => {
+                post_cqe(ctx, ud, ENOBUFS_NEG, 0);
+                break;
+            }
+        };
+        let n = sqe.len.min(blen);
+        match do_read_at(&file, baddr, n, sqe.off) {
+            Ok(0) => {
+                post_cqe(ctx, ud, 0, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
+                break;
+            }
+            Ok(v) => {
+                post_cqe(
+                    ctx,
+                    ud,
+                    v as i64,
+                    IORING_CQE_F_MORE | IORING_CQE_F_BUFFER | ((bid as u32) << 16),
+                );
+            }
+            Err(e) => {
+                push_buffer_front(ctx, bgid, (bid, baddr, blen));
+                post_cqe(ctx, ud, e as i64, 0);
+                break;
+            }
+        }
+    }
+}
+
+/// RECV with IORING_RECV_MULTISHOT (ioprio bit1): repeated
+/// non-blocking recvs into provided buffers (same completion/terminal
+/// rules as READ_MULTISHOT). EAGAIN parks briefly and retries, which
+/// is also what makes cancellation prompt.
+fn handle_multishot_recv(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
+    const MSG_DONTWAIT_F: u64 = 0x40;
+    let ud = sqe.user_data;
+    let bgid = sqe.buf_index;
+    let eff = target_fd(ctx, sqe);
+    if eff < 0 {
+        post_cqe(ctx, ud, EBADF as i64, 0);
+        return;
+    }
+    loop {
+        if is_cancelled(ctx, ud) {
+            clear_cancel(ctx, ud);
+            post_cqe(ctx, ud, ECANCELED, 0);
+            break;
+        }
+        let (bid, baddr, blen) = match pop_buffer(ctx, bgid) {
+            Some(b) => b,
+            None => {
+                post_cqe(ctx, ud, ENOBUFS_NEG, 0);
+                break;
+            }
+        };
+        let n = (sqe.len as u64).min(blen as u64);
+        let res = super::net::sys_recvfrom(
+            eff as u64,
+            baddr,
+            n,
+            (sqe.rw_flags as u64) | MSG_DONTWAIT_F,
+            0,
+            0,
+        ) as i64;
+        if res == EAGAIN_NEG {
+            push_buffer_front(ctx, bgid, (bid, baddr, blen));
+            park_sleep(ctx, owner_cr3, 2);
+            continue;
+        }
+        if res < 0 {
+            push_buffer_front(ctx, bgid, (bid, baddr, blen));
+            post_cqe(ctx, ud, res, 0);
+            break;
+        }
+        if res == 0 {
+            post_cqe(ctx, ud, 0, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
+            break;
+        }
+        post_cqe(
+            ctx,
+            ud,
+            res,
+            IORING_CQE_F_MORE | IORING_CQE_F_BUFFER | ((bid as u32) << 16),
+        );
+    }
+}
+
+/// RECV with IOSQE_BUFFER_SELECT (single-shot): one recv into the
+/// next provided buffer of group buf_index.
+fn handle_buffered_recv(ctx: &RingContext, sqe: &IoUringSqe) {
+    let ud = sqe.user_data;
+    let bgid = sqe.buf_index;
+    let eff = target_fd(ctx, sqe);
+    if eff < 0 {
+        post_cqe(ctx, ud, EBADF as i64, 0);
+        return;
+    }
+    match pop_buffer(ctx, bgid) {
+        None => {
+            post_cqe(ctx, ud, ENOBUFS_NEG, 0);
+        }
+        Some((bid, baddr, blen)) => {
+            let n = (sqe.len as u64).min(blen as u64);
+            let res = super::net::sys_recvfrom(
+                eff as u64,
+                baddr,
+                n,
+                sqe.rw_flags as u64,
+                0,
+                0,
+            ) as i64;
+            if res < 0 {
+                push_buffer_front(ctx, bgid, (bid, baddr, blen));
+                post_cqe(ctx, ud, res, 0);
+            } else {
+                post_cqe(ctx, ud, res, IORING_CQE_F_BUFFER | ((bid as u32) << 16));
+            }
+        }
+    }
 }
 
 /// Find a live ring by its stable id (SQ ring phys base).
@@ -1430,7 +1900,10 @@ pub(super) fn sys_io_uring_enter(
         let sq_tail = unsafe {
             core::ptr::read_volatile((sq_ring_uaddr + SQ_TAIL) as *const u32)
         };
-        let available = (sq_tail.wrapping_sub(sq_head)) & sq_mask;
+        // sq_head is an unmasked monotonic count (masked on publish
+        // broke clients after the first ring wrap: their tail-head
+        // grew without bound and get_sqe returned NULL).
+        let available = sq_tail.wrapping_sub(sq_head).min(ctx.sq_entries);
         let want = to_submit.min(available);
         if want > 0 {
             let sqe_array_size = (want as usize) * SQE_SIZE;
@@ -1498,6 +1971,17 @@ pub(super) fn sys_io_uring_enter(
                         // Resolve NOW (submission pins the file; the fd
                         // may be closed before a worker runs).
                         let f = resolve_open_file(&ctx.owner, &ctx, w);
+                        let wud = w.user_data;
+                        inner.active_requests.insert(wud);
+                        match w.opcode {
+                            IORING_OP_TIMEOUT | IORING_OP_LINK_TIMEOUT => {
+                                inner.timeouts_active.insert(wud);
+                            }
+                            IORING_OP_POLL_ADD => {
+                                inner.poll_active.insert(wud);
+                            }
+                            _ => {}
+                        }
                         inner.work_queue.push_back((*w, f));
                     }
                 }
@@ -1508,12 +1992,12 @@ pub(super) fn sys_io_uring_enter(
             // (inline executed + worker-queued).
             {
                 let mut inner = ctx.inner.lock();
-                inner.sq_head = sq_head.wrapping_add(want) & sq_mask;
+                inner.sq_head = sq_head.wrapping_add(want);
             }
             unsafe {
                 core::ptr::write_volatile(
                     (sq_ring_uaddr + SQ_HEAD) as *mut u32,
-                    sq_head.wrapping_add(want) & sq_mask,
+                    sq_head.wrapping_add(want),
                 );
             }
             submitted_total += want as u64;
@@ -1562,7 +2046,6 @@ pub(super) fn sys_io_uring_enter(
 /// `addr`. No process lock is held (fd resolution happened in
 /// `resolve_open_file`).
 fn do_read(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<usize, u64> {
-    let mut open = open_arc.lock();
     if addr == 0 || len == 0 {
         return Ok(0);
     }
@@ -1570,7 +2053,16 @@ fn do_read(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<us
         return Err(EFAULT);
     }
     let mut buf = vec![0u8; len as usize];
-    let n = open.read(&mut buf, 0)?;
+    // Regular files go through the cursor read under the guard;
+    // everything else (pipes, sockets, ptys) must go through
+    // read_file — OpenFile::read stubs those vnodes to Ok(0).
+    let is_fs = matches!(open_arc.lock().vnode, crate::fs::vfs::VNode::FsNode { .. });
+    let n = if is_fs {
+        let mut open = open_arc.lock();
+        open.read(&mut buf, 0)?
+    } else {
+        OpenFile::read_file(open_arc, &mut buf)?
+    };
     if n > 0 {
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), addr as *mut u8, n);
@@ -1602,7 +2094,6 @@ fn do_read_at(
     len: u32,
     offset: u64,
 ) -> Result<usize, u64> {
-    let mut open = open_arc.lock();
     if addr == 0 || len == 0 {
         return Ok(0);
     }
@@ -1610,21 +2101,20 @@ fn do_read_at(
         return Err(EFAULT);
     }
     let mut buf = vec![0u8; len as usize];
-    let n = match &open.vnode {
-        crate::fs::vfs::VNode::FsNode { node, .. } => {
-            match node.read_at(offset as usize, &mut buf) {
-                Ok(n) => n,
-                Err(e) => return Err(e),
-            }
+    // Clone the file node (if any) under a brief guard, then read
+    // without holding the OpenFile lock: read_at for regular files,
+    // read_file (real pipe/socket semantics) for everything else.
+    // (Holding the guard across read_file would re-lock it.)
+    let fs_node = {
+        let open = open_arc.lock();
+        match &open.vnode {
+            crate::fs::vfs::VNode::FsNode { node, .. } => Some(node.clone()),
+            _ => None,
         }
-        _ => {
-            // Fall back to a cursor read for vnodes without read_at
-            // (same held guard — never re-lock the same OpenFile).
-            match open.read(&mut buf, 0) {
-                Ok(n) => n,
-                Err(e) => return Err(e),
-            }
-        }
+    };
+    let n = match fs_node {
+        Some(node) => node.read_at(offset as usize, &mut buf)?,
+        None => OpenFile::read_file(open_arc, &mut buf)?,
     };
     if n > 0 {
         unsafe {
