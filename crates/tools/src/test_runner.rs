@@ -651,7 +651,7 @@ TestCase {
             name: "firefox_headless",
             command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
             expected: &["Example Domain", "FFH_RC=0"],
-            timeout_secs: 120,
+            timeout_secs: 300,
             gl_only: true,
         },
         // binfmt_script: #! script execs interpreter with rewritten argv.

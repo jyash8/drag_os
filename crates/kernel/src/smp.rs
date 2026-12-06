@@ -1241,12 +1241,17 @@ fn run_thread_on_core(my_id: usize, t: Thread) -> bool {
         with_cpu_state(|st| st.kernel_stack = t.syscall_stack_top);
     }
     // Stash for fault-path demand paging (see fault_process).
+    // NOTE: intentionally NOT cleared on the Ok path (unlike the
+    // STOPPED path below): the caller iretqs to user mode right after
+    // this returns, and a first-instruction demand fault must still
+    // resolve the process. Clearing here made fault_process() fall
+    // back to CPUS try_lock — still held by this dispatch frame — and
+    // return None, turning the fault UNRESOLVABLE (Firefox clone3
+    // child threads died exactly this way). The timer-tick dispatch
+    // paths already leave the stash set after a successful resume.
     crate::tasks::fault_stash_set(&t);
     let sp = match crate::tasks::resume_with_signals(&mut t) {
-        Ok(sp) => {
-            crate::tasks::fault_stash_clear();
-            sp
-        }
+        Ok(sp) => sp,
         // Stopped before it ever ran again (a stop signal was already pending
         // when the idle loop handed it out). Put it back — it keeps its saved
         // frame and `pick_next` will skip it while stopped — and let the idle

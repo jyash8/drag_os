@@ -461,7 +461,7 @@ pub(crate) fn sys_statfs(path_ptr: u64, buf_ptr: *mut Statfs) -> u64 {
     };
     let magic = if path.starts_with("/sys") || path.starts_with("sys") {
         SYSFS_MAGIC
-    } else if path.starts_with("/tmp") || path.starts_with("tmp") || path.starts_with("/run") || path.starts_with("run") {
+    } else if path.starts_with("/tmp") || path.starts_with("tmp") || path.starts_with("/run") || path.starts_with("run") || path.starts_with("/memfd:") {
         TMPFS_MAGIC
     } else {
         EXT4_SUPER_MAGIC
@@ -503,7 +503,7 @@ pub(crate) fn sys_fstatfs(fd: usize, buf_ptr: *mut Statfs) -> u64 {
         let open_file = arc_vnode.lock();
         if open_file.path.starts_with("/sys") || open_file.path.starts_with("sys") {
             SYSFS_MAGIC
-        } else if open_file.path.starts_with("/tmp") || open_file.path.starts_with("tmp") || open_file.path.starts_with("/run") || open_file.path.starts_with("run") {
+        } else if open_file.path.starts_with("/tmp") || open_file.path.starts_with("tmp") || open_file.path.starts_with("/run") || open_file.path.starts_with("run") || open_file.path.starts_with("/memfd:") {
             TMPFS_MAGIC
         } else {
             EXT4_SUPER_MAGIC

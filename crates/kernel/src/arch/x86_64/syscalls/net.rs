@@ -2839,9 +2839,27 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
     const SOL_SOCKET_U64: u64 = 1;
     const SO_TYPE: u64 = 3;
     const SO_ERROR: u64 = 4;
+    const SO_SNDBUF: u64 = 7;
+    const SO_RCVBUF: u64 = 8;
     const SO_PEERCRED: u64 = 17;
 
     if level == SOL_SOCKET_U64 {
+        if optname == SO_SNDBUF || optname == SO_RCVBUF {
+            // Linux reports the doubled kernel accounting value; the
+            // default is 212992. Chromium's IPC layer CHECKs
+            // buf_len > 0 on SO_SNDBUF at channel setup — the generic
+            // zero fallback below abort()ed Firefox there.
+            if current_len >= 4 {
+                if !crate::memory::space::validate_user_write_range(optval, 4) {
+                    return super::EFAULT;
+                }
+                unsafe {
+                    *(optval as *mut i32) = 212992;
+                    *(optlen as *mut u32) = 4;
+                }
+            }
+            return 0;
+        }
         if optname == SO_PEERCRED {
             if current_len < core::mem::size_of::<UCred>() {
                 return super::EINVAL;
