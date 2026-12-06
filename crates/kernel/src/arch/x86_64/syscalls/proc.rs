@@ -396,7 +396,7 @@ pub(super) fn sys_clone(
 
         let mut ns = parent.process.lock().namespaces.clone();
         if (ns_flags & CLONE_NEWUSER) != 0 {
-            ns.userns = crate::fs::ns::UserNamespace::new_child(owner_kuid);
+            ns.userns = crate::fs::ns::UserNamespace::new_child(owner_kuid, Some(Arc::clone(&ns.userns)));
         }
         if (ns_flags & CLONE_NEWNS) != 0 {
             ns.mntns = crate::fs::ns::MountNamespace::clone_from(
