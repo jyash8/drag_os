@@ -274,10 +274,16 @@ tick off only when implemented and verified.
   `CgroupNamespace` placeholder (`fs/ns.rs:411`): mountable
   cgroup2 fs, mkdir/rmdir, `cgroup.procs`, pids/memory/cpu
   controllers (minimum: enforcement + reads).
-- [ ] **5. Bubblewrap acceptance** — stage `bwrap` + `libcap.so.2`,
-  run an unprivileged sandbox end-to-end (`--unshare-all`, pivot_root,
-  /proc in new pidns, seccomp trap), fix gaps found (see the audit
-  table in the sub-project 1 spec).
+- [x] **5. Bubblewrap acceptance** — DONE 2026-12-06 (4e717bb):
+  `bwrap_stage` + `bwrap_accept` PASS — real host bwrap 0.13.1 runs an
+  unprivileged (uid 1000) `--unshare-all --die-with-parent` sandbox
+  end-to-end (userns maps incl. nested recursive mapping, tmpfs
+  rootfs, pivot_root + old-root detach, /proc + /sys binds, payload
+  `uid=1000 PID=2 BWRAP_ACCEPT_OK`, matching host ground truth).
+  Regressions: `bwrap_test`, `pid1_reap_probe`, `seccomp_probe`,
+  `job_control`, `vdso_probe` PASS. Gap-fix list is in the commit
+  body (procfs idmaps, rtnetlink dumps, openat2, fchdir,
+  mount canonicalization/pivot semantics, dentry invalidation).
 - [ ] **6. Verus remediation** — audit 2026-12-05 (`/tmp/opencode/verus_audit.md`):
   all 9 modules verify (105 proofs, 0 errors, no axioms) but are unlinked
   hand-copies (C1: nothing pins proofs to kernel constants); C2 mounts
@@ -296,24 +302,23 @@ tick off only when implemented and verified.
   to match intended semantics. (b) `sys_shmat` never increments
   `nattch` (`ipc/sysv.rs:196-245`; only creation + `fetch_sub` in
   `dec_nattch`): attach accounting broken, `shmdt` at nattch 0 wraps.
-- [ ] **Epiphany-boot wedge follow-up (gates bubblewrap acceptance)** —
-  ROOT-CAUSE FIX LANDED 2026-12-05 (per-process mm-lock,
+- [x] **Epiphany-boot wedge follow-up (gates bubblewrap acceptance)** —
+  DONE 2026-12-06. Root-cause fix `e1a18f0` (per-process mm-lock,
   `tasks/mm_lock.rs`): fault paths take mm read, fork/exec-teardown/
   munmap/mprotect take mm write, closing the fork-vs-COW-fault torn-PTE
   race (and COW-count desync) that corrupted heap structures under
   Epiphany startup load (mode-A BTreeMap panic in inotify watches;
   slab poison + frame guards never fired because the writer was
-  page-table-level, not allocator-level). Verified: 5 boots with
-  TEMP-DIAG underflow panics armed — zero panics, zero underflows,
-  Epiphany reached (known VK swapchain leak remains a separate item);
-  diagnostics then reverted to clamp+log. Bubblewrap acceptance
-  (item 5) unblocked pending a final boot-smoke matrix.
-- [ ] **Ptrace permission audit** — attach permission check LANDED
-  2026-12-05 (5bb9e01: ancestor-or-suid/sgid-match in PTRACE_ATTACH/SEIZE).
-  Remaining: `PTRACE_KILL` / detach-injected SIGKILL still reach init via
-  the pid=0 fail-open in the PID-1 delivery guard (`tasks.rs`
-  `queued_init_killstop_permitted`) — fix by explicit kernel-sender
-  encoding instead of pid=0 exemption. Pre-existing, found in Task 5 review.
+  page-table-level, not allocator-level). Boot-smoke matrix complete
+  (vv1–vv3 + final boots: Epiphany reached, zero panics/underflows);
+  bubblewrap acceptance (item 5) green. The VK swapchain leak is a
+  separate item (see Epiphany debug entry below).
+- [x] **Ptrace permission audit** — DONE 2026-12-06 (6c49a08). Attach
+  permission check landed 2026-12-05 (5bb9e01); the `pid=0` fail-open
+  remainder is fixed: ptrace injection sites (PTRACE_KILL, CONT/DETACH,
+  ptrace_stop) record the tracer pid, genuine kernel sends use the new
+  `SI_KERNEL` code, and `queued_init_killstop_permitted` fails closed
+  for pid-0 user sends.
 - [x] **SA_NOCLDWAIT guest coverage** — DONE 2026-12-05 (5bb9e01, probe case 3b). Auto-reap NoCldWait arm and
   adoption-time (site b) auto-reap arms are code-reviewed only; add a
   handler+SA_NOCLDWAIT probe case (handler runs, wait4→ECHILD,
