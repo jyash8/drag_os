@@ -54,6 +54,13 @@ impl BootInfoFrameAllocator {
         (self.alloc_count, self.dealloc_count)
     }
 
+    /// Number of runs currently on the free list. Saturation at
+    /// `MAX_FREE_RUNS` (after which `push_free` drops frees) is the H4
+    /// exhaustion signal in docs/epiphany-swapchain-investigation.md §4.
+    pub fn free_count(&self) -> usize {
+        self.free_count
+    }
+
     pub fn free_frames(&self) -> u64 {
         self.free
             .iter()

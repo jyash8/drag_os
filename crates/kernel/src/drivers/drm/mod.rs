@@ -171,6 +171,20 @@ pub static LAST_FLIP_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 pub static DIAG_SUBMITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static DIAG_SUBMIT_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+// ── Epiphany swapchain investigation counters ────────────────────────────────
+//
+// Minimal §4 set (docs/epiphany-swapchain-investigation.md): GEM_CLOSE
+// traffic and its FB-deferred strand (H1), plus resources process-exit
+// cleanup deliberately skipped rather than freed under a live reference.
+// There is no suitable existing periodic stats dump site nearby to print
+// these from yet, so they are counters only.
+#[allow(non_upper_case_globals)]
+pub static gem_close_total: AtomicU64 = AtomicU64::new(0);
+#[allow(non_upper_case_globals)]
+pub static gem_close_deferred: AtomicU64 = AtomicU64::new(0);
+#[allow(non_upper_case_globals)]
+pub static cleanup_skipped: AtomicU64 = AtomicU64::new(0);
+
 /// Record one execbuffer submission. Called from the virtgpu exec path.
 pub fn diag_note_submit(bytes: u64) {
     DIAG_SUBMITS.fetch_add(1, Ordering::Relaxed);
@@ -3976,6 +3990,18 @@ fn handle_gem_close(argp: u64) -> u64 {
         return EFAULT;
     }
     let handle = unsafe { *(argp as *const u32) };
+    gem_close_total.fetch_add(1, Ordering::Relaxed);
+    // FIXME (docs/epiphany-swapchain-investigation.md H1; fix order #1/#7,
+    // deliberately NOT done in this pass): the dumb mirror is removed
+    // unconditionally below, BEFORE the FB/refcount checks. A close then
+    // deferred by a still-referenced FB returns 0 with the manager entry,
+    // host rid and guest pages stranded -- nothing retries it on RMFB or
+    // munmap-to-zero, and process-exit cleanup below only reclaims the
+    // manager entry once its owner exits and no FB still references it.
+    // Restructure to peek (not remove) first and only remove when
+    // actually freeing, ideally one unified `release_handle` shared
+    // with MODE_DESTROY_DUMB.
+    //
     // A 3D or blob resource is registered in BOTH tables, and both records carry
     // the SAME host resource id: the pool entry exists so mmap and ADDFB can
     // find the pages, and the manager entry exists so submits can find the
@@ -4020,6 +4046,7 @@ fn handle_gem_close(argp: u64) -> u64 {
         }).unwrap_or(false)
     };
     if still_referenced {
+        gem_close_deferred.fetch_add(1, Ordering::Relaxed);
         crate::dprintln!("[DRM] gem_close handle={} deferred (still referenced by FB/dma-buf/mmap)", handle);
         return 0;
     }
@@ -4660,30 +4687,186 @@ pub fn periodic_flush() {
 pub fn cleanup_process_resources(pid: u64) {
     if pid == 0 { return; }
     let pid32 = pid as u32;
-    let mut to_remove: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-    {
+    // Handles an FB still references -- the predicate `handle_gem_close`
+    // uses. Freeing a resource under a live FB would pull its host texture
+    // and guest pages from under the compositor/scanout, so such resources
+    // are skipped (counted via `cleanup_skipped`), not freed: a leak is
+    // recoverable, a use-after-free is not.
+    let fb_handles: alloc::vec::Vec<u32> = {
         let drm = crate::drivers::drm::GLOBAL_DRM.lock();
-        if let Some(dev) = drm.as_ref() {
-            for (handle, db) in dev.dumb_buffers.iter() {
-                if db.owner_pid == pid32 {
-                    to_remove.push(*handle);
-                }
-            }
+        match drm.as_ref() {
+            Some(dev) => dev.framebuffers.values().map(|fb| fb.handle).collect(),
+            None => alloc::vec::Vec::new(),
         }
-    }
-    // Release each resource on the host exactly once, then drop the bookkeeping.
-    for handle in to_remove {
-        let rid = {
+    };
+
+    // Snapshot everything this pid owns in the two tables. Manager entries
+    // are copied (`VirtgpuResource3d` is Copy) so no lock is held while
+    // resources are released below; HOST3D blobs appear ONLY in the
+    // manager snapshot, as they have no dumb mirror (investigation H2).
+    // `mgr_handles` is every manager handle, so the dumb-only loop below
+    // never frees pages/a rid the manager still tracks.
+    let owned_dumb: alloc::vec::Vec<DumbBuffer> = {
+        let drm = crate::drivers::drm::GLOBAL_DRM.lock();
+        match drm.as_ref() {
+            Some(dev) => dev
+                .dumb_buffers
+                .values()
+                .filter(|db| db.owner_pid == pid32)
+                .copied()
+                .collect(),
+            None => alloc::vec::Vec::new(),
+        }
+    };
+    let (owned_mgr, mgr_handles): (
+        alloc::vec::Vec<crate::drivers::drm::virtgpu::VirtgpuResource3d>,
+        alloc::vec::Vec<u32>,
+    ) = {
+        let mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        let owned = mgr
+            .resources
+            .values()
+            .filter(|r| r.owner_pid == pid)
+            .copied()
+            .collect();
+        let all = mgr.resources.keys().copied().collect();
+        (owned, all)
+    };
+
+    // Manager-visible resources (3D resources and blobs, mirrored or
+    // HOST3D-only): remove the manager entry, drop the dumb mirror
+    // without a second unref/page-free (both records carry the same host
+    // rid), unref the host rid exactly once and return guest pages --
+    // the sequence `handle_gem_close` uses, minus its cross-table
+    // hazards. Skipped entirely while an FB, an extra PRIME reference
+    // (`refcount != 1`) or a live mmap (`map_count > 0`) still points at
+    // the pages.
+    for snap in owned_mgr.iter() {
+        let handle = snap.bo_handle;
+        let map_count = owned_dumb
+            .iter()
+            .find(|db| db.id == handle)
+            .map(|db| db.map_count)
+            .unwrap_or(0);
+        if fb_handles.contains(&handle) || snap.refcount != 1 || map_count > 0 {
+            cleanup_skipped.fetch_add(1, Ordering::Relaxed);
+            crate::dprintln!(
+                "[DRM] cleanup pid={} handle={} SKIP manager reclaim (fb_ref={} refcount={} map_count={})",
+                pid, handle, fb_handles.contains(&handle), snap.refcount, map_count
+            );
+            continue;
+        }
+        let removed = {
+            let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+            mgr.resources.remove(&handle)
+        };
+        let res = match removed {
+            Some(r) => r,
+            None => continue,
+        };
+        {
             let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
             if let Some(dev) = drm.as_mut() {
-                dev.dumb_buffers.remove(&handle).and_then(|db| db.virtio_rid)
-            } else { None }
+                dev.dumb_buffers.remove(&handle);
+            }
+        }
+        crate::drivers::drm::virtgpu::note_rid_unref(
+            res.res_id,
+            crate::drivers::drm::virtgpu::RID_KIND_3D,
+            "process-cleanup",
+        );
+        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+            g.unref_resource(res.res_id);
+        }
+        if !res.is_host_blob && res.pages > 0 {
+            unsafe {
+                crate::memory::FRAME_ALLOCATOR
+                    .lock()
+                    .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
+            }
+        }
+        crate::dprintln!(
+            "[DRM] cleanup pid={} released 3d/blob handle={} rid={} pages={} host_blob={}",
+            pid, handle, res.res_id, res.pages, res.is_host_blob
+        );
+    }
+
+    // Dumb-only resources (pure 2D/GOP buffers with no manager entry):
+    // the guards `handle_destroy_dumb` applies -- no FB reference and
+    // `map_count == 0` -- then one host unref and the page release the
+    // previous cleanup loop omitted (it unref'd the rid but leaked the
+    // frames) for buffers the manager never tracked.
+    for snap in owned_dumb.iter() {
+        if mgr_handles.contains(&snap.id) {
+            continue;
+        }
+        if fb_handles.contains(&snap.id) || snap.map_count > 0 {
+            cleanup_skipped.fetch_add(1, Ordering::Relaxed);
+            crate::dprintln!(
+                "[DRM] cleanup pid={} handle={} SKIP dumb reclaim (fb_ref={} map_count={})",
+                pid, snap.id, fb_handles.contains(&snap.id), snap.map_count
+            );
+            continue;
+        }
+        let removed = {
+            let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
+            drm.as_mut()
+                .and_then(|dev| dev.dumb_buffers.remove(&snap.id))
         };
-        if let Some(rid) = rid {
+        let db = match removed {
+            Some(db) => db,
+            None => continue,
+        };
+        if let Some(rid) = db.virtio_rid {
+            crate::drivers::drm::virtgpu::note_rid_unref(
+                rid,
+                crate::drivers::drm::virtgpu::RID_KIND_2D,
+                "process-cleanup",
+            );
             if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
                 g.unref_resource(rid);
             }
         }
+        if db.pages > 0 {
+            unsafe {
+                crate::memory::FRAME_ALLOCATOR
+                    .lock()
+                    .dealloc_pages(shared::memory::address::PhysAddr(db.phys.0), db.pages);
+            }
+        }
+        crate::dprintln!(
+            "[DRM] cleanup pid={} released dumb handle={} rid={:?} pages={}",
+            pid, db.id, db.virtio_rid, db.pages
+        );
+    }
+
+    // Contexts this pid owned: drop the guest bookkeeping so routing
+    // stops selecting a dead process's contexts. The host `ctx_destroy`
+    // (virtio/gpu.rs; investigation fix #4) is deliberately NOT called
+    // yet: its detach semantics against QEMU's virglrenderer are
+    // unverified, and legacy fallback routing can submit other
+    // processes on this pid's context, so host-destroying it could
+    // yank a live client's context. Removing the guest entry is the
+    // safe half; host teardown waits for that verification.
+    let n_ctx = {
+        let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        let owned_ctx: alloc::vec::Vec<u32> = mgr
+            .contexts
+            .iter()
+            .filter(|(_, c)| c.owner_pid == pid)
+            .map(|(id, _)| *id)
+            .collect();
+        let n = owned_ctx.len();
+        for ctx_id in &owned_ctx {
+            mgr.contexts.remove(ctx_id);
+        }
+        n
+    };
+    if n_ctx > 0 {
+        crate::dprintln!(
+            "[DRM] cleanup pid={} removed {} context(s) from manager (host ctx_destroy deferred)",
+            pid, n_ctx
+        );
     }
 
     // Release GEM_CREATE objects owned by this process. These are guest-backed

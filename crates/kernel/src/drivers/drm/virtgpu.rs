@@ -150,6 +150,12 @@ pub struct VirtgpuResource3d {
     pub blob_mem: u32,
     /// Hostmem-window offset after MAP_BLOB; u64::MAX = not yet mapped.
     pub hostmem_offset: u64,
+    /// Process that created this resource (`calling_pid()` at create time).
+    /// Process-exit cleanup (`cleanup_process_resources`) reclaims manager
+    /// entries by owner -- including HOST3D blobs, which have no dumb-buffer
+    /// mirror carrying an owner -- so a crashed client's resources do not
+    /// leak per restart (docs/epiphany-swapchain-investigation.md H2).
+    pub owner_pid: u64,
 }
 
 /// Global state manager for VirtIO-GPU 3D resources and contexts.
@@ -185,6 +191,18 @@ impl VirtgpuManager {
 }
 
 pub static VIRTGPU_MANAGER: SpinLock<VirtgpuManager> = SpinLock::new(VirtgpuManager::new());
+
+// ── Epiphany swapchain investigation counters ────────────────────────────────
+//
+// Minimal §4 set (docs/epiphany-swapchain-investigation.md): ENOMEM exits
+// from the two create paths. There is no suitable existing periodic stats
+// dump site nearby to print these from yet, so they are counters only.
+#[allow(non_upper_case_globals)]
+pub static res_create_enomem: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[allow(non_upper_case_globals)]
+pub static blob_create_enomem: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 // ── Host Resource-ID Ledger ──────────────────────────────────────────────────
 //
@@ -481,7 +499,10 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
     let pages = (size as usize).div_ceil(PAGE_SIZE as usize);
     let phys = match FRAME_ALLOCATOR.lock().alloc_pages(pages, PAGE_SIZE) {
         Ok(p) => p,
-        Err(_) => return ENOMEM,
+        Err(_) => {
+            res_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return ENOMEM;
+        }
     };
 
     // Zero allocated physical pages in HHDM
@@ -494,7 +515,10 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
         let mut drm = GLOBAL_DRM.lock();
         let dev = match drm.as_mut() {
             Some(d) => d,
-            None => return ENOMEM,
+            None => {
+                res_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return ENOMEM;
+            }
         };
         let handle = dev.alloc_id();
 
@@ -623,11 +647,15 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
                 .lock()
                 .dealloc_pages(shared::memory::address::PhysAddr(phys.0), pages);
         }
+        res_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return ENOMEM;
     }
 
     // Register 3D resource in VirtgpuManager
     {
+        // Read the owner before the manager lock: `calling_pid()` takes
+        // process.lock(), which is innermost (AGENTS.md §1).
+        let owner_pid = calling_pid();
         note_rid_created(res_id, RID_KIND_3D);
         let mut mgr = VIRTGPU_MANAGER.lock();
         mgr.resources.insert(bo_handle, VirtgpuResource3d {
@@ -653,6 +681,7 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
             is_host_blob: false,
             blob_mem: 0,
             hostmem_offset: u64::MAX,
+            owner_pid,
         });
     }
 
@@ -2243,7 +2272,10 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
         let pages = (size as usize).div_ceil(PAGE_SIZE as usize);
         let phys = match FRAME_ALLOCATOR.lock().alloc_pages(pages, PAGE_SIZE) {
             Ok(p) => p,
-            Err(_) => return ENOMEM,
+            Err(_) => {
+                blob_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return ENOMEM;
+            }
         };
         unsafe {
             let virt = (HHDM_BASE.0 + phys.0) as *mut u8;
@@ -2251,12 +2283,27 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
         }
         (phys, pages)
     };
+    // Every failure exit below must hand the guest pages back (the
+    // resource_create_3d path does this at its host-failure site; the
+    // blob path leaked them on submit/create failure — each leak makes
+    // later creates fail ENOMEM sooner, spiralling under churn).
+    let free_pages = |phys: PhysAddr, pages: usize| {
+        if pages > 0 {
+            unsafe {
+                FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
+            }
+        }
+    };
 
     let (res_id, bo_handle) = {
         let mut drm = GLOBAL_DRM.lock();
         let dev = match drm.as_mut() {
             Some(d) => d,
-            None => return ENOMEM,
+            None => {
+                free_pages(phys, pages);
+                blob_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return ENOMEM;
+            }
         };
         let handle = dev.alloc_id();
 
@@ -2305,6 +2352,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
     if req.cmd_size != 0 {
         let cmd_len = req.cmd_size as usize;
         if !vr_read(req.cmd, cmd_len) {
+            free_pages(phys, pages);
             return EFAULT;
         }
         let ok = {
@@ -2320,6 +2368,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
                 ctx_id,
                 cmd_len
             );
+            free_pages(phys, pages);
             return EINVAL;
         }
     }
@@ -2347,6 +2396,8 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
     };
     if !create_ok {
         crate::dprintln!("[VIRTGPU] resource_create_blob failed on host rid={}", res_id);
+        free_pages(phys, pages);
+        blob_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return ENOMEM;
     }
 
@@ -2372,6 +2423,9 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
             is_host_blob,
             blob_mem: req.blob_mem,
             hostmem_offset: u64::MAX,
+            // `me` is `calling_pid()` captured above, before any manager
+            // lock -- HOST3D blobs have no dumb mirror to carry the owner.
+            owner_pid: me,
         });
     }
 
