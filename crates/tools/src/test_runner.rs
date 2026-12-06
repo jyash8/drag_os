@@ -580,6 +580,23 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Firefox binary smoke: XPCOM glue must load libxul (dlopen
+        // closure staged in build-fs.sh firefox block).
+        TestCase {
+            name: "firefox_version",
+            command: "/usr/lib/firefox/firefox-bin --version; echo FFV_RC=$?",
+            expected: &["Mozilla Firefox", "FFV_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // binfmt_script: #! script execs interpreter with rewritten argv.
+        TestCase {
+            name: "shebang_probe",
+            command: "/usr/bin/shebang_probe.sh; echo SB_RC=$?",
+            expected: &["SHEBANG_OK", "SHEBANG_EXEC_OK", "SB_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // Real bubblewrap acceptance: uid-1000 --unshare-all sandbox
         // end-to-end (userns maps, pivot_root, pidns /proc, payload
         // as pid 1). Plan B Task 2.
