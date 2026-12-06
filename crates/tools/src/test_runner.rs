@@ -589,6 +589,17 @@ TestCase {
             timeout_secs: 120,
             gl_only: false,
         },
+        // Firefox headless page load: proves XPCOM + NSS TLS + network
+        // end-to-end without a compositor. Local page (about:blank with
+        // title via --dump-dom on data URL is not supported; use
+        // example.com over HTTPS to prove TLS).
+        TestCase {
+            name: "firefox_headless",
+            command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
+            expected: &["Example Domain", "FFH_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
         // binfmt_script: #! script execs interpreter with rewritten argv.
         TestCase {
             name: "shebang_probe",
