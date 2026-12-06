@@ -942,6 +942,7 @@ XDG_DATA_DIRS = "/usr/share"
 LD_LIBRARY_PATH = "/usr/lib/firefox:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
+LD_DEBUG = "libs,files"
 EOF
 cat << 'EOF' > "$STAGING"/etc/draginit/35-fixed-size-test.toml
 [daemon]
@@ -1436,6 +1437,7 @@ fi
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
 for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept; do
+  # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
       chmod +x "$ROOT/initrd/$probe"
@@ -1447,6 +1449,12 @@ for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfi
     fi
   fi
 done
+
+# Shebang (binfmt_script) probe: plain script, no compile step.
+if [ -f "$ROOT/initrd/shebang_probe.sh" ]; then
+  cp -p "$ROOT/initrd/shebang_probe.sh" "$STAGING/usr/bin/shebang_probe.sh" && chmod +x "$STAGING/usr/bin/shebang_probe.sh"
+  echo "[build-fs] shebang_probe.sh staged"
+fi
 
 # Atomic modeset + page flip + event guest probe.
 # Verifies TEST_ONLY no-op, real commit applies fb, and flip-complete event
@@ -1746,13 +1754,36 @@ fi
 if [ -f /tmp/opencode/firefox_extract/firefox-bin ]; then
     mkdir -p "$STAGING/usr/bin" "$STAGING/usr/lib/firefox"
     cp -a /tmp/opencode/firefox_extract/. "$STAGING/usr/lib/firefox/"
-    cat > "$STAGING/usr/bin/firefox" <<'FFEOF'
-#!/bin/sh
-exec /usr/lib/firefox/firefox-bin "$@"
-FFEOF
-    chmod +x "$STAGING/usr/bin/firefox" "$STAGING/usr/lib/firefox/firefox-bin"
+    # Symlink (not a shell wrapper: shebang script exec hangs in the
+    # guest shell; ld.so $ORIGIN follows the link to the real dir).
+    ln -sf ../lib/firefox/firefox-bin "$STAGING/usr/bin/firefox"
+    chmod +x "$STAGING/usr/lib/firefox/firefox-bin"
     stage_bin_with_libs /tmp/opencode/firefox_extract/firefox-bin
-    cp -p "$STAGING/usr/bin/firefox" "$STAGING/firefox"
+    # libmozsandbox is dlopen'd at runtime (not in firefox-bin's ldd
+    # closure): without its deps (librt.so.1 et al.) XPCOM glue load
+    # fails with "Couldn't load XPCOM" before any window appears.
+    stage_bin_with_libs "$STAGING/usr/lib/firefox/libmozsandbox.so"
+    ln -sf usr/lib/firefox/firefox-bin "$STAGING/firefox"
+    # libxul.so is dlopen'd by the stub at runtime: its closure (gtk3,
+    # atk, epoxy, X11, ...) is not in firefox-bin's ldd output. Stage
+    # it explicitly (closure only, not another copy of libxul itself).
+    for lib in $(ldd /tmp/opencode/firefox_extract/libxul.so 2>/dev/null | grep -o '/[^ ]*'); do
+        if [ -f "$lib" ]; then cp -L "$lib" "$STAGING/usr/lib/$(basename "$lib")" 2>/dev/null || true; fi
+    done
+    # GLib TLS backend + CA bundle (HTTPS clients; Epiphany's filter
+    # downloads already proved the guest otherwise has no TLS).
+    if [ -f /usr/lib/gio/modules/libgiognutls.so ]; then
+        mkdir -p "$STAGING/usr/lib/gio/modules"
+        cp -p /usr/lib/gio/modules/libgiognutls.so "$STAGING/usr/lib/gio/modules/"
+        for lib in $(ldd /usr/lib/gio/modules/libgiognutls.so 2>/dev/null | grep -o '/[^ ]*'); do
+            if [ -f "$lib" ]; then cp -L "$lib" "$STAGING/usr/lib/$(basename "$lib")" 2>/dev/null || true; fi
+        done
+    fi
+    if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+        rm -rf "$STAGING/etc/ssl/certs"
+        mkdir -p "$STAGING/etc/ssl/certs"
+        cp -p /etc/ssl/certs/ca-certificates.crt "$STAGING/etc/ssl/certs/"
+    fi
     # Desktop gschemas (also used by GTK clients generally).
     mkdir -p "$STAGING/usr/share/glib-2.0/schemas"
     if [ -d /usr/share/glib-2.0/schemas ]; then
@@ -2060,7 +2091,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")
