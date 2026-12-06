@@ -620,6 +620,14 @@ pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
     if matches!(vnode_kind, VNode::Pipe { .. }) {
         wake_pipe_waiters();
     }
+    // Last close of an io_uring ring fd: unregister + cancel queued
+    // work (same last-close guard as the pty arm below; fork/dup
+    // shares keep strong_count > 1).
+    if Arc::strong_count(&v) == 1 {
+        if let VNode::IoUring { slot } = vnode_kind {
+            crate::arch::x86_64::syscalls::io_uring::release_ring(slot);
+        }
+    }
     // ponytail: last close of a pty side (dup/fork shares keep count>1):
     // clear the side so the peer's blocking read sees EOF, not sleep.
     if Arc::strong_count(&v) == 1 {

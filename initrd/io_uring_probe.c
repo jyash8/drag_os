@@ -13,7 +13,10 @@
 #include <sys/mman.h>
 #include <poll.h>
 #include <time.h>
+#include <errno.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
+#include <sys/wait.h>
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -91,19 +94,22 @@ static int ring_init(void) {
     ring_fd = syscall(__NR_io_uring_setup, 32, &p);
     if (ring_fd < 0)
         return -1;
-    sq_ring = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-                   ring_fd, IORING_OFF_SQ_RING);
-    cq_ring = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-                   ring_fd, IORING_OFF_CQ_RING);
+    /* SINGLE_MMAP: one mapping covers SQ + CQ (cq_off rebased). */
+    int map_sz = (int)((p.cq_off.cqes + p.cq_entries * 16 + 4095) & ~4095u);
+    char *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                      ring_fd, IORING_OFF_SQ_RING);
+    if (base == MAP_FAILED)
+        return -1;
+    sq_ring = (uint32_t *)base;
+    cq_ring = (uint32_t *)base;
     sqes = mmap(NULL, p.sq_entries * sizeof(struct io_uring_sqe),
                 PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                 ring_fd, IORING_OFF_SQES);
-    if (sq_ring == MAP_FAILED || cq_ring == MAP_FAILED || sqes == MAP_FAILED)
+    if (sqes == MAP_FAILED)
         return -1;
-    sq_mask = *sq_ring; /* ring_mask at +8 -> read via offsets below */
     sq_mask = sq_ring[p.sq_off.ring_mask / 4];
     cq_mask = cq_ring[p.cq_off.ring_mask / 4];
-    cqes = (struct io_uring_cqe *)((char *)cq_ring + p.cq_off.cqes);
+    cqes = (struct io_uring_cqe *)(base + p.cq_off.cqes);
     return 0;
 }
 
@@ -917,6 +923,224 @@ int main(void) {
             ok = enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
                  wait_ud(641, &cqe) == 0 && cqe.res == -95;
             check("URING_CMD_EOPNOTSUPP", ok);
+        }
+    }
+
+    /* Case 7 (Task 7): SINGLE_MMAP feature, register audit
+     * (PROBE / FILES_UPDATE / EVENTFD / ENABLE_RINGS / RESTRICTIONS),
+     * SQPOLL poller and CQE32 in forked children (own rings). */
+    {
+        struct io_uring_sqe *sqe;
+        struct io_uring_cqe cqe;
+
+        check("SINGLE_MMAP", (p.features & 1) != 0);
+
+        /* REGISTER_PROBE (opcode 8): last_op 64, SOCKET+ACCEPT
+         * supported, URING_CMD not. */
+        {
+            struct probe_op { uint8_t op; uint8_t resv; uint16_t flags; uint32_t resv2; };
+            struct probe_st {
+                uint8_t last_op; uint8_t ops_len; uint16_t resv; uint32_t resv2[3];
+                struct probe_op ops[65];
+            };
+            static struct probe_st pr;
+            long r = syscall(__NR_io_uring_register, ring_fd, 8, &pr, 65);
+            int ok = r == 0 && pr.last_op == 64 && pr.ops_len >= 40 &&
+                     pr.ops[45].op == 45 && (pr.ops[45].flags & 1) &&
+                     pr.ops[13].op == 13 && (pr.ops[13].flags & 1) &&
+                     pr.ops[46].op == 46 && !(pr.ops[46].flags & 1);
+            check("REGISTER_PROBE", ok);
+        }
+
+        /* FILES_UPDATE (opcode 6): replace fixed slot 0 with sv[1],
+         * then SEND via IOSQE_FIXED_FILE lands on sv[1]. */
+        {
+            int sv[2] = {-1, -1};
+            int ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+            int files[1] = {sv[0]};
+            long r = syscall(__NR_io_uring_register, ring_fd, 2, files, 1);
+            int upd_fd[1] = {sv[1]};
+            struct { uint32_t off; uint32_t resv; uint64_t fds; } fu;
+            fu.off = 0;
+            fu.resv = 0;
+            fu.fds = (uint64_t)upd_fd;
+            long r2 = syscall(__NR_io_uring_register, ring_fd, 6, &fu, 1);
+            ok = ok && r == 1 && r2 == 1;
+            sqe = get_sqe();
+            sqe->opcode = 26; /* SEND */
+            sqe->flags = 1;   /* IOSQE_FIXED_FILE */
+            sqe->fd = 0;
+            sqe->addr = (uint64_t)"fu!";
+            sqe->len = 3;
+            sqe->user_data = 700;
+            char b[8] = {0};
+            ok = ok && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(700, &cqe) == 0 && cqe.res == 3 &&
+                 read(sv[0], b, 3) == 3 && memcmp(b, "fu!", 3) == 0;
+            check("FILES_UPDATE", ok);
+            if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
+        }
+
+        /* EVENTFD (opcode 4): NOP completion signals the eventfd. */
+        {
+            int efd = eventfd(0, 0);
+            int arg = efd;
+            long r = syscall(__NR_io_uring_register, ring_fd, 4, &arg, 1);
+            sqe = get_sqe();
+            sqe->opcode = 0; /* NOP */
+            sqe->user_data = 701;
+            int ok = efd >= 0 && r == 0 &&
+                     enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                     wait_ud(701, &cqe) == 0;
+            uint64_t v = 0;
+            ok = ok && read(efd, &v, 8) == 8 && v >= 1;
+            check("REGISTER_EVENTFD", ok);
+            long r2 = syscall(__NR_io_uring_register, ring_fd, 5, (void *)0, 0);
+            (void)r2;
+            if (efd >= 0)
+                close(efd);
+        }
+
+        /* ENABLE_RINGS (opcode 12): disable -> enter -EBADF; enable
+         * -> submissions flow again. */
+        {
+            int zero = 0, one = 1;
+            long r1 = syscall(__NR_io_uring_register, ring_fd, 12, &zero, 1);
+            errno = 0;
+            long er = syscall(__NR_io_uring_enter, ring_fd, 0, 0, 0, (void *)0);
+            int ebadf = (er == -1 && errno == EBADF);
+            long r2 = syscall(__NR_io_uring_register, ring_fd, 12, &one, 1);
+            sqe = get_sqe();
+            sqe->opcode = 0; /* NOP */
+            sqe->user_data = 702;
+            int ok = r1 == 0 && ebadf && r2 == 0 &&
+                     enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                     wait_ud(702, &cqe) == 0 && cqe.res == 0;
+            check("ENABLE_RINGS", ok);
+        }
+
+        /* RESTRICTIONS (opcode 11): deny ACCEPT (sqe op 13) -> -EPERM. */
+        {
+            struct restr { uint16_t opcode; uint8_t action; uint8_t resv; uint32_t resv2[3]; };
+            struct restr rr;
+            memset(&rr, 0, sizeof(rr));
+            rr.opcode = 13;
+            rr.action = 1; /* IORING_RESTRICTION_SQE_OP */
+            long r = syscall(__NR_io_uring_register, ring_fd, 11, &rr, 1);
+
+            int l3 = socket(AF_UNIX, SOCK_STREAM, 0);
+            struct sockaddr_un un;
+            memset(&un, 0, sizeof(un));
+            un.sun_family = AF_UNIX;
+            strcpy(un.sun_path, "/tmp/iou3.sock");
+            socklen_t unl = (socklen_t)(2 + strlen(un.sun_path) + 1);
+            int ok = l3 >= 0 && bind(l3, (struct sockaddr *)&un, unl) == 0 &&
+                     listen(l3, 4) == 0;
+            int cl = socket(AF_UNIX, SOCK_STREAM, 0);
+            ok = ok && cl >= 0 &&
+                 connect(cl, (struct sockaddr *)&un, unl) == 0;
+            sqe = get_sqe();
+            sqe->opcode = 13; /* ACCEPT */
+            sqe->fd = l3;
+            sqe->user_data = 703;
+            ok = ok && r == 0 && enter_submit(1, 1, IORING_ENTER_GETEVENTS) == 1 &&
+                 wait_ud(703, &cqe) == 0 && cqe.res == -1; /* EPERM */
+            check("RESTRICTION_ACCEPT", ok);
+            if (cl >= 0)
+                close(cl);
+            if (l3 >= 0)
+                close(l3);
+        }
+
+        /* SQPOLL: child submits a NOP with NO enter; poller consumes. */
+        {
+            pid_t pid = fork();
+            if (pid == 0) {
+                struct io_uring_params p2;
+                memset(&p2, 0, sizeof(p2));
+                p2.flags = 2; /* IORING_SETUP_SQPOLL */
+                p2.sq_thread_idle = 50;
+                int fd2 = syscall(__NR_io_uring_setup, 8, &p2);
+                int ok = fd2 >= 0;
+                char *b2 = MAP_FAILED;
+                struct io_uring_sqe *sq2 = MAP_FAILED;
+                if (ok) {
+                    int sz = (int)((p2.cq_off.cqes + p2.cq_entries * 16 + 4095) & ~4095u);
+                    b2 = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQ_RING);
+                    sq2 = mmap(NULL, 8 * sizeof(*sq2), PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQES);
+                    ok = b2 != MAP_FAILED && sq2 != MAP_FAILED;
+                }
+                if (ok) {
+                    uint32_t *arr = (uint32_t *)(b2 + p2.sq_off.array);
+                    arr[0] = 0;
+                    memset(&sq2[0], 0, sizeof(sq2[0]));
+                    sq2[0].opcode = 0;
+                    sq2[0].user_data = 777;
+                    *(uint32_t *)(b2 + p2.sq_off.tail) = 1;
+                    struct pollfd pfd = { .fd = fd2, .events = 1 };
+                    int pr = poll(&pfd, 1, 3000);
+                    uint32_t head = *(uint32_t *)(b2 + p2.cq_off.head);
+                    uint32_t tail = *(uint32_t *)(b2 + p2.cq_off.tail);
+                    ok = pr > 0 && head != tail;
+                    if (ok) {
+                        struct io_uring_cqe *cq = (void *)(b2 + p2.cq_off.cqes);
+                        uint32_t m = *(uint32_t *)(b2 + p2.cq_off.ring_mask);
+                        ok = cq[head & m].user_data == 777 && cq[head & m].res == 0;
+                    }
+                }
+                printf("IOU_SQPOLL %s\n", ok ? "PASS" : "FAIL");
+                fflush(stdout);
+                _exit(ok ? 0 : 1);
+            }
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+        }
+
+        /* CQE32: child ring with 32-byte CQEs. */
+        {
+            pid_t pid = fork();
+            if (pid == 0) {
+                struct io_uring_params p2;
+                memset(&p2, 0, sizeof(p2));
+                p2.flags = 1 << 11; /* IORING_SETUP_CQE32 */
+                int fd2 = syscall(__NR_io_uring_setup, 8, &p2);
+                int ok = fd2 >= 0;
+                char *b2 = MAP_FAILED;
+                struct io_uring_sqe *sq2 = MAP_FAILED;
+                if (ok) {
+                    int sz = (int)((p2.cq_off.cqes + p2.cq_entries * 32 + 4095) & ~4095u);
+                    b2 = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQ_RING);
+                    sq2 = mmap(NULL, 8 * sizeof(*sq2), PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, fd2, IORING_OFF_SQES);
+                    ok = b2 != MAP_FAILED && sq2 != MAP_FAILED;
+                }
+                if (ok) {
+                    uint32_t *arr = (uint32_t *)(b2 + p2.sq_off.array);
+                    arr[0] = 0;
+                    memset(&sq2[0], 0, sizeof(sq2[0]));
+                    sq2[0].opcode = 0;
+                    sq2[0].user_data = 778;
+                    *(uint32_t *)(b2 + p2.sq_off.tail) = 1;
+                    long er = syscall(__NR_io_uring_enter, fd2, 1, 1,
+                                      IORING_ENTER_GETEVENTS, (void *)0);
+                    uint32_t head = *(uint32_t *)(b2 + p2.cq_off.head);
+                    uint32_t tail = *(uint32_t *)(b2 + p2.cq_off.tail);
+                    uint32_t m = *(uint32_t *)(b2 + p2.cq_off.ring_mask);
+                    char *ent = b2 + p2.cq_off.cqes + (head & m) * 32;
+                    ok = er == 1 && head != tail &&
+                         *(uint64_t *)ent == 778 && *(int32_t *)(ent + 8) == 0;
+                }
+                printf("IOU_CQE32 %s\n", ok ? "PASS" : "FAIL");
+                fflush(stdout);
+                _exit(ok ? 0 : 1);
+            }
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
         }
     }
 

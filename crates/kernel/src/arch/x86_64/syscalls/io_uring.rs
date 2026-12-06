@@ -37,11 +37,11 @@
 //! SQE array (IORING_OFF_SQES), sq_entries * 64 bytes
 //! ```
 //!
-//! `IORING_FEAT_SINGLE_MMAP` is advertised: Linux then makes the CQ ring
-//! live at the *same* file offset as the SQ ring, and liburing maps it with
-//! the larger of the two sizes. We keep them as separate mappings (simpler,
-//! and liburing falls back to two mmap calls when the feature is absent), so
-//! the feature is NOT advertised.
+//! `IORING_FEAT_SINGLE_MMAP` IS advertised (Task 7): the SQ ring pages and
+//! CQ ring pages are one contiguous allocation, the CQ ring lives right
+//! after the SQ ring in a single mapping, and `cq_off` values are rebased
+//! onto that mapping. The old CQ-offset mmap still maps the CQ pages for
+//! clients that ignore the feature.
 
 use super::*;
 use alloc::sync::Arc;
@@ -146,14 +146,22 @@ pub const EAGAIN_NEG: i64 = -11;
 pub const ETIME_NEG: i64 = -62;
 pub const ENOBUFS_NEG: i64 = -105;
 
-// io_uring_setup flags
+// io_uring_setup flags (Linux 6.12 values)
 pub const IORING_SETUP_IOPOLL: u32 = 1 << 0;
 pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
 pub const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
 pub const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
-pub const IORING_SETUP_RW_POS: u32 = 1 << 6;
+pub const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
+pub const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
+pub const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+pub const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+pub const IORING_SETUP_SQE128: u32 = 1 << 10;
+pub const IORING_SETUP_CQE32: u32 = 1 << 11;
+pub const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+pub const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+pub const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
 
 // io_uring features
 pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
@@ -168,28 +176,39 @@ pub const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
 pub const IORING_FEAT_NATIVE_WORKERS: u32 = 1 << 9;
 pub const IORING_FEAT_RSRC_TAGS: u32 = 1 << 10;
 
-// io_uring_register opcodes
+// io_uring_register opcodes (Linux 6.12 enum io_uring_register_op).
+// NOTE: these were previously shifted by the missing UNREGISTER_*
+// entries — liburing sends FILES=2 etc.
 pub const IORING_REGISTER_BUFFERS: u32 = 0;
-pub const IORING_REGISTER_FILES: u32 = 1;
-pub const IORING_REGISTER_FILES_UPDATE: u32 = 2;
-pub const IORING_REGISTER_EVENTFD: u32 = 3;
-pub const IORING_REGISTER_EVENTFD_ASYNC: u32 = 4;
-pub const IORING_REGISTER_PROBE: u32 = 5;
-pub const IORING_REGISTER_PERSONALITY: u32 = 6;
-pub const IORING_REGISTER_ENABLE_RINGS: u32 = 7;
-pub const IORING_REGISTER_REG2: u32 = 8;
-pub const IORING_REGISTER_FILES_UPDATE2: u32 = 9;
-pub const IORING_REGISTER_BUFFERS2: u32 = 10;
-pub const IORING_REGISTER_FILES_UPDATE3: u32 = 11;
-pub const IORING_REGISTER_EVENTFD2: u32 = 12;
-pub const IORING_REGISTER_BUFFERS_UPDATE: u32 = 13;
-pub const IORING_REGISTER_PERSONALITY2: u32 = 14;
+pub const IORING_UNREGISTER_BUFFERS: u32 = 1;
+pub const IORING_REGISTER_FILES: u32 = 2;
+pub const IORING_UNREGISTER_FILES: u32 = 3;
+pub const IORING_REGISTER_EVENTFD: u32 = 4;
+pub const IORING_UNREGISTER_EVENTFD: u32 = 5;
+pub const IORING_REGISTER_FILES_UPDATE: u32 = 6;
+pub const IORING_REGISTER_EVENTFD_ASYNC: u32 = 7;
+pub const IORING_REGISTER_PROBE: u32 = 8;
+pub const IORING_REGISTER_PERSONALITY: u32 = 9;
+pub const IORING_UNREGISTER_PERSONALITY: u32 = 10;
+pub const IORING_REGISTER_RESTRICTIONS: u32 = 11;
+pub const IORING_REGISTER_ENABLE_RINGS: u32 = 12;
+pub const IORING_REGISTER_FILES2: u32 = 13;
+pub const IORING_REGISTER_FILES_UPDATE2: u32 = 14;
+pub const IORING_REGISTER_BUFFERS2: u32 = 15;
+pub const IORING_REGISTER_BUFFERS_UPDATE: u32 = 16;
+pub const IORING_REGISTER_IOWQ_AFF: u32 = 17;
+pub const IORING_REGISTER_IOWQ_MAX_WORKERS: u32 = 19;
+pub const IORING_REGISTER_RING_FDS: u32 = 20;
+pub const IORING_REGISTER_PBUF_RING: u32 = 22;
+pub const IORING_REGISTER_PBUF_STATUS: u32 = 26;
+pub const IORING_REGISTER_CLOCK: u32 = 29;
 
-// io_uring_enter flags
+// io_uring_enter flags (Linux 6.12)
 pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
-pub const IORING_ENTER_SQ_WAIT: u32 = 1 << 1;
-pub const IORING_ENTER_SQ_FIXED_FILE: u32 = 1 << 2;
+pub const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+pub const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
 pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+pub const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
 
 // mmap file offsets (Linux)
 pub const IORING_OFF_SQ_RING: u64 = 0;
@@ -324,6 +343,15 @@ pub struct RingContext {
     sq_ring_phys: u64,
     cq_ring_phys: u64,
     sqes_phys: u64,
+    /// Offset of the CQ ring within the SINGLE_MMAP mapping
+    /// (sq_pages * PAGE_SIZE).
+    cq_base_off: u64,
+    cq_pages: u32,
+    /// IORING_SETUP_CQE32: CQEs are 32 bytes (16 used + 16 zero pad).
+    cqe32: bool,
+    /// IORING_SETUP_SQPOLL: submissions are consumed by sqpoll_thread.
+    sqpoll: bool,
+    sq_thread_idle: u32,
     /// Owning process (pinned for worker mm switches, Task 3).
     owner: Arc<SpinLock<crate::tasks::Process>>,
     /// Set when the ring fd is closed / owner exits: workers drain and
@@ -373,6 +401,13 @@ struct RingInner {
     poll_active: alloc::collections::BTreeSet<u64>,
     /// Provided-buffer groups for IOSQE_BUFFER_SELECT / multishot reads.
     buffer_rings: alloc::vec::Vec<PbufRing>,
+    /// IORING_REGISTER_ENABLE_RINGS state (false = R_DISABLED at setup).
+    rings_enabled: bool,
+    /// Registered eventfd signalled on each CQE post.
+    eventfd: Option<i32>,
+    /// SQE opcodes denied by IORING_REGISTER_RESTRICTIONS.
+    restricted_ops: alloc::vec::Vec<u16>,
+    next_personality: u32,
     /// Number of kernel workers spawned for this ring (lazy, max 2).
     workers_spawned: u32,
     /// Backing frames, kept so they are not freed while the ring lives.
@@ -381,13 +416,20 @@ struct RingInner {
 
 impl RingContext {
     fn new(sq_entries: u32, cq_entries: u32, sq_ring_phys: u64, cq_ring_phys: u64,
-           sqes_phys: u64, owner: Arc<SpinLock<crate::tasks::Process>>, frames: Vec<u64>) -> Arc<Self> {
+           sqes_phys: u64, owner: Arc<SpinLock<crate::tasks::Process>>, frames: Vec<u64>,
+           cq_base_off: u64, cq_pages: u32, cqe32: bool, sqpoll: bool, sq_thread_idle: u32,
+           rings_enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             sq_entries,
             cq_entries,
             sq_ring_phys,
             cq_ring_phys,
             sqes_phys,
+            cq_base_off,
+            cq_pages,
+            cqe32,
+            sqpoll,
+            sq_thread_idle,
             owner,
             released: core::sync::atomic::AtomicBool::new(false),
             inner: SpinLock::new(RingInner {
@@ -404,6 +446,10 @@ impl RingContext {
                 timeouts_active: alloc::collections::BTreeSet::new(),
                 poll_active: alloc::collections::BTreeSet::new(),
                 buffer_rings: alloc::vec::Vec::new(),
+                rings_enabled,
+                eventfd: None,
+                restricted_ops: alloc::vec::Vec::new(),
+                next_personality: 0,
                 workers_spawned: 0,
                 frames,
             }),
@@ -445,17 +491,23 @@ fn ring_put(slot: u32, ctx: Arc<RingContext>) {
 ///
 /// The offsets are byte offsets *within* the mapped region, matching Linux:
 /// the SQ ring page starts at 0 and the CQ ring page starts at 0.
-fn build_params(sq_entries: u32, cq_entries: u32) -> IoUringParams {
+fn build_params(sq_entries: u32, cq_entries: u32, cq_base_off: u32, sqpoll: bool) -> IoUringParams {
     IoUringParams {
         sq_entries,
         cq_entries,
         flags: 0,
         sq_thread_cpu: 0,
         sq_thread_idle: 0,
-        // SINGLE_MMAP is NOT advertised: the CQ ring is a separate mapping
-        // here, and liburing only uses the shared mapping when the feature is
-        // present.
-        features: IORING_FEAT_NODROP | IORING_FEAT_SUBMIT_STABLE,
+        // SINGLE_MMAP: SQ and CQ rings live in one contiguous mapping;
+        // cq_off values below are rebased onto that mapping's base.
+        // POLL_32BITS: poll revents fit the 32-bit CQE res. FAST_POLL is
+        // not advertised (our poll path is worker-sliced, not fastpath).
+        features: IORING_FEAT_SINGLE_MMAP
+            | IORING_FEAT_NODROP
+            | IORING_FEAT_SUBMIT_STABLE
+            | IORING_FEAT_POLL_32BITS
+            | IORING_FEAT_NATIVE_WORKERS
+            | if sqpoll { IORING_FEAT_SQPOLL_NONFIXED } else { 0 },
         wq_fd: 0,
         resv: [0, 0, 0],
         sq_off: IoSqringOffsets {
@@ -470,13 +522,13 @@ fn build_params(sq_entries: u32, cq_entries: u32) -> IoUringParams {
             user_addr: 0,
         },
         cq_off: IoCqringOffsets {
-            head: CQ_HEAD as u32,
-            tail: CQ_TAIL as u32,
-            ring_mask: CQ_RING_MASK as u32,
-            ring_entries: CQ_RING_ENTRIES as u32,
-            overflow: CQ_OVERFLOW as u32,
-            cqes: CQ_CQES as u32,
-            flags: CQ_FLAGS as u32,
+            head: cq_base_off + CQ_HEAD as u32,
+            tail: cq_base_off + CQ_TAIL as u32,
+            ring_mask: cq_base_off + CQ_RING_MASK as u32,
+            ring_entries: cq_base_off + CQ_RING_ENTRIES as u32,
+            overflow: cq_base_off + CQ_OVERFLOW as u32,
+            cqes: cq_base_off + CQ_CQES as u32,
+            flags: cq_base_off + CQ_FLAGS as u32,
             resv1: 0,
             user_addr: 0,
         },
@@ -632,38 +684,51 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
     if (sq_entries & (sq_entries - 1)) != 0 || (cq_entries & (cq_entries - 1)) != 0 {
         return EINVAL;
     }
+    // Unsupported setup modes fail honestly rather than silently
+    // mis-serving a client that asked for them.
+    if params.flags & (IORING_SETUP_SQE128 | IORING_SETUP_NO_MMAP) != 0 {
+        return EINVAL;
+    }
+    let cqe32 = params.flags & IORING_SETUP_CQE32 != 0;
+    let sqpoll = params.flags & IORING_SETUP_SQPOLL != 0;
+    let rings_enabled = params.flags & IORING_SETUP_R_DISABLED == 0;
+    // COOP_TASKRUN / DEFER_TASKRUN / SINGLE_ISSUER / ATTACH_WQ /
+    // SUBMIT_ALL semantics don't change our dispatch (workers always
+    // run promptly); accepted and ignored.
 
-    let cr3 = with_current_process(|p| p.cr3.0);
+    let _cr3 = with_current_process(|p| p.cr3.0);
 
-    // One page for the SQ ring, one for the CQ ring, and the SQE array.
-    let sq_pages = 1usize;
-    let cq_pages = 1usize;
+    // One contiguous block: SQ ring pages, then CQ ring pages (the
+    // SINGLE_MMAP layout), then the SQE array. alloc_pages(n>1)
+    // returns a contiguous run.
+    let cqe_stride: u64 = if cqe32 { 32 } else { 16 };
+    let sq_pages = (align_up(SQ_ARRAY + (sq_entries as u64) * 4, PAGE_SIZE) / PAGE_SIZE) as usize;
+    let cq_pages = (align_up(
+        CQ_CQES + (cq_entries as u64) * cqe_stride,
+        PAGE_SIZE,
+    ) / PAGE_SIZE) as usize;
     let sqe_pages = (align_up(
         (sq_entries as u64) * (SQE_SIZE as u64),
         PAGE_SIZE,
     ) / PAGE_SIZE) as usize;
-
-    let sq_frames = match alloc_pages(sq_pages) {
-        Ok(f) => f,
-        Err(e) => return e,
+    let total_pages = sq_pages + cq_pages + sqe_pages;
+    let block_base = match FRAME_ALLOCATOR.lock().alloc_pages(total_pages, PAGE_SIZE as u64) {
+        Ok(p) => p.0,
+        Err(_) => return ENOMEM,
     };
-    let cq_frames = match alloc_pages(cq_pages) {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    let sqe_frames = match alloc_pages(sqe_pages) {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
+    let frames: Vec<u64> = (0..total_pages)
+        .map(|i| block_base + (i as u64) * PAGE_SIZE)
+        .collect();
+    zero_phys(&frames);
+    let cq_base_off = (sq_pages as u64) * PAGE_SIZE;
+    let sq_phys = frames[0];
+    let cq_phys = frames[sq_pages];
+    let sqe_phys = frames[sq_pages + cq_pages];
 
-    zero_phys(&sq_frames);
-    zero_phys(&cq_frames);
-    zero_phys(&sqe_frames);
-
-    // The SQ ring's index array lives in the SQ page right after the header.
+    // The SQ ring's index array lives right after the header.
     // Initialize it to identity, as Linux does, and publish the ring size.
     unsafe {
-        let sq_base = (sq_frames[0] + HHDM_BASE.0) as *mut u32;
+        let sq_base = (sq_phys + HHDM_BASE.0) as *mut u32;
         core::ptr::write_unaligned(sq_base.add((SQ_RING_MASK / 4) as usize), sq_entries - 1);
         core::ptr::write_unaligned(
             sq_base.add((SQ_RING_ENTRIES / 4) as usize),
@@ -675,7 +740,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
                 i as u32,
             );
         }
-        let cq_base = (cq_frames[0] + HHDM_BASE.0) as *mut u32;
+        let cq_base = (cq_phys + HHDM_BASE.0) as *mut u32;
         core::ptr::write_unaligned(cq_base.add((CQ_RING_MASK / 4) as usize), cq_entries - 1);
         core::ptr::write_unaligned(
             cq_base.add((CQ_RING_ENTRIES / 4) as usize),
@@ -692,14 +757,20 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
     let ctx = RingContext::new(
         sq_entries,
         cq_entries,
-        sq_frames[0],
-        cq_frames[0],
-        sqe_frames[0],
+        sq_phys,
+        cq_phys,
+        sqe_phys,
         owner,
-        sq_frames.iter().chain(cq_frames.iter()).chain(sqe_frames.iter()).copied().collect(),
+        frames,
+        cq_base_off,
+        cq_pages as u32,
+        cqe32,
+        sqpoll,
+        params.sq_thread_idle,
+        rings_enabled,
     );
 
-    let ret_params = build_params(sq_entries, cq_entries);
+    let ret_params = build_params(sq_entries, cq_entries, cq_base_off as u32, sqpoll);
 
     if !validate_user_write_range(params_ptr, core::mem::size_of::<IoUringParams>()) {
         return EFAULT;
@@ -708,7 +779,10 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
         core::ptr::write_unaligned(params_ptr as *mut IoUringParams, ret_params);
     }
 
-    ring_put(slot, ctx);
+    ring_put(slot, ctx.clone());
+    if sqpoll {
+        crate::tasks::kthread_spawn(sqpoll_thread, ctx.ring_id());
+    }
 
     // Allocate an fd in the current process pointing to this ring slot.
     let t = match crate::tasks::current_thread() {
@@ -831,18 +905,32 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
 
     let cr3 = with_current_process(|p| p.cr3.0);
     let aligned_len = align_up(len as u64, PAGE_SIZE) as usize;
+    if region == 0
+        && aligned_len
+            > (ctx.cq_base_off + ctx.cq_pages as u64 * PAGE_SIZE) as usize
+    {
+        return EINVAL;
+    }
 
     // Pick the physical pages backing this region.
+    let cqe_stride = if ctx.cqe32 { 32usize } else { 16usize };
     let (phys_list, region_size) = match region {
         0 => {
-            let mut v = alloc::vec::Vec::new();
-            v.push(ctx.sq_ring_phys);
+            // SINGLE_MMAP: the mapping may cover SQ + CQ pages
+            // contiguously starting at sq_ring_phys.
+            let npages = aligned_len / (PAGE_SIZE as usize);
+            let mut v = alloc::vec::Vec::with_capacity(npages);
+            for i in 0..npages {
+                v.push(ctx.sq_ring_phys + (i as u64) * PAGE_SIZE);
+            }
             (v, ctx.sq_entries as usize * 4 + 0x18)
         }
         1 => {
             let mut v = alloc::vec::Vec::new();
-            v.push(ctx.cq_ring_phys);
-            (v, ctx.cq_entries as usize * CQE_SIZE + CQ_CQES as usize)
+            for i in 0..ctx.cq_pages as usize {
+                v.push(ctx.cq_ring_phys + (i as u64) * PAGE_SIZE);
+            }
+            (v, ctx.cq_entries as usize * cqe_stride + CQ_CQES as usize)
         }
         _ => {
             // The SQE array: ceil(sq_entries * 64 / PAGE) pages starting at
@@ -931,7 +1019,11 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
     {
         let mut inner = ctx.inner.lock();
         match region {
-            0 => inner.sq_ring_uaddr = uaddr,
+            0 => {
+                inner.sq_ring_uaddr = uaddr;
+                // Kernel-side CQ accesses use CQ-local offsets.
+                inner.cq_ring_uaddr = uaddr + ctx.cq_base_off;
+            }
             1 => inner.cq_ring_uaddr = uaddr,
             _ => inner.sqes_uaddr = uaddr,
         }
@@ -946,6 +1038,8 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
         None => return EBADF,
     };
 
+    // Helper closures can't borrow ctx across arms; small local fns
+    // via macros would obscure the audit, so each arm is explicit.
     match opcode {
         IORING_REGISTER_FILES => {
             if nr_args == 0 || arg == 0 {
@@ -963,9 +1057,72 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
             ctx.inner.lock().registered_files = fds;
             nr_args as u64
         }
-        IORING_REGISTER_EVENTFD => {
-            let _ = arg;
+        IORING_UNREGISTER_FILES => {
+            ctx.inner.lock().registered_files.clear();
             0
+        }
+        IORING_REGISTER_EVENTFD | IORING_REGISTER_EVENTFD_ASYNC => {
+            // arg points to an int (the eventfd); signalled per CQE.
+            if arg == 0 || !validate_user_read_range(arg, 4) {
+                return EFAULT;
+            }
+            let efd = unsafe { core::ptr::read_unaligned(arg as *const i32) };
+            ctx.inner.lock().eventfd = Some(efd);
+            0
+        }
+        IORING_UNREGISTER_EVENTFD => {
+            ctx.inner.lock().eventfd = None;
+            0
+        }
+        IORING_REGISTER_FILES_UPDATE => {
+            // Single header struct {u32 offset; u32 resv; u64 fds} at
+            // arg; nr_args fds at fds[offset..offset+nr].
+            if arg == 0 || !validate_user_read_range(arg, 16) {
+                return EINVAL;
+            }
+            let offset = unsafe { core::ptr::read_unaligned(arg as *const u32) } as usize;
+            let fds_ptr = unsafe { core::ptr::read_unaligned((arg + 8) as *const u64) };
+            let nr = nr_args as usize;
+            if fds_ptr == 0 || !validate_user_read_range(fds_ptr, nr * 4) {
+                return EFAULT;
+            }
+            let mut inner = ctx.inner.lock();
+            let need = offset + nr;
+            if inner.registered_files.len() < need {
+                inner.registered_files.resize(need, -1);
+            }
+            for i in 0..nr {
+                let f = unsafe { core::ptr::read_unaligned((fds_ptr + (i * 4) as u64) as *const i32) };
+                inner.registered_files[offset + i] = f;
+            }
+            nr_args as u64
+        }
+        IORING_REGISTER_FILES_UPDATE2 => {
+            // Array of io_uring_rsrc_update2 {u32 offset; u32 resv;
+            // u64 data; u64 tags; u32 nr; u32 resv2} (32B); nr_args =
+            // entry count; each entry carries its own nr.
+            if arg == 0 || nr_args == 0 || !validate_user_read_range(arg, nr_args as usize * 32) {
+                return EINVAL;
+            }
+            let mut inner = ctx.inner.lock();
+            for e in 0..nr_args as usize {
+                let base = arg + (e * 32) as u64;
+                let offset = unsafe { core::ptr::read_unaligned(base as *const u32) } as usize;
+                let data = unsafe { core::ptr::read_unaligned((base + 8) as *const u64) };
+                let nr = unsafe { core::ptr::read_unaligned((base + 24) as *const u32) } as usize;
+                if data == 0 || !validate_user_read_range(data, nr * 4) {
+                    return EFAULT;
+                }
+                let need = offset + nr;
+                if inner.registered_files.len() < need {
+                    inner.registered_files.resize(need, -1);
+                }
+                for i in 0..nr {
+                    let f = unsafe { core::ptr::read_unaligned((data + (i * 4) as u64) as *const i32) };
+                    inner.registered_files[offset + i] = f;
+                }
+            }
+            nr_args as u64
         }
         IORING_REGISTER_BUFFERS => {
             if arg == 0 {
@@ -990,6 +1147,130 @@ pub(super) fn sys_io_uring_register(fd: u64, opcode: u32, arg: u64, nr_args: u32
             ctx.inner.lock().registered_buffers = bufs;
             nr_args as u64
         }
+        IORING_UNREGISTER_BUFFERS => {
+            ctx.inner.lock().registered_buffers.clear();
+            0
+        }
+        IORING_REGISTER_BUFFERS2 => {
+            // io_uring_rsrc_register {u32 nr; u32 flags; u64 resv2;
+            // u64 data; u64 tags}: data -> iovec[nr].
+            if arg == 0 || !validate_user_read_range(arg, 32) {
+                return EINVAL;
+            }
+            let nr = unsafe { core::ptr::read_unaligned(arg as *const u32) } as usize;
+            let data = unsafe { core::ptr::read_unaligned((arg + 16) as *const u64) };
+            if data == 0 || !validate_user_read_range(data, nr * 16) {
+                return EFAULT;
+            }
+            let mut bufs = alloc::vec::Vec::with_capacity(nr);
+            for i in 0..nr {
+                let base = unsafe { core::ptr::read_unaligned((data + (i * 16) as u64) as *const u64) };
+                let len = unsafe { core::ptr::read_unaligned((data + (i * 16 + 8) as u64) as *const u64) };
+                bufs.push((base, len as u32));
+            }
+            ctx.inner.lock().registered_buffers = bufs;
+            nr as u64
+        }
+        IORING_REGISTER_BUFFERS_UPDATE => {
+            // io_uring_rsrc_update {u32 offset; u32 resv; u64 data}:
+            // nr_args iovecs at data written from offset.
+            if arg == 0 || !validate_user_read_range(arg, 16) {
+                return EINVAL;
+            }
+            let offset = unsafe { core::ptr::read_unaligned(arg as *const u32) } as usize;
+            let data = unsafe { core::ptr::read_unaligned((arg + 8) as *const u64) };
+            let nr = nr_args as usize;
+            if data == 0 || !validate_user_read_range(data, nr * 16) {
+                return EFAULT;
+            }
+            let mut inner = ctx.inner.lock();
+            let need = offset + nr;
+            if inner.registered_buffers.len() < need {
+                inner.registered_buffers.resize(need, (0, 0));
+            }
+            for i in 0..nr {
+                let base = unsafe { core::ptr::read_unaligned((data + (i * 16) as u64) as *const u64) };
+                let len = unsafe { core::ptr::read_unaligned((data + (i * 16 + 8) as u64) as *const u64) };
+                inner.registered_buffers[offset + i] = (base, len as u32);
+            }
+            nr_args as u64
+        }
+        IORING_REGISTER_PROBE => {
+            // struct io_uring_probe {u8 last_op; u8 ops_len; u16 resv;
+            // u32 resv2[3]; ops[] {u8 op; u8 resv; u16 flags; u32 resv2}}.
+            // nr_args = ops array capacity (liburing convention).
+            if arg == 0 || !validate_user_read_range(arg, 16) {
+                return EINVAL;
+            }
+            let cap_in = unsafe { *(arg as *const u8).add(1) } as usize;
+            let cap = if nr_args > 0 {
+                nr_args as usize
+            } else if cap_in > 0 {
+                cap_in
+            } else {
+                65
+            };
+            if !validate_user_write_range(arg, 16 + cap * 8) {
+                return EFAULT;
+            }
+            let n = cap.min(65);
+            unsafe {
+                *(arg as *mut u8) = 64; // last_op
+                *((arg + 1) as *mut u8) = n as u8; // ops_len
+                for i in 0..n {
+                    let ent = arg + 16 + (i as u64) * 8;
+                    core::ptr::write_bytes(ent as *mut u8, 0, 8);
+                    *(ent as *mut u8) = i as u8;
+                    let supported = matches!(i,
+                        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
+                        | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32
+                        | 34 | 40 | 45 | 47 | 48 | 49 | 55 | 56 | 57 | 58 | 60 | 61 | 62);
+                    if supported {
+                        *((ent + 2) as *mut u16) = 1; // IO_URING_OP_SUPPORTED
+                    }
+                }
+            }
+            0
+        }
+        IORING_REGISTER_PERSONALITY => {
+            let mut inner = ctx.inner.lock();
+            let id = inner.next_personality;
+            inner.next_personality += 1;
+            id as u64
+        }
+        IORING_UNREGISTER_PERSONALITY => 0,
+        IORING_REGISTER_RESTRICTIONS => {
+            // arg = io_uring_restriction[ nr_args ] (16B each):
+            // {u16 opcode; u8 action; u8 resv; u32 resv2[3]}.
+            // Action 1 = IORING_RESTRICTION_SQE_OP denies the sqe opcode.
+            if arg == 0 || nr_args == 0 || !validate_user_read_range(arg, nr_args as usize * 16) {
+                return EINVAL;
+            }
+            let mut denied = alloc::vec::Vec::new();
+            for i in 0..nr_args as usize {
+                let base = arg + (i * 16) as u64;
+                let op = unsafe { core::ptr::read_unaligned(base as *const u16) };
+                let action = unsafe { *((base + 2) as *const u8) };
+                if action == 1 {
+                    denied.push(op);
+                }
+            }
+            ctx.inner.lock().restricted_ops = denied;
+            0
+        }
+        IORING_REGISTER_ENABLE_RINGS => {
+            if arg == 0 || !validate_user_read_range(arg, 4) {
+                return EFAULT;
+            }
+            let en = unsafe { core::ptr::read_unaligned(arg as *const i32) };
+            ctx.inner.lock().rings_enabled = en != 0;
+            0
+        }
+        // Known Linux register opcodes with no driver/DMA path here:
+        // IOWQ affinity/workers tuning, ring-fd registration, pbuf
+        // status, clock override. Linux answers -EOPNOTSUPP-ish errors
+        // for unsupported feature ioctls of this family; EINVAL matches
+        // its unknown-opcode default and fails closed for the caller.
         _ => EINVAL,
     }
 }
@@ -1843,11 +2124,16 @@ fn post_cqe(ctx: &RingContext, user_data: u64, res: i64, flags: u32) -> bool {
         inner.cq_tail = inner.cq_tail.wrapping_add(1);
         (inner.cq_ring_uaddr, idx)
     };
+    let stride = if ctx.cqe32 { 32u64 } else { 16u64 };
     unsafe {
+        let ent = cq_uaddr + CQ_CQES + idx as u64 * stride;
         core::ptr::write_unaligned(
-            (cq_uaddr + CQ_CQES + idx as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
+            ent as *mut IoUringCqe,
             IoUringCqe { user_data, res: res as i32, flags },
         );
+        if ctx.cqe32 {
+            core::ptr::write_bytes((ent + 16) as *mut u8, 0, 16);
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         let new_tail = {
             let inner = ctx.inner.lock();
@@ -1858,7 +2144,29 @@ fn post_cqe(ctx: &RingContext, user_data: u64, res: i64, flags: u32) -> bool {
     // Wake GETEVENTS waiters (Task 3 Step 3; harmless before that —
     // no thread parks with a ring key yet).
     crate::tasks::wake_io_waiters(ctx.ring_id());
+    signal_eventfd(ctx);
     true
+}
+
+/// Signal the registered eventfd (if any) on a posted CQE, mirroring
+/// Linux's CQ-eventfd notification (value +1 per completion batch
+/// item; readers drain with an 8-byte read).
+fn signal_eventfd(ctx: &RingContext) {
+    let efd = ctx.inner.lock().eventfd;
+    let Some(efd) = efd else { return };
+    let open = {
+        let p = ctx.owner.lock();
+        p.fd_table.get(efd as usize).cloned().flatten()
+    };
+    let Some(open) = open else { return };
+    let mut of = open.lock();
+    if let crate::fs::vfs::VNode::EventFd(state) = &mut of.vnode {
+        let mut st = state.lock();
+        st.counter = st.counter.wrapping_add(1);
+        drop(st);
+        drop(of);
+        crate::tasks::wake_pipe_waiters();
+    }
 }
 
 impl RingContext {
@@ -1868,6 +2176,165 @@ impl RingContext {
     fn ring_id(&self) -> u64 {
         self.sq_ring_phys
     }
+}
+
+/// Consume up to `to_submit` SQEs from the SQ ring in submission
+/// order: NOPs complete inline via post_cqe, restricted opcodes
+/// complete -EPERM, everything else is queued to the per-ring workers
+/// (file pinned at queue time). Stops at the first inline CQE that
+/// cannot be posted (CQ full) and leaves the remainder unconsumed —
+/// sq_head advances only past consumed SQEs. Err(()) = EFAULT.
+/// Shared by io_uring_enter and the SQPOLL poller. Caller must have
+/// the owner mm current (enter runs on the owner thread; the poller
+/// pins it around the call).
+fn consume_sq(
+    ctx: &Arc<RingContext>,
+    sq_ring_uaddr: u64,
+    sqes_uaddr: u64,
+    to_submit: u32,
+) -> Result<u32, ()> {
+    let sq_head = ctx.inner.lock().sq_head;
+    let sq_tail = unsafe {
+        core::ptr::read_volatile((sq_ring_uaddr + SQ_TAIL) as *const u32)
+    };
+    // sq_head is an unmasked monotonic count (masked publish broke
+    // clients after the first ring wrap).
+    let available = sq_tail.wrapping_sub(sq_head).min(ctx.sq_entries);
+    let want = to_submit.min(available);
+    if want == 0 {
+        return Ok(0);
+    }
+    if !validate_user_read_range(sqes_uaddr, (want as usize) * SQE_SIZE)
+        || !validate_user_read_range(sq_ring_uaddr + SQ_ARRAY, 4)
+    {
+        return Err(());
+    }
+    let sqes = snapshot_sqes(ctx, sq_ring_uaddr, sqes_uaddr, sq_head, want);
+    let restricted = ctx.inner.lock().restricted_ops.clone();
+    let mut consumed = 0u32;
+    let mut queued_any = false;
+    for sqe in sqes.iter() {
+        if restricted.contains(&(sqe.opcode as u16)) {
+            if !post_cqe(ctx, sqe.user_data, -1, 0) {
+                break;
+            }
+            consumed += 1;
+            continue;
+        }
+        if sqe.opcode == IORING_OP_NOP {
+            if !post_cqe(ctx, sqe.user_data, 0, 0) {
+                break;
+            }
+            consumed += 1;
+        } else {
+            ensure_workers(ctx);
+            let f = resolve_open_file(&ctx.owner, ctx, sqe);
+            let wud = sqe.user_data;
+            {
+                let mut inner = ctx.inner.lock();
+                inner.active_requests.insert(wud);
+                match sqe.opcode {
+                    IORING_OP_TIMEOUT | IORING_OP_LINK_TIMEOUT => {
+                        inner.timeouts_active.insert(wud);
+                    }
+                    IORING_OP_POLL_ADD => {
+                        inner.poll_active.insert(wud);
+                    }
+                    _ => {}
+                }
+                inner.work_queue.push_back((*sqe, f));
+            }
+            queued_any = true;
+            consumed += 1;
+        }
+    }
+    if consumed > 0 {
+        {
+            let mut inner = ctx.inner.lock();
+            inner.sq_head = sq_head.wrapping_add(consumed);
+        }
+        unsafe {
+            core::ptr::write_volatile(
+                (sq_ring_uaddr + SQ_HEAD) as *mut u32,
+                sq_head.wrapping_add(consumed),
+            );
+        }
+        if queued_any {
+            crate::tasks::wake_io_waiters(ctx.ring_id());
+        }
+    }
+    Ok(consumed)
+}
+
+/// SQPOLL poller (Task 7): consumes the SQ ring without enter calls.
+/// Self-paced by 1-tick Sleep slices (sq_thread_idle is accepted but
+/// the poll granularity is one tick in v1 — power behaviour deferred).
+/// Pins the owner mm around consume_sq (snapshot/post_cqe touch user
+/// VAs); exits when the ring is released.
+fn sqpoll_thread(ring_id: u64) -> ! {
+    let ctx = match ring_ctx_by_id(ring_id) {
+        Some(c) => c,
+        None => loop {
+            crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id });
+        },
+    };
+    loop {
+        if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let (sq_u, cq_u, sqe_u) = {
+            let inner = ctx.inner.lock();
+            (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr)
+        };
+        if sq_u != 0 && cq_u != 0 && sqe_u != 0 {
+            let owner_cr3 = ctx.owner.lock().cr3;
+            repin_owner(&ctx, owner_cr3);
+            let _ = consume_sq(&ctx, sq_u, sqe_u, u32::MAX);
+            unsafe {
+                crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
+            }
+        }
+        let deadline = now_ticks().saturating_add(1);
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
+    }
+    crate::tasks::exit_current_thread(0);
+}
+
+/// Release a ring at last close (fsio::release_open_file hook):
+/// unregister the slot, cancel queued work with -ECANCELED CQEs
+/// (best effort — the CQ pages may still be mapped by the closer),
+/// and wake workers/pollers so they observe `released` and exit.
+/// Frames are intentionally not freed while mappings may exist
+/// (same lifetime rule as the pre-existing registry); the slot is
+/// reusable immediately.
+pub(crate) fn release_ring(slot: u32) {
+    let ctx = match ring_get(slot) {
+        Some(c) => c,
+        None => return,
+    };
+    if ctx
+        .released
+        .swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    {
+        let mut rings = RING_CTX.lock();
+        if (slot as usize) < rings.len() {
+            rings[slot as usize] = None;
+        }
+    }
+    let queued: alloc::vec::Vec<(IoUringSqe, Option<Arc<SpinLock<OpenFile>>>)> = {
+        let mut inner = ctx.inner.lock();
+        inner.work_queue.drain(..).collect()
+    };
+    for (w, _) in queued {
+        let wud = w.user_data;
+        ctx.inner.lock().active_requests.remove(&wud);
+        post_cqe(&ctx, wud, ECANCELED, 0);
+    }
+    crate::tasks::wake_pipe_waiters();
+    crate::tasks::wake_io_waiters(ctx.ring_id());
 }
 
 /// sys_io_uring_enter(fd, to_submit, min_complete, flags, sig) -> submitted
@@ -1886,121 +2353,34 @@ pub(super) fn sys_io_uring_enter(
     if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
         return EBADF;
     }
+    if !ctx.inner.lock().rings_enabled {
+        return EBADF;
+    }
 
     let mut submitted_total: u64 = 0;
     loop {
-        let (sq_ring_uaddr, cq_ring_uaddr, sqes_uaddr, sq_head) = {
-            let inner = ctx.inner.lock();
-            (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr, inner.sq_head)
-        };
-        if sq_ring_uaddr == 0 || cq_ring_uaddr == 0 || sqes_uaddr == 0 {
-            return submitted_total;
-        }
-        let sq_mask = ctx.sq_entries - 1;
-        let sq_tail = unsafe {
-            core::ptr::read_volatile((sq_ring_uaddr + SQ_TAIL) as *const u32)
-        };
-        // sq_head is an unmasked monotonic count (masked on publish
-        // broke clients after the first ring wrap: their tail-head
-        // grew without bound and get_sqe returned NULL).
-        let available = sq_tail.wrapping_sub(sq_head).min(ctx.sq_entries);
-        let want = to_submit.min(available);
-        if want > 0 {
-            let sqe_array_size = (want as usize) * SQE_SIZE;
-            if !validate_user_read_range(sqes_uaddr, sqe_array_size) {
-                return EFAULT;
+        if ctx.sqpoll {
+            // The SQPOLL poller consumes the SQ ring; enter(source)
+            // only wakes it and (with GETEVENTS) waits below.
+            crate::tasks::wake_io_waiters(ctx.ring_id());
+        } else {
+            let (sq_ring_uaddr, cq_ring_uaddr, sqes_uaddr) = {
+                let inner = ctx.inner.lock();
+                (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr)
+            };
+            if sq_ring_uaddr == 0 || cq_ring_uaddr == 0 || sqes_uaddr == 0 {
+                return submitted_total;
             }
-            if !validate_user_read_range(sq_ring_uaddr + SQ_ARRAY, 4) {
-                return EFAULT;
-            }
-            let sqes = snapshot_sqes(&ctx, sq_ring_uaddr, sqes_uaddr, sq_head, want);
-
-            // Split: NOPs inline; everything else to workers (Task 3
-            // decision — inline fast path re-enters per-opcode in
-            // Tasks 4-6 where readiness is provable).
-            let mut inline_sqes: alloc::vec::Vec<IoUringSqe> = alloc::vec::Vec::new();
-            let mut worker_sqes: alloc::vec::Vec<IoUringSqe> = alloc::vec::Vec::new();
-            for sqe in sqes.iter() {
-                if sqe.opcode == IORING_OP_NOP {
-                    inline_sqes.push(*sqe);
-                } else {
-                    worker_sqes.push(*sqe);
-                }
-            }
-
-            // Inline NOPs via batch claim + post_cqe-style publish.
-            if !inline_sqes.is_empty() {
-                let cq_mask = ctx.cq_entries - 1;
-                let claimed = {
-                    let mut inner = ctx.inner.lock();
-                    let head = unsafe { core::ptr::read_volatile((cq_ring_uaddr + CQ_HEAD) as *const u32) };
-                    let used = inner.cq_tail.wrapping_sub(head) & cq_mask;
-                    let free_slots = ctx.cq_entries - 1 - used;
-                    let c = (inline_sqes.len() as u32).min(free_slots);
-                    inner.cq_tail = inner.cq_tail.wrapping_add(c);
-                    c
-                };
-                let first_cqe = {
-                    let inner = ctx.inner.lock();
-                    inner.cq_tail.wrapping_sub(claimed)
-                };
-                let mut posted = 0u32;
-                for (i, sqe) in inline_sqes.iter().take(claimed as usize).enumerate() {
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            (cq_ring_uaddr + CQ_CQES + ((first_cqe + i as u32) & cq_mask) as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
-                            IoUringCqe { user_data: sqe.user_data, res: 0, flags: 0 },
-                        );
-                    }
-                    posted += 1;
-                }
-                unsafe {
-                    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                    core::ptr::write_volatile((cq_ring_uaddr + CQ_TAIL) as *mut u32, first_cqe.wrapping_add(posted));
-                }
-                if posted > 0 {
-                    crate::tasks::wake_io_waiters(ctx.ring_id());
-                }
-            }
-
-            if !worker_sqes.is_empty() {
-                ensure_workers(&ctx);
-                {
-                    let mut inner = ctx.inner.lock();
-                    for w in worker_sqes.iter() {
-                        // Resolve NOW (submission pins the file; the fd
-                        // may be closed before a worker runs).
-                        let f = resolve_open_file(&ctx.owner, &ctx, w);
-                        let wud = w.user_data;
-                        inner.active_requests.insert(wud);
-                        match w.opcode {
-                            IORING_OP_TIMEOUT | IORING_OP_LINK_TIMEOUT => {
-                                inner.timeouts_active.insert(wud);
-                            }
-                            IORING_OP_POLL_ADD => {
-                                inner.poll_active.insert(wud);
-                            }
-                            _ => {}
-                        }
-                        inner.work_queue.push_back((*w, f));
+            match consume_sq(&ctx, sq_ring_uaddr, sqes_uaddr, to_submit) {
+                Ok(n) => submitted_total += n as u64,
+                Err(()) => {
+                    return if submitted_total == 0 {
+                        EFAULT
+                    } else {
+                        submitted_total
                     }
                 }
-                crate::tasks::wake_io_waiters(ctx.ring_id());
             }
-
-            // Advance sq_head past everything consumed from the SQ ring
-            // (inline executed + worker-queued).
-            {
-                let mut inner = ctx.inner.lock();
-                inner.sq_head = sq_head.wrapping_add(want);
-            }
-            unsafe {
-                core::ptr::write_volatile(
-                    (sq_ring_uaddr + SQ_HEAD) as *mut u32,
-                    sq_head.wrapping_add(want),
-                );
-            }
-            submitted_total += want as u64;
         }
 
         if flags & IORING_ENTER_GETEVENTS == 0 {
