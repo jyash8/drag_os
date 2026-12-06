@@ -1004,6 +1004,12 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     // held would invert the order the first time an exec'd program with a
     // cloexec input fd ran.
     let mut cloexec_fds: Vec<Arc<SpinLock<crate::fs::vfs::OpenFile>>> = Vec::new();
+    // Resolve the exe path BEFORE taking process.lock(): resolution
+    // walks the fs (which fetches creds under process.lock()).
+    let exe_resolved = {
+        let cwd = t.process.lock().cwd.clone();
+        crate::fs::resolve_symlink_path(&crate::fs::canonicalize_path(&cwd, &path))
+    };
     {
         let mut old_p = t.process.lock();
         // process.cr3 already holds new_pml4 (set by the register closure);
@@ -1012,7 +1018,7 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
         old_p.cr3 = new_pml4;
         old_p.heap_brk = VirtAddr(main_bin_end);
         old_p.mmap_base = VirtAddr(0x0000_7000_0000_0000);
-        old_p.exe_path = crate::fs::canonicalize_path(&old_p.cwd, &path);
+        old_p.exe_path = exe_resolved;
         // Preserve open file descriptors across execve, ensuring fd 0, 1, 2 default to TtyDevice
         let tty_vnode = || Arc::new(SpinLock::new(crate::fs::vfs::OpenFile {
             vnode: crate::fs::vfs::VNode::TtyDevice { vt: 0 },

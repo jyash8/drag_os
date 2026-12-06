@@ -180,6 +180,47 @@ pub fn canonicalize_user(path: &str) -> alloc::string::String {
     canonicalize_path(&cwd, &full)
 }
 
+/// Resolve symlinks in the final component (repeatedly, bounded),
+/// returning the real path. Used for `/proc/self/exe`, which Linux
+/// reports fully resolved — programs like firefox's XPCOMGlueLoad
+/// derive their library directory from it, so a symlink path
+/// (`/usr/bin/firefox` -> `../lib/firefox/firefox-bin`) must resolve.
+pub fn resolve_symlink_path(path: &str) -> alloc::string::String {
+    let mut cur = canonicalize_path("/", path);
+    for _ in 0..40 {
+        let (parent, name) = match cur.rsplit_once('/') {
+            Some((p, n)) => (
+                if p.is_empty() {
+                    alloc::string::String::from("/")
+                } else {
+                    p.to_string()
+                },
+                n.to_string(),
+            ),
+            None => break,
+        };
+        let parent_node = match lookup(&parent) {
+            Some(crate::fs::vfs::VNode::FsNode { node, .. }) => node,
+            _ => break,
+        };
+        let child = match parent_node.lookup(&name) {
+            Ok(c) => c,
+            Err(_) => break,
+        };
+        match child.read_link() {
+            Ok(target) => {
+                cur = if target.starts_with('/') {
+                    canonicalize_path("/", &target)
+                } else {
+                    canonicalize_path(&parent, &target)
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    cur
+}
+
 pub fn lookup(path: &str) -> Option<VNode> {
     let (cwd, root) = match crate::tasks::current_thread() {
         Some(t) => {
