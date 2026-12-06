@@ -454,6 +454,9 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
                 0
             };
             crate::println!("[NULL-DEREF] pid={} rip={:#x} rsp={:#x} [rsp]={:#x} -> SIGSEGV", pid, stack_frame.instruction_pointer, rsp, ret0);
+            for (i, v) in vmas_dump.iter().enumerate() {
+                crate::dprintln!("  vma{} {:#x}-{:#x} prot={} kind={:?}", i, v.start, v.end, v.prot, v.kind);
+            }
             crate::tasks::exit_signal(11);
         }
         crate::println!(
