@@ -919,11 +919,11 @@ EOF
 # LANG = "C.UTF-8"
 # LC_ALL = "C.UTF-8"
 # EOF
-cat << 'EOF' > "$STAGING"/etc/draginit/35-epiphany.toml
+cat << 'EOF' > "$STAGING"/etc/draginit/35-firefox.toml
 [daemon]
-name = "epiphany"
+name = "firefox"
 path = "/bin/sh"
-args = ["-c", "exec /usr/bin/epiphany --new-window https://www.google.com >/dev/ttyS0 2>&1"]
+args = ["-c", "exec /usr/bin/firefox https://www.google.com >/dev/ttyS0 2>&1"]
 uid = 1000
 gid = 1000
 need = ["mywima"]
@@ -932,18 +932,14 @@ delay_ms = 4000
 [daemon.env]
 WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
 XDG_RUNTIME_DIR = "/run/user/1000"
-GDK_BACKEND = "wayland"
-WEBKIT_FORCE_SANDBOX = "0"
-WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS = "1"
-WEBKIT_DISABLE_COMPOSITING_MODE = "0"
-GLYCIN_DISABLE_SANDBOX = "i-know-the-risks"
+MOZ_ENABLE_WAYLAND = "1"
 HOME = "/home/user"
 USER = "user"
 XDG_CONFIG_HOME = "/home/user/.config"
 XDG_CACHE_HOME = "/home/user/.cache"
 XDG_DATA_HOME = "/home/user/.local/share"
 XDG_DATA_DIRS = "/usr/share"
-LD_LIBRARY_PATH = "/usr/lib/epiphany:/usr/lib:/lib"
+LD_LIBRARY_PATH = "/usr/lib/firefox:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
 EOF
@@ -1745,64 +1741,31 @@ if [ -f /tmp/cppthread ] && [ ! -f /home/jyash8/Projects/drag_os/initrd/cppthrea
     cp -p /tmp/cppthread "$STAGING"/cppthread
 fi
 
-# Epiphany browser and WebKitGTK (from Arch package, extracted to /tmp/opencode/ephy_extract)
-if [ -d /tmp/opencode/ephy_extract ]; then
-    mkdir -p "$STAGING"/usr/bin "$STAGING"/bin "$STAGING"/usr/lib
-    cp -p /tmp/opencode/ephy_extract/usr/bin/epiphany "$STAGING"/usr/bin/epiphany
-    cp -p /tmp/opencode/ephy_extract/usr/bin/epiphany "$STAGING"/epiphany
-    chmod +x "$STAGING"/usr/bin/epiphany
-    chmod +x "$STAGING"/epiphany
-    if [ -d /tmp/opencode/ephy_extract/usr/lib/epiphany ]; then
-        mkdir -p "$STAGING"/usr/lib/epiphany
-        cp -a /tmp/opencode/ephy_extract/usr/lib/epiphany/. "$STAGING"/usr/lib/epiphany/ 2>/dev/null || true
-        chmod +x "$STAGING"/usr/lib/epiphany/*.so* 2>/dev/null || true
-        chmod +x "$STAGING"/usr/lib/epiphany/ephy-profile-migrator 2>/dev/null || true
+# Firefox browser (official tarball extracted to /tmp/opencode/firefox_extract;
+# self-contained tree under usr/lib/firefox + system libs via ldd closure).
+if [ -f /tmp/opencode/firefox_extract/firefox-bin ]; then
+    mkdir -p "$STAGING/usr/bin" "$STAGING/usr/lib/firefox"
+    cp -a /tmp/opencode/firefox_extract/. "$STAGING/usr/lib/firefox/"
+    cat > "$STAGING/usr/bin/firefox" <<'FFEOF'
+#!/bin/sh
+exec /usr/lib/firefox/firefox-bin "$@"
+FFEOF
+    chmod +x "$STAGING/usr/bin/firefox" "$STAGING/usr/lib/firefox/firefox-bin"
+    stage_bin_with_libs /tmp/opencode/firefox_extract/firefox-bin
+    cp -p "$STAGING/usr/bin/firefox" "$STAGING/firefox"
+    # Desktop gschemas (also used by GTK clients generally).
+    mkdir -p "$STAGING/usr/share/glib-2.0/schemas"
+    if [ -d /usr/share/glib-2.0/schemas ]; then
+        cp -p /usr/share/glib-2.0/schemas/org.gnome.desktop.*.gschema.xml \
+              /usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
+              "$STAGING"/usr/share/glib-2.0/schemas/ 2>/dev/null || true
     fi
-    if [ -d /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0 ]; then
-        mkdir -p "$STAGING"/usr/lib/webkitgtk-6.0
-        cp -a /tmp/opencode/ephy_extract/usr/lib/webkitgtk-6.0/* "$STAGING"/usr/lib/webkitgtk-6.0/ 2>/dev/null || true
-        # Process stubs must be executable; a dump/restore round-trip can
-        # lose the bits and exec then fails with EACCES ("Web process crashed").
-        chmod +x "$STAGING"/usr/lib/webkitgtk-6.0/WebKitWebProcess \
-                 "$STAGING"/usr/lib/webkitgtk-6.0/WebKitNetworkProcess \
-                 "$STAGING"/usr/lib/webkitgtk-6.0/WebKitGPUProcess \
-                 "$STAGING"/usr/lib/webkitgtk-6.0/MiniBrowser \
-                 "$STAGING"/usr/lib/webkitgtk-6.0/jsc 2>/dev/null || true
+    if command -v glib-compile-schemas >/dev/null 2>&1; then
+        glib-compile-schemas "$STAGING"/usr/share/glib-2.0/schemas 2>/dev/null || true
     fi
-    cp -a /tmp/opencode/ephy_extract/usr/lib/lib* "$STAGING"/usr/lib/ 2>/dev/null || true
-    # Data files Epiphany/WebKit need at runtime (desktop entry, GSettings
-    # schema, icon, default bookmarks). Without the schema, GLib logs
-    # criticals and profile setup fails before any window appears.
-    if [ -d /tmp/opencode/ephy_extract/usr/share/epiphany ]; then
-        mkdir -p "$STAGING"/usr/share/epiphany
-        cp -a /tmp/opencode/ephy_extract/usr/share/epiphany/. "$STAGING"/usr/share/epiphany/ 2>/dev/null || true
-    fi
-    if [ -f /tmp/opencode/ephy_extract/usr/share/applications/org.gnome.Epiphany.desktop ]; then
-        mkdir -p "$STAGING"/usr/share/applications
-        cp -p /tmp/opencode/ephy_extract/usr/share/applications/org.gnome.Epiphany.desktop "$STAGING"/usr/share/applications/
-    fi
-    if [ -d /tmp/opencode/ephy_extract/usr/share/glib-2.0/schemas ]; then
-        mkdir -p "$STAGING"/usr/share/glib-2.0/schemas
-        cp -a /tmp/opencode/ephy_extract/usr/share/glib-2.0/schemas/. "$STAGING"/usr/share/glib-2.0/schemas/ 2>/dev/null || true
-        # Epiphany also reads org.gnome.desktop.background (wallpaper) via
-        # GSettings; without it startup aborts with "Settings schema
-        # 'org.gnome.desktop.background' is not installed". Compile must
-        # include the desktop schemas, so stage them from the host first.
-        if [ -d /usr/share/glib-2.0/schemas ]; then
-            cp -p /usr/share/glib-2.0/schemas/org.gnome.desktop.*.gschema.xml \
-                  /usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
-                  "$STAGING"/usr/share/glib-2.0/schemas/ 2>/dev/null || true
-        fi
-        if command -v glib-compile-schemas >/dev/null 2>&1; then
-            glib-compile-schemas "$STAGING"/usr/share/glib-2.0/schemas 2>/dev/null || true
-        fi
-    fi
-    if [ -f /tmp/opencode/ephy_extract/usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg ]; then
-        mkdir -p "$STAGING"/usr/share/icons/hicolor/scalable/apps
-        cp -p /tmp/opencode/ephy_extract/usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg "$STAGING"/usr/share/icons/hicolor/scalable/apps/
-    fi
+    echo "[build-fs] firefox staged in /usr/lib/firefox"
 else
-    echo "[build-fs] WARNING: /tmp/opencode/ephy_extract missing — epiphany will NOT be staged (35-epiphany unit will fail at exec)" >&2
+    echo "[build-fs] WARNING: /tmp/opencode/firefox_extract missing — firefox will NOT be staged (35-firefox unit will fail at exec)" >&2
 fi
 
 # Root compatibility symlinks/copies
@@ -1987,7 +1950,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphany sdl_vulkan_test pure_vulkan_test dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
+for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
       if [ -f "$STAGING/usr/bin/$bin" ]; then
         echo "rm /usr/bin/$bin"
         echo "write $STAGING/usr/bin/$bin /usr/bin/$bin"
@@ -2176,9 +2139,9 @@ _manifest_sig_new() {
       debugfs -w -R "write $STAGING/usr/share/glvnd/egl_vendor.d/$f /usr/share/glvnd/egl_vendor.d/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
     done
   fi
-  # Epiphany/WebKit libraries and data (binary itself is synced by the BATCH
+  # Firefox libraries and data (binary itself is synced by the BATCH
   # bin list above; these are the private lib dirs and /usr/share payloads).
-  for epidir in usr/lib/epiphany usr/lib/webkitgtk-6.0 usr/share/epiphany; do
+  for epidir in usr/lib/firefox; do
     if [ -d "$STAGING/$epidir" ]; then
       find "$STAGING/$epidir" -type d | while read d; do
         rel="${d#$STAGING/}"
@@ -2191,13 +2154,10 @@ _manifest_sig_new() {
       done
     fi
   done
-  for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
-                 usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
-                 usr/share/glib-2.0/schemas/org.gnome.Epiphany.enums.xml \
-                 usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml \
+  for epifile in usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml \
                  usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
                  usr/share/glib-2.0/schemas/gschemas.compiled \
-                 usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
+                 ; do
     if [ -f "$STAGING/$epifile" ]; then
       epidir=$(dirname "$epifile")
       debugfs -w -R "mkdir $epidir" "$ROOT/disk.img" >/dev/null 2>&1 || true
@@ -2582,7 +2542,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphany sdl_vulkan_test pure_vulkan_test dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
+for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
       if [ -f "$STAGING/usr/bin/$bin" ]; then
         echo "rm /usr/bin/$bin"
         echo "write $STAGING/usr/bin/$bin /usr/bin/$bin"
@@ -2741,9 +2701,9 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphan
       debugfs -w -R "write $STAGING/usr/share/glvnd/egl_vendor.d/$f /usr/share/glvnd/egl_vendor.d/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
     done
   fi
-  # Epiphany/WebKit libraries and data (binary itself is synced by the BATCH
+  # Firefox libraries and data (binary itself is synced by the BATCH
   # bin list above; these are the private lib dirs and /usr/share payloads).
-  for epidir in usr/lib/epiphany usr/lib/webkitgtk-6.0 usr/share/epiphany; do
+  for epidir in usr/lib/firefox; do
     if [ -d "$STAGING/$epidir" ]; then
       find "$STAGING/$epidir" -type d | while read d; do
         rel="${d#$STAGING/}"
@@ -2756,13 +2716,10 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot epiphan
       done
     fi
   done
-  for epifile in usr/share/applications/org.gnome.Epiphany.desktop \
-                 usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml \
-                 usr/share/glib-2.0/schemas/org.gnome.Epiphany.enums.xml \
-                 usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml \
+  for epifile in usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml \
                  usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml \
                  usr/share/glib-2.0/schemas/gschemas.compiled \
-                 usr/share/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg; do
+                 ; do
     if [ -f "$STAGING/$epifile" ]; then
       epidir=$(dirname "$epifile")
       debugfs -w -R "mkdir $epidir" "$ROOT/disk.img" >/dev/null 2>&1 || true
