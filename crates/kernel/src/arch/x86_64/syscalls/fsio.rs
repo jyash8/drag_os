@@ -374,8 +374,11 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     };
     let mut p = thread.process.lock();
 
+    let pid_dbg = p.pid;
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
+            if path.contains("iou_test") {
+            }
             *slot = Some(arc_vnode);
             // A reused slot can carry a stale O_CLOEXEC from an earlier fd;
             // write the caller's flag, don't inherit the old one.
@@ -579,6 +582,8 @@ pub(super) fn sys_close(fd: usize) -> u64 {
     };
     let vnode_arc = {
         let mut p = proc.lock();
+        if fd == 4 {
+        }
         if fd < p.fd_table.len() {
             let taken = p.fd_table[fd].take();
             if taken.is_some() {

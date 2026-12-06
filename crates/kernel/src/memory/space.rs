@@ -769,6 +769,16 @@ pub fn write_user_mem_cr3(cr3: PhysAddr, ptr: u64, buf: &[u8]) -> bool {
 }
 
 fn user_page_flags(addr: u64) -> Option<PageTableFlags> {
+    // Fault-stash process first: kernel workers (io_uring) run on the
+    // dummy kernel process while servicing another process's mm — the
+    // stash (set by fault_stash_set_process) names the real owner.
+    // try_lock only (caller may hold CPUS/process locks); None falls
+    // through to the current-thread path below.
+    if let Some(p) = crate::tasks::fault_process() {
+        if let Some(g) = p.try_lock() {
+            return user_page_flags_cr3(g.cr3, addr);
+        }
+    }
     // Use current process CR3 when available; read_cr3() may be KERNEL_CR3
     // in idle or interrupt context where user_pages_mapped is called.
     // Use try_lock to avoid deadlock when validate_user_range is called

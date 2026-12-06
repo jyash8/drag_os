@@ -158,6 +158,15 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // io_uring skeleton: NOP inline, file WRITE/READ via per-ring
+        // kernel workers, blocking GETEVENTS.
+        TestCase {
+            name: "io_uring_probe",
+            command: "/usr/bin/io_uring_probe; echo IOU_RC=$?",
+            expected: &["IOU_NOP PASS", "IOU_WRITEV_WORKER PASS", "IOU_READV_WORKER PASS", "IOU_GETEVENTS PASS", "IOU_DONE failures=0", "IOU_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

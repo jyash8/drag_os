@@ -280,7 +280,10 @@ struct RingInner {
     /// Kernel's write position in the CQ ring.
     cq_tail: u32,
     /// SQEs handed to per-ring workers (Task 3). Guarded by `inner`.
-    work_queue: alloc::collections::VecDeque<IoUringSqe>,
+    /// (SQE, OpenFile resolved at queue time — workers never re-resolve:
+    /// the fd may be closed by the time a worker runs, and Linux pins
+    /// the file reference at submission.)
+    work_queue: alloc::collections::VecDeque<(IoUringSqe, Option<Arc<SpinLock<OpenFile>>>)>,
     /// Number of kernel workers spawned for this ring (lazy, max 2).
     workers_spawned: u32,
     /// Backing frames, kept so they are not freed while the ring lives.
@@ -644,6 +647,34 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
 /// the fd needs a distinct tag for `mmap` to route it here.
 const IORING_FD_FLAG: u64 = 1 << 30;
 
+/// Pending CQEs on the ring behind `fd` (for poll readiness), plus the
+/// ring id for IoWait parking. None when `fd` is not a live ring.
+pub(super) fn ring_cq_pending(fd: usize) -> Option<(u32, u64)> {
+    let ctx = ring_from_fd(fd)?;
+    ring_cq_pending_ctx(&ctx)
+}
+
+/// Slot-based variant for poll: the caller already holds the OpenFile
+/// lock (poll's `vn` guard), so re-resolving via ring_from_fd would
+/// re-enter that same SpinLock on the same CPU.
+pub(super) fn ring_cq_pending_slot(slot: u32) -> Option<(u32, u64)> {
+    let ctx = ring_get(slot)?;
+    ring_cq_pending_ctx(&ctx)
+}
+
+fn ring_cq_pending_ctx(ctx: &RingContext) -> Option<(u32, u64)> {
+    let pending = {
+        let inner = ctx.inner.lock();
+        if inner.cq_ring_uaddr == 0 {
+            0
+        } else {
+            let head = unsafe { core::ptr::read_volatile((inner.cq_ring_uaddr + CQ_HEAD) as *const u32) };
+            inner.cq_tail.wrapping_sub(head) & (ctx.cq_entries - 1)
+        }
+    };
+    Some((pending, ctx.ring_id()))
+}
+
 /// True if `fd` is an io_uring ring descriptor.
 pub(super) fn is_ring_fd(fd: usize) -> bool {
     let t = match crate::tasks::current_thread() {
@@ -863,7 +894,8 @@ fn resolve_open_file(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingCon
         return None;
     }
     let p = owner.lock();
-    p.fd_table.get(target_fd as usize).cloned().flatten()
+    let r = p.fd_table.get(target_fd as usize).cloned().flatten();
+    r
 }
 
 /// Execute one SQE against the owner process WITHOUT holding
@@ -871,48 +903,48 @@ fn resolve_open_file(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingCon
 /// Shared by the inline fast path here and the per-ring workers
 /// (Task 3), which additionally pin the owner mm around the call.
 /// Returns the CQE `res` value.
-fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, sqe: &IoUringSqe) -> i64 {
+fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, sqe: &IoUringSqe, resolved: Option<&Arc<SpinLock<OpenFile>>>) -> i64 {
     match sqe.opcode {
         IORING_OP_NOP => 0,
         IORING_OP_READV => {
-            match resolve_open_file(owner, ctx, sqe) {
+            match resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe)) {
                 Some(f) => match do_read(&f, sqe.addr, sqe.len) {
                     Ok(n) => n as i64,
                     Err(e) => e as i64,
                 },
-                None => -(EBADF as i64),
+                None => EBADF as i64,
             }
         }
         IORING_OP_WRITEV => {
-            match resolve_open_file(owner, ctx, sqe) {
+            match resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe)) {
                 Some(f) => match do_write(&f, sqe.addr, sqe.len) {
                     Ok(n) => n as i64,
                     Err(e) => e as i64,
                 },
-                None => -(EBADF as i64),
+                None => EBADF as i64,
             }
         }
         IORING_OP_FSYNC => 0,
         IORING_OP_FALLOCATE => 0,
         IORING_OP_READ => {
-            match resolve_open_file(owner, ctx, sqe) {
+            match resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe)) {
                 Some(f) => match do_read_at(&f, sqe.addr, sqe.len, sqe.off) {
                     Ok(n) => n as i64,
                     Err(e) => e as i64,
                 },
-                None => -(EBADF as i64),
+                None => EBADF as i64,
             }
         }
         IORING_OP_WRITE => {
-            match resolve_open_file(owner, ctx, sqe) {
+            match resolved.cloned().or_else(|| resolve_open_file(owner, ctx, sqe)) {
                 Some(f) => match do_write_at(&f, sqe.addr, sqe.len, sqe.off) {
                     Ok(n) => n as i64,
                     Err(e) => e as i64,
                 },
-                None => -(EBADF as i64),
+                None => EBADF as i64,
             }
         }
-        _ => -(EINVAL as i64),
+        _ => EINVAL as i64,
     }
 }
 
@@ -952,12 +984,14 @@ fn ring_worker(ring_id: u64) -> ! {
     loop {
         let item = ctx.inner.lock().work_queue.pop_front();
         match item {
-            Some(sqe) => {
+            Some((sqe, resolved_file)) => {
                 let owner_cr3 = ctx.owner.lock().cr3;
                 unsafe {
                     crate::arch::x86_64::cpu::write_cr3(owner_cr3);
                 }
-                let res = execute_sqe(&ctx.owner, &ctx, &sqe);
+                crate::tasks::fault_stash_set_process(&ctx.owner);
+                let res = execute_sqe(&ctx.owner, &ctx, &sqe, resolved_file.as_ref());
+                crate::tasks::fault_stash_clear();
                 post_cqe(&ctx, sqe.user_data, res, 0);
                 unsafe {
                     crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
@@ -1055,98 +1089,158 @@ impl RingContext {
 pub(super) fn sys_io_uring_enter(
     fd: u64,
     to_submit: u32,
-    _min_complete: u32,
+    min_complete: u32,
     flags: u32,
     _sig: u64,
 ) -> u64 {
+    const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     let ctx = match ring_from_fd(fd as usize) {
         Some(c) => c,
         None => return EBADF,
     };
-
-    let (sq_ring_uaddr, cq_ring_uaddr, sqes_uaddr, sq_head) = {
-        let inner = ctx.inner.lock();
-        (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr, inner.sq_head)
-    };
-    if sq_ring_uaddr == 0 || cq_ring_uaddr == 0 || sqes_uaddr == 0 {
-        // The rings have not been mapped yet; there is nothing to submit.
-        return 0;
+    if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
+        return EBADF;
     }
 
-    let sq_mask = ctx.sq_entries - 1;
-
-    let sq_tail = unsafe {
-        core::ptr::read_volatile((sq_ring_uaddr + SQ_TAIL) as *const u32)
-    };
-    let available = (sq_tail.wrapping_sub(sq_head)) & sq_mask;
-    let to_submit = to_submit.min(available);
-    if to_submit == 0 {
-        return 0;
-    }
-
-    // Snapshot SQEs first (brief validation only; execution happens
-    // per-op below with NO locks held across IO).
-    let sqe_array_size = (to_submit as usize) * SQE_SIZE;
-    if !validate_user_read_range(sqes_uaddr, sqe_array_size) {
-        return EFAULT;
-    }
-    if !validate_user_read_range(sq_ring_uaddr + SQ_ARRAY, 4) {
-        return EFAULT;
-    }
-    let sqes = snapshot_sqes(&ctx, sq_ring_uaddr, sqes_uaddr, sq_head, to_submit);
-
-    // Execute inline, one by one. Claim CQ slots in batch under `inner`
-    // so concurrent workers (Task 3) cannot interleave tails: reserve
-    // `to_submit` slots, then post into them in order. Overflow beyond
-    // free CQ space: remaining SQEs stay pending (sq_head does not
-    // advance past posted ones) and SQ_DROPPED accounts the rest.
-    let mut claimed = 0u32;
-    {
-        let mut inner = ctx.inner.lock();
-        let head = unsafe { core::ptr::read_volatile((cq_ring_uaddr + CQ_HEAD) as *const u32) };
-        let cq_mask = ctx.cq_entries - 1;
-        let used = inner.cq_tail.wrapping_sub(head) & cq_mask;
-        let free_slots = ctx.cq_entries - 1 - used;
-        claimed = to_submit.min(free_slots);
-        if claimed < to_submit {
-            unsafe {
-                let p = (sq_ring_uaddr + SQ_DROPPED) as *mut u32;
-                core::ptr::write_volatile(p, core::ptr::read_volatile(p).wrapping_add(to_submit - claimed));
+    let mut submitted_total: u64 = 0;
+    loop {
+        let (sq_ring_uaddr, cq_ring_uaddr, sqes_uaddr, sq_head) = {
+            let inner = ctx.inner.lock();
+            (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr, inner.sq_head)
+        };
+        if sq_ring_uaddr == 0 || cq_ring_uaddr == 0 || sqes_uaddr == 0 {
+            return submitted_total;
+        }
+        let sq_mask = ctx.sq_entries - 1;
+        let sq_tail = unsafe {
+            core::ptr::read_volatile((sq_ring_uaddr + SQ_TAIL) as *const u32)
+        };
+        let available = (sq_tail.wrapping_sub(sq_head)) & sq_mask;
+        let want = to_submit.min(available);
+        if want > 0 {
+            let sqe_array_size = (want as usize) * SQE_SIZE;
+            if !validate_user_read_range(sqes_uaddr, sqe_array_size) {
+                return EFAULT;
             }
-        }
-        inner.cq_tail = inner.cq_tail.wrapping_add(claimed);
-    }
-    let cq_mask = ctx.cq_entries - 1;
-    let first_cqe = {
-        let inner = ctx.inner.lock();
-        inner.cq_tail.wrapping_sub(claimed)
-    };
-    let mut posted = 0u32;
-    for (i, sqe) in sqes.iter().take(claimed as usize).enumerate() {
-        let res = execute_sqe(&ctx.owner, &ctx, sqe);
-        unsafe {
-            core::ptr::write_unaligned(
-                (cq_ring_uaddr + CQ_CQES + ((first_cqe + i as u32) & cq_mask) as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
-                IoUringCqe { user_data: sqe.user_data, res: res as i32, flags: 0 },
-            );
-        }
-        posted += 1;
-    }
-    unsafe {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        core::ptr::write_volatile((cq_ring_uaddr + CQ_TAIL) as *mut u32, first_cqe.wrapping_add(claimed));
-        core::ptr::write_volatile(
-            (sq_ring_uaddr + SQ_HEAD) as *mut u32,
-            sq_head.wrapping_add(posted) & sq_mask,
-        );
-    }
-    {
-        let mut inner = ctx.inner.lock();
-        inner.sq_head = sq_head.wrapping_add(posted) & sq_mask;
-    }
+            if !validate_user_read_range(sq_ring_uaddr + SQ_ARRAY, 4) {
+                return EFAULT;
+            }
+            let sqes = snapshot_sqes(&ctx, sq_ring_uaddr, sqes_uaddr, sq_head, want);
 
-    let _ = flags;
-    posted as u64
+            // Split: NOPs inline; everything else to workers (Task 3
+            // decision — inline fast path re-enters per-opcode in
+            // Tasks 4-6 where readiness is provable).
+            let mut inline_sqes: alloc::vec::Vec<IoUringSqe> = alloc::vec::Vec::new();
+            let mut worker_sqes: alloc::vec::Vec<IoUringSqe> = alloc::vec::Vec::new();
+            for sqe in sqes.iter() {
+                if sqe.opcode == IORING_OP_NOP {
+                    inline_sqes.push(*sqe);
+                } else {
+                    worker_sqes.push(*sqe);
+                }
+            }
+
+            // Inline NOPs via batch claim + post_cqe-style publish.
+            if !inline_sqes.is_empty() {
+                let cq_mask = ctx.cq_entries - 1;
+                let claimed = {
+                    let mut inner = ctx.inner.lock();
+                    let head = unsafe { core::ptr::read_volatile((cq_ring_uaddr + CQ_HEAD) as *const u32) };
+                    let used = inner.cq_tail.wrapping_sub(head) & cq_mask;
+                    let free_slots = ctx.cq_entries - 1 - used;
+                    let c = (inline_sqes.len() as u32).min(free_slots);
+                    inner.cq_tail = inner.cq_tail.wrapping_add(c);
+                    c
+                };
+                let first_cqe = {
+                    let inner = ctx.inner.lock();
+                    inner.cq_tail.wrapping_sub(claimed)
+                };
+                let mut posted = 0u32;
+                for (i, sqe) in inline_sqes.iter().take(claimed as usize).enumerate() {
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            (cq_ring_uaddr + CQ_CQES + ((first_cqe + i as u32) & cq_mask) as u64 * CQE_SIZE as u64) as *mut IoUringCqe,
+                            IoUringCqe { user_data: sqe.user_data, res: 0, flags: 0 },
+                        );
+                    }
+                    posted += 1;
+                }
+                unsafe {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                    core::ptr::write_volatile((cq_ring_uaddr + CQ_TAIL) as *mut u32, first_cqe.wrapping_add(posted));
+                }
+                if posted > 0 {
+                    crate::tasks::wake_io_waiters(ctx.ring_id());
+                }
+            }
+
+            if !worker_sqes.is_empty() {
+                ensure_workers(&ctx);
+                {
+                    let mut inner = ctx.inner.lock();
+                    for w in worker_sqes.iter() {
+                        // Resolve NOW (submission pins the file; the fd
+                        // may be closed before a worker runs).
+                        let f = resolve_open_file(&ctx.owner, &ctx, w);
+                        inner.work_queue.push_back((*w, f));
+                    }
+                }
+                crate::tasks::wake_io_waiters(ctx.ring_id());
+            }
+
+            // Advance sq_head past everything consumed from the SQ ring
+            // (inline executed + worker-queued).
+            {
+                let mut inner = ctx.inner.lock();
+                inner.sq_head = sq_head.wrapping_add(want) & sq_mask;
+            }
+            unsafe {
+                core::ptr::write_volatile(
+                    (sq_ring_uaddr + SQ_HEAD) as *mut u32,
+                    sq_head.wrapping_add(want) & sq_mask,
+                );
+            }
+            submitted_total += want as u64;
+        }
+
+        if flags & IORING_ENTER_GETEVENTS == 0 {
+            return submitted_total;
+        }
+        // GETEVENTS: wait until min_complete CQEs are pending (or a
+        // signal is pending -> EINTR semantics: -EINTR if nothing was
+        // submitted this call, else the submitted count).
+        let need = if min_complete == 0 { 1 } else { min_complete };
+        let pending_cq = {
+            let inner = ctx.inner.lock();
+            if inner.cq_ring_uaddr == 0 {
+                0
+            } else {
+                let head = unsafe { core::ptr::read_volatile((inner.cq_ring_uaddr + CQ_HEAD) as *const u32) };
+                inner.cq_tail.wrapping_sub(head) & (ctx.cq_entries - 1)
+            }
+        };
+        if pending_cq >= need {
+            return submitted_total;
+        }
+        // Signal check (mirrors block_current_thread's pre-park check):
+        // a pending unblocked signal aborts the wait.
+        let sig_pending = crate::tasks::current_thread().map(|t| {
+            let p = t.process.lock();
+            (t.pending | p.pending) & !t.sigmask != 0
+        }).unwrap_or(false);
+        if sig_pending {
+            return if submitted_total == 0 { EINTR } else { submitted_total };
+        }
+        // Park baseline: record current wake seq so a post_cqe wake
+        // racing this park is not lost (park branch re-checks).
+        if let Some(mut t) = crate::tasks::current_thread() {
+            t.pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+            crate::tasks::set_current_thread(Some(t));
+        }
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id: ctx.ring_id() });
+        // Loop: re-submit any new SQEs, then re-check completions.
+    }
 }
 
 /// Read `len` bytes via a resolved OpenFile into the userspace buffer
@@ -1182,7 +1276,8 @@ fn do_write(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<u
         return Err(EFAULT);
     }
     let buf = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) }.to_vec();
-    open.write(&buf)
+    let r = open.write(&buf);
+    r
 }
 
 /// Read `len` bytes via a resolved OpenFile at `offset` into `addr`.
@@ -1192,7 +1287,7 @@ fn do_read_at(
     len: u32,
     offset: u64,
 ) -> Result<usize, u64> {
-    let open = open_arc.lock();
+    let mut open = open_arc.lock();
     if addr == 0 || len == 0 {
         return Ok(0);
     }
@@ -1208,9 +1303,9 @@ fn do_read_at(
             }
         }
         _ => {
-            // Fall back to a positional read for vnodes without read_at.
-            let mut o = open_arc.lock();
-            match o.read(&mut buf, 0) {
+            // Fall back to a cursor read for vnodes without read_at
+            // (same held guard — never re-lock the same OpenFile).
+            match open.read(&mut buf, 0) {
                 Ok(n) => n,
                 Err(e) => return Err(e),
             }

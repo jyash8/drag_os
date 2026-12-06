@@ -41,6 +41,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         let mut watch_stdin = false;
         let mut watch_pipe = false;
         let mut watch_input = false;
+        let mut watch_io_ring: Option<u64> = None;
         // ponytail: first input fd's (reader, dev) for the park below; last
         // wins if several event fds are polled (same as Linux: one waiter per
         // fd, we park once — levels stay correct, we re-poll on wakeup).
@@ -243,6 +244,30 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     }
                                 }
                             }
+                            VNode::IoUring { slot } => {
+                                // Readable iff CQEs are pending; park on
+                                // the ring's IoWait key (post_cqe wakes it).
+                                // The catch-all below used to mark rings
+                                // always-readable, breaking every
+                                // poll-driven io_uring client. NOTE: `vn`
+                                // (this OpenFile's lock) is held here — use
+                                // the slot directly, never ring_from_fd.
+                                if entry.events & POLLIN != 0 {
+                                    match crate::arch::x86_64::syscalls::io_uring::ring_cq_pending_slot(*slot) {
+                                        Some((pending, rid)) => {
+                                            if pending > 0 {
+                                                revents |= POLLIN;
+                                            } else {
+                                                watch_io_ring = Some(rid);
+                                            }
+                                        }
+                                        None => revents |= POLLNVAL,
+                                    }
+                                }
+                                if entry.events & POLLOUT != 0 {
+                                    revents |= POLLOUT;
+                                }
+                            }
                             _ => {
                                 if entry.events & POLLIN != 0 {
                                     revents |= POLLIN;
@@ -291,7 +316,15 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
             }
         }
 
-        if watch_pipe || watch_stdin {
+        if let Some(rid) = watch_io_ring {
+            // Record baseline before parking (lost-wakeup closure in
+            // the IoWait park branch compares IO_WAKE_SEQ).
+            if let Some(mut t) = crate::tasks::current_thread() {
+                t.pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+                crate::tasks::set_current_thread(Some(t));
+            }
+            block_current_thread(PendingBlock::IoWait { ring_id: rid });
+        } else if watch_pipe || watch_stdin {
             block_current_thread(PendingBlock::EpollWait { deadline });
         } else if watch_input {
             if timeout > 0 {

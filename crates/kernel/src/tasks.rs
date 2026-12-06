@@ -996,6 +996,19 @@ pub fn fault_stash_set(t: &Thread) {
     FAULT_TID[me].store(t.id, Ordering::Relaxed);
 }
 
+/// Stash an explicit process for the fault path (kernel workers whose
+/// current thread is the dummy kernel process, not the ring owner).
+/// Same lifetime discipline: the caller must keep the Arc alive across
+/// the stashed region (workers hold `Arc<RingContext>` → owner).
+pub fn fault_stash_set_process(p: &Arc<SpinLock<Process>>) {
+    let me = crate::smp::current_cpu_id() as usize;
+    FAULT_PROC[me].store(Arc::as_ptr(p) as u64, Ordering::Relaxed);
+    let mm = p.lock().mm_lock.clone();
+    FAULT_MM[me].store(Arc::as_ptr(&mm) as u64, Ordering::Relaxed);
+    core::mem::forget(mm);
+    FAULT_TID[me].store(0, Ordering::Relaxed);
+}
+
 /// Clear this CPU's fault stash (see above for discipline).
 pub fn fault_stash_clear() {
     let me = crate::smp::current_cpu_id() as usize;
