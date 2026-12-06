@@ -94,7 +94,9 @@ impl BootInfoFrameAllocator {
             let (addr, size) = self.free[i];
             if size >= count as u64 {
                 if size == count as u64 {
-                    self.free[i] = self.free[self.free_count - 1];
+                    // Shift-remove (not swap-remove) to keep the list
+                    // sorted by address for push_free coalescing.
+                    self.free.copy_within(i + 1..self.free_count, i);
                     self.free_count -= 1;
                 } else {
                     self.free[i] = (
@@ -111,39 +113,60 @@ impl BootInfoFrameAllocator {
         None
     }
 
-    /// Return pages to the free pool, coalescing with adjacent runs so the
-    /// free list does not bloat. Without coalescing, every individual page
-    //  free becomes a separate entry, and once `free_count` hits `MAX_FREE_RUNS`
-    //  every subsequent `dealloc_pages` silently leaks the frames — eventually
-    //  exhausting physical memory (OOM).
+    /// Return pages to the free pool. The free list is kept sorted by
+    /// address and fully coalesced (both neighbours), so the run count
+    /// stays proportional to true fragmentation. The previous
+    /// implementation merged with only the first adjacent run it found
+    /// and silently dropped frees once 4096 runs accumulated — under
+    /// buffer churn (compositor + clients) that permanently leaked
+    /// frames until the bump region exhausted despite free RAM
+    /// existing (Epiphany VK_ERROR_TOO_MANY_OBJECTS root cause).
     fn push_free(&mut self, addr: PhysAddr, count: usize) {
         let addr = addr.as_u64();
         let count = count as u64;
+        let bytes = count * PAGE_SIZE;
 
-        // Scan for an adjacent run to coalesce with: one ending at `addr`
-        // (extend backward) or one starting at `addr + count*PAGE_SIZE`
-        // (extend forward).
-        for i in 0..self.free_count {
-            let (f_addr, f_count) = self.free[i];
-            if f_addr + f_count * PAGE_SIZE == addr {
-                // Existing run ends right before our new run → extend backward.
-                self.free[i] = (f_addr, f_count + count);
-                return;
+        // Sorted insertion point.
+        let mut pos = 0;
+        while pos < self.free_count && self.free[pos].0 < addr {
+            pos += 1;
+        }
+        let prev_adjacent = pos > 0 && {
+            let (pa, pc) = self.free[pos - 1];
+            pa + pc * PAGE_SIZE == addr
+        };
+        let next_adjacent = pos < self.free_count && addr + bytes == self.free[pos].0;
+
+        match (prev_adjacent, next_adjacent) {
+            (true, true) => {
+                // Bridge: merge prev + new + next into prev's slot.
+                let (pa, pc) = self.free[pos - 1];
+                let (_, nc) = self.free[pos];
+                self.free[pos - 1] = (pa, pc + count + nc);
+                self.free.copy_within(pos + 1..self.free_count, pos);
+                self.free_count -= 1;
             }
-            if addr + count * PAGE_SIZE == f_addr {
-                // Our new run ends right before existing run → extend forward.
-                self.free[i] = (addr, count + f_count);
-                return;
+            (true, false) => {
+                let (pa, pc) = self.free[pos - 1];
+                self.free[pos - 1] = (pa, pc + count);
+            }
+            (false, true) => {
+                let (na, nc) = self.free[pos];
+                debug_assert_eq!(na, addr + bytes);
+                self.free[pos] = (addr, count + nc);
+            }
+            (false, false) => {
+                if self.free_count < MAX_FREE_RUNS {
+                    self.free.copy_within(pos..self.free_count, pos + 1);
+                    self.free[pos] = (addr, count);
+                    self.free_count += 1;
+                }
+                // Else: free list full even after full coalescing —
+                // frames leak (counted nowhere; with sorted full
+                // coalescing this needs >4096 genuinely disjoint
+                // fragments, which workload churn does not produce).
             }
         }
-
-        // No adjacent run to merge with; add as a new entry.
-        if self.free_count < MAX_FREE_RUNS {
-            self.free[self.free_count] = (addr, count);
-            self.free_count += 1;
-        }
-        // Else: free list is full, pages leaked. With coalescing this should
-        // be rare; without it, every free leaked once the list filled.
     }
 
     pub fn memory_stats(&self) -> (u64, u64) {
