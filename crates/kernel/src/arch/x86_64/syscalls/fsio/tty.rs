@@ -449,6 +449,75 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
         }
         return super::ENOTTY;
     }
+    // TIOCGPTLCK = 0x80045439 (query PTY slave lock state, master only;
+    // _IOR('T', 0x39, int) per asm-generic/ioctls.h)
+    if cmd == 0x80045439 {
+        if !validate_user_write_range(argp, core::mem::size_of::<i32>()) {
+            return EFAULT;
+        }
+        if let Some(arc_vnode) = &arc_opt {
+            let of = arc_vnode.lock();
+            if let crate::fs::vfs::VNode::PtyMaster(pty) = &of.vnode {
+                let locked = pty.lock().locked;
+                drop(of);
+                unsafe { *(argp as *mut i32) = if locked { 1 } else { 0 }; }
+                return 0;
+            }
+            return super::ENOTTY;
+        }
+    }
+    // TIOCOUTQ = 0x5411 (bytes in output queue)
+    if cmd == 0x5411 {
+        if !validate_user_write_range(argp, core::mem::size_of::<i32>()) {
+            return EFAULT;
+        }
+        if let Some(arc_vnode) = &arc_opt {
+            let of = arc_vnode.lock();
+            let n = match &of.vnode {
+                // Master: bytes written but not yet consumed by the slave.
+                crate::fs::vfs::VNode::PtyMaster(pty) => pty.lock().m2s.len() as i32,
+                // Slave: output moves straight into the master buffer, so
+                // the line-discipline output queue is empty (Linux: 0).
+                crate::fs::vfs::VNode::PtySlave(_) => 0,
+                crate::fs::vfs::VNode::TtyDevice { .. } => 0,
+                _ => return super::ENOTTY,
+            };
+            drop(of);
+            unsafe { *(argp as *mut i32) = n; }
+            return 0;
+        }
+    }
+    // TIOCSTI = 0x5412 (inject a byte into the input queue, as if typed)
+    if cmd == 0x5412 {
+        if !validate_user_read_range(argp, 1) {
+            return EFAULT;
+        }
+        let b = unsafe { *(argp as *const u8) };
+        if let Some(arc_vnode) = &arc_opt {
+            let of = arc_vnode.lock();
+            match &of.vnode {
+                crate::fs::vfs::VNode::PtySlave(pty) => {
+                    let pty = pty.clone();
+                    drop(of);
+                    crate::fs::pty::pty_inject(&pty, b);
+                    return 0;
+                }
+                crate::fs::vfs::VNode::TtyDevice { vt } => {
+                    let vt = *vt;
+                    drop(of);
+                    let (act, eff_vt) = if vt == 0 {
+                        let active = crate::graphics::vt::active_vt_number();
+                        (crate::tty::input_byte(active, b), active)
+                    } else {
+                        (crate::tty::input_byte(vt, b), vt)
+                    };
+                    crate::tty::dispatch(act, eff_vt);
+                    return 0;
+                }
+                _ => return super::ENOTTY,
+            }
+        }
+    }
     // TIOCGPTPEER = 0x5441 (Safely open the slave side of a pty master).
     // Linux returns a fresh fd for the peer; argp holds open flags.
     // OpenSSH >= 9.x uses this as its primary slave-open path — without it
@@ -572,6 +641,14 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         });
         // Make this group the terminal's foreground group.
         crate::tty::set_fg_pgid(vt, with_current_process(|p| p.pgid as i32));
+        if let Some(arc_vnode) = &arc_opt {
+            let of = arc_vnode.lock();
+            if let crate::fs::vfs::VNode::PtySlave(pty) = &of.vnode {
+                let mut pp = pty.lock();
+                pp.pgrp = with_current_process(|p| p.pgid as i32);
+                pp.fg_explicit = true;
+            }
+        }
         return 0;
     }
     // TIOCNOTTY = 0x5422
@@ -613,12 +690,21 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
             let of = arc_vnode.lock();
             match &of.vnode {
                 crate::fs::vfs::VNode::PtyMaster(pty) | crate::fs::vfs::VNode::PtySlave(pty) => {
-                    pty.lock().termios
+                    Some(pty.lock().termios)
                 }
-                _ => crate::fs::pty::Termios::default(),
+                _ => None,
             }
         } else {
-            crate::fs::pty::Termios::default()
+            None
+        };
+        // isatty() is TCGETS success: a non-terminal must fail ENOTTY,
+        // never report fabricated defaults (Linux behaviour).
+        let Some(termios) = termios else {
+            if arc_opt.is_some() {
+                return super::ENOTTY;
+            }
+            // Bad fd: fall out of this block to the EBADF tail below.
+            return super::EBADF;
         };
 
         unsafe {
@@ -652,8 +738,10 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                     let new_termios = unsafe { core::ptr::read(argp as *const crate::fs::pty::Termios) };
                     pty.lock().termios = new_termios;
                 }
-                _ => {}
+                _ => return super::ENOTTY,
             }
+        } else {
+            return super::EBADF;
         }
         return 0;
     }
@@ -662,16 +750,27 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         if !validate_user_write_range(argp, 44) {
             return EFAULT;
         }
-        let termios = if let Some(arc_vnode) = &arc_opt {
+        let termios_opt = if let Some(arc_vnode) = &arc_opt {
             let of = arc_vnode.lock();
             match &of.vnode {
                 crate::fs::vfs::VNode::PtyMaster(pty) | crate::fs::vfs::VNode::PtySlave(pty) => {
-                    pty.lock().termios
+                    Some(pty.lock().termios)
                 }
-                _ => crate::fs::pty::Termios::default(),
+                crate::fs::vfs::VNode::TtyDevice { vt } => {
+                    let vt = *vt;
+                    drop(of);
+                    Some(crate::tty::termios(vt))
+                }
+                _ => None,
             }
         } else {
-            crate::fs::pty::Termios::default()
+            None
+        };
+        let Some(termios) = termios_opt else {
+            if arc_opt.is_some() {
+                return super::ENOTTY;
+            }
+            return super::EBADF;
         };
 
         unsafe {
@@ -709,8 +808,10 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                     }
                     pty.lock().termios = termios;
                 }
-                _ => {}
+                _ => return super::ENOTTY,
             }
+        } else {
+            return super::EBADF;
         }
         return 0;
     }
@@ -749,14 +850,17 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                         with_current_process(|p| p.pid)
                     }
                 }
-                _ => {
-                    drop(of);
-                    with_current_process(|p| p.pid)
-                }
+                _ => 0,
             }
         } else {
-            with_current_process(|p| p.pid)
+            0
         };
+        if global_fg == 0 {
+            if arc_opt.is_some() {
+                return super::ENOTTY;
+            }
+            return super::EBADF;
+        }
         let pgid = with_current_process(|p| {
             p.namespaces
                 .pidns
@@ -801,7 +905,10 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
             let of = arc_vnode.lock();
             match &of.vnode {
                 crate::fs::vfs::VNode::PtyMaster(pty) | crate::fs::vfs::VNode::PtySlave(pty) => {
-                    pty.lock().pgrp = new_pgid;
+                    let mut pp = pty.lock();
+                    pp.pgrp = new_pgid;
+                    pp.fg_explicit = true;
+                    drop(pp);
                     // A group moved into the foreground must be woken if it is
                     // parked in the terminal-job-control wait. `tcsetpgrp` is
                     // the other half of SIGCONT: a shell that foregrounds a
@@ -835,16 +942,22 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                 return 0;
             }
         }
-        let ws = if let Some(arc_vnode) = &arc_opt {
+        let ws_opt = if let Some(arc_vnode) = &arc_opt {
             let of = arc_vnode.lock();
             match &of.vnode {
                 crate::fs::vfs::VNode::PtyMaster(pty) | crate::fs::vfs::VNode::PtySlave(pty) => {
-                    pty.lock().winsize
+                    Some(pty.lock().winsize)
                 }
-                _ => crate::fs::pty::WinSize::default(),
+                _ => None,
             }
         } else {
-            crate::fs::pty::WinSize::default()
+            None
+        };
+        let Some(ws) = ws_opt else {
+            if arc_opt.is_some() {
+                return super::ENOTTY;
+            }
+            return super::EBADF;
         };
 
         unsafe {
@@ -874,7 +987,7 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                 if changed {
                     let pgid = crate::tty::get_fg_pgid(vt);
                     if pgid > 0 {
-                        crate::arch::x86_64::syscalls::proc::sys_kill(pgid as i64, 28);
+                        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgid as i64, 28);
                     }
                 }
                 return 0;
@@ -883,10 +996,12 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         // ponytail: signal after locks drop — set_winsize's SIGWINCH goes
         // through sys_kill (PROCESS_TABLE → SCHEDULER); the OpenFile/pty
         // guards must not be held across it (see PtyPair::set_winsize).
+        let mut handled = false;
         let pgrp = if let Some(arc_vnode) = &arc_opt {
             let of = arc_vnode.lock();
             match &of.vnode {
                 crate::fs::vfs::VNode::PtyMaster(pty) | crate::fs::vfs::VNode::PtySlave(pty) => {
+                    handled = true;
                     pty.lock().set_winsize(ws)
                 }
                 _ => 0,
@@ -894,8 +1009,17 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         } else {
             0
         };
+        if !handled {
+            if arc_opt.is_some() {
+                return super::ENOTTY;
+            }
+            return super::EBADF;
+        }
         if pgrp > 0 {
-            super::proc::sys_kill(pgrp as i64, super::super::super::abi::SIGWINCH);
+            crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(
+                pgrp as i64,
+                super::super::super::abi::SIGWINCH,
+            );
         }
         return 0;
     }

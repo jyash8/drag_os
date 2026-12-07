@@ -11,6 +11,7 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
+    vec::Vec,
 };
 use crate::arch::sync::spinlock::SpinLock;
 use crate::tasks::{block_current_thread, wake_pipe_waiters, PendingBlock};
@@ -109,7 +110,16 @@ pub struct PtyPair {
     pub mode: u32,
     pub locked: bool,
     pub packet_mode: bool,
+    /// Pending master packet-mode control bits (TIOCPKT_FLUSH_READ=1,
+    /// FLUSH_WRITE=2, STOP=4, START=8), OR'd into the next packet byte.
+    pub packet_pending: u8,
     pub pgrp: i32,
+    /// True once a foreground group was claimed explicitly (tcsetpgrp or
+    /// TIOCSCTTY on this pair). Hangup SIGHUP is sent only then: `pgrp`
+    /// otherwise holds the opener's pid as a job-control convenience
+    /// default, and signalling it on last-master-close would make every
+    /// program that merely opens/closes a pty kill itself.
+    pub fg_explicit: bool,
     pub winsize: WinSize,
     pub termios: Termios,
 
@@ -130,6 +140,16 @@ pub struct PtyPair {
 
     pub master_open: bool,
     pub slave_open: bool,
+    /// True once any slave open description has existed. Distinguishes
+    /// "slave not opened yet" (master read blocks / EAGAIN) from "slave
+    /// opened then closed" (master read fails EIO) — Linux treats only
+    /// the latter as hangup.
+    pub slave_opened_once: bool,
+    /// Signal characters seen by master_write, to be delivered by the
+    /// caller AFTER dropping the pair lock (sys_kill takes
+    /// PROCESS_TABLE -> SCHEDULER; signalling under the pair lock risks
+    /// inverting against exit teardown taking the pair lock).
+    pub pending_sigs: Vec<i32>,
     /// Open-description counts per side. dup()/fork() share one OpenFile
     /// (one description) so only open()/last-close move these. The bools
     /// above are derived from the counters.
@@ -139,6 +159,10 @@ pub struct PtyPair {
 
 impl PtyPair {
     pub fn new(id: u32) -> Self {
+        // Linux fresh pty winsize is 0x0 (not 24x80); termios defaults
+        // are the pty driver's (iflag ICRNL|IXON), not the VT defaults.
+        let mut termios = Termios::default();
+        termios.c_iflag = ICRNL | IXON;
         Self {
             id,
             uid: 0,
@@ -146,9 +170,16 @@ impl PtyPair {
             mode: 0o620,
             locked: true, // PTY slaves start locked per Unix98 spec
             packet_mode: false,
+            packet_pending: 0,
             pgrp: 0,
-            winsize: WinSize::default(),
-            termios: Termios::default(),
+            fg_explicit: false,
+            winsize: WinSize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+            termios,
             m2s: VecDeque::with_capacity(1024),
             canon_buf: VecDeque::with_capacity(256),
             s2m: VecDeque::with_capacity(1024),
@@ -156,6 +187,8 @@ impl PtyPair {
             flow_stopped: false,
             master_open: true,
             slave_open: false,
+            slave_opened_once: false,
+            pending_sigs: Vec::new(),
             master_count: 0,
             slave_count: 0,
         }
@@ -182,6 +215,21 @@ impl PtyPair {
 
     pub fn master_read(&mut self, buf: &mut [u8], nonblock: bool) -> Result<usize, u64> {
         loop {
+            if self.packet_mode && (!self.s2m.is_empty() || self.packet_pending != 0) {
+                // Packet mode: byte 0 is the packet byte (pending event
+                // bits, TIOCPKT_DATA=0 for plain data), followed by data.
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.packet_pending;
+                self.packet_pending = 0;
+                let n = core::cmp::min(buf.len() - 1, self.s2m.len());
+                for b in buf[1..1 + n].iter_mut() {
+                    *b = self.s2m.pop_front().unwrap();
+                }
+                wake_pipe_waiters();
+                return Ok(n + 1);
+            }
             if !self.s2m.is_empty() {
                 let n = core::cmp::min(buf.len(), self.s2m.len());
                 for b in buf[..n].iter_mut() {
@@ -190,9 +238,11 @@ impl PtyPair {
                 wake_pipe_waiters();
                 return Ok(n);
             }
-            if !self.slave_open {
-                // Slave has closed: EOF
-                return Ok(0);
+            if !self.slave_open && self.slave_opened_once {
+                // Slave was opened then closed: Linux master read fails
+                // EIO once the buffered output is drained (never-opened
+                // is EAGAIN/block, handled by the caller loop).
+                return Err(crate::arch::x86_64::syscalls::EIO);
             }
             if nonblock {
                 return Err(crate::arch::x86_64::syscalls::EAGAIN);
@@ -249,33 +299,37 @@ impl PtyPair {
                     //    with IXON cannot be frozen or signalled by ^S/^Q.
                     if is_xon && b != 0 {
                         if b == v_stop {
+                            if !self.flow_stopped && self.packet_mode {
+                                self.packet_pending |= 4; // TIOCPKT_STOP
+                            }
                             self.flow_stopped = true;
                             continue;
                         }
                         if b == v_start {
+                            if self.flow_stopped && self.packet_mode {
+                                self.packet_pending |= 8; // TIOCPKT_START
+                            }
                             self.flow_stopped = false;
                             continue;
                         }
                     }
 
-                    // 2. Check signal characters (ISIG)
+                    // 2. Check signal characters (ISIG). Delivery is
+                    // deferred to the wrapper (after the pair lock drops):
+                    // sys_kill takes PROCESS_TABLE/SCHEDULER, and a target
+                    // exiting concurrently re-takes this pair lock on
+                    // close — signalling under it inverts the order.
                     if is_isig {
                         if b == v_intr && v_intr != 0 {
-                            if self.pgrp > 0 {
-                                crate::arch::x86_64::syscalls::sys_kill(self.pgrp as i64, 2); // SIGINT
-                            }
+                            self.pending_sigs.push(2); // SIGINT
                             continue;
                         }
                         if b == v_quit && v_quit != 0 {
-                            if self.pgrp > 0 {
-                                crate::arch::x86_64::syscalls::sys_kill(self.pgrp as i64, 3); // SIGQUIT
-                            }
+                            self.pending_sigs.push(3); // SIGQUIT
                             continue;
                         }
                         if b == v_susp && v_susp != 0 {
-                            if self.pgrp > 0 {
-                                crate::arch::x86_64::syscalls::sys_kill(self.pgrp as i64, 20); // SIGTSTP
-                            }
+                            self.pending_sigs.push(20); // SIGTSTP
                             continue;
                         }
                     }
@@ -436,29 +490,55 @@ impl PtyPair {
     }
 
     pub fn slave_read(&mut self, buf: &mut [u8], nonblock: bool) -> Result<usize, u64> {
-        loop {
-            if !self.m2s.is_empty() {
-                let n = core::cmp::min(buf.len(), self.m2s.len());
+        self.slave_read_inner(buf, nonblock, false)
+    }
+
+    /// `force` bypasses the raw-mode VMIN gate (VTIME expiry path in the
+    /// blocking wrapper returns whatever is queued).
+    pub fn slave_read_inner(&mut self, buf: &mut [u8], nonblock: bool, force: bool) -> Result<usize, u64> {
+        const ICANON_R: u32 = 0o2;
+        let canon = self.termios.c_lflag & ICANON_R != 0;
+        let vmin = self.termios.c_cc[6] as usize; // VMIN
+        let vtime = self.termios.c_cc[5] as usize; // VTIME
+        if !self.m2s.is_empty() {
+            let ready = if canon || force {
+                true
+            } else {
+                // Raw mode: do not return until VMIN bytes are queued
+                // (capped by the caller's buffer, as on Linux).
+                self.m2s.len() >= vmin.min(buf.len())
+            };
+            if ready {
+                let mut n = core::cmp::min(buf.len(), self.m2s.len());
+                if canon {
+                    // Canonical reads return at most one line, even when
+                    // more lines are already queued behind it.
+                    if let Some(pos) = self.m2s.iter().position(|&b| b == b'\n') {
+                        n = n.min(pos + 1);
+                    }
+                }
                 for b in buf[..n].iter_mut() {
                     *b = self.m2s.pop_front().unwrap();
                 }
                 wake_pipe_waiters();
                 return Ok(n);
             }
-            // VEOF (Ctrl+D) on empty line: signal EOF to reader
-            if self.eof_pending {
-                self.eof_pending = false;
-                return Ok(0);
-            }
-            if !self.master_open {
-                // Master has closed: EOF
-                return Ok(0);
-            }
-            if nonblock {
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
-            }
-            return Err(crate::arch::x86_64::syscalls::EAGAIN);
+            // Below VMIN: fall through to EOF/hangup checks, else EAGAIN.
         }
+        // VEOF (Ctrl+D) on empty line: signal EOF to reader
+        if self.eof_pending {
+            self.eof_pending = false;
+            return Ok(0);
+        }
+        if !self.master_open {
+            // Master has closed: EOF after draining (repeatedly, as Linux).
+            return Ok(0);
+        }
+        if !canon && !nonblock && vmin == 0 && vtime == 0 && self.m2s.is_empty() {
+            // VMIN=0,VTIME=0 on a blocking fd: poll-like immediate 0.
+            return Ok(0);
+        }
+        Err(crate::arch::x86_64::syscalls::EAGAIN)
     }
 
     pub fn slave_write(&mut self, buf: &[u8], nonblock: bool) -> Result<usize, u64> {
@@ -468,7 +548,8 @@ impl PtyPair {
                 return Err(crate::arch::x86_64::syscalls::EAGAIN);
             }
             if !self.master_open {
-                return Err(crate::arch::x86_64::syscalls::EPIPE);
+                // Linux: slave write after master close fails EIO.
+                return Err(crate::arch::x86_64::syscalls::EIO);
             }
             let space = PTY_BUF_CAPACITY.saturating_sub(self.s2m.len());
             if space > 0 {
@@ -609,6 +690,7 @@ pub fn pty_acquire(pair: &Arc<SpinLock<PtyPair>>, is_master: bool) {
     } else {
         p.slave_count += 1;
         p.slave_open = true;
+        p.slave_opened_once = true;
     }
 }
 
@@ -618,26 +700,73 @@ pub fn pty_acquire(pair: &Arc<SpinLock<PtyPair>>, is_master: bool) {
 /// Call with no locks held: takes pty lock (leaf), then SCHEDULER via the
 /// wake (same as the existing pipe-close path), then PTY_TABLE (leaf).
 /// Established: tasks.rs exit teardown / fsio.rs sys_close hold no locks here.
+const HUPCL_BIT: u32 = 0o2000;
+
 pub fn pty_release(pair: &Arc<SpinLock<PtyPair>>, is_master: bool) {
-    let (empty, id) = {
+    let (empty, id, hangup_pgrp) = {
         let mut p = pair.lock();
         if is_master {
             p.master_count = p.master_count.saturating_sub(1);
             if p.master_count == 0 {
                 p.master_open = false;
             }
+            // Last master close hangs up the slave: with HUPCL set, the
+            // foreground group gets SIGHUP (+SIGCONT for stopped members),
+            // exactly as Linux's do_tty_hangup. Delivered below, after
+            // the pair lock drops.
+            let hp = if p.master_count == 0 && p.fg_explicit && p.termios.c_cflag & HUPCL_BIT != 0 && p.pgrp > 0 {
+                p.pgrp
+            } else {
+                0
+            };
+            (p.master_count == 0 && p.slave_count == 0, p.id, hp)
         } else {
             p.slave_count = p.slave_count.saturating_sub(1);
             if p.slave_count == 0 {
                 p.slave_open = false;
             }
+            (p.master_count == 0 && p.slave_count == 0, p.id, 0)
         }
-        (p.master_count == 0 && p.slave_count == 0, p.id)
     };
+    if hangup_pgrp > 0 {
+        // SIGHUP, then SIGCONT so stopped members can act on the HUP
+        // (mirrors do_tty_hangup's order).
+        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(hangup_pgrp as i64, 1); // SIGHUP
+        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(hangup_pgrp as i64, 18); // SIGCONT
+    }
     crate::tasks::wake_pipe_waiters();
     if empty {
         remove_pty(id);
     }
+}
+
+/// Drain deferred line-discipline signals from the pair. Call with no
+/// locks held, then deliver via sys_kill_pgrp.
+pub fn take_pending_sigs(pair: &Arc<SpinLock<PtyPair>>) -> (i32, Vec<i32>) {
+    let mut p = pair.lock();
+    (p.pgrp, core::mem::take(&mut p.pending_sigs))
+}
+
+/// Deliver `(fg_pgid, signals)` collected from a pair channel operation.
+pub fn deliver_pending_sigs(pgrp: i32, sigs: Vec<i32>) {
+    if pgrp <= 0 {
+        return;
+    }
+    for sig in sigs {
+        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgrp as i64, sig);
+    }
+}
+
+/// Inject one byte as if typed on the master (TIOCSTI): it runs the
+/// full line discipline, and any signal character is delivered after
+/// the pair lock drops, exactly as in pty_master_write.
+pub fn pty_inject(pair: &Arc<SpinLock<PtyPair>>, b: u8) {
+    {
+        let mut p = pair.lock();
+        let _ = p.master_write(&[b], false);
+    }
+    let (pgrp, sigs) = take_pending_sigs(pair);
+    deliver_pending_sigs(pgrp, sigs);
 }
 
 /// Read from master channel with thread blocking if empty and not nonblocking.
@@ -666,13 +795,19 @@ pub fn pty_master_write(
     nonblock: bool,
 ) -> Result<usize, u64> {
     loop {
-        {
+        let res = {
             let mut pair = pty.lock();
             match pair.master_write(buf, nonblock) {
-                Ok(n) => return Ok(n),
-                Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {}
-                Err(e) => return Err(e),
+                Ok(n) => Ok(n),
+                Err(e) => Err(e),
             }
+        };
+        let (pgrp, sigs) = take_pending_sigs(pty);
+        deliver_pending_sigs(pgrp, sigs);
+        match res {
+            Ok(n) => return Ok(n),
+            Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {}
+            Err(e) => return Err(e),
         }
         block_current_thread(PendingBlock::PipeWait);
     }
@@ -697,12 +832,50 @@ pub fn pty_slave_read(
     if !nonblock {
         wait_until_foreground(pty, crate::arch::x86_64::abi::SIGTTIN);
     }
+    // VTIME (deciseconds): VMIN=0 waits at most VTIME for the first byte
+    // then returns 0; VMIN>0 uses VTIME as the inter-byte timer once at
+    // least one byte is queued. Deadlines are TICKS (1 tick = 1 ms).
+    const ICANON_R: u32 = 0o2;
+    let (canon, vmin, vtime_ms) = {
+        let p = pty.lock();
+        (
+            p.termios.c_lflag & ICANON_R != 0,
+            p.termios.c_cc[6] as u64,
+            p.termios.c_cc[5] as u64 * 100,
+        )
+    };
+    let mut deadline: Option<u64> = None;
+    if !nonblock && !canon && vtime_ms > 0 {
+        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        deadline = Some(now + vtime_ms);
+    }
+    let mut last_len = 0usize;
     loop {
         {
             let mut pair = pty.lock();
-            match pair.slave_read(buf, nonblock) {
+            match pair.slave_read_inner(buf, nonblock, false) {
                 Ok(n) => return Ok(n),
-                Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {}
+                Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {
+                    if let Some(d) = deadline {
+                        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+                        let qlen = pair.m2s.len();
+                        if vmin > 0 && qlen > last_len {
+                            // Inter-byte timer restarts on growth.
+                            deadline = Some(now + vtime_ms);
+                            last_len = qlen;
+                        } else if now >= d {
+                            if vmin == 0 {
+                                return Ok(0);
+                            }
+                            // Expired with 1..VMIN-1 bytes queued: return
+                            // what there is (Linux inter-byte timeout).
+                            match pair.slave_read_inner(buf, nonblock, true) {
+                                Ok(n) => return Ok(n),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -717,7 +890,10 @@ pub fn pty_slave_read(
         // signal and returns immediately otherwise, leaving a
         // handler/ignored/blocked signal for the normal tick path.
         crate::tasks::check_any_fatal();
-        block_current_thread(PendingBlock::PipeWait);
+        match deadline {
+            Some(d) => block_current_thread(PendingBlock::PipeWaitDeadline { deadline: d }),
+            None => block_current_thread(PendingBlock::PipeWait),
+        }
     }
 }
 
@@ -820,7 +996,7 @@ pub fn pty_slave_write(
 /// Readiness for epoll / poll: `(readable, writable)`.
 pub fn pty_master_readiness(pty: &Arc<SpinLock<PtyPair>>) -> (bool, bool) {
     let pair = pty.lock();
-    let readable = !pair.s2m.is_empty() || !pair.slave_open;
+    let readable = !pair.s2m.is_empty() || (pair.packet_mode && pair.packet_pending != 0);
     let writable = pair.m2s.len() < PTY_BUF_CAPACITY;
     (readable, writable)
 }

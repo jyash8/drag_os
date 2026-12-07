@@ -1224,12 +1224,69 @@ pub(super) fn sys_execve(arg1: u64, arg2: u64, arg3: u64) -> u64 {
     unsafe { switch_to_stack_and_iretq(frame) }
 }
 
+/// Deliver `sig` to every member of global process group `pgid` (Linux
+/// `kill(-pgid, sig)`). Members are snapshotted under PROCESS_TABLE
+/// (TABLE -> process order), then signalled one by one via sys_kill with
+/// no locks held. Returns ESRCH when the group has no members.
+/// `sys_kill_pgrp(0, ..)` is a no-op success (no foreground group).
+pub(crate) fn sys_kill_pgrp(pgid: i64, sig: i32) -> u64 {
+    if sig < 0 || sig > 31 {
+        return EINVAL;
+    }
+    if pgid <= 0 {
+        return 0;
+    }
+    let mut members = alloc::vec::Vec::new();
+    {
+        let table = PROCESS_TABLE.lock();
+        for (pid, proc) in table.iter() {
+            let p = proc.lock();
+            if p.pgid == pgid as u64 {
+                members.push(*pid);
+            }
+        }
+    }
+    if members.is_empty() {
+        return ESRCH;
+    }
+    for pid in members {
+        sys_kill(pid as i64, sig);
+    }
+    0
+}
+
 pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
     if sig < 0 || sig > 31 {
         return EINVAL;
     }
-    if pid <= 0 {
-        return 0;
+    if pid < 0 {
+        if pid == -1 {
+            // Linux: every process the caller may signal except itself
+            // (PID-1 protection inside sys_kill covers the init case).
+            let me = with_current_process(|pp| pp.pid);
+            let mut all = alloc::vec::Vec::new();
+            {
+                let table = PROCESS_TABLE.lock();
+                for pid in table.keys() {
+                    if *pid != me {
+                        all.push(*pid);
+                    }
+                }
+            }
+            if all.is_empty() {
+                return ESRCH;
+            }
+            for p in all {
+                sys_kill(p as i64, sig);
+            }
+            return 0;
+        }
+        return sys_kill_pgrp(-pid, sig);
+    }
+    if pid == 0 {
+        // Linux: kill(0, sig) targets the caller's own process group.
+        let pgid = with_current_process(|pp| pp.pgid as i64);
+        return sys_kill_pgrp(pgid, sig);
     }
     // Existence probe (Linux kill(pid, 0)): success iff the process
     // exists — zombies count as existing until reaped — ESRCH otherwise.

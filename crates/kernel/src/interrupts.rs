@@ -215,6 +215,7 @@ fn nmi_block_tag(pb: &Option<crate::tasks::PendingBlock>) -> &'static str {
         Some(crate::tasks::PendingBlock::PipeWait) => "pipe",
         Some(crate::tasks::PendingBlock::Futex { .. }) => "futex",
         Some(crate::tasks::PendingBlock::EpollWait { .. }) => "epoll",
+        Some(crate::tasks::PendingBlock::PipeWaitDeadline { .. }) => "pipedl",
         Some(crate::tasks::PendingBlock::Input { .. }) => "input",
         Some(crate::tasks::PendingBlock::Sleep { .. }) => "sleep",
         Some(crate::tasks::PendingBlock::Syncobj { .. }) => "syncobj",

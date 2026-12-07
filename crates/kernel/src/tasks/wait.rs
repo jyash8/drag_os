@@ -42,6 +42,10 @@ pub enum PendingBlock {
     // and delivery waits for the next broad wake or the deadline — bounded
     // (calloop always passes finite timeouts) and the same shape as PipeWait.
     EpollWait { deadline: u64 },
+    // ponytail: PTY VTIME read park. Same queue/seq/deadline machinery as
+    // EpollWait (broad pipe wakes on data arrival, tick sweep on expiry);
+    // a distinct variant so thread dumps name the real reason.
+    PipeWaitDeadline { deadline: u64 },
     // ponytail: per-open evdev stream key (OpenFile Arc ptr) + device so the
     // park re-checks the same reader the blocked read() drains — Linux-like.
     Input { reader: usize, dev: usize },
@@ -99,6 +103,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
             }
             Some(crate::tasks::PendingBlock::Futex { .. }) => "Futex".to_string(),
             Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait".to_string(),
+            Some(crate::tasks::PendingBlock::PipeWaitDeadline { .. }) => "PipeWaitDeadline".to_string(),
             Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
                 alloc::format!("Syncobj{{handle={handle}}}")
             }
@@ -249,7 +254,7 @@ pub(crate) fn wake_pipe_waiters() {
     let seq = PIPE_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     // Clear a still-`current` mid-park pipe waiter (skip enqueue; its park
     // re-check sees seq changed and resumes). Avoids INV3[park] double-owner.
-    wake_midpark_cpus(|p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. }));
+    wake_midpark_cpus(|p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. } | PendingBlock::PipeWaitDeadline { .. }));
     let mut wq = PIPE_WAIT_QUEUE.lock();
     while let Some(mut t) = wq.pop_front() {
         t.pending_block = None;
@@ -515,7 +520,10 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
             Some(PendingBlock::Sleep { deadline }) if deadline <= now)
     }
     fn epoll_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block, Some(PendingBlock::EpollWait { deadline }) if deadline <= now)
+        matches!(t.pending_block,
+            Some(PendingBlock::EpollWait { deadline }) if deadline <= now)
+            || matches!(t.pending_block,
+                Some(PendingBlock::PipeWaitDeadline { deadline }) if deadline <= now)
     }
     fn syncobj_expired(t: &Thread, now: u64) -> bool {
         matches!(t.pending_block, Some(PendingBlock::Syncobj { deadline, .. }) if deadline <= now)

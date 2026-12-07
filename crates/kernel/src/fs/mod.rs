@@ -432,9 +432,15 @@ fn lookup_relative_to_checked_inner(
         if let Ok(id) = suffix.parse::<u32>() {
             if let Some(pty) = pty::get_pty(id) {
                 let mut p = pty.lock();
-                p.slave_open = true;
-                if p.pgrp == 0 {
-                    p.pgrp = crate::tasks::get_current_pid() as i32;
+                // A locked slave must not count as opened (open(2) will
+                // fail EIO in the caller); only an unlocked open marks
+                // the side live and claims the foreground group.
+                if !p.locked {
+                    p.slave_open = true;
+                    p.slave_opened_once = true;
+                    if p.pgrp == 0 {
+                        p.pgrp = crate::tasks::get_current_pid() as i32;
+                    }
                 }
                 drop(p);
                 return Ok(VNode::PtySlave(pty));

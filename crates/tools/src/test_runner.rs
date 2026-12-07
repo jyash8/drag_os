@@ -225,6 +225,16 @@ TestCase {
             timeout_secs: 120,
             gl_only: false,
         },
+        // PTY/TTY Linux parity: locked open, canonical discipline, echo,
+        // VMIN/VTIME, ISIG, packet mode, winsize/SIGWINCH, hangup errnos,
+        // SIGHUP, TIOCSTI, ENOTTY. Expectations host-Linux-validated.
+        TestCase {
+            name: "pty_probe",
+            command: "/usr/bin/pty_probe; echo PTY_RC=$?",
+            expected: &["PTY_OPEN_LOCKED_FAILS PASS", "PTY_TIOCGPTLCK_LOCKED PASS", "PTY_TIOCGPTLCK_UNLOCKED PASS", "PTY_OPEN_AFTER_UNLOCK PASS", "PTY_WINSZ_DEFAULT_ZERO PASS", "PTY_WINSZ_SET_GET PASS", "PTY_TERMIOS_DEFAULT PASS", "PTY_CANON_WITHHOLD PASS", "PTY_CANON_ONE_LINE PASS", "PTY_CANON_ONE_LINE2 PASS", "PTY_CANON_ERASE PASS", "PTY_CANON_KILL PASS", "PTY_CANON_VEOF_EMPTY PASS", "PTY_CANON_VEOF_PARTIAL PASS", "PTY_CANON_ICRNL PASS", "PTY_ECHO_ON PASS", "PTY_ECHO_OFF PASS", "PTY_ONLCR PASS", "PTY_OPOST_OFF PASS", "PTY_RAW_VMIN4 PASS", "PTY_RAW_VMIN0_VTIME0 PASS", "PTY_RAW_VTIME_TIMEOUT PASS", "PTY_ISIG_INTR PASS", "PTY_ISIG_OFF_BYTE PASS", "PTY_PACKET_ENABLE PASS", "PTY_PACKET_DATA PASS", "PTY_FIONREAD_SLAVE PASS", "PTY_TIOCOUTQ PASS", "PTY_ISATTY_TTYNAME PASS", "PTY_TCGETS_NONTYY_ENOTTY PASS", "PTY_TIOCSTI PASS", "PTY_SIGWINCH PASS", "PTY_MASTER_CLOSE_SLAVE PASS", "PTY_SLAVE_CLOSE_MASTER PASS", "PTY_SIGHUP_MASTER_CLOSE PASS", "PTY_POLL_SLAVE PASS", "PTY_DONE failures=0", "PTY_RC=0"],
+            timeout_secs: 180,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

@@ -723,7 +723,7 @@ pub fn dispatch(action: Action, vt: u16) {
         })
         .unwrap_or(0);
     if pgid > 0 {
-        crate::arch::x86_64::syscalls::proc::sys_kill(pgid as i64, sig);
+        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgid as i64, sig);
     }
     // Readers blocked in read(2) must re-check, since the flush may have
     // removed their data and the signal may have killed them.

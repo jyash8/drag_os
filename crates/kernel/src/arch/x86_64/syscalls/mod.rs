@@ -1225,6 +1225,10 @@ fn sys_pause() -> u64 {
             None => return (-4i64) as u64, // EINTR
         };
         if ready != 0 {
+            // Linux never returns from pause() with a fatal pending
+            // signal undelivered: die synchronously here (the tick
+            // path alone races a following _exit(0)).
+            crate::tasks::check_any_fatal();
             return (-4i64) as u64; // EINTR
         }
         // Nothing pending: sleep until a signal arrives. `sys_kill` wakes every
@@ -1269,6 +1273,7 @@ fn sys_rt_sigsuspend(mask_ptr: u64, sigsetsize: usize) -> u64 {
             None => 0,
         };
         if ready != 0 {
+            crate::tasks::check_any_fatal();
             // Restore before returning: the caller resumes with its own mask,
             // and the pending signal is delivered on the user-mode frame.
             if let Some(mut t) = crate::tasks::current_thread() {

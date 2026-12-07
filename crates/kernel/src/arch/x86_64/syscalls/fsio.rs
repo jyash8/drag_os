@@ -341,6 +341,15 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
             }
         }
     };
+    // Opening a locked pty slave fails EIO on Linux (the pair is still
+    // in its pre-unlockpt state). O_PATH is exempt.
+    if (flags & 0x200000) == 0 {
+        if let crate::fs::vfs::VNode::PtySlave(pty) = &vnode {
+            if pty.lock().locked {
+                return EIO;
+            }
+        }
+    }
     crate::fs::mount::record_open(&path);
     let arc_vnode = Arc::new(SpinLock::new(crate::fs::vfs::OpenFile {
         vnode,

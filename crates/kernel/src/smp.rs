@@ -590,6 +590,21 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     }
                     crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                 }
+                crate::tasks::PendingBlock::PipeWaitDeadline { .. } => {
+                    // Identical lost-wakeup closure to the EpollWait arm:
+                    // same queue, same seq baseline; the tick sweep
+                    // expires the deadline and broad pipe wakes arrive
+                    // early on new data.
+                    let seq = crate::tasks::PIPE_WAKE_SEQ
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    if seq != current.pipe_seq_baseline {
+                        current.pipe_seq_baseline = seq;
+                        current.pending_block = None;
+                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        return current_stack_ptr;
+                    }
+                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
+                }
                 crate::tasks::PendingBlock::Futex { uaddr, expected, .. } => {
                     let mut wq = crate::tasks::FUTEX_WAIT_QUEUE.lock();
                     wq.push_back(current);
