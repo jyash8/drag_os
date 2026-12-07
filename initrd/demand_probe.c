@@ -209,19 +209,20 @@ int main(void) {
         munmap(map, 16 * MB);
 
     /* Split VMA: protect middle, unmap head, verify the tail.
-     * map = B (4MB @ file 200MB). After mprotect(B+1MB,1MB,NONE) and
-     * munmap(B,1MB): tail is [B+2MB, B+4MB) at file offset 202MB.
+     * map = B (4MB @ file 100MB; libxul.so is ~189MB and pages at/past
+     * EOF must SIGBUS, not zero-fill). After mprotect(B+1MB,1MB,NONE) and
+     * munmap(B,1MB): tail is [B+2MB, B+4MB) at file offset 102MB.
      * verify_page(map, fd, 200MB, idx) reads VA map+idx*4096 and
      * expects pread at 200MB+idx*4096 — correct for the tail pieces
      * idx=512 (B+2MB), 768+17, 1023 (B+4MB-4K). */
-    map = mmap(NULL, 4 * MB, PROT_READ, MAP_PRIVATE, bfd, 200 * MB);
+    map = mmap(NULL, 4 * MB, PROT_READ, MAP_PRIVATE, bfd, 100 * MB);
     ok = map != MAP_FAILED;
     if (ok) {
         ok = mprotect(map + MB, MB, PROT_NONE) == 0 &&
              munmap(map, MB) == 0 &&
-             verify_page(map, bfd, 200 * MB, 2 * 256) == 0 &&
-             verify_page(map, bfd, 200 * MB, 3 * 256 + 17) == 0 &&
-             verify_page(map, bfd, 200 * MB, 4 * 256 - 1) == 0;
+             verify_page(map, bfd, 100 * MB, 2 * 256) == 0 &&
+             verify_page(map, bfd, 100 * MB, 3 * 256 + 17) == 0 &&
+             verify_page(map, bfd, 100 * MB, 4 * 256 - 1) == 0;
     }
     check("SPLIT_VMA", ok);
     if (map != MAP_FAILED)

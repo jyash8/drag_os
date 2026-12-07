@@ -10,7 +10,7 @@
 #define PROT_READ  0x1
 #define PROT_WRITE 0x2
 #define MAP_PRIVATE 0x02
-#define MAP_DEVICE  0x40
+#define MAP_DEVICE  0x80000000
 
 #define SYS_READ         0
 #define SYS_WRITE        1

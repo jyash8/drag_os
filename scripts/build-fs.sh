@@ -1442,7 +1442,7 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -2106,7 +2106,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe shebang_probe.sh nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")

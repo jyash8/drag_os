@@ -1,8 +1,21 @@
 use super::*;
 
+const MAP_32BIT_MMAP: u64 = 0x40;
+const MAP_POPULATE_MMAP: u64 = 0x8000;
+const MAP_HUGETLB_MMAP: u64 = 0x40000;
+const MAP_FIXED_NOREPLACE_MMAP: u64 = 0x100000;
+static LOW_MMAP_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x4000_0000);
+
 pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     if len == 0 {
         return EINVAL;
+    }
+    if prot & !0x7u64 != 0 {
+        return EINVAL;
+    }
+    if flags & MAP_HUGETLB_MMAP != 0 {
+        // No hugepages configured: Linux answers ENOMEM.
+        return ENOMEM;
     }
     if (flags & MAP_DEVICE) != 0 {
         return mmap_device(addr, len, prot, flags);
@@ -24,10 +37,48 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
         }
     }
 
+    // MAP_FIXED_NOREPLACE with an aligned nonzero hint: fail EEXIST
+    // if any existing VMA overlaps the requested range.
+    if (flags & MAP_FIXED_NOREPLACE_MMAP) != 0 && addr != 0 && addr & PAGE_SIZE - 1 == 0 {
+        let overlaps = with_current_process(|p| {
+            p.vmas.vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end)
+        });
+        if overlaps {
+            return EEXIST;
+        }
+    }
+
     let (vaddr, need_unmap, cr3) = match with_current_process(|p| {
         let (vaddr, need_unmap) = if (flags & MAP_FIXED) != 0 {
             let removed = p.vmas.remove_range(addr, addr + aligned_len);
             (addr, !removed.is_empty())
+        } else if (flags & MAP_32BIT_MMAP) != 0 {
+            // Low (<4GiB) bump range in 64MiB steps from 0x40000000;
+            // insert retries walk past occupied slots.
+            let mut chosen = None;
+            for _ in 0..64 {
+                let cand = LOW_MMAP_BASE.fetch_add(aligned_len, core::sync::atomic::Ordering::Relaxed);
+                if cand + aligned_len > 0x1_0000_0000 {
+                    break;
+                }
+                let probe = Vma {
+                    start: cand,
+                    end: cand + aligned_len,
+                    prot,
+                    flags,
+                    kind: VmaKind::Anonymous,
+                };
+                if p.vmas.insert(probe).is_ok() {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let cand = match chosen {
+                Some(c) => c,
+                None => return Err(()),
+            };
+            // VMA already inserted by the probe above.
+            return Ok((cand, false, p.cr3));
         } else {
             let base = p.mmap_base.0;
             p.mmap_base = VirtAddr(base + aligned_len);
@@ -62,6 +113,10 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     let mut alloc = FRAME_ALLOCATOR.lock();
     map_demand_range(cr3, vaddr, vaddr + aligned_len, prot_to_flags(prot), &mut *alloc);
     drop(alloc);
+    if (flags & MAP_POPULATE_MMAP) != 0 {
+        // Prefault the range (errors ignored, as on Linux).
+        let _ = crate::memory::space::validate_user_read_range(vaddr, aligned_len as usize);
+    }
     // Print only after releasing FRAME_ALLOCATOR: `dprintln!` takes the
     // debugcon lock, and holding two locks here inverts nothing yet still
     // widens the critical section for no reason.
@@ -110,16 +165,42 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
     }
 }
 
+/// True iff [start,end) is fully covered by the VMA list (sorted by
+/// start). Shared by mprotect/msync/madvise coverage checks.
+fn range_covered(p: &crate::tasks::Process, start: u64, end: u64) -> bool {
+    let mut cur = start;
+    for v in &p.vmas.vmas {
+        if v.end <= cur {
+            continue;
+        }
+        if v.start > cur {
+            return false;
+        }
+        cur = cur.max(v.end);
+        if cur >= end {
+            return true;
+        }
+    }
+    cur >= end
+}
+
 pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     let start = align_down(addr, PAGE_SIZE);
     let end = align_up(addr + len as u64, PAGE_SIZE);
     if start >= end {
-        return 0;
+        return EINVAL;
+    }
+    if prot & !0x7u64 != 0 {
+        return EINVAL;
+    }
+    let covered = with_current_process(|p| range_covered(p, start, end));
+    if !covered {
+        return ENOMEM;
     }
 
     let cr3 = with_current_process(|p| p.vmas.mprotect_range(start, end, prot).then_some(p.cr3));
     let Some(cr3) = cr3 else {
-        return 0;
+        return ENOMEM;
     };
 
     let pt_flags = prot_to_flags(prot);
@@ -135,7 +216,7 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
 
 pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     if len == 0 {
-        return 0;
+        return EINVAL;
     }
     let start = align_down(addr, PAGE_SIZE);
     let end = align_up(addr + len as u64, PAGE_SIZE);
@@ -428,6 +509,158 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
     ret
 }
 
-pub(super) fn sys_madvise(_addr: u64, _length: usize, _advice: i32) -> u64 {
+pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
+    // Linux MADV_* values (uapi asm-generic/mman-common.h).
+    const MADV_WILLNEED: i32 = 3;
+    const MADV_DONTNEED: i32 = 4;
+    const MADV_POPULATE_READ: i32 = 22;
+    const MADV_POPULATE_WRITE: i32 = 23;
+    const MADV_DONTNEED_LOCKED: i32 = 24;
+    let valid = matches!(
+        advice,
+        0 | 1 | 2 | 3 | 4 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21
+            | 22 | 23 | 24 | 25 | 100 | 101
+    );
+    if !valid {
+        return EINVAL;
+    }
+    if length == 0 {
+        return EINVAL;
+    }
+    let start = align_down(addr, PAGE_SIZE);
+    let end = align_up(addr + length as u64, PAGE_SIZE);
+    if start >= end {
+        return EINVAL;
+    }
+    let (covered, cr3) = with_current_process(|p| (range_covered(p, start, end), p.cr3));
+    if !covered {
+        return ENOMEM;
+    }
+    match advice {
+        MADV_DONTNEED | MADV_DONTNEED_LOCKED => {
+            // Drop PTEs in range and reinstall DEMAND entries with the
+            // same prot: anon pages refault zeroed, file pages
+            // refault from the file. Pieces collected first (under
+            // proc lock), then unmapped per piece.
+            let pieces: alloc::vec::Vec<(u64, u64, u64)> = with_current_process(|p| {
+                let mut out = alloc::vec::Vec::new();
+                for v in &p.vmas.vmas {
+                    let s = v.start.max(start);
+                    let e = v.end.min(end);
+                    if s < e {
+                        out.push((s, e, v.prot));
+                    }
+                }
+                out
+            });
+            let mm_arc = with_current_process(|p| p.mm_lock.clone());
+            let _mm_guard = mm_arc.write();
+            for (s, e, prot) in pieces {
+                let mut alloc = FRAME_ALLOCATOR.lock();
+                crate::memory::space::unmap_user_range(s, e, &mut *alloc, HHDM_BASE.0);
+                crate::memory::space::map_demand_range(cr3, s, e, prot_to_flags(prot), &mut *alloc);
+                drop(alloc);
+            }
+            0
+        }
+        MADV_WILLNEED | MADV_POPULATE_READ | MADV_POPULATE_WRITE => {
+            let _ = crate::memory::space::validate_user_read_range(start, (end - start) as usize);
+            0
+        }
+        _ => 0,
+    }
+}
+
+pub(super) fn sys_mincore(addr: u64, length: usize, vec_ptr: u64) -> u64 {
+    if addr % PAGE_SIZE != 0 {
+        return EINVAL;
+    }
+    if length == 0 {
+        return EINVAL;
+    }
+    let end = align_up(addr + length as u64, PAGE_SIZE);
+    let npages = ((end - addr) / PAGE_SIZE) as usize;
+    if !validate_user_write_range(vec_ptr, npages) {
+        return EFAULT;
+    }
+    // Collect residency under the process lock; ENOMEM if any page
+    // has no covering VMA (Linux semantics).
+    let resident: Option<alloc::vec::Vec<u8>> = with_current_process(|p| {
+        let mut out = alloc::vec::Vec::with_capacity(npages);
+        let mut page = addr;
+        while page < end {
+            if p.vmas.find(page).is_none() {
+                return None;
+            }
+            let present = crate::memory::space::probe_leaf_pte(p.cr3, page)
+                .map(|(f, _)| f & 1 != 0)
+                .unwrap_or(false);
+            out.push(present as u8);
+            page += PAGE_SIZE;
+        }
+        Some(out)
+    });
+    match resident {
+        None => ENOMEM,
+        Some(bytes) => {
+            let user_buf = unsafe { core::slice::from_raw_parts_mut(vec_ptr as *mut u8, bytes.len()) };
+            user_buf.copy_from_slice(&bytes);
+            0
+        }
+    }
+}
+
+pub(super) fn sys_msync(addr: u64, length: usize, flags: i32) -> u64 {
+    const MS_ASYNC: i32 = 1;
+    const MS_SYNC: i32 = 4;
+    if flags & !(MS_ASYNC | 2 | MS_SYNC) != 0 {
+        return EINVAL;
+    }
+    if (flags & MS_SYNC) != 0 && (flags & MS_ASYNC) != 0 {
+        return EINVAL;
+    }
+    if (flags & MS_SYNC) == 0 && (flags & MS_ASYNC) == 0 {
+        return EINVAL;
+    }
+    if addr % PAGE_SIZE != 0 {
+        return EINVAL;
+    }
+    if length == 0 {
+        return EINVAL;
+    }
+    let start = align_down(addr, PAGE_SIZE);
+    let end = align_up(addr + length as u64, PAGE_SIZE);
+    // Collect file infos for overlapping VMAs, then write back their
+    // cached frames in range (shared dirty pages persist to the file).
+    let targets: alloc::vec::Vec<(alloc::sync::Arc<SpinLock<crate::fs::vfs::OpenFile>>, u64, u64, u64)> =
+        with_current_process(|p| {
+            let mut out = alloc::vec::Vec::new();
+            if !range_covered(p, start, end) {
+                return out;
+            }
+            for v in &p.vmas.vmas {
+                if let crate::memory::vma::VmaKind::File { file, offset } = &v.kind {
+                    let s = v.start.max(start);
+                    let e = v.end.min(end);
+                    if s < e {
+                        out.push((file.clone(), *offset + (s - v.start), s, e));
+                    }
+                }
+            }
+            out
+        });
+    // Coverage gate: if targets empty but range covered by anon VMAs,
+    // msync is a no-op success; if not covered at all, ENOMEM.
+    let covered = with_current_process(|p| range_covered(p, start, end));
+    if !covered {
+        return ENOMEM;
+    }
+    for (file, file_start, va_start, va_end) in &targets {
+        let _ = (va_start, va_end);
+        let cache_id = crate::fs::vfs::vnode_cache_id(&file.lock().vnode);
+        if let Some(cid) = cache_id {
+            crate::memory::dsocache::writeback_range(cid, *file_start, *file_start + (va_end - va_start));
+        }
+    }
     0
 }

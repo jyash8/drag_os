@@ -35,6 +35,13 @@ impl PageTableFlags {
     /// its own frames on IPC_RMID once all attaches are gone.
     pub const SHARED: Self = Self(1 << 53);
 
+    /// MAP_SHARED anon mapping duplicated by fork: frame is refcounted
+    /// in COW_COUNTS (one count per PTE) but writes stay shared (no
+    /// copy-on-write). Set on both parent and child PTEs at fork;
+    /// free_leaf decrements and frees at zero. Distinct from SHARED
+    /// (SysV shm segments own their frames outright).
+    pub const COUNTED_SHARED: Self = Self(1 << 54);
+
     pub const fn bits(self) -> u64 {
         self.0
     }

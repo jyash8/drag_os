@@ -215,6 +215,16 @@ TestCase {
             timeout_secs: 120,
             gl_only: false,
         },
+        // mmap correctness: anon/file/shared/private, FIXED(_NOREPLACE),
+        // POPULATE, mincore, mprotect/munmap splits, mremap, madvise,
+        // msync, HUGETLB rejection, MAP_32BIT, GROWSDOWN, beyond-EOF.
+        TestCase {
+            name: "mmap_probe",
+            command: "/usr/bin/mmap_probe; echo MM_RC=$?",
+            expected: &["MM_ANON_BASIC PASS", "MM_ANON_SHARED_FORK PASS", "MM_ANON_PRIVATE_COW PASS", "MM_FILE_PRIVATE_READ PASS", "MM_FILE_SHARED_WRITE PASS", "MM_FILE_OFFSET PASS", "MM_LEN0_EINVAL PASS", "MM_PROT_INVALID PASS", "MM_FIXED_ADDR PASS", "MM_NOREPLACE PASS", "MM_MINCORE PASS", "MM_POPULATE_FILE PASS", "MM_MPROTECT_SPLIT PASS", "MM_MPROTECT_UNMAPPED PASS", "MM_MUNMAP_SPLIT PASS", "MM_MUNMAP_LEN0 PASS", "MM_MREMAP_BASIC PASS", "MM_MADVISE PASS", "MM_MSYNC_ERR PASS", "MM_HUGETLB_REJECT PASS", "MM_MAP_32BIT PASS", "MM_GROWSDOWN PASS", "MM_BEYOND_EOF PASS", "MM_PROT_NONE_MAP PASS", "MM_DONE failures=0", "MM_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

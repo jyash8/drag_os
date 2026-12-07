@@ -235,6 +235,34 @@ pub fn fork_address_space_with_vmas(
                         *child_pt.entry_mut(pti) = pte;
                         continue;
                     }
+                    // MAP_SHARED mappings stay shared across fork: copy
+                    // the PTE verbatim (writable stays writable in both).
+                    // FILE_CACHE frames are dsocache-refcounted; anon
+                    // frames go through COW_COUNTS with COUNTED_SHARED
+                    // marking (sole-owner count 0 -> 2 on first fork).
+                    let is_shared_vma = vmas
+                        .and_then(|list| list.find(vaddr))
+                        .map(|v| v.flags & crate::memory::vma::MAP_SHARED != 0)
+                        .unwrap_or(false);
+                    if is_shared_vma && pte.is_present() {
+                        let frame = pte.address().as_u64() >> 12;
+                        if pte.flags().contains(PageTableFlags::FILE_CACHE) {
+                            *child_pt.entry_mut(pti) = pte;
+                            crate::memory::dsocache::retain_from_frame(frame);
+                        } else {
+                            let already_counted = pte.flags().contains(PageTableFlags::COUNTED_SHARED);
+                            let mut spte = pte;
+                            spte.set_flags(PageTableFlags::COUNTED_SHARED);
+                            pt.entry_mut(pti).set_flags(PageTableFlags::COUNTED_SHARED);
+                            *child_pt.entry_mut(pti) = spte;
+                            if already_counted {
+                                cow_add(frame, 1);
+                            } else {
+                                cow_add(frame, 2);
+                            }
+                        }
+                        continue;
+                    }
                     if pte.flags().contains(PageTableFlags::FILE_CACHE) {
                         // A forked process must not retain write access to a cached
                         // library page. Copy the parent PTE; if it is writable,
@@ -327,13 +355,26 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
     if entry.flags().contains(PageTableFlags::SHARED) {
         return;
     }
+    let frame = (entry.address().as_u64() >> 12) as usize;
+    let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| (zf.0 >> 12) as usize == frame);
+    if entry.flags().contains(PageTableFlags::COUNTED_SHARED) {
+        // MAP_SHARED anon fork-shared frame: COW_COUNTS holds one
+        // count per PTE; free at zero.
+        if cow_oob(frame as u64, counts.len()) {
+            return;
+        }
+        let c = counts[frame].saturating_sub(1);
+        counts[frame] = c;
+        if c == 0 && !is_zero_page {
+            allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
+        }
+        return;
+    }
     if entry.flags().contains(PageTableFlags::FILE_CACHE) {
         // Frame is owned by the DSO cache; dsocache::release handles the
         // refcount and dealloc. Just clear the PTE.
         return;
     }
-    let frame = (entry.address().as_u64() >> 12) as usize;
-    let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| (zf.0 >> 12) as usize == frame);
     if entry.flags().contains(PageTableFlags::COW) {
         // Bounds-guard exactly as cow_add/cow_dec do (cow_oob). This index was
         // previously raw, which turns any out-of-range frame into a kernel-wide
@@ -992,19 +1033,36 @@ pub fn stack_demand_fault(
             None => return false,
         },
     };
+    let page_vaddr = align_down(cr2, PAGE_SIZE);
+    // Main-thread stack VMA containing cr2, or a MAP_GROWSDOWN anon
+    // VMA just above cr2 (within an 8 MiB growth budget): the latter
+    // extends the VMA start down to the faulted page on success.
+    let mut growdown_old_start: Option<u64> = None;
     let is_stack_vma = {
         let p = proc.lock();
-        p.vmas
+        if p.vmas
             .vmas
             .iter()
             .any(|v| v.kind == crate::memory::vma::VmaKind::Stack && v.contains(cr2))
+        {
+            true
+        } else if let Some(v) = p.vmas.vmas.iter().find(|v| {
+            v.kind == crate::memory::vma::VmaKind::Anonymous
+                && v.flags & crate::memory::vma::MAP_GROWSDOWN != 0
+                && cr2 < v.start
+                && v.start - cr2 <= 8 * 1024 * 1024
+        }) {
+            growdown_old_start = Some(v.start);
+            true
+        } else {
+            false
+        }
     };
     if !is_stack_vma {
         return false;
     }
 
     let mut allocator = FRAME_ALLOCATOR.lock();
-    let page_vaddr = align_down(cr2, PAGE_SIZE);
     let new_frame = match allocator.alloc_pages(1, PAGE_SIZE) {
         Ok(f) => f,
         Err(_) => return false,
@@ -1028,6 +1086,17 @@ pub fn stack_demand_fault(
         .is_ok()
     {
         invlpg(cr2);
+        if let Some(old_start) = growdown_old_start {
+            let mut p = proc.lock();
+            if let Some(v) = p
+                .vmas
+                .vmas
+                .iter_mut()
+                .find(|v| v.start == old_start && v.kind == crate::memory::vma::VmaKind::Anonymous)
+            {
+                v.start = page_vaddr;
+            }
+        }
         true
     } else {
         allocator.dealloc_pages(new_frame, 1);
@@ -1081,20 +1150,26 @@ pub fn demand_paging_fault_ext(
     // delivers SIGSEGV instead of risking a zero-page install over
     // unknown backing. The handler's stack path runs before this
     // one, so signal-frame stack faults are unaffected.
-    let (is_file_backed, has_covering) = match try_lock_spin(proc_ref) {
+    let (is_file_backed, has_covering, covering_prot) = match try_lock_spin(proc_ref) {
         Some(guard) => {
-            let kind = guard.vmas.find(cr2).map(|v| &v.kind);
+            let vma = guard.vmas.find(cr2);
             (
                 matches!(
-                    kind,
+                    vma.map(|v| &v.kind),
                     Some(crate::memory::vma::VmaKind::File { .. })
                         | Some(crate::memory::vma::VmaKind::MappedFile { .. })
                 ),
-                kind.is_some(),
+                vma.is_some(),
+                vma.map(|v| v.prot).unwrap_or(0),
             )
         }
         None => return false,
     };
+    if covering_prot == 0 {
+        // PROT_NONE: no access is permitted; fail so the handler
+        // delivers SIGSEGV (Linux behaviour).
+        return false;
+    }
     if is_file_backed {
         return false;
     }
@@ -1167,11 +1242,11 @@ pub fn demand_paging_fault_with_source(
         };
         let backed = match try_lock_spin(proc_ref) {
             Some(guard) => {
-                let kind = guard.vmas.find(cr2).map(|v| &v.kind);
-                match kind {
+                let vma = guard.vmas.find(cr2);
+                match vma.map(|v| &v.kind) {
                     Some(crate::memory::vma::VmaKind::File { .. })
                     | Some(crate::memory::vma::VmaKind::MappedFile { .. }) => return false,
-                    Some(_) => true,
+                    Some(_) => vma.map(|v| v.prot).unwrap_or(0) != 0,
                     None => false,
                 }
             }

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SYS_GET_FB_INFO 501
-#define MAP_DEVICE 0x40
+#define MAP_DEVICE 0x80000000
 
 struct FbInfoSys {
     uint64_t phys_addr;

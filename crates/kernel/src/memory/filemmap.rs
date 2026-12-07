@@ -63,7 +63,7 @@ pub fn mmap_file(
     fd: u32,
     offset: u64,
 ) -> u64 {
-    use crate::arch::x86_64::syscalls::{EINVAL, EBADF, ENOMEM};
+    use crate::arch::x86_64::syscalls::{EINVAL, EBADF, ENOMEM, EEXIST};
     use crate::memory::vma::{PROT_READ, PROT_WRITE, PROT_EXEC, MAP_FIXED};
 
     // ponytail: no per-mmap log (every frame/process startup spams serial).
@@ -74,6 +74,13 @@ pub fn mmap_file(
     // Validate prot — only defined bits are accepted.
     let valid_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     if prot & !valid_prot != 0 {
+        return EINVAL;
+    }
+    if flags & 0x40000 != 0 {
+        // MAP_HUGETLB: no hugepages configured.
+        return ENOMEM;
+    }
+    if offset % PAGE_SIZE as u64 != 0 {
         return EINVAL;
     }
 
@@ -117,6 +124,14 @@ pub fn mmap_file(
             base
         };
 
+        // MAP_FIXED_NOREPLACE with aligned nonzero hint: EEXIST on overlap.
+        if (flags & 0x100000) != 0 && (flags & MAP_FIXED) == 0 && addr != 0 && addr % PAGE_SIZE as u64 == 0 {
+            let overlaps = p.vmas.vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end);
+            if overlaps {
+                return EEXIST;
+            }
+        }
+
         // MAP_FIXED: silently tear down any existing mappings in the new range,
         // then (re)insert. The musl loader maps a whole DSO and then MAP_FIXEDs
         // individual segments over it, so replacement is required for POSIX.
@@ -155,8 +170,13 @@ pub fn mmap_file(
     if res == vaddr {
         let mut alloc = FRAME_ALLOCATOR.lock();
         crate::memory::space::map_demand_range(cr3, vaddr, vaddr + aligned_len, prot_to_flags(prot), &mut *alloc);
+        drop(alloc);
         unsafe {
             crate::arch::x86_64::cpu::write_cr3(cr3);
+        }
+        if (flags & 0x8000) != 0 {
+            // MAP_POPULATE: prefault the range (errors ignored).
+            let _ = crate::memory::space::validate_user_read_range(vaddr, aligned_len as usize);
         }
     }
 
@@ -225,6 +245,18 @@ fn reverified(
             *inode == *si && *offset == *vma_off && page == *sp
         }
         _ => false,
+    }
+}
+
+/// Size of the file behind `file` for beyond-EOF fault checks.
+/// FsNode reports via FileNode::size; InitrdFile/BlockFile from storage.
+fn file_size_of(file: &Arc<SpinLock<OpenFile>>) -> u64 {
+    let f = file.lock();
+    match &f.vnode {
+        VNode::FsNode { node, .. } => node.size() as u64,
+        VNode::InitrdFile { data, .. } => data.len() as u64,
+        VNode::BlockFile { size, .. } => *size as u64,
+        _ => 0,
     }
 }
 
@@ -393,6 +425,17 @@ fn file_demand_paging_fault(
             return true;
         }
 
+        // Beyond-EOF fault: Linux delivers SIGBUS; we fail the fault
+        // (handler delivers SIGSEGV — closest available signal). A
+        // page starting at/after EOF must not become a zero page.
+        // Partial last pages still zero-fill via read_file_page.
+        {
+            let fsize = file_size_of(file);
+            if (file_off as u64) >= fsize {
+                return false;
+            }
+        }
+
         // Miss: read the block, allocate a fresh frame, insert it into the
         // cache, then map it. `retain` returns the canonical frame; if a
         // concurrent fault inserted the same (inode, offset) first, free ours.
@@ -476,6 +519,9 @@ fn file_demand_paging_fault(
     }
 
     // Non-cacheable vnode: per-process fresh frame, zero-fill tail beyond EOF.
+    if (file_off as u64) >= file_size_of(file) {
+        return false;
+    }
     let mut frame = [0u8; 4096];
     let read = match read_file_page(file, file_off, &mut frame) {
         Some(n) => n,
@@ -536,6 +582,10 @@ pub fn dispatch_demand_fault(
     let Some((snap, prot, is_private)) = snapshot_file_vma(proc, cr2) else {
         return DispatchRes::NotFile;
     };
+    if prot == 0 {
+        // PROT_NONE file mapping: SIGSEGV, never install.
+        return DispatchRes::Failed;
+    }
     if file_demand_paging_fault(proc, &snap, prot, is_private, cr2) {
         DispatchRes::Handled
     } else {

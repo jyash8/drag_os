@@ -9,7 +9,11 @@ pub const MAP_SHARED: u64 = 0x01;
 pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
-pub const MAP_DEVICE: u64 = 0x40;
+/// DragOS-private device-mapping flag (fbtest/dumb-buffer route).
+/// Must NOT collide with Linux flag bits (MAP_32BIT is 0x40): bit 31
+/// is unused by Linux mmap flags.
+pub const MAP_DEVICE: u64 = 0x8000_0000;
+pub const MAP_GROWSDOWN: u64 = 0x100;
 
 #[derive(Clone)]
 pub enum VmaKind {

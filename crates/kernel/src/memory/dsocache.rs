@@ -11,7 +11,8 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use crate::arch::sync::spinlock::SpinLock;
-use shared::memory::address::PhysAddr;
+use shared::memory::address::{PhysAddr, PAGE_SIZE};
+use shared::boot::boot_info::HHDM_BASE;
 
 pub struct CachedPage {
     pub frame: PhysAddr,
@@ -103,6 +104,32 @@ pub fn release(inode: u64, page_offset: u64) -> Option<PhysAddr> {
         }
     }
     None
+}
+
+/// Write back every cached page of `inode` with page offset in
+/// [start_off, end_off) to its backing node (msync path). Frames are
+/// collected under the lock, written with the lock dropped (node
+/// write_at takes leaf locks), then dirty flags cleared.
+pub fn writeback_range(inode: u64, start_off: u64, end_off: u64) {
+    let entries: Vec<(u64, PhysAddr, Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>)> = {
+        let cache = DSO_CACHE.lock();
+        cache
+            .iter()
+            .filter(|((ino, off), _)| *ino == inode && *off >= start_off && *off < end_off)
+            .map(|((_, off), e)| (*off, e.frame, e.node.clone()))
+            .collect()
+    };
+    for (off, frame, node) in entries {
+        if let Some(node) = &node {
+            let buf = unsafe {
+                core::slice::from_raw_parts((frame.0 + HHDM_BASE.0) as *const u8, PAGE_SIZE as usize)
+            };
+            let _ = node.write_at(off as usize, buf);
+        }
+        if let Some(e) = DSO_CACHE.lock().get_mut(&(inode, off)) {
+            e.dirty = false;
+        }
+    }
 }
 
 /// Returns the number of entries currently in the DSO cache.
