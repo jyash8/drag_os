@@ -8,6 +8,13 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <signal.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <errno.h>
+#include <string.h>
 
 int main(void) {
     int fd = open("/dev/ttyS0", O_WRONLY);
@@ -29,6 +36,125 @@ int main(void) {
     setenv("LD_LIBRARY_PATH", "/usr/lib/firefox:/usr/lib:/lib", 1);
     setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     setenv("MOZ_WEBRENDER_SOFTWARE", "1", 1);
+    setenv("MOZ_LOG", "nsHttp:5,nsSocketTransport:5,DNS:5", 1);
+    /* Pre-seed a legacy profile with TRR (DNS-over-HTTPS) off: native
+     * getaddrinfo via staged libnss_dns is the reliable path here. */
+    setenv("MOZ_LEGACY_PROFILES", "1", 1);
+    {
+        mkdir("/tmp/ffhome/.mozilla", 0755);
+        mkdir("/tmp/ffhome/.mozilla/firefox", 0755);
+        mkdir("/tmp/ffhome/.mozilla/firefox/abcd1234.default-release", 0755);
+        int u = open("/tmp/ffhome/.mozilla/firefox/abcd1234.default-release/user.js",
+                     O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (u >= 0) {
+            const char *js = "user_pref(\"network.trr.mode\", 5);\n";
+            ssize_t w = write(u, js, strlen(js));
+            (void)w;
+            close(u);
+        }
+        int pi = open("/tmp/ffhome/.mozilla/firefox/profiles.ini",
+                      O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (pi >= 0) {
+            const char *ini =
+                "[General]\nStartWithLastProfile=1\nVersion=2\n\n"
+                "[Profile0]\nName=default-release\nIsRelative=1\n"
+                "Path=abcd1234.default-release\nDefault=1\n";
+            ssize_t w = write(pi, ini, strlen(ini));
+            (void)w;
+            close(pi);
+        }
+    }
+
+    /* resolv.conf visibility + raw UDP DNS to slirp (10.0.2.3) and
+     * 8.8.8.8: isolates glibc-resolv vs kernel-UDP failure. */
+    {
+        int rf = open("/etc/resolv.conf", O_RDONLY);
+        if (rf < 0) {
+            printf("FFH_RESOLV_FAIL errno=%d\n", errno);
+        } else {
+            char rb[128] = {0};
+            ssize_t rn = read(rf, rb, sizeof(rb) - 1);
+            close(rf);
+            rb[rn > 0 ? rn : 0] = 0;
+            printf("FFH_RESOLV_OK n=%zd first=%.40s\n", rn, rb);
+        }
+        fflush(stdout);
+        /* Minimal DNS A query for example.com, id=0x1234. */
+        static const unsigned char q[29] = {
+            0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+            7,'e','x','a','m','p','l','e', 3,'c','o','m', 0, 0,1, 0,1};
+        const char *servers[2] = {"10.0.2.3", "8.8.8.8"};
+        for (int si = 0; si < 2; si++) {
+            int s = socket(AF_INET, SOCK_DGRAM, 0);
+            if (s < 0) { printf("FFH_UDP_FAIL socket errno=%d\n", errno); fflush(stdout); continue; }
+            struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            struct sockaddr_in sa = {0};
+            sa.sin_family = AF_INET; sa.sin_port = htons(53);
+            inet_pton(AF_INET, servers[si], &sa.sin_addr);
+            ssize_t sn = sendto(s, q, sizeof(q), 0, (struct sockaddr *)&sa, sizeof(sa));
+            if (sn < 0) {
+                printf("FFH_UDP_%s_SEND_FAIL errno=%d\n", servers[si], errno);
+            } else {
+                unsigned char resp[512];
+                ssize_t rn = recv(s, resp, sizeof(resp), 0);
+                if (rn < 0) printf("FFH_UDP_%s_RECV_FAIL errno=%d\n", servers[si], errno);
+                else printf("FFH_UDP_%s_OK len=%zd id=%02x%02x an=%d\n", servers[si], rn,
+                             rn > 1 ? resp[0] : 0, rn > 1 ? resp[1] : 0,
+                             rn > 7 ? ((resp[6] << 8) | resp[7]) : -1);
+            }
+            fflush(stdout);
+            close(s);
+        }
+    }
+
+    /* Pre-flight: guest DNS + TCP reachability (isolates Firefox's
+     * silent DOM failure from kernel networking). */
+    {
+        struct addrinfo hints = {0}, *res = NULL;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        int gai = getaddrinfo("example.com", "443", &hints, &res);
+        if (gai != 0 || !res) {
+            printf("FFH_DNS_FAIL gai=%d %s\n", gai, gai_strerror(gai));
+        } else {
+            char ip[64] = "?";
+            if (res->ai_family == AF_INET)
+                inet_ntop(AF_INET, &((struct sockaddr_in *)res->ai_addr)->sin_addr, ip, sizeof(ip));
+            else if (res->ai_family == AF_INET6)
+                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)res->ai_addr)->sin6_addr, ip, sizeof(ip));
+            printf("FFH_DNS_OK ip=%s fam=%d\n", ip, res->ai_family);
+            int s = socket(res->ai_family, SOCK_STREAM, 0);
+            if (s < 0) {
+                printf("FFH_CONN_FAIL socket errno=%d\n", errno);
+            } else {
+                int fl = fcntl(s, F_GETFL);
+                fcntl(s, F_SETFL, fl | O_NONBLOCK);
+                int cr = connect(s, res->ai_addr, res->ai_addrlen);
+                int conn_ok = 0;
+                if (cr == 0) conn_ok = 1;
+                else if (errno == EINPROGRESS) {
+                    struct pollfd pfd = {.fd = s, .events = POLLOUT};
+                    if (poll(&pfd, 1, 10000) > 0) {
+                        int e = 0; socklen_t el = sizeof(e);
+                        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e == 0)
+                            conn_ok = 1;
+                        else
+                            printf("FFH_CONN_FAIL so_error=%d\n", e);
+                    } else {
+                        printf("FFH_CONN_FAIL poll_timeout errno=%d\n", errno);
+                    }
+                } else {
+                    printf("FFH_CONN_FAIL connect errno=%d\n", errno);
+                }
+                if (conn_ok) printf("FFH_CONN_OK\n");
+                close(s);
+            }
+        }
+        fflush(stdout);
+        if (res) freeaddrinfo(res);
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -43,7 +169,25 @@ int main(void) {
         _exit(127);
     }
     int st = 0;
-    if (waitpid(pid, &st, 0) < 0) {
+    /* Bounded wait: a hung Firefox (e.g. DNS/TRR stall) must not eat
+     * the whole harness budget silently. */
+    int done = 0;
+    for (int i = 0; i < 1500; i++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) { done = 1; break; }
+        if (r < 0) break;
+        usleep(100000);
+    }
+    if (!done) {
+        printf("FFH_TIMEOUT killing pid=%d\n", (int)pid);
+        fflush(stdout);
+        kill(pid, SIGKILL);
+        waitpid(pid, &st, 0);
+        printf("FFH_RC=124\n");
+        fflush(stdout);
+        return 1;
+    }
+    if (waitpid(pid, &st, 0) < 0 && !WIFEXITED(st) && !WIFSIGNALED(st)) {
         printf("FFH_RC=-1\n");
         fflush(stdout);
         return 1;

@@ -88,6 +88,7 @@ for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1 libgbm.so.1 li
            libinput.so.10 libpixman-1.so.0 libxkbcommon.so.0 libdrm.so.2 libevdev.so.2 libexpat.so.1 \
            libffi.so.8 libglib-2.0.so.0 libgobject-2.0.so.0 libgudev-1.0.so.0 liblua5.4.so.5.4 \
            libmtdev.so.1 libpcre2-8.so.0 libsystemd.so.0 libwacom.so.9 libcap.so.2 libz.so.1 libzstd.so.1 \
+           libnss_dns.so.2 libnss_files.so.2 libnss_compat.so.2 \
            libgallium-*.so libLLVM.so.23.1 libSPIRV-Tools.so libsensors.so.5 \
            libxcb.so.1 libxcb-randr.so.0 libxcb-sync.so.1 libxcb-present.so.0 libxshmfence.so.1 \
            libxcb-xfixes.so.0 libxcb-dri3.so.0 libelf.so.1 libdrm_amdgpu.so.1 libdrm_intel.so.1 \
