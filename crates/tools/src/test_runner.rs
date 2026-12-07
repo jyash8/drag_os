@@ -235,6 +235,26 @@ TestCase {
             timeout_secs: 180,
             gl_only: false,
         },
+        // niri compositor (host-built, staged by build-fs): --version
+        // proves the binary + library closure load in the guest.
+        TestCase {
+            name: "niri_version",
+            command: "/usr/bin/niri_probe --version; echo NIRI_RC=$?",
+            expected: &["niri 26.04", "NIRI_VER_RC=0", "NIRI_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // niri launch smoke test (GL VM): gated on the Wayland socket
+        // appearing (compositor initialized: seat/DRM/renderer). A
+        // subsequent abort in first rendering is a tracked blocker
+        // (STATUS.md), not this gate.
+        TestCase {
+            name: "niri_launch",
+            command: "/usr/bin/niri_probe; echo NIRI_RC=$?",
+            expected: &["NIRI_LAUNCH starting", "NIRI_SOCKET_UP", "NIRI_RC=0"],
+            timeout_secs: 120,
+            gl_only: true,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

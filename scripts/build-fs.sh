@@ -89,6 +89,12 @@ for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1 libgbm.so.1 li
            libffi.so.8 libglib-2.0.so.0 libgobject-2.0.so.0 libgudev-1.0.so.0 liblua5.4.so.5.4 \
            libmtdev.so.1 libpcre2-8.so.0 libsystemd.so.0 libwacom.so.9 libcap.so.2 libz.so.1 libzstd.so.1 \
            libnss_dns.so.2 libnss_files.so.2 libnss_compat.so.2 \
+           libcairo.so.2 libdisplay-info.so.3 libfontconfig.so.1 libfreetype.so.6 \
+           libfribidi.so.0 libgio-2.0.so.0 libgmodule-2.0.so.0 libgraphite2.so.3 \
+           libharfbuzz.so.0 liblua.so.5.5 libpango-1.0.so.0 libpangocairo-1.0.so.0 \
+           libpangoft2-1.0.so.0 libpipewire-0.3.so.0 libpng16.so.16 libthai.so.0 \
+           libblkid.so.1 libbrotlicommon.so.1 libbrotlidec.so.1 libbz2.so.1.0 \
+           libdatrie.so.1 libmount.so.1 libXext.so.6 libXrender.so.1 libxcb-render.so.0 \
            libgallium-*.so libLLVM.so.23.1 libSPIRV-Tools.so libsensors.so.5 \
            libxcb.so.1 libxcb-randr.so.0 libxcb-sync.so.1 libxcb-present.so.0 libxshmfence.so.1 \
            libxcb-xfixes.so.0 libxcb-dri3.so.0 libelf.so.1 libdrm_amdgpu.so.1 libdrm_intel.so.1 \
@@ -103,6 +109,16 @@ for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1 libgbm.so.1 li
     fi
 done
 ldconfig -r "$STAGING" 2>/dev/null || echo "[build-fs] WARNING: ldconfig failed, glibc binaries need LD_LIBRARY_PATH"
+
+# niri compositor: host-built binary (vendored deps build, see STATUS.md).
+# Absent host = skip with a warning, matching the firefox staging degrade.
+if [ -f "$HOME/Downloads/niri-bin" ]; then
+    cp -L "$HOME/Downloads/niri-bin" "$STAGING"/usr/bin/niri
+    chmod +x "$STAGING"/usr/bin/niri
+    echo "[build-fs] niri staged ($(stat -c%s "$STAGING/usr/bin/niri") bytes)"
+else
+    echo "[build-fs] WARN: ~/Downloads/niri-bin not found, skipping niri"
+fi
 
 # Stage binary and all of its runtime shared libraries via ldd
 stage_bin_with_libs() {
@@ -1443,7 +1459,7 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe niri_probe; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -2107,7 +2123,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe shebang_probe.sh nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe niri_probe shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")
@@ -2122,6 +2138,15 @@ _manifest_sig_new() {
       fi
     }
   done
+  # niri compositor binary (host-built in ~/Downloads/niri-bin, staged into
+  # $STAGING/usr/bin/niri above; the disk image is patched per file).
+  if [ -f "$STAGING/usr/bin/niri" ]; then
+    # Unconditional (not manifest-guarded): the first staging build committed
+    # niri's hash to the manifest before this write existed, which would
+    # otherwise skip the write forever.
+    debugfs -w -R "rm /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/bin/niri /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
   # nginx config, static root and temp paths (handoff.md §1.6). The disk image
   # is patched per file, not rebuilt from $STAGING, so each one is copied here.
   for d in /etc/nginx /etc/nginx/logs /usr/share/nginx /usr/share/nginx/html \
@@ -2693,6 +2718,15 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
       fi
     }
   done
+  # niri compositor binary (host-built in ~/Downloads/niri-bin, staged into
+  # $STAGING/usr/bin/niri above; the disk image is patched per file).
+  if [ -f "$STAGING/usr/bin/niri" ]; then
+    # Unconditional (not manifest-guarded): the first staging build committed
+    # niri's hash to the manifest before this write existed, which would
+    # otherwise skip the write forever.
+    debugfs -w -R "rm /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/bin/niri /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
   # nginx config, static root and temp paths (handoff.md §1.6). The disk image
   # is patched per file, not rebuilt from $STAGING, so each one is copied here.
   for d in /etc/nginx /etc/nginx/logs /usr/share/nginx /usr/share/nginx/html \

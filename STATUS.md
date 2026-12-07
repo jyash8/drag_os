@@ -4,7 +4,7 @@
 - Demand-paging corruption hunt (intermittent wrong/zero page on fault):
   Ferrite-style fixes verified (demand_probe green); Firefox re-verification pending.
 - mmap + PTY/TTY correctness passes DONE (mmap_probe, pty_probe green).
-  Next: niri bring-up (v26.04 fetched + vendored, host build pending).
+  Next: niri rendering bring-up (compositor initializes; first-render abort open).
 
 ## Working / Verified
 - Boot → SMP scheduler → draginit (PID 1) → shell: crates/kernel/src/{lib,main,smp,tasks}.rs
@@ -29,6 +29,9 @@
   1-in-5 boot compositor deaths still open in docs/TODO.md — needs soak.
 - Firefox headless: guest DNS fixed (libnss_dns staged, raw UDP DNS OK);
   still intermittently hangs/segfaults before DOM dump (flaky class).
+- niri: built + staged (niri_version PASS; launch reaches Wayland socket
+  via seatd+DRM, then aborts ~2s in: kernel EINVAL 22 in render path ->
+  GBM heap corruption). Next: trace the failing Venus/GBM ioctl.
 - Compositor (mywima) crash-loops under --no-gl (pre-existing); virgl scanout
   needs egl-headless for screendump.
 - ~145 syscall numbers unimplemented; no measured LTP rate (docs/TODO.md sweep item).
@@ -37,5 +40,5 @@
 - LinuxKPI: plans only (docs/superpowers/plans/2026-12-05-linuxkpi-*.md), no code.
 
 ## Next Step
-1. Build niri (host, offline vendored) + stage; try under mywima/Venus, capture failures.
+1. Trace niri first-render EINVAL (Venus/GBM ioctl audit with kernel logging).
 2. Re-verify firefox_headless --gl (DOM dump) after demand fixes; soak for 1-in-5 flake.
