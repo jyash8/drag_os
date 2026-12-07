@@ -38,6 +38,7 @@
 - Mount propagation is no-op (MS_SHARED/SLAVE/PRIVATE); procfs pids are global-synthetic.
 - No overlayfs / eBPF / veth-bridge / iptables → Docker cannot run yet.
 - LinuxKPI: plans only (docs/superpowers/plans/2026-12-05-linuxkpi-*.md), no code.
+- Security issues tracked in docs/security.md (SEC-3 dumb-mmap ownership open).
 
 ## Next Step
 1. Trace niri first-render EINVAL (Venus/GBM ioctl audit with kernel logging).
