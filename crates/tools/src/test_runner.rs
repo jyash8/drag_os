@@ -205,6 +205,16 @@ TestCase {
             timeout_secs: 60,
             gl_only: true,
         },
+        // Demand-paging stress: page-content verification for file
+        // mappings (ext4/tmpfs/memfd) under random/concurrent/fork/
+        // split-VMA access patterns.
+        TestCase {
+            name: "demand_probe",
+            command: "/usr/bin/demand_probe; echo DEM_RC=$?",
+            expected: &["DEM_OPEN_BIG PASS", "DEM_EXT4_SEQ PASS", "DEM_EXT4_RAND PASS", "DEM_EXT4_CONC PASS", "DEM_FORK_FAULT PASS", "DEM_SPLIT_VMA PASS", "DEM_TMPFS_RAND PASS", "DEM_MEMFD_RAND PASS", "DEM_DONE failures=0", "DEM_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

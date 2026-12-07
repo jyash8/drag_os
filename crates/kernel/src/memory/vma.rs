@@ -116,9 +116,46 @@ impl VmaList {
     }
 
     pub fn mprotect_range(&mut self, start: u64, end: u64, prot: u64) -> bool {
+        // Advance a File/MappedFile/Device kind's offset by `delta`
+        // bytes (the piece's start relative to the original VMA
+        // start). Split pieces MUST carry adjusted offsets — keeping
+        // the original offset maps the wrong file pages (the bug
+        // demand_probe's split case exposed).
+        fn shifted_kind(kind: &VmaKind, delta: u64) -> VmaKind {
+            match kind {
+                VmaKind::File { file, offset } => VmaKind::File {
+                    file: file.clone(),
+                    offset: offset.saturating_add(delta),
+                },
+                VmaKind::MappedFile { inode, offset } => VmaKind::MappedFile {
+                    inode: *inode,
+                    offset: offset.saturating_add(delta),
+                },
+                VmaKind::Device { phys } => VmaKind::Device {
+                    phys: phys.saturating_add(delta),
+                },
+                other => other.clone(),
+            }
+        }
         fn push_merged(vmas: &mut Vec<Vma>, v: Vma) {
             if let Some(last) = vmas.last_mut() {
+                // Merge only when the file offset is also continuous:
+                // v's file offset must be exactly where last's file
+                // range ends, otherwise merging would map v's VA
+                // range from the wrong file offset.
+                let file_continuous = match (&last.kind, &v.kind) {
+                    (
+                        VmaKind::File { offset: lo, .. },
+                        VmaKind::File { offset: ro, .. },
+                    ) => *ro == lo.saturating_add(v.start - last.start),
+                    (
+                        VmaKind::MappedFile { offset: lo, .. },
+                        VmaKind::MappedFile { offset: ro, .. },
+                    ) => *ro == lo.saturating_add(v.start - last.start),
+                    _ => true,
+                };
                 if last.kind == v.kind
+                    && file_continuous
                     && last.prot == v.prot
                     && last.flags == v.flags
                     && last.end == v.start
@@ -145,9 +182,18 @@ impl VmaList {
                 if v.start < o_start {
                     push_merged(&mut new_vmas, Vma { end: o_start, ..v.clone() });
                 }
-                push_merged(&mut new_vmas, Vma { start: o_start, end: o_end, prot, ..v.clone() });
+                if o_start > v.start {
+                    let kind = shifted_kind(&v.kind, o_start - v.start);
+                    push_merged(
+                        &mut new_vmas,
+                        Vma { start: o_start, end: o_end, prot, kind, ..v.clone() },
+                    );
+                } else {
+                    push_merged(&mut new_vmas, Vma { start: o_start, end: o_end, prot, ..v.clone() });
+                }
                 if v.end > o_end {
-                    push_merged(&mut new_vmas, Vma { start: o_end, ..v });
+                    let kind = shifted_kind(&v.kind, o_end - v.start);
+                    push_merged(&mut new_vmas, Vma { start: o_end, kind, ..v });
                 }
             }
             changed = true;

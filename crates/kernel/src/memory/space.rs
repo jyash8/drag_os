@@ -1,6 +1,8 @@
 use core::ptr::write_bytes;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use shared::boot::boot_info::HHDM_BASE;
@@ -818,13 +820,16 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
         let mut flags = match user_page_flags(page) {
             Some(flags) => flags,
             None => {
-                let stack_handled = stack_demand_fault(page, HHDM_BASE.0);
+                let stack_handled = stack_demand_fault(None, page, HHDM_BASE.0);
                 if stack_handled {
                     match user_page_flags(page) {
                         Some(f) => f,
                         None => return false,
                     }
-                } else if crate::memory::filemmap::dispatch_demand_fault(page, write) {
+                } else if matches!(
+                    crate::memory::filemmap::dispatch_demand_fault(None, page, write),
+                    crate::memory::filemmap::DispatchRes::Handled
+                ) {
                     match user_page_flags(page) {
                         Some(f) => f,
                         None => return false,
@@ -836,10 +841,12 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
         };
 
         if flags.contains(PageTableFlags::DEMAND_PAGING) {
-            let handled = if crate::memory::filemmap::dispatch_demand_fault(page, write) {
-                true
-            } else {
-                demand_paging_fault(page, HHDM_BASE.0)
+            let handled = match crate::memory::filemmap::dispatch_demand_fault(None, page, write) {
+                crate::memory::filemmap::DispatchRes::Handled => true,
+                crate::memory::filemmap::DispatchRes::Failed => false,
+                crate::memory::filemmap::DispatchRes::NotFile => {
+                    demand_paging_fault(page, HHDM_BASE.0)
+                }
             };
             if !handled {
                 return false;
@@ -968,14 +975,22 @@ pub fn read_user_string_array(ptr: u64) -> Option<Vec<String>> {
 
 /// Dynamically expands the user stack on demand when a page fault occurs in a Stack VMA.
 pub fn stack_demand_fault(
+    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
     cr2: u64,
     phys_offset: u64,
 ) -> bool {
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
-    let proc = match crate::tasks::fault_process() {
+    let owned;
+    let proc: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
         Some(p) => p,
-        None => return false,
+        None => match crate::tasks::fault_capture_proc() {
+            Some(p) => {
+                owned = p;
+                &owned
+            }
+            None => return false,
+        },
     };
     let is_stack_vma = {
         let p = proc.lock();
@@ -1020,31 +1035,76 @@ pub fn stack_demand_fault(
     }
 }
 
+/// Bounded try_lock for fault-path VMA snapshots: contention from
+/// sibling threads faulting concurrently releases in microseconds,
+/// while a same-CPU holder (resume_with_signals window) never will
+/// — the budget distinguishes the two without deadlocking.
+fn try_lock_spin<T>(lock: &SpinLock<T>) -> Option<crate::arch::sync::spinlock::SpinLockGuard<'_, T>> {
+    for _ in 0..100_000 {
+        if let Some(g) = lock.try_lock() {
+            return Some(g);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 pub fn demand_paging_fault_ext(
+    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
     cr2: u64,
     is_write: bool,
     phys_offset: u64,
 ) -> bool {
+    // Backing-kind gate FIRST, with a blocking process lock dropped
+    // before FRAME_ALLOCATOR is taken below: file-backed VMAs must
+    // never receive the anonymous zero-page install (that silently
+    // maps zeros over file data). The process is the caller's
+    // captured Arc (page-fault handler) or resolved once here —
+    // never re-resolved per branch, so a mid-handler preemption
+    // cannot switch address spaces under us. The zero-page installs
+    // additionally require a covering VMA in that same snapshot:
+    // no VMA means SIGSEGV, not a silent zero page.
+    let owned;
+    let proc_ref: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
+        Some(p) => p,
+        None => match crate::tasks::fault_capture_proc() {
+            Some(p) => {
+                owned = p;
+                &owned
+            }
+            None => return false,
+        },
+    };
+    // try_lock, fail-closed: a fault taken while this CPU holds
+    // proc.lock() (e.g. inside resume_with_signals) cannot block
+    // here (non-reentrant SpinLock = deadlock); returning false
+    // delivers SIGSEGV instead of risking a zero-page install over
+    // unknown backing. The handler's stack path runs before this
+    // one, so signal-frame stack faults are unaffected.
+    let (is_file_backed, has_covering) = match try_lock_spin(proc_ref) {
+        Some(guard) => {
+            let kind = guard.vmas.find(cr2).map(|v| &v.kind);
+            (
+                matches!(
+                    kind,
+                    Some(crate::memory::vma::VmaKind::File { .. })
+                        | Some(crate::memory::vma::VmaKind::MappedFile { .. })
+                ),
+                kind.is_some(),
+            )
+        }
+        None => return false,
+    };
+    if is_file_backed {
+        return false;
+    }
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
     // Lock FRAME_ALLOCATOR only after the mm-read (see interrupts.rs):
     // the mm wait enables interrupts and may preempt this CPU.
     let mut alloc_guard = FRAME_ALLOCATOR.lock();
     let allocator = &mut *alloc_guard;
-    if !is_write {
-        let is_file_vma = match crate::tasks::fault_process() {
-            Some(p) => match p.try_lock() {
-                Some(guard) => matches!(
-                    guard.vmas.find(cr2).map(|v| &v.kind),
-                    Some(crate::memory::vma::VmaKind::File { .. })
-                ),
-                None => false,
-            },
-            None => false,
-        };
-        if is_file_vma {
-            return false;
-        }
+    if !is_write && has_covering {
         if let Some(zero_frame) = get_or_init_zero_frame(allocator) {
             let pml4_phys = read_cr3();
             if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
@@ -1058,45 +1118,69 @@ pub fn demand_paging_fault_ext(
                 }
             }
 
-            let is_valid_vma = match crate::tasks::fault_process() {
-                Some(p) => match p.try_lock() {
-                    Some(guard) => guard.vmas.find(cr2).is_some(),
-                    None => true,
-                },
-                None => false,
-            };
-
-            if is_valid_vma {
-                let mut mapper = mapper_for(pml4_phys);
-                let flags = PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW;
-                cow_add(zero_frame.0 >> 12, 1);
-                if mapper.map_4k(allocator, VirtAddr(cr2), zero_frame, flags).is_ok() {
-                    invlpg(cr2);
-                    return true;
-                }
-                cow_dec(zero_frame.0 >> 12);
+            let mut mapper = mapper_for(pml4_phys);
+            let flags = PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW;
+            cow_add(zero_frame.0 >> 12, 1);
+            if mapper.map_4k(allocator, VirtAddr(cr2), zero_frame, flags).is_ok() {
+                invlpg(cr2);
+                return true;
             }
+            cow_dec(zero_frame.0 >> 12);
         }
     }
 
-    demand_paging_fault_with_source(cr2, allocator, phys_offset, None)
+    demand_paging_fault_with_source(Some(proc_ref), cr2, allocator, phys_offset, None)
 }
 
 pub fn demand_paging_fault(
     cr2: u64,
     phys_offset: u64,
 ) -> bool {
-    demand_paging_fault_ext(cr2, true, phys_offset)
+    demand_paging_fault_ext(None, cr2, true, phys_offset)
 }
 
 /// Allocates a frame for `cr2`, zero-filling it and optionally copying `fill`
 /// bytes (up to a page) from a file into it. Returns true on success.
 pub fn demand_paging_fault_with_source(
+    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
     cr2: u64,
     allocator: &mut impl FrameAllocator,
     phys_offset: u64,
     fill: Option<&[u8]>,
 ) -> bool {
+    // Anon (no-fill) installs must not land on file-backed VMAs or
+    // outside any VMA: snapshot backing under the captured process
+    // lock (try_lock, fail-closed — see demand_paging_fault_ext).
+    // fill=Some means the filemmap caller already snapshot-verified
+    // the VMA before reading the page, so it is trusted here.
+    if fill.is_none() {
+        let owned;
+        let proc_ref: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
+            Some(p) => p,
+            None => match crate::tasks::fault_capture_proc() {
+                Some(p) => {
+                    owned = p;
+                    &owned
+                }
+                None => return false,
+            },
+        };
+        let backed = match try_lock_spin(proc_ref) {
+            Some(guard) => {
+                let kind = guard.vmas.find(cr2).map(|v| &v.kind);
+                match kind {
+                    Some(crate::memory::vma::VmaKind::File { .. })
+                    | Some(crate::memory::vma::VmaKind::MappedFile { .. }) => return false,
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+            None => return false,
+        };
+        if !backed {
+            return false;
+        }
+    }
     let pml4_phys = read_cr3();
     if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
         if entry.flags().contains(PageTableFlags::DEMAND_PAGING) {
@@ -1123,14 +1207,21 @@ pub fn demand_paging_fault_with_source(
     }
 
     // Only allocate if cr2 is within an existing VMA for this process.
-    // Use try_lock to avoid AB-BA deadlock if another core holds proc.lock()
-    // and is waiting for FRAME_ALLOCATOR.
-    let is_valid_vma = match crate::tasks::fault_process() {
+    // (For fill.is_none() the entry snapshot above already proved a
+    // non-file covering VMA; for fill.is_some() the filemmap caller
+    // snapshot-verified it. This re-check covers the leaf-absent path.)
+    let is_valid_vma = match proc_opt {
         Some(p) => match p.try_lock() {
             Some(guard) => guard.vmas.find(cr2).is_some(),
-            None => true,
+            None => false,
         },
-        None => false,
+        None => match crate::tasks::fault_capture_proc() {
+            Some(p) => match p.try_lock() {
+                Some(guard) => guard.vmas.find(cr2).is_some(),
+                None => false,
+            },
+            None => false,
+        },
     };
 
     if !is_valid_vma {

@@ -368,39 +368,64 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     }
     // ponytail: no per-fault trace (22K+ debugcon writes/boot); unresolvable faults dump below.
 
+    // Capture the faulting process ONCE for the whole handling
+    // (Ferrite Mm::fault shape): helpers re-resolving it via the
+    // per-CPU stash can observe a different process if this handler
+    // is preempted while waiting on the mm lock (the wait enables
+    // interrupts), which previously misrouted file faults to the
+    // anonymous zero-page path.
+    let fault_proc = crate::tasks::fault_capture_proc();
+    let mut file_failed = false;
+
     // Check for Not Present (bit 0 is 0)
     if (error_code & 1) == 0 {
         let is_write = (error_code & (1 << 1)) != 0;
         // Try file-backed demand paging first (mmap of a regular file).
-        if crate::memory::filemmap::dispatch_demand_fault(cr2, is_write) {
-            if from_user {
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        match crate::memory::filemmap::dispatch_demand_fault(fault_proc.as_ref(), cr2, is_write) {
+            crate::memory::filemmap::DispatchRes::Handled => {
+                // No cross-core flush: a not-present -> present install
+                // cannot leave stale writable translations elsewhere
+                // (TLBs never cache not-present entries). The COW and
+                // spurious paths below DO flush (protection changes).
+                if from_user {
+                    unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                }
+                return;
             }
-            return;
+            // A file VMA was found but handling failed: do NOT fall
+            // through to stack/anon paths (that zero-installed over
+            // file data). Deliver SIGSEGV below.
+            crate::memory::filemmap::DispatchRes::Failed => {
+                file_failed = true;
+            }
+            crate::memory::filemmap::DispatchRes::NotFile => {}
         }
-        if crate::memory::space::stack_demand_fault(cr2, HHDM_BASE.0) {
-            if from_user {
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        if !file_failed {
+            if crate::memory::space::stack_demand_fault(fault_proc.as_ref(), cr2, HHDM_BASE.0) {
+                if from_user {
+                    unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                }
+                return; // Dynamically allocated new stack page
             }
-            return; // Dynamically allocated new stack page
-        }
-        // NOTE: do not lock FRAME_ALLOCATOR here. demand_paging_fault_ext
-        // acquires the mm-lock read (whose wait loop enables interrupts,
-        // so the timer can preempt this CPU onto another thread); holding
-        // FRAME_ALLOCATOR across that wait makes the preempting thread's
-        // own FRAME_ALLOCATOR.lock() a same-CPU reentry panic. The ext
-        // path locks FRAME_ALLOCATOR itself, after the mm-read.
-        if crate::memory::space::demand_paging_fault_ext(cr2, is_write, HHDM_BASE.0) {
-            if from_user {
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+            // NOTE: do not lock FRAME_ALLOCATOR here. demand_paging_fault_ext
+            // acquires the mm-lock read (whose wait loop enables interrupts,
+            // so the timer can preempt this CPU onto another thread); holding
+            // FRAME_ALLOCATOR across that wait makes the preempting thread's
+            // own FRAME_ALLOCATOR.lock() a same-CPU reentry panic. The ext
+            // path locks FRAME_ALLOCATOR itself, after the mm-read.
+            if crate::memory::space::demand_paging_fault_ext(fault_proc.as_ref(), cr2, is_write, HHDM_BASE.0) {
+                if from_user {
+                    unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                }
+                return; // Added the demanded page
             }
-            return; // Added the demanded page
         }
     }
 
     // Write fault (error bit 1) to a present page? Try COW first.
-    if (error_code & (1 << 1)) != 0 {
+    if !file_failed && (error_code & (1 << 1)) != 0 {
         if cow_write_fault(cr2, HHDM_BASE.0) {
+            crate::smp::flush_tlb_page(cr2);
             if from_user {
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
             }
@@ -420,7 +445,7 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             let is_u = (flags_bits & 4) != 0;
             let is_write_fault = (error_code & (1 << 1)) != 0;
             if is_p && is_u && (!is_write_fault || is_w) {
-                crate::memory::space::invlpg(cr2);
+                crate::smp::flush_tlb_page(cr2);
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
                 return;
             }

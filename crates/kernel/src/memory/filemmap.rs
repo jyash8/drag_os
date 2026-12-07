@@ -163,37 +163,69 @@ pub fn mmap_file(
     res
 }
 
-/// Returns `(file_arc, vma_file_offset, page_index)` for the File VMA covering `cr2`.
-/// The `Arc<SpinLock<OpenFile>>` comes directly from the VMA,
-/// so it works even after close(fd) and across VMA splits and forks.
-fn current_file_vma_for(cr2: u64) -> Option<(Arc<SpinLock<OpenFile>>, u64, u64)> {
-    let proc = crate::tasks::fault_process()?;
-    let p = proc.lock();
-    for v in &p.vmas.vmas {
-        if let VmaKind::File { file, offset } = &v.kind {
-            if v.contains(cr2) {
-                let page = (cr2 - v.start) / PAGE_SIZE as u64;
-                return Some((file.clone(), *offset, page));
-            }
-        }
-    }
-    None
+/// Snapshot of the file-backed VMA covering `cr2`, taken under the
+/// (captured) process lock. The fault path works from this snapshot
+/// and re-verifies it after file I/O before installing (Ferrite
+/// `fault_prepare` shape: same file Arc + same page index), instead
+/// of re-resolving the process/VMA at every step — repeated
+/// `fault_process()` calls can observe a different process if the
+/// handler was preempted while waiting on the mm lock.
+enum FileSnap {
+    Mapped { inode: u64, vma_off: u64, page: u64 },
+    File { file: Arc<SpinLock<OpenFile>>, vma_off: u64, page: u64 },
 }
 
-/// Returns `(inode, vma_file_offset, page_index)` for a MappedFile VMA covering `cr2`.
-/// Used for kernel-loaded files (interpreter) identified by inode.
-fn current_mapped_file_vma_for(cr2: u64) -> Option<(u64, u64, u64)> {
-    let proc = crate::tasks::fault_process()?;
+fn snapshot_file_vma(
+    proc: &Arc<SpinLock<crate::tasks::Process>>,
+    cr2: u64,
+) -> Option<(FileSnap, u64, bool)> {
     let p = proc.lock();
-    for v in &p.vmas.vmas {
-        if let VmaKind::MappedFile { inode, offset } = v.kind {
-            if v.contains(cr2) {
-                let page = (cr2 - v.start) / PAGE_SIZE as u64;
-                return Some((inode, offset, page));
-            }
+    let v = p.vmas.find(cr2)?;
+    let (snap, prot, is_private) = match &v.kind {
+        VmaKind::MappedFile { inode, offset } => (
+            FileSnap::Mapped {
+                inode: *inode,
+                vma_off: *offset,
+                page: (cr2 - v.start) / PAGE_SIZE as u64,
+            },
+            v.prot,
+            v.flags & MAP_PRIVATE != 0,
+        ),
+        VmaKind::File { file, offset } => (
+            FileSnap::File {
+                file: file.clone(),
+                vma_off: *offset,
+                page: (cr2 - v.start) / PAGE_SIZE as u64,
+            },
+            v.prot,
+            v.flags & MAP_PRIVATE != 0,
+        ),
+        _ => return None,
+    };
+    Some((snap, prot, is_private))
+}
+
+/// Re-verify after file I/O: the covering VMA is still the same file
+/// at the same page index (guards against split/merge/remap races
+/// that mm-read alone doesn't cover — e.g. a wrong-process fault
+/// capture). Mirrors Ferrite's `same_file && same_idx` check.
+fn reverified(
+    proc: &Arc<SpinLock<crate::tasks::Process>>,
+    cr2: u64,
+    snap: &FileSnap,
+) -> bool {
+    let p = proc.lock();
+    let Some(v) = p.vmas.find(cr2) else { return false };
+    let page = (cr2 - v.start) / PAGE_SIZE as u64;
+    match (&v.kind, snap) {
+        (VmaKind::File { file, offset }, FileSnap::File { file: sf, vma_off, page: sp }) => {
+            Arc::ptr_eq(file, sf) && *offset == *vma_off && page == *sp
         }
+        (VmaKind::MappedFile { inode, offset }, FileSnap::Mapped { inode: si, vma_off, page: sp }) => {
+            *inode == *si && *offset == *vma_off && page == *sp
+        }
+        _ => false,
     }
-    None
 }
 
 /// Reads up to `buf.len()` bytes at absolute file offset `off` into `buf`,
@@ -294,19 +326,14 @@ fn drop_cache_ref(inode: u64, page_offset: u64) {
     }
 }
 
-pub fn file_demand_paging_fault(cr2: u64) -> bool {
-    // Covering VMA: prot (for PTE flags) and MAP_PRIVATE (for COW).
-    let (prot, is_private) = match crate::tasks::fault_process().and_then(|proc| {
-        let p = proc.lock();
-        p.vmas
-            .find(cr2)
-            .map(|v| (v.prot, v.flags & MAP_PRIVATE != 0))
-    }) {
-        Some(x) => x,
-        None => return false,
-    };
-
-    if let Some((inode, vma_off, page)) = current_mapped_file_vma_for(cr2) {
+fn file_demand_paging_fault(
+    proc: &Arc<SpinLock<crate::tasks::Process>>,
+    snap: &FileSnap,
+    prot: u64,
+    is_private: bool,
+    cr2: u64,
+) -> bool {
+    if let FileSnap::Mapped { inode, vma_off, page } = snap {
         let page_byte_off = match page.checked_mul(PAGE_SIZE as u64) {
             Some(v) => v,
             None => return false,
@@ -314,9 +341,9 @@ pub fn file_demand_paging_fault(cr2: u64) -> bool {
         let page_offset = align_down(vma_off.saturating_add(page_byte_off), PAGE_SIZE);
         let flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
 
-        if let Some(frame) = dsocache::lookup_and_retain(inode, page_offset) {
+        if let Some(frame) = dsocache::lookup_and_retain(*inode, page_offset) {
             if !demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
-                drop_cache_ref(inode, page_offset);
+                drop_cache_ref(*inode, page_offset);
                 return false;
             }
             if is_private && (prot & crate::memory::vma::PROT_WRITE) != 0 {
@@ -327,9 +354,8 @@ pub fn file_demand_paging_fault(cr2: u64) -> bool {
         return false;
     }
 
-    let (file, vma_off, page) = match current_file_vma_for(cr2) {
-        Some(x) => x,
-        None => return false,
+    let FileSnap::File { file, vma_off, page } = snap else {
+        return false;
     };
 
     // Overflow-checked file offset: vma_off + page * PAGE_SIZE.
@@ -371,11 +397,17 @@ pub fn file_demand_paging_fault(cr2: u64) -> bool {
         // cache, then map it. `retain` returns the canonical frame; if a
         // concurrent fault inserted the same (inode, offset) first, free ours.
         let mut frame = [0u8; 4096];
-        if read_file_page(&file, file_off, &mut frame).is_none() {
+        if read_file_page(file, file_off, &mut frame).is_none() {
             // The read failed. Mapping the (zeroed) buffer as if it were the
             // file's content hands the program silent garbage: the dynamic
             // loader, for one, parses the zeros and dereferences a null
             // pointer. Fail the fault instead, so the program sees the error.
+            return false;
+        }
+        // Re-verify VMA identity after I/O (Ferrite same_file/same_idx):
+        // if the mapping changed under us, fail the fault rather than
+        // installing this page into a different file/offset.
+        if !reverified(proc, cr2, snap) {
             return false;
         }
 
@@ -445,12 +477,15 @@ pub fn file_demand_paging_fault(cr2: u64) -> bool {
 
     // Non-cacheable vnode: per-process fresh frame, zero-fill tail beyond EOF.
     let mut frame = [0u8; 4096];
-    let read = match read_file_page(&file, file_off, &mut frame) {
+    let read = match read_file_page(file, file_off, &mut frame) {
         Some(n) => n,
         None => return false,
     };
+    if !reverified(proc, cr2, snap) {
+        return false;
+    }
     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-    let ok = demand_paging_fault_with_source(cr2, &mut *alloc, HHDM_BASE.0, Some(&frame[..read]));
+    let ok = demand_paging_fault_with_source(Some(proc), cr2, &mut *alloc, HHDM_BASE.0, Some(&frame[..read]));
     drop(alloc);
 
     if !ok {
@@ -464,16 +499,47 @@ pub fn file_demand_paging_fault(cr2: u64) -> bool {
     true
 }
 
-/// Dispatches a demand fault to the file-backed path when the VMA is file-backed.
-/// Returns false when not file-backed so the caller falls through to the
-/// anonymous `demand_paging_fault` path.
-pub fn dispatch_demand_fault(cr2: u64, _file_backed: bool) -> bool {
+/// Outcome of a file-backed demand dispatch. `Failed` (a file VMA was
+/// found but handling failed) must NOT fall through to the anonymous
+/// path — that installed zero pages over file data (silent corruption
+/// found by demand_probe). `NotFile` means no file VMA covers the
+/// address and the anonymous/stack paths may proceed.
+pub enum DispatchRes {
+    Handled,
+    NotFile,
+    Failed,
+}
+
+/// Dispatch a demand fault to the file-backed path when the captured
+/// process has a file VMA covering `cr2`. `proc` is captured ONCE by
+/// the caller (page-fault handler) and threaded through; when None
+/// (validate_user_range contexts) it is resolved via
+/// fault_capture_proc().
+pub fn dispatch_demand_fault(
+    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
+    cr2: u64,
+    _is_write: bool,
+) -> DispatchRes {
+    let owned;
+    let proc: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
+        Some(p) => p,
+        None => match crate::tasks::fault_capture_proc() {
+            Some(p) => {
+                owned = p;
+                &owned
+            }
+            None => return DispatchRes::NotFile,
+        },
+    };
     let mm_arc = crate::memory::space::fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
-    if current_file_vma_for(cr2).is_some() || current_mapped_file_vma_for(cr2).is_some() {
-        file_demand_paging_fault(cr2)
+    let Some((snap, prot, is_private)) = snapshot_file_vma(proc, cr2) else {
+        return DispatchRes::NotFile;
+    };
+    if file_demand_paging_fault(proc, &snap, prot, is_private, cr2) {
+        DispatchRes::Handled
     } else {
-        false
+        DispatchRes::Failed
     }
 }
 

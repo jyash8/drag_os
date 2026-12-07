@@ -1079,6 +1079,25 @@ pub fn fault_tid() -> u64 {
     }
 }
 
+/// Capture the faulting process ONCE for a whole fault handling
+/// (Ferrite `Mm::fault(&self)` shape): prefer the CPUS slot's current
+/// thread (authoritative for a user-mode fault — the slot current IS
+/// the faulting thread), falling back to the dispatch stash when the
+/// slot is locked (fault inside resume_with_signals). Callers must
+/// thread the returned Arc through every helper instead of re-calling
+/// fault_process(): the stash can be overwritten by another dispatch
+/// if this handler is preempted mid-way (mm-read waits enable IRQs),
+/// which made later lookups run against the wrong address space.
+pub fn fault_capture_proc() -> Option<Arc<SpinLock<Process>>> {
+    let me = crate::smp::current_cpu_id() as usize;
+    if let Some(slot) = CPUS[me].try_lock() {
+        if let Some(t) = slot.as_ref().and_then(|s| s.current.as_ref()) {
+            return Some(t.process.clone());
+        }
+    }
+    fault_process()
+}
+
 /// Process for fault-path demand paging: stashed (lock-free) if inside a
 /// resume dispatch, else the installed current thread. If CPUS[me] is held
 /// (demand fault under dispatch without a stash — a bug), dumps forensics
