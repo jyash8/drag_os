@@ -31,6 +31,62 @@ All temporary files, scratch scripts, test binaries, and generated logs/artifact
 
 ---
 
+## Session Workflow (read first)
+
+1. **Read `STATUS.md` at the start of every session** — it is the
+   compact living snapshot (current focus / working / broken / next
+   step). `docs/TODO.md` is the long-form backlog behind it.
+2. **Update `STATUS.md` in place before finishing a task** (keep it
+   under 50 lines; move detail into `docs/TODO.md`, not STATUS).
+3. One subagent at a time for implementation work (shared builds/QEMU/
+   git interfere); read-only parallel investigation is fine.
+4. Screenshot verification: host/QMP screendump of the QEMU guest
+   where possible (virgl scanouts need `egl-headless,gl=on` — see
+   `crates/tools/src/qemu.rs` comments).
+
+## Coding Constraints (summary — details in the invariants below)
+
+- Freestanding `#![no_std]` kernel (`crates/kernel/src/lib.rs`);
+  `alloc` only, no std. Nightly toolchain (`rust-toolchain.toml`),
+  target `x86_64-unknown-none`, static relocation model, `kernel.ld`.
+- Every `unsafe` block must carry a safety argument in a comment
+  (existing style throughout `crates/kernel/src`); invariants that
+  must not be broken state why safe + where the replacement invariant
+  is established (see the preamble of this file).
+- Lock ordering is total (Section 1) — verify every change against
+  it and against the mm-lock corollary (never take `mm_lock` while
+  holding `FRAME_ALLOCATOR` or `process.lock()`).
+- Userspace ABI is Linux-verbatim (Section 0): compute ioctl numbers
+  from `_IOC` encodings, pin with `abi_pin!`, verify pins with
+  `scripts/verify-drm-pins.sh`; unimplemented-but-valid ioctls return
+  `ENOTTY`, never `EINVAL`/success.
+- Test assertions must reach COM1 (Section 0a): program output goes
+  to the VT + debugcon, not serial — redirect test stdout to
+  `/dev/ttyS0` in the probe.
+- Guest probe programs live in `initrd/*.c`, are compiled by
+  `scripts/build-fs.sh` into the initrd, and run via registered
+  `TestCase`s in `crates/tools/src/test_runner.rs`.
+- Formatting/lint: no repo-wide rustfmt gate is enforced in CI
+  (none exists); match surrounding style. `cargo check` via
+  `cargo run -p tools -- build-kernel` is the compile gate.
+- Temporary files/artifacts go under `/artifacts/` (gitignored) or
+  `/tmp/opencode/` for scratch logs — never the repo root or `/tmp`.
+
+## Sensitive Files — Do Not Modify Casually
+
+| Path | Why |
+|------|-----|
+| `kernel.ld` | Kernel text base `0xffffffff80000000`; defines `__kernel_text_start/end` used by the BADRIP check (AGENTS §16.3). Wrong extents panic every dispatch. |
+| `crates/kernel/src/arch/x86_64/syscalls/mod.rs` | Syscall dispatch table + `syscall_entry` ABI (IF masking, swapgs contract). |
+| `crates/kernel/src/interrupts.rs`, `arch/x86_64/time.rs` handlers | Interrupt entry, `swapgs` discipline (Section 4b), LAPIC one-shot rearm (Section 3). |
+| `crates/kernel/src/smp.rs` timer/park branches | Lock order SCHEDULER → CPUS[k] → wait queues → process.lock (Section 1); context-switch frame layout (Section 4). |
+| `crates/kernel/build.rs` + `trampoline.asm` | AP trampoline slot offsets are hand-computed constants (Section 16.1) — recompute on any `.asm` edit above the slots. |
+| `crates/kernel/src/arch/x86_64/gdt.rs`, `smp.rs` per-CPU GDT/TSS | Two GDTs (global + per-CPU); `lgdt` must pair with CS reload (Section 16.7). |
+| `crates/drm-uapi/src/lib.rs` | DRM ioctl ABI pins (Section 0); any struct/number change must re-run `scripts/verify-drm-pins.sh`. |
+| `crates/kernel/src/memory/frame.rs`, `dsocache.rs`, `space.rs` | Frame lifetime/COW/DSO-cache accounting — the 1-in-5 boot flake class lives here; see `docs/TODO.md`. |
+| `scripts/build-fs.sh` | Disk-image staging incl. debugfs symlink handling (a past agent bug here broke Firefox's `/proc/self/exe`). |
+| `OVMF_CODE.fd` / `OVMF_VARS.fd`, `esp/` | Firmware + ESP contents staged by `build-fs`; QEMU pflash drives. |
+
 ## 0a. The test harness talks to the guest over COM1 — and only COM1
 
 `cargo run -p tools -- test` drives QEMU with `-serial mon:stdio` and both
