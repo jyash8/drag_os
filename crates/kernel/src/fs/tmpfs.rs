@@ -78,6 +78,11 @@ struct TmpInner {
     name: String,
     /// Permission bits, as `chmod` sets them.
     mode: u32,
+    /// memfd seals (F_SEAL_*), enforced in truncate/write_at.
+    seals: u32,
+    /// Whether F_ADD_SEALS may add seals (memfd without
+    /// MFD_ALLOW_SEALING starts sealed with F_SEAL_SEAL).
+    sealable: bool,
     /// Owner, as `chown` sets them.
     uid: u32,
     gid: u32,
@@ -96,6 +101,8 @@ impl TmpFsNode {
                 parent: None,
                 name: String::new(),
                 mode: mode & 0o7777,
+                seals: 0,
+                sealable: true,
                 uid,
                 gid,
             })),
@@ -114,6 +121,8 @@ impl TmpFsNode {
                 parent: None,
                 name: String::new(),
                 mode: mode & 0o7777,
+                seals: 0,
+                sealable: true,
                 uid,
                 gid,
             })),
@@ -133,6 +142,8 @@ impl TmpFsNode {
                 parent: None,
                 name: String::new(),
                 mode: mode & 0o7777,
+                seals: 0,
+                sealable: true,
                 uid,
                 gid,
             })),
@@ -151,6 +162,8 @@ impl TmpFsNode {
                 parent: None,
                 name: String::new(),
                 mode: mode & 0o7777,
+                seals: 0,
+                sealable: true,
                 uid,
                 gid,
             })),
@@ -166,6 +179,33 @@ impl TmpFsNode {
         let n = Arc::new(Self::new_dir(0, 0, 0o755));
         register_me(&n);
         n
+    }
+}
+
+impl TmpFsNode {
+    /// F_ADD_SEALS backing: OR seals into the node (memfd semantics).
+    pub fn add_seals(&self, bits: u32) -> Result<(), u64> {
+        let mut inner = self.inner.lock();
+        if matches!(inner.node_type, TmpNodeType::Dir | TmpNodeType::Device(_)) {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        if !inner.sealable {
+            return Err(crate::arch::x86_64::syscalls::EPERM);
+        }
+        inner.seals |= bits;
+        Ok(())
+    }
+
+    pub fn seals(&self) -> u32 {
+        self.inner.lock().seals
+    }
+
+    /// memfd_create without MFD_ALLOW_SEALING: preset F_SEAL_SEAL and
+    /// refuse further sealing (Linux semantics).
+    pub fn seal_unsealable(&self) {
+        let mut inner = self.inner.lock();
+        inner.sealable = false;
+        inner.seals = 0x8; // F_SEAL_SEAL
     }
 }
 
@@ -340,6 +380,10 @@ impl FileNode for TmpFsNode {
             TmpNodeType::Symlink(_) => Err(0),
             TmpNodeType::File => {
                 let end = offset.saturating_add(buf.len());
+                if inner.seals & 0x4 != 0 && end > inner.size {
+                    // F_SEAL_GROW: extending writes are refused.
+                    return Err(crate::arch::x86_64::syscalls::EINVAL);
+                }
                 if end > inner.size {
                     inner.size = end;
                 }
@@ -435,6 +479,13 @@ impl FileNode for TmpFsNode {
         let mut inner = self.inner.lock();
         if matches!(inner.node_type, TmpNodeType::Dir) {
             return Err(0);
+        }
+        // memfd seals: SHRINK forbids shrinking, GROW forbids extending.
+        if inner.seals & 0x2 != 0 && size < inner.size {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        if inner.seals & 0x4 != 0 && size > inner.size {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
         }
         if size < inner.size {
             // Drop fully-truncated pages; zero the tail of a straddled page

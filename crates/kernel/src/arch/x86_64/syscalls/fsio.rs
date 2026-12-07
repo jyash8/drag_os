@@ -580,24 +580,37 @@ pub(super) fn sys_close(fd: usize) -> u64 {
         Some(p) => p,
         None => return EBADF,
     };
-    let vnode_arc = {
+    // Lock order (AGENTS.md §1): process.lock() is innermost — never
+    // hold it while locking epoll instances (epoll paths lock those
+    // outside process.lock; holding it here while iterating every fd
+    // also trips the spin watchdog under load). Collect the epoll
+    // instance Arcs under the lock (brief per-entry OpenFile locks),
+    // drop it, then remove the interest from each instance.
+    let (vnode_arc, epolls) = {
         let mut p = proc.lock();
-        if fd == 4 {
-        }
         if fd < p.fd_table.len() {
             let taken = p.fd_table[fd].take();
-            if taken.is_some() {
-                for entry in p.fd_table.iter().flatten() {
-                    if let crate::fs::vfs::VNode::Epoll(ep) = &entry.lock().vnode {
-                        ep.lock().interest.remove(&(fd as i32));
-                    }
-                }
-            }
-            taken
+            let epolls: Vec<Arc<SpinLock<crate::fs::vfs::EpollInstance>>> =
+                if taken.is_some() {
+                    p.fd_table
+                        .iter()
+                        .flatten()
+                        .filter_map(|entry| match &entry.lock().vnode {
+                            crate::fs::vfs::VNode::Epoll(ep) => Some(ep.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            (taken, epolls)
         } else {
-            None
+            (None, Vec::new())
         }
     };
+    for ep in &epolls {
+        ep.lock().interest.remove(&(fd as i32));
+    }
 
     if let Some(v) = vnode_arc {
         release_open_file(v);
@@ -994,32 +1007,73 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
         }
         9 => 0,
         1033 => {
-            // F_ADD_SEALS: seals on memfd / file
+            // F_ADD_SEALS: seals on memfd / tmpfs file (stored on the
+            // tmpfs node; enforced in truncate/write_at). Gecko's IPC
+            // shared-memory safety check requires F_SEAL_SHRINK here.
+            if arg & !0x1fu64 != 0 {
+                return EINVAL;
+            }
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
                 None => return ESRCH,
             };
-            let p = thread.process.lock();
-            if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
-                let pid = p.pid;
-                drop(p);
-                crate::dprintln!("[fcntl] pid={} fd={} F_ADD_SEALS {:#x} -> OK", pid, fd, arg);
-                0
-            } else {
-                EBADF
+            let file = {
+                let p = thread.process.lock();
+                if fd < p.fd_table.len() {
+                    p.fd_table[fd].clone()
+                } else {
+                    None
+                }
+            };
+            match file {
+                None => EBADF,
+                Some(arc) => {
+                    let of = arc.lock();
+                    match &of.vnode {
+                        VNode::FsNode { node, .. } => match node
+                            .as_any()
+                            .downcast_ref::<crate::fs::tmpfs::TmpFsNode>()
+                        {
+                            Some(t) => match t.add_seals(arg as u32) {
+                                Ok(()) => 0,
+                                Err(e) => e,
+                            },
+                            None => EINVAL,
+                        },
+                        _ => EINVAL,
+                    }
+                }
             }
         }
         1034 => {
-            // F_GET_SEALS: return current seals
+            // F_GET_SEALS: current seal mask (0 for unsealed tmpfs/memfd).
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
                 None => return ESRCH,
             };
-            let p = thread.process.lock();
-            if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
-                0
-            } else {
-                EBADF
+            let file = {
+                let p = thread.process.lock();
+                if fd < p.fd_table.len() {
+                    p.fd_table[fd].clone()
+                } else {
+                    None
+                }
+            };
+            match file {
+                None => EBADF,
+                Some(arc) => {
+                    let of = arc.lock();
+                    match &of.vnode {
+                        VNode::FsNode { node, .. } => match node
+                            .as_any()
+                            .downcast_ref::<crate::fs::tmpfs::TmpFsNode>()
+                        {
+                            Some(t) => t.seals() as u64,
+                            None => EINVAL,
+                        },
+                        _ => EINVAL,
+                    }
+                }
             }
         }
         _ => EINVAL,
@@ -3035,7 +3089,7 @@ pub(super) fn sys_fsync(fd: usize) -> u64 {
     }
 }
 
-pub(super) fn sys_memfd_create(name_ptr: u64, _flags: u32) -> u64 {
+pub(super) fn sys_memfd_create(name_ptr: u64, flags: u32) -> u64 {
     let name = match read_user_cstring(name_ptr) {
         Some(s) => s,
         None => return EFAULT,
@@ -3045,6 +3099,16 @@ pub(super) fn sys_memfd_create(name_ptr: u64, _flags: u32) -> u64 {
         None => return ESRCH,
     };
     let node = crate::fs::tmpfs::TmpFsNode::new_file_node();
+    // Without MFD_ALLOW_SEALING (0x2) the memfd starts with
+    // F_SEAL_SEAL and refuses F_ADD_SEALS (Linux semantics).
+    if flags & 0x2 == 0 {
+        if let Some(t) = node
+            .as_any()
+            .downcast_ref::<crate::fs::tmpfs::TmpFsNode>()
+        {
+            t.seal_unsealable();
+        }
+    }
     let vnode = VNode::FsNode {
         node,
         cursor: 0,
@@ -3074,6 +3138,13 @@ pub(super) fn sys_memfd_create(name_ptr: u64, _flags: u32) -> u64 {
             }
         }
     };
+    if flags & 0x1 != 0 {
+        // MFD_CLOEXEC
+        let mut p = thread.process.lock();
+        if (fd as usize) < p.fd_cloexec.len() {
+            p.fd_cloexec[fd as usize] = true;
+        }
+    }
     crate::dprintln!("sys_memfd_create: '{}' -> fd={}", name, fd);
     fd
 }

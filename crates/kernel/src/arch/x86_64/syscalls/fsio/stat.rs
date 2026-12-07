@@ -461,7 +461,7 @@ pub(crate) fn sys_statfs(path_ptr: u64, buf_ptr: *mut Statfs) -> u64 {
     };
     let magic = if path.starts_with("/sys") || path.starts_with("sys") {
         SYSFS_MAGIC
-    } else if path.starts_with("/tmp") || path.starts_with("tmp") || path.starts_with("/run") || path.starts_with("run") || path.starts_with("/memfd:") {
+    } else if path.starts_with("/tmp") || path.starts_with("tmp") || path.starts_with("/run") || path.starts_with("run") || path.starts_with("/dev/shm") || path.starts_with("/memfd:") {
         TMPFS_MAGIC
     } else {
         EXT4_SUPER_MAGIC
@@ -501,10 +501,27 @@ pub(crate) fn sys_fstatfs(fd: usize, buf_ptr: *mut Statfs) -> u64 {
     };
     let magic = if let Some(arc_vnode) = file_opt {
         let open_file = arc_vnode.lock();
-        if open_file.path.starts_with("/sys") || open_file.path.starts_with("sys") {
-            SYSFS_MAGIC
-        } else if open_file.path.starts_with("/tmp") || open_file.path.starts_with("tmp") || open_file.path.starts_with("/run") || open_file.path.starts_with("run") || open_file.path.starts_with("/memfd:") {
+        // Kind-based first: fds received via SCM_RIGHTS (Firefox IPC
+        // shared memory) carry no path, so path prefixes miss them.
+        // A tmpfs/memfd-backed node reports TMPFS_MAGIC like Linux.
+        let is_tmpfs_kind = match &open_file.vnode {
+            crate::fs::vfs::VNode::FsNode { node, .. } => node
+                .as_any()
+                .downcast_ref::<crate::fs::tmpfs::TmpFsNode>()
+                .is_some(),
+            _ => false,
+        };
+        if is_tmpfs_kind
+            || open_file.path.starts_with("/tmp")
+            || open_file.path.starts_with("tmp")
+            || open_file.path.starts_with("/run")
+            || open_file.path.starts_with("run")
+            || open_file.path.starts_with("/memfd:")
+            || open_file.path.starts_with("/dev/shm")
+        {
             TMPFS_MAGIC
+        } else if open_file.path.starts_with("/sys") || open_file.path.starts_with("sys") {
+            SYSFS_MAGIC
         } else {
             EXT4_SUPER_MAGIC
         }
