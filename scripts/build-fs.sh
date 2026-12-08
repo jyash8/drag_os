@@ -95,6 +95,7 @@ for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1 libgbm.so.1 li
            libpangoft2-1.0.so.0 libpipewire-0.3.so.0 libpng16.so.16 libthai.so.0 \
            libblkid.so.1 libbrotlicommon.so.1 libbrotlidec.so.1 libbz2.so.1.0 \
            libdatrie.so.1 libmount.so.1 libXext.so.6 libXrender.so.1 libxcb-render.so.0 \
+           libjpeg.so.8 \
            libgallium-*.so libLLVM.so.23.1 libSPIRV-Tools.so libsensors.so.5 \
            libxcb.so.1 libxcb-randr.so.0 libxcb-sync.so.1 libxcb-present.so.0 libxshmfence.so.1 \
            libxcb-xfixes.so.0 libxcb-dri3.so.0 libelf.so.1 libdrm_amdgpu.so.1 libdrm_intel.so.1 \
@@ -669,6 +670,14 @@ if [ -f /usr/bin/seatd ]; then
     chmod +x "$STAGING"/usr/bin/seatd
 fi
 
+# grim (Wayland screenshot via wlr-screencopy; used by niri_probe session
+# mode to capture the guest framebuffer in-guest).
+if [ -f /usr/bin/grim ]; then
+    mkdir -p "$STAGING"/usr/bin
+    cp -p /usr/bin/grim "$STAGING"/usr/bin/grim
+    chmod +x "$STAGING"/usr/bin/grim
+fi
+
 # ALSA utilities (aplay, arecord, amixer, speaker-test)
 for alsa_bin in aplay arecord amixer speaker-test; do
     if [ -f /usr/bin/$alsa_bin ]; then
@@ -960,6 +969,47 @@ LD_LIBRARY_PATH = "/usr/lib/firefox:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
 EOF
+# Optional niri session (DRAGOS_NIRI_SESSION=1 at build time): replace the
+# mywima+foot units with niri as the session compositor, for screenshot /
+# bring-up runs. Default builds are unchanged.
+mkdir -p "$STAGING"/etc/niri
+cat << 'EOF' > "$STAGING"/etc/niri/config.kdl
+input {
+    keyboard {
+        xkb {
+            layout "us"
+        }
+    }
+}
+EOF
+if [ "${DRAGOS_NIRI_SESSION:-}" = "1" ]; then
+    rm -f "$STAGING"/etc/draginit/20-mywima.toml "$STAGING"/etc/draginit/25-foot.toml
+    cat << 'EOF' > "$STAGING"/etc/draginit/20-niri.toml
+[daemon]
+name = "niri"
+path = "/usr/bin/niri"
+args = ["--session", "--config", "/etc/niri/config.kdl"]
+uid = 1000
+gid = 1000
+need = ["seatd"]
+delay_ms = 0
+restart = "on_failure"
+restart_delay_ms = 2000
+wait_path = "/run/user/1000/wayland-0"
+wait_timeout_ms = 8000
+
+[daemon.env]
+XDG_RUNTIME_DIR = "/run/user/1000"
+HOME = "/home/user"
+USER = "user"
+LD_LIBRARY_PATH = "/lib:/usr/lib"
+LIBGL_DRIVERS_PATH = "/usr/lib/dri"
+GBM_BACKEND = "dri"
+GBM_BACKENDS_PATH = "/usr/lib/gbm"
+EOF
+    sed -i 's/need = \["mywima"\]/need = ["niri"]/' "$STAGING"/etc/draginit/35-firefox.toml
+    sed -i 's|WAYLAND_DISPLAY = "/run/user/1000/wayland-1"|WAYLAND_DISPLAY = "/run/user/1000/wayland-0"|' "$STAGING"/etc/draginit/35-firefox.toml
+fi
 cat << 'EOF' > "$STAGING"/etc/draginit/35-fixed-size-test.toml
 [daemon]
 name = "fixed_size_test"
@@ -2146,6 +2196,13 @@ _manifest_sig_new() {
     # otherwise skip the write forever.
     debugfs -w -R "rm /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
     debugfs -w -R "write $STAGING/usr/bin/niri /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "mkdir /etc/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "rm /etc/niri/config.kdl" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/etc/niri/config.kdl /etc/niri/config.kdl" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
+  if [ -f "$STAGING/usr/bin/grim" ]; then
+    debugfs -w -R "rm /usr/bin/grim" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/bin/grim /usr/bin/grim" "$ROOT/disk.img" >/dev/null 2>&1 || true
   fi
   # nginx config, static root and temp paths (handoff.md §1.6). The disk image
   # is patched per file, not rebuilt from $STAGING, so each one is copied here.
@@ -2726,6 +2783,13 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
     # otherwise skip the write forever.
     debugfs -w -R "rm /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
     debugfs -w -R "write $STAGING/usr/bin/niri /usr/bin/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "mkdir /etc/niri" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "rm /etc/niri/config.kdl" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/etc/niri/config.kdl /etc/niri/config.kdl" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
+  if [ -f "$STAGING/usr/bin/grim" ]; then
+    debugfs -w -R "rm /usr/bin/grim" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/bin/grim /usr/bin/grim" "$ROOT/disk.img" >/dev/null 2>&1 || true
   fi
   # nginx config, static root and temp paths (handoff.md §1.6). The disk image
   # is patched per file, not rebuilt from $STAGING, so each one is copied here.

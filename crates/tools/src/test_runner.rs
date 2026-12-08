@@ -255,6 +255,16 @@ TestCase {
             timeout_secs: 120,
             gl_only: true,
         },
+        // niri full session (GL VM): seatd + niri (uid 1000) + Firefox
+        // (Wayland) + in-guest grim screenshot, PNG base64'd over serial
+        // between NIRI_PNG_BEGIN/END for host-side decode + viewing.
+        TestCase {
+            name: "niri_session",
+            command: "/usr/bin/niri_probe session; echo NIRI_RC=$?",
+            expected: &["NIRI_SOCKET_UP", "NIRI_SESSION_ALIVE", "NIRI_GRIM_RC=0", "NIRI_PNG_END", "NIRI_RC=0"],
+            timeout_secs: 240,
+            gl_only: true,
+        },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
         TestCase {

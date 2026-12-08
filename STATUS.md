@@ -4,7 +4,7 @@
 - Demand-paging corruption hunt (intermittent wrong/zero page on fault):
   Ferrite-style fixes verified (demand_probe green); Firefox re-verification pending.
 - mmap + PTY/TTY correctness passes DONE (mmap_probe, pty_probe green).
-  Next: niri rendering bring-up (compositor initializes; first-render abort open).
+  Next: niri session bring-up (rendering fixed; socket-create + grim open).
 
 ## Working / Verified
 - Boot → SMP scheduler → draginit (PID 1) → shell: crates/kernel/src/{lib,main,smp,tasks}.rs
@@ -29,9 +29,11 @@
   1-in-5 boot compositor deaths still open in docs/TODO.md — needs soak.
 - Firefox headless: guest DNS fixed (libnss_dns staged, raw UDP DNS OK);
   still intermittently hangs/segfaults before DOM dump (flaky class).
-- niri: built + staged (niri_version PASS; launch reaches Wayland socket
-  via seatd+DRM, then aborts ~2s in: kernel EINVAL 22 in render path ->
-  GBM heap corruption). Next: trace the failing Venus/GBM ioctl.
+- niri: built + staged; first-render heap corruption FIXED (virtio-gpu
+  slot DMA buffers never grew — 148KiB submits overflowed into kernel
+  heap; niri_launch PASS). Open: uid1000 socket-create PermissionDenied
+  under /run/user/1000 (works on /tmp), and in-guest grim screencopy
+  "failed to create buffer"; host QMP screendump = "no surface".
 - Compositor (mywima) crash-loops under --no-gl (pre-existing); virgl scanout
   needs egl-headless for screendump.
 - ~145 syscall numbers unimplemented; no measured LTP rate (docs/TODO.md sweep item).
@@ -41,5 +43,5 @@
 - Security issues tracked in docs/security.md (SEC-3 dumb-mmap ownership open).
 
 ## Next Step
-1. Trace niri first-render EINVAL (Venus/GBM ioctl audit with kernel logging).
+1. Resolve niri uid1000 socket-create PermissionDenied + grim screencopy failure.
 2. Re-verify firefox_headless --gl (DOM dump) after demand fixes; soak for 1-in-5 flake.
