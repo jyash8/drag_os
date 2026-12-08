@@ -205,7 +205,7 @@ impl TmpFsNode {
     pub fn seal_unsealable(&self) {
         let mut inner = self.inner.lock();
         inner.sealable = false;
-        inner.seals = 0x8; // F_SEAL_SEAL
+        inner.seals = 0x1; // F_SEAL_SEAL (0x8 would be F_SEAL_WRITE)
     }
 }
 

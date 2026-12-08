@@ -1495,7 +1495,19 @@ impl VirtioGpuDriver {
         if i >= crate::drivers::virtio::MAX_INFLIGHT {
             return None;
         }
-        if self.slot_bufs[i].is_none() {
+        // Grow-on-demand: a slot keeps the size of the FIRST submit that
+        // landed on it, but later submits on the same head can be far
+        // larger (a first-frame shader-compile submit is ~148 KiB after
+        // ~100-byte pings). Copying cmd_len into the stale small buffer
+        // overflowed the DMA allocation into adjacent kernel heap --
+        // the niri first-render heap corruption. The head was just
+        // alloc_head()'d by the caller, so no in-flight command holds
+        // this slot yet and replacing its buffers is safe.
+        let need_grow = match &self.slot_bufs[i] {
+            None => true,
+            Some(b) => b.cmd.len() < cmd_len.max(64) || b.resp.len() < resp_len.max(64),
+        };
+        if need_grow {
             self.slot_bufs[i] = Some(SlotBuf {
                 cmd: DmaBuf::new(cmd_len.max(64))?,
                 resp: DmaBuf::new(resp_len.max(64))?,
@@ -2220,6 +2232,12 @@ pub fn probe_rows(
         unsafe {
             let slot = self.slot_bufs[head as usize].as_ref()?;
             let cmd_buf = &slot.cmd;
+            if cmd_buf.len() < total_out {
+                if let Some(q) = self.ctrl_queue.as_mut() {
+                    q.release_head(head);
+                }
+                return None;
+            }
             core::ptr::write_bytes(cmd_buf.as_mut_ptr(), 0, cmd_buf.len());
             core::ptr::copy_nonoverlapping(
                 &cmd as *const _ as *const u8,
@@ -2318,6 +2336,12 @@ pub fn probe_rows(
         let cmd_buf = &slot.cmd;
         let resp_buf = &slot.resp;
 
+        if cmd_buf.len() < total_out {
+            if let Some(q) = self.ctrl_queue.as_mut() {
+                q.release_head(head);
+            }
+            return (false, None);
+        }
         unsafe {
             core::ptr::write_bytes(cmd_buf.as_mut_ptr(), 0, cmd_buf.len());
             core::ptr::copy_nonoverlapping(

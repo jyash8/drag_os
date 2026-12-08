@@ -433,6 +433,34 @@ pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statx
 pub const SYSFS_MAGIC: u64 = 0x62656572;
 pub const EXT4_SUPER_MAGIC: u64 = 0xef53;
 pub const TMPFS_MAGIC: u64 = 0x01021994;
+pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
+pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+
+/// `statfs` magic for a mount's fstype, as Linux reports it. The mount
+/// table is the authority — no path-prefix guessing.
+fn magic_for_fstype(fstype: &str) -> u64 {
+    match fstype {
+        "tmpfs" | "devtmpfs" => TMPFS_MAGIC,
+        "sysfs" => SYSFS_MAGIC,
+        "proc" => PROC_SUPER_MAGIC,
+        "cgroup2" => CGROUP2_SUPER_MAGIC,
+        "vfat" => MSDOS_SUPER_MAGIC,
+        _ => EXT4_SUPER_MAGIC,
+    }
+}
+
+/// Magic for a path, resolved through the caller's mount namespace.
+fn magic_for_path(path: &str) -> u64 {
+    let cwd = crate::tasks::current_thread()
+        .map(|t| t.process.lock().cwd.clone())
+        .unwrap_or_else(|| alloc::string::String::from("/"));
+    let canonical = crate::fs::canonicalize_path(&cwd, path);
+    match crate::fs::mount::resolve_mount_current(&canonical) {
+        Some((mnt, _)) => magic_for_fstype(&mnt.fstype),
+        None => EXT4_SUPER_MAGIC,
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -459,13 +487,7 @@ pub(crate) fn sys_statfs(path_ptr: u64, buf_ptr: *mut Statfs) -> u64 {
         Some(p) => p,
         None => return EFAULT,
     };
-    let magic = if path.starts_with("/sys") || path.starts_with("sys") {
-        SYSFS_MAGIC
-    } else if path.starts_with("/tmp") || path.starts_with("tmp") || path.starts_with("/run") || path.starts_with("run") || path.starts_with("/dev/shm") || path.starts_with("/memfd:") {
-        TMPFS_MAGIC
-    } else {
-        EXT4_SUPER_MAGIC
-    };
+    let magic = magic_for_path(&path);
     let mut sf = Statfs::default();
     sf.f_type = magic;
     sf.f_bsize = 4096;
@@ -511,17 +533,10 @@ pub(crate) fn sys_fstatfs(fd: usize, buf_ptr: *mut Statfs) -> u64 {
                 .is_some(),
             _ => false,
         };
-        if is_tmpfs_kind
-            || open_file.path.starts_with("/tmp")
-            || open_file.path.starts_with("tmp")
-            || open_file.path.starts_with("/run")
-            || open_file.path.starts_with("run")
-            || open_file.path.starts_with("/memfd:")
-            || open_file.path.starts_with("/dev/shm")
-        {
+        if is_tmpfs_kind {
             TMPFS_MAGIC
-        } else if open_file.path.starts_with("/sys") || open_file.path.starts_with("sys") {
-            SYSFS_MAGIC
+        } else if !open_file.path.is_empty() {
+            magic_for_path(&open_file.path)
         } else {
             EXT4_SUPER_MAGIC
         }

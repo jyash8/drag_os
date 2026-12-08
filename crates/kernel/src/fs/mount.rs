@@ -771,19 +771,32 @@ pub fn register_default_filesystems() {
 }
 
 pub fn register_pseudo_mounts() {
-    // Phase 1: register the canonical pseudo-filesystems so `mount`/`umount`
-    // accounting works. Resolution still goes through the legacy arms.
+    // Boot pseudo-mounts, mirroring a Linux boot: proc/sysfs/devtmpfs are
+    // served by their synthetic lookup arms, while the tmpfs mounts
+    // (/tmp, /run, /dev/shm) are LIVE mounts whose root is a real tmpfs
+    // directory — resolution through the mount table (Phase 1 in
+    // fs/mod.rs) short-circuits to them and never falls through to the
+    // ext4 rootfs, so runtime files there are volatile across boots
+    // instead of persisting into disk.img.
     let mounts = [
         ("/proc", "proc"),
         ("/sys", "sysfs"),
         ("/dev", "devtmpfs"),
         ("/tmp", "tmpfs"),
+        ("/run", "tmpfs"),
+        ("/dev/shm", "tmpfs"),
     ];
     for (mp, fs) in mounts {
         let root = if mp == "/proc" {
             MountRoot::Proc
         } else {
-            MountRoot::Fs(TmpFsNode::new_dir_node())
+            let node = TmpFsNode::new_dir_node();
+            // Linux mounts /tmp and /dev/shm mode 1777 (world-writable,
+            // sticky) so unprivileged users can create files in them.
+            if mp == "/tmp" || mp == "/dev/shm" {
+                let _ = node.chmod(0o1777);
+            }
+            MountRoot::Fs(node)
         };
         let m = Mount {
             mountpoint: String::from(mp),

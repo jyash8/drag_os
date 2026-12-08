@@ -667,6 +667,8 @@ pub enum ProcNode {
     PidNsEntry { pid: u64, name: String, target_ino: u64 },
     /// /proc/self/fd/N — the fd's target vnode
     SelfFd { fd: usize },
+    /// /proc/<pid>/fd/N — symlink in another process's fd directory
+    PidFd { pid: u64, fd: usize },
     /// /proc/self/uid_map
     UidMap,
     /// /proc/self/gid_map
@@ -904,7 +906,7 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: true } })
             } else if parts[1] == "fd" {
                 if parts.len() == 3 {
-                    parts[2].parse::<usize>().ok().map(|fd| ProcFile { node: ProcNode::SelfFd { fd } })
+                    parts[2].parse::<usize>().ok().map(|fd| ProcFile { node: ProcNode::PidFd { pid, fd } })
                 } else if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidFdDir { pid } })
                 } else {
@@ -1178,6 +1180,7 @@ impl FileNode for ProcNode {
             | ProcNode::PidRoot { .. }
             | ProcNode::SelfFdDir
             | ProcNode::PidFdDir { .. }
+            | ProcNode::PidFd { .. }
             | ProcNode::PidTaskDir { .. } => String::new(),
             ProcNode::AsoundCards => {
                 core::str::from_utf8(b" 0 [AC97          ]: AC97 - Intel 82801AA-ICH\n                      Intel 82801AA-ICH with ALC203 at irq 5\n")
@@ -1330,7 +1333,7 @@ impl FileNode for ProcNode {
             | ProcNode::PidCwd { .. }
             | ProcNode::SelfRoot
             | ProcNode::PidRoot { .. } => 0o120000 | 0o777, // symlink
-            ProcNode::SelfFd { .. } => 0o120000 | 0o777, // symlink
+            ProcNode::SelfFd { .. } | ProcNode::PidFd { .. } => 0o120000 | 0o777, // symlink
             ProcNode::SelfNsEntry { .. } | ProcNode::PidNsEntry { .. } => 0o120000 | 0o777, // symlink
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups => 0o100000 | 0o644,
             ProcNode::PidUidMap { .. } | ProcNode::PidGidMap { .. } | ProcNode::PidSetGroups { .. } => 0o100000 | 0o644,
@@ -1533,6 +1536,21 @@ impl FileNode for ProcNode {
                     }
                 }
                 Ok(alloc::string::String::from("/dev/null"))
+            }
+            ProcNode::PidFd { pid, fd } => {
+                let t = proc_by_pid(*pid)
+                    .ok_or(crate::arch::x86_64::syscalls::ENOENT)?;
+                let p = t.lock();
+                match p.fd_table.get(*fd) {
+                    Some(Some(slot)) => {
+                        let file = slot.lock();
+                        if !file.path.is_empty() {
+                            return Ok(file.path.clone());
+                        }
+                        Ok(alloc::string::String::from("/dev/null"))
+                    }
+                    _ => Err(crate::arch::x86_64::syscalls::ENOENT),
+                }
             }
             _ => Err(crate::arch::x86_64::syscalls::EINVAL),
         }

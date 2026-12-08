@@ -2322,64 +2322,6 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
         None => return EBADF,
     };
 
-    if full_path == "/proc/self/exe" {
-        let exe = match crate::tasks::current_thread() {
-            Some(t) => {
-                let p = t.process.lock();
-                if !p.exe_path.is_empty() {
-                    p.exe_path.clone()
-                } else {
-                    alloc::string::String::from("/bin/mywima")
-                }
-            }
-            None => alloc::string::String::from("/bin/mywima"),
-        };
-        let bytes = exe.as_bytes();
-        let len = bytes.len().min(bufsiz);
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
-        }
-        return len as u64;
-    }
-
-    if full_path.starts_with("/proc/self/fd/") || (full_path.starts_with("/proc/") && full_path.contains("/fd/")) {
-        crate::serial_macro::_print(format_args!("sys_readlinkat: MATCHED proc/fd for '{}'\n", full_path));
-        if let Some(fd_str) = full_path.rsplit('/').next() {
-            if let Ok(fd_num) = fd_str.parse::<usize>() {
-                if let Some(thread) = crate::tasks::current_thread() {
-                    let target = {
-                        let p = thread.process.lock();
-                        match p.fd_table.get(fd_num) {
-                            Some(Some(slot)) => {
-                                let file = slot.lock();
-                                if !file.path.is_empty() {
-                                    file.path.clone()
-                                } else {
-                                    alloc::string::String::from("/dev/null")
-                                }
-                            }
-                            _ => alloc::string::String::new(),
-                        }
-                    };
-                    if !target.is_empty() {
-                        let bytes = target.as_bytes();
-                        let len = bytes.len().min(bufsiz);
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
-                        }
-                        crate::serial_macro::_print(format_args!("sys_readlinkat: {} -> '{}'\n", full_path, target));
-                        return len as u64;
-                    } else {
-                        crate::serial_macro::_print(format_args!("sys_readlinkat: {} ENOENT (fd {} not in table)\n", full_path, fd_num));
-                    }
-                } else {
-                    crate::serial_macro::_print(format_args!("sys_readlinkat: {} ENOENT (no current_thread)\n", full_path));
-                }
-            }
-        }
-        return ENOENT;
-    }
-
     // Generic /proc symlink targets (cwd/root/exe/ns/...): ask the
     // procfs node itself instead of the whole-path lookup below,
     // which would resolve through the symlink to its target vnode.
