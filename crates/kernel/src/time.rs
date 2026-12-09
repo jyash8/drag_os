@@ -6,6 +6,10 @@ use crate::drivers::rtc::DateTime;
 // This will increment 1000 times a second
 pub static TICKS: AtomicUsize = AtomicUsize::new(0);
 
+/// TSC of the last whole-ms boundary accounted into TICKS (tickless
+/// jump accounting: handler entries no longer imply exactly 1ms).
+static LAST_TICK_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 // ponytail: TEMP-DIAG tick-cost census accumulators (rdtsc cycles), only
 // compiled with `dsp_verbose` feature to keep the hot path lean.
 #[cfg(feature = "dsp_verbose")]
@@ -448,7 +452,27 @@ pub extern "C" fn yield_rust_handler(current_stack_ptr: u64) -> u64 {
 pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     let tick_start = unsafe { core::arch::x86_64::_rdtsc() };
     if crate::smp::current_cpu_id() == 0 {
-        TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // Tickless jump accounting: advance TICKS by whole elapsed ms
+        // since the last accounted boundary (remainder carries over),
+        // so stretched timer periods keep TICKS == real milliseconds
+        // and every TICKS-based deadline stays accurate.
+        {
+            let khz = crate::prof::tsc_khz().max(1);
+            let last = LAST_TICK_TSC.load(core::sync::atomic::Ordering::Relaxed);
+            if last == 0 {
+                LAST_TICK_TSC.store(tick_start, core::sync::atomic::Ordering::Relaxed);
+                TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                let elapsed_ms = tick_start.wrapping_sub(last) / khz;
+                if elapsed_ms > 0 {
+                    LAST_TICK_TSC.store(
+                        last + elapsed_ms * khz,
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                    TICKS.fetch_add(elapsed_ms as usize, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         crate::vdso::tick_update();
         // Expire timed futex/epoll waits (parked, never spinning).
         crate::tasks::wake_expired_waiters(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
