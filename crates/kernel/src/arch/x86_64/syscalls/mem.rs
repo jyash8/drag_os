@@ -128,6 +128,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // Print only after releasing FRAME_ALLOCATOR: `dprintln!` takes the
     // debugcon lock, and holding two locks here inverts nothing yet still
     // widens the critical section for no reason.
+    #[cfg(feature = "dsp_verbose")]
     crate::dprintln!("[mmap anon] addr={:#x} len={:#x} prot={:#x} flags={:#x} -> ret={:#x}", addr, len, prot, flags, vaddr);
     vaddr
 }

@@ -972,6 +972,8 @@ pub struct Thread {
     /// (re)computed at enqueue when expired. RB key is (deadline,
     /// vruntime, tid) — earliest-deadline-first dispatch.
     pub sched_deadline: u64,
+    /// TSC of last vruntime accounting (delta-based sched_account).
+    pub last_account_tsc: u64,
 }
 
 impl Clone for Thread {
@@ -1014,6 +1016,7 @@ impl Clone for Thread {
             last_sched_in_tsc: self.last_sched_in_tsc,
             vruntime_at_sched_in: self.vruntime_at_sched_in,
             sched_deadline: self.sched_deadline,
+            last_account_tsc: self.last_account_tsc,
         }
     }
 }
@@ -1077,6 +1080,7 @@ impl Thread {
             last_sched_in_tsc: 0,
             vruntime_at_sched_in: 0,
             sched_deadline: 0,
+            last_account_tsc: 0,
         }
     }
 
@@ -3068,6 +3072,7 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
     // SAFETY: _rdtsc is a bare register read.
     let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     t.last_sched_in_tsc = now_tsc;
+    t.last_account_tsc = now_tsc;
     t.vruntime_at_sched_in = t.vruntime;
     // Ferrite slice: AP timers rearm to slice end (4ms) instead of the
     // 1ms heartbeat; CPU0 keeps 1ms for housekeeping cadence.

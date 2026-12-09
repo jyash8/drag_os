@@ -2703,6 +2703,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
 
 /// 47
 pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
+#[cfg(feature = "dsp_verbose")]
     // TEMP-DIAG (ffspin): entry+return trace; REMOVE after diagnosis.
     if crate::tasks::get_current_pid() == 8 {
         use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -3092,6 +3093,7 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             (msg_ptr.wrapping_add(40) as *mut u64).write(ctrl_used);
             (msg_ptr.wrapping_add(48) as *mut i64).write(msg_flags as i64);
         }
+        #[cfg(feature = "dsp_verbose")]
         // TEMP-DIAG (ffspin): return-path detail; REMOVE after diagnosis.
         if crate::tasks::get_current_pid() == 8 {
             use core::sync::atomic::{AtomicU64, Ordering::Relaxed};

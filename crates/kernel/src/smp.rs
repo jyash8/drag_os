@@ -587,8 +587,30 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
         current.lock().stack_ptr = current_stack_ptr;
         current.lock().fpu_save();
 
-        // Account CPU time used by the current thread
-        crate::sched::sched_account(&current, 1);
+        // Account CPU time used by the current thread, by TSC delta
+        // since last accounting (tick periods vary under tickless
+        // rearm; Ferrite accounts elapsed-at-switch the same way).
+        {
+            // SAFETY: _rdtsc is a bare register read.
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let elapsed_ms = {
+                let mut g = current.lock();
+                if g.last_account_tsc == 0 {
+                    g.last_account_tsc = now_tsc;
+                    0u64
+                } else {
+                    let d = now_tsc.wrapping_sub(g.last_account_tsc)
+                        / crate::prof::tsc_khz().max(1);
+                    if d > 0 {
+                        g.last_account_tsc = now_tsc;
+                    }
+                    d
+                }
+            };
+            if elapsed_ms > 0 {
+                crate::sched::sched_account(&current, elapsed_ms);
+            }
+        }
 
         // Check if the current thread requested to be blocked
         let pending = current.lock().pending_block;

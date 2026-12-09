@@ -419,6 +419,7 @@ pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statx
     };
 
     if ret != 0 {
+        #[cfg(feature = "dsp_verbose")]
         crate::dprintln!("sys_statx: dirfd={} path='{}' -> err={}", dirfd, path, ret);
         return ret;
     }
@@ -445,6 +446,7 @@ pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statx
     unsafe {
         core::ptr::write(statxbuf, sx);
     }
+    #[cfg(feature = "dsp_verbose")]
     crate::dprintln!("sys_statx: dirfd={} path='{}' -> OK (ino={}, mode={:#o})", dirfd, path, sx.stx_ino, sx.stx_mode);
     0
 }

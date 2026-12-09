@@ -17,6 +17,29 @@ pub static RQS: [crate::arch::sync::spinlock::SpinLock<crate::sched_rq::PerCpuRu
 pub static RQ_NONEMPTY: AtomicU64 = AtomicU64::new(0);
 pub static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic global vruntime floor (Ferrite MIN_VRUNTIME): raised to
+/// the picked entity's vruntime at each pick; wake placement lags it
+/// by one slice. CAS-max loop (concurrent pickers may race).
+pub fn note_min_vruntime(v: u64) {
+    let mut cur = MIN_VRUNTIME.load(AtomicOrdering::Relaxed);
+    while v > cur {
+        match MIN_VRUNTIME.compare_exchange_weak(
+            cur,
+            v,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// One 4ms slice in vruntime units at this nice level.
+pub fn slice_vruntime(nice: i32) -> u64 {
+    (4 * 1024) / weight(nice).max(1)
+}
+
 pub fn rq_push(cpu: usize, t: &crate::tasks::ThreadHandle) {
     let mut rq = RQS[cpu].lock();
     rq.enqueue(t);
@@ -39,7 +62,11 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
     {
         let mut g = t.lock();
         let boost = (boost_ticks * 1024) / weight(g.nice);
-        let floor = MIN_VRUNTIME.load(AtomicOrdering::Relaxed);
+        // Lag floor (Ferrite): sleepers may lag the global floor by one
+        // slice instead of being clamped all the way to it.
+        let floor = MIN_VRUNTIME
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(slice_vruntime(g.nice));
         // place_entity: normalize to the global floor, then credit the
         // wakeup boost (never below the floor-boost bound).
         let placed = g.vruntime.max(floor);

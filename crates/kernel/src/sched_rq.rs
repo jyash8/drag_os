@@ -52,13 +52,19 @@ impl PerCpuRunQueue {
         }
         {
             let mut g = t.lock();
-            if g.vruntime < self.min_vruntime {
-                g.vruntime = self.min_vruntime;
+            // Lag floor (Ferrite): clamp to global floor minus one
+            // slice (and never below this queue's own floor).
+            let slice = (4 * 1024) / crate::sched::weight(g.nice).max(1);
+            let lag_floor = crate::sched::MIN_VRUNTIME
+                .load(core::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(slice)
+                .max(self.min_vruntime.saturating_sub(slice));
+            if g.vruntime < lag_floor {
+                g.vruntime = lag_floor;
             }
             // EEVDF slice grant: expired/absent deadline -> vruntime +
             // one slice (4ms of runtime in vruntime units at this nice).
             if g.sched_deadline < g.vruntime {
-                let slice = (4 * 1024) / crate::sched::weight(g.nice).max(1);
                 g.sched_deadline = g.vruntime + slice;
             }
         }
@@ -85,35 +91,60 @@ impl PerCpuRunQueue {
     /// flag — a stopped leftmost must not block runnable threads
     /// behind it. Returns the picked handle, erased from the tree.
     pub fn pick_next(&mut self) -> Option<ThreadHandle> {
-        let mut candidate = self.tree.first()?;
+        // EEVDF-shaped scan in deadline order: first non-stopped entity
+        // that is *eligible* (vruntime within one slice above the global
+        // floor); if none is eligible, the first non-stopped entity.
+        // Stopped entities stay linked for SIGCONT.
+        let mut cand = self.tree.first()?;
+        let mut fallback: Option<crate::sched_rb::NodePtr> = None;
+        let chosen;
         loop {
-            let (stopped, vr) = {
-                // SAFETY: candidate is a live linked handle; read via
-                // data_ptr without taking the thread guard (rq lock
-                // excludes writers of vruntime except sched_account on
-                // the owning CPU, which cannot run concurrently with
-                // this queue's lock held).
-                let tp = unsafe { (*candidate).data_ptr() };
+            // SAFETY: cand is a live linked handle; read via data_ptr
+            // without taking the thread guard (rq lock excludes writers
+            // of vruntime except sched_account on the owning CPU, which
+            // cannot run concurrently with this queue's lock held).
+            let (stopped, vr, nice) = {
+                let tp = unsafe { (*cand).data_ptr() };
                 let g = unsafe { &*tp };
                 let proc = g.process.clone();
                 let stopped = proc.lock().stopped.load(core::sync::atomic::Ordering::Acquire);
-                (stopped, g.vruntime)
+                (stopped, g.vruntime, g.nice)
             };
             if !stopped {
-                if vr > self.min_vruntime {
-                    self.min_vruntime = vr;
+                if fallback.is_none() {
+                    fallback = Some(cand);
                 }
-                self.tree.erase(candidate);
-                // SAFETY: as peek() — clone from raw without disturbing count.
-                return Some(unsafe {
-                    let a = alloc::sync::Arc::from_raw(candidate);
-                    let out = a.clone();
-                    core::mem::forget(a);
-                    out
-                });
+                let floor = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed);
+                if vr <= floor + crate::sched::slice_vruntime(nice) {
+                    chosen = cand;
+                    break;
+                }
             }
-            candidate = self.tree.next(candidate)?;
+            match self.tree.next(cand) {
+                Some(n) => cand = n,
+                None => {
+                    chosen = fallback?;
+                    break;
+                }
+            }
         }
+        let vr = {
+            // SAFETY: chosen is live and linked (or the recorded fallback).
+            let tp = unsafe { (*chosen).data_ptr() };
+            unsafe { &*tp }.vruntime
+        };
+        if vr > self.min_vruntime {
+            self.min_vruntime = vr;
+        }
+        crate::sched::note_min_vruntime(vr);
+        self.tree.erase(chosen);
+        // SAFETY: as peek() — clone from raw without disturbing count.
+        Some(unsafe {
+            let a = alloc::sync::Arc::from_raw(chosen);
+            let out = a.clone();
+            core::mem::forget(a);
+            out
+        })
     }
 
     /// Erase a specific linked thread (sleep/exit path). Iterative.
