@@ -2450,6 +2450,11 @@ pub fn sock_entry_ready(e: &SockWqEntry) -> bool {
 /// Wake every waiter parked on socket `id` (targeted wake; waiters
 /// re-scan readiness on resume — level-triggered correctness).
 pub fn wake_socket_id(id: u64) {
+    // Serialize with the tick park arms under SCHEDULER (like
+    // wake_pipe_waiters): without it a targeted wake can drain the
+    // queue between a parking thread's push_back and its readiness
+    // recheck pop_back (unwrap panic + lost wakeup).
+    let _sched_guard = crate::tasks::SCHEDULER.lock();
     let Some(entry) = socket_wq_lookup(id) else { return };
     entry.gen_ctr.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let waiters: alloc::vec::Vec<crate::tasks::ThreadHandle> = {

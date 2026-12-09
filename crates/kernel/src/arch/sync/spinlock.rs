@@ -191,6 +191,18 @@ impl<T> SpinLock<T> {
                     } else {
                         0
                     };
+                    if holder_wait_pre != 0 && holder_wait_pre != self as *const _ as usize {
+                        // Holder waits on a THIRD lock: not a proven cycle
+                        // through this lock (AB-BA needs holder_wait == self).
+                        // Chains A->B->C are legitimate lock convoys under
+                        // load (e.g. tick dispatch waiting on a thread lock
+                        // whose holder waits on SCHEDULER-adjacent locks
+                        // briefly); panicking here killed healthy CPUs.
+                        // Keep waiting; the 300-round hard bound above
+                        // still panics true wedges.
+                        spins = 0;
+                        continue;
+                    }
                     if holder_wait_pre == 0 {
                         slow_rounds += 1;
                         if slow_rounds < 60 {
