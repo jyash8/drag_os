@@ -51,6 +51,15 @@ impl SectorReader for GlobalReader {
     fn write_sector(&self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
         crate::drivers::block::write_sector(sector, data)
     }
+    // Batched forwarding: without these overrides the trait default
+    // issues one device request per 512B sector (128 round-trips per
+    // 64KiB demand read — the dominant fault-path cost).
+    fn read_sectors(&self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        crate::drivers::block::read_sectors(sector, buf)
+    }
+    fn write_sectors(&self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        crate::drivers::block::write_sectors(sector, data)
+    }
     fn capacity(&self) -> u64 {
         0
     }
@@ -80,6 +89,20 @@ impl SectorReader for FileReader {
         }
         let n = self.node.read_at(off as usize, buf).map_err(|_| "read failed")?;
         if n != 512 {
+            return Err("short read");
+        }
+        Ok(())
+    }
+    fn read_sectors(&self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        let off = sector * 512;
+        if off + buf.len() as u64 > self.size {
+            return Err("read past end of image");
+        }
+        let n = self
+            .node
+            .read_at(off as usize, buf)
+            .map_err(|_| "read failed")?;
+        if n != buf.len() {
             return Err("short read");
         }
         Ok(())

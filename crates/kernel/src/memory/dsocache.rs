@@ -104,9 +104,11 @@ pub fn lookup_and_retain(inode: u64, page_offset: u64) -> Option<PhysAddr> {
     }
 }
 
-/// Bound on cache residency (entries, mapped + reclaimable). 8192 pages
-/// = 32 MiB of frames worst-case held between evictions.
-pub const MAX_CACHED_ENTRIES: usize = 8192;
+/// Bound on cache residency (entries, mapped + reclaimable). 65536
+/// pages = 256 MiB worst-case held between evictions. Sized to cover
+/// a browser's shared-library working set so eviction (a full scan)
+/// stays rare instead of running on every insert past 32MiB.
+pub const MAX_CACHED_ENTRIES: usize = 65536;
 
 /// Inserts a freshly-read frame, or bumps refs if already present.
 /// Inserting past the residency bound evicts cold refs==0 entries
@@ -221,17 +223,33 @@ pub fn evict_lru(n: usize) -> Vec<PhysAddr> {
     if n == 0 {
         return Vec::new();
     }
-    // Phase 1: pick coldest refs==0 victims; collect dirty ones for
-    // writeback (lock dropped during I/O, like writeback_range).
+    // Phase 1: pick refs==0 victims via a rotating cursor scan (no
+    // sort: the previous collect+sort over the whole map ran on every
+    // insert once at capacity and dominated fault-around prefetch).
+    // Approximate LRU: cursor walks the key space cyclically, so hot
+    // regions just scanned are skipped until wrap; access_count
+    // tie-breaks are not worth an O(n log n) scan per eviction.
+    static CURSOR_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static CURSOR_OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     let (victims, dirty): (Vec<(u64, u64)>, Vec<(u64, u64, PhysAddr, Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>)>) = {
         let cache = DSO_CACHE.lock();
-        let mut candidates: Vec<((u64, u64), u64)> = cache
-            .iter()
-            .filter(|(_, e)| e.refs == 0)
-            .map(|(k, e)| ((k.0, k.1), e.access_count))
-            .collect();
-        candidates.sort_by_key(|(_, ac)| *ac);
-        let victims: Vec<(u64, u64)> = candidates.into_iter().take(n).map(|(k, _)| k).collect();
+        let cur = (
+            CURSOR_INO.load(core::sync::atomic::Ordering::Relaxed),
+            CURSOR_OFF.load(core::sync::atomic::Ordering::Relaxed),
+        );
+        let mut victims: Vec<(u64, u64)> = Vec::with_capacity(n);
+        let mut last_key = cur;
+        for (k, e) in cache.range(cur..).chain(cache.range(..cur)) {
+            if e.refs == 0 {
+                victims.push(*k);
+                last_key = *k;
+                if victims.len() >= n {
+                    break;
+                }
+            }
+        }
+        CURSOR_INO.store(last_key.0, core::sync::atomic::Ordering::Relaxed);
+        CURSOR_OFF.store(last_key.1, core::sync::atomic::Ordering::Relaxed);
         let mut dirty: Vec<(u64, u64, PhysAddr, Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>)> = Vec::new();
         for &(ino, off) in &victims {
             if let Some(e) = cache.get(&(ino, off)) {
