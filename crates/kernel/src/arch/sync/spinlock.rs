@@ -409,3 +409,295 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
         }
     }
 }
+
+// ---- RawSpinLock: no IRQ masking (Ferrite sync.rs tier 2) ----
+//
+// For locks taken only from process context (never from tick/PF/IRQ
+// handlers): waiters spin with interrupts ENABLED, so the LAPIC timer
+// keeps firing while a core waits. DragOS's cli-always SpinLock above
+// starves the tick under contention (measured tick-delivery bursts of
+// 4.5-7.3ms under Firefox load). Debug-build contract mirrors Ferrite:
+// never acquire from interrupt context (in_irq check via IF state is
+// the caller's responsibility; holder tracking still catches reentry).
+
+pub struct RawSpinLock<T> {
+    is_locked: AtomicBool,
+    holder_cpu: AtomicU8,
+    holder_line: AtomicU32,
+    name: [u8; 32],
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for RawSpinLock<T> {}
+unsafe impl<T: Send> Send for RawSpinLock<T> {}
+
+impl<T> RawSpinLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            is_locked: AtomicBool::new(false),
+            holder_cpu: AtomicU8::new(u8::MAX),
+            holder_line: AtomicU32::new(0),
+            name: Self::make_name("unnamed"),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    pub const fn named(name: &'static str, data: T) -> Self {
+        Self {
+            is_locked: AtomicBool::new(false),
+            holder_cpu: AtomicU8::new(u8::MAX),
+            holder_line: AtomicU32::new(0),
+            name: Self::make_name(name),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    const fn make_name(s: &str) -> [u8; 32] {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 32];
+        let mut i = 0;
+        while i < bytes.len() && i < 31 {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        buf
+    }
+
+    #[track_caller]
+    pub fn lock(&self) -> RawSpinLockGuard<'_, T> {
+        let caller_loc = core::panic::Location::caller();
+        let mut my_cpu: u8 = u8::MAX;
+        while self
+            .is_locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.is_locked.load(Ordering::Relaxed) {
+                if my_cpu == u8::MAX {
+                    my_cpu = crate::smp::current_cpu_id() as u8;
+                    if self.holder_cpu.load(Ordering::Relaxed) == my_cpu {
+                        let mut end = 0;
+                        while end < self.name.len() && self.name[end] != 0 {
+                            end += 1;
+                        }
+                        let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
+                        panic!(
+                            "RAW SAME-CPU REENTRY on {:#x} ({}) my_cpu={} caller={}:{} holder_line={}",
+                            self as *const _ as usize,
+                            name_str,
+                            my_cpu,
+                            caller_loc.file(),
+                            caller_loc.line(),
+                            self.holder_line.load(Ordering::Relaxed),
+                        );
+                    }
+                }
+                spin_loop();
+            }
+        }
+        self.holder_cpu
+            .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+        self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
+        RawSpinLockGuard { lock: self }
+    }
+
+    #[track_caller]
+    pub fn try_lock(&self) -> Option<RawSpinLockGuard<'_, T>> {
+        if self
+            .is_locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.holder_cpu
+                .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+            self.holder_line
+                .store(core::panic::Location::caller().line(), Ordering::Relaxed);
+            Some(RawSpinLockGuard { lock: self })
+        } else {
+            None
+        }
+    }
+
+    pub fn data_ptr(&self) -> *mut T {
+        self.data.get()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.is_locked.load(Ordering::Relaxed)
+    }
+}
+
+pub struct RawSpinLockGuard<'a, T> {
+    lock: &'a RawSpinLock<T>,
+}
+
+impl<'a, T> Deref for RawSpinLockGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T> DerefMut for RawSpinLockGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T> Drop for RawSpinLockGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        self.lock.holder_line.store(0, Ordering::Relaxed);
+        self.lock.is_locked.store(false, Ordering::Release);
+    }
+}
+
+// ---- SleepMutex: sleeping lock for holds across I/O (Ferrite tier 3) ----
+//
+// Contenders park in 1-tick Sleep slices (wake_expired_waiters) instead
+// of spinning, falling back to spin when they cannot sleep (interrupts
+// disabled — tick/PF/IRQ context — or no current thread: early boot).
+// Never usable from interrupt context for the sleeping path; the spin
+// fallback keeps those contexts correct albeit contended.
+
+pub struct SleepMutex<T> {
+    is_locked: AtomicBool,
+    holder_cpu: AtomicU8,
+    holder_line: AtomicU32,
+    name: [u8; 32],
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for SleepMutex<T> {}
+unsafe impl<T: Send> Send for SleepMutex<T> {}
+
+impl<T> SleepMutex<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            is_locked: AtomicBool::new(false),
+            holder_cpu: AtomicU8::new(u8::MAX),
+            holder_line: AtomicU32::new(0),
+            name: Self::make_name("unnamed"),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    pub const fn named(name: &'static str, data: T) -> Self {
+        Self {
+            is_locked: AtomicBool::new(false),
+            holder_cpu: AtomicU8::new(u8::MAX),
+            holder_line: AtomicU32::new(0),
+            name: Self::make_name(name),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    const fn make_name(s: &str) -> [u8; 32] {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 32];
+        let mut i = 0;
+        while i < bytes.len() && i < 31 {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        buf
+    }
+
+    fn try_acquire(&self, caller_line: u32) -> bool {
+        if self
+            .is_locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.holder_cpu
+                .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+            self.holder_line.store(caller_line, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[track_caller]
+    pub fn lock(&self) -> SleepMutexGuard<'_, T> {
+        let caller_line = core::panic::Location::caller().line();
+        if self.try_acquire(caller_line) {
+            return SleepMutexGuard { lock: self };
+        }
+        // Reentry check (same-CPU holder == us is always a bug).
+        let me = crate::smp::current_cpu_id() as u8;
+        if self.holder_cpu.load(Ordering::Relaxed) == me {
+            let mut end = 0;
+            while end < self.name.len() && self.name[end] != 0 {
+                end += 1;
+            }
+            let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
+            panic!(
+                "SLEEPMUTEX REENTRY on {:#x} ({}) my_cpu={} holder_line={}",
+                self as *const _ as usize,
+                name_str,
+                me,
+                self.holder_line.load(Ordering::Relaxed),
+            );
+        }
+        // Sleep in 1-tick slices while we can (process context with a
+        // current thread and IRQs enabled); spin otherwise (tick/PF/IRQ
+        // context, early boot). Sleeping here holds NO locks.
+        let can_sleep = interrupts_enabled() && crate::tasks::current_thread().is_some();
+        loop {
+            if self.try_acquire(caller_line) {
+                return SleepMutexGuard { lock: self };
+            }
+            if can_sleep {
+                let now = crate::time::TICKS.load(Ordering::Relaxed);
+                crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                    deadline: (now + 1) as u64,
+                });
+            } else {
+                spin_loop();
+            }
+        }
+    }
+
+    pub fn try_lock(&self) -> Option<SleepMutexGuard<'_, T>> {
+        let line = core::panic::Location::caller().line();
+        if self.try_acquire(line) {
+            Some(SleepMutexGuard { lock: self })
+        } else {
+            None
+        }
+    }
+
+    pub fn data_ptr(&self) -> *mut T {
+        self.data.get()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.is_locked.load(Ordering::Relaxed)
+    }
+}
+
+pub struct SleepMutexGuard<'a, T> {
+    lock: &'a SleepMutex<T>,
+}
+
+impl<'a, T> Deref for SleepMutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T> DerefMut for SleepMutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T> Drop for SleepMutexGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        self.lock.holder_line.store(0, Ordering::Relaxed);
+        self.lock.is_locked.store(false, Ordering::Release);
+    }
+}

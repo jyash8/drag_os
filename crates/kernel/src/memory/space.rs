@@ -1601,7 +1601,7 @@ pub fn unmap_user_range(
 // (a recycled id always carries a fresh generation base). Unsupported
 // CPUs (no CPUID.1:ECX.17) get pcid 0 everywhere = today's behaviour.
 
-static PCIDS: SpinLock<[u64; 64]> = SpinLock::named("PCIDS", [0; 64]);
+static PCIDS: crate::arch::sync::spinlock::RawSpinLock<[u64; 64]> = crate::arch::sync::spinlock::RawSpinLock::named("PCIDS", [0; 64]);
 static HAS_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HAS_INVPCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);

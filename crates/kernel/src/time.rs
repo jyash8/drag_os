@@ -532,7 +532,27 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
         crate::drivers::usb::xhci::poll();
     }
     crate::arch::x86_64::apic::lapic_eoi();
-    crate::arch::x86_64::apic::lapic_timer_rearm(crate::arch::x86_64::apic::lapic_period_us());
+    // APs rearm to the current slice end (<=4ms) instead of the 1ms
+    // heartbeat — preemption still lands at slice expiry via the tick
+    // handler; CPU0 keeps 1ms for vdso/net/wake_expired cadence.
+    let period_us = {
+        let cpu = crate::smp::current_cpu_id();
+        if cpu == 0 {
+            crate::arch::x86_64::apic::lapic_period_us()
+        } else {
+            let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
+            // SAFETY: _rdtsc is a bare register read.
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            if slice_end == 0 || slice_end <= now_tsc {
+                crate::arch::x86_64::apic::lapic_period_us()
+            } else {
+                let khz = crate::prof::tsc_khz().max(1);
+                let rem_us = ((slice_end - now_tsc) * 1000 / khz) as u64;
+                (rem_us as u32).clamp(50, 4000)
+            }
+        }
+    };
+    crate::arch::x86_64::apic::lapic_timer_rearm(period_us);
     // cgroup v2 cpu.stat accounting: 1 tick = 1ms of runtime charged
     // to the running thread's cgroup (subtree sums computed at read).
     if let Some(t) = crate::tasks::current_thread() {

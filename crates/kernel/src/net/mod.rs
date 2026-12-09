@@ -191,6 +191,47 @@ pub fn init() {
     *SOCKETS.lock() = Some(SocketSet::new(vec![] as alloc::vec::Vec<SocketStorage<'static>>));
 }
 
+
+/// RX interrupt plumbing (Ferrite-style IRQ-driven RX): the virtio-net
+/// INTx handler sets NET_RX_DIRTY; idle loops service it via poll().
+pub static NET_RX_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static NET_ISR_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static NET_IRQ_GSI: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+
+/// Route the virtio-net INTx line through the IOAPIC to the BSP at
+/// NET_RX vector. Called after init_and_route_legacy() (IOAPIC live).
+/// No-op when no GSI was captured or the IOAPIC is absent; tick-poll
+/// remains the fallback either way.
+pub fn route_rx_interrupt() {
+    let gsi = NET_IRQ_GSI.load(core::sync::atomic::Ordering::Relaxed);
+    if gsi == 0xFF {
+        return;
+    }
+    let maxr = crate::arch::x86_64::ioapic::ioapic_max_redirection_entries();
+    if gsi as u32 >= maxr {
+        crate::dprintln!("[virtio-net] intx gsi={} out of range (maxr={}); tick poll only", gsi, maxr);
+        return;
+    }
+    let dest = crate::arch::x86_64::apic::lapic_id() as u8;
+    let entry = crate::arch::x86_64::ioapic::RedirectionEntry {
+        vector: crate::interrupts::NET_RX_INTERRUPT_ID,
+        delivery_mode: crate::arch::x86_64::ioapic::DeliveryMode::Fixed,
+        dest_mode: crate::arch::x86_64::ioapic::DestinationMode::Physical,
+        polarity: crate::arch::x86_64::ioapic::Polarity::ActiveLow,
+        trigger_mode: crate::arch::x86_64::ioapic::TriggerMode::Level,
+        masked: false,
+        destination: dest,
+    };
+    crate::arch::x86_64::ioapic::ioapic_set_redirection(gsi, entry);
+    let back = crate::arch::x86_64::ioapic::ioapic_get_redirection(gsi);
+    if back.vector == crate::interrupts::NET_RX_INTERRUPT_ID && !back.masked {
+        crate::dprintln!("[virtio-net] intx routed gsi={} vec={:#x}", gsi, back.vector);
+    } else {
+        crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi);
+        crate::dprintln!("[virtio-net] intx route verify failed gsi={} (got {:?}); tick poll only", gsi, back);
+    }
+}
+
 pub fn poll() {
     // Oracle stage-1 poll transport: harvest RX / reap TX at timer
     // cadence, before taking NET/SOCKETS (also runs when try_lock
@@ -207,5 +248,6 @@ pub fn poll() {
     let activity = iface.poll(now, &mut device, sockets);
     if activity {
         crate::tasks::wake_pipe_waiters();
+        crate::arch::x86_64::syscalls::net::wake_ready_sockets();
     }
 }

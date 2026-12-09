@@ -963,6 +963,11 @@ pub struct Thread {
     pub syscall_info_ret: i64,
     pub syscall_info_rip: u64,
     pub syscall_info_sp: u64,
+    /// TSC timestamp of last dispatch-in (resume funnel) + vruntime then:
+    /// Ferrite-style minimum-run gate (wakeup preemption only after the
+    /// running thread had its minimum slice; see smp.rs CFS gate).
+    pub last_sched_in_tsc: u64,
+    pub vruntime_at_sched_in: u64,
 }
 
 impl Clone for Thread {
@@ -1002,6 +1007,8 @@ impl Clone for Thread {
             syscall_info_ret: self.syscall_info_ret,
             syscall_info_rip: self.syscall_info_rip,
             syscall_info_sp: self.syscall_info_sp,
+            last_sched_in_tsc: self.last_sched_in_tsc,
+            vruntime_at_sched_in: self.vruntime_at_sched_in,
         }
     }
 }
@@ -1062,6 +1069,8 @@ impl Thread {
             syscall_info_ret: 0,
             syscall_info_rip: 0,
             syscall_info_sp: 0,
+            last_sched_in_tsc: 0,
+            vruntime_at_sched_in: 0,
         }
     }
 
@@ -2608,30 +2617,6 @@ pub fn check_no_double_owner(t: &ThreadHandle, at: &str, queue: &crate::sched::S
     }
 }
 
-// TEMP-DIAG double-dispatch hunt (iret-to-SCHEDULER panic): loud log, no
-// panic, if tid is `current` on another core while this core parks/dispatches
-// it. try_lock only, so lock ordering is unaffected. Remove after root cause.
-pub fn debug_check_single_owner(tid: u64, at: &str) {
-    let me = crate::smp::current_cpu_id() as usize;
-    for (k, slot) in crate::smp::CPUS.iter().enumerate() {
-        if k == me {
-            continue;
-        }
-        if let Some(s) = slot.try_lock() {
-            if let Some(c) = s.as_ref() {
-                if let Some(cur) = c.current.as_ref() {
-                    if cur.lock().id == tid {
-                        crate::dprintln!(
-                            "[DOUBLE] tid={} current on cpu {} while cpu {} at {}",
-                            tid, k, me, at
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Synchronously terminate on a newly-fatal signal, mirroring what
 /// deliver_pending() would do at the next user boundary.
 ///
@@ -3074,6 +3059,15 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
 }
 
 pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
+    // SAFETY: _rdtsc is a bare register read.
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    t.last_sched_in_tsc = now_tsc;
+    t.vruntime_at_sched_in = t.vruntime;
+    // Ferrite slice: AP timers rearm to slice end (4ms) instead of the
+    // 1ms heartbeat; CPU0 keeps 1ms for housekeeping cadence.
+    crate::smp::with_cpu_state(|st| {
+        st.slice_end_tsc = now_tsc + crate::prof::tsc_khz() * 4;
+    });
     let sp = t.stack_ptr;
     debug_journal_dispatch(t, sp);
     // TEMP-DIAG BADRIP2 hunt (iret-to-SCHEDULER panic): every dispatch funnels

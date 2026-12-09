@@ -60,10 +60,10 @@ pub struct CpuStateArray([core::cell::UnsafeCell<CpuState>; MAX_CPUS]);
 unsafe impl Sync for CpuStateArray {}
 
 pub static CPU_STATES: CpuStateArray = CpuStateArray([
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64] }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64] }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64] }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64] }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
 ]);
 
 /// Flipped to `false` once `detect_cpu_count()` has finished populating
@@ -598,7 +598,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             // if `current` is ALSO the running thread on another core, a
             // producer double-owned it. Log where so the double-queue origin
             // is visible before the INV3 check below fires.
-            crate::tasks::debug_check_single_owner(current.lock().id, "park");
             crate::tasks::check_no_double_owner(&current, "park", &queue);
             match target {
                 crate::tasks::PendingBlock::Keyboard => {
@@ -701,6 +700,27 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         return current_stack_ptr;
                     }
                     crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
+                }
+                crate::tasks::PendingBlock::SocketWait { id, .. } => {
+                    // Per-socket poll park: register on the socket's own
+                    // queue first, then re-check readiness (lost-wakeup
+                    // closure: a net::poll harvest between the poll scan
+                    // and this park may already have made it ready; its
+                    // targeted wake found no waiter yet).
+                    match crate::arch::x86_64::syscalls::net::socket_wq_lookup(id) {
+                        Some(entry) => {
+                            entry.q.lock().push_back(current);
+                            if crate::arch::x86_64::syscalls::net::sock_entry_ready(&entry) {
+                                let resumed = entry.q.lock().pop_back().unwrap();
+                                resumed.lock().pending_block = None;
+                                cpu_slot.as_mut().unwrap().current = Some(resumed);
+                                return current_stack_ptr;
+                            }
+                        }
+                        None => {
+                            crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
+                        }
+                    }
                 }
                 crate::tasks::PendingBlock::Futex { uaddr, expected, .. } => {
                     let mut wq = crate::tasks::FUTEX_WAIT_QUEUE.lock();
@@ -964,13 +984,37 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             }
         } else {
             // Normal timer tick — CFS preemption
-            let (is_zombie, curr_id) = {
+            let (is_zombie, curr_id, schedin_vr, schedin_tsc) = {
                 let g = current.lock();
                 let proc = g.process.clone();
                 let z = proc.lock().status == crate::tasks::ProcessStatus::Zombie;
-                (z, g.id)
+                (z, g.id, g.vruntime_at_sched_in, g.last_sched_in_tsc)
             };
             if !is_zombie {
+                // Ferrite MIN_RUN gate (wakeup preemption granularity):
+                // a thread dispatched <750us ago keeps the CPU unless a
+                // queued candidate has strictly smaller vruntime than it
+                // had at dispatch (only then is preemption worth the
+                // switch cost). Avoids ping-pong thrash under wake storms.
+                let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
+                // SAFETY: _rdtsc is a bare register read.
+                let ran_tsc = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(schedin_tsc);
+                if schedin_tsc != 0 && ran_tsc < min_run_tsc {
+                    let local_vr = crate::sched::RQS[cpu_id as usize]
+                        .lock()
+                        .peek()
+                        .map(|h| h.lock().vruntime);
+                    let heap_vr = queue.peek_vruntime();
+                    let cand = match (local_vr, heap_vr) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let better = matches!(cand, Some(vr) if vr < schedin_vr);
+                    if !better {
+                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        return current_stack_ptr;
+                    }
+                }
                 queue.enqueue(current);
             }
 
@@ -1284,6 +1328,12 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // run here, outside XHCI, so AGENTS.md §1 lock order is preserved and
         // USB/PS2 input cannot deadlock the kernel cross-core.
         crate::drivers::keyboard::service_keyboard_wakeups();
+        // IRQ-driven RX harvest (Ferrite-style): virtio-net INTx sets
+        // the dirty flag; poll here in process context. Tick-cadence
+        // net::poll remains as fallback when no IRQ is routed.
+        if crate::net::NET_RX_DIRTY.swap(false, Ordering::Relaxed) {
+            crate::net::poll();
+        }
         crate::drivers::drm::kms::check_hotplug();
 
         // Enable interrupts so that hlt can retire, then park.

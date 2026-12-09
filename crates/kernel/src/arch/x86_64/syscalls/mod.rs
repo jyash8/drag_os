@@ -258,6 +258,9 @@ pub struct CpuState {
     // the last (pcid<<48 | gen) validity tag seen on this CPU.
     pub active_mm_cr3: u64,
     pub pcid_gen: [u64; 64],
+    /// TSC deadline of the current preemption slice on this CPU
+    /// (0 = none set; AP timer rearms to it, Ferrite set_slice_end).
+    pub slice_end_tsc: u64,
 }
 
 pub const SYSCALL_STACK_SIZE: usize = 16384;
@@ -271,6 +274,7 @@ pub static mut CPU_STATE: CpuState = CpuState {
     fpu_scratch: [0; 512],
     active_mm_cr3: 0,
     pcid_gen: [0; 64],
+    slice_end_tsc: 0,
 };
 
 // The shell's register state while a user program runs (saved/restored by

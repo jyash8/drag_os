@@ -59,6 +59,7 @@ pub const MOUSE_INTERRUPT_ID: u8 = PIC_1_OFFSET + 12;
 pub const XHCI_INTERRUPT_ID: u8 = 0x40;
 pub const YIELD_INTERRUPT_ID: u8 = 0x81;
 pub const TLB_SHOOTDOWN_IPI_ID: u8 = 0xFE;
+pub const NET_RX_INTERRUPT_ID: u8 = 0x60;
 
 pub static IDT: Lazy<Idt> = Lazy::new(|| {
     let mut idt = Idt::new();
@@ -93,6 +94,8 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
         .set_handler(xhci_interrupt_handler as *const () as u64, cs);
     idt.entries[TLB_SHOOTDOWN_IPI_ID as usize]
         .set_handler(tlb_shootdown_handler as *const () as u64, cs);
+    idt.entries[NET_RX_INTERRUPT_ID as usize]
+        .set_handler(virtio_net_rx_handler as *const () as u64, cs);
 
     // LinuxKPI device vectors (pool 0x50..=0x57): generic
     // request_irq trampolines (linuxkpi/irq.rs; anchor in
@@ -228,6 +231,7 @@ fn nmi_block_tag(pb: &Option<crate::tasks::PendingBlock>) -> &'static str {
         Some(crate::tasks::PendingBlock::VirtgpuFence { .. }) => "vgfence",
         Some(crate::tasks::PendingBlock::JobControl) => "jobctl",
         Some(crate::tasks::PendingBlock::IoWait { .. }) => "iowait",
+        Some(crate::tasks::PendingBlock::SocketWait { .. }) => "sockwait",
     }
 }
 
@@ -327,6 +331,27 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
     IN_NMI_DUMP.store(false, Ordering::SeqCst);
+}
+
+/// Virtio-net RX interrupt (level-triggered INTx via IOAPIC): reading
+/// the ISR config byte acks the device; the actual RX harvest happens
+/// in the idle-loop service (net::poll), never in IRQ context.
+extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame) {
+    let from_user = (stack_frame.code_segment & 3) == 3;
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+    let isr_base = crate::net::NET_ISR_BASE.load(core::sync::atomic::Ordering::Relaxed);
+    if isr_base != 0 {
+        // SAFETY: isr_base is the device's ISR config BAR mapping set at
+        // probe time; reading it clears the device interrupt.
+        let _isr = unsafe { core::ptr::read_volatile(isr_base as *const u8) };
+    }
+    crate::net::NET_RX_DIRTY.store(true, core::sync::atomic::Ordering::Relaxed);
+    crate::arch::x86_64::apic::lapic_eoi();
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
 }
 
 // ── TLB shootdown IPI handler ──────────────────────────────────────────────

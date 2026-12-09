@@ -9,7 +9,8 @@ use crate::arch::x86_64::pci::find_device;
 use crate::arch::sync::spinlock::SpinLock;
 
 use super::{
-    find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_NOTIFY_CFG,
+    find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_ISR_CFG,
+    CAP_NOTIFY_CFG,
     REG_DEVICE_FEATURE, REG_DEVICE_FEATURE_SELECT, REG_DEVICE_STATUS, REG_DRIVER_FEATURE,
     REG_DRIVER_FEATURE_SELECT, REG_QUEUE_ENABLE, REG_QUEUE_SELECT, STATUS_ACKNOWLEDGE,
     STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, VIRTIO_DEVICE_NET,
@@ -129,6 +130,25 @@ impl NetDevice {
             );
         }
         rx_queue.notify();
+
+        // Interrupt plumbing (Ferrite-style IRQ-driven RX): capture the
+        // ISR config base (reading it acks the device interrupt) and the
+        // PCI INTx pin/line; routing happens in net::route_rx_interrupt
+        // after IOAPIC init (main.rs).
+        if let Some(isr_cap) = find_cap(&addr, CAP_ISR_CFG) {
+            if let Some(bar) = get_bar(isr_cap.bar) {
+                crate::net::NET_ISR_BASE.store(
+                    bar.0 + u64::from(isr_cap.offset),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+        let pin_line = unsafe { addr.read_config_u32(0x3C) };
+        let (irq_line, irq_pin) = ((pin_line & 0xFF) as u8, ((pin_line >> 8) & 0xFF) as u8);
+        if irq_pin != 0 && irq_line != 0 && irq_line != 0xFF {
+            crate::net::NET_IRQ_GSI.store(irq_line, core::sync::atomic::Ordering::Relaxed);
+        }
+        crate::dprintln!("[virtio-net] intx pin={} line={}", irq_pin, irq_line);
 
         crate::dprintln!(
             "[virtio-net] init ok mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",

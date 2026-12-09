@@ -261,6 +261,11 @@ impl SchedRunQueue {
         self.heap.is_empty()
     }
 
+    /// Minimum queued vruntime without popping (MIN_RUN gate probe).
+    pub fn peek_vruntime(&self) -> Option<u64> {
+        self.heap.peek().map(|e| e.vruntime)
+    }
+
     pub fn len(&self) -> usize {
         self.heap.len()
     }

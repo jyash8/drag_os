@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::sync::spinlock::{SleepMutex, SpinLock};
 use crate::arch::x86_64::syscalls::{EIO, EISDIR, ENOENT, ENOTDIR, Stat};
 
 /// Write one linear directory entry at `off` in a block buffer.
@@ -65,7 +65,7 @@ use structs::*;
 // ── Filesystem handle ────────────────────────────────────────────────────────
 
 pub struct Ext4Fs {
-    pub superblock: SpinLock<Superblock>,
+    pub superblock: SleepMutex<Superblock>,
     pub block_size: u32,
     pub inode_size: u32,
     pub groups_count: u32,
@@ -86,7 +86,7 @@ pub struct Ext4Fs {
     /// mounts and filesystems without an on-device journal). When present,
     /// `sync_all` commits dirty blocks through the journal first and the
     /// block cache defers home writes (see jbd2.rs).
-    pub journal: SpinLock<Option<jbd2::Journal>>,
+    pub journal: SleepMutex<Option<jbd2::Journal>>,
 }
 
 impl Ext4Fs {
@@ -165,7 +165,7 @@ impl Ext4Fs {
         let cache = Arc::new(BlockCache::new(block_size));
 
         Self::finish_mount(Arc::new(Self {
-            superblock: SpinLock::new(sb),
+            superblock: SleepMutex::new(sb),
             block_size,
             inode_size,
             groups_count,
@@ -173,7 +173,7 @@ impl Ext4Fs {
             is_64bit,
             cache,
             fs_id: crate::fs::vfs::next_dso_id(),
-            journal: SpinLock::new(None),
+            journal: SleepMutex::new(None),
         }), true)
     }
 
@@ -222,7 +222,7 @@ impl Ext4Fs {
         let cache = Arc::new(BlockCache::new_with_reader(block_size, reader.clone()));
 
         Self::finish_mount(Arc::new(Self {
-            superblock: SpinLock::new(sb),
+            superblock: SleepMutex::new(sb),
             block_size,
             inode_size,
             groups_count,
@@ -230,7 +230,7 @@ impl Ext4Fs {
             is_64bit,
             cache,
             fs_id: crate::fs::vfs::next_dso_id(),
-            journal: SpinLock::new(None),
+            journal: SleepMutex::new(None),
         }), false)
     }
 
@@ -1275,7 +1275,7 @@ impl Ext4Fs {
 pub struct Ext4Node {
     pub fs: Arc<Ext4Fs>,
     pub ino: u32,
-    pub inode: SpinLock<Inode>,
+    pub inode: SleepMutex<Inode>,
 }
 
 impl Ext4Node {
@@ -1285,7 +1285,7 @@ impl Ext4Node {
         Ok(Self {
             fs,
             ino,
-            inode: SpinLock::new(inode),
+            inode: SleepMutex::new(inode),
         })
     }
 

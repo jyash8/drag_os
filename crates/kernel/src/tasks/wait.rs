@@ -46,6 +46,12 @@ pub enum PendingBlock {
     // EpollWait (broad pipe wakes on data arrival, tick sweep on expiry);
     // a distinct variant so thread dumps name the real reason.
     PipeWaitDeadline { deadline: u64 },
+    // Per-socket poll park (Ferrite per-endpoint WaitQueue): lives on the
+    // socket's own queue in syscalls/net.rs SOCK_WQS, not PIPE_WAIT_QUEUE;
+    // woken by targeted socket readiness (net::poll activity scan) or the
+    // tick sweep at deadline. id = socket Arc ptr. v1: inet/udp only
+    // (unix keeps the broad pipe queue until its send wake is wired).
+    SocketWait { id: u64, deadline: u64 },
     // ponytail: per-open evdev stream key (OpenFile Arc ptr) + device so the
     // park re-checks the same reader the blocked read() drains — Linux-like.
     Input { reader: usize, dev: usize },
@@ -110,6 +116,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::Futex { .. }) => "Futex".to_string(),
             Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait".to_string(),
             Some(crate::tasks::PendingBlock::PipeWaitDeadline { .. }) => "PipeWaitDeadline".to_string(),
+            Some(crate::tasks::PendingBlock::SocketWait { .. }) => "SocketWait".to_string(),
             Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
                 alloc::format!("Syncobj{{handle={handle}}}")
             }
@@ -703,6 +710,23 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
             }
         }
         *wq = kept;
+    }
+    // Per-socket poll deadlines (own queues in net.rs registry).
+    {
+        let entries = crate::arch::x86_64::syscalls::net::socket_wq_snapshot();
+        for (sid, entry) in entries {
+            let expired = {
+                let q = entry.q.lock();
+                q.iter().any(|t| {
+                    let pb = t.lock().pending_block;
+                    matches!(pb, Some(PendingBlock::SocketWait { deadline, .. }) if deadline <= now)
+                })
+            };
+            if expired {
+                crate::arch::x86_64::syscalls::net::wake_socket_id(sid);
+                woken += 1;
+            }
+        }
     }
     woken
 }

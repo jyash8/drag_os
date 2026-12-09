@@ -2377,6 +2377,91 @@ pub fn sock_fionread(sock: &Arc<SpinLock<SockInner>>) -> i32 {
     }
 }
 
+
+// ---- Per-socket wait queues (Ferrite task/wait.rs shape) ----
+//
+// Each polled socket owns a wait queue; net::poll activity wakes only
+// queues whose socket became ready (targeted, vs the legacy global
+// PIPE_WAIT_QUEUE broad wake). Entries are created lazily on first
+// park and kept for the guest lifetime (bounded by distinct sockets
+// ever polled; the entry Arc keeps the socket alive so its id stays
+// valid). v1 covers inet/udp; unix sockets keep the broad queue.
+
+pub enum PollSockKind {
+    Inet(Arc<SpinLock<InetInner>>),
+    Udp(Arc<SpinLock<UdpInner>>),
+}
+
+pub struct SockWqEntry {
+    pub kind: PollSockKind,
+    pub q: SpinLock<alloc::collections::VecDeque<crate::tasks::ThreadHandle>>,
+    pub gen_ctr: core::sync::atomic::AtomicU64,
+}
+
+pub static SOCK_WQS: SpinLock<alloc::collections::BTreeMap<u64, Arc<SockWqEntry>>> =
+    SpinLock::named("SOCK_WQS", alloc::collections::BTreeMap::new());
+
+pub fn socket_wq_for(id: u64, kind: PollSockKind) -> Arc<SockWqEntry> {
+    let mut g = SOCK_WQS.lock();
+    if let Some(e) = g.get(&id) {
+        return e.clone();
+    }
+    let e = Arc::new(SockWqEntry {
+        kind,
+        q: SpinLock::new(alloc::collections::VecDeque::new()),
+        gen_ctr: core::sync::atomic::AtomicU64::new(0),
+    });
+    g.insert(id, e.clone());
+    e
+}
+
+pub fn socket_wq_lookup(id: u64) -> Option<Arc<SockWqEntry>> {
+    SOCK_WQS.lock().get(&id).cloned()
+}
+
+pub fn socket_wq_snapshot() -> alloc::vec::Vec<(u64, Arc<SockWqEntry>)> {
+    SOCK_WQS.lock().iter().map(|(k, v)| (*k, v.clone())).collect()
+}
+
+pub fn sock_entry_ready(e: &SockWqEntry) -> bool {
+    match &e.kind {
+        PollSockKind::Inet(inet) => inet_readiness(inet) != 0,
+        PollSockKind::Udp(udp) => {
+            let (r, w) = udp_readiness(udp);
+            r || w
+        }
+    }
+}
+
+/// Wake every waiter parked on socket `id` (targeted wake; waiters
+/// re-scan readiness on resume — level-triggered correctness).
+pub fn wake_socket_id(id: u64) {
+    let Some(entry) = socket_wq_lookup(id) else { return };
+    entry.gen_ctr.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let waiters: alloc::vec::Vec<crate::tasks::ThreadHandle> = {
+        let mut q = entry.q.lock();
+        core::mem::take(&mut *q).into_iter().collect()
+    };
+    if waiters.is_empty() {
+        return;
+    }
+    for t in &waiters {
+        t.lock().pending_block = None;
+    }
+    for t in &waiters {
+        crate::sched::wake_to_local(t, 4);
+    }
+}
+
+/// After net activity: wake queues whose socket became ready.
+pub fn wake_ready_sockets() {
+    for (id, e) in socket_wq_snapshot() {
+        if sock_entry_ready(&e) {
+            wake_socket_id(id);
+        }
+    }
+}
+
 pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> u32 {
     let s = sock.lock();
     if s.is_netlink {

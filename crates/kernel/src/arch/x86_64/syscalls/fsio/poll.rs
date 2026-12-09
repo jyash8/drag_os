@@ -48,6 +48,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         // wins if several event fds are polled (same as Linux: one waiter per
         // fd, we park once — levels stay correct, we re-poll on wakeup).
         let mut watch_input_reader: Option<(usize, usize)> = None;
+        let mut socket_watch: Option<(u64, crate::arch::x86_64::syscalls::net::PollSockKind)> = None;
         for entry in fds.iter_mut() {
             let mut revents = 0i16;
             let efd = entry.fd;
@@ -136,14 +137,14 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else {
-                                        watch_pipe = true;
+                                        socket_watch = Some((alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
                                     if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
                                     } else {
-                                        watch_pipe = true;
+                                        socket_watch = Some((alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
                                     }
                                 }
                             }
@@ -153,14 +154,14 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if r {
                                         revents |= POLLIN;
                                     } else {
-                                        watch_pipe = true;
+                                        socket_watch = Some((alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
                                     if w {
                                         revents |= POLLOUT;
                                     } else {
-                                        watch_pipe = true;
+                                        socket_watch = Some((alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
                                     }
                                 }
                             }
@@ -314,20 +315,6 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         }
 
         if ready > 0 {
-            // TEMP-DIAG (ffspin): lightweight ready trace (no fd-table
-            // locks beyond poll_core's own); REMOVE after diagnosis.
-            if crate::tasks::thread_process(&thread).lock().pid == 8 {
-                use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-                static N: AtomicU64 = AtomicU64::new(0);
-                let n = N.fetch_add(1, Relaxed);
-                if n < 60 {
-                    for (i, e) in fds.iter().enumerate() {
-                        if e.revents != 0 || i == 0 {
-                            crate::dprintln!("[ffpoll2] n={} tid={} i={} fd={} ev={:#x} rev={:#x} timeout={}", n, thread.lock().id, i, e.fd, e.events, e.revents, timeout);
-                        }
-                    }
-                }
-            }
             return ready as u64;
         }
         if timeout == 0 {
@@ -377,6 +364,13 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                     crate::tasks::set_current_thread(Some(t));
                 }
                 block_current_thread(PendingBlock::IoWait { ring_id: rid });
+            }
+        } else if let Some((sid, kind)) = socket_watch {
+            if watch_pipe || watch_stdin || watch_input {
+                block_current_thread(PendingBlock::EpollWait { deadline });
+            } else {
+                crate::arch::x86_64::syscalls::net::socket_wq_for(sid, kind);
+                block_current_thread(PendingBlock::SocketWait { id: sid, deadline });
             }
         } else if watch_pipe || watch_stdin {
             block_current_thread(PendingBlock::EpollWait { deadline });
