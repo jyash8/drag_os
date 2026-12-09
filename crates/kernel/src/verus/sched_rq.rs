@@ -29,17 +29,19 @@ verus! {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ent {
+    pub dl: u64,
     pub vr: u64,
     pub tid: u64,
     pub stopped: bool,
 }
 
 pub open spec fn key_less(a: Ent, b: Ent) -> bool {
-    a.vr < b.vr || (a.vr == b.vr && a.tid < b.tid)
+    // EEVDF earliest-deadline-first: (deadline, vruntime, tid).
+    a.dl < b.dl || (a.dl == b.dl && (a.vr < b.vr || (a.vr == b.vr && a.tid < b.tid)))
 }
 
 pub open spec fn key_eq(a: Ent, b: Ent) -> bool {
-    a.vr == b.vr && a.tid == b.tid
+    a.dl == b.dl && a.vr == b.vr && a.tid == b.tid
 }
 
 /// cons = prepend (kernel insertion at the sorted position).
@@ -183,52 +185,73 @@ pub proof fn sorted_head_next(s: Seq<Ent>)
 pub proof fn key_less_asym(a: Ent, b: Ent)
     ensures !(key_less(a, b) && key_less(b, a)),
 {
-    let (av, at, bv, bt) = (a.vr, a.tid, b.vr, b.tid);
-    assert(key_less(a, b) == (av < bv || (av == bv && at < bt)));
-    assert(key_less(b, a) == (bv < av || (bv == av && bt < at)));
-    assert(!((av < bv || (av == bv && at < bt)) && (bv < av || (bv == av && bt < at)))) by (bit_vector);
+    let (adl, avr, atid, bdl, bvr, btid) = (a.dl, a.vr, a.tid, b.dl, b.vr, b.tid);
+    assert(key_less(a, b) == (adl < bdl || (adl == bdl && (avr < bvr || (avr == bvr && atid < btid)))));
+    assert(key_less(b, a) == (bdl < adl || (bdl == adl && (bvr < avr || (bvr == avr && btid < atid)))));
+    assert(!((adl < bdl || (adl == bdl && (avr < bvr || (avr == bvr && atid < btid))))
+        && (bdl < adl || (bdl == adl && (bvr < avr || (bvr == avr && btid < atid)))))) by (bit_vector);
 }
 
 pub proof fn key_less_trans(a: Ent, b: Ent, c: Ent)
     requires key_less(a, b), key_less(b, c),
     ensures key_less(a, c),
 {
-    let (av, at, bv, bt, cv, ct) = (a.vr, a.tid, b.vr, b.tid, c.vr, c.tid);
-    assert(key_less(a, b) == (av < bv || (av == bv && at < bt)));
-    assert(key_less(b, c) == (bv < cv || (bv == cv && bt < ct)));
-    assert(key_less(a, c) == (av < cv || (av == cv && at < ct)));
-    if av < bv && bv < cv {
-        assert(av < cv);
-    } else if av < bv && bv == cv {
-        assert(av < cv);
-    } else if av == bv && bv < cv {
-        assert(av < cv);
+    let (adl, avr, atid, bdl, bvr, btid, cdl, cvr, ctid) =
+        (a.dl, a.vr, a.tid, b.dl, b.vr, b.tid, c.dl, c.vr, c.tid);
+    assert(key_less(a, b) == (adl < bdl || (adl == bdl && (avr < bvr || (avr == bvr && atid < btid)))));
+    assert(key_less(b, c) == (bdl < cdl || (bdl == cdl && (bvr < cvr || (bvr == cvr && btid < ctid)))));
+    assert(key_less(a, c) == (adl < cdl || (adl == cdl && (avr < cvr || (avr == cvr && atid < ctid)))));
+    if adl < bdl && bdl < cdl {
+        assert(adl < cdl);
+    } else if adl < bdl && bdl == cdl {
+        assert(adl < cdl);
+    } else if adl == bdl && bdl < cdl {
+        assert(adl < cdl);
     } else {
-        assert(av == cv);
-        assert(at < ct);
+        // adl == bdl == cdl: reduce to (vr, tid) lexicographic transitivity.
+        assert(adl == cdl);
+        if avr < bvr && bvr < cvr {
+            assert(avr < cvr);
+        } else if avr < bvr && bvr == cvr {
+            assert(avr < cvr);
+        } else if avr == bvr && bvr < cvr {
+            assert(avr < cvr);
+        } else {
+            assert(avr == cvr);
+            assert(atid < ctid);
+        }
     }
 }
 
 pub proof fn key_less_total(a: Ent, b: Ent)
     ensures key_less(a, b) || key_less(b, a) || key_eq(a, b),
 {
-    let (av, at, bv, bt) = (a.vr, a.tid, b.vr, b.tid);
-    assert(key_less(a, b) == (av < bv || (av == bv && at < bt)));
-    assert(key_less(b, a) == (bv < av || (bv == av && bt < at)));
-    assert(key_eq(a, b) == (av == bv && at == bt));
-    if av < bv {
+    let (adl, avr, atid, bdl, bvr, btid) = (a.dl, a.vr, a.tid, b.dl, b.vr, b.tid);
+    assert(key_less(a, b) == (adl < bdl || (adl == bdl && (avr < bvr || (avr == bvr && atid < btid)))));
+    assert(key_less(b, a) == (bdl < adl || (bdl == adl && (bvr < avr || (bvr == avr && btid < atid)))));
+    assert(key_eq(a, b) == (adl == bdl && avr == bvr && atid == btid));
+    if adl < bdl {
         assert(key_less(a, b));
-    } else if bv < av {
+    } else if bdl < adl {
         assert(key_less(b, a));
-    } else if at < bt {
-        assert(av == bv);
+    } else if avr < bvr {
+        assert(adl == bdl);
         assert(key_less(a, b));
-    } else if bt < at {
-        assert(av == bv);
+    } else if bvr < avr {
+        assert(adl == bdl);
+        assert(key_less(b, a));
+    } else if atid < btid {
+        assert(adl == bdl);
+        assert(avr == bvr);
+        assert(key_less(a, b));
+    } else if btid < atid {
+        assert(adl == bdl);
+        assert(avr == bvr);
         assert(key_less(b, a));
     } else {
-        assert(av == bv);
-        assert(at == bt);
+        assert(adl == bdl);
+        assert(avr == bvr);
+        assert(atid == btid);
         assert(key_eq(a, b));
     }
 }

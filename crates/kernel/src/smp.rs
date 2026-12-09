@@ -984,11 +984,11 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             }
         } else {
             // Normal timer tick — CFS preemption
-            let (is_zombie, curr_id, schedin_vr, schedin_tsc) = {
+            let (is_zombie, curr_id, schedin_vr, schedin_tsc, schedin_dl) = {
                 let g = current.lock();
                 let proc = g.process.clone();
                 let z = proc.lock().status == crate::tasks::ProcessStatus::Zombie;
-                (z, g.id, g.vruntime_at_sched_in, g.last_sched_in_tsc)
+                (z, g.id, g.vruntime_at_sched_in, g.last_sched_in_tsc, g.sched_deadline)
             };
             if !is_zombie {
                 // Ferrite MIN_RUN gate (wakeup preemption granularity):
@@ -1000,16 +1000,17 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // SAFETY: _rdtsc is a bare register read.
                 let ran_tsc = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(schedin_tsc);
                 if schedin_tsc != 0 && ran_tsc < min_run_tsc {
-                    let local_vr = crate::sched::RQS[cpu_id as usize]
+                    // EEVDF: preempt early only for a strictly earlier
+                    // deadline than the runner's dispatch-time deadline
+                    // (RUN_TO_PARITY shape); heap fallback compares
+                    // vruntime against dispatch-time vruntime.
+                    let local_dl = crate::sched::RQS[cpu_id as usize]
                         .lock()
                         .peek()
-                        .map(|h| h.lock().vruntime);
+                        .map(|h| h.lock().sched_deadline);
                     let heap_vr = queue.peek_vruntime();
-                    let cand = match (local_vr, heap_vr) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                    let better = matches!(cand, Some(vr) if vr < schedin_vr);
+                    let better = matches!(local_dl, Some(dl) if dl < schedin_dl)
+                        || matches!(heap_vr, Some(vr) if vr < schedin_vr);
                     if !better {
                         cpu_slot.as_mut().unwrap().current = Some(current);
                         return current_stack_ptr;

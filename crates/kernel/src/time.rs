@@ -538,7 +538,18 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     let period_us = {
         let cpu = crate::smp::current_cpu_id();
         if cpu == 0 {
-            crate::arch::x86_64::apic::lapic_period_us()
+            // Tickless-lite: stretch the heartbeat toward the next wait
+            // deadline (refreshed by wake_expired_waiters this tick);
+            // housekeeping cadence is preserved whenever a deadline is
+            // near, and vdso/net now tolerate <=4ms cadence (vdso is
+            // TSC-based; RX is IRQ-driven with tick poll as fallback).
+            let nd = crate::tasks::NEXT_DEADLINE_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let now_ticks = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            if nd == u64::MAX || nd <= now_ticks {
+                crate::arch::x86_64::apic::lapic_period_us()
+            } else {
+                (((nd - now_ticks) * 1000) as u32).clamp(50, 4000)
+            }
         } else {
             let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
             // SAFETY: _rdtsc is a bare register read.

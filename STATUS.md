@@ -11,6 +11,11 @@
   stopped-skip pick). GS-entry fault fixed (tick pick/enqueue source
   mismatch + idle-path churn). Canaries pass: timer/procsys/demand
   (timer still intermittently times out pre-existing).
+- Ferrite sync tiers landed (eda5008): RawSpinLock + SleepMutex (ext4
+  superblock/journal/inode), PCID shootdowns, per-socket poll wait
+  queues, IRQ-driven virtio-net RX, MIN_RUN gate + AP slice rearm.
+  Canaries green on the full set; Firefox dilation root remains
+  cli-lock convoys on IRQ-path locks (SCHEDULER/FRAME_ALLOCATOR).
 
 ## Working / Verified
 - Boot → SMP scheduler → draginit (PID 1) → shell (lib,main,smp,tasks.rs)
@@ -49,8 +54,8 @@
 - Security: docs/security.md (SEC-3 dumb-mmap ownership open).
 
 ## Next Step
-1. Firefox stall: thread-dump at hang (dsp_verbose), then niri pixel proof.
-2. Scheduler slice accounting (last_sched_in deltas, wakeup granularity)
-   after Firefox stall diagnosis.
-3. USB: DRAGOS_USB_STORAGE=1 usb_storage_probe + HID regression.
-4. Commit accumulated uncommitted tree.
+1. Firefox headless on the Ferrite-tier kernel → niri_session/niri_domain
+   pixel proof. Remaining Ferrite gaps: tickless timer wheel (full),
+   per-socket queues for unix/epoll, EEVDF parity slices.
+2. USB: DRAGOS_USB_STORAGE=1 usb_storage_probe + HID regression.
+3. Commit accumulated uncommitted tree. (HEAD eda5008)

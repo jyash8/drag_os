@@ -44,6 +44,9 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
         // wakeup boost (never below the floor-boost bound).
         let placed = g.vruntime.max(floor);
         g.vruntime = placed.saturating_sub(boost).max(floor.saturating_sub(boost));
+        if g.sched_deadline != 0 {
+            g.sched_deadline = g.sched_deadline.saturating_sub(boost);
+        }
     }
     rq_push(cpu, t);
 }

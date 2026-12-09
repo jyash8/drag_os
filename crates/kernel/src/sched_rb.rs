@@ -67,7 +67,8 @@ unsafe fn is_red(t: NodePtr) -> bool {
 }
 #[inline]
 fn key_less(a: &Thread, b: &Thread) -> bool {
-    (a.vruntime, a.id) < (b.vruntime, b.id)
+    // EEVDF earliest-deadline-first: (deadline, vruntime, tid).
+    (a.sched_deadline, a.vruntime, a.id) < (b.sched_deadline, b.vruntime, b.id)
 }
 
 pub struct RbTree {

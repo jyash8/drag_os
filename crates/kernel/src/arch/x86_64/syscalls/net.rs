@@ -2419,6 +2419,10 @@ pub fn socket_wq_lookup(id: u64) -> Option<Arc<SockWqEntry>> {
     SOCK_WQS.lock().get(&id).cloned()
 }
 
+pub fn socket_wq_is_empty() -> bool {
+    SOCK_WQS.lock().is_empty()
+}
+
 pub fn socket_wq_snapshot() -> alloc::vec::Vec<(u64, Arc<SockWqEntry>)> {
     SOCK_WQS.lock().iter().map(|(k, v)| (*k, v.clone())).collect()
 }

@@ -55,6 +55,12 @@ impl PerCpuRunQueue {
             if g.vruntime < self.min_vruntime {
                 g.vruntime = self.min_vruntime;
             }
+            // EEVDF slice grant: expired/absent deadline -> vruntime +
+            // one slice (4ms of runtime in vruntime units at this nice).
+            if g.sched_deadline < g.vruntime {
+                let slice = (4 * 1024) / crate::sched::weight(g.nice).max(1);
+                g.sched_deadline = g.vruntime + slice;
+            }
         }
         // SAFETY: caller holds the rq lock and a live handle clone for
         // the linkage duration (same contract as sched_rb::insert).

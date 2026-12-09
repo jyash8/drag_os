@@ -968,6 +968,10 @@ pub struct Thread {
     /// running thread had its minimum slice; see smp.rs CFS gate).
     pub last_sched_in_tsc: u64,
     pub vruntime_at_sched_in: u64,
+    /// EEVDF virtual deadline (vruntime units): granted slice end,
+    /// (re)computed at enqueue when expired. RB key is (deadline,
+    /// vruntime, tid) — earliest-deadline-first dispatch.
+    pub sched_deadline: u64,
 }
 
 impl Clone for Thread {
@@ -1009,6 +1013,7 @@ impl Clone for Thread {
             syscall_info_sp: self.syscall_info_sp,
             last_sched_in_tsc: self.last_sched_in_tsc,
             vruntime_at_sched_in: self.vruntime_at_sched_in,
+            sched_deadline: self.sched_deadline,
         }
     }
 }
@@ -1071,6 +1076,7 @@ impl Thread {
             syscall_info_sp: 0,
             last_sched_in_tsc: 0,
             vruntime_at_sched_in: 0,
+            sched_deadline: 0,
         }
     }
 
