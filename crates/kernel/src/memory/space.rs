@@ -1633,6 +1633,26 @@ pub fn has_invpcid() -> bool {
     HAS_INVPCID.load(Ordering::Relaxed)
 }
 
+/// Flush all entries for one PCID on this CPU (INVPCID type 2, single
+/// context). Falls back to a CR3 reload of the current context on CPUs
+/// without INVPCID (e.g. QEMU TCG), Ferrite paging.rs semantics.
+pub fn invpcid_single_ctx(id: u16) {
+    if has_invpcid() && id != 0 {
+        let desc: [u64; 2] = [id as u64, 0];
+        // SAFETY: INVPCID type 2 with a valid descriptor pointer flushes
+        // all (non-global) entries tagged with desc[0] on this CPU.
+        unsafe {
+            core::arch::asm!("invpcid {}, [{}]", in(reg) 2u64, in(reg) &desc, options(nostack));
+        }
+    } else {
+        // SAFETY: CR3 reload with the current (masked) phys flushes all
+        // non-global entries for the current PCID context.
+        unsafe {
+            write_cr3(read_cr3());
+        }
+    }
+}
+
 /// Enable CR4.PCIDE on the calling CPU (every CPU must do this itself).
 pub fn enable_pcid_here() {
     if !has_pcid() {
@@ -1674,12 +1694,7 @@ pub fn alloc_pcid() -> u16 {
         found
     };
     if id != 0 {
-        // Flush this CPU's stale entries under the recycled id.
-        // SAFETY: CR3 reload with the current (masked) phys flushes all
-        // non-global entries for the current PCID context.
-        unsafe {
-            write_cr3(read_cr3());
-        }
+        invpcid_single_ctx(id);
     }
     id
 }

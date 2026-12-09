@@ -2314,6 +2314,7 @@ fn sock_write_inner(
                     .store(q.count, core::sync::atomic::Ordering::Release);
                 drop(q);
                 crate::tasks::wake_pipe_waiters();
+                wake_socket_id(unix_wake_id(&stream, peer));
                 let do_log = crate::tasks::current_thread()
                     .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 10;
                 let len = buf.len();
@@ -2390,6 +2391,14 @@ pub fn sock_fionread(sock: &Arc<SpinLock<SockInner>>) -> i32 {
 pub enum PollSockKind {
     Inet(Arc<SpinLock<InetInner>>),
     Udp(Arc<SpinLock<UdpInner>>),
+    Unix(Arc<SpinLock<SockInner>>),
+}
+
+/// Wake-key for a connected unix stream end the receiver parks on:
+/// stream ptr with the end index in low bits (odd ids; listener sock
+/// ptrs are even — disjoint by construction).
+pub fn unix_wake_id(stream: &Arc<UnixStream>, end: usize) -> u64 {
+    (Arc::as_ptr(stream) as u64) | ((end as u64) << 1) | 1
 }
 
 pub struct SockWqEntry {
@@ -2434,6 +2443,7 @@ pub fn sock_entry_ready(e: &SockWqEntry) -> bool {
             let (r, w) = udp_readiness(udp);
             r || w
         }
+        PollSockKind::Unix(sock) => sock_readiness(sock) != 0,
     }
 }
 
@@ -2696,6 +2706,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                 .store(q.count, core::sync::atomic::Ordering::Release);
             drop(q);
             crate::tasks::wake_pipe_waiters();
+            wake_socket_id(unix_wake_id(&stream, peer));
             return plen as u64;
         }
     }

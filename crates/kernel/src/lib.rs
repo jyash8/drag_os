@@ -211,6 +211,7 @@ pub fn init(boot_info: *const BootInfo) {
     init_syscalls();
     crate::memory::space::detect_pcid();
     crate::memory::space::enable_pcid_here();
+    crate::memory::vmalloc::selftest();
 
     // Initialize FPU, MMX, and SSE (CR0, CR4, MXCSR)
     unsafe { crate::arch::x86_64::cpu::init_fpu_sse(); }

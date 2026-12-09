@@ -108,9 +108,26 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                             }
                             VNode::UnixSocket(sock) => {
                                 let rev = crate::arch::x86_64::syscalls::net::sock_readiness(sock);
+                                // Connected streams park on their own queue
+                                // (targeted wakes from the peer's send);
+                                // listeners keep the broad queue (v1).
+                                let unix_end = {
+                                    let g = sock.lock();
+                                    match &g.kind {
+                                        crate::arch::x86_64::syscalls::net::SockKind::Connected(st, e) => {
+                                            Some((st.clone(), *e))
+                                        }
+                                        _ => None,
+                                    }
+                                };
                                 if entry.events & POLLIN != 0 {
                                     if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
+                                    } else if let Some((stream, end)) = &unix_end {
+                                        socket_watch = Some((
+                                            crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
+                                            crate::arch::x86_64::syscalls::net::PollSockKind::Unix(sock.clone()),
+                                        ));
                                     } else {
                                         watch_pipe = true;
                                     }
@@ -118,6 +135,11 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                 if entry.events & POLLOUT != 0 {
                                     if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
+                                    } else if let Some((stream, end)) = &unix_end {
+                                        socket_watch = Some((
+                                            crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
+                                            crate::arch::x86_64::syscalls::net::PollSockKind::Unix(sock.clone()),
+                                        ));
                                     } else {
                                         watch_pipe = true;
                                     }

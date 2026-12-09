@@ -8,6 +8,7 @@ pub mod mmio;
 pub mod space;
 pub mod vma;
 pub mod filemmap;
+pub mod vmalloc;
 
 pub static FRAME_ALLOCATOR: SpinLock<BootInfoFrameAllocator> =
     SpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());

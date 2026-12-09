@@ -12,9 +12,11 @@ use smoltcp::{
 
 use crate::arch::sync::spinlock::SpinLock;
 
-pub static NET: SpinLock<Option<Interface>> = SpinLock::new(None);
+pub static NET: crate::arch::sync::spinlock::RawSpinLock<Option<Interface>> =
+    crate::arch::sync::spinlock::RawSpinLock::new(None);
 // ponytail: Option wrapper because SocketSet::new is not const — init() replaces None with Some
-pub static SOCKETS: SpinLock<Option<SocketSet<'static>>> = SpinLock::new(None);
+pub static SOCKETS: crate::arch::sync::spinlock::RawSpinLock<Option<SocketSet<'static>>> =
+    crate::arch::sync::spinlock::RawSpinLock::new(None);
 
 // smoltcp Device wrapping virtio-net
 struct VirtioNetDevice;
