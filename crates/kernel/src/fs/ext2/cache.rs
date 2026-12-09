@@ -99,20 +99,13 @@ impl BlockCache {
     }
 
     pub fn read_block(&self, block: u32, buf: &mut [u8]) -> Result<(), ()> {
-        let (cached_data, need_read) = {
+        {
             let mut cache = self.inner.lock();
             if let Some(cached) = cache.blocks.get(&block) {
-                let d = cached.data.clone();
+                buf.copy_from_slice(&cached.data);
                 cache.last_block = Some(block);
-                (Some(d), false)
-            } else {
-                (None, true)
+                return Ok(());
             }
-        };
-
-        if let Some(data) = cached_data {
-            buf.copy_from_slice(&data);
-            return Ok(());
         }
 
         let mut data = Vec::new();
@@ -186,6 +179,87 @@ impl BlockCache {
             self.collect_evictions(&mut cache)
         };
 
+        self.flush_evicted(to_evict);
+        Ok(())
+    }
+
+    /// Read `buf.len() / block_size` consecutive blocks starting at
+    /// `first` into `buf` (len must be a block multiple): one device
+    /// read per cache-miss run instead of one per block. Used by the
+    /// ext4 aligned fast path (fault-around bulk reads).
+    pub fn read_blocks_into(&self, first: u32, buf: &mut [u8]) -> Result<(), ()> {
+        let bs = self.block_size as usize;
+        debug_assert!(buf.len() % bs == 0);
+        let nblocks = (buf.len() / bs) as u32;
+        if nblocks == 0 {
+            return Ok(());
+        }
+        let sectors_per_block = (self.block_size / 512) as u64;
+
+        // Phase 1: cache hits + limbo takes (per-block brief locks).
+        let mut miss_runs: Vec<(u32, u32)> = Vec::new(); // (start_block, count)
+        for i in 0..nblocks {
+            let blk = first + i;
+            let off = (i as usize) * bs;
+            let hit = {
+                let mut cache = self.inner.lock();
+                if let Some(cached) = cache.blocks.get(&blk) {
+                    buf[off..off + bs].copy_from_slice(&cached.data);
+                    true
+                } else {
+                    false
+                }
+            };
+            if hit {
+                continue;
+            }
+            // Limbo (journal-deferred dirty): take + serve + reinsert dirty.
+            let limbo_data = {
+                let mut limbo = self.limbo.lock();
+                limbo.remove(&blk)
+            };
+            if let Some(d) = limbo_data {
+                buf[off..off + bs].copy_from_slice(&d);
+                let mut cache = self.inner.lock();
+                cache.blocks.insert(blk, CachedBlock { data: d, dirty: true });
+                cache.order.push_back(blk);
+                continue;
+            }
+            // Miss: extend or start a run.
+            match miss_runs.last_mut() {
+                Some((start, count)) if *start + *count == blk => *count += 1,
+                _ => miss_runs.push((blk, 1)),
+            }
+        }
+
+        // Phase 2: one device read per miss run, straight into buf.
+        let mut fetched: Vec<(u32, Vec<u8>)> = Vec::new();
+        for (start_blk, count) in &miss_runs {
+            let run_off = ((start_blk - first) as usize) * bs;
+            let run_len = (*count as usize) * bs;
+            let sector = (*start_blk as u64) * sectors_per_block;
+            self.reader
+                .read_sectors(sector, &mut buf[run_off..run_off + run_len])
+                .map_err(|_| ())?;
+            for j in 0..*count {
+                let b = start_blk + j;
+                let o = run_off + (j as usize) * bs;
+                fetched.push((b, buf[o..o + bs].to_vec()));
+            }
+        }
+
+        // Phase 3: insert fetched blocks, evict as needed.
+        let to_evict = {
+            let mut cache = self.inner.lock();
+            for (bnum, bdata) in fetched {
+                if !cache.blocks.contains_key(&bnum) {
+                    cache.blocks.insert(bnum, CachedBlock { data: bdata, dirty: false });
+                    cache.order.push_back(bnum);
+                }
+            }
+            cache.last_block = Some(first + nblocks - 1);
+            self.collect_evictions(&mut cache)
+        };
         self.flush_evicted(to_evict);
         Ok(())
     }

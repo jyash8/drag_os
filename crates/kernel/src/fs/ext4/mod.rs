@@ -298,6 +298,12 @@ impl Ext4Fs {
         self.cache.read_block(block as u32, buf)
     }
 
+    /// Read consecutive blocks into `buf` (len multiple of block_size):
+    /// one device read per cache-miss run (see BlockCache).
+    pub fn read_blocks_into(&self, first_block: u64, buf: &mut [u8]) -> Result<(), ()> {
+        self.cache.read_blocks_into(first_block as u32, buf)
+    }
+
     /// Write a full block from `buf`.
     pub fn write_block(&self, block: u64, buf: &[u8]) -> Result<(), ()> {
         self.cache.write_block(block as u32, buf)
@@ -1201,25 +1207,65 @@ impl Ext4Fs {
 
         let mut bytes_read = 0;
         let mut pos = offset;
-        while bytes_read < count {
+
+        // One partial block at a time (head/tail), grouped runs in the
+        // aligned middle (one cache/device batch per contiguous run).
+        let mut one_block = |pos: usize, bytes_read: usize, count: usize, buf: &mut [u8]| -> Result<usize, ()> {
             let logical_block = (pos / bs) as u64;
             let offset_in_block = pos % bs;
             let chunk = core::cmp::min(bs - offset_in_block, count - bytes_read);
-
             if let Some(phys) = self.logical_to_physical(inode, logical_block)? {
                 let mut block_buf = alloc::vec![0u8; bs];
                 self.read_block(phys, &mut block_buf)?;
                 buf[bytes_read..bytes_read + chunk]
                     .copy_from_slice(&block_buf[offset_in_block..offset_in_block + chunk]);
             } else {
-                // Hole — fill with zeros.
                 for b in &mut buf[bytes_read..bytes_read + chunk] {
                     *b = 0;
                 }
             }
+            Ok(chunk)
+        };
 
+        if pos % bs != 0 && bytes_read < count {
+            let chunk = one_block(pos, bytes_read, count, buf)?;
             bytes_read += chunk;
             pos += chunk;
+        }
+
+        while count - bytes_read >= bs {
+            let logical_block = (pos / bs) as u64;
+            let Some(phys0) = self.logical_to_physical(inode, logical_block)? else {
+                // Hole: one zero block, then re-group.
+                for b in &mut buf[bytes_read..bytes_read + bs] {
+                    *b = 0;
+                }
+                bytes_read += bs;
+                pos += bs;
+                continue;
+            };
+            // Contiguous run of device blocks (extent cache hits make
+            // the probes cheap; the device read itself is one batch).
+            let max_blocks = ((count - bytes_read) / bs) as u64;
+            let mut run = 1u64;
+            while run < max_blocks {
+                match self.logical_to_physical(inode, logical_block + run) {
+                    Ok(Some(p)) if p == phys0 + run => run += 1,
+                    _ => break,
+                }
+            }
+            let run_bytes = (run as usize) * bs;
+            self.read_blocks_into(
+                phys0,
+                &mut buf[bytes_read..bytes_read + run_bytes],
+            )?;
+            bytes_read += run_bytes;
+            pos += run_bytes;
+        }
+
+        if bytes_read < count {
+            let chunk = one_block(pos, bytes_read, count, buf)?;
+            bytes_read += chunk;
         }
         Ok(bytes_read)
     }
