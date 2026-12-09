@@ -425,9 +425,7 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
     let block_base = fault_page & !0xFFFFu64;
     let back = (fault_page - block_base) / PAGE_SIZE as u64;
     let Some(first_page) = page.checked_sub(back) else { return };
-    let block_off = match vma_off
-        .checked_add(first_page.saturating_mul(PAGE_SIZE as u64))
-    {
+    let block_off = match vma_off.checked_add(first_page.saturating_mul(PAGE_SIZE as u64)) {
         Some(v) => v,
         None => return,
     };
@@ -435,68 +433,90 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
     if block_off >= fsize {
         return;
     }
-    // Missing span [first, last_end) within the block.
-    let mut first: Option<u64> = None;
-    let mut last_end = block_off;
-    for i in 0..16u64 {
-        let off = block_off + i * PAGE_SIZE as u64;
-        if off >= fsize {
-            break;
-        }
-        last_end = off + PAGE_SIZE as u64;
-        if !dsocache::contains(cache_id, off) && first.is_none() {
-            first = Some(off);
+    // One lock pass: which of the block's pages are missing?
+    let npages = (((fsize - block_off) / PAGE_SIZE as u64).min(16)) as u32;
+    if npages == 0 {
+        return;
+    }
+    let mask = dsocache::contains_mask(cache_id, block_off, npages);
+    if mask == (1u32 << npages) - 1 {
+        return;
+    }
+    let first_miss = mask.trailing_ones();
+    let last_miss = npages - 1 - mask.reverse_bits().trailing_zeros().min(npages - 1);
+    // (reverse_bits trick over u32 gives highest set bit position;
+    // recompute directly for clarity/safety:)
+    let mut last_miss = first_miss;
+    for i in first_miss..npages {
+        if mask & (1 << i) == 0 {
+            last_miss = i;
         }
     }
-    let Some(start) = first else { return };
-    let end = last_end.min(fsize);
+    let start = block_off + first_miss as u64 * PAGE_SIZE as u64;
+    let end = (block_off + (last_miss as u64 + 1) * PAGE_SIZE as u64).min(fsize);
     let len = (end - start) as usize;
     if len == 0 {
         return;
     }
     let mut buf = alloc::vec![0u8; len];
-    let Some(_nread) = read_file_range(file, start as usize, &mut buf) else {
+    let _pf_read = crate::prof::span(crate::prof::P::Ext4ReadAt);
+    let read_res = read_file_range(file, start as usize, &mut buf);
+    drop(_pf_read);
+    let Some(_nread) = read_res else {
         return;
     };
-    let mut off = start;
-    while off < end {
-        if !dsocache::contains(cache_id, off) {
-            let new_frame = {
-                let mut alloc = crate::memory::LockedFrameAllocator;
-                match alloc.alloc_pages(1, PAGE_SIZE) {
-                    Ok(f) => f,
-                    Err(_) => break,
-                }
-            };
-            let src_off = (off - start) as usize;
+    // One contiguous chunk for all missing pages (bump allocator:
+    // per-page dealloc on canonical mismatch frees back singly).
+    let missing_count = (0..npages).filter(|&i| mask & (1 << i) == 0 && (block_off + i as u64 * PAGE_SIZE as u64) < end).count() as usize;
+    if missing_count == 0 {
+        return;
+    }
+    let chunk_base = {
+        let mut alloc = crate::memory::LockedFrameAllocator;
+        match alloc.alloc_pages(missing_count, PAGE_SIZE) {
+            Ok(f) => f,
+            Err(_) => return,
+        }
+    };
+    let mut slot = 0usize;
+    let mut off = block_off;
+    for i in 0..npages {
+        let page_off = block_off + i as u64 * PAGE_SIZE as u64;
+        if page_off >= end {
+            break;
+        }
+        if mask & (1 << i) == 0 {
+            let frame = PhysAddr(chunk_base.0 + slot as u64 * PAGE_SIZE as u64);
+            slot += 1;
+            let src_off = (page_off - start) as usize;
             let chunk = (PAGE_SIZE as usize).min(len - src_off);
-            // SAFETY: new_frame is a fresh frame; HHDM maps all phys
-            // (AGENTS §16.5). Zero-fill beyond the copied chunk first
-            // (partial last page past EOF reads as zeros, as before).
+            // SAFETY: chunk_base frames are freshly allocated; HHDM maps
+            // all phys (AGENTS §16.5). Zero-fill then copy the page slice.
             unsafe {
                 core::ptr::write_bytes(
-                    (new_frame.0 + HHDM_BASE.0) as *mut u8,
+                    (frame.0 + HHDM_BASE.0) as *mut u8,
                     0,
                     PAGE_SIZE as usize,
                 );
                 core::ptr::copy_nonoverlapping(
                     buf.as_ptr().add(src_off),
-                    (new_frame.0 + HHDM_BASE.0) as *mut u8,
+                    (frame.0 + HHDM_BASE.0) as *mut u8,
                     chunk,
                 );
             }
-            let canonical = dsocache::retain(cache_id, off, new_frame, cache_node.clone());
-            if canonical != new_frame {
+            let canonical = dsocache::retain(cache_id, page_off, frame, cache_node.clone());
+            if canonical != frame {
                 let mut alloc = crate::memory::LockedFrameAllocator;
-                alloc.dealloc_pages(new_frame, 1);
+                alloc.dealloc_pages(frame, 1);
             } else {
-                // Drop the prefetcher's ref: entry stays resident
-                // (refs==0, reclaimable); the install path retains.
-                dsocache::release(cache_id, off);
+                // Drop prefetcher ref: entry stays resident (reclaimable);
+                // the install path retains again on hit.
+                dsocache::release(cache_id, page_off);
             }
         }
-        off += PAGE_SIZE as u64;
+        off = page_off;
     }
+    let _ = off;
 }
 
 /// File-backed demand fault: map the faulted page.
@@ -841,7 +861,11 @@ pub fn dispatch_demand_fault(
         crate::print!("[ffsegv] prot-none pid={} cr2={:#x}\n", crate::tasks::get_current_pid(), cr2);
         return DispatchRes::Failed;
     }
-    prefetch_fault_block(&snap, cr2);
+    {
+        let _pf_pre = crate::prof::span(crate::prof::P::Ext4Lookup);
+        prefetch_fault_block(&snap, cr2);
+        drop(_pf_pre);
+    }
     if file_demand_paging_fault(mm, &snap, prot, is_private, cr2) {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
         // of the 64 KiB block containing the faulting page. Sequential
