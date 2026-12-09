@@ -473,6 +473,16 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
                 }
             }
         }
+        // TEMP-DIAG: periodic prof table dump (prof feature builds).
+        if crate::prof::ON {
+            static LAST_PROF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            let now_t = TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let last = LAST_PROF.load(core::sync::atomic::Ordering::Relaxed);
+            if now_t >= last + 16384 {
+                LAST_PROF.store(now_t, core::sync::atomic::Ordering::Relaxed);
+                crate::dprintln!("[prof]\n{}", crate::prof::format_table());
+            }
+        }
         crate::vdso::tick_update();
         // Expire timed futex/epoll waits (parked, never spinning).
         crate::tasks::wake_expired_waiters(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);

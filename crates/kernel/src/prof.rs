@@ -23,8 +23,9 @@ pub enum P {
     PageFault, TlbShootdown,
     VfsResolve, Fork, Execve, MmDrop, Mmap, Munmap,
     SeccompFast, SeccompSlow, FaultAround,
+    FaultFileRead, FaultAnon, FaultCow,
 }
-const COUNT: usize = 49;
+const COUNT: usize = 52;
 const NAMES: [&str; COUNT] = [
     "inet send", "inet recv", "  blocked in recv/send", "poll", "  iface.poll", "  wake sockets", "softirq poll",
     "schedule before switch", "schedule after switch", "sched::wake", "udp recv copy", "tcp recv copy", "tcp send copy",
@@ -36,6 +37,7 @@ const NAMES: [&str; COUNT] = [
     "mm page_fault", "mm tlb_shootdown",
     "vfs resolve", "proc clone/fork", "proc execve", "mm drop", "mm mmap", "mm munmap",
     "seccomp bitmap hit", "seccomp bpf slow", "mm fault_around (pages)",
+    "fault file_read", "fault anon", "fault cow",
 ];
 static CYC: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CNT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];

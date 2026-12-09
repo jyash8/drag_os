@@ -48,6 +48,12 @@ pub static DSO_HITS: SpinLock<u64> = SpinLock::new(0);
 /// MAP_SHARED VMA: its dirty contents may be written back. Sticky —
 /// once shared, a page stays shared-backed for writeback purposes
 /// (a later private mapping does not make shared writes unshare).
+/// Presence probe without taking a reference (fault-around prefetch
+/// planning; the install path re-checks under retain).
+pub fn contains(inode: u64, page_offset: u64) -> bool {
+    DSO_CACHE.lock().contains_key(&(inode, page_offset))
+}
+
 pub fn mark_shared(inode: u64, page_offset: u64) {
     if let Some(e) = DSO_CACHE.lock().get_mut(&(inode, page_offset)) {
         e.shared = true;

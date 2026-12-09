@@ -360,6 +360,145 @@ fn read_file_page(
     }
 }
 
+/// Ranged read for fault-around prefetch: same semantics as
+/// `read_file_page` for arbitrary buffer lengths (cursor-free).
+fn read_file_range(
+    file: &alloc::sync::Arc<SpinLock<OpenFile>>,
+    off: usize,
+    buf: &mut [u8],
+) -> Option<usize> {
+    let mut f = file.lock();
+    match &mut f.vnode {
+        VNode::InitrdFile { data, cursor } => {
+            let save = *cursor;
+            let start = off.min(data.len());
+            let remaining = data.len() - start;
+            let to_copy = remaining.min(buf.len());
+            if to_copy > 0 {
+                buf[..to_copy].copy_from_slice(&data[start..start + to_copy]);
+            }
+            *cursor = save;
+            Some(to_copy)
+        }
+        VNode::BlockFile { start_sector, size, cursor, .. } => {
+            let save = *cursor;
+            *cursor = off.min(*size);
+            let n = block_read_at(*start_sector, *size, *cursor, buf);
+            *cursor = save;
+            Some(n)
+        }
+        VNode::FsNode { node, .. } => match node.read_at(off, buf) {
+            Ok(n) => {
+                let end = off.saturating_add(n);
+                if n < buf.len() && end < node.size() {
+                    return None;
+                }
+                Some(n)
+            }
+            Err(_) => None,
+        },
+        _ => Some(0),
+    }
+}
+
+/// Fault-around bulk prefetch (Ferrite/Linux filemap_fault shape): one
+/// ranged read fills the whole 64KiB block's missing DSO-cache pages,
+/// so the per-neighbour installs below all take the cache-hit path
+/// instead of paying a device round-trip + ext4 walk per page.
+/// Prefetch inserts cache entries only (no PTEs); the install path
+/// owns reverification/flags/COW marking as before. Prefetched refs
+/// are dropped immediately (entries stay resident, reclaimable).
+fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
+    let (file, vma_off, page) = match snap {
+        FileSnap::File { file, vma_off, page } => (file, *vma_off, *page),
+        _ => return,
+    };
+    let Some(cache_id) = vnode_cache_id(&file.lock().vnode) else {
+        return;
+    };
+    let cache_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> =
+        match &file.lock().vnode {
+            VNode::FsNode { node, .. } => Some(node.clone()),
+            _ => None,
+        };
+    let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
+    let block_base = fault_page & !0xFFFFu64;
+    let back = (fault_page - block_base) / PAGE_SIZE as u64;
+    let Some(first_page) = page.checked_sub(back) else { return };
+    let block_off = match vma_off
+        .checked_add(first_page.saturating_mul(PAGE_SIZE as u64))
+    {
+        Some(v) => v,
+        None => return,
+    };
+    let fsize = file_size_of(file);
+    if block_off >= fsize {
+        return;
+    }
+    // Missing span [first, last_end) within the block.
+    let mut first: Option<u64> = None;
+    let mut last_end = block_off;
+    for i in 0..16u64 {
+        let off = block_off + i * PAGE_SIZE as u64;
+        if off >= fsize {
+            break;
+        }
+        last_end = off + PAGE_SIZE as u64;
+        if !dsocache::contains(cache_id, off) && first.is_none() {
+            first = Some(off);
+        }
+    }
+    let Some(start) = first else { return };
+    let end = last_end.min(fsize);
+    let len = (end - start) as usize;
+    if len == 0 {
+        return;
+    }
+    let mut buf = alloc::vec![0u8; len];
+    let Some(_nread) = read_file_range(file, start as usize, &mut buf) else {
+        return;
+    };
+    let mut off = start;
+    while off < end {
+        if !dsocache::contains(cache_id, off) {
+            let new_frame = {
+                let mut alloc = crate::memory::LockedFrameAllocator;
+                match alloc.alloc_pages(1, PAGE_SIZE) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                }
+            };
+            let src_off = (off - start) as usize;
+            let chunk = (PAGE_SIZE as usize).min(len - src_off);
+            // SAFETY: new_frame is a fresh frame; HHDM maps all phys
+            // (AGENTS §16.5). Zero-fill beyond the copied chunk first
+            // (partial last page past EOF reads as zeros, as before).
+            unsafe {
+                core::ptr::write_bytes(
+                    (new_frame.0 + HHDM_BASE.0) as *mut u8,
+                    0,
+                    PAGE_SIZE as usize,
+                );
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(src_off),
+                    (new_frame.0 + HHDM_BASE.0) as *mut u8,
+                    chunk,
+                );
+            }
+            let canonical = dsocache::retain(cache_id, off, new_frame, cache_node.clone());
+            if canonical != new_frame {
+                let mut alloc = crate::memory::LockedFrameAllocator;
+                alloc.dealloc_pages(new_frame, 1);
+            } else {
+                // Drop the prefetcher's ref: entry stays resident
+                // (refs==0, reclaimable); the install path retains.
+                dsocache::release(cache_id, off);
+            }
+        }
+        off += PAGE_SIZE as u64;
+    }
+}
+
 /// File-backed demand fault: map the faulted page.
 ///
 /// For cacheable vnodes the DSO cache is consulted first:
@@ -702,6 +841,7 @@ pub fn dispatch_demand_fault(
         crate::print!("[ffsegv] prot-none pid={} cr2={:#x}\n", crate::tasks::get_current_pid(), cr2);
         return DispatchRes::Failed;
     }
+    prefetch_fault_block(&snap, cr2);
     if file_demand_paging_fault(mm, &snap, prot, is_private, cr2) {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
         // of the 64 KiB block containing the faulting page. Sequential

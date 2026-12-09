@@ -1735,7 +1735,11 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Done after the run-queue removal so a thread cannot be both reaped and
     // subsequently run its own exit path.
     for t in &siblings_to_kill {
-        if let Some(ctid_addr) = t.lock().clear_child_tid {
+        // Copy out first: the scrutinee guard would otherwise live
+        // across the wake_futex_waiters call below, whose CPU scan
+        // re-locks this same thread (same-CPU reentry panic).
+        let ctid_opt = t.lock().clear_child_tid;
+        if let Some(ctid_addr) = ctid_opt {
             if crate::memory::space::validate_user_write_range(ctid_addr, 4) {
                 unsafe {
                     core::ptr::write_volatile(ctid_addr as *mut u32, 0);
