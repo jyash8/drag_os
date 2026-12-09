@@ -537,6 +537,16 @@ impl<T> RawSpinLock<T> {
     pub fn is_locked(&self) -> bool {
         self.is_locked.load(Ordering::Relaxed)
     }
+
+    /// Forcibly unlocks (panic path only, mirrors SpinLock::force_unlock).
+    ///
+    /// # Safety
+    /// Violates mutual exclusion; panic/halt contexts only.
+    pub unsafe fn force_unlock(&self) {
+        self.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        self.holder_line.store(0, Ordering::Relaxed);
+        self.is_locked.store(false, Ordering::Release);
+    }
 }
 
 pub struct RawSpinLockGuard<'a, T> {

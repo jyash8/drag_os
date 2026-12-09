@@ -34,12 +34,14 @@ pub struct CachedPage {
     pub node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>,
 }
 
-pub static DSO_CACHE: SpinLock<BTreeMap<(u64, u64), CachedPage>> = SpinLock::new(BTreeMap::new());
+pub static DSO_CACHE: crate::arch::sync::spinlock::RawSpinLock<BTreeMap<(u64, u64), CachedPage>> =
+    crate::arch::sync::spinlock::RawSpinLock::new(BTreeMap::new());
 
 /// Reverse map: frame number (phys >> 12) -> cache key (inode, page_offset).
 /// Lets destroy/unmap resolve the cache key from a frame alone when the
 /// covering process/VMA is already gone.
-pub static FRAME_TO_KEY: SpinLock<BTreeMap<u64, (u64, u64)>> = SpinLock::new(BTreeMap::new());
+pub static FRAME_TO_KEY: crate::arch::sync::spinlock::RawSpinLock<BTreeMap<u64, (u64, u64)>> =
+    crate::arch::sync::spinlock::RawSpinLock::new(BTreeMap::new());
 
 /// Temporary observability counter for the DSO cache; removed in Task 10.
 pub static DSO_HITS: SpinLock<u64> = SpinLock::new(0);

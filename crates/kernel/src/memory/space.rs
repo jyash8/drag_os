@@ -18,7 +18,8 @@ use crate::arch::x86_64::cpu::{read_cr3, write_cr3};
 
 use crate::memory::FRAME_ALLOCATOR;
 
-pub static COW_COUNTS: SpinLock<Option<Vec<u32>>> = SpinLock::named("COW_COUNTS", None);
+pub static COW_COUNTS: crate::arch::sync::spinlock::RawSpinLock<Option<Vec<u32>>> =
+    crate::arch::sync::spinlock::RawSpinLock::named("COW_COUNTS", None);
 
 pub fn init_cow_table(max_frame: usize) {
     *COW_COUNTS.lock() = Some(vec![0; max_frame]);
@@ -357,7 +358,7 @@ pub fn get_or_init_zero_frame(allocator: &mut impl FrameAllocator) -> Option<Phy
     Some(frame)
 }
 
-fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts: &mut Vec<u32>) {
+fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator) {
     if !entry.is_present() || entry.flags().contains(PageTableFlags::MMIO) {
         return;
     }
@@ -374,11 +375,16 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
     if entry.flags().contains(PageTableFlags::COUNTED_SHARED) {
         // MAP_SHARED anon fork-shared frame: COW_COUNTS holds one
         // count per PTE; free at zero.
-        if cow_oob(frame as u64, counts.len()) {
-            return;
-        }
-        let c = counts[frame].saturating_sub(1);
-        counts[frame] = c;
+        let c = {
+            let mut guard = COW_COUNTS.lock();
+            let counts = guard.as_mut().expect("COW table not init");
+            if cow_oob(frame as u64, counts.len()) {
+                return;
+            }
+            let c = counts[frame].saturating_sub(1);
+            counts[frame] = c;
+            c
+        };
         if c == 0 && !is_zero_page {
             allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
         }
@@ -406,20 +412,13 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
         // Skipping the refcount is correct here: there is nothing to refcount for
         // a frame outside the table, and deallocating it would be worse -- it
         // would free an address we do not own.
-        if cow_oob(frame as u64, counts.len()) {
-            return;
-        }
-        // ponytail: TEMP-DIAG. Was `checked_sub(1).expect("COW free underflow")`.
-        // An underflow here means the table and the PTEs disagree, which is a
-        // real bug -- but panicking on it is reached from userspace and, when
-        // the panicking core then meets a held spinlock, escalates to a full
-        // machine deadlock (see docs/virgl-vs-linux.md 25). So for now: report
-        // it and *clamp to 1*, which keeps the frame alive instead of handing a
-        // still-referenced page back to the allocator. Leaking is the safe
-        // direction; freeing it would be silent corruption. The producer
-        // (fork copying PTEs racing sibling-thread COW faults) is now
-        // serialized by the per-process mm-lock (tasks/mm_lock.rs);
-        // clamp+log stays as defense-in-depth.
+        let c = {
+            let mut guard = COW_COUNTS.lock();
+            let counts = guard.as_mut().expect("COW table not init");
+            if cow_oob(frame as u64, counts.len()) {
+                return;
+            }
+            // ponytail: TEMP-DIAG.
         let c = match counts[frame].checked_sub(1) {
             Some(v) => v,
             None => {
@@ -431,7 +430,9 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
                 1
             }
         };
-        counts[frame] = c;
+            counts[frame] = c;
+            c
+        };
         if c == 0 && !is_zero_page {
             allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
         }
@@ -446,7 +447,11 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator, counts:
         // COW_COUNTS is sized from the highest end of any memory-map region
         // (lib.rs init_cow_table(max_frame)), so any frame at or beyond its
         // length is definitionally not RAM we own.
-        if cow_oob(frame as u64, counts.len()) {
+        let in_table = {
+            let g = COW_COUNTS.lock();
+            !cow_oob(frame as u64, g.as_ref().map_or(0, |v| v.len()))
+        };
+        if !in_table {
             return;
         }
         allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
@@ -472,8 +477,6 @@ pub fn destroy_address_space_with_vmas(
     // replaced by a temporary diagnostic no-op.]
     let phys_offset = HHDM_BASE.0;
     let mut allocator = FRAME_ALLOCATOR.lock();
-    let mut counts_guard = COW_COUNTS.lock();
-    let counts = counts_guard.as_mut().expect("COW table not init");
 
     unsafe {
         let pml4 = &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>();
@@ -489,7 +492,7 @@ pub fn destroy_address_space_with_vmas(
                     continue;
                 }
                 if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    free_leaf(pdpte, &mut *allocator, counts);
+                    free_leaf(pdpte, &mut *allocator);
                     continue;
                 }
                 let pd = &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -499,7 +502,7 @@ pub fn destroy_address_space_with_vmas(
                         continue;
                     }
                     if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
-                        free_leaf(pde, &mut *allocator, counts);
+                        free_leaf(pde, &mut *allocator);
                         continue;
                     }
                     let pt = &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -533,13 +536,13 @@ pub fn destroy_address_space_with_vmas(
                             }
                             continue;
                         }
-                        free_leaf(pte, &mut *allocator, counts);
+                        free_leaf(pte, &mut *allocator);
                     }
-                    free_leaf(pde, &mut *allocator, counts);
+                    free_leaf(pde, &mut *allocator);
                 }
-                free_leaf(pdpte, &mut *allocator, counts);
+                free_leaf(pdpte, &mut *allocator);
             }
-            free_leaf(pml4e, &mut *allocator, counts);
+            free_leaf(pml4e, &mut *allocator);
         }
     }
     allocator.dealloc_pages(pml4_phys, 1);
@@ -1571,12 +1574,7 @@ pub fn unmap_user_range(
                         allocator.dealloc_pages(f, 1);
                     }
                 } else {
-                    let mut counts = COW_COUNTS.lock();
-                    free_leaf(
-                        e,
-                        allocator,
-                        counts.as_mut().expect("COW table not initialized"),
-                    );
+                    free_leaf(e, allocator);
                 }
             }
         }

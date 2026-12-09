@@ -10,8 +10,8 @@ pub mod vma;
 pub mod filemmap;
 pub mod vmalloc;
 
-pub static FRAME_ALLOCATOR: SpinLock<BootInfoFrameAllocator> =
-    SpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
+pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFrameAllocator> =
+    crate::arch::sync::spinlock::RawSpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
 
 /// A `FrameAllocator` that acquires the global `FRAME_ALLOCATOR` lock **per call**.
 ///

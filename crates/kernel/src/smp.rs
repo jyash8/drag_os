@@ -1351,6 +1351,17 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // run here, outside XHCI, so AGENTS.md §1 lock order is preserved and
         // USB/PS2 input cannot deadlock the kernel cross-core.
         crate::drivers::keyboard::service_keyboard_wakeups();
+        // TEMP-DIAG: periodic thread dump from idle service (safe
+        // context: IF=1 sections, locks brief) for freeze hunts.
+        {
+            static LAST_DUMP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            let now_t = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let last = LAST_DUMP.load(core::sync::atomic::Ordering::Relaxed);
+            if now_t >= last + 4096 {
+                LAST_DUMP.store(now_t, core::sync::atomic::Ordering::Relaxed);
+                crate::tasks::dump_thread_states("idle-periodic");
+            }
+        }
         crate::drivers::usb::xhci::poll();
         crate::drivers::drm::periodic_flush();
         // IRQ-driven RX harvest (Ferrite-style): virtio-net INTx sets
