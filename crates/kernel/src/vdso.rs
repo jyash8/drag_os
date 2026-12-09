@@ -235,7 +235,7 @@ pub fn tick_update() {
     if !READY.load(Ordering::Relaxed) {
         return;
     }
-    let mut guard = INFO.lock();
+    let Some(mut guard) = INFO.try_lock() else { return };
     let Some(info) = guard.as_mut() else { return };
     let mono = tsc_mono_ns(info);
     let rt_off = (crate::time::realtime_nanos() as u64).wrapping_sub(mono);

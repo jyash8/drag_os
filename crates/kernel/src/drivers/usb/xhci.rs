@@ -2414,7 +2414,10 @@ pub fn poll() {
     if !present() {
         return;
     }
-    let mut guard = XHCI.lock();
+    // try_lock: called from idle-loop service (and formerly the tick
+    // handler); a busy controller lock defers to the next service pass
+    // instead of wedging the caller in a cli spin.
+    let Some(mut guard) = XHCI.try_lock() else { return; };
     if let Some(hc) = guard.as_mut() {
         hc.drain_events();
         hc.scan_hotplug();

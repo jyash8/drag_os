@@ -482,10 +482,8 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
         // Reap completed virtio-gpu commands and raise their fences.
         crate::drivers::drm::virtgpu::reap_gpu_fences();
         crate::drivers::drm::virtgpu::drain_deferred_submits();
-        // ponytail: periodic_flush for wallpaper/scanout refresh
-        if TICKS.load(core::sync::atomic::Ordering::Relaxed) % 16 == 0 {
-            crate::drivers::drm::periodic_flush();
-        }
+        // (periodic_flush moved to idle-loop service: tick handler
+        // must never block pre-EOI on drm locks.)
         // ponytail: diagnostic stats, only compiled with dsp_verbose.
         #[cfg(feature = "dsp_verbose")]
         if TICKS.load(core::sync::atomic::Ordering::Relaxed) % 8000 == 0 {
@@ -551,10 +549,8 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             }
         }
     }
-    // Drain USB HID reports (polled xHCI event ring).
-    if TICKS.load(core::sync::atomic::Ordering::Relaxed) % 8 == 0 {
-        crate::drivers::usb::xhci::poll();
-    }
+    // (xhci poll moved to idle-loop service: tick handler must
+    // never block pre-EOI on the XHCI lock.)
     crate::arch::x86_64::apic::lapic_eoi();
     // APs rearm to the current slice end (<=4ms) instead of the 1ms
     // heartbeat — preemption still lands at slice expiry via the tick

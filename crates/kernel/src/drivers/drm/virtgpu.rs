@@ -1898,7 +1898,7 @@ fn ctx_slot(ctx_id: u32) -> Option<usize> {
 /// completions.
 pub fn drain_deferred_submits() {
     let mut pending: alloc::vec::Vec<DeferredSubmit> = {
-        let mut d = DEFERRED.lock();
+        let Some(mut d) = DEFERRED.try_lock() else { return; };
         if d.is_empty() {
             return;
         }

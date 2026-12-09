@@ -1351,6 +1351,8 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // run here, outside XHCI, so AGENTS.md §1 lock order is preserved and
         // USB/PS2 input cannot deadlock the kernel cross-core.
         crate::drivers::keyboard::service_keyboard_wakeups();
+        crate::drivers::usb::xhci::poll();
+        crate::drivers::drm::periodic_flush();
         // IRQ-driven RX harvest (Ferrite-style): virtio-net INTx sets
         // the dirty flag; poll here in process context. Tick-cadence
         // net::poll remains as fallback when no IRQ is routed.

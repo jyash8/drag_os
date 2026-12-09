@@ -668,9 +668,11 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     }
     let mut woken = 0;
     // Futex + Sleep deadlines (both live on FUTEX_WAIT_QUEUE).
-    let need_futex = { FUTEX_WAIT_QUEUE.lock().iter().any(|t| futex_expired(t, now)) };
+    let need_futex = FUTEX_WAIT_QUEUE.try_lock().map(|g| g.iter().any(|t| futex_expired(t, now))).unwrap_or(false);
     if need_futex {
-        let mut sched = SCHEDULER.lock();
+        // try_lock: never block the tick handler on SCHEDULER (a wedged
+        // holder would stall timer delivery pre-EOI); retry next tick.
+        if let Some(mut sched) = SCHEDULER.try_lock() {
         let mut wq = FUTEX_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
         while let Some(t) = wq.pop_front() {
@@ -683,11 +685,12 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
             }
         }
         *wq = kept;
+        }
     }
     // Syncobj deadlines.
-    let need_syncobj = { SYNCOBJ_WAIT_QUEUE.lock().iter().any(|t| syncobj_expired(t, now)) };
+    let need_syncobj = SYNCOBJ_WAIT_QUEUE.try_lock().map(|g| g.iter().any(|t| syncobj_expired(t, now))).unwrap_or(false);
     if need_syncobj {
-        let mut sched = SCHEDULER.lock();
+        if let Some(mut sched) = SCHEDULER.try_lock() {
         let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
         while let Some(t) = wq.pop_front() {
@@ -700,11 +703,12 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
             }
         }
         *wq = kept;
+        }
     }
     // Epoll deadlines (same queue as pipes for broad fd-activity wakes).
-    let need_epoll = { PIPE_WAIT_QUEUE.lock().iter().any(|t| epoll_expired(t, now)) };
+    let need_epoll = PIPE_WAIT_QUEUE.try_lock().map(|g| g.iter().any(|t| epoll_expired(t, now))).unwrap_or(false);
     if need_epoll {
-        let mut sched = SCHEDULER.lock();
+        if let Some(mut sched) = SCHEDULER.try_lock() {
         let mut wq = PIPE_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
         while let Some(t) = wq.pop_front() {
@@ -717,6 +721,7 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
             }
         }
         *wq = kept;
+        }
     }
     // Per-socket poll deadlines (own queues in net.rs registry).
     {
@@ -755,19 +760,27 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
                 next_dl = d;
             }
         };
-        for t in FUTEX_WAIT_QUEUE.lock().iter() {
-            scan(t);
+        if let Some(g) = FUTEX_WAIT_QUEUE.try_lock() {
+            for t in g.iter() {
+                scan(t);
+            }
         }
-        for t in PIPE_WAIT_QUEUE.lock().iter() {
-            scan(t);
+        if let Some(g) = PIPE_WAIT_QUEUE.try_lock() {
+            for t in g.iter() {
+                scan(t);
+            }
         }
-        for t in SYNCOBJ_WAIT_QUEUE.lock().iter() {
-            scan(t);
+        if let Some(g) = SYNCOBJ_WAIT_QUEUE.try_lock() {
+            for t in g.iter() {
+                scan(t);
+            }
         }
         if !crate::arch::x86_64::syscalls::net::socket_wq_is_empty() {
             for (_sid, e) in crate::arch::x86_64::syscalls::net::socket_wq_snapshot() {
-                for t in e.q.lock().iter() {
-                    scan(t);
+                if let Some(g) = e.q.try_lock() {
+                    for t in g.iter() {
+                        scan(t);
+                    }
                 }
             }
         }
