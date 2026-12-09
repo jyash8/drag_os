@@ -118,6 +118,12 @@ pub const DRM_IOCTL_MODE_DESTROYPROPBLOB: u64 =
 // Removed rather than redefined.
 pub const DRM_IOCTL_SYNCOBJ_RESET: u64 = drm_ioctl_t::<DrmSyncobjArray>(IOC_RW, 0xC4);
 pub const DRM_IOCTL_SYNCOBJ_SIGNAL: u64 = drm_ioctl_t::<DrmSyncobjArray>(IOC_RW, 0xC5);
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u64 =
+    drm_ioctl_t::<DrmSyncobjTimelineWait>(IOC_RW, 0xCA);
+pub const DRM_IOCTL_SYNCOBJ_QUERY: u64 = drm_ioctl_t::<DrmSyncobjTimelineArray>(IOC_RW, 0xCB);
+pub const DRM_IOCTL_SYNCOBJ_TRANSFER: u64 = drm_ioctl_t::<DrmSyncobjTransfer>(IOC_RW, 0xCC);
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 =
+    drm_ioctl_t::<DrmSyncobjTimelineArray>(IOC_RW, 0xCD);
 
 // virtio-gpu. Note there is no SETPARAM and no CONTEXT_CREATE/DESTROY in the
 // modern numbering: nr 0x45/0x46 are RESOURCE_INFO and TRANSFER_FROM_HOST, and
@@ -203,6 +209,10 @@ abi_pin! {
     DRM_IOCTL_MODE_DESTROYPROPBLOB = 0xC00464BE;
     DRM_IOCTL_SYNCOBJ_RESET = 0xC01064C4;
     DRM_IOCTL_SYNCOBJ_SIGNAL = 0xC01064C5;
+    DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT = 0xC03064CA;
+    DRM_IOCTL_SYNCOBJ_QUERY = 0xC01864CB;
+    DRM_IOCTL_SYNCOBJ_TRANSFER = 0xC02064CC;
+    DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL = 0xC01864CD;
     DRM_IOCTL_VIRTGPU_MAP = 0xC0106441;
     DRM_IOCTL_VIRTGPU_EXECBUFFER = 0xC0406442;
     DRM_IOCTL_VIRTGPU_GETPARAM = 0xC0106443;
@@ -409,6 +419,7 @@ pub const DRM_PRIME_CAP_IMPORT: u64 = 0x1;
 pub const DRM_PRIME_CAP_EXPORT: u64 = 0x2;
 pub const DRM_CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
 pub const DRM_CAP_SYNCOBJ: u64 = 0x13;
+pub const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 
 pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 pub const DRM_MODE_FLAG_PHSYNC: u32 = 1;
@@ -1052,6 +1063,39 @@ pub struct DrmVirtgpu3dTransfer {
 pub struct DrmSyncobjArray {
     pub handles: u64,
     pub count_handles: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmSyncobjTimelineWait {
+    pub handles: u64,
+    pub points: u64,
+    pub timeout_nsec: i64,
+    pub count_handles: u32,
+    pub flags: u32,
+    pub first_signaled: u32,
+    pub pad: u32,
+    pub deadline_nsec: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmSyncobjTimelineArray {
+    pub handles: u64,
+    pub points: u64,
+    pub count_handles: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmSyncobjTransfer {
+    pub src_handle: u32,
+    pub dst_handle: u32,
+    pub src_point: u64,
+    pub dst_point: u64,
+    pub flags: u32,
     pub pad: u32,
 }
 

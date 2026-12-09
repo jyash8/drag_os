@@ -86,6 +86,11 @@ struct TmpInner {
     /// Owner, as `chown` sets them.
     uid: u32,
     gid: u32,
+    /// Access/modification times as `utimensat` sets them (sec, nsec).
+    atime_sec: i64,
+    atime_nsec: u32,
+    mtime_sec: i64,
+    mtime_nsec: u32,
 }
 
 impl TmpFsNode {
@@ -103,6 +108,10 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
                 uid,
                 gid,
             })),
@@ -123,6 +132,10 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
                 uid,
                 gid,
             })),
@@ -144,6 +157,10 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
                 uid,
                 gid,
             })),
@@ -164,6 +181,10 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
                 uid,
                 gid,
             })),
@@ -329,10 +350,9 @@ impl FileNode for TmpFsNode {
                 Ok(buf.len())
             }
             TmpNodeType::Device(DevKind::Random) | TmpNodeType::Device(DevKind::Urandom) => {
-                // Fill with deterministic pseudo-random bytes (not cryptographic)
-                for i in 0..buf.len() {
-                    buf[i] = ((offset + i) * 1103515245 + 12345) as u8;
-                }
+                // Kernel CSPRNG stream (offset ignored, like Linux urandom).
+                let _ = offset;
+                crate::arch::x86_64::random::fill_random(buf);
                 Ok(buf.len())
             }
             TmpNodeType::Device(DevKind::Tty) => Ok(0),
@@ -503,17 +523,64 @@ impl FileNode for TmpFsNode {
     }
 
     fn stat(&self) -> Stat {
-        let inner = self.inner.lock();
         let mut st = Stat::default();
-        st.st_mode = match &inner.node_type {
-            TmpNodeType::Dir => 0o40000 | (inner.mode & 0o7777),
-            TmpNodeType::File => 0o100000 | (inner.mode & 0o7777),
-            TmpNodeType::Symlink(_) => 0o120000 | (inner.mode & 0o7777),
-            TmpNodeType::Device(_) => 0o100000 | (inner.mode & 0o7777),
+        // Phase 1 (self.inner held): scalar fields + parent Weak clone.
+        // Subdirectory counting locks children while holding the parent —
+        // the only nested order used here (parent -> child).
+        let (is_dir, subdirs, parent_weak) = {
+            let inner = self.inner.lock();
+            st.st_mode = match &inner.node_type {
+                TmpNodeType::Dir => 0o40000 | (inner.mode & 0o7777),
+                TmpNodeType::File => 0o100000 | (inner.mode & 0o7777),
+                TmpNodeType::Symlink(_) => 0o120000 | (inner.mode & 0o7777),
+                TmpNodeType::Device(_) => 0o100000 | (inner.mode & 0o7777),
+            };
+            st.st_uid = inner.uid;
+            st.st_gid = inner.gid;
+            st.st_size = inner.size as i64;
+            st.st_blksize = TMPFS_PAGE as i64;
+            st.st_atime = inner.atime_sec.max(0) as u64;
+            st.st_atime_nsec = inner.atime_nsec as u64;
+            st.st_mtime = inner.mtime_sec.max(0) as u64;
+            st.st_mtime_nsec = inner.mtime_nsec as u64;
+            let is_dir = matches!(inner.node_type, TmpNodeType::Dir);
+            let subdirs = if is_dir {
+                inner
+                    .children
+                    .values()
+                    .filter(|c| matches!(c.inner.lock().node_type, TmpNodeType::Dir))
+                    .count() as u64
+            } else {
+                0
+            };
+            (is_dir, subdirs, inner.parent.clone())
         };
-        st.st_uid = inner.uid;
-        st.st_gid = inner.gid;
-        st.st_size = inner.size as i64;
+        // Identity: the DSO cache_id is a never-reused counter (see the
+        // field doc), which is exactly st_ino semantics for tmpfs. It was
+        // previously left 0, which also broke hardlink identity checks.
+        st.st_ino = self.cache_id;
+        st.st_nlink = if is_dir {
+            // Linux directory nlink = 2 + number of subdirectories.
+            2 + subdirs
+        } else {
+            // Non-directories: one per name in the parent pointing at this
+            // node (hardlinks share the Arc, hence the cache_id). Computed
+            // AFTER dropping self.inner so the parent lock is never taken
+            // while holding the child's (lock-order inversion vs. the
+            // parent -> child order above). A node with no parent
+            // (standalone memfd) has exactly one name.
+            match parent_weak.and_then(|w| w.upgrade()) {
+                Some(parent) => parent
+                    .inner
+                    .lock()
+                    .children
+                    .values()
+                    .filter(|c| c.cache_id == self.cache_id)
+                    .count()
+                    .max(1) as u64,
+                None => 1,
+            }
+        };
         st
     }
 
@@ -530,6 +597,19 @@ impl FileNode for TmpFsNode {
         }
         if gid != u32::MAX {
             inner.gid = gid;
+        }
+        Ok(())
+    }
+
+    fn set_times(&self, atime: Option<(i64, u32)>, mtime: Option<(i64, u32)>) -> Result<(), u64> {
+        let mut inner = self.inner.lock();
+        if let Some((sec, nsec)) = atime {
+            inner.atime_sec = sec;
+            inner.atime_nsec = nsec;
+        }
+        if let Some((sec, nsec)) = mtime {
+            inner.mtime_sec = sec;
+            inner.mtime_nsec = nsec;
         }
         Ok(())
     }

@@ -37,8 +37,8 @@ pub fn _dprint(args: fmt::Arguments) {
     if DEBUGCON_HOLDER.load(Ordering::Relaxed) == my_cpu
         && DEBUGCON_HELD.load(Ordering::Relaxed)
     {
-        let mut c = DebugCon;
-        let _ = c.write_fmt(args);
+        let c = DebugCon;
+        let _ = crate::fs::kmsg::CaptureWriter(c).write_fmt(args);
         return;
     }
     while DEBUGCON_HELD
@@ -48,8 +48,8 @@ pub fn _dprint(args: fmt::Arguments) {
         core::hint::spin_loop();
     }
     DEBUGCON_HOLDER.store(my_cpu, Ordering::Relaxed);
-    let mut c = DebugCon;
-    let _ = c.write_fmt(args);
+    let c = DebugCon;
+    let _ = crate::fs::kmsg::CaptureWriter(c).write_fmt(args);
     DEBUGCON_HOLDER.store(u8::MAX, Ordering::Relaxed);
     DEBUGCON_HELD.store(false, Ordering::Release);
 }

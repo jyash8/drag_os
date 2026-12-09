@@ -106,7 +106,8 @@ pub fn sys_init_module(image: u64, len: usize, _uargs: u64) -> u64 {
         None => return ESRCH,
     };
     {
-        let p = thread.process.lock();
+        let proc = thread.lock().process.clone();
+        let p = proc.lock();
         if p.euid != 0 && (p.caps & (1u32 << 16)) == 0 {
             return EPERM;
         }
@@ -138,7 +139,8 @@ pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
         return EBADF;
     }
     let (pid, open_file) = {
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone();
+        let p = proc_tmp.lock();
         if p.euid != 0 {
             return EPERM;
         }

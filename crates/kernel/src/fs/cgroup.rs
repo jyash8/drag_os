@@ -211,7 +211,7 @@ impl Cgroup {
             if !g.cgroup.is_descendant_of(self) {
                 continue;
             }
-            for v in g.vmas.vmas.iter() {
+            for v in g.mm.vmas.lock().vmas.iter() {
                 if matches!(
                     v.kind,
                     crate::memory::vma::VmaKind::Anonymous | crate::memory::vma::VmaKind::Heap

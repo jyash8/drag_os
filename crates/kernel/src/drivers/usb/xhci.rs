@@ -101,7 +101,7 @@ const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
 const TRB_EVALUATE_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
-const TRB_SET_DEQ: u32 = 15;
+const TRB_SET_DEQ: u32 = 16; // Set TR Dequeue Pointer (15 = Stop EP; xHCI spec Table 6-2)
 const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_CMD_COMPLETION: u32 = 33;
@@ -122,7 +122,19 @@ enum DevKind {
     Keyboard,
     Mouse,
     Tablet,
+    MassStorage,
     Unknown,
+}
+
+/// Parameters captured at enumeration for a mass-storage device, consumed
+/// by `drivers::usb::msc` registration after the XHCI lock is dropped.
+#[derive(Clone, Copy, Debug)]
+pub struct MscParams {
+    pub iface: u8,
+    pub in_dci: u32,
+    pub out_dci: u32,
+    pub capacity: u64, // sectors
+    pub sector_size: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -428,6 +440,14 @@ impl Ctx {
 
 struct UsbDevice {
     kind: DevKind,
+    vid: u16,
+    pid: u16,
+    speed: u32,
+    bulk_in_ring: Option<Ring>,
+    bulk_out_ring: Option<Ring>,
+    bulk_in_addr: u8,
+    bulk_out_addr: u8,
+    msc: Option<MscParams>,
     /// Root-hub port index (0-based) this device is attached to.
     port: usize,
     /// This device's own evdev minor (2+); decode_* push only here, never to
@@ -603,7 +623,12 @@ impl Xhci {
                 // queues stayed perfect. Recover like EP0, then re-arm so
                 // traffic resumes; the dprintln names future offenders.
                 crate::dprintln!("[XHCI] int_xfer cc={} slot={} ep={}", cc, slot, ep_id);
-                if self.devices.get(slot).is_some() {
+                // Only interrupt-IN endpoints are owned by drain_events:
+                // bulk completions belong to synchronous bulk_xfer callers.
+                let has_int = self.devices.get(slot).and_then(|d| d.as_ref())
+                    .map(|d| d.int_ring.is_some())
+                    .unwrap_or(false);
+                if has_int {
                     let deq = self.devices.get(slot).and_then(|d| d.as_ref())
                         .and_then(|d| d.int_ring.as_ref())
                         .map(|r| r.deq_with_cycle())
@@ -615,6 +640,14 @@ impl Xhci {
             }
             if ep_id == 1 {
                 continue; // ep0 (control) completions are polled synchronously
+            }
+            // Bulk completions are consumed synchronously by bulk_xfer;
+            // never mistake them for HID reports.
+            let is_bulk = self.devices.get(slot).and_then(|d| d.as_ref())
+                .map(|d| Some(ep_id as u32) == d.bulk_in_dci() || Some(ep_id as u32) == d.bulk_out_dci())
+                .unwrap_or(false);
+            if is_bulk {
+                continue;
             }
             XHCI_OK_TICK.store(crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
             // Deliver report, then refill the ring.
@@ -776,6 +809,150 @@ impl Xhci {
         crate::dprintln!("[XHCI] ctrl_xfer timeout req={:#x}", b_request);
         false
     }
+
+    /// Synchronous bulk transfer on endpoint `dci` of `slot`, `ctrl_xfer`-style:
+    /// DmaBuf bounce, one NORMAL TRB with IOC, spin-poll the event ring.
+    /// Caller must hold the XHCI lock (method receiver) — never call from
+    /// IRQ context. Returns bytes actually transferred.
+    pub(crate) fn bulk_xfer(
+        &mut self,
+        slot: u8,
+        dci: u32,
+        dir_in: bool,
+        buf: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let stage = DmaBuf::new(buf.len().max(64)).ok_or("bulk dma alloc")?;
+        if !dir_in {
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), stage.as_mut_ptr(), buf.len())
+            };
+        }
+        let trb = {
+            let dev = self
+                .devices
+                .get_mut(slot as usize)
+                .and_then(|d| d.as_mut())
+                .ok_or("bulk no slot")?;
+            let ring = if dir_in {
+                dev.bulk_in_ring.as_mut()
+            } else {
+                dev.bulk_out_ring.as_mut()
+            }
+            .ok_or("bulk no ep")?;
+            ring.push_trb(stage.phys().0, buf.len() as u32, (TRB_NORMAL << 10) | F_IOC)
+        };
+        self.doorbell(slot as u32, dci);
+        for _ in 0..50_000_000usize {
+            if let Some((p, s, c)) = self.next_event() {
+                if (c >> 10) & 0x3F != TRB_TRANSFER_EVENT {
+                    continue;
+                }
+                if p != trb {
+                    // Not ours: don't lose a HID report consumed here
+                    // (drain_events owns these normally).
+                    let eslot = (c >> 24) as usize;
+                    let ep_id = (c >> 16) & 0x1F;
+                    let is_int = self
+                        .devices
+                        .get(eslot)
+                        .and_then(|d| d.as_ref())
+                        .map(|d| d.int_ring.is_some())
+                        .unwrap_or(false);
+                    if ep_id != 1 && is_int {
+                        if let Some(Some(dev)) = self.devices.get_mut(eslot) {
+                            dev.deliver_report();
+                        }
+                        self.refill_int_ring(eslot as u8);
+                    }
+                    continue;
+                }
+                let cc = (s >> 24) as u8;
+                if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+                    crate::dprintln!("[XHCI] bulk_xfer cc={} slot={} ep={}", cc, slot, dci);
+                    let deq = self
+                        .devices
+                        .get(slot as usize)
+                        .and_then(|d| d.as_ref())
+                        .and_then(|d| {
+                            if dir_in {
+                                d.bulk_in_ring.as_ref()
+                            } else {
+                                d.bulk_out_ring.as_ref()
+                            }
+                        })
+                        .map(|r| r.deq_with_cycle())
+                        .unwrap_or(0);
+                    self.recover_ep(slot, dci, deq);
+                    return Err("bulk cc");
+                }
+                let residual = (s & 0x00FF_FFFF) as usize;
+                let done = buf.len().saturating_sub(residual.min(buf.len()));
+                if dir_in {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            stage.as_mut_ptr(),
+                            buf.as_mut_ptr(),
+                            buf.len(),
+                        )
+                    };
+                }
+                return Ok(done);
+            }
+        }
+        crate::dprintln!("[XHCI] bulk_xfer timeout slot={} ep={}", slot, dci);
+        Err("bulk timeout")
+    }
+}
+
+/// Lock-taking bulk transfer for `drivers::usb::msc` (runtime path; the
+/// enumeration probe uses `&mut Xhci` directly). Caller must not hold XHCI.
+pub fn bulk_xfer_sync(slot: u8, dci: u32, dir_in: bool, buf: &mut [u8]) -> Result<usize, &'static str> {
+    let mut g = XHCI.lock();
+    g.as_mut().ok_or("no xhci")?.bulk_xfer(slot, dci, dir_in, buf)
+}
+
+/// Reset (STOP + SET_DEQ) an endpoint: used by MSC CSW-error recovery.
+pub fn reset_ep_sync(slot: u8, dci: u32) {
+    let mut g = XHCI.lock();
+    let Some(hc) = g.as_mut() else { return };
+    let deq = hc
+        .devices
+        .get(slot as usize)
+        .and_then(|d| d.as_ref())
+        .and_then(|d| {
+            if dci == 1 {
+                Some(d.ep0.deq_with_cycle())
+            } else if Some(dci) == d.bulk_in_dci() {
+                d.bulk_in_ring.as_ref().map(|r| r.deq_with_cycle())
+            } else {
+                d.bulk_out_ring.as_ref().map(|r| r.deq_with_cycle())
+            }
+        })
+        .unwrap_or(0);
+    hc.recover_ep(slot, dci, deq);
+}
+
+/// Copy out (slot, params) for every enumerated mass-storage device and
+/// clear their pending slots. Called with no locks held by
+/// `msc::register_pending_from_xhci`; the XHCI lock is taken internally
+/// and dropped before returning, so the MSC registry lock is never taken
+/// under XHCI (lock order MSC_BLOCKS -> XHCI at runtime).
+pub fn take_msc_params() -> alloc::vec::Vec<(u8, MscParams)> {
+    let mut g = XHCI.lock();
+    let mut out = alloc::vec::Vec::new();
+    if let Some(hc) = g.as_mut() {
+        for (i, d) in hc.devices.iter_mut().enumerate() {
+            if let Some(dev) = d.as_mut() {
+                if let Some(p) = dev.msc.take() {
+                    out.push((i as u8, p));
+                }
+            }
+        }
+    }
+    out
 }
 
 // ── Init & enumeration ───────────────────────────────────────────────────────
@@ -1025,6 +1202,9 @@ fn init_controller(addr: PciAddress) -> bool {
             crate::dprintln!("[XHCI] no devices attached");
         }
         *XHCI.lock() = Some(hc);
+        // Register any mass-storage devices found during enumeration
+        // (XHCI guard above is a dropped statement temporary here).
+        crate::drivers::usb::msc::register_pending_from_xhci();
         true
     }
 }
@@ -1122,6 +1302,14 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
 
     let dev = UsbDevice {
         kind: DevKind::Unknown,
+        vid: 0,
+        pid: 0,
+        speed,
+        bulk_in_ring: None,
+        bulk_out_ring: None,
+        bulk_in_addr: 0,
+        bulk_out_addr: 0,
+        msc: None,
         port,
         evdev_minor: usize::MAX,
         ep0: ep0_ring,
@@ -1167,6 +1355,10 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
     // Full device descriptor (for logging/class info).
     let mut dd18 = [0u8; 18];
     let _ = hc.ctrl_xfer(slot, 0x80, 0x06, 0x0100, 0, 18, &mut dd18);
+    if let Some(dev) = hc.devices[slot as usize].as_mut() {
+        dev.vid = u16::from_le_bytes([dd18[8], dd18[9]]);
+        dev.pid = u16::from_le_bytes([dd18[10], dd18[11]]);
+    }
 
     // Config descriptor header → total length.
     let mut cfg_hdr = [0u8; 9];
@@ -1185,6 +1377,10 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
     let mut iface_proto: u8 = 0;
     let mut iface_sub: u8 = 0;
     let mut hid_iface = false;
+    let mut msc_iface = false;
+    let mut msc_iface_num: u8 = 0;
+    let mut bulk_in: Option<(u8, u16)> = None;
+    let mut bulk_out: Option<(u8, u16)> = None;
     let mut ep_addr: u8 = 0;
     let mut ep_interval: u8 = 8;
     let mut hid_report_desc_len: usize = 0;
@@ -1199,6 +1395,11 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
             0x04 => {
                 // Interface descriptor
                 hid_iface = cfg[i + 5] == 0x03; // bInterfaceClass == HID
+                // Mass storage, SCSI transparent (proto 0x50) or unspecified (0x00).
+                msc_iface = cfg[i + 5] == 0x08 && (cfg[i + 7] == 0x50 || cfg[i + 7] == 0x00);
+                if msc_iface {
+                    msc_iface_num = cfg[i + 2];
+                }
                 iface_num = cfg[i + 2];
                 iface_proto = cfg[i + 7]; // 1=boot keyboard, 2=boot mouse
                 iface_sub = cfg[i + 6];   // 1=boot keyboard, 2=boot mouse
@@ -1217,10 +1418,23 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
                     ep_addr = addr_;
                     ep_interval = cfg[i + 6];
                 }
+                if msc_iface && attr & 0x03 == 0x02 {
+                    // bulk endpoint on the MSC interface
+                    let mps = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
+                    if addr_ & 0x80 != 0 {
+                        bulk_in = Some((addr_, mps));
+                    } else {
+                        bulk_out = Some((addr_, mps));
+                    }
+                }
             }
             _ => {}
         }
         i += dlen;
+    }
+    // Mass-storage devices have no HID endpoint: attach via bulk pipes.
+    if let (Some((in_addr, in_mps)), Some((out_addr, out_mps))) = (bulk_in, bulk_out) {
+        return attach_msc(hc, slot, port, speed, msc_iface_num, in_addr, in_mps, out_addr, out_mps);
     }
     if ep_addr == 0 {
         crate::dprintln!("[XHCI] slot {}: no HID interrupt-IN endpoint", slot);
@@ -1240,7 +1454,7 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
         DevKind::Keyboard => 8,
         DevKind::Mouse => 4,
         DevKind::Tablet => 8,
-        DevKind::Unknown => 8,
+        DevKind::MassStorage | DevKind::Unknown => 8,
     };
 
     // SET_CONFIGURATION(1).
@@ -1376,6 +1590,86 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
     true
 }
 
+/// Mass-storage attach: SET_CONFIGURATION, bulk rings, CONFIG_ENDPOINT for
+/// both bulk pipes, then the SCSI probe (INQUIRY/TUR/READ CAPACITY) in
+/// drivers::usb::msc. Mirrors the HID CONFIG_EP construction above.
+fn attach_msc(
+    hc: &mut Xhci,
+    slot: u8,
+    port: usize,
+    speed: u32,
+    iface: u8,
+    in_addr: u8,
+    in_mps: u16,
+    out_addr: u8,
+    out_mps: u16,
+) -> bool {
+    if !hc.ctrl_xfer(slot, 0x00, 0x09, 1, 0, 0, &mut []) {
+        crate::dprintln!("[XHCI] slot {}: MSC SET_CONFIGURATION failed", slot);
+        return false;
+    }
+    let in_ring = match Ring::new() {
+        Some(r) => r,
+        None => return false,
+    };
+    let out_ring = match Ring::new() {
+        Some(r) => r,
+        None => return false,
+    };
+    let in_dci = 2 * (in_addr & 0x0F) as usize + 1;
+    let out_dci = 2 * (out_addr & 0x0F) as usize;
+    hc.clear_input_ctx();
+    {
+        let ctx = hc.input_ctx();
+        let deq_in = in_ring.deq_with_cycle();
+        let deq_out = out_ring.deq_with_cycle();
+        let entries = (in_dci.max(out_dci) + 1) as u32;
+        unsafe {
+            ctx.wr32(ctx.off(0) + 4, 1 | (1 << in_dci) | (1 << out_dci));
+            ctx.wr32(ctx.off(1) + 8, (speed << 20) | (entries << 27));
+            write_ep_ctx(&ctx, in_dci + 1, in_mps as u32, 6 /* bulk IN */, 0, 8, deq_in);
+            write_ep_ctx(&ctx, out_dci + 1, out_mps as u32, 2 /* bulk OUT */, 0, 8, deq_out);
+        }
+    }
+    let ip = hc.input_ctx.phys().0;
+    match hc.submit_cmd(ip, 0, (TRB_CONFIG_EP << 10) | (slot as u32) << 24) {
+        Some((_, CC_SUCCESS)) => {}
+        Some((_, cc)) => {
+            crate::dprintln!("[XHCI] slot {}: MSC config_ep cc={}", slot, cc);
+            return false;
+        }
+        None => return false,
+    }
+    let params = match super::msc::probe(hc, slot, in_dci as u32, out_dci as u32) {
+        Some(p) => p,
+        None => return false,
+    };
+    let (vid, pid) = {
+        let d = hc.devices[slot as usize].as_ref().unwrap();
+        (d.vid, d.pid)
+    };
+    if let Some(dev) = hc.devices[slot as usize].as_mut() {
+        dev.kind = DevKind::MassStorage;
+        dev.iface_num = iface;
+        dev.bulk_in_ring = Some(in_ring);
+        dev.bulk_out_ring = Some(out_ring);
+        dev.bulk_in_addr = in_addr;
+        dev.bulk_out_addr = out_addr;
+        dev.msc = Some(params);
+    }
+    crate::dprintln!(
+        "[USB-MSC] slot {} port {} vid={:04x} pid={:04x} bulk-in {:#x} bulk-out {:#x} cap={} sectors",
+        slot,
+        port + 1,
+        vid,
+        pid,
+        in_addr,
+        out_addr,
+        params.capacity
+    );
+    true
+}
+
 // ponytail: process-context tail of attach (boot init + service_hotplug):
 // allocates this device's own evdev node, registers sysfs, stores the minor.
 // Never called from the timer tick — input_alloc_node broadcasts (heap +
@@ -1406,6 +1700,12 @@ fn finish_attach(hc: &mut Xhci, port: usize) {
             crate::fs::sysfs::EVDEV_CAPS_MOUSE,
             crate::drivers::keyboard::tablet_caps("dragos-usbtablet", 32767, 32767),
         ),
+        DevKind::MassStorage => {
+            // Registration deferred to drivers::usb::msc (never take the
+            // MSC registry lock under XHCI; see msc::register_pending).
+            crate::dprintln!("[USB-MSC] port {}: mass-storage attached (registration deferred)", port + 1);
+            return;
+        }
         DevKind::Unknown => return,
     };
     let minor = crate::drivers::keyboard::input_alloc_node(caps);
@@ -1485,6 +1785,22 @@ fn sign_extend(val: u32, bit_size: u8) -> i32 {
 
 impl UsbDevice {
     /// Copy the delivered report out of DMA and push evdev events (+stdin).
+    fn bulk_in_dci(&self) -> Option<u32> {
+        if self.bulk_in_addr == 0 {
+            None
+        } else {
+            Some(2 * (self.bulk_in_addr & 0x0F) as u32 + 1)
+        }
+    }
+
+    fn bulk_out_dci(&self) -> Option<u32> {
+        if self.bulk_out_addr == 0 {
+            None
+        } else {
+            Some(2 * (self.bulk_out_addr & 0x0F) as u32)
+        }
+    }
+
     fn deliver_report(&mut self) {
         let buf = match self.report_buf.as_ref() {
             Some(b) => b,
@@ -1504,7 +1820,7 @@ impl UsbDevice {
             DevKind::Keyboard => decode_keyboard(self, &report[..n]),
             DevKind::Mouse => decode_mouse(self, &report[..n]),
             DevKind::Tablet => decode_tablet(self, &report[..n]),
-            DevKind::Unknown => {}
+            DevKind::MassStorage | DevKind::Unknown => {}
         }
     }
 }
@@ -2169,5 +2485,7 @@ pub fn service_hotplug() {
             _ => {}
         }
     }
+    drop(guard);
+    crate::drivers::usb::msc::register_pending_from_xhci();
 }
 

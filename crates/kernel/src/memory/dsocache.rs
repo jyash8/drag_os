@@ -4,14 +4,20 @@
 //! frame carry `PageTableFlags::FILE_CACHE`; the frame is refcounted here
 //! rather than freed by the COW accounting in `space.rs`.
 //!
-//! ponytail: no eviction. Frames are held for the kernel's lifetime and
-//! recycled only when refs drops to 0 on last unmap. Add an LRU/aging policy
-//! if/when kernel memory pressure is a real problem.
+//! Reclaim policy: `release` at refs==0 KEEPS the entry as a reclaimable
+//! cache resident (bounded by MAX_CACHED_ENTRIES, enforced in `retain`);
+//! `evict_lru` frees coldest refs==0 entries, writing dirty pages back
+//! first. Previously release removed the entry and freed the frame
+//! immediately, which made evict_lru a no-op (no refs==0 entries could
+//! ever exist) and left the file-demand OOM path with nothing to reclaim
+//! — it ended in a panic. Keeping residents also removes the window where
+//! unmap freed a frame whose PTE the caller had not cleared yet.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use crate::arch::sync::spinlock::SpinLock;
 use shared::memory::address::{PhysAddr, PAGE_SIZE};
+use shared::memory::allocator::FrameAllocator;
 use shared::boot::boot_info::HHDM_BASE;
 
 pub struct CachedPage {
@@ -19,6 +25,12 @@ pub struct CachedPage {
     pub refs: u32,
     pub access_count: u64,     // incremented on every lookup/retain; used for LRU eviction
     pub dirty: bool,
+    /// True once this page has been installed for a MAP_SHARED mapping.
+    /// Writeback to the backing file is gated on it (Linux writes back
+    /// only shared dirty pages): a MAP_PRIVATE page must never flush,
+    /// even if an mprotect window made its PTE writable and a store set
+    /// DIRTY on the shared frame (the libgkcodecs poisoning).
+    pub shared: bool,
     pub node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>,
 }
 
@@ -31,6 +43,16 @@ pub static FRAME_TO_KEY: SpinLock<BTreeMap<u64, (u64, u64)>> = SpinLock::new(BTr
 
 /// Temporary observability counter for the DSO cache; removed in Task 10.
 pub static DSO_HITS: SpinLock<u64> = SpinLock::new(0);
+
+/// Record that `(inode, page_offset)` is mapped by at least one
+/// MAP_SHARED VMA: its dirty contents may be written back. Sticky —
+/// once shared, a page stays shared-backed for writeback purposes
+/// (a later private mapping does not make shared writes unshare).
+pub fn mark_shared(inode: u64, page_offset: u64) {
+    if let Some(e) = DSO_CACHE.lock().get_mut(&(inode, page_offset)) {
+        e.shared = true;
+    }
+}
 
 /// Returns the cached frame for `(inode, page_offset)` and takes a reference
 /// to it, or None on miss.
@@ -60,20 +82,46 @@ pub fn lookup_and_retain(inode: u64, page_offset: u64) -> Option<PhysAddr> {
     }
 }
 
+/// Bound on cache residency (entries, mapped + reclaimable). 8192 pages
+/// = 32 MiB of frames worst-case held between evictions.
+pub const MAX_CACHED_ENTRIES: usize = 8192;
+
 /// Inserts a freshly-read frame, or bumps refs if already present.
+/// Inserting past the residency bound evicts cold refs==0 entries
+/// (their frames are freed) so pressure is relieved incrementally
+/// instead of only in the OOM path.
 pub fn retain(inode: u64, page_offset: u64, frame: PhysAddr, node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>) -> PhysAddr {
-    let mut cache = DSO_CACHE.lock();
-    if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
-        entry.refs += 1;
-        entry.access_count = entry.access_count.saturating_add(1);
-        entry.frame
-    } else {
-        cache.insert(
-            (inode, page_offset),
-            CachedPage { frame, refs: 1, access_count: 1, dirty: false, node },
-        );
-        FRAME_TO_KEY.lock().insert(frame.0 >> 12, (inode, page_offset));
-        frame
+    let (result, inserted) = {
+        let mut cache = DSO_CACHE.lock();
+        if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
+            entry.refs += 1;
+            entry.access_count = entry.access_count.saturating_add(1);
+            (entry.frame, false)
+        } else {
+            cache.insert(
+                (inode, page_offset),
+                CachedPage { frame, refs: 1, access_count: 1, dirty: false, shared: false, node },
+            );
+            FRAME_TO_KEY.lock().insert(frame.0 >> 12, (inode, page_offset));
+            (frame, true)
+        }
+    };
+    if inserted && DSO_CACHE.lock().len() > MAX_CACHED_ENTRIES {
+        evict_and_free(256);
+    }
+    result
+}
+
+/// Evict up to `n` cold entries and return their frames to the frame
+/// allocator. Lock order: DSO_CACHE is dropped (inside evict_lru)
+/// before FRAME_ALLOCATOR is taken here.
+pub fn evict_and_free(n: usize) {
+    let frames = evict_lru(n);
+    if !frames.is_empty() {
+        let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
+        for fr in &frames {
+            alloc.dealloc_pages(*fr, 1);
+        }
     }
 }
 
@@ -89,18 +137,21 @@ pub fn retain_from_frame(frame: u64) {
     }
 }
 
-/// Drops one reference. Returns `Some(frame)` (and the caller must dealloc it)
-/// when refs reaches 0 and the entry is being removed. Dirty pages are assumed
-/// already written back by the caller before calling this.
+/// Drops one reference. At refs==0 the entry is KEPT as a reclaimable
+/// resident (see module doc): no frame is returned for the caller to
+/// free — eviction (retain-time bound enforcement and the demand-fault
+/// OOM path) frees frames. The return type is kept for caller
+/// compatibility; it is now always None. Dirty pages are assumed already
+/// written back by the caller before calling this (eviction writeback
+/// is a backstop, not the primary path). access_count is bumped so a
+/// just-unmapped entry is evicted last, not first (its PTE may not have
+/// been cleared by the caller yet).
 pub fn release(inode: u64, page_offset: u64) -> Option<PhysAddr> {
     let mut cache = DSO_CACHE.lock();
     if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
         entry.refs = entry.refs.saturating_sub(1);
         if entry.refs == 0 {
-            let frame = entry.frame;
-            cache.remove(&(inode, page_offset));
-            FRAME_TO_KEY.lock().remove(&(frame.0 >> 12));
-            return Some(frame);
+            entry.access_count = entry.access_count.saturating_add(1);
         }
     }
     None
@@ -115,7 +166,9 @@ pub fn writeback_range(inode: u64, start_off: u64, end_off: u64) {
         let cache = DSO_CACHE.lock();
         cache
             .iter()
-            .filter(|((ino, off), _)| *ino == inode && *off >= start_off && *off < end_off)
+            // msync writeback is for MAP_SHARED pages only (Linux msync
+            // on a private mapping flushes nothing).
+            .filter(|((ino, off), e)| *ino == inode && *off >= start_off && *off < end_off && e.shared)
             .map(|((_, off), e)| (*off, e.frame, e.node.clone()))
             .collect()
     };
@@ -146,26 +199,44 @@ pub fn evict_lru(n: usize) -> Vec<PhysAddr> {
     if n == 0 {
         return Vec::new();
     }
+    // Phase 1: pick coldest refs==0 victims; collect dirty ones for
+    // writeback (lock dropped during I/O, like writeback_range).
+    let (victims, dirty): (Vec<(u64, u64)>, Vec<(u64, u64, PhysAddr, Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>)>) = {
+        let cache = DSO_CACHE.lock();
+        let mut candidates: Vec<((u64, u64), u64)> = cache
+            .iter()
+            .filter(|(_, e)| e.refs == 0)
+            .map(|(k, e)| ((k.0, k.1), e.access_count))
+            .collect();
+        candidates.sort_by_key(|(_, ac)| *ac);
+        let victims: Vec<(u64, u64)> = candidates.into_iter().take(n).map(|(k, _)| k).collect();
+        let mut dirty: Vec<(u64, u64, PhysAddr, Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>)> = Vec::new();
+        for &(ino, off) in &victims {
+            if let Some(e) = cache.get(&(ino, off)) {
+                if e.dirty && e.shared {
+                    dirty.push((ino, off, e.frame, e.node.clone()));
+                }
+            }
+        }
+        (victims, dirty)
+    };
+    // Phase 2: write dirty victims back (backstop — the unmap path
+    // normally already wrote them and cleared the flag).
+    for (ino, off, frame, node) in &dirty {
+        if let Some(node) = node {
+            let buf = unsafe {
+                core::slice::from_raw_parts((frame.0 + HHDM_BASE.0) as *const u8, PAGE_SIZE as usize)
+            };
+            let _ = node.write_at(*off as usize, buf);
+            let _ = ino;
+        }
+    }
+    // Phase 3: remove victims still at refs==0 (a victim re-retained in
+    // the meantime — refs back above 0 — is left alone).
     let mut cache = DSO_CACHE.lock();
-    // Collect (key, access_count) for all entries with refs == 0.
-    let candidates: Vec<((u64, u64), u64)> = cache
-        .iter()
-        .filter(|(_, e)| e.refs == 0)
-        .map(|(k, e)| ((k.0, k.1), e.access_count))
-        .collect();
-    // Sort ascending by access_count (LRU first), take `n`.
-    let mut candidates: Vec<_> = candidates;
-    candidates.sort_by_key(|(_, ac)| *ac);
-    let to_evict: Vec<(u64, u64)> = candidates
-        .into_iter()
-        .take(n)
-        .map(|(k, _)| k)
-        .collect();
     let mut evicted: Vec<PhysAddr> = Vec::new();
-    for (inode, page_offset) in to_evict {
+    for (inode, page_offset) in victims {
         if let Some(entry) = cache.get(&(inode, page_offset)) {
-            // Re-check refs == 0 under the lock (it hasn't changed since we hold
-            // the lock the whole time).
             if entry.refs == 0 {
                 let frame = entry.frame;
                 cache.remove(&(inode, page_offset));

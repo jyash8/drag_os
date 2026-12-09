@@ -949,7 +949,7 @@ cat << 'EOF' > "$STAGING"/etc/draginit/35-firefox.toml
 [daemon]
 name = "firefox"
 path = "/bin/sh"
-args = ["-c", "exec /usr/bin/firefox https://www.google.com >/dev/ttyS0 2>&1"]
+args = ["-c", "exec /usr/bin/firefox --no-sandbox https://www.google.com >/dev/ttyS0 2>&1"]
 uid = 1000
 gid = 1000
 need = ["mywima"]
@@ -1446,6 +1446,18 @@ if [ -f "$ROOT/initrd/getcpu_probe.c" ] && command -v gcc >/dev/null 2>&1; then
   fi
 fi
 
+# usb_storage_probe: USB mass-storage /dev/sda read+write probe.
+if [ -f "$ROOT/initrd/usb_storage_probe.c" ] && command -v gcc >/dev/null 2>&1; then
+  if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/usb_storage_probe" "$ROOT/initrd/usb_storage_probe.c" 2>/dev/null; then
+    chmod +x "$ROOT/initrd/usb_storage_probe"
+    cp -p "$ROOT/initrd/usb_storage_probe" "$STAGING/usr/bin/usb_storage_probe" 2>/dev/null || true
+    cp -p "$ROOT/initrd/usb_storage_probe" "$STAGING/usb_storage_probe" 2>/dev/null || true
+    echo "[build-fs] usb_storage_probe built from source"
+  else
+    echo "[build-fs] WARNING: could not build usb_storage_probe" >&2
+  fi
+fi
+
 # nginx 1.26.3 (built on the host with --without-http_rewrite_module
 # --without-pcre --without-http_gzip_module; see handoff.md §1.6).
 #
@@ -1509,7 +1521,7 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe niri_probe; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -1527,6 +1539,26 @@ done
 if [ -f "$ROOT/initrd/shebang_probe.sh" ]; then
   cp -p "$ROOT/initrd/shebang_probe.sh" "$STAGING/usr/bin/shebang_probe.sh" && chmod +x "$STAGING/usr/bin/shebang_probe.sh"
   echo "[build-fs] shebang_probe.sh staged"
+fi
+
+# ALSA core probe: dynamic link (no static libasound on the host),
+# library closure staged like atomicprobe below.
+if [ -f "$ROOT/initrd/alsa_core_probe.c" ]; then
+  gcc -O2 -o "/tmp/opencode/alsa_core_probe" "$ROOT/initrd/alsa_core_probe.c" -lasound -lm 2>/dev/null \
+    && chmod +x "/tmp/opencode/alsa_core_probe" \
+    && cp -p "/tmp/opencode/alsa_core_probe" "$STAGING/usr/bin/alsa_core_probe" \
+    && stage_bin_with_libs "/tmp/opencode/alsa_core_probe" \
+    && cp -p "/tmp/opencode/alsa_core_probe" "$ROOT/initrd/alsa_core_probe" \
+    && echo "[build-fs] alsa_core_probe built from source"
+fi
+
+# sync_file probe: raw DRM ioctls only, no extra libraries.
+if [ -f "$ROOT/initrd/syncfile_probe.c" ]; then
+  gcc -O2 -o "/tmp/opencode/syncfile_probe" "$ROOT/initrd/syncfile_probe.c" 2>/dev/null \
+    && chmod +x "/tmp/opencode/syncfile_probe" \
+    && cp -p "/tmp/opencode/syncfile_probe" "$STAGING/usr/bin/syncfile_probe" \
+    && cp -p "/tmp/opencode/syncfile_probe" "$ROOT/initrd/syncfile_probe" \
+    && echo "[build-fs] syncfile_probe built from source"
 fi
 
 # Atomic modeset + page flip + event guest probe.
@@ -1799,7 +1831,7 @@ if [ -f /tmp/inputtest ]; then
   chmod +x "$STAGING"/bin/inputtest 2>/dev/null || true
 fi
 # Standard tests and demo utilities into /usr/bin
-for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test tmux mounttest mntns_test bwrap_test ptrace_test; do
+for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe tmux mounttest mntns_test bwrap_test ptrace_test; do
     if [ -f "/home/jyash8/Projects/drag_os/initrd/$b" ]; then
         cp -p "/home/jyash8/Projects/drag_os/initrd/$b" "$STAGING/usr/bin/$b"
         # Root compatibility alias
@@ -2170,10 +2202,10 @@ _manifest_sig_new() {
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
-           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
+           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe niri_probe shebang_probe.sh nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe alsa_core_probe shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(_manifest_sig     "$_r")
@@ -2515,10 +2547,7 @@ if [ -d "$FIREFOX_SRC/usr/lib/firefox" ]; then
     mkdir -p "$STAGING"/usr/lib/firefox
     cp -rp "$FIREFOX_SRC"/usr/lib/firefox/* "$STAGING"/usr/lib/firefox/
     mkdir -p "$STAGING"/usr/bin
-    cat > "$STAGING"/usr/bin/firefox << 'FFEOF'
-#!/bin/sh
-exec /usr/lib/firefox/firefox --no-sandbox "$@"
-FFEOF
+    ln -sf ../lib/firefox/firefox-bin "$STAGING"/usr/bin/firefox
     chmod +x "$STAGING"/usr/bin/firefox
     echo "[build-fs] Firefox browser staged"
 
@@ -2759,7 +2788,7 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
-           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test vkprobe drmprobe \
+           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest flip_test vulkansmoke ptrace_test; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
@@ -3102,10 +3131,7 @@ if [ -d "$FIREFOX_SRC/usr/lib/firefox" ]; then
     mkdir -p "$STAGING"/usr/lib/firefox
     cp -rp "$FIREFOX_SRC"/usr/lib/firefox/* "$STAGING"/usr/lib/firefox/
     mkdir -p "$STAGING"/usr/bin
-    cat > "$STAGING"/usr/bin/firefox << 'FFEOF'
-#!/bin/sh
-exec /usr/lib/firefox/firefox --no-sandbox "$@"
-FFEOF
+    ln -sf ../lib/firefox/firefox-bin "$STAGING"/usr/bin/firefox
     chmod +x "$STAGING"/usr/bin/firefox
     echo "[build-fs] Firefox browser staged"
 
@@ -3195,6 +3221,33 @@ fi
 # The check is a warning, not an error: a host legitimately may lack a
 # terminal. But it prints the exact missing paths and the units that want them,
 # at build time, where someone is actually looking.
+# ── Generic symlink reconciliation ──────────────────────────────────────
+# debugfs `write` materializes symlink targets as regular files, and the
+# find-based syncs above use `-type f`, so staging symlinks outside the
+# BATCH bin list never became links in the image (they survived only as
+# leftovers from the original mkfs-style population). Recreate every
+# staging symlink as a real symlink in one batch, after all staging
+# mutations (including both Firefox blocks above) are complete.
+if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
+  SYMLINK_BATCH="/tmp/dragos-symlink-sync-$$.cmd"
+  : > "$SYMLINK_BATCH"
+  find "$STAGING" -type l -print0 | while IFS= read -r -d '' f; do
+    rel="${f#$STAGING/}"
+    tgt=$(readlink "$f")
+    case "$rel $tgt" in
+      *[[:space:]]*) echo "[build-fs] WARN: skipping symlink with whitespace: /$rel -> $tgt" >&2; continue ;;
+    esac
+    dtype=$(debugfs -R "stat /$rel" "$ROOT/disk.img" 2>/dev/null | sed -n 's/.*Type: \([a-z]*\).*/\1/p')
+    [ "$dtype" = "directory" ] && continue
+    dir=$(dirname "$rel")
+    while [ "$dir" != "." ]; do printf 'mkdir /%s\n' "$dir" >> "$SYMLINK_BATCH"; dir=$(dirname "$dir"); done
+    printf 'rm /%s\nsymlink /%s %s\n' "$rel" "$rel" "$tgt" >> "$SYMLINK_BATCH"
+  done
+  debugfs -w -f "$SYMLINK_BATCH" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  rm -f "$SYMLINK_BATCH"
+  e2fsck -fy "$ROOT/disk.img" >/dev/null 2>&1 || true
+fi
+
 MISSING=""
 for unit in "$STAGING"/etc/draginit/*.toml; do
   [ -f "$unit" ] || continue

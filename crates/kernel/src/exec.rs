@@ -457,7 +457,7 @@ fn exec_try(path: &str, argv: &[&str], uid: u32, gid: u32) -> bool {
     }) {
         Ok((image, _file, _interp)) => {
             if let Some(t) = crate::tasks::current_thread() {
-                t.process.lock().heap_brk =
+                crate::tasks::thread_process(&t).lock().heap_brk =
                     shared::memory::address::VirtAddr(image.main_bin_end);
             }
             tprintln!("Dropping to Ring 3 at {:#X}...", image.entry_point);

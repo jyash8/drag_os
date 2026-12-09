@@ -196,13 +196,16 @@ impl Decision {
 /// which is the innermost lock in the ordering (AGENTS.md §1).
 pub fn current_creds() -> Option<Creds> {
     let thread = crate::tasks::current_thread()?;
-    let process = thread.process.lock();
-    // Map the effective uid/gid through the user namespace for permission
-    // checks. A process that wrote uid_map (mapping outside 1000 → inside 0)
-    // should be seen as uid 0 inside its namespace, not uid 1000.
+    let proc_arc = thread.lock().process.clone();
+    let process = proc_arc.lock();
+    // Map the file-system uid/gid through the user namespace for permission
+    // checks (Linux access checks run as fsuid/fsgid; they equal
+    // euid/egid unless setfsuid/setfsgid diverged them). A process that
+    // wrote uid_map (mapping outside 1000 → inside 0) should be seen as
+    // uid 0 inside its namespace, not uid 1000.
     let userns = &process.namespaces.userns;
-    let mapped_uid = userns.map_uid(process.euid);
-    let mapped_gid = userns.map_gid(process.egid);
+    let mapped_uid = userns.map_uid(process.fsuid);
+    let mapped_gid = userns.map_gid(process.fsgid);
     Some(Creds {
         uid: mapped_uid,
         gid: mapped_gid,

@@ -208,7 +208,7 @@ pub fn has_listener(path: &str) -> Option<Arc<SpinLock<SockInner>>> {
 
 fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
     match &open_file.lock().vnode {
         VNode::UnixSocket(s) => Some(s.clone()),
@@ -218,7 +218,7 @@ fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
 
 fn get_sock_and_file(fd: i32) -> Option<(Arc<SpinLock<SockInner>>, Arc<SpinLock<OpenFile>>)> {
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
     let sock = match &open_file.lock().vnode {
         VNode::UnixSocket(s) => s.clone(),
@@ -307,11 +307,25 @@ impl Drop for UdpInner {
 
 fn get_udp(fd: i32) -> Option<Arc<SpinLock<UdpInner>>> {
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
     match &open_file.lock().vnode {
         VNode::UdpSocket(s) => Some(s.clone()),
         _ => None,
+    }
+}
+
+/// Size of the next queued datagram for `ioctl(FIONREAD)` on a UDP socket.
+pub fn udp_fionread(udp: &Arc<SpinLock<UdpInner>>) -> i32 {
+    let handle = match udp.try_lock() {
+        Some(g) => g.handle,
+        None => return 0,
+    };
+    let Some(mut guard) = crate::net::SOCKETS.try_lock() else { return 0; };
+    let Some(set) = guard.as_mut() else { return 0; };
+    match set.get_mut::<smoltcp::socket::udp::Socket>(handle).peek() {
+        Ok((data, _)) => data.len() as i32,
+        Err(_) => 0,
     }
 }
 
@@ -333,7 +347,7 @@ static NEXT_EPHEMERAL: core::sync::atomic::AtomicU16 = core::sync::atomic::Atomi
 
 fn get_inet(fd: i32) -> Option<Arc<SpinLock<InetInner>>> {
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
     match &open_file.lock().vnode {
         VNode::InetSocket(s) => Some(s.clone()),
@@ -411,7 +425,7 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
         }
         {
             let pid = crate::tasks::current_thread()
-                .map(|t| t.process.lock().pid)
+                .map(|t| crate::tasks::thread_process(&t).lock().pid)
                 .unwrap_or(0);
             let st = crate::net::SOCKETS
                 .lock()
@@ -560,6 +574,21 @@ pub fn udp_write(udp: &Arc<SpinLock<UdpInner>>, buf: &[u8], nonblock_flag: bool)
 }
 
 
+/// Bytes available for `ioctl(FIONREAD)` on a TCP socket: the smoltcp
+/// receive-queue length. Listeners report 0 (no readable byte stream).
+pub fn inet_fionread(inet: &Arc<SpinLock<InetInner>>) -> i32 {
+    let (handle, is_listener) = match inet.try_lock() {
+        Some(g) => (g.handle, g.is_listener),
+        None => return 0,
+    };
+    if is_listener {
+        return 0;
+    }
+    let Some(mut guard) = crate::net::SOCKETS.try_lock() else { return 0; };
+    let Some(set) = guard.as_mut() else { return 0; };
+    set.get::<TcpSocket>(handle).recv_queue() as i32
+}
+
 pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
     // Use try_lock to avoid deadlock in poll context (fsio.rs holds process
     // lock then calls readiness). Lock order is SOCKETS -> InetInner, so the
@@ -696,7 +725,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
             let netns = Arc::clone(&p.namespaces.netns);
             drop(p);
             // Sockets live in the global set: `net::poll()`, `sys_connect`,
@@ -735,7 +764,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             Some(t) => t,
             None => return super::ESRCH,
         };
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
         let netns = Arc::clone(&p.namespaces.netns);
         drop(p);
         // Add to the global socket set (see sys_socket: net::poll and the
@@ -965,7 +994,7 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
     // SO_PEERCRED reports the server, not itself.
     let binder_cred = crate::tasks::current_thread()
         .map(|t| {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.pid as u32, p.uid, p.gid)
         })
         .unwrap_or((0, 0, 0));
@@ -1080,6 +1109,24 @@ pub fn sys_listen(fd: u64, backlog: i32) -> u64 {
 
 /// 42
 pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
+    // TEMP-DIAG (ffspin): rate-limited connect trace; REMOVE after diagnosis.
+    {
+        let cpid = crate::tasks::get_current_pid();
+        if cpid == 8 || cpid == 10 {
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n < 40 {
+                let mut preview = alloc::string::String::new();
+                if addr != 0 && len >= 2 && crate::memory::space::validate_user_read_range(addr, len.min(48) as usize) {
+                    let fam = unsafe { *(addr as *const u16) };
+                    let raw = unsafe { core::slice::from_raw_parts((addr + 2) as *const u8, (len.min(48) - 2) as usize) };
+                    preview = alloc::format!("fam={} path={:?}", fam, alloc::string::String::from_utf8_lossy(raw));
+                }
+                crate::dprintln!("[ffconnect] n={} pid={} fd={} len={} {}", n, cpid, fd, len, preview);
+            }
+        }
+    }
     if let Some(udp) = get_udp(fd as i32) {
         if addr == 0 || len < 2 {
             return EINVAL;
@@ -1206,7 +1253,7 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
 
     let client_cred = crate::tasks::current_thread()
         .map(|t| {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.pid as u32, p.uid, p.gid)
         })
         .unwrap_or((0, 0, 0));
@@ -1265,7 +1312,7 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
 /// `false` entry, so the index is guaranteed to exist.
 fn set_fd_cloexec(fd: usize, val: bool) {
     if let Some(t) = crate::tasks::current_thread() {
-        let mut p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
         if fd < p.fd_cloexec.len() {
             p.fd_cloexec[fd] = val;
         }
@@ -1274,7 +1321,31 @@ fn set_fd_cloexec(fd: usize, val: bool) {
 
 /// 43 / 288 (accept4)
 pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
-    let (ap, at) = crate::tasks::current_thread().map(|t| (t.process.lock().pid, t.id)).unwrap_or((0, 0));
+    // TEMP-DIAG (ffspin): result trace wraps the inner impl below.
+    if crate::tasks::get_current_pid() == 8 {
+        let r = sys_accept4_inner(fd, addr, addr_len_ptr, flags);
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 40 {
+            crate::dprintln!("[ffaccept-ret] n={} fd={} -> {}", n, fd, r);
+        }
+        return r;
+    }
+    sys_accept4_inner(fd, addr, addr_len_ptr, flags)
+}
+
+fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
+    let (ap, at) = crate::tasks::current_thread().map(|t| (crate::tasks::thread_process(&t).lock().pid, t.lock().id)).unwrap_or((0, 0));
+    // TEMP-DIAG (ffspin): rate-limited accept trace; REMOVE after diagnosis.
+    if ap == 8 {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 40 {
+            crate::dprintln!("[ffaccept] n={} fd={} tid={}", n, fd, at);
+        }
+    }
     if let Some(inet) = get_inet(fd as i32) {
         let is_listener = inet.lock().is_listener;
         if !is_listener {
@@ -1391,7 +1462,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     backlog: 0,
                     reuse_addr: false,
                     netns: match crate::tasks::current_thread() {
-                        Some(t) => Arc::clone(&t.process.lock().namespaces.netns),
+                        Some(t) => Arc::clone(&crate::tasks::thread_process(&t).lock().namespaces.netns),
                         None => return super::ESRCH,
                     },
                 };
@@ -1500,7 +1571,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
 fn netlink_reply_pid() -> u32 {
     crate::tasks::current_thread()
         .map(|t| {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             p.namespaces
                 .pidns
                 .to_local(p.pid as u64)
@@ -1590,7 +1661,7 @@ pub fn interface_ioctl(fd: i32, cmd: u64, argp: u64) -> Option<u64> {
     if get_sock(fd).is_none() && get_inet(fd).is_none() && get_udp(fd).is_none() {
         return None;
     }
-    let netns = crate::tasks::current_thread()?.process.lock().namespaces.netns.clone();
+    let netns = { let h = crate::tasks::current_thread()?; let proc = h.lock().process.clone(); proc.lock().namespaces.netns.clone() };
     let is_root = netns.is_root;
 
     struct IfInfo {
@@ -1774,7 +1845,7 @@ fn netlink_route_send(sock: &Arc<SpinLock<SockInner>>, data: &[u8]) {
         let reply_pid = netlink_reply_pid();
         let (is_root_ns, lo_flags) = crate::tasks::current_thread()
             .map(|t| {
-                let n = t.process.lock().namespaces.netns.clone();
+                let n = crate::tasks::thread_process(&t).lock().namespaces.netns.clone();
                 let f = n.lo_flags.load(core::sync::atomic::Ordering::Relaxed);
                 (n.is_root, f | if f & 0x1 != 0 { 0x40 } else { 0 })
             })
@@ -2093,6 +2164,27 @@ pub fn sock_read(
     nonblock: bool,
     peek: bool,
 ) -> Result<usize, u64> {
+    // TEMP-DIAG (ffspin): rate-limited read trace for pid 8; REMOVE after diagnosis.
+    if crate::tasks::get_current_pid() == 8 {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 80 {
+            let r = sock_read_inner(sock, buf, nonblock, peek);
+            crate::dprintln!("[ffread] n={} buflen={} nb={} peek={} -> {:?}", n, buf.len(), nonblock, peek, r);
+            return r;
+        }
+        return sock_read_inner(sock, buf, nonblock, peek);
+    }
+    sock_read_inner(sock, buf, nonblock, peek)
+}
+
+fn sock_read_inner(
+    sock: &Arc<SpinLock<SockInner>>,
+    buf: &mut [u8],
+    nonblock: bool,
+    peek: bool,
+) -> Result<usize, u64> {
     loop {
         {
             let s = sock.lock();
@@ -2131,7 +2223,7 @@ pub fn sock_read(
                             .fetch_sub(n, core::sync::atomic::Ordering::Release);
                     }
                     let do_log = crate::tasks::current_thread()
-                        .map(|t| t.process.lock().pid).unwrap_or(0) == 3;
+                        .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 3;
                     let n_log = n;
                     drop(q);
                     drop(s);
@@ -2161,6 +2253,27 @@ pub fn sock_read(
 
 /// Blocking write used by vfs write paths.
 pub fn sock_write(
+    sock: &Arc<SpinLock<SockInner>>,
+    buf: &[u8],
+    nonblock: bool,
+) -> Result<usize, u64> {
+    // TEMP-DIAG (ffspin): rate-limited write trace; REMOVE after diagnosis.
+    let wpid = crate::tasks::get_current_pid();
+    if wpid == 8 || wpid == 10 {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 80 {
+            let r = sock_write_inner(sock, buf, nonblock);
+            crate::dprintln!("[ffwrite] n={} pid={} sock={:#x} len={} -> {:?}", n, wpid, Arc::as_ptr(sock) as *const () as usize, buf.len(), r);
+            return r;
+        }
+        return sock_write_inner(sock, buf, nonblock);
+    }
+    sock_write_inner(sock, buf, nonblock)
+}
+
+fn sock_write_inner(
     sock: &Arc<SpinLock<SockInner>>,
     buf: &[u8],
     nonblock: bool,
@@ -2202,7 +2315,7 @@ pub fn sock_write(
                 drop(q);
                 crate::tasks::wake_pipe_waiters();
                 let do_log = crate::tasks::current_thread()
-                    .map(|t| t.process.lock().pid).unwrap_or(0) == 10;
+                    .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 10;
                 let len = buf.len();
                 drop(s);
                 if do_log {
@@ -2238,6 +2351,32 @@ pub fn sock_queue_depths(sock: &Arc<SpinLock<SockInner>>) -> (usize, usize, usiz
     }
 }
 
+/// Bytes available for `ioctl(FIONREAD)`: for a connected stream socket the
+/// queued byte count in this end's receive ring (`bufs[my_end]`, the same
+/// queue `sock_read_inner` drains and `sock_readiness` reports); for a
+/// listener the pending-accept count; for netlink the size of the next
+/// queued message. Read-shut-down ends report 0.
+pub fn sock_fionread(sock: &Arc<SpinLock<SockInner>>) -> i32 {
+    let s = sock.lock();
+    if s.is_netlink {
+        if s.netlink_proto == 0 {
+            return s.netlink_rx.front().map(|m| m.len() as i32).unwrap_or(0);
+        }
+        return 0;
+    }
+    match &s.kind {
+        SockKind::Connected(stream, my_end) => {
+            if stream.shutdown[*my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0 {
+                0
+            } else {
+                stream.bufs[*my_end].lock().count as i32
+            }
+        }
+        SockKind::Listening { pending, .. } => pending.len() as i32,
+        _ => 0,
+    }
+}
+
 pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> u32 {
     let s = sock.lock();
     if s.is_netlink {
@@ -2259,7 +2398,10 @@ pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> u32 {
             let peer_open = stream.peer_open(*my_end);
             let my_shutdown = stream.shutdown[*my_end].load(core::sync::atomic::Ordering::Acquire);
             // Readable if there's data (and not read-shut down) or peer closed (EOF).
-            if q.count > 0 && my_shutdown & 1 == 0 {
+            // A queued fd-only message (zero payload bytes) is also readable:
+            // readiness keys on the message queue, not just the byte count.
+            let has_fd_msg = q.msgs.front().map(|m| !m.fds.is_empty()).unwrap_or(false);
+            if (q.count > 0 || has_fd_msg) && my_shutdown & 1 == 0 {
                 rev |= EPOLLIN;
             }
             if !peer_open {
@@ -2297,7 +2439,7 @@ fn parse_msghdr(msg_ptr: u64) -> Result<(u64, u64, u64, u64, u64), u64> {
         let iovlen = *(msg_ptr.wrapping_add(24) as *const u64);
         let control = *(msg_ptr.wrapping_add(32) as *const u64);
         let controllen = *(msg_ptr.wrapping_add(40) as *const u64);
-        if iov == 0 || iovlen == 0 || iovlen > 1024 {
+        if iovlen > 1024 || (iovlen > 0 && iov == 0) {
             return Err(EINVAL);
         }
         if !crate::memory::space::validate_user_read_range(iov, (iovlen * 16) as usize) {
@@ -2309,6 +2451,18 @@ fn parse_msghdr(msg_ptr: u64) -> Result<(u64, u64, u64, u64, u64), u64> {
 
 /// 46
 pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
+    // TEMP-DIAG (ffspin): rate-limited entry trace; REMOVE after diagnosis.
+    {
+        let spid = crate::tasks::get_current_pid();
+        if spid == 8 || spid == 10 {
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n < 60 {
+                crate::dprintln!("[ffsendmsg] n={} pid={} fd={} flags={:#x}", n, spid, fd, flags);
+            }
+        }
+    }
     let (sock, open_file) = match get_sock_and_file(fd as i32) {
         Some(v) => v,
         None => {
@@ -2359,16 +2513,14 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             payload.extend_from_slice(core::slice::from_raw_parts(b as *const u8, l as usize));
         }
     }
-    if payload.is_empty() {
-        return 0;
-    }
-
     // Control data: SCM_RIGHTS only. Store OpenFile clones so they survive
-    // until the receiver collects them.
+    // until the receiver collects them. Collected BEFORE the empty-payload
+    // check: an fd-only sendmsg (zero payload bytes) is a real message on
+    // Linux and must deliver its fds, not be silently dropped.
     let mut fds: Vec<Arc<SpinLock<OpenFile>>> = Vec::new();
     let sender_table: Vec<Option<Arc<SpinLock<OpenFile>>>> = {
         let t = crate::tasks::current_thread().unwrap();
-        let p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         p.fd_table.clone()
     };
     let mut c = control;
@@ -2389,10 +2541,14 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                 unsafe {
                     for i in 0..nfds {
                         let sfd = *((c + 16 + (i * 4) as u64) as *const i32);
-                        if sfd >= 0 {
-                            if let Some(Some(of)) = sender_table.get(sfd as usize) {
-                                fds.push(of.clone());
-                            }
+                        // Linux fails the whole sendmsg with EBADF if any
+                        // SCM_RIGHTS fd is invalid, and sends nothing.
+                        if sfd < 0 {
+                            return EBADF;
+                        }
+                        match sender_table.get(sfd as usize) {
+                            Some(Some(of)) => fds.push(of.clone()),
+                            _ => return EBADF,
                         }
                     }
                 }
@@ -2400,11 +2556,15 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         }
         c += clen.div_ceil(8) * 8;
     }
+    if payload.is_empty() && fds.is_empty() {
+        return 0;
+    }
     let _ = open_file;
 
     // Netlink route sockets: dump/ACK routing. bwrap's rtnl helpers use
     // sendmsg; without this they got EPIPE below and fell back to ioctls.
-    if sock.lock().is_netlink && sock.lock().netlink_proto == 0 {
+    let (is_nl, nl_proto) = { let g = sock.lock(); (g.is_netlink, g.netlink_proto) };
+    if is_nl && nl_proto == 0 {
         netlink_route_send(&sock, &payload);
         return payload.len() as u64;
     }
@@ -2454,6 +2614,23 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
 
 /// 47
 pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
+    // TEMP-DIAG (ffspin): entry+return trace; REMOVE after diagnosis.
+    if crate::tasks::get_current_pid() == 8 {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 40 {
+            crate::dprintln!("[ffrecvmsg] n={} fd={} flags={:#x} ENTER", n, fd, flags);
+            let r = sys_recvmsg_inner(fd, msg_ptr, flags);
+            crate::dprintln!("[ffrecvmsg] n={} fd={} -> {}", n, fd, r);
+            return r;
+        }
+        return sys_recvmsg_inner(fd, msg_ptr, flags);
+    }
+    sys_recvmsg_inner(fd, msg_ptr, flags)
+}
+
+fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     // Inet path
     if let Some(inet) = get_inet(fd as i32) {
         let (iov, iovlen, control, controllen, _) = match parse_msghdr(msg_ptr) {
@@ -2501,7 +2678,21 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     }
     let sock = match get_sock(fd as i32) {
         Some(s) => s,
-        None => return ENOTSOCK,
+        None => {
+            // Linux: a bad/closed fd is EBADF; a valid non-socket file is
+            // ENOTSOCK. (get_sock conflates the two; distinguish here so
+            // callers like libseat see the correct errno.)
+            let bad = crate::tasks::current_thread()
+                .map(|t| {
+                    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+                    match p.fd_table.get(fd as usize) {
+                        Some(slot) => slot.is_none(),
+                        None => true,
+                    }
+                })
+                .unwrap_or(true);
+            return if bad { EBADF } else { ENOTSOCK };
+        }
     };
     let (iov, iovlen, control, controllen, _) = match parse_msghdr(msg_ptr) {
         Ok(v) => v,
@@ -2597,7 +2788,10 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     }
 
     loop {
-        let (mut written, fds, eof);
+        let (mut written, mut fds, mut eof) = (0, Vec::new(), false);
+        let mut consumed_zero = false;
+        let mut took_fds = false;
+        let mut retry = false;
         {
             let s = sock.lock();
             let (stream, my_end) = match &s.kind {
@@ -2608,7 +2802,10 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             if let Some(front) = q.msgs.front() {
                 if front.len > 0 {
                     // Have data: copy from head into caller iovecs, wrap-aware.
-                    fds = front.fds.clone();
+                    // Ancillary fds are NOT cloned here: they are taken
+                    // (once) only by a consuming read below, so MSG_PEEK
+                    // never installs fds and partial reads never redeliver.
+                    fds = Vec::new();
                     let mut to_read = front.len;
                     let mut head = q.head;
                     written = 0;
@@ -2653,6 +2850,13 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                         let mut remaining = written;
                         while remaining > 0 {
                             if let Some(mut m) = q.msgs.front_mut() {
+                                // First consuming read of this message takes
+                                // its fds (exactly once); later partial reads
+                                // see an empty list.
+                                if fds.is_empty() && !m.fds.is_empty() {
+                                    fds = core::mem::take(&mut m.fds);
+                                    took_fds = true;
+                                }
                                 let take = remaining.min(m.len);
                                 m.len -= take;
                                 remaining -= take;
@@ -2670,7 +2874,27 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                     }
                     eof = false;
                 } else {
-                    fds = Vec::new();
+                    // Zero-length front message (fd-only sendmsg, or a
+                    // queued 0-byte write): a consuming read takes its fds
+                    // and pops it — previously this wedged the queue
+                    // forever and dropped the fds. A no-fd empty message
+                    // is discarded and the loop re-evaluates (retry).
+                    if !peek {
+                        let taken = q.msgs.front_mut().map(|m| core::mem::take(&mut m.fds));
+                        q.msgs.pop_front();
+                        match taken {
+                            Some(tf) if !tf.is_empty() => {
+                                fds = tf;
+                                took_fds = true;
+                                consumed_zero = true;
+                            }
+                            _ => {
+                                retry = true;
+                            }
+                        }
+                    } else {
+                        fds = Vec::new();
+                    }
                     written = 0;
                     eof = false;
                 }
@@ -2689,18 +2913,33 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             crate::tasks::wake_pipe_waiters();
         }
 
-        // SCM_RIGHTS attach.
+        // SCM_RIGHTS attach. Fit-before-install (Linux): compute how many
+        // fds the control buffer can hold, install only those, and report
+        // MSG_CTRUNC when the rest must be dropped (excess fds are closed
+        // by dropping their clones — never installed-then-hidden).
         let mut ctrl_used = 0u64;
-        if !fds.is_empty() && control != 0 && controllen >= 20 {
+        let mut msg_flags: i32 = 0;
+        if control != 0 && controllen > 0
+            && !crate::memory::space::validate_user_write_range(control, controllen as usize)
+        {
+            return super::EFAULT;
+        }
+        let attach_space: usize = if control != 0 { controllen as usize } else { 0 };
+        let attach_fits: usize = if attach_space >= 16 { (attach_space - 16) / 4 } else { 0 };
+        let attach_take: usize = fds.len().min(attach_fits);
+        if attach_take < fds.len() {
+            msg_flags |= 0x8; // MSG_CTRUNC
+        }
+        if attach_take > 0 {
             let mut new_fds: Vec<i32> = Vec::new();
-            for of in fds.iter() {
+            for of in fds.iter().take(attach_take) {
                 let (vnode, path, oflags) = {
                     let file = of.lock();
                     (file.clone_vnode(), file.path.clone(), file.flags)
                 };
                 if let Ok((_pid, nfd)) = super::epoll::alloc_fd_for_vnode(vnode, 0) {
                     if let Some(t) = crate::tasks::current_thread() {
-                        let p = t.process.lock();
+                        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
                         if let Some(Some(slot)) = p.fd_table.get(nfd) {
                             // ponytail: Linux shares the whole open file
                             // description over SCM_RIGHTS — flags (notably
@@ -2727,7 +2966,7 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                     let input_stream = {
                         let t = crate::tasks::current_thread();
                         t.and_then(|t| {
-                            let p = t.process.lock();
+                            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
                             let slot = p.fd_table.get(nfd)?.as_ref()?;
                             let minor = match slot.lock().vnode {
                                 crate::fs::vfs::VNode::InputEventDevice { minor }
@@ -2744,10 +2983,9 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                     new_fds.push(nfd as i32);
                 }
             }
-            let space = controllen.min(4096);
             let cmsg_len = 16 + new_fds.len() * 4;
             let clen = cmsg_len.div_ceil(8) * 8;
-            if !new_fds.is_empty() && clen as u64 <= space {
+            if !new_fds.is_empty() {
                 unsafe {
                     (control as *mut u64).write(cmsg_len as u64);
                     ((control.wrapping_add(8)) as *mut u32).write(SOL_SOCKET);
@@ -2763,17 +3001,33 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         unsafe {
             (msg_ptr.wrapping_add(8) as *mut u64).write(0);
             (msg_ptr.wrapping_add(40) as *mut u64).write(ctrl_used);
-            (msg_ptr.wrapping_add(48) as *mut i64).write(0);
+            (msg_ptr.wrapping_add(48) as *mut i64).write(msg_flags as i64);
+        }
+        // TEMP-DIAG (ffspin): return-path detail; REMOVE after diagnosis.
+        if crate::tasks::get_current_pid() == 8 {
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n < 40 {
+                crate::dprintln!("[ffrecvret] n={} fd={} written={} eof={} consumed_zero={} took_fds={} fds_len={} peek={}", n, fd, written, eof, consumed_zero, took_fds, fds.len(), peek);
+            }
         }
         if eof {
             return 0;
         }
-        if written > 0 {
+        if written > 0 || consumed_zero || took_fds {
             return written as u64;
+        }
+        if retry {
+            continue;
         }
         let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
         if nonblock {
             return EAGAIN;
+        }
+        // TEMP-DIAG (ffspin): log the park; REMOVE after diagnosis.
+        if crate::tasks::get_current_pid() == 8 {
+            crate::dprintln!("[ffpark] recvmsg parking fd={} written={} eof={}", fd, written, eof);
         }
         block_current_thread(PendingBlock::PipeWait);
     }
@@ -2791,7 +3045,7 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
     let stream = Arc::new(UnixStream::new());
     let current_cred = crate::tasks::current_thread()
         .map(|t| {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.pid as u32, p.uid, p.gid)
         })
         .unwrap_or((0, 0, 0));
@@ -2875,7 +3129,7 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
                         Some(t) => t,
                         None => return super::EBADF,
                     };
-                    let p = thread.process.lock();
+                    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                     (p.pid as u32, p.uid, p.gid)
                 }
             } else {
@@ -2883,7 +3137,7 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
                     Some(t) => t,
                     None => return super::EBADF,
                 };
-                let p = thread.process.lock();
+                let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                 (p.pid as u32, p.uid, p.gid)
             };
             let cred = UCred {
@@ -3099,7 +3353,7 @@ pub fn sys_getsockname(fd: u64, addr: u64, addrlen: u64) -> u64 {
         if s.is_netlink {
             if max_len >= 12 && crate::memory::space::validate_user_write_range(addr, 12) {
                 let pid = crate::tasks::current_thread()
-                    .map(|t| t.process.lock().pid as u32)
+                    .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
                     .unwrap_or(0);
                 unsafe {
                     *(addr as *mut u16) = AF_NETLINK as u16;

@@ -15,6 +15,7 @@ pub type FenceCallback = Box<dyn Fn() + Send + Sync>;
 pub struct DmaFence {
     pub seqno: u64,
     signaled: AtomicBool,
+    signaled_ns: AtomicU64,
     callbacks: SpinLock<Vec<FenceCallback>>,
 }
 
@@ -24,13 +25,19 @@ impl DmaFence {
         Self {
             seqno: FENCE_SEQNO.fetch_add(1, Ordering::Relaxed),
             signaled: AtomicBool::new(false),
+            signaled_ns: AtomicU64::new(0),
             callbacks: SpinLock::new(Vec::new()),
         }
     }
 
     /// Signal the fence, running all registered callbacks.
     pub fn signal(&self) {
-        self.signaled.store(true, Ordering::Release);
+        if !self.signaled.swap(true, Ordering::AcqRel) {
+            self.signaled_ns.store(
+                crate::time::monotonic_nanos(crate::time::TICKS.load(Ordering::Relaxed)) as u64,
+                Ordering::Release,
+            );
+        }
         let callbacks = core::mem::take(&mut *self.callbacks.lock());
         for cb in callbacks {
             cb();
@@ -39,6 +46,11 @@ impl DmaFence {
 
     pub fn is_signaled(&self) -> bool {
         self.signaled.load(Ordering::Acquire)
+    }
+
+    /// Monotonic timestamp (ns) at which the fence signaled; 0 if not yet.
+    pub fn timestamp_ns(&self) -> u64 {
+        self.signaled_ns.load(Ordering::Acquire)
     }
 
     /// Register a callback to fire when this fence is signaled.

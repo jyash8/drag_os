@@ -181,6 +181,9 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     unsafe {
         kernel::arch::x86_64::apic::init_lapic();
     }
+    // IOAPIC: route legacy keyboard/COM1 IRQs through it (same vectors),
+    // PIC masked on success; silent fallback to the PIC path otherwise.
+    kernel::arch::x86_64::ioapic::init_and_route_legacy();
     kernel::arch::x86_64::apic::lapic_timer_start(
         kernel::interrupts::TIMER_INTERRUPT_ID,
         kernel::arch::x86_64::apic::lapic_period_us(),

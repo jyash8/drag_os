@@ -7,7 +7,7 @@
 > numbers (500/501 framebuffer ioctls) are excluded. Regenerate by
 > re-running the scrape — do not hand-edit counts.
 
-**152 Linux syscall numbers are not implemented** (of 386; the rest dispatch to a real handler). They return `ENOSYS` via the catch-all (or an explicit stub arm).
+**122 Linux syscall numbers are not implemented** (of 386; the rest dispatch to a real handler). They return `ENOSYS` via the catch-all (or an explicit stub arm). (Was 152; the Ferrite batch — clock_settime/settimeofday/time, getitimer/alarm/setitimer, personality, creat/mknod/lchown/linkat, fadvise64, preadv/pwritev(2), copy_file_range, execveat — landed 2026-12-08, covered by `ferrite_probe`. The correctness/capability batch — utimes/futimesat, rt_sigpending/rt_sigtimedwait, setfsuid/setfsgid, splice/tee/vmsplice, pidfd_open/pidfd_send_signal, process_vm_readv/writev — followed, covered by `correctness_probe`.)
 
 Grouped by category. *Future module* is where the implementation
 belongs under the current `crates/kernel/src/arch/x86_64/syscalls/`
@@ -20,12 +20,7 @@ this file supersedes its missing list.
 
 | Nr | Syscall | Future module | What it does |
 |----|---------|---------------|--------------|
-| 36 | `getitimer` | `time` | Get a legacy interval timer (ITIMER_REAL/PROF/VIRTUAL). |
-| 37 | `alarm` | `time` | Legacy per-process SIGALRM timer in whole seconds. |
 | 159 | `adjtimex` | `time` | Get/set detailed kernel clock parameters (drift, slew). |
-| 164 | `settimeofday` | `time` | Set the system wall clock (legacy form of `clock_settime`). |
-| 201 | `time` | `time` | Legacy get-seconds-since-epoch. |
-| 227 | `clock_settime` | `time` | Set a clock's time by id. |
 | 305 | `clock_adjtime` | `time` | Adjust a clock (offset/slew) by id. |
 
 ## File I/O & data transfer — `fsio`
@@ -33,33 +28,18 @@ this file supersedes its missing list.
 | Nr | Syscall | Future module | What it does |
 |----|---------|---------------|--------------|
 | 78 | `getdents` | `fsio` | Read directory entries (legacy unformatted form; `getdents64` is implemented). |
-| 85 | `creat` | `fsio` | Legacy create+open for writing; glibc uses `open` instead. |
-| 133 | `mknod` | `fsio` | Legacy node creation; `mknodat` (259) is implemented. |
 | 187 | `readahead` | `fsio` | Prefetch file pages into the page cache. |
 | 216 | `remap_file_pages` | `fsio` | Create non-linear (`remap_file_pages`) shared mappings; rare/obsolete. |
-| 221 | `fadvise64` | `fsio` | `posix_fadvise`: hints (sequential/random/will-need/dont-need) for a file range. |
-| 265 | `linkat` | `fsio` | Hard-link relative to dirfds (AT_SYMLINK_FOLLOW etc.). |
-| 275 | `splice` | `fsio` | Move data between two fds (usually pipe→file) without entering userspace. |
-| 276 | `tee` | `fsio` | Duplicate pipe data between two pipes without consuming it. |
-| 278 | `vmsplice` | `fsio` | Splice user-memory pages into a pipe. |
-| 295 | `preadv` | `fsio` | Vectored positioned read (scatter into iovec array at an offset). |
-| 296 | `pwritev` | `fsio` | Vectored positioned write (gather from iovec array at an offset). |
 | 306 | `syncfs` | `fsio` | Flush all dirty data and metadata of one filesystem to disk. |
-| 326 | `copy_file_range` | `fsio` | Copy a byte range between two files in-kernel (reflink where supported). |
-| 327 | `preadv2` | `fsio` | `preadv` plus per-call flags (e.g. `RWF_HIPRI`, `RWF_NOWAIT`). |
-| 328 | `pwritev2` | `fsio` | `pwritev` plus per-call flags. |
 
 ## Metadata, timestamps & quotas — `fsio::stat`
 
 | Nr | Syscall | Future module | What it does |
 |----|---------|---------------|--------------|
-| 94 | `lchown` | `fsio::stat` | Change ownership without following symlinks (`fchown` is implemented). |
 | 132 | `utime` | `fsio::stat` | Legacy set access/modification times. |
 | 136 | `ustat` | `fsio::stat` | Legacy filesystem-status query (superseded by `statfs`). |
 | 139 | `sysfs` | `fsio::stat` | Legacy sysfs query by fs type/index; obsolete. |
 | 179 | `quotactl` | `fsio::stat` | Disk quota administration (get/set quotas, limits). |
-| 235 | `utimes` | `fsio::stat` | Set times with microsecond precision (`utimensat` is implemented). |
-| 261 | `futimesat` | `fsio::stat` | Legacy dirfd-relative form of `utimes`. |
 | 303 | `name_to_handle_at` | `fsio::stat` | Get an opaque file handle for a path (open-by-handle companion). |
 | 304 | `open_by_handle_at` | `fsio::stat` | Open a file given its handle from `name_to_handle_at`. |
 | 443 | `quotactl_fd` | `fsio::stat` | fd-based form of `quotactl`. |
@@ -88,10 +68,7 @@ this file supersedes its missing list.
 
 | Nr | Syscall | Future module | What it does |
 |----|---------|---------------|--------------|
-| 122 | `setfsuid` | `proc` | Set fsuid (used only for filesystem permission checks). |
-| 123 | `setfsgid` | `proc` | Set fsgid (used only for filesystem permission checks). |
 | 134 | `uselib` | `proc` | Legacy: load a shared library as the process image; obsolete. |
-| 135 | `personality` | `proc` | Get/set execution-domain personality flags (legacy compat). |
 | 153 | `vhangup` | `proc` | Hang up the controlling terminal of the calling session. |
 | 154 | `modify_ldt` | `proc` | Read/write x86 LDT entries (TLS segments on 32-bit compat). |
 | 163 | `acct` | `proc` | BSD process accounting: enable/write per-process records. |
@@ -101,14 +78,9 @@ this file supersedes its missing list.
 | 211 | `get_thread_area` | `proc` | Read back a TLS descriptor (32-bit compat). |
 | 251 | `ioprio_set` | `proc` | Set per-process/thread I/O priority class and level. |
 | 252 | `ioprio_get` | `proc` | Read I/O priority class and level. |
-| 310 | `process_vm_readv` | `proc` | Read another process's memory into local buffers (ptrace-permission-gated). |
-| 311 | `process_vm_writev` | `proc` | Write local buffers into another process's memory (ptrace-permission-gated). |
 | 312 | `kcmp` | `proc` | Compare two processes' kernel objects (fds, files, VMAs…). |
 | 314 | `sched_setattr` | `proc` | Set scheduling attributes (policy, priority, runtime limits). |
 | 315 | `sched_getattr` | `proc` | Read scheduling attributes. |
-| 322 | `execveat` | `proc` | Execute a program relative to a dirfd (or an fd), with a path for argv[0]. |
-| 424 | `pidfd_send_signal` | `proc` | Send a signal via pidfd. |
-| 434 | `pidfd_open` | `proc` | Open a pidfd handle for a process (supervision without pid races; stub ENOSYS). |
 | 438 | `pidfd_getfd` | `proc` | Duplicate an fd out of another process via its pidfd. |
 | 448 | `process_mrelease` | `proc` | Reap a dead process's memory and report its size (oom-reaper). |
 
@@ -116,8 +88,6 @@ this file supersedes its missing list.
 
 | Nr | Syscall | Future module | What it does |
 |----|---------|---------------|--------------|
-| 127 | `rt_sigpending` | `sig` | Query the calling thread's pending-signal mask. |
-| 128 | `rt_sigtimedwait` | `sig` | Synchronously wait for a pending signal with timeout + siginfo. |
 
 ## Miscellaneous & legacy
 

@@ -11,6 +11,8 @@ use shared::memory::{
     flags::{PageTableFlags, prot_to_flags},
 };
 
+use shared::boot::boot_info::HHDM_BASE;
+
 use crate::{
     arch::x86_64::cpu::read_cr3,
     elf::stack::prepare_user_stack,
@@ -91,8 +93,8 @@ fn load_image(
                         kind: VmaKind::Anonymous,
                     };
                     if let Some(t) = crate::tasks::current_thread() {
-                        let mut p = t.process.lock();
-                        let _ = p.vmas.insert(gap_vma);
+                        let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+                        let _ = p.mm.vmas.lock().insert(gap_vma);
                     }
                     crate::memory::space::map_demand_range(
                         read_cr3(),
@@ -121,8 +123,8 @@ fn load_image(
                 },
             };
             if let Some(t) = crate::tasks::current_thread() {
-                let mut p = t.process.lock();
-                let _ = p.vmas.insert(vma);
+                let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+                let _ = p.mm.vmas.lock().insert(vma);
             }
 
             if let Some(inode) = interp_inode {
@@ -138,7 +140,36 @@ fn load_image(
                         | if is_writable { PageTableFlags::NONE } else { PageTableFlags::FILE_CACHE };
                     let load_flags = final_flags | PageTableFlags::WRITABLE;
 
-                    if !is_writable && let Some(cached_frame) = dsocache::lookup_and_retain(inode, file_page_off) {
+                    if mapper.translate(VirtAddr(curr_vaddr)).is_some() {
+                        // Shared segment-boundary page: an earlier PT_LOAD
+                        // iteration already mapped a frame here. Copy this
+                        // segment's slice via the VA into that frame (no
+                        // zeroing — the earlier segment's bytes on this
+                        // page must survive; no retain — the cache entry
+                        // for this page was made by that iteration).
+                        let page_start_in_seg = if curr_vaddr < vaddr {
+                            0
+                        } else {
+                            (curr_vaddr - vaddr) as usize
+                        };
+                        let page_end_in_seg = ((curr_vaddr + PAGE_SIZE) - vaddr) as usize;
+                        let copy_start = page_start_in_seg.min(filesz);
+                        let copy_end = page_end_in_seg.min(filesz);
+                        if copy_end > copy_start {
+                            let dest_page_offset = if curr_vaddr < vaddr {
+                                (vaddr - curr_vaddr) as usize
+                            } else {
+                                0
+                            };
+                            unsafe {
+                                let dest = curr_vaddr as *mut u8;
+                                let src_offset = phdr.p_offset as usize + copy_start;
+                                let src = file_data[src_offset..src_offset + (copy_end - copy_start)].as_ptr();
+                                core::ptr::copy_nonoverlapping(src, dest.add(dest_page_offset), copy_end - copy_start);
+                            }
+                        }
+                        prot_updates.push((curr_vaddr, final_flags, false));
+                    } else if !is_writable && let Some(cached_frame) = dsocache::lookup_and_retain(inode, file_page_off) {
                         let _ = mapper.map_range(
                             allocator,
                             VirtAddr(curr_vaddr),
@@ -148,15 +179,17 @@ fn load_image(
                         );
                         prot_updates.push((curr_vaddr, final_flags, false));
                     } else {
-                        // Allocate fresh frame
+                        // Allocate fresh frame and fill it via its HHDM
+                        // alias BEFORE installing any PTE. The old order
+                        // (map PTE -> copy -> retain -> dealloc loser)
+                        // left this process's PTE pointing at a frame the
+                        // DSO retain race had just freed when a concurrent
+                        // exec of the same library won the cache insert —
+                        // the freed frame could be re-handed-out as a
+                        // page-table/heap page under the victim's live PTE.
+                        // Mirror filemmap.rs: copy, retain (canonical
+                        // wins), dealloc loser, then install exactly once.
                         let phys_frame = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
-                        let _ = mapper.map_range(
-                            allocator,
-                            VirtAddr(curr_vaddr),
-                            phys_frame,
-                            PAGE_SIZE as usize,
-                            load_flags,
-                        );
 
                         // Copy segment bytes into page
                         let page_start_in_seg = if curr_vaddr < vaddr {
@@ -169,7 +202,7 @@ fn load_image(
                         let copy_end = page_end_in_seg.min(filesz);
 
                         unsafe {
-                            let dest = curr_vaddr as *mut u8;
+                            let dest = (phys_frame + HHDM_BASE.0).as_mut_ptr::<u8>();
                             core::ptr::write_bytes(dest, 0, PAGE_SIZE as usize);
                             if copy_end > copy_start {
                                 let src_offset = phdr.p_offset as usize + copy_start;
@@ -183,13 +216,24 @@ fn load_image(
                             }
                         }
 
+                        let mut install_frame = phys_frame;
                         if !is_writable {
-                            // Register read-only pages in DSO cache
+                            // Register read-only pages in DSO cache; the
+                            // canonical frame (ours or the race winner's,
+                            // whose bytes are identical) is installed below.
                             let canonical = dsocache::retain(inode, file_page_off, phys_frame, None);
                             if canonical != phys_frame {
                                 allocator.dealloc_pages(phys_frame, 1);
                             }
+                            install_frame = canonical;
                         }
+                        let _ = mapper.map_range(
+                            allocator,
+                            VirtAddr(curr_vaddr),
+                            install_frame,
+                            PAGE_SIZE as usize,
+                            load_flags,
+                        );
 
                         prot_updates.push((curr_vaddr, final_flags, false));
                     }
@@ -250,10 +294,34 @@ fn load_image(
                         }
                         prot_updates.push((page, final_flags, false));
                     } else {
-                        // Already mapped (e.g. a shared boundary page) — adjust its
-                        // protection only, and do not write it. The page's contents
-                        // are already valid from the earlier mapper.
+                        // Already mapped (shared boundary page): the earlier
+                        // segment wrote only its own slice — copy this
+                        // segment's slice via the VA (NO zeroing: the earlier
+                        // segment's bytes on this page must survive), then
+                        // adjust protection. Skipping the copy here silently
+                        // lost this segment's head bytes on shared pages.
                         allocator.dealloc_pages(phys, 1);
+                        let page_start_in_seg = if page < vaddr {
+                            0
+                        } else {
+                            (page - vaddr) as usize
+                        };
+                        let page_end_in_seg = ((page + PAGE_SIZE) - vaddr) as usize;
+                        let copy_start = page_start_in_seg.min(filesz);
+                        let copy_end = page_end_in_seg.min(filesz);
+                        if copy_end > copy_start {
+                            let dest_page_off = if page < vaddr {
+                                (vaddr - page) as usize
+                            } else {
+                                0
+                            };
+                            unsafe {
+                                let dest = page as *mut u8;
+                                let src_offset = phdr.p_offset as usize + copy_start;
+                                let src = file_data[src_offset..src_offset + (copy_end - copy_start)].as_ptr();
+                                core::ptr::copy_nonoverlapping(src, dest.add(dest_page_off), copy_end - copy_start);
+                            }
+                        }
                         let _ = mapper.update_prot_4k(VirtAddr(page), load_flags);
                     }
                 }
@@ -436,8 +504,8 @@ pub fn load_elf(
 
     // Register Stack VMA for dynamic growth
     if let Some(t) = crate::tasks::current_thread() {
-        let mut p = t.process.lock();
-        let _ = p.vmas.insert(Vma {
+        let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+        let _ = p.mm.vmas.lock().insert(Vma {
             start: stack_limit_bottom,
             end: stack_top,
             prot: crate::memory::vma::PROT_READ | crate::memory::vma::PROT_WRITE,

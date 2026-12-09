@@ -79,6 +79,24 @@ pub fn realtime_nanos() -> i64 {
     base.saturating_add(elapsed_ms.saturating_mul(1_000_000))
 }
 
+/// Sets the realtime (wall-clock) base so that `realtime_nanos()` returns
+/// `ns` from now on (`clock_settime(CLOCK_REALTIME)` / `settimeofday`).
+/// The monotonic tick epoch is untouched; only the RTC-derived base moves.
+pub fn set_realtime_nanos(ns: i64) {
+    let now = TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let boot = BOOT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let elapsed_ms = now.saturating_sub(boot) as i64;
+    BOOT_REALTIME_NS.store(
+        ns.saturating_sub(elapsed_ms.saturating_mul(1_000_000)),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    // glibc reads CLOCK_REALTIME from the vDSO vvar page, which the per-tick
+    // refresh would only pick up within 1 ms; force the refresh now so a
+    // clock_gettime immediately after clock_settime sees the new base
+    // (Linux updates timekeeping/vvar synchronously the same way).
+    crate::vdso::tick_update();
+}
+
 /// Packs a `struct timespec` (16 bytes: tv_sec i64, tv_nsec i64) into `buf`.
 pub fn pack_timespec(buf: &mut [u8], sec: i64, nsec: i64) {
     buf[0..8].copy_from_slice(&sec.to_ne_bytes());
@@ -416,6 +434,8 @@ pub extern "C" fn yield_interrupt_handler() {
     );
 }
 
+
+
 #[unsafe(no_mangle)]
 pub extern "C" fn yield_rust_handler(current_stack_ptr: u64) -> u64 {
     // Dedicated software yield: does NOT increment TICKS or send APIC EOI
@@ -516,7 +536,8 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     // cgroup v2 cpu.stat accounting: 1 tick = 1ms of runtime charged
     // to the running thread's cgroup (subtree sums computed at read).
     if let Some(t) = crate::tasks::current_thread() {
-        let cg = t.process.lock().cgroup.clone();
+        let proc = t.lock().process.clone();
+        let cg = proc.lock().cgroup.clone();
         crate::fs::cgroup::account_tick(&cg);
     }
     crate::net::poll();

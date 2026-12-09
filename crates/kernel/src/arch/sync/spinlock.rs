@@ -81,6 +81,13 @@ impl<T> SpinLock<T> {
         let interrupts_enabled = interrupts_enabled();
         disable_interrupts();
         let mut spins: u64 = 0;
+        // Consecutive 200M-spin rounds where the holder is NOT itself
+        // waiting on a lock. Legit long holds (address-space copy under
+        // process.lock()) finish far sooner; 60 rounds (minutes of
+        // spinning) means a wedged holder — panic with its trail rather
+        // than wedge every core forever (ff9-style silent freeze).
+        let mut slow_rounds: u64 = 0;
+        let mut round: u64 = 0;
         let mut my_cpu: u8 = u8::MAX;
         let mut my_rip: u64 = 0;
         while self
@@ -144,6 +151,34 @@ impl<T> SpinLock<T> {
                 }
                 spins += 1;
                 if spins > 200_000_000 {
+                    spins = 0;
+                    round += 1;
+                    // Hard bound on TOTAL wait (every holder state, not
+                    // just slow ones): 200M spins/round is ~0.2-1 s; 300
+                    // rounds is minutes — past that the holder is wedged
+                    // no matter what it claims to be doing, and spinning
+                    // longer only burns the core (and, with IRQs masked,
+                    // blocks that core's slice forever: the wb18/19
+                    // SCHEDULER freeze panic). Panic with the trail
+                    // instead (existing deadlock diagnostic below).
+                    if round > 300 {
+                        let holder_cpu = self.holder_cpu.load(Ordering::Relaxed);
+                        let holder_wait_on = if (holder_cpu as usize) < SPIN_WAIT_ON.len() {
+                            SPIN_WAIT_ON[holder_cpu as usize].load(Ordering::Relaxed)
+                        } else {
+                            0
+                        };
+                        panic!(
+                            "SPIN WAIT EXPIRED on {:#x} after {} rounds my_cpu={} (holder_cpu={} holder_waiting_on={:#x} caller={}:{})",
+                            self as *const _ as usize,
+                            round,
+                            my_cpu,
+                            holder_cpu,
+                            holder_wait_on,
+                            caller_loc.file(),
+                            caller_loc.line(),
+                        );
+                    }
                     // A holder that is not itself blocked on another lock is
                     // merely slow (e.g. fork copying a large address space
                     // under process.lock()): keep waiting and re-check later
@@ -157,9 +192,35 @@ impl<T> SpinLock<T> {
                         0
                     };
                     if holder_wait_pre == 0 {
-                        spins = 0;
-                        spin_loop();
-                        continue;
+                        slow_rounds += 1;
+                        if slow_rounds < 60 {
+                            spins = 0;
+                            // Holder made no progress for a full round
+                            // (200M spins): it may be a preemptible thread
+                            // displaced on THIS cpu by the very context
+                            // now spinning (the SCHEDULER deadlock class —
+                            // tick handler holds SCHEDULER, spins on a heap
+                            // lock whose holder waits for a tick). Restore
+                            // the caller's interrupt state for this pause
+                            // so a timer tick can reschedule it. Short
+                            // contention above keeps plain irqsave
+                            // semantics (IF off while spinning/holding);
+                            // interrupt-context callers (entry IF=0) are
+                            // unaffected.
+                            if interrupts_enabled {
+                                enable_interrupts();
+                                spin_loop();
+                                disable_interrupts();
+                            } else {
+                                spin_loop();
+                            }
+                            continue;
+                        }
+                        // Holder neither progressing nor waiting on a
+                        // lock for minutes: wedged holder (parked with
+                        // lock held, or spinning on a device). Panic
+                        // with full holder trail below (slow_rounds
+                        // path falls through to the deadlock panic).
                     }
                     let mut end = 0;
                     while end < self.name.len() && self.name[end] != 0 {
@@ -226,6 +287,15 @@ impl<T> SpinLock<T> {
             lock: self,
             saved_interrupt_state: interrupts_enabled,
         }
+    }
+
+    /// Raw pointer to the guarded data, for intrusive-container code
+    /// (the scheduler RB tree) that must reach fields without taking
+    /// the lock again. Callers must hold whatever exclusion makes this
+    /// safe (the run-queue lock) and never deref concurrently with a
+    /// guard holder on another CPU.
+    pub fn data_ptr(&self) -> *mut T {
+        self.data.get()
     }
 
     pub fn is_locked(&self) -> bool {

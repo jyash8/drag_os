@@ -17,12 +17,14 @@
 //   - 64-bit block addresses (INCOMPAT_64BIT + 64-byte group descriptors).
 //   - Larger inodes (256+ bytes) with nanosecond timestamps and checksums.
 //   - htree-indexed directories (transparent; linear scan works as fallback).
-//   - Journal (JBD2) — we skip replay for now (mount read-only after unclean).
+//   - Journal (JBD2) — mount-time crash recovery replays committed
+//     transactions (jbd2.rs); our own writes are not journaled.
 
 #![allow(unused)]
 
 pub mod crc32c;
 pub mod extents;
+pub mod jbd2;
 pub mod structs;
 
 use alloc::sync::Arc;
@@ -80,6 +82,11 @@ pub struct Ext4Fs {
     /// reads its libraries through this path, and a page of zeros from the
     /// wrong filesystem is what made it dereference a null pointer.
     pub fs_id: u64,
+    /// Live JBD2 journal (opened at mount; `None` for read-only loopback
+    /// mounts and filesystems without an on-device journal). When present,
+    /// `sync_all` commits dirty blocks through the journal first and the
+    /// block cache defers home writes (see jbd2.rs).
+    pub journal: SpinLock<Option<jbd2::Journal>>,
 }
 
 impl Ext4Fs {
@@ -119,8 +126,9 @@ impl Ext4Fs {
         //   CSUM_SEED (0x2000) — a per-filesystem checksum seed stored in the
         //     superblock rather than one derived from the UUID. Handled by
         //     `Ext4Fs::csum_seed`; see the metadata-checksum section below.
-        //   RECOVER (0x0004)  — needs a JBD2 replay. We mount anyway and let
-        //     whatever tool touches the image next replay it.
+        //   RECOVER (0x0004)  — filesystem needs JBD2 replay. finish_mount
+        //     replays the journal before the fs is handed out; if replay
+        //     cannot complete the mount is refused.
         //
         // Note that htree/dir_index is *not* gated here: it lives in the
         // COMPAT field (EXT4_FEATURE_COMPAT_DIR_INDEX = 0x0020) and does not
@@ -156,7 +164,7 @@ impl Ext4Fs {
 
         let cache = Arc::new(BlockCache::new(block_size));
 
-        Some(Arc::new(Self {
+        Self::finish_mount(Arc::new(Self {
             superblock: SpinLock::new(sb),
             block_size,
             inode_size,
@@ -165,7 +173,8 @@ impl Ext4Fs {
             is_64bit,
             cache,
             fs_id: crate::fs::vfs::next_dso_id(),
-        }))
+            journal: SpinLock::new(None),
+        }), true)
     }
 
     /// Open an ext4 filesystem from a `SectorReader`. Used for loopback mounts
@@ -212,7 +221,7 @@ impl Ext4Fs {
 
         let cache = Arc::new(BlockCache::new_with_reader(block_size, reader.clone()));
 
-        Some(Arc::new(Self {
+        Self::finish_mount(Arc::new(Self {
             superblock: SpinLock::new(sb),
             block_size,
             inode_size,
@@ -221,7 +230,67 @@ impl Ext4Fs {
             is_64bit,
             cache,
             fs_id: crate::fs::vfs::next_dso_id(),
-        }))
+            journal: SpinLock::new(None),
+        }), false)
+    }
+
+    /// Post-construction mount step shared by `new`/`open`: replay a dirty
+    /// JBD2 journal, then clear the ext4 RECOVER incompat bit on disk. A
+    /// filesystem whose journal cannot be replayed is refused (`None`)
+    /// rather than mounted in an inconsistent state.
+    fn finish_mount(fs: Arc<Self>, writable: bool) -> Option<Arc<Self>> {
+        let needs_recovery =
+            fs.superblock.lock().feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER != 0;
+        match jbd2::open(&fs) {
+            Ok((journal, (txs, blks))) => {
+                if txs > 0 || blks > 0 {
+                    crate::dprintln!("[jbd2] replayed {} transaction(s), {} block(s)", txs, blks);
+                }
+                if writable {
+                    if let Some(j) = journal {
+                        *fs.journal.lock() = Some(j);
+                    }
+                    // From here on, home writes go through the journal:
+                    // the cache must not flush dirty blocks directly.
+                    fs.cache.set_defer_dirty(true);
+                }
+                if needs_recovery {
+                    // Replay may have overwritten the superblock itself;
+                    // refresh the in-memory copy from disk (through the
+                    // cache, so replayed blocks are seen) before clearing
+                    // RECOVER, or sync_all would write the stale
+                    // pre-replay superblock back over the replayed one.
+                    if fs.refresh_superblock().is_err() {
+                        crate::dprintln!("[jbd2] failed to re-read superblock after replay");
+                        return None;
+                    }
+                    fs.superblock.lock().feature_incompat &= !EXT4_FEATURE_INCOMPAT_RECOVER;
+                    if fs.sync_all().is_err() {
+                        crate::dprintln!("[jbd2] failed to persist recovered superblock");
+                        return None;
+                    }
+                }
+                Some(fs)
+            }
+            Err(()) => {
+                crate::dprintln!("[jbd2] journal recovery failed; refusing dirty mount");
+                None
+            }
+        }
+    }
+
+    /// Re-read the superblock from disk into the in-memory copy (through
+    /// the block cache, so journal-replayed blocks are seen).
+    fn refresh_superblock(&self) -> Result<(), ()> {
+        let (sb_block, sb_offset) = if self.block_size == 1024 { (1, 0) } else { (0, 1024) };
+        let mut buf = alloc::vec![0u8; self.block_size as usize];
+        self.read_block(sb_block, &mut buf)?;
+        if sb_offset + core::mem::size_of::<Superblock>() > buf.len() {
+            return Err(());
+        }
+        let sb = unsafe { core::ptr::read_unaligned(buf[sb_offset..].as_ptr() as *const Superblock) };
+        *self.superblock.lock() = sb;
+        Ok(())
     }
 
     /// Read a full block into `buf` (which must be `block_size` bytes).
@@ -253,6 +322,27 @@ impl Ext4Fs {
             buf[sb_offset + 0x3FC..sb_offset + 0x400].copy_from_slice(&csum.to_le_bytes());
         }
         self.write_block(sb_block, &buf)?;
+        // Journal-first durability (data=journal): commit every dirty
+        // block (superblock included) to the JBD2 ring, checkpoint home
+        // locations, then flush anything the cache still holds. The
+        // cache's defer mode (set at mount when a journal is live) keeps
+        // evictions from bypassing the journal to home locations.
+        if self.journal.lock().is_some() {
+            let pending: alloc::collections::BTreeMap<u64, Vec<u8>> =
+                self.cache.drain_dirty().into_iter().map(|(k, v)| (k as u64, v)).collect();
+            {
+                let mut jguard = self.journal.lock();
+                let j = jguard.as_mut().unwrap();
+                if !pending.is_empty() {
+                    j.commit_tx(self, &pending, &[])?;
+                }
+                j.checkpoint(self)?;
+            }
+            self.cache.set_defer_dirty(false);
+            let r = self.cache.sync();
+            self.cache.set_defer_dirty(true);
+            return r;
+        }
         self.cache.sync()
     }
 
@@ -1735,6 +1825,22 @@ impl FileNode for Ext4Node {
         st.st_mtime = inode.mtime_64();
         st.st_ctime = inode.ctime_64();
         st
+    }
+
+    fn set_times(&self, atime: Option<(i64, u32)>, mtime: Option<(i64, u32)>) -> Result<(), u64> {
+        let mut copy = *self.inode.lock();
+        if let Some((sec, nsec)) = atime {
+            // Our Inode layout has no atime_extra field, so atime keeps
+            // second precision (low 32 bits + existing epoch bits).
+            copy.atime = sec as u32;
+            let _ = nsec;
+        }
+        if let Some((sec, nsec)) = mtime {
+            copy.mtime = sec as u32;
+            copy.mtime_extra = ((sec >> 32) as u32 & 3) | ((nsec << 2) & 0xFFFF_FFFC);
+        }
+        self.fs.write_inode(self.ino, &copy).map_err(|_| EIO)?;
+        Ok(())
     }
 
     fn is_dir(&self) -> bool {

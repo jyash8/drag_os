@@ -255,7 +255,7 @@ pub fn input_register(key: usize, dev: usize) {
     // Pid read before the map lock (lock order: CPUS released first).
     // Remove after root cause.
     let opener = crate::tasks::current_thread()
-        .map(|t| t.process.lock().pid)
+        .map(|t| { let proc = t.lock().process.clone(); proc.lock().pid })
         .unwrap_or(0);
     let mut map = INPUT_DEV.lock();
     if let Some(d) = map.get_mut(&dev) {

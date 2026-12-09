@@ -1,13 +1,13 @@
 use super::*;
 
 pub static THREADS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static CHILD_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("CHILD_WAIT_QUEUE", VecDeque::new());
-pub static KEYBOARD_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("KEYBOARD_WAIT_QUEUE", VecDeque::new());
-pub static INPUT_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("INPUT_WAIT_QUEUE", VecDeque::new());
-pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("PIPE_WAIT_QUEUE", VecDeque::new());
-pub static FUTEX_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("FUTEX_WAIT_QUEUE", VecDeque::new());
-pub static SYNCOBJ_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("SYNCOBJ_WAIT_QUEUE", VecDeque::new());
-pub static IO_WAIT_QUEUE: SpinLock<VecDeque<Thread>> = SpinLock::named("IO_WAIT_QUEUE", VecDeque::new());
+pub static CHILD_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("CHILD_WAIT_QUEUE", VecDeque::new());
+pub static KEYBOARD_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("KEYBOARD_WAIT_QUEUE", VecDeque::new());
+pub static INPUT_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("INPUT_WAIT_QUEUE", VecDeque::new());
+pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("PIPE_WAIT_QUEUE", VecDeque::new());
+pub static FUTEX_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("FUTEX_WAIT_QUEUE", VecDeque::new());
+pub static SYNCOBJ_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("SYNCOBJ_WAIT_QUEUE", VecDeque::new());
+pub static IO_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("IO_WAIT_QUEUE", VecDeque::new());
 
 /// Monotonic count of io-worker wakeups (per-ring). Same lost-wakeup
 /// closure shape as PIPE_WAKE_SEQ: a worker records the sequence when
@@ -63,6 +63,11 @@ pub enum PendingBlock {
     Sleep { deadline: u64 },
     // ponytail: DRM syncobj wait. Parked on SYNCOBJ_WAIT_QUEUE; wake on signal.
     Syncobj { handle: u32, deadline: u64, pid: u64 },
+    // Virtio-gpu execbuffer completion wait. Parks on SYNCOBJ_WAIT_QUEUE
+    // (same queue discipline/purge/signal sweeps); woken by the tick reaper
+    // via wake_virtgpu_fence_waiters when the host fence resolves, or by
+    // the deadline sweep.
+    VirtgpuFence { fence_id: u64, deadline: u64, pid: u64 },
     // Kernel-thread (io_uring worker) park on its ring's work queue.
     // Lives on IO_WAIT_QUEUE; woken by `wake_io_waiters(ring_id)` with
     // the PIPE_WAKE_SEQ-style lost-wakeup re-check in the park branch.
@@ -83,13 +88,14 @@ pub enum PendingBlock {
 /// write is exactly the lock-order inversion this codebase's invariants forbid.
 pub(crate) fn dump_thread_states(reason: &str) {
     use alloc::string::ToString;
-    fn line(t: &Thread, class: &str, queue: &str) {
-        let (pid, exe) = t
+    fn line(t: &ThreadHandle, class: &str, queue: &str) {
+        let g = t.lock();
+        let (pid, exe) = g
             .process
             .try_lock()
             .map(|p| (p.pid, p.exe_path.clone()))
             .unwrap_or((0, alloc::string::String::new()));
-        let blk = match &t.pending_block {
+        let blk = match &g.pending_block {
             None => "-".to_string(),
             Some(crate::tasks::PendingBlock::Input { reader, dev }) => {
                 alloc::format!("Input{{reader={reader:#x},dev={dev}}}")
@@ -107,6 +113,9 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
                 alloc::format!("Syncobj{{handle={handle}}}")
             }
+            Some(crate::tasks::PendingBlock::VirtgpuFence { fence_id, .. }) => {
+                alloc::format!("VirtgpuFence{{id={fence_id}}}")
+            }
             Some(crate::tasks::PendingBlock::IoWait { ring_id }) => {
                 alloc::format!("IoWait{{ring={ring_id}}}")
             }
@@ -121,10 +130,10 @@ pub(crate) fn dump_thread_states(reason: &str) {
             "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={}",
             class,
             queue,
-            t.id,
+            g.id,
             pid,
             exe,
-            t.last_syscall_nr,
+            g.last_syscall_nr,
             blk
         );
     }
@@ -140,7 +149,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
     // interrupt to run. That is a self-inflicted deadlock — and the diagnostic
     // must never be able to cause the failure it is diagnosing.
     {
-        let run: Vec<Thread> = {
+        let run: Vec<ThreadHandle> = {
             let s = match SCHEDULER.try_lock() {
                 Some(s) => s,
                 _ => {
@@ -156,9 +165,24 @@ pub(crate) fn dump_thread_states(reason: &str) {
         }
     }
 
+    // TEMP-DIAG: per-CPU RQ contents + GS fault counters.
+    {
+        for cpu in 0..crate::smp::MAX_CPUS {
+            if let Some(rq) = crate::sched::RQS[cpu].try_lock() {
+                let handles = rq.snapshot_handles();
+                crate::dprintln!("[threads] RQ{} len={} min_vruntime={}", cpu, handles.len(), rq.min_vruntime);
+                for t in &handles {
+                    line(t, "RUNNABLE", &alloc::format!("rq{cpu}"));
+                }
+            } else {
+                crate::dprintln!("[threads] RQ{}: <busy>", cpu);
+            }
+        }
+    }
+
     // Running / current per CPU.
     for cpu in 0..crate::smp::MAX_CPUS {
-        let cur: Option<Thread> = crate::smp::CPUS[cpu]
+        let cur: Option<ThreadHandle> = crate::smp::CPUS[cpu]
             .try_lock()
             .and_then(|s| s.as_ref()?.current.clone());
         if let Some(t) = cur {
@@ -169,7 +193,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
     // Blocked, per queue.
     macro_rules! dump_q {
         ($q:expr, $name:expr) => {{
-            let v: Vec<Thread> = $q.lock().iter().cloned().collect();
+            let v: Vec<ThreadHandle> = $q.lock().iter().cloned().collect();
             if !v.is_empty() {
                 crate::dprintln!("[threads] blocked in {}: {}", $name, v.len());
                 for t in &v {
@@ -202,13 +226,13 @@ pub(crate) fn purge_threads_from_queues(ids: &alloc::collections::BTreeSet<u64>)
     if ids.is_empty() {
         return;
     }
-    SCHEDULER.lock().retain(|t| !ids.contains(&t.id));
-    PIPE_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    INPUT_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    KEYBOARD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
-    SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.id));
+    SCHEDULER.lock().retain(|t| !ids.contains(&t.lock().id));
+    PIPE_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    INPUT_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    KEYBOARD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
 }
 
 /// Pre-wake pass over CPUS slots for the non-futex/non-syncobj wait queues.
@@ -233,11 +257,14 @@ pub(crate) fn wake_midpark_cpus(matches: impl Fn(&PendingBlock) -> bool) -> usiz
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(p) = t.pending_block.as_ref() {
-                    if matches(p) {
-                        t.pending_block = None;
-                        cleared += 1;
-                    }
+                let mut g = t.lock();
+                let hit = match g.pending_block.as_ref() {
+                    Some(p) => matches(p),
+                    None => false,
+                };
+                if hit {
+                    g.pending_block = None;
+                    cleared += 1;
                 }
             }
         }
@@ -247,6 +274,8 @@ pub(crate) fn wake_midpark_cpus(matches: impl Fn(&PendingBlock) -> bool) -> usiz
 
 pub(crate) fn wake_pipe_waiters() {
     let mut sched = SCHEDULER.lock();
+    // Woken handles are placed on the waker's local RQ after the drain
+    // (SCHEDULER still serializes the seq bump + park re-check window).
     // Advance the sequence *before* draining the queue. A waiter that has
     // checked its buffer but has not yet parked will see the change in the
     // park branch and re-check instead of sleeping through this wake. Wakers
@@ -256,10 +285,19 @@ pub(crate) fn wake_pipe_waiters() {
     // re-check sees seq changed and resumes). Avoids INV3[park] double-owner.
     wake_midpark_cpus(|p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. } | PendingBlock::PipeWaitDeadline { .. }));
     let mut wq = PIPE_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        t.pipe_seq_baseline = seq;
-        sched.enqueue_with_boost(t, 4);
+    let mut woken: Vec<ThreadHandle> = Vec::new();
+    while let Some(t) = wq.pop_front() {
+        {
+            let mut g = t.lock();
+            g.pending_block = None;
+            g.pipe_seq_baseline = seq;
+        }
+        woken.push(t);
+    }
+    drop(wq);
+    drop(sched);
+    for t in &woken {
+        crate::sched::wake_to_local(t, 4);
     }
 }
 
@@ -272,11 +310,11 @@ pub(crate) fn wake_io_waiters(ring_id: u64) {
     let seq = IO_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     wake_midpark_cpus(|p| matches!(p, PendingBlock::IoWait { ring_id: r } if *r == ring_id));
     let mut wq = IO_WAIT_QUEUE.lock();
-    let mut kept: VecDeque<Thread> = VecDeque::new();
-    while let Some(mut t) = wq.pop_front() {
-        if matches!(t.pending_block, Some(PendingBlock::IoWait { ring_id: r }) if r == ring_id) {
-            t.pending_block = None;
-            t.pipe_seq_baseline = seq;
+    let mut kept: VecDeque<ThreadHandle> = VecDeque::new();
+    while let Some(t) = wq.pop_front() {
+        if matches!(t.lock().pending_block, Some(PendingBlock::IoWait { ring_id: r }) if r == ring_id) {
+            t.lock().pending_block = None;
+            t.lock().pipe_seq_baseline = seq;
             sched.enqueue_with_boost(t, 4);
         } else {
             kept.push_back(t);
@@ -291,9 +329,15 @@ pub(crate) fn wake_input_waiters() {
     // re-check sees the pushed event and resumes). No enqueue -> no double-owner.
     wake_midpark_cpus(|p| matches!(p, PendingBlock::Input { .. }));
     let mut wq = INPUT_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        sched.enqueue_with_boost(t, 4);
+    let mut woken: Vec<ThreadHandle> = Vec::new();
+    while let Some(t) = wq.pop_front() {
+        t.lock().pending_block = None;
+        woken.push(t);
+    }
+    drop(wq);
+    drop(sched);
+    for t in &woken {
+        crate::sched::wake_to_local(t, 4);
     }
 }
 
@@ -303,9 +347,15 @@ pub(crate) fn wake_keyboard_waiters() {
     // re-check sees the keystroke and resumes). No enqueue -> no double-owner.
     wake_midpark_cpus(|p| matches!(p, PendingBlock::Keyboard));
     let mut wq = KEYBOARD_WAIT_QUEUE.lock();
-    while let Some(mut t) = wq.pop_front() {
-        t.pending_block = None;
-        sched.enqueue_with_boost(t, 4);
+    let mut woken: Vec<ThreadHandle> = Vec::new();
+    while let Some(t) = wq.pop_front() {
+        t.lock().pending_block = None;
+        woken.push(t);
+    }
+    drop(wq);
+    drop(sched);
+    for t in &woken {
+        crate::sched::wake_to_local(t, 4);
     }
 }
 
@@ -331,9 +381,10 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, p
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
+                let pb = t.lock().pending_block;
+                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = pb {
                     if a == uaddr && pid_matches(pid) {
-                        t.pending_block = None;
+                        t.lock().pending_block = None;
                         woken += 1;
                     }
                 }
@@ -343,12 +394,12 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, p
 
     let mut wq = FUTEX_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
+    while let Some(t) = wq.pop_front() {
         if woken < max_wake
-            && matches!(t.pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && pid_matches(pid))
+            && matches!(t.lock().pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && pid_matches(pid))
         {
             let mut t = t;
-            t.pending_block = None;
+            t.lock().pending_block = None;
             sched.enqueue_with_boost(t, 4);
             woken += 1;
         } else {
@@ -372,9 +423,10 @@ pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = t.pending_block {
+                let pb = t.lock().pending_block;
+                if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = pb {
                     if h == handle && (p == pid || pid == 0) {
-                        t.pending_block = None;
+                        t.lock().pending_block = None;
                         woken += 1;
                     }
                 }
@@ -384,19 +436,89 @@ pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
 
     let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        if let Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) = t.pending_block {
-            if h == handle && (p == pid || pid == 0) {
-                let mut t = t;
-                t.pending_block = None;
-                sched.enqueue_with_boost(t, 4);
-                woken += 1;
-            } else {
-                kept.push_back(t);
-            }
+    while let Some(t) = wq.pop_front() {
+        let hit = {
+            let pb = t.lock().pending_block;
+            matches!(pb, Some(PendingBlock::Syncobj { handle: h, pid: p, .. }) if h == handle && (p == pid || pid == 0))
+        };
+        if hit {
+            t.lock().pending_block = None;
+            sched.enqueue_with_boost(t, 4);
+            woken += 1;
         } else {
             kept.push_back(t);
         }
+    }
+    *wq = kept;
+    woken
+}
+
+/// Wake virtio-gpu execbuffer waiters whose fence id is <= `max_id`.
+/// Same queue/lock discipline as `wake_syncoff_waiters`: SCHEDULER ->
+/// SYNCOBJ_WAIT_QUEUE, mid-park currents cleared without enqueue.
+pub(crate) fn wake_virtgpu_fence_waiters_up_to(max_id: u64) -> usize {
+    let mut sched = SCHEDULER.lock();
+    let mut woken = 0;
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                let pb = t.lock().pending_block;
+                if let Some(PendingBlock::VirtgpuFence { fence_id, .. }) = pb {
+                    if fence_id <= max_id {
+                        t.lock().pending_block = None;
+                        woken += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    while let Some(t) = wq.pop_front() {
+        let hit = matches!(t.lock().pending_block, Some(PendingBlock::VirtgpuFence { fence_id, .. }) if fence_id <= max_id);
+        if hit {
+            t.lock().pending_block = None;
+            sched.enqueue_with_boost(t, 4);
+            woken += 1;
+            continue;
+        }
+        kept.push_back(t);
+    }
+    *wq = kept;
+    woken
+}
+
+/// Wake virtio-gpu execbuffer waiters for exactly `fence_id` (failure and
+/// unconfirmed resolutions do not cascade to earlier fences).
+pub(crate) fn wake_virtgpu_fence_waiters_exact(fence_id: u64) -> usize {
+    let mut sched = SCHEDULER.lock();
+    let mut woken = 0;
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                let pb = t.lock().pending_block;
+                if let Some(PendingBlock::VirtgpuFence { fence_id: f, .. }) = pb {
+                    if f == fence_id {
+                        t.lock().pending_block = None;
+                        woken += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    while let Some(t) = wq.pop_front() {
+        let hit = matches!(t.lock().pending_block, Some(PendingBlock::VirtgpuFence { fence_id: f, .. }) if f == fence_id);
+        if hit {
+            t.lock().pending_block = None;
+            sched.enqueue_with_boost(t, 4);
+            woken += 1;
+            continue;
+        }
+        kept.push_back(t);
     }
     *wq = kept;
     woken
@@ -425,14 +547,15 @@ pub(crate) fn requeue_futex_waiters(
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = t.pending_block {
+                let pb = t.lock().pending_block;
+                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = pb {
                     if a == uaddr1 && pid_matches(pid) {
                         if woken < max_wake {
-                            t.pending_block = None;
+                            t.lock().pending_block = None;
                             woken += 1;
                         } else if requeued < max_requeue {
                             // Clear pending_block so it returns to userspace and locks uaddr2 directly
-                            t.pending_block = None;
+                            t.lock().pending_block = None;
                             requeued += 1;
                         }
                     }
@@ -443,18 +566,18 @@ pub(crate) fn requeue_futex_waiters(
 
     let mut wq = FUTEX_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        let is_match = match t.pending_block {
+    while let Some(t) = wq.pop_front() {
+        let is_match = match t.lock().pending_block {
             Some(PendingBlock::Futex { uaddr, pid, .. }) => uaddr == uaddr1 && pid_matches(pid),
             _ => false,
         };
         if is_match {
             if woken < max_wake {
-                t.pending_block = None;
+                t.lock().pending_block = None;
                 sched.enqueue_with_boost(t, 4);
                 woken += 1;
             } else if requeued < max_requeue {
-                if let Some(PendingBlock::Futex { ref mut uaddr, .. }) = t.pending_block {
+                if let Some(PendingBlock::Futex { ref mut uaddr, .. }) = t.lock().pending_block {
                     *uaddr = uaddr2;
                 }
                 requeued += 1;
@@ -478,13 +601,13 @@ pub(crate) fn wake_sleep_waiters_for_pid(pid: u64) {
     let mut sched = SCHEDULER.lock();
     let mut wq = FUTEX_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
-    while let Some(mut t) = wq.pop_front() {
-        let is_sleep = matches!(t.pending_block, Some(PendingBlock::Sleep { .. }));
+    while let Some(t) = wq.pop_front() {
+        let is_sleep = matches!(t.lock().pending_block, Some(PendingBlock::Sleep { .. }));
         if is_sleep {
-            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
+            let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
             match t_pid {
                 t_pid if t_pid == pid => {
-                    t.pending_block = None;
+                    t.lock().pending_block = None;
                     sched.enqueue_with_boost(t, 4);
                 }
                  _ => {
@@ -513,20 +636,21 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     // ponytail: fast path — most ticks nothing expires. Peek under the
     // wait-queue lock alone; take SCHEDULER + rebuild only when something
     // actually expired. Same expiries, same tick (rescan is full).
-    fn futex_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block,
+    fn futex_expired(t: &ThreadHandle, now: u64) -> bool {
+        matches!(t.lock().pending_block,
             Some(PendingBlock::Futex { deadline, .. }) if deadline <= now)
-            || matches!(t.pending_block,
+            || matches!(t.lock().pending_block,
             Some(PendingBlock::Sleep { deadline }) if deadline <= now)
     }
-    fn epoll_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block,
+    fn epoll_expired(t: &ThreadHandle, now: u64) -> bool {
+        matches!(t.lock().pending_block,
             Some(PendingBlock::EpollWait { deadline }) if deadline <= now)
-            || matches!(t.pending_block,
+            || matches!(t.lock().pending_block,
                 Some(PendingBlock::PipeWaitDeadline { deadline }) if deadline <= now)
     }
-    fn syncobj_expired(t: &Thread, now: u64) -> bool {
-        matches!(t.pending_block, Some(PendingBlock::Syncobj { deadline, .. }) if deadline <= now)
+    fn syncobj_expired(t: &ThreadHandle, now: u64) -> bool {
+        matches!(t.lock().pending_block, Some(PendingBlock::Syncobj { deadline, .. }) if deadline <= now)
+            || matches!(t.lock().pending_block, Some(PendingBlock::VirtgpuFence { deadline, .. }) if deadline <= now)
     }
     let mut woken = 0;
     // Futex + Sleep deadlines (both live on FUTEX_WAIT_QUEUE).
@@ -535,10 +659,9 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
         let mut sched = SCHEDULER.lock();
         let mut wq = FUTEX_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
-        while let Some(mut t) = wq.pop_front() {
+        while let Some(t) = wq.pop_front() {
             if futex_expired(&t, now) {
-                let mut t = t;
-                t.pending_block = None;
+                t.lock().pending_block = None;
                 sched.enqueue_with_boost(t, 4);
                 woken += 1;
             } else {
@@ -553,10 +676,9 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
         let mut sched = SCHEDULER.lock();
         let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
-        while let Some(mut t) = wq.pop_front() {
+        while let Some(t) = wq.pop_front() {
             if syncobj_expired(&t, now) {
-                let mut t = t;
-                t.pending_block = None;
+                t.lock().pending_block = None;
                 sched.enqueue_with_boost(t, 4);
                 woken += 1;
             } else {
@@ -571,10 +693,9 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
         let mut sched = SCHEDULER.lock();
         let mut wq = PIPE_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
-        while let Some(mut t) = wq.pop_front() {
+        while let Some(t) = wq.pop_front() {
             if epoll_expired(&t, now) {
-                let mut t = t;
-                t.pending_block = None;
+                t.lock().pending_block = None;
                 sched.enqueue_with_boost(t, 4);
                 woken += 1;
             } else {
@@ -633,7 +754,7 @@ pub(crate) fn park_until_stopped_cleared<F: FnMut() -> bool>(mut pred: F) {
 pub(crate) fn set_current_pending_block(pb: Option<PendingBlock>) {
     let cpu_id = crate::smp::current_cpu_id();
     if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
-        t.pending_block = pb;
+        t.lock().pending_block = pb;
     }
 }
 
@@ -652,14 +773,14 @@ pub(crate) fn set_current_pending_block(pb: Option<PendingBlock>) {
 pub(crate) fn wake_blocked_for_pid(pid: u64) {
     let mut sched = SCHEDULER.lock();
 
-    let mut sweep = |wq: &'static SpinLock<VecDeque<Thread>>| {
+    let mut sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
         let mut q = wq.lock();
         let mut kept = VecDeque::with_capacity(q.len());
-        while let Some(mut t) = q.pop_front() {
-            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
+        while let Some(t) = q.pop_front() {
+            let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
             match t_pid {
                 t_pid if t_pid == pid => {
-                    t.pending_block = None;
+                    t.lock().pending_block = None;
                     sched.enqueue_with_boost(t, 4);
                 }
                  _ => {
@@ -698,9 +819,8 @@ pub(crate) fn wake_jobcontrol_waiters() {
         let mut q = PIPE_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(q.len());
         while let Some(t) = q.pop_front() {
-            if t.pending_block == Some(PendingBlock::JobControl) {
-                let mut t = t;
-                t.pending_block = None;
+            if t.lock().pending_block == Some(PendingBlock::JobControl) {
+                t.lock().pending_block = None;
                 sched.enqueue_with_boost(t, 4);
             } else {
                 kept.push_back(t);
@@ -712,7 +832,7 @@ pub(crate) fn wake_jobcontrol_waiters() {
     }
 
 pub(crate) fn block_current_thread(target: PendingBlock) {
-    let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
+    let is_zombie = current_thread().map(|t| { let proc = t.lock().process.clone(); proc.lock().status == ProcessStatus::Zombie }).unwrap_or(false);
     if is_zombie {
         exit_current_thread(0);
     }
@@ -724,7 +844,8 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
     // don't block—let it be delivered on return to user mode.
     {
         let t = current_thread().expect("block_current_thread: no current thread");
-        let p = t.process.lock();
+        let proc = t.lock().process.clone();
+        let p = proc.lock();
         if p.pending & (1u64 << 16) != 0 {
             return;
         }
@@ -733,7 +854,7 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
     // that only the CPU currently running this thread can ever see it.
     let cpu_id = crate::smp::current_cpu_id();
     if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
-        t.pending_block = Some(target);
+        t.lock().pending_block = Some(target);
     }
     unsafe {
         // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).
@@ -745,9 +866,9 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
     // When we resume here, we've been woken up and rescheduled.
     let cpu_id = crate::smp::current_cpu_id();
     if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
-        t.pending_block = None;
+        t.lock().pending_block = None;
     }
-    let is_zombie = current_thread().map(|t| t.process.lock().status == ProcessStatus::Zombie).unwrap_or(false);
+    let is_zombie = current_thread().map(|t| { let proc = t.lock().process.clone(); proc.lock().status == ProcessStatus::Zombie }).unwrap_or(false);
     if is_zombie {
         exit_current_thread(0);
     }

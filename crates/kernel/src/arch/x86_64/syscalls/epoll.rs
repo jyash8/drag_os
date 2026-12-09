@@ -42,10 +42,10 @@ pub struct Itimerspec {
     pub it_value: Timespec,
 }
 
-fn current_pid_and_thread() -> Option<(u64, Arc<crate::tasks::Thread>)> {
+fn current_pid_and_thread() -> Option<(u64, crate::tasks::ThreadHandle)> {
     let t = crate::tasks::current_thread()?;
-    let pid = t.process.lock().pid;
-    Some((pid, Arc::new(t)))
+    let pid = { let proc = t.lock().process.clone(); proc.lock().pid };
+    Some((pid, t))
 }
 
 pub fn on_close(_fd: usize) {}
@@ -82,7 +82,7 @@ pub fn sys_inotify_add_watch(fd: i32, path_ptr: u64, mask: u32) -> u64 {
         Some(t) => t,
         None => return ESRCH as u64,
     };
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let arc_vnode = match p.fd_table.get(fd as usize).and_then(|s| s.clone()) {
         Some(v) => v,
         None => {
@@ -116,7 +116,7 @@ pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> u64 {
         Some(t) => t,
         None => return ESRCH as u64,
     };
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let arc_vnode = match p.fd_table.get(fd as usize).and_then(|s| s.clone()) {
         Some(v) => v,
         None => {
@@ -142,7 +142,7 @@ pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> u64 {
 
 pub fn alloc_fd_for_vnode(vnode: VNode, flags: u64) -> Result<(u64, usize), u64> {
     let (pid, thread) = current_pid_and_thread().ok_or(ESRCH)?;
-    let mut p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
     let arc_vnode = Arc::new(SpinLock::new(OpenFile {
         vnode,
         flags,
@@ -174,7 +174,7 @@ pub fn monotonic_now_ns() -> u64 {
 fn get_epoll_instance(epfd: i32) -> Option<Arc<SpinLock<EpollInstance>>> {
     if epfd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let vnode_arc = p.fd_table.get(epfd as usize).cloned().flatten()?;
     let open_file = vnode_arc.lock();
     match &open_file.vnode {
@@ -186,7 +186,7 @@ fn get_epoll_instance(epfd: i32) -> Option<Arc<SpinLock<EpollInstance>>> {
 fn get_timerfd_state(fd: i32) -> Option<Arc<SpinLock<TimerFdState>>> {
     if fd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let vnode_arc = p.fd_table.get(fd as usize).cloned().flatten()?;
     let open_file = vnode_arc.try_lock()?;
     match &open_file.vnode {
@@ -198,7 +198,7 @@ fn get_timerfd_state(fd: i32) -> Option<Arc<SpinLock<TimerFdState>>> {
 fn get_eventfd_state(fd: i32) -> Option<Arc<SpinLock<EventFdState>>> {
     if fd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
-    let p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     let vnode_arc = p.fd_table.get(fd as usize).cloned().flatten()?;
     let open_file = vnode_arc.try_lock()?;
     match &open_file.vnode {
@@ -386,8 +386,17 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
         crate::dprintln!("sys_epoll_ctl: epfd={} op={} fd={} -> EBADF", epfd, op, fd);
         return EBADF;
     }
-    if crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0) == 3 {
+    if crate::tasks::current_thread().map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 3 {
         crate::dprintln!("[dbus-epoll-ctl] epfd={} op={} fd={}", epfd, op, fd);
+    }
+    // TEMP-DIAG (ffspin): rate-limited epoll_ctl trace; REMOVE after diagnosis.
+    if crate::tasks::get_current_pid() == 8 {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 60 {
+            crate::dprintln!("[ffepctl] n={} epfd={} op={} fd={}", n, epfd, op, fd);
+        }
     }
 
     let epoll_arc = match get_epoll_instance(epfd) {
@@ -450,7 +459,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
 pub fn note_accept_drained(listener_fd: i32) {
     let instances: Vec<alloc::sync::Arc<SpinLock<EpollInstance>>> = {
         let Some(t) = crate::tasks::current_thread() else { return };
-        let p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         p.fd_table
             .iter()
             .filter_map(|slot| slot.as_ref())
@@ -483,7 +492,7 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
         None => return EPOLLERR,
     };
     let (vnode_opt, fd_len) = {
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
         (p.fd_table.get(ufd).cloned().flatten(), p.fd_table.len())
     };
 
@@ -572,6 +581,17 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                     if crate::drivers::drm::events_pending() {
                         rev |= EPOLLIN;
                     }
+                    rev
+                }
+                VNode::SyncFile { fence } => {
+                    if fence.is_signaled() { EPOLLIN | EPOLLOUT } else { 0 }
+                }
+                VNode::SndPcmDevice { sub } => {
+                    let r = sub.poll();
+                    let mut rev = 0;
+                    if r & 0x1 != 0 { rev |= EPOLLIN; }
+                    if r & 0x4 != 0 { rev |= EPOLLOUT; }
+                    if r & 0x8 != 0 { rev |= EPOLLERR; }
                     rev
                 }
                 VNode::InputEventDevice { minor } | VNode::InputMiceDevice { minor } => {
@@ -700,8 +720,8 @@ fn epoll_wait_with_mask(
 
     let saved = match crate::tasks::current_thread() {
         Some(mut t) => {
-            let saved = t.sigmask;
-            t.sigmask = new_mask;
+            let saved = t.lock().sigmask;
+            t.lock().sigmask = new_mask;
             crate::tasks::set_current_thread(Some(t));
             saved
         }
@@ -713,7 +733,7 @@ fn epoll_wait_with_mask(
     // Every return path restores the caller's mask, including the ones taken
     // after the wait was parked and resumed.
     if let Some(mut t) = crate::tasks::current_thread() {
-        t.sigmask = saved;
+        t.lock().sigmask = saved;
         crate::tasks::set_current_thread(Some(t));
     }
     // Restoring the mask can release a signal that arrived while blocked.
@@ -818,7 +838,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         // reproducible whenever a process epolls something whose readiness
         // check touches its own epoll set — zellij's client does.
         if let Some(mut t) = crate::tasks::current_thread() {
-            t.pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+            t.lock().pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
             crate::tasks::set_current_thread(Some(t));
         }
         let interest_snapshot: Vec<(i32, EpollEvent)> = {
@@ -903,6 +923,15 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         }
 
         if count > 0 {
+            // TEMP-DIAG (ffspin): rate-limited ready trace; REMOVE after diagnosis.
+            if pid == 8 {
+                use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Relaxed);
+                if n < 40 {
+                    crate::dprintln!("[ffepwait] n={} epfd={} count={}", n, epfd, count);
+                }
+            }
             return count as u64;
         }
         if timeout == 0 {
@@ -928,6 +957,16 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                 return 0;
             }
         }
+        // TEMP-DIAG (ffspin): rate-limited park trace; REMOVE after diagnosis.
+        if pid == 8 {
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n < 40 {
+                let n_interest = epoll_arc.lock().interest.len();
+                crate::dprintln!("[ffeppark] n={} epfd={} timeout={} deadline={} interest={}", n, epfd, timeout, park_deadline, n_interest);
+            }
+        }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::EpollWait { deadline: park_deadline });
         // After being woken (e.g. by SIGCHLD from a session child exit),
         // check for pending signals and return EINTR so userspace can
@@ -935,8 +974,8 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         // and close the SSH channel).
         {
             let t = crate::tasks::current_thread().expect("epoll_wait: no current thread");
-            let p = t.process.lock();
-            if (t.pending | p.pending) != 0 {
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+            if (t.lock().pending | p.pending) != 0 {
                 return (-4i64) as u64; // EINTR
             }
         }

@@ -201,7 +201,27 @@ pub struct VirtQueue {
     /// a fixed array: a queue of 256 would otherwise need 32 bytes of bitmap
     /// per queue, and the control queue only ever needs a handful.
     in_flight: [bool; MAX_INFLIGHT],
+    /// Descriptor chain owned by each allocated head (head > 0 paths).
+    ///
+    /// `push_at` allocates the non-head descriptors from the same free set
+    /// Ferrite's freelist uses, so chains are linked by `next` pointers
+    /// rather than assumed contiguous. The old contiguous assumption let a
+    /// second outstanding submit reuse the first chain's second descriptor.
+    chain_descs: [[u16; MAX_CHAIN]; MAX_INFLIGHT],
+    chain_len: [u8; MAX_INFLIGHT],
+    /// FIFO of completions consumed while waiting for a *different* head.
+    ///
+    /// A synchronous waiter must not discard another command's used-ring
+    /// entry: its per-head response slot is still unread, and losing the
+    /// entry loses the fence/context retirement with it. Entries stay
+    /// allocated here until `try_retire`/`pop_retired` hands them to the
+    /// reaper, which is the single completion-dispatch point.
+    retired_heads: [u16; MAX_INFLIGHT],
+    retired_lens: [u32; MAX_INFLIGHT],
+    retired_count: usize,
 }
+
+const MAX_CHAIN: usize = 8;
 
 /// Descriptors that may be outstanding at once. Deeper than any single virtio
 /// GPU client needs, and small enough that `in_flight` is a fixed array.
@@ -234,6 +254,11 @@ impl VirtQueue {
             last_used: 0,
             notify_addr: notify.0 + u64::from(notify_off) * u64::from(multiplier),
             in_flight: [false; MAX_INFLIGHT],
+            chain_descs: [[0; MAX_CHAIN]; MAX_INFLIGHT],
+            chain_len: [0; MAX_INFLIGHT],
+            retired_heads: [0; MAX_INFLIGHT],
+            retired_lens: [0; MAX_INFLIGHT],
+            retired_count: 0,
         })
     }
 
@@ -259,17 +284,59 @@ impl VirtQueue {
     /// For the error paths: a command that could not even be submitted must
     /// not consume queue depth.
     pub fn release_head(&mut self, head: u16) {
-        if (head as usize) < MAX_INFLIGHT {
-            self.in_flight[head as usize] = false;
+        let h = head as usize;
+        if h >= MAX_INFLIGHT {
+            return;
         }
+        let len = self.chain_len[h] as usize;
+        for i in 0..len {
+            let d = self.chain_descs[h][i] as usize;
+            if d < MAX_INFLIGHT {
+                self.in_flight[d] = false;
+            }
+        }
+        self.chain_len[h] = 0;
+        self.in_flight[h] = false;
+    }
+
+    fn record_retired(&mut self, id: u16, len: u32) {
+        if id == 0 || (id as usize) >= MAX_INFLIGHT {
+            return;
+        }
+        if self.retired_heads[..self.retired_count].contains(&id) {
+            return;
+        }
+        if self.retired_count >= MAX_INFLIGHT {
+            return;
+        }
+        self.retired_heads[self.retired_count] = id;
+        self.retired_lens[self.retired_count] = len;
+        self.retired_count += 1;
+    }
+
+    fn take_retired(&mut self, head: u16) -> Option<u32> {
+        let pos = self.retired_heads[..self.retired_count]
+            .iter()
+            .position(|&h| h == head)?;
+        let len = self.retired_lens[pos];
+        for i in pos + 1..self.retired_count {
+            self.retired_heads[i - 1] = self.retired_heads[i];
+            self.retired_lens[i - 1] = self.retired_lens[i];
+        }
+        self.retired_count -= 1;
+        self.release_head(head);
+        Some(len)
     }
 
     /// Drain newly-retired used-ring entries, returning any that match `head`.
     ///
-    /// Advances `last_used` past every entry examined, so a completion for a
-    /// *different* head is consumed and discarded rather than blocking the one
-    /// we asked about. That is the whole point of a multi-outstanding queue:
-    /// completions arrive in submission order but callers wait on their own.
+    /// Advances `last_used` past every entry examined. A completion for a
+    /// *different* head is NOT discarded: it is queued in `retired_*` for
+    /// the reaper (Linux's reclaim list) and its descriptors stay allocated
+    /// until the reaper has read that head's response slot. The matched
+    /// head is likewise left allocated; the caller releases it only when
+    /// it has consumed the response (`wait_for_budget` does so on return,
+    /// `try_retire`/`pop_retired` do so when handing the head over).
     fn consume_used_until(&mut self, head: u16) -> Option<u32> {
         let base = (self.used.virt_addr().0 + 4) as *const u32;
         loop {
@@ -292,13 +359,49 @@ impl VirtQueue {
             let len = unsafe { read_volatile(base.add(slot * 2 + 1)) };
             self.last_used = self.last_used.wrapping_add(1);
             let matched = id as u16 == head;
-            if (id as usize) < MAX_INFLIGHT {
-                self.in_flight[id as usize] = false;
-            }
             if matched {
                 return Some(len);
             }
+            self.record_retired(id as u16, len);
         }
+    }
+
+    /// Pop the next retired head in used-ring (FIFO) order, regardless of id.
+    ///
+    /// This is the reaper's entry point: Linux's
+    /// `virtio_gpu_dequeue_ctrl_func` walks completions in ring order and
+    /// invokes each command's callback, so fences retire in the order the
+    /// host completed them instead of descriptor-number order. Heads
+    /// already consumed by a synchronous waiter come first (they retired
+    /// earlier); fresh used-ring entries follow. The returned head's
+    /// descriptors are released here -- callers hold the device lock while
+    /// reading the response slot, so reuse cannot race the read.
+    pub fn pop_retired(&mut self) -> Option<(u16, u32)> {
+        if self.retired_count > 0 {
+            let head = self.retired_heads[0];
+            let len = self.retired_lens[0];
+            for i in 1..self.retired_count {
+                self.retired_heads[i - 1] = self.retired_heads[i];
+                self.retired_lens[i - 1] = self.retired_lens[i];
+            }
+            self.retired_count -= 1;
+            self.release_head(head);
+            return Some((head, len));
+        }
+        let used_idx = unsafe {
+            read_volatile((self.used.virt_addr().0 + 2) as *const u16)
+        };
+        if used_idx == self.last_used {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let slot = (self.last_used & (self.size - 1)) as usize;
+        let base = (self.used.virt_addr().0 + 4) as *const u32;
+        let id = unsafe { read_volatile(base.add(slot * 2)) } as u16;
+        let len = unsafe { read_volatile(base.add(slot * 2 + 1)) };
+        self.last_used = self.last_used.wrapping_add(1);
+        self.release_head(id);
+        Some((id, len))
     }
 
     /// As `consume_used_until`, but reports the device-written response length.
@@ -312,8 +415,25 @@ impl VirtQueue {
     /// The length matters: see `consume_used_until`. Callers that only care
     /// whether the command completed can ignore it.
     pub fn wait_for(&mut self, head: u16) -> Result<u32, &'static str> {
-        for _ in 0..1_000_000 {
+        self.wait_for_budget(head, 1_000_000)
+    }
+
+    /// As `wait_for`, with an explicit spin budget. GPU submits can take
+    /// the host far longer than block/network commands (a full-frame
+    /// virgl submit under emulation): timing out there does not just
+    /// fail one submit, the late completion later masquerades as the
+    /// next command's response on the reused head. Callers that submit
+    /// large GPU work pass a budget orders of magnitude larger.
+    pub fn wait_for_budget(&mut self, head: u16, spins: u32) -> Result<u32, &'static str> {
+        if let Some(len) = self.take_retired(head) {
+            return Ok(len);
+        }
+        for _ in 0..spins {
             if let Some(len) = self.consume_used_until(head) {
+                // Caller holds the device lock and reads this head's
+                // response before unlocking, so releasing the descriptors
+                // now cannot race a reuse of the slot buffers.
+                self.release_head(head);
                 return Ok(len);
             }
             core::hint::spin_loop();
@@ -322,31 +442,88 @@ impl VirtQueue {
         Err("virtio device timeout")
     }
 
-    /// Non-blocking completion check for one head.
-    pub fn try_retire(&mut self, head: u16) -> bool {
-        self.consume_used_len(head).is_some()
+    /// Allocate a head, publish the chain, and spin-wait for its
+    /// completion (non-matching completions are recorded for the reaper).
+    ///
+    /// This is the synchronous-command path on multi-outstanding queues:
+    /// every chain -- sync or async -- takes its descriptors from the one
+    /// free set, so a legacy contiguous chain can never alias an async
+    /// submit's descriptors (the overlap that corrupted both chains).
+    pub fn push_wait_alloc(&mut self, parts: &[(u64, u32, u16)]) -> Result<u32, &'static str> {
+        let head = self.alloc_head().ok_or("no free descriptor")?;
+        if let Err(e) = self.push_at(head, parts) {
+            self.release_head(head);
+            return Err(e);
+        }
+        self.wait_for_budget(head, 100_000_000)
     }
 
-    /// Writes a descriptor chain starting at `head` and kicks the device.
+    /// Non-blocking completion check for one head.
+    pub fn try_retire(&mut self, head: u16) -> bool {
+        if self.take_retired(head).is_some() {
+            return true;
+        }
+        if self.consume_used_len(head).is_some() {
+            self.release_head(head);
+            return true;
+        }
+        false
+    }
+
+    /// Writes a descriptor chain rooted at `head` and kicks the device.
     ///
-    /// `head` is the descriptor index reserved by `alloc_head`; the chain is
-    /// written at `head..head+parts.len()` and `head` is published to the
-    /// avail ring. Chains are therefore per-command rather than all starting at
-    /// descriptor 0, which is what allows depth > 1.
+    /// `head` is the descriptor index reserved by `alloc_head`. For an
+    /// allocated head (> 0) the remaining descriptors are taken from the
+    /// free set and linked through `next` pointers -- the Ferrite/Linux
+    /// freelist shape -- never assumed contiguous, so two outstanding
+    /// chains cannot share a descriptor. Head 0 keeps the legacy
+    /// contiguous layout used by the synchronous net/blk/GPU commands.
     pub fn push_at(&mut self, head: u16, parts: &[(u64, u32, u16)]) -> Result<(), &'static str> {
         let h = head as usize;
-        if parts.len() > self.size as usize || h + parts.len() > self.size as usize {
+        if parts.is_empty() || parts.len() > self.size as usize {
             return Err("descriptor chain too long");
+        }
+        let mut descs = [0u16; MAX_CHAIN];
+        if head == 0 {
+            if h + parts.len() > self.size as usize {
+                return Err("descriptor chain too long");
+            }
+            for (i, d) in descs.iter_mut().enumerate().take(parts.len()) {
+                *d = (h + i) as u16;
+            }
+        } else {
+            if h >= MAX_INFLIGHT || parts.len() > MAX_CHAIN || self.chain_len[h] != 0 {
+                return Err("descriptor chain too long");
+            }
+            descs[0] = head;
+            let slots = core::cmp::min(self.size as usize, MAX_INFLIGHT);
+            for i in 1..parts.len() {
+                let free = (1..slots).find(|&d| !self.in_flight[d]);
+                match free {
+                    Some(d) => {
+                        self.in_flight[d] = true;
+                        descs[i] = d as u16;
+                    }
+                    None => {
+                        for allocated in &descs[1..=i] {
+                            self.in_flight[*allocated as usize] = false;
+                        }
+                        return Err("no free descriptor");
+                    }
+                }
+            }
+            self.chain_descs[h] = descs;
+            self.chain_len[h] = parts.len() as u8;
         }
         let desc = self.desc.as_mut_ptr() as *mut VirtqDesc;
         for (i, (addr, len, flags)) in parts.iter().enumerate() {
             let last = i + 1 == parts.len();
             unsafe {
-                let d = &mut *desc.add(h + i);
+                let d = &mut *desc.add(descs[i] as usize);
                 d.addr = *addr;
                 d.len = *len;
                 d.flags = *flags;
-                d.next = if last { 0 } else { (h + i + 1) as u16 };
+                d.next = if last { 0 } else { descs[i + 1] };
                 if !last {
                     d.flags |= VIRTQ_DESC_F_NEXT;
                 }

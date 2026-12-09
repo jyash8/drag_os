@@ -51,6 +51,34 @@ pub fn pack_dirent64(
     reclen
 }
 
+/// Packs one legacy `linux_dirent` record (getdents, syscall 78):
+/// `u64 d_ino, u64 d_off, u16 d_reclen, char d_name[]`, with `d_type`
+/// stored in the LAST byte of the record (there is no type field in
+/// the legacy struct). reclen includes room for the NUL terminator
+/// plus that trailing type byte, padded to 8-byte alignment.
+/// Returns 0 when the record does not fit in `buf`.
+pub fn pack_dirent(
+    buf: &mut [u8],
+    d_ino: u64,
+    d_off: i64,
+    d_type: u8,
+    name: &str,
+) -> usize {
+    let name_len = name.len();
+    let needed = 18 + name_len + 1; // header + name + NUL
+    let reclen = (needed + 1).div_ceil(8) * 8; // +1: trailing d_type byte
+    if reclen > buf.len() {
+        return 0;
+    }
+    buf[0..8].copy_from_slice(&d_ino.to_ne_bytes());
+    buf[8..16].copy_from_slice(&d_off.to_ne_bytes());
+    buf[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+    buf[18..18 + name_len].copy_from_slice(name.as_bytes());
+    buf[18 + name_len] = 0; // NUL terminator
+    buf[reclen - 1] = d_type;
+    reclen
+}
+
 /// Walks a TAR archive and packs one or more `linux_dirent64` records for the
 /// immediate children of `dir_name` into `out`.
 ///
@@ -68,6 +96,7 @@ pub fn list_dir_into(
     dir_name: &str,
     cursor: usize,
     out: &mut [u8],
+    is64: bool,
 ) -> (usize, usize) {
     let prefix = if dir_name == "/" {
         alloc::string::String::new()
@@ -113,19 +142,17 @@ pub fn list_dir_into(
         off += 512 + size + padding;
     }
 
-    // Emit dirent64 records from `cursor` onward.
+    // Emit dirent records from `cursor` onward (64-bit or legacy format).
     let mut written: usize = 0;
     let mut new_cursor = children.len();
     for (i, (name, is_dir)) in children.iter().enumerate().skip(cursor) {
         let d_type = if *is_dir { DT_DIR } else { DT_REG };
         let d_off = (i as i64) + 1;
-        let rec = pack_dirent64(
-            &mut out[written..],
-            i as u64,
-            d_off,
-            d_type,
-            name,
-        );
+        let rec = if is64 {
+            pack_dirent64(&mut out[written..], i as u64, d_off, d_type, name)
+        } else {
+            pack_dirent(&mut out[written..], i as u64, d_off, d_type, name)
+        };
         if rec == 0 {
             new_cursor = i;
             break;
@@ -186,7 +213,7 @@ mod tests {
         mk(b"./b/c.txt", 5, b"hello", &mut archive[1024..2048]);
 
         let mut out = [0u8; 256];
-        let (written, cursor) = list_dir_into(&archive, "/", 0, &mut out);
+        let (written, cursor) = list_dir_into(&archive, "/", 0, &mut out, true);
         assert!(written > 0);
         // Expect children: a.txt and b (dedup, keep order). b is dir.
         assert!(cursor > 0);

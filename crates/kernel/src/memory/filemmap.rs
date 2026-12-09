@@ -26,7 +26,10 @@ use alloc::sync::Arc;
 use crate::arch::sync::spinlock::SpinLock;
 use crate::fs::vfs::{vnode_cache_id, OpenFile, VNode};
 use crate::memory::dsocache;
-use crate::memory::space::{demand_paging_fault_use_frame, demand_paging_fault_with_source, mark_cow, unmap_user_range};
+use crate::memory::space::{
+    demand_paging_fault_use_frame, demand_paging_fault_with_source, mark_cow, try_lock_spin,
+    unmap_user_range,
+};
 use crate::memory::vma::{Vma, VmaKind, MAP_PRIVATE};
 use crate::memory::FRAME_ALLOCATOR;
 use shared::boot::boot_info::HHDM_BASE;
@@ -38,7 +41,13 @@ use shared::memory::flags::{prot_to_flags, PageTableFlags};
 ///
 /// VNode types that are seekable, pageable, regular files (not dirs/pipes/dev).
 fn is_regular_vnode(v: &VNode) -> bool {
-    matches!(v, VNode::InitrdFile { .. } | VNode::BlockFile { .. } | VNode::FsNode { .. })
+    match v {
+        // A directory FsNode passed this check before, so mmap(dirfd)
+        // fabricated demand entries that faulted unresolvably on touch.
+        VNode::FsNode { node, .. } => !node.is_dir(),
+        VNode::InitrdFile { .. } | VNode::BlockFile { .. } => true,
+        _ => false,
+    }
 }
 
 /// Resolves an fd to its OpenFile in the current process's fd table.
@@ -46,7 +55,8 @@ fn is_regular_vnode(v: &VNode) -> bool {
 /// disturbed; no `set_current_thread` call is needed after this.
 fn openfile_from_fd(fd: u32) -> Option<alloc::sync::Arc<SpinLock<OpenFile>>> {
     let t = crate::tasks::current_thread()?;
-    let p = t.process.lock();
+    let proc = t.lock().process.clone();
+    let p = proc.lock();
     p.fd_table.get(fd as usize)?.clone()
 }
 
@@ -106,10 +116,23 @@ pub fn mmap_file(
         return EINVAL;
     }
 
-    // Record the VMA.  No PTEs are installed here.
+    // Record the VMA under mm-WRITE, held across the VMA-list mutation,
+    // the PTE teardown of any replaced range, and the demand-placeholder
+    // install below. The old order (mutate the VMA list under
+    // process.lock(), only then take mm-write to unmap) left a window in
+    // which a concurrent fault could snapshot the NEW VMA while the leaf
+    // still held a frame installed under the OLD VMA — installs then
+    // landed stale/wrong frames (or spurious-conflicted) at the VA.
+    // Lock order mm_lock -> process.lock() -> FRAME_ALLOCATOR is the
+    // established one (AGENTS.md §1); the guard is dropped before
+    // MAP_POPULATE prefaulting, whose faults take mm-read (taking read
+    // under our own write would self-deadlock).
     let t = crate::tasks::current_thread().expect("mmap with no current thread");
+    let mm_arc = t.lock().mm_lock.clone();
+    let _mm_guard = mm_arc.write();
     let (vaddr, need_unmap, cr3, res) = {
-        let mut p = t.process.lock();
+        let proc = t.lock().process.clone();
+        let mut p = proc.lock();
 
         let vaddr = if (flags & MAP_FIXED) != 0 {
             addr
@@ -124,9 +147,15 @@ pub fn mmap_file(
             base
         };
 
+        // Hold the VMA lock across the whole check/remove/insert sequence
+        // so a concurrent fault snapshot can never observe the
+        // half-updated list (order: mm-write -> process.lock() -> vmas).
+        // Taken after the mmap_base bump above (which mutates `p`).
+        let mut vg = p.mm.vmas.lock();
+
         // MAP_FIXED_NOREPLACE with aligned nonzero hint: EEXIST on overlap.
         if (flags & 0x100000) != 0 && (flags & MAP_FIXED) == 0 && addr != 0 && addr % PAGE_SIZE as u64 == 0 {
-            let overlaps = p.vmas.vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end);
+            let overlaps = vg.vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end);
             if overlaps {
                 return EEXIST;
             }
@@ -136,7 +165,7 @@ pub fn mmap_file(
         // then (re)insert. The musl loader maps a whole DSO and then MAP_FIXEDs
         // individual segments over it, so replacement is required for POSIX.
         let need_unmap = if (flags & MAP_FIXED) != 0 {
-            let removed = p.vmas.remove_range(vaddr, vaddr + aligned_len);
+            let removed = vg.remove_range(vaddr, vaddr + aligned_len);
             !removed.is_empty()
         } else {
             false
@@ -151,7 +180,7 @@ pub fn mmap_file(
         };
 
         let cr3 = p.cr3;
-        let res = match p.vmas.insert(vma) {
+        let res = match vg.insert(vma) {
             Ok(_) => vaddr,
             Err(_) => ENOMEM,
         };
@@ -160,9 +189,8 @@ pub fn mmap_file(
     };
 
     if need_unmap {
-        // mm-write before FRAME_ALLOCATOR (unmap_user_range contract).
-        let mm_arc = crate::tasks::current_thread().map(|t| t.mm_lock.clone());
-        let _mm_guard = mm_arc.as_ref().map(|l| l.write());
+        // mm-write already held (acquired above, before the VMA-list
+        // mutation); unmap_user_range's contract is mm-write first.
         let mut alloc = FRAME_ALLOCATOR.lock();
         unmap_user_range(vaddr, vaddr + aligned_len, &mut *alloc, HHDM_BASE.0);
     }
@@ -174,10 +202,14 @@ pub fn mmap_file(
         unsafe {
             crate::arch::x86_64::cpu::write_cr3(cr3);
         }
-        if (flags & 0x8000) != 0 {
-            // MAP_POPULATE: prefault the range (errors ignored).
-            let _ = crate::memory::space::validate_user_read_range(vaddr, aligned_len as usize);
-        }
+    }
+    // mm-write guard drops here (end of scope): MAP_POPULATE prefaulting
+    // faults take mm-read and must not run under our own write lock.
+    drop(_mm_guard);
+
+    if res == vaddr && (flags & 0x8000) != 0 {
+        // MAP_POPULATE: prefault the range (errors ignored).
+        let _ = crate::memory::space::validate_user_read_range(vaddr, aligned_len as usize);
     }
 
     res
@@ -195,12 +227,17 @@ enum FileSnap {
     File { file: Arc<SpinLock<OpenFile>>, vma_off: u64, page: u64 },
 }
 
+/// Snapshot under `Mm.vmas` lock only (Ferrite shape): callers hold the
+/// mm-read lock, which excludes every VMA mutator (all take mm-write
+/// before touching the list), so the blocking spinlock here is held only
+/// for the list scan itself — no `process.lock()` involvement, hence no
+/// spin-budget expiry and no same-CPU reentry class at all.
 fn snapshot_file_vma(
-    proc: &Arc<SpinLock<crate::tasks::Process>>,
+    mm: &Arc<crate::memory::vma::Mm>,
     cr2: u64,
 ) -> Option<(FileSnap, u64, bool)> {
-    let p = proc.lock();
-    let v = p.vmas.find(cr2)?;
+    let g = mm.vmas.lock();
+    let Some(v) = g.find(cr2) else { return None };
     let (snap, prot, is_private) = match &v.kind {
         VmaKind::MappedFile { inode, offset } => (
             FileSnap::Mapped {
@@ -230,12 +267,12 @@ fn snapshot_file_vma(
 /// that mm-read alone doesn't cover — e.g. a wrong-process fault
 /// capture). Mirrors Ferrite's `same_file && same_idx` check.
 fn reverified(
-    proc: &Arc<SpinLock<crate::tasks::Process>>,
+    mm: &Arc<crate::memory::vma::Mm>,
     cr2: u64,
     snap: &FileSnap,
 ) -> bool {
-    let p = proc.lock();
-    let Some(v) = p.vmas.find(cr2) else { return false };
+    let g = mm.vmas.lock();
+    let Some(v) = g.find(cr2) else { return false };
     let page = (cr2 - v.start) / PAGE_SIZE as u64;
     match (&v.kind, snap) {
         (VmaKind::File { file, offset }, FileSnap::File { file: sf, vma_off, page: sp }) => {
@@ -359,7 +396,7 @@ fn drop_cache_ref(inode: u64, page_offset: u64) {
 }
 
 fn file_demand_paging_fault(
-    proc: &Arc<SpinLock<crate::tasks::Process>>,
+    mm: &Arc<crate::memory::vma::Mm>,
     snap: &FileSnap,
     prot: u64,
     is_private: bool,
@@ -371,18 +408,56 @@ fn file_demand_paging_fault(
             None => return false,
         };
         let page_offset = align_down(vma_off.saturating_add(page_byte_off), PAGE_SIZE);
+        // MAP_PRIVATE pages must NEVER be installed writable on the shared
+        // cache frame, not even briefly before mark_cow: a sibling thread
+        // (or the same thread after a spurious retry) storing through the
+        // writable window writes straight into the DSO frame, sets its
+        // DIRTY bit, and teardown writes the relocated bytes back to the
+        // file on disk — permanently poisoning the library (every later
+        // boot double-relocates it: libgkcodecs .init_array slot read
+        // 0xe000... and #GP'd in ld.so call_init). Private installs are
+        // RO+COW from the start; the first write takes cow_write_fault's
+        // copy branch. MAP_SHARED keeps the writable install (its dirty
+        // writeback is the point of sharing).
         let flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
+        let flags = if is_private { flags & !PageTableFlags::WRITABLE } else { flags };
 
         if let Some(frame) = dsocache::lookup_and_retain(*inode, page_offset) {
-            if !demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
+            // Reverify identity before installing on the hit path too:
+            // the VMA list can have been mutated under process.lock()
+            // after our snapshot (deferred-unmap window in some mmap
+            // paths), which would install this frame into a changed
+            // mapping. Fail closed (dispatch retries/fails) rather than
+            // installing into the wrong VMA.
+            if !reverified(mm, cr2, snap) {
+                crate::dprintln!("[filefault] mapped hit reverify failed cr2={:#x}", cr2);
                 drop_cache_ref(*inode, page_offset);
                 return false;
             }
-            if is_private && (prot & crate::memory::vma::PROT_WRITE) != 0 {
-                mark_cow(cr2, HHDM_BASE.0);
+            match demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
+                1 => {
+                    if !is_private {
+                        dsocache::mark_shared(*inode, page_offset);
+                    }
+                    if is_private && (prot & crate::memory::vma::PROT_WRITE) != 0 {
+                        mark_cow(cr2, HHDM_BASE.0);
+                    }
+                    return true;
+                }
+                // Resident private/COW frame already correct: drop our
+                // cache ref and succeed (Linux finish_fault semantics).
+                2 => {
+                    drop_cache_ref(*inode, page_offset);
+                    return true;
+                }
+                _ => {
+                    crate::dprintln!("[filefault] mapped install failed cr2={:#x}", cr2);
+                    drop_cache_ref(*inode, page_offset);
+                    return false;
+                }
             }
-            return true;
         }
+        crate::dprintln!("[filefault] mapped cache miss cr2={:#x} inode={} off={:#x}", cr2, inode, page_offset);
         return false;
     }
 
@@ -408,21 +483,43 @@ fn file_demand_paging_fault(
             _ => None,
         };
     let page_offset = align_down(file_off as u64, PAGE_SIZE);
+    // See the Mapped arm above: never install MAP_PRIVATE writable on the
+    // shared cache frame, even briefly.
     let flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
+    let flags = if is_private { flags & !PageTableFlags::WRITABLE } else { flags };
 
     if let Some(cache_id) = cache_id {
         let is_cow = is_private && (prot & crate::memory::vma::PROT_WRITE) != 0;
 
         // Hit: map the cached frame; the DSO cache owns its lifecycle.
         if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_offset) {
-            if !demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
+            if !reverified(mm, cr2, snap) {
+                crate::dprintln!("[filefault] hit reverify failed cr2={:#x} off={:#x}", cr2, file_off);
                 drop_cache_ref(cache_id, page_offset);
                 return false;
             }
-            if is_cow {
-                mark_cow(cr2, HHDM_BASE.0);
+            match demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
+                1 => {
+                    if !is_private {
+                        dsocache::mark_shared(cache_id, page_offset);
+                    }
+                    if is_cow {
+                        mark_cow(cr2, HHDM_BASE.0);
+                    }
+                    return true;
+                }
+                // Resident private/COW frame already correct (sibling
+                // thread broke COW first): drop our ref, succeed.
+                2 => {
+                    drop_cache_ref(cache_id, page_offset);
+                    return true;
+                }
+                _ => {
+                    crate::dprintln!("[filefault] cache install failed cr2={:#x} off={:#x}", cr2, file_off);
+                    drop_cache_ref(cache_id, page_offset);
+                    return false;
+                }
             }
-            return true;
         }
 
         // Beyond-EOF fault: Linux delivers SIGBUS; we fail the fault
@@ -432,6 +529,7 @@ fn file_demand_paging_fault(
         {
             let fsize = file_size_of(file);
             if (file_off as u64) >= fsize {
+                crate::dprintln!("[filefault] beyond-eof cr2={:#x} off={:#x} fsize={:#x}", cr2, file_off, fsize);
                 return false;
             }
         }
@@ -445,12 +543,14 @@ fn file_demand_paging_fault(
             // file's content hands the program silent garbage: the dynamic
             // loader, for one, parses the zeros and dereferences a null
             // pointer. Fail the fault instead, so the program sees the error.
+            crate::dprintln!("[filefault] read failed cr2={:#x} off={:#x}", cr2, file_off);
             return false;
         }
         // Re-verify VMA identity after I/O (Ferrite same_file/same_idx):
         // if the mapping changed under us, fail the fault rather than
         // installing this page into a different file/offset.
-        if !reverified(proc, cr2, snap) {
+        if !reverified(mm, cr2, snap) {
+            crate::dprintln!("[filefault] reverify failed cr2={:#x} off={:#x}", cr2, file_off);
             return false;
         }
 
@@ -506,11 +606,23 @@ fn file_demand_paging_fault(
             drop(alloc);
         }
 
-        if demand_paging_fault_use_frame(cr2, canonical, flags, HHDM_BASE.0) {
-            if is_cow {
-                mark_cow(cr2, HHDM_BASE.0);
+        match demand_paging_fault_use_frame(cr2, canonical, flags, HHDM_BASE.0) {
+            1 => {
+                if !is_private {
+                    dsocache::mark_shared(cache_id, page_offset);
+                }
+                if is_cow {
+                    mark_cow(cr2, HHDM_BASE.0);
+                }
+                return true;
             }
-            return true;
+            // Resident private/COW frame already correct: undo the
+            // retain ref (the PTE does not hold our canonical frame).
+            2 => {
+                drop_cache_ref(cache_id, page_offset);
+                return true;
+            }
+            _ => {}
         }
 
         // PTE install failed; undo the ref we just took.
@@ -527,11 +639,11 @@ fn file_demand_paging_fault(
         Some(n) => n,
         None => return false,
     };
-    if !reverified(proc, cr2, snap) {
+    if !reverified(mm, cr2, snap) {
         return false;
     }
     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-    let ok = demand_paging_fault_with_source(Some(proc), cr2, &mut *alloc, HHDM_BASE.0, Some(&frame[..read]));
+    let ok = demand_paging_fault_with_source(Some(mm), cr2, &mut *alloc, HHDM_BASE.0, Some(&frame[..read]));
     drop(alloc);
 
     if !ok {
@@ -557,21 +669,23 @@ pub enum DispatchRes {
 }
 
 /// Dispatch a demand fault to the file-backed path when the captured
-/// process has a file VMA covering `cr2`. `proc` is captured ONCE by
-/// the caller (page-fault handler) and threaded through; when None
-/// (validate_user_range contexts) it is resolved via
-/// fault_capture_proc().
+/// `Mm` has a file VMA covering `cr2`. `mm` is captured ONCE by the
+/// caller (page-fault handler) and threaded through; when None
+/// (validate_user_range contexts) it is resolved via the fault stash
+/// (`fault_mm_arc`). The mm-read lock taken here excludes every VMA
+/// mutator, so snapshots/reverification read the table under only the
+/// brief `Mm.vmas` spinlock — no `process.lock()` on the fault path.
 pub fn dispatch_demand_fault(
-    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
+    mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,
     _is_write: bool,
 ) -> DispatchRes {
     let owned;
-    let proc: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
-        Some(p) => p,
-        None => match crate::tasks::fault_capture_proc() {
-            Some(p) => {
-                owned = p;
+    let mm: &Arc<crate::memory::vma::Mm> = match mm_opt {
+        Some(m) => m,
+        None => match crate::tasks::fault_mm_arc() {
+            Some(m) => {
+                owned = m;
                 &owned
             }
             None => return DispatchRes::NotFile,
@@ -579,16 +693,71 @@ pub fn dispatch_demand_fault(
     };
     let mm_arc = crate::memory::space::fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
-    let Some((snap, prot, is_private)) = snapshot_file_vma(proc, cr2) else {
-        return DispatchRes::NotFile;
+    let (snap, prot, is_private) = match snapshot_file_vma(mm, cr2) {
+        None => return DispatchRes::NotFile,
+        Some(found) => found,
     };
     if prot == 0 {
         // PROT_NONE file mapping: SIGSEGV, never install.
+        crate::print!("[ffsegv] prot-none pid={} cr2={:#x}\n", crate::tasks::get_current_pid(), cr2);
         return DispatchRes::Failed;
     }
-    if file_demand_paging_fault(proc, &snap, prot, is_private, cr2) {
+    if file_demand_paging_fault(mm, &snap, prot, is_private, cr2) {
+        // Fault-around (Linux filemap_fault / Ferrite): populate the rest
+        // of the 64 KiB block containing the faulting page. Sequential
+        // access (the common case) turns 16 faults + driver round-trips
+        // into one; each neighbour is identity-checked against the same
+        // file snap and skipped if already present or outside the VMA.
+        let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
+        let block_base = fault_page & !0xFFFFu64;
+        for i in 0..16u64 {
+            let addr = block_base + i * PAGE_SIZE as u64;
+            if addr == fault_page {
+                continue;
+            }
+            // Neighbour contention just skips this neighbour (the faulting
+            // page itself was already handled above).
+            if let Some((snap2, prot2, is_private2)) = snapshot_file_vma(mm, addr) {
+                if prot2 == 0 {
+                    continue;
+                }
+                let same_file = match (&snap, &snap2) {
+                    (FileSnap::Mapped { inode: a, .. }, FileSnap::Mapped { inode: b, .. }) => a == b,
+                    (FileSnap::File { file: a, .. }, FileSnap::File { file: b, .. }) => {
+                        alloc::sync::Arc::ptr_eq(a, b)
+                    }
+                    _ => false,
+                };
+                if same_file {
+                    // Skip neighbours already present (a concurrent fault
+                    // or an anon BSS overlay already installed the page)
+                    // and pages at/past EOF: fault-around blocks straddling
+                    // EOF otherwise manufactured beyond-EOF failures (and
+                    // install conflicts against the overlay) as pure noise.
+                    // A later genuine touch faults again as a primary.
+                    if crate::memory::space::frame_at(addr).is_some() {
+                        continue;
+                    }
+                    let past_eof = match &snap2 {
+                        FileSnap::File { file, vma_off: off2, page: pg2 } => {
+                            (*off2).saturating_add((*pg2).saturating_mul(PAGE_SIZE as u64))
+                                >= file_size_of(file)
+                        }
+                        FileSnap::Mapped { .. } => false,
+                    };
+                    if !past_eof {
+                        if !file_demand_paging_fault(mm, &snap2, prot2, is_private2, addr) {
+                            crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
+                        }
+                    }
+                }
+            }
+        }
         DispatchRes::Handled
     } else {
+        crate::dprintln!("[filefault] primary failed pid={} cr2={:#x}", crate::tasks::get_current_pid(), cr2);
+        // COM1 too: debugcon tail is lost when QEMU is killed at test end.
+        crate::print!("[ffprimary] pid={} cr2={:#x}\n", crate::tasks::get_current_pid(), cr2);
         DispatchRes::Failed
     }
 }
@@ -601,7 +770,10 @@ pub fn dispatch_demand_fault(
 /// releasing, so the page is written back on last unmap.
 pub fn release_file_page(cr2: u64) -> Option<PhysAddr> {
     let Some(frame) = crate::memory::space::frame_at(cr2) else { return None };
-    let dirty = crate::memory::space::pte_is_dirty(cr2);
+    // Never write back a COW (private) page, dirty bit or not: only
+    // MAP_SHARED cache frames are written back. (A single window-written
+    // private page once poisoned libgkcodecs.so on disk permanently.)
+    let dirty = crate::memory::space::pte_is_dirty(cr2) && !crate::memory::space::pte_is_cow(cr2);
     release_file_page_from_frame_dirty(frame, dirty)
 }
 
@@ -621,16 +793,30 @@ pub fn release_file_page_from_frame_dirty(frame: u64, dirty: bool) -> Option<Phy
     else {
         return None;
     };
-    // Write back if dirty (MAP_SHARED was written). MAP_PRIVATE cached pages are
-    // COW/read-only, never dirty, so gating on `dirty` is sufficient.
+    // Write back only if dirty AND the page is shared-mapped. The DIRTY
+    // bit alone is NOT sufficient evidence of a shared write: an
+    // mprotect(PROT_WRITE) window on a MAP_PRIVATE RELRO region (ld.so
+    // READ->RW->READ during relocation) makes the PTE writable in place
+    // on the shared cache frame, stores set DIRTY, and the final
+    // mprotect(READ) leaves FILE_CACHE|DIRTY|no-COW — flushing that to
+    // the file permanently poisons the library (libgkcodecs). Linux
+    // writes back only VM_SHARED pages; `shared` tracks exactly that.
     if dirty {
         let mut cache = crate::memory::dsocache::DSO_CACHE.lock();
         if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
-            entry.dirty = true;
             if let Some(node) = &entry.node {
+                if !entry.shared {
+                    entry.dirty = false;
+                } else {
                 let frame_va = (entry.frame.0 + HHDM_BASE.0) as *const u8;
                 let buf = unsafe { core::slice::from_raw_parts(frame_va, PAGE_SIZE as usize) };
-                let _ = node.write_at(page_offset as usize, buf);
+                // Written back now: clear the flag so eviction does not
+                // rewrite it later (e.g. after the node was truncated).
+                // On failure leave it set — eviction retries the write.
+                entry.dirty = node.write_at(page_offset as usize, buf).is_err();
+                }
+            } else {
+                entry.dirty = false;
             }
         }
     }

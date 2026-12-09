@@ -3,6 +3,12 @@ use core::fmt;
 
 pub const COM1: u16 = 0x3F8;
 
+/// Bytes dropped by `write_byte` after the THRE spin budget expired
+/// (host-side serial backpressure). Nonzero in a boot log means output
+/// was lost to a wedged drain, not a kernel fault.
+pub static SERIAL_TX_DROPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 pub struct SerialPort {
     data: Port<u8>,
     int_en: Port<u8>,
@@ -45,8 +51,23 @@ impl SerialPort {
     }
 
     pub fn write_byte(&mut self, b: u8) {
+        // Bounded THRE wait. The old unbounded spin, while holding
+        // COM1_PORT with interrupts off, wedged the whole machine under
+        // serial backpressure: the holder never released, every other
+        // CPU piled onto COM1_PORT with IF=0, TLB-shootdown IPIs went
+        // unacked, and userspace writes to /dev/ttyS0 blocked forever.
+        // Normal QEMU drain sets THRE within a few polls; the budget
+        // only trips on genuine host-side backpressure, where dropping
+        // the byte (counted in SERIAL_TX_DROPS) beats wedging the kernel.
+        const THRE_SPINS: u32 = 1_000_000;
+        let mut spins = 0;
         while !self.is_transmit_empty() {
             core::hint::spin_loop();
+            spins += 1;
+            if spins >= THRE_SPINS {
+                SERIAL_TX_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return;
+            }
         }
         unsafe {
             self.data.write(b);

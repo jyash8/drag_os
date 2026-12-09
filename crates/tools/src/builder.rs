@@ -42,7 +42,7 @@ pub fn build_fs(root: &Path) -> Result<(), String> {
 
 pub fn build_kernel(root: &Path) -> Result<(), String> {
     println!("==> [tools] Building DragOS kernel (release, x86_64-unknown-none)");
-    let args = vec![
+    let mut args = vec![
         "build",
         "--release",
         "-p",
@@ -50,6 +50,14 @@ pub fn build_kernel(root: &Path) -> Result<(), String> {
         "--target",
         "x86_64-unknown-none",
     ];
+    // Optional kernel features by env, e.g. DRAGOS_KERNEL_FEATURES=oracle-net
+    // builds the LinuxKPI C virtio-net oracle instead of the Rust driver.
+    if let Ok(feats) = std::env::var("DRAGOS_KERNEL_FEATURES") {
+        if !feats.is_empty() {
+            args.push("--features");
+            args.push(feats.leak());
+        }
+    }
     let status = Command::new("cargo")
         .args(&args)
         .current_dir(root)

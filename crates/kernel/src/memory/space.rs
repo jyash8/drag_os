@@ -240,10 +240,24 @@ pub fn fork_address_space_with_vmas(
                     // FILE_CACHE frames are dsocache-refcounted; anon
                     // frames go through COW_COUNTS with COUNTED_SHARED
                     // marking (sole-owner count 0 -> 2 on first fork).
-                    let is_shared_vma = vmas
-                        .and_then(|list| list.find(vaddr))
+                    let found_vma = vmas.and_then(|list| list.find(vaddr));
+                    let is_shared_vma = found_vma
                         .map(|v| v.flags & crate::memory::vma::MAP_SHARED != 0)
                         .unwrap_or(false);
+                    let is_shm_vma = found_vma
+                        .map(|v| {
+                            matches!(v.kind, crate::memory::vma::VmaKind::Shm { .. })
+                        })
+                        .unwrap_or(false);
+                    if is_shm_vma && pte.is_present() {
+                        // SysV segment frames are owned by the segment
+                        // (lifetime via nattch/IPC_RMID), never per-PTE:
+                        // copy verbatim with the SHARED bit intact.
+                        // The child's attachment records are cloned in
+                        // Process::fork_from, which bumps nattch.
+                        *child_pt.entry_mut(pti) = pte;
+                        continue;
+                    }
                     if is_shared_vma && pte.is_present() {
                         let frame = pte.address().as_u64() >> 12;
                         if pte.flags().contains(PageTableFlags::FILE_CACHE) {
@@ -505,7 +519,12 @@ pub fn destroy_address_space_with_vmas(
                             continue;
                         }
                         if pte.flags().contains(PageTableFlags::FILE_CACHE) {
-                            let dirty = pte.flags().contains(PageTableFlags::DIRTY);
+                            // COW pages are private: never write them back,
+                            // even if a DIRTY bit was set through some
+                            // writable-window alias. Only genuinely shared
+                            // dirty pages flush to the file.
+                            let dirty = pte.flags().contains(PageTableFlags::DIRTY)
+                                && !pte.flags().contains(PageTableFlags::COW);
                             if let Some(f) = crate::memory::filemmap::release_file_page_from_frame_dirty(
                                 pte.address().as_u64() >> 12,
                                 dirty,
@@ -594,29 +613,44 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
     crate::tasks::fault_mm_lock()
 }
 
+/// Serializes leaf-PTE check+install between concurrent mm-read fault
+/// handlers (demand install in `demand_paging_fault_use_frame` vs COW
+/// break in `cow_write_fault`). Both run under mm READ, so mm_lock does
+/// not exclude them from each other: without this lock, a demand
+/// install that observed a DEMAND leaf can blindly `set_address` over a
+/// private COW frame a sibling thread just installed (and vice versa),
+/// silently losing the COW copy's writes / installing stale content.
+/// Lock order: mm_lock -> PAGE_TABLE_INSTALL_LOCK -> FRAME_ALLOCATOR /
+/// COW_COUNTS. `mark_cow` deliberately does NOT take it (its race
+/// degrades to a benign extra COW copy; its loader caller holds
+/// FRAME_ALLOCATOR, which would invert PT -> FRAME).
+pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
+
 pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
     // Serialize against fork's table copy / teardown / mprotect:
     // entry read + COW dec + PTE stores must be atomic w.r.t. them.
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    // Held for classification + the final install; dropped across the
+    // speculative copy allocation/memcpy below (mm-read stays held, so
+    // the VA cannot be torn down or remapped under us — see phase 2/3).
+    let mut pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
         Some(e) => e,
         None => return false,
     };
 
-    if !entry.flags().contains(PageTableFlags::COW) {
-        return false;
-    }
+    let has_cow = entry.flags().contains(PageTableFlags::COW);
+    let is_file_cache = entry.flags().contains(PageTableFlags::FILE_CACHE);
 
-    let is_writable_vma = match crate::tasks::fault_process() {
-        Some(p) => match p.try_lock() {
-            Some(guard) => match guard.vmas.find(cr2) {
-                Some(vma) => (
-                    (vma.prot & crate::memory::vma::PROT_WRITE) != 0,
-                    (vma.flags & crate::memory::vma::MAP_SHARED) != 0,
-                ),
-                None => (true, false),
-            },
+    // VMA lookup under mm-read (held above) + Mm.vmas lock — no
+    // process.lock() on the fault path (Ferrite shape).
+    let is_writable_vma = match crate::tasks::fault_mm_arc() {
+        Some(mm) => match mm.vmas.lock().find(cr2) {
+            Some(vma) => (
+                (vma.prot & crate::memory::vma::PROT_WRITE) != 0,
+                (vma.flags & crate::memory::vma::MAP_SHARED) != 0,
+            ),
             None => (true, false),
         },
         None => (true, false),
@@ -630,7 +664,30 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
     if !is_writable_vma {
         return false;
     }
-    let is_file_cache = entry.flags().contains(PageTableFlags::FILE_CACHE);
+    if !has_cow {
+        if is_file_cache {
+            // RO cache page installed without COW (RX-snapshot alias, or
+            // private mprotect stripped WRITABLE): fall through to the
+            // copy branch below (is_file_cache forces it for private).
+            if is_map_shared {
+                return false;
+            }
+        } else if is_map_shared {
+            // Shared anon RO page under a writable VMA: flipping would
+            // diverge per-process copies. SIGSEGV (shared pages are
+            // installed writable; a RO one is genuinely protected).
+            return false;
+        } else {
+            // Already a private frame (post-COW-break copy or anon),
+            // currently RO under a writable VMA — e.g. a RELRO page
+            // whose stores land after the PTE was read-protected while
+            // the VMA stayed RW. Flip writable in place (Linux
+            // do_wp_page for an owned copy); stores then proceed.
+            entry.set_flags(PageTableFlags::WRITABLE);
+            invlpg(cr2);
+            return true;
+        }
+    }
     let frame = entry.address().as_u64() >> 12;
     let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| zf.0 >> 12 == frame);
     // MAP_SHARED pages must stay shared: flip writable in place so all writers
@@ -640,29 +697,62 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
         // Last owner (or shared buffer): flip writable in place, no copy.
         entry.set_flags(PageTableFlags::WRITABLE);
         entry.clear_flags(PageTableFlags::COW);
-    } else {
-        if is_zero_page {
-            let _ = cow_dec_at_no_panic(frame, "cow_write_fault:zero");
-        }
-        // Others still share the old frame: allocate a private copy
-        let new_frame = {
-            let mut alloc = FRAME_ALLOCATOR.lock();
-            alloc.alloc_pages(1, PAGE_SIZE).expect("COW alloc failed")
-        };
-        let src = (entry.address() + phys_offset).as_ptr::<u8>();
-        let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
+        invlpg(cr2);
+        return true;
+    }
 
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, dst, PAGE_SIZE as usize);
-        }
-        entry.set_address(new_frame);
-        entry.set_flags(PageTableFlags::WRITABLE);
-        entry.clear_flags(PageTableFlags::COW | PageTableFlags::FILE_CACHE);
+    // Copy branch (Ferrite stage-2 shape): snapshot the expected frame,
+    // drop the install lock across alloc+memcpy, then re-verify under
+    // the lock before installing. The mm-read guard stays held across
+    // the unlocked window, so the VA cannot be unmapped/remapped and
+    // the source frame stays referenced by our (still-installed) PTE.
+    // A sibling thread that breaks COW first simply wins: our recheck
+    // sees a changed frame, we free the speculative copy, and the
+    // resident private/writable entry is success (finish_fault).
+    if is_zero_page {
+        let _ = cow_dec_at_no_panic(frame, "cow_write_fault:zero");
+    }
+    let expected_addr = entry.address();
+    drop(pt_guard.take());
 
-        if is_file_cache {
-            if let Some(f) = crate::memory::filemmap::release_file_page_from_frame(frame) {
-                FRAME_ALLOCATOR.lock().dealloc_pages(f, 1);
-            }
+    let new_frame = {
+        let mut alloc = FRAME_ALLOCATOR.lock();
+        alloc.alloc_pages(1, PAGE_SIZE).expect("COW alloc failed")
+    };
+    let src = (expected_addr + phys_offset).as_ptr::<u8>();
+    let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, PAGE_SIZE as usize);
+    }
+
+    pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
+    let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
+        Some(e) => e,
+        None => {
+            FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+            return false;
+        }
+    };
+    if entry.address() != expected_addr
+        || (has_cow && !entry.flags().contains(PageTableFlags::COW)) {
+        // Changed under us: sibling COW break / demand reinstall, or a
+        // sibling flipped the SAME frame writable in place (last-owner
+        // branch clears COW without changing the address). Installing
+        // our speculative copy then would discard any stores the sibling
+        // already made through the flipped PTE. Free and report the
+        // resident entry's state (writable-private = retry succeeds).
+        FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+        return entry.is_present()
+            && entry.flags().contains(PageTableFlags::WRITABLE)
+            && !entry.flags().contains(PageTableFlags::COW);
+    }
+    entry.set_address(new_frame);
+    entry.set_flags(PageTableFlags::WRITABLE);
+    entry.clear_flags(PageTableFlags::COW | PageTableFlags::FILE_CACHE);
+
+    if is_file_cache {
+        if let Some(f) = crate::memory::filemmap::release_file_page_from_frame(frame) {
+            FRAME_ALLOCATOR.lock().dealloc_pages(f, 1);
         }
     }
 
@@ -785,13 +875,19 @@ pub fn write_user_mem_cr3(cr3: PhysAddr, ptr: u64, buf: &[u8]) -> bool {
             Some(e) => e,
             None => return false,
         };
-        let flags = entry.flags();
+        let mut flags = entry.flags();
         if !flags.contains(PageTableFlags::PRESENT) || !flags.contains(PageTableFlags::USER) {
             return false;
         }
         if flags.contains(PageTableFlags::COW) && !flags.contains(PageTableFlags::WRITABLE) {
+            // Break COW in place (pre-existing ptrace-poke semantics:
+            // the shared frame is written through; a private copy is
+            // future work). Update the local flags copy too — the stale
+            // copy previously made this branch return false anyway.
             entry.set_flags(PageTableFlags::WRITABLE);
             entry.clear_flags(PageTableFlags::COW);
+            flags |= PageTableFlags::WRITABLE;
+            flags.remove(PageTableFlags::COW);
         }
         if !flags.contains(PageTableFlags::WRITABLE) {
             return false;
@@ -829,7 +925,8 @@ fn user_page_flags(addr: u64) -> Option<PageTableFlags> {
     let cpu_id = crate::smp::current_cpu_id();
     let cr3 = if let Some(cpu) = crate::smp::CPUS[cpu_id as usize].try_lock() {
         if let Some(t) = cpu.as_ref().and_then(|c| c.current.as_ref()) {
-            if let Some(p) = t.process.try_lock() {
+            let proc = t.lock().process.clone();
+            if let Some(p) = proc.try_lock() {
                 p.cr3
             } else {
                 read_cr3()
@@ -1016,18 +1113,18 @@ pub fn read_user_string_array(ptr: u64) -> Option<Vec<String>> {
 
 /// Dynamically expands the user stack on demand when a page fault occurs in a Stack VMA.
 pub fn stack_demand_fault(
-    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
+    mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,
     phys_offset: u64,
 ) -> bool {
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
     let owned;
-    let proc: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
-        Some(p) => p,
-        None => match crate::tasks::fault_capture_proc() {
-            Some(p) => {
-                owned = p;
+    let mm: &Arc<crate::memory::vma::Mm> = match mm_opt {
+        Some(m) => m,
+        None => match crate::tasks::fault_mm_arc() {
+            Some(m) => {
+                owned = m;
                 &owned
             }
             None => return false,
@@ -1037,16 +1134,16 @@ pub fn stack_demand_fault(
     // Main-thread stack VMA containing cr2, or a MAP_GROWSDOWN anon
     // VMA just above cr2 (within an 8 MiB growth budget): the latter
     // extends the VMA start down to the faulted page on success.
+    // VMA reads take only Mm.vmas (mm-read held above excludes mutators).
     let mut growdown_old_start: Option<u64> = None;
     let is_stack_vma = {
-        let p = proc.lock();
-        if p.vmas
-            .vmas
+        let g = mm.vmas.lock();
+        if g.vmas
             .iter()
             .any(|v| v.kind == crate::memory::vma::VmaKind::Stack && v.contains(cr2))
         {
             true
-        } else if let Some(v) = p.vmas.vmas.iter().find(|v| {
+        } else if let Some(v) = g.vmas.iter().find(|v| {
             v.kind == crate::memory::vma::VmaKind::Anonymous
                 && v.flags & crate::memory::vma::MAP_GROWSDOWN != 0
                 && cr2 < v.start
@@ -1087,9 +1184,11 @@ pub fn stack_demand_fault(
     {
         invlpg(cr2);
         if let Some(old_start) = growdown_old_start {
-            let mut p = proc.lock();
-            if let Some(v) = p
-                .vmas
+            // Best-effort VMA-start lowering only: the page is already
+            // installed. Brief Mm.vmas lock (µs list scan); a later fault
+            // re-enters via the 8 MiB growth budget above if missed.
+            let mut g = mm.vmas.lock();
+            if let Some(v) = g
                 .vmas
                 .iter_mut()
                 .find(|v| v.start == old_start && v.kind == crate::memory::vma::VmaKind::Anonymous)
@@ -1108,7 +1207,9 @@ pub fn stack_demand_fault(
 /// sibling threads faulting concurrently releases in microseconds,
 /// while a same-CPU holder (resume_with_signals window) never will
 /// — the budget distinguishes the two without deadlocking.
-fn try_lock_spin<T>(lock: &SpinLock<T>) -> Option<crate::arch::sync::spinlock::SpinLockGuard<'_, T>> {
+pub(crate) fn try_lock_spin<T>(
+    lock: &SpinLock<T>,
+) -> Option<crate::arch::sync::spinlock::SpinLockGuard<'_, T>> {
     for _ in 0..100_000 {
         if let Some(g) = lock.try_lock() {
             return Some(g);
@@ -1119,7 +1220,7 @@ fn try_lock_spin<T>(lock: &SpinLock<T>) -> Option<crate::arch::sync::spinlock::S
 }
 
 pub fn demand_paging_fault_ext(
-    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
+    mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,
     is_write: bool,
     phys_offset: u64,
@@ -1134,36 +1235,35 @@ pub fn demand_paging_fault_ext(
     // additionally require a covering VMA in that same snapshot:
     // no VMA means SIGSEGV, not a silent zero page.
     let owned;
-    let proc_ref: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
-        Some(p) => p,
-        None => match crate::tasks::fault_capture_proc() {
-            Some(p) => {
-                owned = p;
+    let mm: &Arc<crate::memory::vma::Mm> = match mm_opt {
+        Some(m) => m,
+        None => match crate::tasks::fault_mm_arc() {
+            Some(m) => {
+                owned = m;
                 &owned
             }
             None => return false,
         },
     };
-    // try_lock, fail-closed: a fault taken while this CPU holds
-    // proc.lock() (e.g. inside resume_with_signals) cannot block
-    // here (non-reentrant SpinLock = deadlock); returning false
-    // delivers SIGSEGV instead of risking a zero-page install over
-    // unknown backing. The handler's stack path runs before this
-    // one, so signal-frame stack faults are unaffected.
-    let (is_file_backed, has_covering, covering_prot) = match try_lock_spin(proc_ref) {
-        Some(guard) => {
-            let vma = guard.vmas.find(cr2);
-            (
-                matches!(
-                    vma.map(|v| &v.kind),
-                    Some(crate::memory::vma::VmaKind::File { .. })
-                        | Some(crate::memory::vma::VmaKind::MappedFile { .. })
-                ),
-                vma.is_some(),
-                vma.map(|v| v.prot).unwrap_or(0),
-            )
-        }
-        None => return false,
+    // mm-read FIRST (before the backing snapshot): with every VMA
+    // mutator under mm-write, the snapshot below is stable for the
+    // whole install — no proc.lock() involvement at all. The handler's
+    // stack path runs before this one, so signal-frame stack faults
+    // are unaffected.
+    let mm_arc = fault_mm_lock_arc();
+    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    let (is_file_backed, has_covering, covering_prot) = {
+        let g = mm.vmas.lock();
+        let vma = g.find(cr2);
+        (
+            matches!(
+                vma.map(|v| &v.kind),
+                Some(crate::memory::vma::VmaKind::File { .. })
+                    | Some(crate::memory::vma::VmaKind::MappedFile { .. })
+            ),
+            vma.is_some(),
+            vma.map(|v| v.prot).unwrap_or(0),
+        )
     };
     if covering_prot == 0 {
         // PROT_NONE: no access is permitted; fail so the handler
@@ -1173,8 +1273,7 @@ pub fn demand_paging_fault_ext(
     if is_file_backed {
         return false;
     }
-    let mm_arc = fault_mm_lock_arc();
-    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    // mm-read already held (acquired before the snapshot above).
     // Lock FRAME_ALLOCATOR only after the mm-read (see interrupts.rs):
     // the mm wait enables interrupts and may preempt this CPU.
     let mut alloc_guard = FRAME_ALLOCATOR.lock();
@@ -1204,7 +1303,7 @@ pub fn demand_paging_fault_ext(
         }
     }
 
-    demand_paging_fault_with_source(Some(proc_ref), cr2, allocator, phys_offset, None)
+    demand_paging_fault_with_source(Some(mm), cr2, allocator, phys_offset, None)
 }
 
 pub fn demand_paging_fault(
@@ -1217,40 +1316,37 @@ pub fn demand_paging_fault(
 /// Allocates a frame for `cr2`, zero-filling it and optionally copying `fill`
 /// bytes (up to a page) from a file into it. Returns true on success.
 pub fn demand_paging_fault_with_source(
-    proc_opt: Option<&Arc<SpinLock<crate::tasks::Process>>>,
+    mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,
     allocator: &mut impl FrameAllocator,
     phys_offset: u64,
     fill: Option<&[u8]>,
 ) -> bool {
     // Anon (no-fill) installs must not land on file-backed VMAs or
-    // outside any VMA: snapshot backing under the captured process
-    // lock (try_lock, fail-closed — see demand_paging_fault_ext).
+    // outside any VMA: snapshot backing under Mm.vmas (callers hold
+    // mm-read — demand_paging_fault_ext acquires it before calling).
     // fill=Some means the filemmap caller already snapshot-verified
     // the VMA before reading the page, so it is trusted here.
     if fill.is_none() {
         let owned;
-        let proc_ref: &Arc<SpinLock<crate::tasks::Process>> = match proc_opt {
-            Some(p) => p,
-            None => match crate::tasks::fault_capture_proc() {
-                Some(p) => {
-                    owned = p;
+        let mm: &Arc<crate::memory::vma::Mm> = match mm_opt {
+            Some(m) => m,
+            None => match crate::tasks::fault_mm_arc() {
+                Some(m) => {
+                    owned = m;
                     &owned
                 }
                 None => return false,
             },
         };
-        let backed = match try_lock_spin(proc_ref) {
-            Some(guard) => {
-                let vma = guard.vmas.find(cr2);
-                match vma.map(|v| &v.kind) {
-                    Some(crate::memory::vma::VmaKind::File { .. })
-                    | Some(crate::memory::vma::VmaKind::MappedFile { .. }) => return false,
-                    Some(_) => vma.map(|v| v.prot).unwrap_or(0) != 0,
-                    None => false,
-                }
+        let backed = {
+            let g = mm.vmas.lock();
+            match g.find(cr2).map(|v| &v.kind) {
+                Some(crate::memory::vma::VmaKind::File { .. })
+                | Some(crate::memory::vma::VmaKind::MappedFile { .. }) => return false,
+                Some(vma) => g.find(cr2).map(|v| v.prot).unwrap_or(0) != 0,
+                None => false,
             }
-            None => return false,
         };
         if !backed {
             return false;
@@ -1285,18 +1381,19 @@ pub fn demand_paging_fault_with_source(
     // (For fill.is_none() the entry snapshot above already proved a
     // non-file covering VMA; for fill.is_some() the filemmap caller
     // snapshot-verified it. This re-check covers the leaf-absent path.)
-    let is_valid_vma = match proc_opt {
-        Some(p) => match p.try_lock() {
-            Some(guard) => guard.vmas.find(cr2).is_some(),
-            None => false,
-        },
-        None => match crate::tasks::fault_capture_proc() {
-            Some(p) => match p.try_lock() {
-                Some(guard) => guard.vmas.find(cr2).is_some(),
-                None => false,
+    let is_valid_vma = {
+        let owned;
+        let mm_ref: &Arc<crate::memory::vma::Mm> = match mm_opt {
+            Some(m) => m,
+            None => match crate::tasks::fault_mm_arc() {
+                Some(m) => {
+                    owned = m;
+                    &owned
+                }
+                None => return false,
             },
-            None => false,
-        },
+        };
+        mm_ref.vmas.lock().find(cr2).is_some()
     };
 
     if !is_valid_vma {
@@ -1330,21 +1427,70 @@ pub fn demand_paging_fault_with_source(
 
 /// Fills the demand-paged PTE at `cr2` with an existing (cached) frame.
 /// The frame is NOT deallocated here; it is owned by the DSO cache.
+/// Returns 1 = installed (or same canonical frame already present),
+/// 2 = already present with a legitimate private/COW frame (caller must
+/// drop its cache ref on `frame`; the resident frame is correct to
+/// execute/read), 0 = failed.
 pub fn demand_paging_fault_use_frame(
     cr2: u64,
     frame: shared::memory::address::PhysAddr,
     flags: PageTableFlags,
     phys_offset: u64,
-) -> bool {
+) -> i32 {
+    let _pt_guard = PAGE_TABLE_INSTALL_LOCK.lock();
     let pml4_phys = read_cr3();
     if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
         if entry.flags().contains(PageTableFlags::DEMAND_PAGING) || !entry.is_present() {
             entry.set_address(frame);
-            entry.clear_flags(PageTableFlags::DEMAND_PAGING);
+            // REPLACE, don't accumulate: `set_flags` ORs, so a WRITABLE
+            // demand placeholder (map_demand_range installs placeholders
+            // with the VMA's prot flags) would survive an RO install —
+            // leaving a private cache page writable in place, stores
+            // setting DIRTY on the shared frame, and teardown writing
+            // relocated bytes back to the on-disk library (the
+            // libgkcodecs .init_array poisoning). Caller flags are
+            // authoritative (private installs already have WRITABLE
+            // stripped at the filemmap call sites).
+            entry.clear_flags(PageTableFlags::DEMAND_PAGING | PageTableFlags::WRITABLE | PageTableFlags::COW | PageTableFlags::DIRTY);
             entry.set_flags(flags | PageTableFlags::PRESENT);
             invlpg(cr2);
-            return true;
+            return 1;
         }
+        // Present already: a concurrent fault on another CPU installed
+        // its frame first. If it is the same canonical cache frame, the
+        // page is correctly installed — report success (refresh flags)
+        // instead of falling through to map_4k, which rejects the
+        // already-present entry and spuriously SIGSEGVs this thread.
+        if entry.address() == frame {
+            entry.set_flags(flags | PageTableFlags::PRESENT);
+            // Private refresh (caller flags have WRITABLE stripped) must
+            // not leave a stale WRITABLE from the placeholder/previous
+            // install behind (`set_flags` ORs). COW entries are already
+            // non-writable, so clearing is a no-op for them; the COW bit
+            // itself is preserved for cow_write_fault.
+            if !flags.contains(PageTableFlags::WRITABLE) {
+                entry.clear_flags(PageTableFlags::WRITABLE);
+            }
+            invlpg(cr2);
+            return 1;
+        }
+        if !entry.flags().contains(PageTableFlags::FILE_CACHE) {
+            // Present with a private/COW frame: a sibling thread already
+            // broke COW on this page (PLT lazy binding, .bss memset,
+            // RELRO relocation writes legitimately do this). Linux
+            // finish_fault semantics: already-present is success —
+            // retry the instruction on the resident frame. Caller drops
+            // its cache ref (return code 2).
+            return 2;
+        }
+        crate::dprintln!(
+            "[filefault] install conflict pid={} cr2={:#x} want={:#x} got={:#x}",
+            crate::tasks::get_current_pid(),
+            cr2,
+            frame.0,
+            entry.address().0
+        );
+        return 0;
     }
 
     // If intermediate tables or PTE were not present, install via mapper
@@ -1352,9 +1498,22 @@ pub fn demand_paging_fault_use_frame(
     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
     if mapper.map_4k(&mut *alloc, VirtAddr(cr2), frame, flags | PageTableFlags::PRESENT).is_ok() {
         invlpg(cr2);
-        return true;
+        return 1;
     }
-    false
+    // map_4k failed (table alloc or a racer installed meanwhile): if the
+    // leaf is now present with our frame, the race resolved in our favor;
+    // a present private/COW frame is likewise a legitimate success.
+    if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
+        if entry.is_present() && entry.address() == frame {
+            invlpg(cr2);
+            return 1;
+        }
+        if entry.is_present() && !entry.flags().contains(PageTableFlags::FILE_CACHE) {
+            return 2;
+        }
+    }
+    crate::dprintln!("[filefault] install alloc failed cr2={:#x}", cr2);
+    0
 }
 
 /// Returns the physical frame number (>>12) of the present leaf page at `addr`,
@@ -1370,6 +1529,15 @@ pub fn frame_at(addr: u64) -> Option<u64> {
 pub fn pte_is_dirty(addr: u64) -> bool {
     leaf_entry_cr3(read_cr3(), VirtAddr(addr))
         .map(|e| e.flags().contains(PageTableFlags::DIRTY))
+        .unwrap_or(false)
+}
+
+/// True when the current leaf PTE at `addr` carries the COW bit
+/// (a private, copy-on-write page — its frame must never be written
+/// back to the backing file; see release_file_page gating).
+pub fn pte_is_cow(addr: u64) -> bool {
+    leaf_entry_cr3(read_cr3(), VirtAddr(addr))
+        .map(|e| e.flags().contains(PageTableFlags::COW))
         .unwrap_or(false)
 }
 
@@ -1420,4 +1588,110 @@ pub fn unmap_user_range(
         }
         page += PAGE_SIZE;
     }
+}
+
+// ---- PCIDs (Ferrite mm/paging.rs design) ----
+//
+// One 12-bit PCID per address space so CR3 switches between processes
+// sharing a generation keep TLB entries (no-flush switches), and
+// shootdowns target only CPUs running that Mm (see smp.rs). PCID 0 is
+// the kernel/no-tag context (always flushed on switch). Allocation
+// flushes the recipient CPU's stale entries for the recycled id; remote
+// CPUs are protected by the generation slot check on their next switch
+// (a recycled id always carries a fresh generation base). Unsupported
+// CPUs (no CPUID.1:ECX.17) get pcid 0 everywhere = today's behaviour.
+
+static PCIDS: SpinLock<[u64; 64]> = SpinLock::named("PCIDS", [0; 64]);
+static HAS_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HAS_INVPCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Detect PCID/INVPCID support (CPUID.1:ECX.17 / CPUID.7.0:EBX.10).
+/// BSP-only, once, before any Process is created.
+pub fn detect_pcid() {
+    // SAFETY: __cpuid/__cpuid_count are bare register reads.
+    let (ecx1, ebx7) = unsafe {
+        (
+            core::arch::x86_64::__cpuid(1).ecx,
+            core::arch::x86_64::__cpuid_count(7, 0).ebx,
+        )
+    };
+    let pcid_ok = (ecx1 & (1 << 17)) != 0;
+    let invpcid_ok = (ebx7 & (1 << 10)) != 0;
+    HAS_PCID.store(pcid_ok, Ordering::Relaxed);
+    HAS_INVPCID.store(invpcid_ok, Ordering::Relaxed);
+    if pcid_ok {
+        crate::dprintln!("[PCID] PCID available (invpcid={} tsc_khz={})", invpcid_ok, crate::prof::tsc_khz());
+    }
+}
+
+pub fn has_pcid() -> bool {
+    HAS_PCID.load(Ordering::Relaxed)
+}
+
+pub fn has_invpcid() -> bool {
+    HAS_INVPCID.load(Ordering::Relaxed)
+}
+
+/// Enable CR4.PCIDE on the calling CPU (every CPU must do this itself).
+pub fn enable_pcid_here() {
+    if !has_pcid() {
+        return;
+    }
+    // SAFETY: setting CR4.PCIDE is the documented enable for PCID-tagged
+    // CR3 loads; all CR3 writers in the kernel either pass pcid-tagged
+    // values via smp::switch_mm_locked or plain flushed values.
+    unsafe {
+        crate::arch::x86_64::cpu::write_cr4(crate::arch::x86_64::cpu::read_cr4() | (1u64 << 17));
+    }
+}
+
+/// Allocate a PCID (1..4095). The allocating CPU's stale entries for a
+/// recycled id are flushed by CR3 reload (INVPCID type-1 would only cover
+/// one address; reload covers the whole id locally, and remote CPUs are
+/// generation-protected). Returns 0 when unsupported/exhausted (shared
+/// kernel context, always flushed on switch — Ferrite semantics).
+pub fn alloc_pcid() -> u16 {
+    if !has_pcid() {
+        return 0;
+    }
+    let id = {
+        let mut b = PCIDS.lock();
+        let mut found = 0u16;
+        'outer: for w in 0..64 {
+            if b[w] != u64::MAX {
+                let bit = (!b[w]).trailing_zeros() as usize;
+                let cand = (w * 64 + bit) as u16;
+                if cand == 0 {
+                    b[0] |= 1;
+                    continue;
+                }
+                b[w] |= 1u64 << bit;
+                found = cand;
+                break 'outer;
+            }
+        }
+        found
+    };
+    if id != 0 {
+        // Flush this CPU's stale entries under the recycled id.
+        // SAFETY: CR3 reload with the current (masked) phys flushes all
+        // non-global entries for the current PCID context.
+        unsafe {
+            write_cr3(read_cr3());
+        }
+    }
+    id
+}
+
+pub fn free_pcid(id: u16) {
+    if id != 0 {
+        PCIDS.lock()[id as usize / 64] &= !(1u64 << (id % 64));
+    }
+}
+
+/// Fresh generation base for a new address space (unique per allocation;
+/// shootdown bumps take the low bits upward from here).
+pub fn next_mm_gen() -> u64 {
+    NEXT_MM_GEN.fetch_add(1, Ordering::Relaxed) << 24
 }

@@ -42,10 +42,88 @@ pub fn parse_tar(archive: &[u8]) -> Vec<TarFile<'_>> {
     files
 }
 
+/// True if `data` starts with a cpio "newc" magic (070701/070702) — the
+/// format Linux initramfs images use, as opposed to our tar legacy.
+pub fn is_cpio(data: &[u8]) -> bool {
+    data.len() >= 6 && (&data[0..6] == b"070701" || &data[0..6] == b"070702")
+}
+
+fn cpio_hex(b: &[u8]) -> u64 {
+    let s = core::str::from_utf8(b).unwrap_or("0");
+    u64::from_str_radix(s.trim_matches(|c: char| c == '\0' || c.is_whitespace()), 16).unwrap_or(0)
+}
+
+/// Parse a cpio "newc" archive into the same TarFile list shape tar uses,
+/// so find_vnode/find_initrd_file work unchanged. Limitations (shared
+/// with the tar path): symlinks surface as regular files whose content
+/// is the target path; device nodes surface as empty regular files.
+/// Hardlinks (shared ino, data only on the last entry) are filled in
+/// from the data-carrying entry.
+pub fn parse_cpio(archive: &[u8]) -> Vec<TarFile<'_>> {
+    let mut files: Vec<TarFile<'_>> = Vec::new();
+    let mut inos: Vec<u64> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 110 <= archive.len() {
+        let h = &archive[offset..offset + 110];
+        if &h[0..6] != b"070701" && &h[0..6] != b"070702" {
+            break;
+        }
+        let ino = cpio_hex(&h[6..14]);
+        let filesize = cpio_hex(&h[54..62]) as usize;
+        let namesize = cpio_hex(&h[94..102]) as usize;
+        if namesize == 0 {
+            break;
+        }
+        let name_start = offset + 110;
+        let name_end = name_start + namesize - 1;
+        if name_end > archive.len() {
+            break;
+        }
+        let name = core::str::from_utf8(&archive[name_start..name_end]).unwrap_or("");
+        if name == "TRAILER!!!" {
+            break;
+        }
+        let data_start = (name_start + namesize + 3) & !3;
+        if data_start + filesize > archive.len() {
+            break;
+        }
+        let data = &archive[data_start..data_start + filesize];
+        let name = name.strip_prefix("./").unwrap_or(name);
+        files.push(TarFile { name, size: filesize, data });
+        inos.push(ino);
+        offset = (data_start + filesize + 3) & !3;
+    }
+    // Hardlink fill: entries sharing an ino with a data-carrying sibling
+    // inherit its bytes (cpio stores the data only on the last link).
+    let mut by_ino: alloc::collections::BTreeMap<u64, &[u8]> = alloc::collections::BTreeMap::new();
+    for (i, f) in files.iter().enumerate() {
+        if !f.data.is_empty() {
+            by_ino.insert(inos[i], f.data);
+        }
+    }
+    for (i, f) in files.iter_mut().enumerate() {
+        if f.data.is_empty() {
+            if let Some(d) = by_ino.get(&inos[i]) {
+                f.data = d;
+                f.size = d.len();
+            }
+        }
+    }
+    files
+}
+
 pub fn find_initrd_file(path: &str) -> Option<&'static [u8]> {
     let initrd = *INITRD.lock();
     let data = initrd?;
     let search_path = path.strip_prefix("/").unwrap_or(path);
+    if is_cpio(data) {
+        for f in parse_cpio(data) {
+            if f.name == search_path {
+                return Some(f.data);
+            }
+        }
+        return None;
+    }
 
     let mut offset = 0;
     while offset + 512 <= data.len() {
@@ -207,6 +285,31 @@ pub fn find_vnode(path: &str) -> Option<crate::fs::vfs::VNode> {
 
     let initrd = *INITRD.lock();
     let data = initrd?;
+    if is_cpio(data) {
+        let mut dir_seen = false;
+        for f in parse_cpio(data) {
+            if f.name == canonical_path {
+                return Some(crate::fs::vfs::VNode::InitrdFile {
+                    data: f.data,
+                    cursor: 0,
+                });
+            }
+            if f.name.starts_with(&dir_prefix)
+                || f.name == dir_prefix
+                || f.name == search_path
+            {
+                dir_seen = true;
+            }
+        }
+        return if dir_seen {
+            Some(VNode::Directory {
+                name: String::from(search_path),
+                cursor: 0,
+            })
+        } else {
+            None
+        };
+    }
     let mut dir_seen = false;
     let mut found = None;
     let mut offset = 0;

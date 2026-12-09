@@ -16,7 +16,8 @@ pub static COM1_PORT: Lazy<SpinLock<SerialPort>> = Lazy::new(|| {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     let mut port = COM1_PORT.lock();
-    port.write_fmt(args).unwrap();
+    // Forward to COM1 and capture into the /dev/kmsg ring.
+    let _ = crate::fs::kmsg::CaptureWriter(&mut *port).write_fmt(args);
 }
 
 #[macro_export]

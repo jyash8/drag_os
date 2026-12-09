@@ -707,8 +707,9 @@ to formally prove kernel invariants. Verus modules live in
 `crates/kernel/src/verus/` and are compiled separately from the kernel (they do
 not affect the kernel binary).
 
-**Modules:** (all nine in `crates/kernel/src/verus/`; counts are Verus
-`verified` per module from the 2026-12-05 Task 6 run)
+**Modules:** (all seventeen in `crates/kernel/src/verus/`; counts are Verus
+`verified` per module — first nine from the 2026-12-05 Task 6 run, next seven
+added 2026-12-08, `sched_rq.rs` added 2026-12-09)
 - `signals.rs` (30) — Signal delivery invariants (AGENTS.md §8): `can_deliver` user-mode
   only (CS check + pointer/alignment guards), resume gate, `Delivery::Die(code) == 128 + sig`,
   signal mask respected, distinct die codes for distinct fatal signals.
@@ -726,11 +727,44 @@ not affect the kernel binary).
 - `epoll.rs` (25) — epoll readiness probe and interest filter, inotify arm (I3).
 - `seccomp.rs` (12) — Seccomp filter stack, fail-closed model; LOG/USER_NOTIF
   action mapping + seccomp_data load bound (interpreter sequencing unmodelled).
+- `virtqueue.rs` (44) — VirtQueue descriptor free-set allocation (no double-alloc,
+  push_at rollback), retired-completion FIFO ordering, free-only-on-retire.
+- `locks.rs` (21) — Byte-range file locks: overlap symmetry, remove_range
+  coverage preservation/splitting, conflict predicate (Pid vs Ofd owners).
+- `fence_outcomes.rs` (18) — VirtGPU fence outcome recording (idempotent,
+  exactly-once take), release cascade set correctness, monotonic id freshness,
+  CTX_BUSY issue-only-when-idle.
+- `predicates.rs` (20) — faccessat class-bit rules, legacy getdents reclen
+  arithmetic, PCI id-match/wildcard predicate.
+- `slab.rs` (18) — Slab allocator invariants: allocation freshness, size-class
+  capacity (`max(size,align)`), conservation; models the guarded contract and
+  proves the raw kernel double-free duplicate-head witness (kernel now guards
+  with FREE_MAGIC at `memory/slab.rs`).
+- `flock_range.rs` (15) — fcntl lock range resolution (`flock_range` in
+  `fsio.rs`): whence bases, negative/overflow rejection, EOF sentinel;
+  syscall-info payload lengths/layout (`PTRACE_GET_SYSCALL_INFO`).
+- `demand_fault.rs` (27) — Demand-fault dispatch policy (`filemmap.rs`):
+  snapshot classification, same-CPU/contended => Failed (never NotFile for
+  a file VMA), PROT_NONE gate, beyond-EOF rule, cache-key agreement,
+  post-I/O reverification identity. Policy only — file I/O correctness is
+  guest-probe territory (`demand_probe` BIGFILE_* checks).
+- `sched_rq.rs` (30) — Per-CPU run-queue dispatch (`sched_rq.rs`/`sched_rb.rs`):
+  (vruntime,tid) key order totality/transitivity, stopped-skip pick
+  characterisation (first non-stopped in key order; None iff all stopped),
+  single-owner enqueue guard no-op, tid-uniqueness preservation. Abstract
+  sorted-sequence model only — RB pointer surgery and sorted-insert
+  position are NOT proved (kernel `debug_validate` + host model tests cover
+  the implementation); no kernel constants referenced, pins unchanged.
 
-**Status:** 119 verified, 0 errors across all nine modules (2026-12-05, PID1/reaping
-Task 6 run + seccomp USER_NOTIF modelling). The modules remain standalone hand-copied models — not compiled or linked
+**Status:** 312 verified, 0 errors across all seventeen modules (119 from
+2026-12-05 Task 6 run + 163 added 2026-12-08: virtqueue 44, locks 21,
+fence_outcomes 18, predicates 20, slab 18, flock_range 15, demand_fault 27
++ 30 added 2026-12-09: sched_rq 30). The modules remain standalone hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
-values by `scripts/verify-verus-pins.sh` (36 checked, 0 mismatched on 2026-12-05).
+values by `scripts/verify-verus-pins.sh` (39 checked, 0 mismatched as of
+2026-12-08, including virtqueue/slab constants; the same run caught and fixed
+pre-existing paging drift — kernel bits 53/54 added to `VALID_HARDWARE_BITS`
+for SysV SHARED, model updated to match).
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 
 **Rules:**
@@ -1018,6 +1052,29 @@ the **highest** end of any memory-map region divided by 4096
 
 **If you break this:** a missing bounds check writes past the `Vec`, and since
 it holds a `SpinLock`, the corruption is visible to every core.
+
+### 16.11 Kernel/syscall stacks carry a 4 KiB sacrificial slack below the usable base
+
+`alloc_kernel_stack`/`alloc_syscall_stack` (`tasks.rs`) allocate
+`SIZE + STACK_GUARD_SLACK` and return the top; the canary word sits at the
+*allocation* base, and `debug_journal_dispatch` reads it at
+`top - SIZE - STACK_GUARD_SLACK`. Deep syscall paths (exec + nested fault
+handling) can overrun the usable base by a few words; the slack absorbs
+that inside the stack's own allocation instead of the preceding heap block
+(a slab chunk may hold live BTree nodes — an `edge.height` assertion was
+traced to exactly this). An overrun trips the canary only when it reaches
+the slack's bottom, i.e. the last word before the heap neighbour.
+
+**Rules:**
+- Stack sizes in the canary check must stay `SIZE + STACK_GUARD_SLACK`;
+  changing one without the other either reads the wrong word (false
+  smashes) or loses the detection point.
+- If you add a new stack allocation site, route it through these two
+  allocators — a bare heap block reintroduces unguarded overflow into the
+  heap.
+
+**If you break this:** marginal stack overflows silently corrupt heap
+neighbours and surface far from the cause as unrelated assertions.
 
 ---
 

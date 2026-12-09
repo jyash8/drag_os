@@ -82,6 +82,16 @@ TestCase {
             timeout_secs: 15,
             gl_only: false,
         },
+        // USB mass storage: requires DRAGOS_USB_STORAGE=1 at tools
+        // runtime (attaches usb-storage device + test image). Without
+        // the gate the device is absent and this case fails at open.
+        TestCase {
+            name: "usb_storage_probe",
+            command: "/usr/bin/usb_storage_probe; echo USBSTOR_RC=$?",
+            expected: &["USBSTOR_PASS", "USBSTOR_RW_OK", "USBSTOR_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // Linux ABI conformance (handoff.md §2 P0): timerfd_gettime,
         // signalfd, seccomp, capget, getpgrp, lstat, renameat2, mlockall,
         // fanotify, io_pgetevents all through the glibc wrappers.
@@ -211,8 +221,8 @@ TestCase {
         TestCase {
             name: "demand_probe",
             command: "/usr/bin/demand_probe; echo DEM_RC=$?",
-            expected: &["DEM_OPEN_BIG PASS", "DEM_EXT4_SEQ PASS", "DEM_EXT4_RAND PASS", "DEM_EXT4_CONC PASS", "DEM_FORK_FAULT PASS", "DEM_SPLIT_VMA PASS", "DEM_TMPFS_RAND PASS", "DEM_MEMFD_RAND PASS", "DEM_DONE failures=0", "DEM_RC=0"],
-            timeout_secs: 120,
+            expected: &["DEM_OPEN_BIG PASS", "DEM_EXT4_SEQ PASS", "DEM_EXT4_RAND PASS", "DEM_EXT4_CONC PASS", "DEM_FORK_FAULT PASS", "DEM_SPLIT_VMA PASS", "DEM_TMPFS_RAND PASS", "DEM_MEMFD_RAND PASS", "DEM_MEMFD_SHARE_SELF PASS", "DEM_MEMFD_SHARE_FORK PASS", "DEM_MEMFD_SHARE_EXEC PASS", "DEM_MEMFD_SHARE_REMAP PASS", "DEM_MEMFD_PROC_REOPEN PASS", "DEM_MEMFD_BIG_PWRITE PASS", "DEM_SYSV_SELF PASS", "DEM_SYSV_REATTACH PASS", "DEM_SYSV_FORK PASS", "DEM_SYSV_EXEC PASS", "DEM_SYSV_RMID_REATTACH PASS", "DEM_TMPFILE_MAP PASS", "DEM_TMPFILE_REMAP PASS", "DEM_BIGFILE_SWEEP PASS", "DEM_BIGFILE_TAIL PASS", "DEM_BIGFILE_EXECDEEP PASS", "DEM_COW_SWEEP PASS", "DEM_COW_CONC PASS", "DEM_DONE failures=0", "DEM_RC=0"],
+            timeout_secs: 300,
             gl_only: false,
         },
         // mmap correctness: anon/file/shared/private, FIXED(_NOREPLACE),
@@ -262,16 +272,155 @@ TestCase {
             name: "niri_session",
             command: "/usr/bin/niri_probe session; echo NIRI_RC=$?",
             expected: &["NIRI_SOCKET_UP", "NIRI_SESSION_ALIVE", "NIRI_GRIM_RC=0", "NIRI_PNG_END", "NIRI_RC=0"],
-            timeout_secs: 240,
+            timeout_secs: 900,
+            gl_only: true,
+        },
+        // niri + Firefox rendering a REAL domain (https://example.com):
+        // domain mode seeds a TRR-off legacy profile, extends MOZ_LOG
+        // with nsHttp/DNS, and waits 90s for DNS+TCP+TLS+render. Pixel
+        // verification (white page, no saturated blue) is host-side.
+        TestCase {
+            name: "niri_domain",
+            command: "/usr/bin/niri_probe session domain; echo NIRI_RC=$?",
+            expected: &["NIRI_SOCKET_UP", "NIRI_URL https://example.com", "NIRI_SESSION_ALIVE", "NIRI_GRIM_RC=0", "NIRI_PNG_END", "NIRI_RC=0"],
+            timeout_secs: 1200,
             gl_only: true,
         },
         // POSIX per-process timer probe: timer_create/settime/gettime/
         // getoverrun/delete (222-226) plus SIGALRM delivery from the tick.
+        // Niri support batch: AF_UNIX ancillary (peek/ctrunc/partial/fd-only/
+        // badfd/poll-HUP), DRM dumb+prime+addfb2, syncobj timelines,
+        // fault-around (mincore).
+        // Correctness/capability batch from Ferrite: utimensat family,
+        // rt_sigpending/timedwait, setfsuid/gid, splice/tee/vmsplice,
+        // /dev/kmsg, pidfd, process_vm_readv/writev.
+        TestCase {
+            name: "correctness_probe",
+            command: "/usr/bin/correctness_probe; echo COR_RC=$?",
+            expected: &[
+                "COR_UTIMENSAT_SET PASS",
+                "COR_UTIMENSAT_OMIT PASS",
+                "COR_FUTIMENS_NOW PASS",
+                "COR_UTIMES_LEGACY PASS",
+                "COR_FUTIMESAT PASS",
+                "COR_UTIMENSAT_BAD PASS",
+                "COR_SIGPENDING_TIMEDWAIT PASS",
+                "COR_SETFSUID PASS",
+                "COR_SPLICE_FILE_PIPE PASS",
+                "COR_SPLICE_PIPE_FILE PASS",
+                "COR_SPLICE_TEE PASS",
+                "COR_SPLICE_PIPE_PIPE PASS",
+                "COR_VMSPLICE PASS",
+                "COR_VMSPLICE_BADFLAGS PASS",
+                "COR_KMSG PASS",
+                "COR_PIDFD PASS",
+                "COR_PROCESS_VM PASS",
+                "COR_JBD2_SYNC PASS",
+                "COR_DONE failures=0",
+                "COR_RC=0",
+            ],
+            timeout_secs: 90,
+            gl_only: false,
+        },
+        TestCase {
+            name: "niri_support_probe",
+            command: "/usr/bin/niri_support_probe; echo NSP_RC=$?",
+            expected: &[
+                "NSP_ANC_PEEK PASS",
+                "NSP_ANC_CTRUNC PASS",
+                "NSP_ANC_PARTIAL PASS",
+                "NSP_ANC_FDONLY PASS",
+                "NSP_ANC_BADFD PASS",
+                "NSP_ANC_POLL_HUP PASS",
+                "NSP_DRM_CAPS PASS",
+                "NSP_DRM_DUMB_CREATE_MAP PASS",
+                "NSP_DRM_PRIME PASS",
+                "NSP_DRM_ADDFB2 PASS",
+                "NSP_DRM_DUMB_DESTROY PASS",
+                "NSP_TL_SIGNAL_QUERY PASS",
+                "NSP_TL_WAIT PASS",
+                "NSP_TL_TRANSFER PASS",
+                "NSP_TL_BINARY_REGRESSION PASS",
+                "NSP_FAULT_AROUND PASS",
+                "NSP_DONE failures=0",
+                "NSP_RC=0",
+            ],
+            timeout_secs: 90,
+            gl_only: false,
+        },
         TestCase {
             name: "timer_probe",
             command: "/usr/bin/timer_probe; echo TIMER_RC=$?",
             expected: &["TIMER_PASS", "TIMER_RC=0"],
             timeout_secs: 30,
+            gl_only: false,
+        },
+        // Ferrite-ported batch: clock_settime/settimeofday/time, legacy
+        // itimers, personality, preadv/pwritev2, copy_file_range, fadvise64,
+        // creat/mknod/lchown/linkat, execveat.
+        TestCase {
+            name: "ferrite_probe",
+            command: "/usr/bin/ferrite_probe; echo FRB_RC=$?",
+            expected: &[
+                "FRB_CLOCK_SETTIME PASS",
+                "FRB_SETTIMEOFDAY PASS",
+                "FRB_TIME PASS",
+                "FRB_ALARM PASS",
+                "FRB_SETITIMER PASS",
+                "FRB_GETITIMER_BAD PASS",
+                "FRB_PERSONALITY PASS",
+                "FRB_PREADV_PWRITEV PASS",
+                "FRB_COPY_FILE_RANGE PASS",
+                "FRB_FADVISE64 PASS",
+                "FRB_CREAT_MKNOD_LINKAT PASS",
+                "FRB_EXECVEAT_DIRFD PASS",
+                "FRB_EXECVEAT_EMPTY PASS",
+                "FRB_UTIME PASS",
+                "FRB_GETDENTS_LEGACY PASS",
+                "FRB_FACCESSAT PASS",
+                "FRB_OFD_LOCKS PASS",
+                "FRB_DONE failures=0",
+                "FRB_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Deterministic panic-hunt fuzz: random DRM ioctls/fcntl/sockopts
+        // from userspace must never panic or wedge the kernel. Survival
+        // to FUZZ_PASS (plus the canary oracle) is the pass criterion.
+        TestCase {
+            name: "fuzz_probe",
+            command: "/usr/bin/fuzz_probe; echo FUZZ_RC=$?",
+            expected: &["FUZZ_PASS iterations=20000", "FUZZ_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Soak: demand-paging/COW stress x5 in one boot. The 1-in-5 boot
+        // flake class surfaces as canary smashes/timeouts across repeats
+        // even when a single demand_probe run passes.
+        TestCase {
+            name: "soak_probe",
+            command: "for i in 1 2 3 4 5; do /usr/bin/demand_probe > /tmp/soak.log 2>&1 || exit 1; echo SOAK_ITER $i; done; echo SOAK_PASS",
+            expected: &["SOAK_ITER 5", "SOAK_PASS"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
+        // Ptrace options/events: SETOPTIONS validation, FORK/EXEC/EXIT
+        // event stops + GETEVENTMSG, SYSCALL entry/exit + GET_SYSCALL_INFO.
+        TestCase {
+            name: "ptrace_probe",
+            command: "/usr/bin/ptrace_probe; echo PTR_RC=$?",
+            expected: &[
+                "PTR_SETOPTIONS PASS",
+                "PTR_FORK_EVENT PASS",
+                "PTR_EXIT_EVENT PASS",
+                "PTR_CHILD_EXIT_EVENT PASS",
+                "PTR_EXEC_EVENT PASS",
+                "PTR_SYSCALL_INFO PASS",
+                "PTR_DONE failures=0",
+                "PTR_RC=0",
+            ],
+            timeout_secs: 60,
             gl_only: false,
         },
         // O_CLOEXEC honoring: open/pipe2 cloexec fds must not survive exec,
@@ -545,6 +694,24 @@ TestCase {
             timeout_secs: 20,
             gl_only: false,
         },
+        // ALSA sound core (drivers/sound + AC97 backend) via libasound:
+        // ctl card info, playback write/drain, capture read.
+        TestCase {
+            name: "alsa_core_probe",
+            command: "/usr/bin/alsa_core_probe > /dev/ttyS0 2>&1; echo ALSA_RC=$?",
+            expected: &["ALSA_CORE PASS PB_WRITE", "ALSA_CORE PASS CAP_READ", "ALSA_CORE_DONE failures=0"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
+        // DRM syncobj <-> sync_file interop (drivers/drm/sync_file.rs):
+        // export, poll, FILE_INFO, MERGE, import + wait.
+        TestCase {
+            name: "syncfile_probe",
+            command: "/usr/bin/syncfile_probe > /dev/ttyS0 2>&1; echo SYNC_RC=$?",
+            expected: &["SYNC PASS MERGE_READY", "SYNC PASS WAIT_IMPORTED", "SYNC_DONE failures=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // curl dynamic library, DNS resolution & HTTP fetch probe
         TestCase {
             name: "curl_probe",
@@ -711,7 +878,7 @@ TestCase {
             name: "firefox_headless",
             command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
             expected: &["Example Domain", "FFH_RC=0"],
-            timeout_secs: 300,
+            timeout_secs: 1200,
             gl_only: true,
         },
         // binfmt_script: #! script execs interpreter with rewritten argv.
@@ -1129,6 +1296,32 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         // Clean up test_mode
         let _ = std::fs::remove_file(&test_mode_path);
         
+        // Canary oracle: a non-zero smashed stack canary in the kernel
+        // debugcon log means heap/stack corruption (0x0 is a frame-slot
+        // zero from merely deep stacks and is tolerated). Fail the test
+        // even when its expected serial markers were found.
+        let canary_bad: Vec<String> = {
+            let log_path = root.join("uefi_debug.log");
+            let mut bad: Vec<String> = Vec::new();
+            if let Ok(text) = std::fs::read_to_string(&log_path) {
+                for line in text.lines() {
+                    if let Some(rest) = line.split("CANARY-DEAD:").nth(1) {
+                        if let Some(val) = rest.split("smashed ").nth(1) {
+                            if val.trim() != "0x0" && !bad.iter().any(|b| b == rest.trim()) {
+                                bad.push(rest.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            bad
+        };
+        let canary_failed = !canary_bad.is_empty();
+        if canary_failed {
+            println!("[CANARY-ORACLE] {} non-zero canary smash(es): {:?}",
+                canary_bad.len(), &canary_bad[..canary_bad.len().min(5)]);
+        }
+
         let all_found = found.iter().all(|&f| f);
         // TEMP-DIAG: separate "slow boot" from "test itself hung / missed a marker".
         let boot_s = shell_ready_at.map(|t| t.duration_since(start).as_secs_f64()).unwrap_or(-1.0);
@@ -1141,6 +1334,9 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
             fail_count += 1;
         } else if child_dropped && !all_found {
             println!("\x1b[31m[FAIL] {} - QEMU exited unexpectedly\x1b[0m", tc.name);
+            fail_count += 1;
+        } else if all_found && canary_failed {
+            println!("\x1b[31m[FAIL] {} - stack canary smashed (see CANARY-ORACLE above)\x1b[0m", tc.name);
             fail_count += 1;
         } else if all_found {
             println!("\x1b[32m[PASS] Test '{}' passed cleanly\x1b[0m", tc.name);

@@ -612,6 +612,10 @@ pub struct VirtioGpuDriver {
     /// The reaper reports these so the DRM layer can clear that context's
     /// "busy" mark, which is what releases any submit deferred behind it.
     head_ctx: [u32; crate::drivers::virtio::MAX_INFLIGHT],
+    /// Fence id requested by the submit occupying each head (0 = none).
+    /// The reaper needs the *requested* id to resolve the parked waiter
+    /// even when the host's error response carries no fence id.
+    head_fence: [u64; crate::drivers::virtio::MAX_INFLIGHT],
     /// Device-written length of the most recent response (the used-ring `len`).
     pub last_used_len: u32,
     /// Scratch destination for `probe_rows`. Never used on the ordering path.
@@ -769,6 +773,7 @@ impl VirtioGpuDriver {
             resp_buf: None,
             mem_entry_buf: None,
             head_ctx: [0; crate::drivers::virtio::MAX_INFLIGHT],
+            head_fence: [0; crate::drivers::virtio::MAX_INFLIGHT],
             last_used_len: 0,
             probe_buf: None,
         };
@@ -845,8 +850,7 @@ impl VirtioGpuDriver {
         }
         parts.push((resp_buf.phys().0, resp_buf.len() as u32, 2)); // VIRTQ_DESC_F_WRITE = 2
 
-        queue.push(&parts).ok()?;
-        let used_len = queue.wait().ok()?;
+        let used_len = queue.push_wait_alloc(&parts).ok()?;
 
         unsafe {
             let resp_ptr = resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr;
@@ -991,8 +995,7 @@ impl VirtioGpuDriver {
         ];
 
         let queue = self.ctrl_queue.as_mut()?;
-        queue.push(&parts).ok()?;
-        queue.wait().ok()?;
+        queue.push_wait_alloc(&parts).ok()?;
 
         unsafe {
             let resp_ptr = resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr;
@@ -1082,7 +1085,7 @@ impl VirtioGpuDriver {
             (cmd_buf.phys().0, out_len as u32, 0),
             (resp_buf.phys().0, resp_buf.len() as u32, 2),
         ];
-        let ok = queue.push(&parts).is_ok() && queue.wait().is_ok();
+        let ok = queue.push_wait_alloc(&parts).is_ok();
         let resp = unsafe { read_volatile(resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr) };
         if !ok || classify_response(resp.hdr_type) != RespClass::OkNoData {
             // Log the EXACT address/length the host is told to use. This is one
@@ -1169,12 +1172,8 @@ impl VirtioGpuDriver {
             (cmd_phys, out_len as u32, 0),
             (resp_buf.phys().0, resp_buf.len() as u32, 2),
         ];
-        if queue.push(&parts).is_err() {
-            crate::dprintln!("[VGPU] create_blob({}): push failed", resource_id);
-            return false;
-        }
-        if queue.wait().is_err() {
-            crate::dprintln!("[VGPU] create_blob({}): wait failed", resource_id);
+        if queue.push_wait_alloc(&parts).is_err() {
+            crate::dprintln!("[VGPU] create_blob({}): push/wait failed", resource_id);
             return false;
         }
         let resp = unsafe { read_volatile(resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr) };
@@ -1416,39 +1415,57 @@ impl VirtioGpuDriver {
     /// safe to submit to again once its previous submit has actually retired.
     pub fn reap_all_completions(
         &mut self,
-        out: &mut alloc::vec::Vec<u64>,
+        confirmed: &mut alloc::vec::Vec<u64>,
+        unconfirmed_ok: &mut alloc::vec::Vec<u64>,
+        failed: &mut alloc::vec::Vec<u64>,
         out_ctx: &mut alloc::vec::Vec<u32>,
     ) {
-        for head in 0..crate::drivers::virtio::MAX_INFLIGHT as u16 {
-            let retired = match self.ctrl_queue.as_mut() {
-                Some(q) => q.try_retire(head),
-                None => return,
+        // FIFO drain (Linux's reclaim_list walk): completions are reported
+        // in the order the host retired them, not descriptor-number order.
+        loop {
+            let head = match self.ctrl_queue.as_mut() {
+                Some(q) => match q.pop_retired() {
+                    Some((h, _len)) => h,
+                    None => break,
+                },
+                None => break,
             };
-            if !retired {
+            if head == 0 {
                 continue;
             }
-            // Read the fence from THIS head's private response buffer. Reading
-            // the shared one would report whichever command last used it, which
-            // after the per-head pool is never the one that just completed.
-            let (fid, hdr) = {
-                match self.slot_bufs[head as usize].as_ref() {
-                    Some(s) => {
-                        let r = unsafe {
-                            read_volatile(s.resp.virt_addr().0 as *const VirtioGpuCtrlHdr)
-                        };
-                        (r.fence_id, r.hdr_type)
-                    }
-                    None => continue,
-                }
+            let i = head as usize;
+            if i >= crate::drivers::virtio::MAX_INFLIGHT {
+                continue;
+            }
+            let requested = self.head_fence[i];
+            // Read the response from THIS head's private slot. Reading the
+            // shared one would report whichever command last used it.
+            // Safety: `head` was allocated to exactly this command and pop
+            // _retired released its descriptors only now, while the caller
+            // holds GLOBAL_VIRTIO_GPU, so the slot cannot be reused under us.
+            let resp = match self.slot_bufs[i].as_ref() {
+                Some(s) => unsafe {
+                    read_volatile(s.resp.virt_addr().0 as *const VirtioGpuCtrlHdr)
+                },
+                None => VirtioGpuCtrlHdr::default(),
             };
-            if hdr < VIRTIO_GPU_RESP_ERR_UNSPEC && fid != 0 {
-                out.push(fid);
+            if classify_response(resp.hdr_type) == RespClass::OkNoData {
+                if resp.flags & VIRTIO_GPU_FLAG_FENCE != 0 && resp.fence_id != 0 {
+                    confirmed.push(resp.fence_id);
+                } else if requested != 0 {
+                    unconfirmed_ok.push(requested);
+                }
+            } else if requested != 0 {
+                failed.push(requested);
+            } else if resp.fence_id != 0 {
+                failed.push(resp.fence_id);
             }
             // Retired either way: a host error still consumed the descriptor, so
             // leaving it counted would strand the counter above zero forever and
             // make every later tick take the slow path for nothing.
-            out_ctx.push(self.head_ctx[head as usize]);
-            self.head_ctx[head as usize] = 0;
+            out_ctx.push(self.head_ctx[i]);
+            self.head_ctx[i] = 0;
+            self.head_fence[i] = 0;
             INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1508,10 +1525,18 @@ impl VirtioGpuDriver {
             Some(b) => b.cmd.len() < cmd_len.max(64) || b.resp.len() < resp_len.max(64),
         };
         if need_grow {
-            self.slot_bufs[i] = Some(SlotBuf {
-                cmd: DmaBuf::new(cmd_len.max(64))?,
-                resp: DmaBuf::new(resp_len.max(64))?,
-            });
+            match (DmaBuf::new(cmd_len.max(64)), DmaBuf::new(resp_len.max(64))) {
+                (Some(cmd), Some(resp)) => {
+                    self.slot_bufs[i] = Some(SlotBuf { cmd, resp });
+                }
+                _ => {
+                    crate::dprintln!(
+                        "[slot] grow alloc failed head={} cmd_len={} resp_len={}",
+                        head, cmd_len, resp_len
+                    );
+                    return None;
+                }
+            }
         }
         let s = self.slot_bufs[i].as_ref()?;
         Some((s.cmd.phys().0, s.resp.phys().0))
@@ -1683,8 +1708,7 @@ impl VirtioGpuDriver {
             (cmd_buf.phys().0, core::mem::size_of::<VirtioGpuUpdateCursor>() as u32, 0),
             (resp_buf.phys().0, resp_buf.len() as u32, 2),
         ];
-        queue.push(&parts).ok()?;
-        queue.wait().ok()?;
+        queue.push_wait_alloc(&parts).ok()?;
         Some(unsafe { read_volatile(resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr) })
     }
 
@@ -1769,8 +1793,7 @@ impl VirtioGpuDriver {
             (cmd_buf.phys().0, core::mem::size_of::<VirtioGpuGetEdid>() as u32, 0),
             (resp_dma.phys().0, core::mem::size_of::<VirtioGpuRespEdid>() as u32, 2),
         ];
-        queue.push(&parts).ok()?;
-        queue.wait().ok()?;
+        queue.push_wait_alloc(&parts).ok()?;
 
         // SAFETY: device wrote the response chain before wait() returned.
         let resp = unsafe { &*(resp_dma.as_mut_ptr() as *const VirtioGpuRespEdid) };
@@ -2264,6 +2287,7 @@ pub fn probe_rows(
         }
         INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.head_ctx[head as usize] = ctx_id;
+        self.head_fence[head as usize] = fence_id.unwrap_or(0);
         Some(head)
     }
 
@@ -2319,12 +2343,16 @@ pub fn probe_rows(
         // two overlapping `&mut self` borrows will not compile.
         let head = match self.ctrl_queue.as_mut().and_then(|q| q.alloc_head()) {
             Some(h) => h,
-            None => return (false, None),
+            None => {
+                crate::dprintln!("[submit3d] alloc_head failed len={}", cmd_len);
+                return (false, None);
+            }
         };
         if self
             .slot_bufs(head, hdr_size + cmd_len, 64)
             .is_none()
         {
+            crate::dprintln!("[submit3d] slot_bufs failed head={} len={}", head, cmd_len);
             if let Some(q) = self.ctrl_queue.as_mut() {
                 q.release_head(head);
             }
@@ -2370,13 +2398,28 @@ pub fn probe_rows(
         // this command's completion; others arriving first are consumed and
         // their slots released.
         if queue.push_at(head, &parts).is_err() {
+            crate::dprintln!("[submit3d] push_at failed head={} len={}", head, cmd_len);
             queue.release_head(head);
             return (false, None);
         }
         INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let ok = queue.wait_for(head).is_ok();
-        // `wait_for` retires this head (and any it consumed on the way), so the
-        // counter has to follow the queue's own bookkeeping, not ours.
+        self.head_ctx[head as usize] = ctx_id;
+        self.head_fence[head as usize] = fence_id.unwrap_or(0);
+        // Generous budget: host-side processing of a large virgl submit
+        // (full-frame render + transfers, shader compiles) under
+        // emulation far exceeds the block/network default. Timing out
+        // here orphans the completion, which then poisons the next
+        // command reusing this head (resp=0x0 reads before the fix).
+        let wait_res = queue.wait_for_budget(head, 300_000_000);
+        if wait_res.is_err() {
+            crate::dprintln!("[submit3d] wait_for failed head={} len={}", head, cmd_len);
+        }
+        let ok = wait_res.is_ok();
+        self.head_ctx[head as usize] = 0;
+        self.head_fence[head as usize] = 0;
+        // `wait_for` retires this head (and records any it consumed on the
+        // way for the reaper), so the counter has to follow the queue's own
+        // bookkeeping, not ours.
         INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         let resp = unsafe { read_volatile(resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr) };
 

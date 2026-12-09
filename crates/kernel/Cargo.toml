@@ -10,6 +10,7 @@ goblin = { version = "0.10.7", default-features = false, features = ["alloc", "e
 linked_list_allocator = "0.10.6"
 shared = { path="../shared" }
 drm-uapi = { path = "../drm-uapi" }
+linuxkpi = { path = "../linuxkpi" }
 fs-core = { path = "../fs-core" }
 acpi = "6.1.1"
 aml = "0.16.4"
@@ -20,6 +21,11 @@ default = []
 trace = []
 dsp_verbose = []
 trace_syscalls = []
+# /proc/prof cycle-counter spans (crates/kernel/src/prof.rs); zero-cost when off
+prof = []
+# LinuxKPI C virtio-net oracle owns the NIC instead of the Rust driver
+# (stage-1 live bring-up; see crates/kernel/src/linuxkpi/). Off by default.
+oracle-net = []
 
 [profile.dev]
 panic = "abort"

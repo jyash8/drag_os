@@ -317,12 +317,29 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
     if let Some(arc_vnode) = &arc_opt {
         let open_file = arc_vnode.lock();
         match &open_file.vnode {
-            crate::fs::vfs::VNode::DspAudioDevice
-            | crate::fs::vfs::VNode::SndControlDevice
-            | crate::fs::vfs::VNode::SndPlaybackDevice
-            | crate::fs::vfs::VNode::SndCaptureDevice => {
+            crate::fs::vfs::VNode::DspAudioDevice => {
                 drop(open_file);
                 return crate::drivers::audio::vfs_node::dsp_ioctl(cmd, argp);
+            }
+            crate::fs::vfs::VNode::SndControlDevice { card } => {
+                let card_no = *card;
+                drop(open_file);
+                let Some(c) = crate::drivers::sound::card(card_no) else {
+                    return super::ENODEV;
+                };
+                return match crate::drivers::sound::sys_result(crate::drivers::sound::ctl::ioctl(&c, cmd as u32, argp)) {
+                    Ok(v) => v as u64,
+                    Err(e) => e,
+                };
+            }
+            crate::fs::vfs::VNode::SndPcmDevice { sub } => {
+                let sub = sub.clone();
+                let nonblock = open_file.flags & 0o4000 != 0;
+                drop(open_file);
+                return match crate::drivers::sound::sys_result(sub.ioctl(cmd as u32, argp, nonblock)) {
+                    Ok(v) => v as u64,
+                    Err(e) => e,
+                };
             }
             crate::fs::vfs::VNode::DrmDevice { minor, file_id } => {
                 let minor = *minor;
@@ -347,6 +364,18 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
                 }
                 return super::ENOTTY;
             }
+            crate::fs::vfs::VNode::SyncFile { fence } => {
+                let fence = fence.clone();
+                drop(open_file);
+                return match crate::drivers::drm::sync_file::ioctl(&fence, cmd as u32, argp) {
+                    Ok(v) => v as u64,
+                    Err(e) => e,
+                };
+            }
+            crate::fs::vfs::VNode::SyncObjFile { .. } => {
+                drop(open_file);
+                return super::ENOTTY;
+            }
             crate::fs::vfs::VNode::SeccompListener(listener) => {
                 let listener = listener.clone();
                 drop(open_file);
@@ -365,10 +394,12 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
             }
             crate::fs::vfs::VNode::Pipe { .. } => {
                 drop(open_file);
-                if cmd == 0x541B { // FIONREAD
-                    return 0; // return 0 bytes available for now
+                // FIONREAD falls through to the generic handler below, which
+                // writes the real readable byte count; other pipe ioctls
+                // keep the historical fallback.
+                if cmd != 0x541B {
+                    return super::EINVAL; // fallback to fcntl
                 }
-                return super::EINVAL; // fallback to fcntl
             }
             _ => {}
         }
@@ -552,7 +583,7 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
             Some(t) => t,
             None => return super::EBADF,
         };
-        let mut p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
         for (i, slot) in p.fd_table.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(slave);
@@ -592,7 +623,8 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
 /// is the whole point of that alias.
 fn current_tty_vt_of(fd: usize) -> Option<u16> {
     let t = crate::tasks::current_thread()?;
-    let proc = t.process.lock();
+    let proc_arc = t.lock().process.clone();
+    let proc = proc_arc.lock();
     let f = proc.fd_table.get(fd)?.as_ref()?;
     let g = f.lock();
     match &g.vnode {
@@ -1091,11 +1123,33 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                 crate::fs::vfs::VNode::PtySlave(pty) => {
                     available = pty.lock().m2s.len() as i32;
                 }
+                crate::fs::vfs::VNode::UnixSocket(sock) => {
+                    available =
+                        crate::arch::x86_64::syscalls::net::sock_fionread(sock);
+                }
+                crate::fs::vfs::VNode::InetSocket(inet) => {
+                    available =
+                        crate::arch::x86_64::syscalls::net::inet_fionread(inet);
+                }
+                crate::fs::vfs::VNode::UdpSocket(udp) => {
+                    available =
+                        crate::arch::x86_64::syscalls::net::udp_fionread(udp);
+                }
                 _ => {}
             }
         }
         unsafe {
             *(argp as *mut i32) = available;
+        }
+        // TEMP-DIAG (ffspin): FIONREAD result trace for Firefox (pid 8);
+        // REMOVE with the other ff traces after diagnosis.
+        if crate::tasks::get_current_pid() == 8 {
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n < 80 {
+                crate::dprintln!("[fffionread] n={} fd={} avail={}", n, fd, available);
+            }
         }
         return 0;
     }

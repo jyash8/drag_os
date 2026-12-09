@@ -1,6 +1,7 @@
 #![no_std]
 #![cfg_attr(test, no_main)]
 #![feature(abi_x86_interrupt)]
+#![feature(c_variadic)]
 #![feature(custom_test_frameworks)]
 #![test_runner(crate::test_runner::test_runner)]
 #![reexport_test_harness_main = "test_main"]
@@ -13,15 +14,20 @@ pub mod debug;
 pub mod debugcon;
 pub mod drivers;
 pub mod elf;
+pub mod errno;
 pub mod exec;
 pub mod fs;
 pub mod graphics;
 pub mod interrupts;
 pub mod ipc;
+pub mod linuxkpi;
 pub mod memory;
 pub mod module;
 pub mod panic;
+pub mod prof;
 pub mod sched;
+pub mod sched_rb;
+pub mod sched_rq;
 pub mod serial_macro;
 pub mod smp;
 pub mod net;
@@ -62,6 +68,11 @@ pub fn init(boot_info: *const BootInfo) {
 
     // RNG seed for ASLR, provided by the bootloader.
     unsafe { BOOT_RNG_SEED = boot_info.rng_seed; }
+
+    // Seed the kernel CSPRNG (ChaCha20 fast-key-erasure) before any
+    // consumer (getrandom/urandom). Pure arithmetic on static state,
+    // safe pre-heap.
+    crate::arch::x86_64::random::init(boot_info.rng_seed);
 
     // Frame allocator from the boot memory map.
     unsafe { FRAME_ALLOCATOR.lock().init(boot_info.memory_map); }
@@ -198,6 +209,8 @@ pub fn init(boot_info: *const BootInfo) {
     crate::smp::init_bsp();
     crate::interrupts::init();
     init_syscalls();
+    crate::memory::space::detect_pcid();
+    crate::memory::space::enable_pcid_here();
 
     // Initialize FPU, MMX, and SSE (CR0, CR4, MXCSR)
     unsafe { crate::arch::x86_64::cpu::init_fpu_sse(); }
@@ -211,6 +224,15 @@ pub fn init(boot_info: *const BootInfo) {
     }
 
     crate::smp::detect_cpu_count();
+
+    // LinuxKPI stage-1: register the C virtio-net oracle driver BEFORE
+    // PCI scan so probe dispatch (in scan, oracle-net gated) can claim
+    // the NIC. Default builds skip this and the Rust driver owns it.
+    #[cfg(feature = "oracle-net")]
+    {
+        let rc = crate::linuxkpi::anchors::call_virtio_net_driver_init();
+        crate::tprintln!("[linuxkpi] virtio_net_driver_init rc={rc}");
+    }
 
     // Scan PCI bus to discover VirtIO-GPU, block devices, audio, xHCI
     crate::arch::x86_64::pci::init();

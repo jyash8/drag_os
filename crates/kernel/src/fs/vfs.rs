@@ -74,6 +74,12 @@ pub trait FileNode: Send + Sync {
     fn symlink(&self, _name: &str, _target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn chmod(&self, _mode: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn chown(&self, _uid: u32, _gid: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    /// Set atime/mtime (`utimensat`). `None` = leave unchanged (UTIME_OMIT);
+    /// the syscall layer resolves UTIME_NOW to a concrete time first.
+    /// Default: EPERM (procfs/sysfs/dev nodes have no settable times).
+    fn set_times(&self, _atime: Option<(i64, u32)>, _mtime: Option<(i64, u32)>) -> Result<(), u64> {
+        Err(crate::arch::x86_64::syscalls::EPERM)
+    }
     fn read_link(&self) -> Result<alloc::string::String, u64> { Err(crate::arch::x86_64::syscalls::EINVAL) }
     /// Stable identity for the DSO cache. Default 0 = not cacheable.
     fn cache_id(&self) -> u64 { 0 }
@@ -153,6 +159,9 @@ pub enum VNode {
         size: usize,
         cursor: usize,
     },
+    /// Raw USB mass-storage block device (`/dev/sd<a>`); `index` selects
+    /// the registry entry in `drivers::usb::msc::MSC_BLOCKS`.
+    UsbBlockDevice { index: usize, cursor: usize },
     Namespace(crate::fs::ns::NamespaceKind),
     PtyMaster(Arc<SpinLock<crate::fs::pty::PtyPair>>),
     PtySlave(Arc<SpinLock<crate::fs::pty::PtyPair>>),
@@ -178,6 +187,12 @@ pub enum VNode {
     /// Used for cross-process buffer sharing (e.g. Vulkan client -> mywima
     /// compositor via Wayland zwp_linux_dmabuf_v1 + SCM_RIGHTS).
     DmaBuf(Arc<SpinLock<crate::drivers::drm::types::DmaBufFile>>),
+    /// sync_file fd: a pollable DmaFence (SYNCOBJ EXPORT_SYNC_FILE /
+    /// SYNC_IOC_MERGE output). Poll-ready iff the fence is signaled.
+    SyncFile { fence: Arc<crate::drivers::linuxkpi::fence::DmaFence> },
+    /// syncobj file (HANDLE_TO_FD without EXPORT_SYNC_FILE): carries the
+    /// syncobj so FD_TO_HANDLE can re-import it as a handle.
+    SyncObjFile { obj: Arc<SpinLock<crate::drivers::drm::syncobj::SyncObj>> },
     Pipe {
         shared: Arc<SpinLock<PipeBuffer>>,
         end: PipeEnd,
@@ -221,12 +236,13 @@ pub enum VNode {
     /// This is the serial console in its own right, so nothing else has to
     /// change behaviour to accommodate it.
     SerialDevice,
-    /// `/dev/snd/controlC0D0`: mixer controls (volume, rate, switches).
-    SndControlDevice,
-    /// `/dev/snd/pcmC0D0p`: playback (write → DMA → codec).
-    SndPlaybackDevice,
-    /// `/dev/snd/pcmC0D0c`: capture (read → DMA → memory).
-    SndCaptureDevice,
+    /// `/dev/snd/controlC<n>D0`: ALSA control device for card `card`
+    /// (resolved at lookup against the sound-core registry).
+    SndControlDevice { card: u32 },
+    /// `/dev/snd/pcmC<c>D<d>{p,c}`: ALSA PCM substream, resolved at
+    /// lookup and carried here so read/write/ioctl/poll never re-parse
+    /// paths (the evdev pattern). Direction rides in `sub.meta.stream`.
+    SndPcmDevice { sub: Arc<crate::drivers::sound::pcm::Substream> },
     Epoll(Arc<SpinLock<EpollInstance>>),
     UnixSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::SockInner>>),
     InetSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::InetInner>>),
@@ -280,7 +296,7 @@ pub fn vnode_cache_id(v: &VNode) -> Option<u64> {
         }
         VNode::InitrdFile { data, .. } => Some(data.as_ptr() as u64),
         VNode::BlockFile { start_sector, .. } => Some(*start_sector),
-        VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice => None,
+        VNode::SndControlDevice { .. } | VNode::SndPcmDevice { .. } => None,
         _ => None,
     }
 }
@@ -359,6 +375,9 @@ impl VNode {
             VNode::FsNode { node, .. } => node.size(),
             VNode::InitrdFile { data, .. } => data.len(),
             VNode::BlockFile { size, .. } => *size,
+            VNode::UsbBlockDevice { index, .. } => {
+                crate::drivers::usb::msc::capacity_bytes(*index)
+            }
             VNode::DmaBuf(db) => db.lock().size as usize,
             _ => 0,
         }
@@ -453,6 +472,15 @@ impl VNode {
                     Err(crate::arch::x86_64::syscalls::EIO)
                 }
             }
+            VNode::UsbBlockDevice { index, cursor } => {
+                match crate::drivers::usb::msc::read_at(*index, *cursor, buf) {
+                    Ok(n) => {
+                        *cursor += n;
+                        Ok(n)
+                    }
+                    Err(_) => Err(crate::arch::x86_64::syscalls::EIO),
+                }
+            }
             VNode::FsNode { node, cursor } => match node.read_at(*cursor, buf) {
                 Ok(bytes_read) => {
                     *cursor += bytes_read;
@@ -461,8 +489,11 @@ impl VNode {
                 Err(e) => Err(e),
             },
             VNode::SeccompListener(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            // sync_file / syncobj files are poll+ioctl only (Linux fops
+            // have no read/write); reads are EINVAL.
+            VNode::SyncFile { .. } | VNode::SyncObjFile { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
             VNode::Directory { .. } => Err(crate::arch::x86_64::syscalls::EISDIR),
-            VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::NullDevice | VNode::SndPlaybackDevice | VNode::SndControlDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
+            VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::NullDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
             VNode::ZeroDevice => {
                 buf.fill(0);
                 Ok(buf.len())
@@ -472,16 +503,17 @@ impl VNode {
                 Ok(buf.len())
             }
             VNode::Inotify(..) => Err(11), // EAGAIN - no events available
-            VNode::SndCaptureDevice => {
-                // Try HDA capture first, then AC97
-                let hda_guard = crate::drivers::audio::hda::GLOBAL_HDA.lock();
-                if hda_guard.is_some() {
-                    drop(hda_guard);
-                    crate::drivers::audio::vfs_node::hda_read_stream(buf)
-                } else {
-                    drop(hda_guard);
-                    crate::drivers::audio::vfs_node::dsp_read(buf)
+            VNode::SndPcmDevice { sub } => {
+                // ALSA capture. The flags-aware path is OpenFile::read_file;
+                // this backstop (buffered reads) blocks.
+                if sub.is_playback() {
+                    return Err((-(crate::errno::EBADFD.0 as i64)) as u64);
                 }
+                crate::drivers::sound::sys_result(sub.transfer(buf.as_ptr() as u64, buf.len() as u64, false))
+                    .map(|n| n as usize)
+            }
+            VNode::SndControlDevice { .. } => {
+                crate::drivers::sound::sys_result(crate::drivers::sound::ctl::read_event(buf.len(), false))
             }
             VNode::PtyMaster(pty) => crate::fs::pty::pty_master_read(pty, buf, false),
             VNode::PtySlave(pty) => crate::fs::pty::pty_slave_read(pty, buf, false),
@@ -490,17 +522,6 @@ impl VNode {
                 // Unreachable: eventN opens are always wrapped in OpenFile and
                 // read via read_file (per-open stream). EAGAIN, never block.
                 return Err(crate::arch::x86_64::syscalls::EAGAIN);
-            }
-            VNode::SndCaptureDevice => {
-                // Try HDA capture first, then AC97
-                let hda_guard = crate::drivers::audio::hda::GLOBAL_HDA.lock();
-                if hda_guard.is_some() {
-                    drop(hda_guard);
-                    crate::drivers::audio::vfs_node::hda_read_stream(buf)
-                } else {
-                    drop(hda_guard);
-                    crate::drivers::audio::vfs_node::dsp_read(buf)
-                }
             }
             VNode::FbDevice { cursor } => {
                 let info = unsafe { crate::graphics::FRAMEBUFFER_INFO };
@@ -552,30 +573,28 @@ impl VNode {
                 }
                 Err(e) => Err(e),
             },
+            VNode::UsbBlockDevice { index, cursor } => {
+                match crate::drivers::usb::msc::write_at(*index, *cursor, buf) {
+                    Ok(n) => {
+                        *cursor += n;
+                        Ok(n)
+                    }
+                    Err(_) => Err(crate::arch::x86_64::syscalls::EIO),
+                }
+            }
             VNode::PcSpeakerDevice => crate::drivers::audio::vfs_node::pcspeaker_write(buf),
             VNode::DspAudioDevice => crate::drivers::audio::vfs_node::dsp_write(buf),
-            VNode::SndPlaybackDevice => {
-                // Try HDA first, then AC97
-                let hda_guard = crate::drivers::audio::hda::GLOBAL_HDA.lock();
-                if hda_guard.is_some() {
-                    drop(hda_guard);
-                    crate::drivers::audio::vfs_node::hda_write_stream(buf)
-                } else {
-                    drop(hda_guard);
-                    crate::drivers::audio::vfs_node::dsp_write(buf)
+            VNode::SndPcmDevice { sub } => {
+                // ALSA playback. Flags-aware path is OpenFile::write_file;
+                // this backstop (buffered writes) blocks.
+                if !sub.is_playback() {
+                    return Err((-(crate::errno::EBADFD.0 as i64)) as u64);
                 }
+                crate::drivers::sound::sys_result(sub.transfer(buf.as_ptr() as u64, buf.len() as u64, false))
+                    .map(|n| n as usize)
             }
-            VNode::SndControlDevice => {
-                // HDA mixer controls
-                let hda_guard = crate::drivers::audio::hda::GLOBAL_HDA.lock();
-                if hda_guard.is_some() {
-                    drop(hda_guard);
-                    Ok(crate::drivers::audio::vfs_node::hda_ioctl(0, 0) as usize)
-                } else {
-                    drop(hda_guard);
-                    Ok(0)
-                }
-            }
+            // ALSA control has no write side (snd_ctl_write does not exist).
+            VNode::SndControlDevice { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
             VNode::TtyDevice { vt } => {
                 // Job control: a background process group writing the
                 // controlling terminal gets SIGTTOU and the write is dropped,
@@ -675,6 +694,7 @@ impl VNode {
             VNode::InetSocket(_) | VNode::UdpSocket(_) | VNode::PtyMaster(_) | VNode::PtySlave(_) => return -29, // ESPIPE
             VNode::SerialDevice => return -29, // ESPIPE: a character device, not a file
             VNode::IoUring { .. } => return -29, // ESPIPE: a ring is not seekable
+            VNode::SyncFile { .. } | VNode::SyncObjFile { .. } => return -29, // ESPIPE: poll/ioctl only
             VNode::DmaBuf(dma_buf) => {
                 let dmabuf = dma_buf.lock();
                 let s = dmabuf.size as isize;
@@ -721,6 +741,20 @@ impl VNode {
                 *cursor = new_cursor as usize;
                 new_cursor
             }
+            VNode::UsbBlockDevice { index, cursor } => {
+                let s = crate::drivers::usb::msc::capacity_bytes(*index) as isize;
+                let new_cursor = match whence {
+                    0 => offset,                    // SEEK_SET
+                    1 => *cursor as isize + offset, // SEEK_CUR
+                    2 => s + offset,                // SEEK_END
+                    _ => return -1,
+                };
+                if new_cursor < 0 || new_cursor > s {
+                    return -1;
+                }
+                *cursor = new_cursor as usize;
+                new_cursor
+            }
             VNode::FsNode { node, cursor } => {
                 let s = node.size() as isize;
                 let new_cursor = match whence {
@@ -754,7 +788,7 @@ impl VNode {
                     -1
                 }
             }
-            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice | VNode::SndPlaybackDevice | VNode::SndCaptureDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) => 0,
+            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice { .. } | VNode::SndPcmDevice { .. } | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) => 0,
         }
     }
 
@@ -948,7 +982,7 @@ impl OpenFile {
             if read_bytes > 0 {
                 // ponytail: TEMP-DIAG reader identity — with per-device
                 // streams this should show each pid draining its own node.
-                let pid = crate::tasks::current_thread().map(|t| t.process.lock().pid).unwrap_or(0);
+                let pid = crate::tasks::current_thread().map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0);
                 crate::dprintln!("[input-drain] pid={} dev={} events={}", pid, dev, read_bytes / event_size);
                 return Ok(read_bytes);
             }
@@ -1014,6 +1048,16 @@ impl OpenFile {
             VNode::UdpSocket(udp) => {
                 crate::arch::x86_64::syscalls::net::udp_read(&udp, buf, nonblock)
             }
+            VNode::SndPcmDevice { sub } => {
+                if sub.is_playback() {
+                    return Err((-(crate::errno::EBADFD.0 as i64)) as u64);
+                }
+                crate::drivers::sound::sys_result(sub.transfer(buf.as_ptr() as u64, buf.len() as u64, nonblock))
+                    .map(|n| n as usize)
+            }
+            VNode::SndControlDevice { .. } => {
+                crate::drivers::sound::sys_result(crate::drivers::sound::ctl::read_event(buf.len(), nonblock))
+            }
             // Reading a directory is EISDIR, not EOF. Falling through to
             // `VNode::read` already does this, but the fallback must never be
             // reached with a *fabricated* vnode: a program that probes for a
@@ -1075,6 +1119,13 @@ impl OpenFile {
             }
             VNode::PtySlave(pty) => {
                 crate::fs::pty::pty_slave_write(&pty, buf, nonblock)
+            }
+            VNode::SndPcmDevice { sub } => {
+                if !sub.is_playback() {
+                    return Err((-(crate::errno::EBADFD.0 as i64)) as u64);
+                }
+                crate::drivers::sound::sys_result(sub.transfer(buf.as_ptr() as u64, buf.len() as u64, nonblock))
+                    .map(|n| n as usize)
             }
             _ => {
                 // Enforce the fd's open access mode for regular-file vnodes,

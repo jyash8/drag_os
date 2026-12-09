@@ -176,6 +176,13 @@ pub struct NvmeDriver {
     data_dma: DmaBuf,
     capacity: u64, // Capacity in 512-byte sectors
     model: [u8; 40],
+    serial: [u8; 20],
+    /// nvme_policy write fence (resolved at init; see nvme_policy.rs).
+    fence: Option<crate::drivers::nvme_policy::WriteFence>,
+    /// True when any `nvme.rw=` grant was configured: writes then fail
+    /// closed unless inside `fence` (Ferrite semantics). False (the
+    /// default while BootInfo has no cmdline) preserves prior behavior.
+    fence_enforced: bool,
 }
 
 impl NvmeDriver {
@@ -256,6 +263,9 @@ impl NvmeDriver {
             data_dma,
             capacity: 0,
             model: [0u8; 40],
+            serial: [0u8; 20],
+            fence: None,
+            fence_enforced: false,
         };
 
         // 4. Create I/O CQ (QID 1)
@@ -277,7 +287,41 @@ impl NvmeDriver {
         // 6. Identify Controller & Namespace
         driver.identify().ok()?;
 
+        // 7. Resolve the nvme_policy write fence (inert today: BootInfo
+        // has no cmdline field yet, so grants() sees an empty string).
+        driver.resolve_write_fence();
+
         Some(driver)
+    }
+
+    /// Resolve the write fence from `nvme.rw=` grants (see
+    /// nvme_policy.rs). Fail-closed once any grant is configured.
+    fn resolve_write_fence(&mut self) {
+        use crate::drivers::nvme_policy as policy;
+        let grants = policy::grants("");
+        if grants.partuuids.is_empty() && grants.serials.is_empty() {
+            return;
+        }
+        self.fence_enforced = true;
+        let serial = core::str::from_utf8(&self.serial).unwrap_or("").trim();
+        if grants.serials.iter().any(|s| s == serial) {
+            if self.capacity > 0 {
+                self.fence = Some(policy::WriteFence { nsid: 1, first: 0, last: self.capacity - 1 });
+            }
+            println!("NVMe: write fence = whole namespace (serial grant)");
+            return;
+        }
+        if !grants.partuuids.is_empty() {
+            let cap = self.capacity;
+            let mut read = |lba: u64, buf: &mut [u8]| self.read_sector(lba, buf).is_ok();
+            match policy::partition_fence(1, 512, cap, &grants.partuuids, &mut read) {
+                Ok((fence, guid)) => {
+                    println!("NVMe: write fence = LBA {}..={} ({})", fence.first, fence.last, guid);
+                    self.fence = Some(fence);
+                }
+                Err(e) => println!("NVMe: no write fence ({}); writes will be refused", e),
+            }
+        }
     }
 
     fn identify(&mut self) -> Result<(), &'static str> {
@@ -292,6 +336,7 @@ impl NvmeDriver {
 
         let id_ctrl = self.data_dma.as_mut_ptr();
         unsafe {
+            copy_nonoverlapping(id_ctrl.add(4), self.serial.as_mut_ptr(), 20);
             copy_nonoverlapping(id_ctrl.add(24), self.model.as_mut_ptr(), 40);
         }
 
@@ -348,6 +393,20 @@ impl BlockDevice for NvmeDriver {
     fn write_sector(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
         if sector >= self.capacity || data.len() < 512 {
             return Err("sector out of range or buffer too small");
+        }
+        // nvme_policy fence (fail-closed once grants configured).
+        if self.fence_enforced {
+            let c = crate::drivers::nvme_policy::Cmd {
+                cdw0: NVME_NVM_CMD_WRITE as u32,
+                nsid: 1,
+                mptr: 0,
+                cdw10: sector as u32,
+                cdw11: (sector >> 32) as u32,
+                cdw12: 0,
+            };
+            if !crate::drivers::nvme_policy::allowed(false, &c, self.fence) {
+                return Err("nvme write refused by policy fence");
+            }
         }
 
         unsafe {

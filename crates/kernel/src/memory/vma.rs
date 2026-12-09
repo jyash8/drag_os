@@ -252,6 +252,35 @@ impl VmaList {
     }
 }
 
+/// Per-process memory-management state (Ferrite `Mm` shape): the VMA table
+/// under its OWN lock, separate from `Process`. Fault-path readers
+/// (demand snapshot/reverify, COW checks) take `vmas` directly under the
+/// mm-read lock they already hold — never `process.lock()` — so a fault
+/// can neither spin-fail on process-lock contention nor re-enter it.
+/// Mutators take mm-write first, then `process.lock()` (for non-VMA
+/// fields), then this lock: order mm_lock -> process.lock() -> vmas.
+/// `Arc<Mm>` is shared by all threads of a process (mirrored onto each
+/// `Thread` at construction, stashed for fault paths like `mm_lock`);
+/// exec swaps in a fresh `Mm` so in-flight faults on the old table stay
+/// memory-safe against the captured Arc.
+pub struct Mm {
+    pub vmas: SpinLock<VmaList>,
+}
+
+impl Mm {
+    pub fn new_empty() -> alloc::sync::Arc<Mm> {
+        alloc::sync::Arc::new(Mm {
+            vmas: SpinLock::new(VmaList::default()),
+        })
+    }
+
+    pub fn from_table(table: VmaList) -> alloc::sync::Arc<Mm> {
+        alloc::sync::Arc::new(Mm {
+            vmas: SpinLock::new(table),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

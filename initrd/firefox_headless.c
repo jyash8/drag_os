@@ -14,7 +14,74 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <errno.h>
+#include <dirent.h>
 #include <string.h>
+
+/* Compact /proc snapshot: per process, per thread: state + utime (ticks).
+ * Distinguishes spinning (R, utime growing) from parked (S, flat) threads
+ * at the stall point. */
+static void dump_one_stat(const char *path, const char *tag, int id) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (!rp) return;
+    char state = '?';
+    long long utime = -1, stime = -1;
+    /* fields after ')': state ppid pgrp session tty tpgid flags minflt
+     * cflt majflt cmajflt utime stime ... (utime=index 11, stime=12) */
+    char *p = rp + 1;
+    for (int i = 0; i <= 12; i++) {
+        while (*p == ' ') p++;
+        if (i == 0) {
+            state = *p;
+            while (*p && *p != ' ') p++;
+            continue;
+        }
+        char *end = p;
+        long long v = strtoll(p, &end, 10);
+        if (i == 11) utime = v;
+        if (i == 12) stime = v;
+        if (end == p) break;
+        p = end;
+    }
+    printf("FFH_PS %s%d state=%c utime=%lld stime=%lld\n", tag, id, state, utime, stime);
+    fflush(stdout);
+}
+
+static void dump_procs(void) {
+    char path[128];
+    for (int pid = 1; pid <= 40; pid++) {
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        close(fd);
+        dump_one_stat(path, "pid=", pid);
+        /* threads */
+        char tdir[128];
+        snprintf(tdir, sizeof(tdir), "/proc/%d/task", pid);
+        char names[64][16];
+        int nn = 0;
+        DIR *d = opendir(tdir);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && nn < 64) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            snprintf(names[nn], sizeof(names[nn]), "%s", de->d_name);
+            nn++;
+        }
+        closedir(d);
+        for (int i = 0; i < nn; i++) {
+            snprintf(path, sizeof(path), "/proc/%d/task/%s/stat", pid, names[i]);
+            dump_one_stat(path, "  tid=", atoi(names[i]));
+        }
+    }
+    fflush(stdout);
+}
 
 int main(void) {
     int fd = open("/dev/ttyS0", O_WRONLY);
@@ -36,7 +103,19 @@ int main(void) {
     setenv("LD_LIBRARY_PATH", "/usr/lib/firefox:/usr/lib:/lib", 1);
     setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     setenv("MOZ_WEBRENDER_SOFTWARE", "1", 1);
-    setenv("MOZ_LOG", "nsHttp:5,nsSocketTransport:5,DNS:5", 1);
+    /* MOZ_LOG to stderr (fd2 = /dev/ttyS0, unbuffered): the FILE variant
+     * is fully buffered and lost when the harness kills QEMU. */
+    setenv("MOZ_LOG", "nsHttp:5,nsSocketTransport:5,DNS:5,GeckoIPC:5,IPC:5,timestamp", 1);
+    /* Sandboxes off (same set as niri_probe): seccomp USER_NOTIF broker
+     * stalls under the emulator; we are proving load+render, not the
+     * sandbox. */
+    setenv("MOZ_DISABLE_CONTENT_SANDBOX", "1", 1);
+    setenv("MOZ_DISABLE_GPU_SANDBOX", "1", 1);
+    setenv("MOZ_DISABLE_RDD_SANDBOX", "1", 1);
+    setenv("MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "1", 1);
+    setenv("MOZ_DISABLE_UTILITY_SANDBOX", "1", 1);
+    setenv("MOZ_DISABLE_GMP_SANDBOX", "1", 1);
+    setenv("RUST_BACKTRACE", "1", 1);
     /* Pre-seed a legacy profile with TRR (DNS-over-HTTPS) off: native
      * getaddrinfo via staged libnss_dns is the reliable path here. */
     setenv("MOZ_LEGACY_PROFILES", "1", 1);
@@ -176,6 +255,11 @@ int main(void) {
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) { done = 1; break; }
         if (r < 0) break;
+        if (i >= 100 && i % 50 == 0) {
+            printf("FFH_WAIT i=%d (~%ds)\n", i, i / 10);
+            fflush(stdout);
+            dump_procs();
+        }
         usleep(100000);
     }
     if (!done) {
@@ -183,6 +267,23 @@ int main(void) {
         fflush(stdout);
         kill(pid, SIGKILL);
         waitpid(pid, &st, 0);
+        /* Dump moz log tail so the stall point is visible. */
+        int lf = open("/tmp/ff.log", O_RDONLY);
+        if (lf >= 0) {
+            struct stat lst;
+            if (fstat(lf, &lst) == 0 && lst.st_size > 0) {
+                off_t off = lst.st_size > 4000 ? lst.st_size - 4000 : 0;
+                lseek(lf, off, SEEK_SET);
+                char tail[4001];
+                ssize_t rn = read(lf, tail, 4000);
+                if (rn > 0) {
+                    tail[rn] = 0;
+                    printf("FFH_LOG_BEGIN\n%s\nFFH_LOG_END\n", tail);
+                }
+            }
+            close(lf);
+        }
+        fflush(stdout);
         printf("FFH_RC=124\n");
         fflush(stdout);
         return 1;
@@ -191,6 +292,29 @@ int main(void) {
         printf("FFH_RC=-1\n");
         fflush(stdout);
         return 1;
+    }
+    {
+        struct stat lst0;
+        int lsr = stat("/tmp/ff.log", &lst0);
+        printf("FFH_LOGSTAT rc=%d size=%lld errno=%d\n", lsr,
+               lsr == 0 ? (long long)lst0.st_size : -1LL, errno);
+        fflush(stdout);
+        int lf = open("/tmp/ff.log", O_RDONLY);
+        if (lf >= 0) {
+            struct stat lst;
+            if (fstat(lf, &lst) == 0 && lst.st_size > 0) {
+                off_t off = lst.st_size > 4000 ? lst.st_size - 4000 : 0;
+                lseek(lf, off, SEEK_SET);
+                char tail[4001];
+                ssize_t rn = read(lf, tail, 4000);
+                if (rn > 0) {
+                    tail[rn] = 0;
+                    printf("FFH_LOG_BEGIN\n%s\nFFH_LOG_END\n", tail);
+                }
+            }
+            close(lf);
+        }
+        fflush(stdout);
     }
     int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
     printf("FFH_RC=%d\n", rc);

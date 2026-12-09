@@ -52,21 +52,22 @@ pub struct PageTableEntry(u64);
 
 impl PageTableEntry {
     pub const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    /// Bits that are valid in hardware x86-64 PTE (bits 52-62 are reserved)
+    /// Bits that are valid in hardware x86-64 PTE.
     /// Bit 0: Present, 1: Write, 2: User, 3: Write-through, 4: Cache disable
     /// Bit 5: Accessed, 6: Dirty, 7: Page Size, 8: Global
     /// Bits 9-11: Available to software
     /// Bits 12-51: Physical address (handled by ADDRESS_MASK)
-    /// Bits 52-62: RESERVED (must be 0)
+    /// Bits 52-61: IGNORED by the CPU in 4-level paging (only bit 62 is
+    /// reserved). We use bit 53 (SHARED) and bit 54 (COUNTED_SHARED) as
+    /// OS markers that must survive into hardware PTEs — `free_leaf`
+    /// keys SysV-segment and fork-shared frame lifetime on them.
     /// Bit 63: NX (Execute Disable)
-    pub const VALID_HARDWARE_BITS: u64 = 0x8000_0000_0000_0FFF;
-    /// Bits 52-62: RESERVED on x86-64, must be zero in a hardware PTE.
-    /// `set_address`/`set_flags` clear these on every write (below) so a
-    /// rewrite of an existing entry cannot preserve stale reserved bits
-    /// and fault with RSVD on access. Only these bits are cleared; every
-    /// architectural bit (flags 0-11, address 12-51, NX 63) is preserved
-    /// exactly as the existing setter semantics allow.
-    pub const RESERVED_BITS: u64 = 0x7FF0_0000_0000_0000;
+    pub const VALID_HARDWARE_BITS: u64 =
+        0x8000_0000_0000_0FFF | (1 << 53) | (1 << 54);
+    /// Bits 52-62 except the OS markers above (53, 54): cleared on every
+    /// `set_address`/`set_flags` write so stale reserved bits cannot
+    /// survive a rewrite and fault with RSVD on access.
+    pub const RESERVED_BITS: u64 = 0x7FF0_0000_0000_0000 & !((1 << 53) | (1 << 54));
 
     pub const fn new() -> Self {
         Self(0)

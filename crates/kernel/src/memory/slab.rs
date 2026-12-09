@@ -5,6 +5,14 @@ use crate::arch::sync::spinlock::SpinLock;
 
 const BLOCK_SIZES: &[usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
 
+/// Double-free guard word written at block offset 8 while the block is
+/// on a free list (the ListNode `next` pointer occupies offset 0; the
+/// smallest class is 16 bytes, so both fit). Cleared on allocation;
+/// checked on free — a second free of the same block panics here
+/// instead of duplicating the block on the free list and aliasing two
+/// live allocations (Verus slab.rs `raw_kernel_double_free_duplicates`).
+const FREE_MAGIC: u64 = 0x5AFE_F00D_DEAD_BEEF;
+
 struct ListNode {
     next: Option<&'static mut ListNode>,
 }
@@ -56,6 +64,41 @@ pub fn heap_used() -> u64 {
     HEAP_USED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+impl SpinLock<FixedSizeBlockAllocator> {
+    /// Non-blocking allocation attempt: succeeds only from a non-empty
+    /// free list or the fallback heap's existing free space — NEVER
+    /// blocks on the heap lock, and NEVER grows the slab chunk pool
+    /// (the growth path is what can busy-spin on the fallback inside
+    /// tick context with IRQs masked: the wb19 SCHEDULER freeze).
+    /// For allocation sites that must not sleep under a spinlock
+    /// (scheduler dispatch); those reserve capacity elsewhere and
+    /// retry here.
+    pub fn try_alloc(&self, layout: Layout) -> *mut u8 {
+        let Some(mut allocator) = self.try_lock() else {
+            return ptr::null_mut();
+        };
+        let p = match list_index(&layout) {
+            Some(index) => match allocator.list_heads[index].take() {
+                Some(node) => {
+                    allocator.list_heads[index] = node.next.take();
+                    let p = node as *mut ListNode as *mut u8;
+                    // SAFETY: same block/Free-magic invariant as alloc().
+                    unsafe {
+                        (p.add(8) as *mut u64).write_unaligned(0);
+                    }
+                    p
+                }
+                None => ptr::null_mut(),
+            },
+            None => ptr::null_mut(),
+        };
+        if !p.is_null() {
+            HEAP_USED.fetch_add(layout.size() as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+}
+
 unsafe impl GlobalAlloc for SpinLock<FixedSizeBlockAllocator> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // Big-alloc tracer: multi-MB heap users (exec file images, etc.).
@@ -69,7 +112,14 @@ unsafe impl GlobalAlloc for SpinLock<FixedSizeBlockAllocator> {
                 match allocator.list_heads[index].take() {
                     Some(node) => {
                         allocator.list_heads[index] = node.next.take();
-                        node as *mut ListNode as *mut u8
+                        let p = node as *mut ListNode as *mut u8;
+                        // SAFETY: free-list blocks are >=16B (smallest
+                        // class); offset 8 holds FREE_MAGIC while free
+                        // and is cleared now that the caller owns it.
+                        unsafe {
+                            (p.add(8) as *mut u64).write_unaligned(0);
+                        }
+                        p
                     }
                     None => {
                         let block_size = BLOCK_SIZES[index];
@@ -98,6 +148,9 @@ unsafe impl GlobalAlloc for SpinLock<FixedSizeBlockAllocator> {
                             let new_node_ptr = block_ptr as *mut ListNode;
                             unsafe {
                                 new_node_ptr.write(new_node);
+                                // SAFETY: carved blocks are block_size
+                                // (>=16) bytes; offset 8 is in-bounds.
+                                (block_ptr.add(8) as *mut u64).write_unaligned(FREE_MAGIC);
                             }
                             current_node = Some(unsafe { &mut *new_node_ptr });
                         }
@@ -126,9 +179,19 @@ unsafe impl GlobalAlloc for SpinLock<FixedSizeBlockAllocator> {
                 // Verify that block has size and alignment required for storing node
                 assert!(core::mem::size_of::<ListNode>() <= BLOCK_SIZES[index]);
                 assert!(core::mem::align_of::<ListNode>() <= BLOCK_SIZES[index]);
+                // Double-free guard: a block already on the free list
+                // still carries FREE_MAGIC at offset 8.
+                // SAFETY: blocks are >=16B and offset 8 is in-bounds for
+                // every class (see FREE_MAGIC); read_unaligned tolerates
+                // the block's alignment.
+                let magic = unsafe { (ptr.add(8) as *const u64).read_unaligned() };
+                if magic == FREE_MAGIC {
+                    panic!("SLAB DOUBLE FREE ptr={:#x} class={}", ptr as usize, BLOCK_SIZES[index]);
+                }
                 let new_node_ptr = ptr as *mut ListNode;
                 unsafe {
                     new_node_ptr.write(new_node);
+                    (ptr.add(8) as *mut u64).write_unaligned(FREE_MAGIC);
                     allocator.list_heads[index] = Some(&mut *new_node_ptr);
                 }
             }

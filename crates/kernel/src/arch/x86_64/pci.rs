@@ -272,6 +272,10 @@ pub fn scan() {
 
                 if (f.vendor_id() == 0x8086 && f.device_id() == 0x2415) || (base == 0x04 && sub == 0x01) {
                     if let Some(ac97) = crate::drivers::audio::ac97::Ac97Driver::init_pci(bus, device, function) {
+                        // ALSA card over the same controller (slice 0; the
+                        // legacy /dev/dsp path keeps its own BDL — the two
+                        // are not driven concurrently).
+                        crate::drivers::sound::ac97::register_card(ac97.nam_bar, ac97.nabm_bar);
                         *crate::drivers::audio::ac97::GLOBAL_AC97.lock() = Some(ac97);
                         crate::drivers::audio::ac97::AC97_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
@@ -317,6 +321,38 @@ pub fn scan() {
                 if f.vendor_id() == 0x1AF4
                     && (f.device_id() == 0x1000 || f.device_id() == 0x1041)
                 {
+                    // LinuxKPI stage-1 (oracle-net): the C driver owns the
+                    // NIC -- exactly one owner may reset/program the queues.
+                    // Fall back to the Rust driver when no KPI driver claims it.
+                    #[cfg(feature = "oracle-net")]
+                    {
+                        let (base, sub, prog) = f.class_code();
+                        let class_code =
+                            ((base as u32) << 16) | ((sub as u32) << 8) | prog as u32;
+                        let bdf = ((f.bus as u32) << 16)
+                            | ((f.device as u32) << 8)
+                            | f.function as u32;
+                        let claimed = crate::linuxkpi::pci::probe_registered_drivers(
+                            f.vendor_id(),
+                            f.device_id(),
+                            class_code,
+                            bdf,
+                        );
+                        crate::tprintln!(
+                            "[linuxkpi] virtio-net probe dispatch claimed={claimed}"
+                        );
+                        if claimed {
+                            // dev_open equivalent: DRIVER_OK + RX posts in C.
+                            let dev = crate::linuxkpi::netdevice::lookup_registered("eth0");
+                            if !dev.is_null() {
+                                let rc = crate::linuxkpi::netdevice::ndo_open(dev);
+                                crate::tprintln!("[linuxkpi] ndo_open eth0 rc={rc}");
+                            }
+                        } else {
+                            crate::drivers::virtio::net::init();
+                        }
+                    }
+                    #[cfg(not(feature = "oracle-net"))]
                     crate::drivers::virtio::net::init();
                 }
 

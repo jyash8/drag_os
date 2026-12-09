@@ -3,6 +3,7 @@ members = [
     "crates/kernel",
     "crates/tools",
     "crates/fs-core",
+    "crates/linuxkpi",
 ]
 
 resolver = "2"

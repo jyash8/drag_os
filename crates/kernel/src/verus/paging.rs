@@ -40,8 +40,8 @@ verus! {
 // bits 52-62 are reserved and must be 0 in any hardware PTE.
 
 pub open spec fn address_mask() -> u64 { 0x000F_FFFF_FFFF_F000 }
-pub open spec fn valid_hardware_bits() -> u64 { 0x8000_0000_0000_0FFF }
-pub open spec fn reserved_bits() -> u64 { 0x7FF0_0000_0000_0000 }
+pub open spec fn valid_hardware_bits() -> u64 { 0x8060_0000_0000_0FFF }
+pub open spec fn reserved_bits() -> u64 { 0x7F90_0000_0000_0000 }
 
 /// A reserved bit (52..=62) is set in `v`.
 pub open spec fn has_reserved_bits(v: u64) -> bool {

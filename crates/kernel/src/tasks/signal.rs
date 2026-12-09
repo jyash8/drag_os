@@ -70,7 +70,7 @@ pub(crate) fn stop_self_for_tty_io(sig: i32) -> bool {
 fn mark_self_stopped(sig: i32) -> Option<u64> {
     let t = current_thread()?;
     let ppid = {
-        let mut p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
         p.status = ProcessStatus::Stopped;
         p.stopped.store(true, core::sync::atomic::Ordering::Release);
         p.stop_signal = sig;
@@ -96,9 +96,9 @@ pub(crate) fn signal_is_ignored_or_blocked(sig: i32) -> bool {
         Some(t) => t,
         None => return false,
     };
-    let p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
     let handler = p.sigactions[(sig - 1) as usize].sa_handler;
-    handler == 1 /* SIG_IGN */ || (t.sigmask & (1u64 << (sig - 1))) != 0
+    handler == 1 /* SIG_IGN */ || (t.lock().sigmask & (1u64 << (sig - 1))) != 0
 }
 
 /// Convert the delivery of a pending signal into a **ptrace-stop**.
@@ -189,8 +189,9 @@ pub(crate) fn apply_pending_signals_sync() {
         // The ptrace branch in the main block still takes precedence
         // when it traps; the verdicts are then simply unused.
         let (fatal_verdict, stop_verdict) = {
-            let p = t.process.lock();
-            let ready0 = (t.pending | p.pending) & !t.sigmask;
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+            let g = t.lock();
+            let ready0 = (g.pending | p.pending) & !g.sigmask;
             let mut stop0 = 0i32;
             let mut fatal0 = 0i32;
             let mut bits = ready0;
@@ -211,20 +212,21 @@ pub(crate) fn apply_pending_signals_sync() {
             drop(p);
             (
                 if fatal0 != 0 {
-                    init_delivery_verdict(&t, fatal0).map(|v| (fatal0, v))
+                    init_delivery_verdict(&t.lock(), fatal0).map(|v| (fatal0, v))
                 } else {
                     None
                 },
                 if stop0 != 0 {
-                    init_delivery_verdict(&t, stop0).map(|v| (stop0, v))
+                    init_delivery_verdict(&t.lock(), stop0).map(|v| (stop0, v))
                 } else {
                     None
                 },
             )
         };
         let ppid = {
-            let mut p = t.process.lock();
-            let ready = (t.pending | p.pending) & !t.sigmask;
+            let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+            let g = t.lock();
+            let ready = (g.pending | p.pending) & !g.sigmask;
             if ready == 0 {
                 return;
             }
@@ -259,15 +261,17 @@ pub(crate) fn apply_pending_signals_sync() {
                     let tracer = p.tracer_pid;
                     let ppid = p.ppid;
                     drop(p);
-                    t.pending &= !(1u64 << (trap - 1));
-                    t.sigqueue.retain(|i| i.signo != trap);
-                    set_current_thread(Some(t));
+                    {
+                        let mut g = t.lock();
+                        g.pending &= !(1u64 << (trap - 1));
+                        g.sigqueue.retain(|i| i.signo != trap);
+                    }
                     crate::smp::signal_runnable();
                     wake_parked_for_pid(tracer);
                     if ppid != 0 {
                         wake_parked_for_pid(ppid);
                     }
-                    let proc = current_thread().map(|t| t.process.clone());
+                    let proc = current_thread().map(|t| t.lock().process.clone());
                     park_until_stopped_cleared(|| match &proc {
                         Some(p) => !p.lock().stopped.load(core::sync::atomic::Ordering::Acquire),
                         None => true,
@@ -331,7 +335,7 @@ pub(crate) fn apply_pending_signals_sync() {
             }
             // Consume the stop bit and mark stopped, exactly as
             // `deliver_pending`'s stop branch does at a user boundary.
-            t.pending &= !(1u64 << (stop - 1));
+            t.lock().pending &= !(1u64 << (stop - 1));
             p.pending &= !(1u64 << (stop - 1));
             p.status = ProcessStatus::Stopped;
             p.stopped.store(true, core::sync::atomic::Ordering::Release);
@@ -343,7 +347,7 @@ pub(crate) fn apply_pending_signals_sync() {
         if ppid != 0 {
             wake_parked_for_pid(ppid);
         }
-        let proc = current_thread().map(|t| t.process.clone());
+        let proc = current_thread().map(|t| t.lock().process.clone());
         park_until_stopped_cleared(|| match &proc {
             Some(p) => !p.lock().stopped.load(core::sync::atomic::Ordering::Acquire),
             None => true,

@@ -214,7 +214,7 @@ impl Mount {
                             Some(t) => t,
                             None => return MountResolve::NotFound,
                         };
-                        let p = thread.process.lock();
+                        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                         let kind = match name.as_str() {
                             "mnt" => NamespaceKind::Mount(p.namespaces.mntns.clone()),
                             "user" => NamespaceKind::User(p.namespaces.userns.clone()),
@@ -250,7 +250,7 @@ impl Mount {
                             Some(t) => t,
                             None => return MountResolve::NotFound,
                         };
-                        let p = thread.process.lock();
+                        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                         if let Some(Some(slot)) = p.fd_table.get(*fd) {
                             let vnode = slot.lock().clone_vnode();
                             MountResolve::Found(vnode)
@@ -263,7 +263,7 @@ impl Mount {
                             Some(t) => t,
                             None => return MountResolve::NotFound,
                         };
-                        let exe_path = thread.process.lock().exe_path.clone();
+                        let exe_path = crate::tasks::thread_process(&thread).lock().exe_path.clone();
                         if !exe_path.is_empty() {
                             if let Some(vnode) = crate::fs::lookup(&exe_path) {
                                 MountResolve::Found(vnode)
@@ -311,7 +311,7 @@ impl Mount {
                             None => return MountResolve::NotFound,
                         };
                         let path = {
-                            let p = thread.process.lock();
+                            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                             match &pf.node {
                                 crate::fs::procfs::ProcNode::SelfCwd => p.cwd.clone(),
                                 _ => {
@@ -676,7 +676,7 @@ impl Filesystem for Cgroup2Fs {
     fn mount(&self, _source: MountSource, _flags: u64) -> Result<Arc<dyn FileNode>, u64> {
         // Rooted at the caller's cgroup namespace root (Linux semantics).
         let root = crate::tasks::current_thread()
-            .map(|t| t.process.lock().namespaces.cgroupns.root.clone())
+            .map(|t| crate::tasks::thread_process(&t).lock().namespaces.cgroupns.root.clone())
             .unwrap_or_else(crate::fs::cgroup::global_root);
         Ok(crate::fs::cgroup::dir_node_for(root))
     }
@@ -912,7 +912,7 @@ pub fn resolve_mount_in(ns: &Arc<MountNamespace>, canonical: &str) -> Option<(Ar
 
 pub fn current_ns() -> Arc<crate::fs::ns::MountNamespace> {
     if let Some(t) = crate::tasks::current_thread() {
-        let p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         return p.namespaces.mntns.clone();
     }
     ensure_root_namespace()

@@ -1,0 +1,143 @@
+//! Per-CPU run queue (iterative throughout).
+//!
+//! One `PerCpuRunQueue` per CPU. Tasks are shared `ThreadHandle`s
+//! (`Arc<SpinLock<Thread>>`) — enqueue / dequeue / erase / steal
+//! never allocate, never clone a Thread value, and never recurse.
+//! Ordering is the intrusive RB tree in `sched_rb` keyed by
+//! (vruntime, tid); the cached leftmost makes peek O(1).
+//!
+//! Placement mirrors Linux/Ferrite: wakeups land on the waker's CPU
+//! (or the task's last CPU when idle); idle CPUs steal the minimum
+//! from the busiest peer via `try_lock` (zero blocking). Stopped
+//! tasks are skipped at pick time; the stop check reads through a
+//! short thread guard, then the process Arc — process.lock() stays
+//! innermost per AGENTS.md §1 (the thread guard is dropped first).
+//!
+//! Wiring note: `sched::RQS` (per-CPU locks + this queue) replaces the
+//! global `SCHEDULER` BinaryHeap; `tasks::SCHEDULER` remains as the
+//! compatibility surface during migration (wake paths still funnel
+//! through it until every dispatch site moves).
+
+use crate::tasks::{thread_process, ThreadHandle};
+use crate::sched_rb::RbTree;
+
+pub struct PerCpuRunQueue {
+    tree: RbTree,
+    pub min_vruntime: u64,
+}
+
+impl PerCpuRunQueue {
+    pub const fn new() -> PerCpuRunQueue {
+        PerCpuRunQueue { tree: RbTree::new(), min_vruntime: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tree.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tree.is_empty()
+    }
+
+    /// Enqueue `t` with vruntime normalized to at least the queue floor
+    /// (Linux place_entity). Iterative insert; caller holds the rq lock.
+    /// Caller must hold a strong handle for the whole linkage (the
+    /// tree stores the raw handle pointer).
+    pub fn enqueue(&mut self, t: &ThreadHandle) {
+        let node = alloc::sync::Arc::as_ptr(t);
+        // Single-owner guard: racing wake paths (pipe + futex + signal
+        // sweeps) can each try to place the same thread. The intrusive
+        // tree must never link a node twice — skip if already linked.
+        if self.tree.contains(node) {
+            return;
+        }
+        {
+            let mut g = t.lock();
+            if g.vruntime < self.min_vruntime {
+                g.vruntime = self.min_vruntime;
+            }
+        }
+        // SAFETY: caller holds the rq lock and a live handle clone for
+        // the linkage duration (same contract as sched_rb::insert).
+        unsafe { self.tree.insert(node) };
+    }
+
+    /// Non-consuming O(1) peek at the cached leftmost (dispatch candidate).
+    pub fn peek(&self) -> Option<ThreadHandle> {
+        self.tree.first().map(|p| unsafe {
+            // SAFETY: clone + forget nets zero on the strong count; the
+            // queue's own linkage keeps the allocation alive.
+            let a = alloc::sync::Arc::from_raw(p);
+            let out = a.clone();
+            core::mem::forget(a);
+            out
+        })
+    }
+
+    /// THE dispatch pick. Walk from the leftmost upward, skipping
+    /// threads whose process is stopped (SIGTSTP/SIGSTOP): they stay
+    /// linked and become dispatchable again when SIGCONT clears the
+    /// flag — a stopped leftmost must not block runnable threads
+    /// behind it. Returns the picked handle, erased from the tree.
+    pub fn pick_next(&mut self) -> Option<ThreadHandle> {
+        let mut candidate = self.tree.first()?;
+        loop {
+            let (stopped, vr) = {
+                // SAFETY: candidate is a live linked handle; read via
+                // data_ptr without taking the thread guard (rq lock
+                // excludes writers of vruntime except sched_account on
+                // the owning CPU, which cannot run concurrently with
+                // this queue's lock held).
+                let tp = unsafe { (*candidate).data_ptr() };
+                let g = unsafe { &*tp };
+                let proc = g.process.clone();
+                let stopped = proc.lock().stopped.load(core::sync::atomic::Ordering::Acquire);
+                (stopped, g.vruntime)
+            };
+            if !stopped {
+                if vr > self.min_vruntime {
+                    self.min_vruntime = vr;
+                }
+                self.tree.erase(candidate);
+                // SAFETY: as peek() — clone from raw without disturbing count.
+                return Some(unsafe {
+                    let a = alloc::sync::Arc::from_raw(candidate);
+                    let out = a.clone();
+                    core::mem::forget(a);
+                    out
+                });
+            }
+            candidate = self.tree.next(candidate)?;
+        }
+    }
+
+    /// Erase a specific linked thread (sleep/exit path). Iterative.
+    pub fn remove(&mut self, t: &ThreadHandle) {
+        self.tree.erase(alloc::sync::Arc::as_ptr(t));
+    }
+
+    /// Steal the minimum from this (locked) queue for an idle peer:
+    /// same stopped-skip rule as pick_next.
+    pub fn steal_min(&mut self) -> Option<ThreadHandle> {
+        self.pick_next()
+    }
+
+    /// Invariant probe for tests/diagnostics: tree is a valid RB tree
+    /// with the cached leftmost equal to the true minimum.
+    pub fn debug_validate(&self) -> bool {
+        self.tree.debug_validate()
+    }
+
+    /// TEMP-DIAG: snapshot of linked handles (thread-state dump).
+    pub fn snapshot_handles(&self) -> alloc::vec::Vec<ThreadHandle> {
+        self.tree
+            .collect_nodes()
+            .into_iter()
+            .map(|p| unsafe {
+                let a = alloc::sync::Arc::from_raw(p);
+                let out = a.clone();
+                core::mem::forget(a);
+                out
+            })
+            .collect()
+    }
+}

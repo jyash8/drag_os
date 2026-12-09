@@ -156,7 +156,7 @@ pub(super) fn sys_futex(
         return EFAULT;
     }
     let caller_pid = crate::tasks::current_thread()
-        .map(|t| t.process.lock().pid)
+        .map(|t| crate::tasks::thread_process(&t).lock().pid)
         .unwrap_or(0);
     let cmd = futex_op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     // A shared futex (no FUTEX_PRIVATE_FLAG) is backed by MAP_SHARED memory and
@@ -337,7 +337,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                         Ok(f) => f,
                         Err(e) => return e,
                     };
-                let mut p = thread.process.lock();
+                let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
                 p.seccomp.push(alloc::sync::Arc::new(filter));
                 drop(p);
                 return 0;
@@ -348,7 +348,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let p = thread.process.lock();
+            let proc = thread.lock().process.clone(); let p = proc.lock();
             let n = p.seccomp.len();
             drop(p);
             return n as u64;
@@ -358,7 +358,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let mut p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
             p.no_new_privs = true;
             drop(p);
             return 0;
@@ -368,7 +368,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let p = thread.process.lock();
+            let proc = thread.lock().process.clone(); let p = proc.lock();
             let v = if p.no_new_privs { 1 } else { 0 };
             drop(p);
             return v as u64;
@@ -382,7 +382,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let mut p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
             p.is_child_subreaper = arg2 != 0;
             drop(p);
             return 0;
@@ -395,7 +395,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let p = thread.process.lock();
+            let proc = thread.lock().process.clone(); let p = proc.lock();
             let v: i32 = if p.is_child_subreaper { 1 } else { 0 };
             drop(p);
             unsafe {
@@ -408,7 +408,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let mut p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
             p.pdeath_sig = arg2 as i32;
             drop(p);
             return 0;
@@ -418,7 +418,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let p = thread.process.lock();
+            let proc = thread.lock().process.clone(); let p = proc.lock();
             let cap_idx = arg2 as u32;
             let has = cap_idx < 32 && p.caps & (1u32 << cap_idx) != 0;
             drop(p);
@@ -452,8 +452,8 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
 
 /// Linux install gate for seccomp filters: `no_new_privs` must be set
 /// or the caller holds CAP_SYS_ADMIN (in its user namespace).
-fn seccomp_install_permitted(thread: &crate::tasks::Thread) -> bool {
-    let p = thread.process.lock();
+fn seccomp_install_permitted(thread: &crate::tasks::ThreadHandle) -> bool {
+    let proc = thread.lock().process.clone(); let p = proc.lock();
     p.no_new_privs || p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN != 0
 }
 
@@ -482,7 +482,7 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
             if !seccomp_install_permitted(&thread) {
                 return super::EACCES;
             }
-            let mut p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
             p.seccomp.push(alloc::sync::Arc::new(filter));
             drop(p);
             0
@@ -544,7 +544,7 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
                         return e;
                     }
                 };
-                let mut p = thread.process.lock();
+                let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
                 p.seccomp.push(alloc::sync::Arc::new(filter));
                 drop(p);
                 // NEW_LISTENER: return the listener fd (≥0), else 0.
@@ -614,7 +614,7 @@ pub(super) fn sys_capset(header_ptr: *const u64, data_ptr: usize) -> u64 {
             Some(t) => t,
             None => return super::ESRCH,
         };
-        let mut p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
 
         // Linux capability rules:
         // 1. New permitted must be ⊆ current permitted (can only shrink,
@@ -665,7 +665,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask_ptr: u64) 
     if mask_ptr == 0 || !validate_user_read_range(mask_ptr, cpusetsize) {
         return super::EFAULT;
     }
-    if pid != 0 && pid != crate::tasks::current_thread().map(|t| t.id as i32).unwrap_or(-1) {
+    if pid != 0 && pid != crate::tasks::current_thread().map(|t| t.lock().id as i32).unwrap_or(-1) {
         return super::ESRCH;
     }
     // DragOS runs all threads on all available CPUs; accept any affinity mask.
@@ -781,7 +781,7 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
     if !create_user {
         let admin_flags = ns_flags & !CLONE_NEWUSER;
         if admin_flags != 0 {
-            let p = thread.process.lock();
+            let proc = thread.lock().process.clone(); let p = proc.lock();
             if p.namespaces.userns.owner_kuid != p.euid
                 || p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0
             {
@@ -792,7 +792,7 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
     }
 
     let new_ns = {
-        let p = thread.process.lock();
+        let proc = thread.lock().process.clone(); let p = proc.lock();
         let owner_kuid = p.euid;
         let mut ns = p.namespaces.clone();
 
@@ -828,7 +828,7 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
     }
 
     {
-        let mut p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
         p.namespaces = new_ns;
     }
 
@@ -851,7 +851,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     // get_current_pid() locks CPUS[cpu_id], which must not be taken while
     // holding process.lock() (lock-order inversion: AGENTS.md §1).
     let (target_kind, current_pid) = {
-        let p = thread.process.lock();
+        let proc = thread.lock().process.clone(); let p = proc.lock();
         if fd < 0 || fd as usize >= p.fd_table.len() {
             return EBADF;
         }
@@ -887,7 +887,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     // Permission: CAP_SYS_ADMIN in current userns, and caller must own the
     // target namespace's owning userns (Linux rule).
     {
-        let p = thread.process.lock();
+        let proc = thread.lock().process.clone(); let p = proc.lock();
         if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
             return EPERM;
         }
@@ -912,7 +912,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
 
     // Switch into the target namespace.
     {
-        let mut p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
         match target_kind {
             crate::fs::ns::NamespaceKind::Mount(mntns) => {
                 p.namespaces.mntns = mntns;
@@ -948,7 +948,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                 None => return ESRCH,
             };
             {
-                let mut p = t.process.lock();
+                let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
                 if p.tracer_pid != 0 {
                     return EPERM; // already traced
                 }
@@ -976,7 +976,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                 let permitted = {
                     let (my_euid, my_egid) = {
                         let t = crate::tasks::current_thread().expect("ptrace: no current thread");
-                        let p = t.process.lock();
+                        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
                         (p.euid, p.egid)
                     };
                     let (t_suid, t_sgid, mut cur_ppid) = {
@@ -1064,7 +1064,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                     return 0;
                 }
             }
-            ptrace_resume(&target, data as i32, request == PTRACE_DETACH, me);
+            ptrace_resume(&target, data as i32, request == PTRACE_DETACH, me, false);
             0
         }
 
@@ -1148,14 +1148,14 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
             buf[12] = ctx.rdx;
             buf[13] = ctx.rsi;
             buf[14] = ctx.rdi;
-            buf[15] = t.last_syscall_nr; // orig_rax
+            buf[15] = t.lock().last_syscall_nr; // orig_rax
             buf[16] = ctx.rip;
             buf[17] = ctx.cs;
             buf[18] = ctx.rflags; // eflags
             buf[19] = ctx.rsp;
             buf[20] = ctx.ss;
-            buf[21] = t.fs_base; // fs_base
-            buf[22] = t.gs_base; // gs_base
+            buf[21] = t.lock().fs_base; // fs_base
+            buf[22] = t.lock().gs_base; // gs_base
             buf[22] = 0;         // gs_base
             buf[23] = 0;         // ds
             buf[24] = 0;         // es
@@ -1235,14 +1235,14 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                 tmp[12] = ctx.rdx;
                 tmp[13] = ctx.rsi;
                 tmp[14] = ctx.rdi;
-                tmp[15] = t.last_syscall_nr;
+                tmp[15] = t.lock().last_syscall_nr;
                 tmp[16] = ctx.rip;
                 tmp[17] = ctx.cs;
                 tmp[18] = ctx.rflags;
                 tmp[19] = ctx.rsp;
                 tmp[20] = ctx.ss;
-                tmp[21] = t.fs_base;
-                tmp[22] = t.gs_base;
+                tmp[21] = t.lock().fs_base;
+                tmp[22] = t.lock().gs_base;
                 let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u64, cap / 8) };
                 buf.copy_from_slice(&tmp[..buf.len()]);
                 // Report the number of bytes copied back through the iovec.
@@ -1381,7 +1381,7 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                     return EFAULT;
                 }
                 unsafe {
-                    *(base as *mut u64) = t.sigmask;
+                    *(base as *mut u64) = t.lock().sigmask;
                 }
                 0
             } else {
@@ -1396,26 +1396,195 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                     Some(t) => t,
                     None => return ESRCH,
                 };
-                let (new_thread, tid) = {
+                {
                     let p = target.lock();
                     if p.tracer_pid != me {
                         return EPERM;
                     }
-                    let mut tp = match p.threads.values().next() {
-                        Some(t) => (**t).clone(),
+                    let tp = match p.threads.values().next() {
+                        Some(t) => t.clone(),
                         None => return ESRCH,
                     };
-                    let tid = tp.id;
-                    tp.sigmask = mask;
-                    (tp, tid)
-                };
-                let mut p = target.lock();
-                p.threads.insert(tid, Arc::new(new_thread));
+                    tp.lock().sigmask = mask;
+                }
                 0
             }
         }
 
-        PTRACE_SINGLESTEP | PTRACE_SYSCALL => EIO,
+        PTRACE_SETOPTIONS => {
+            if (data as u32) & !PTRACE_O_MASK != 0 {
+                return EINVAL;
+            }
+            if pid_arg <= 0 {
+                return EINVAL;
+            }
+            let target = match ptrace_target(pid_arg as u64) {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            let mut p = target.lock();
+            if p.tracer_pid != me {
+                return EPERM;
+            }
+            p.ptrace_flags = data as u32;
+            0
+        }
+
+        PTRACE_GETEVENTMSG => {
+            if !validate_user_write_range(data, 8) {
+                return EFAULT;
+            }
+            if pid_arg <= 0 {
+                return EINVAL;
+            }
+            let target = match ptrace_target(pid_arg as u64) {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            let msg = {
+                let p = target.lock();
+                if p.tracer_pid != me {
+                    return EPERM;
+                }
+                p.ptrace_eventmsg
+            };
+            // SAFETY: user range validated above; 8-byte aligned write
+            // to the caller's `unsigned long`.
+            unsafe {
+                *(data as *mut u64) = msg;
+            }
+            0
+        }
+
+        PTRACE_GET_SYSCALL_INFO => {
+            if !validate_user_write_range(data, 88) {
+                return EFAULT;
+            }
+            if pid_arg <= 0 {
+                return EINVAL;
+            }
+            let target = match ptrace_target(pid_arg as u64) {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            let th = {
+                let p = target.lock();
+                if p.tracer_pid != me {
+                    return EPERM;
+                }
+                p.ptrace_thread.clone()
+            };
+            let Some(th) = th else { return EINVAL };
+            let t = th.lock();
+            // SAFETY: 88-byte user range validated above; writes are
+            // the fixed struct ptrace_syscall_info layout (op@0,
+            // arch@4, ip@8, sp@16, data union@24).
+            unsafe {
+                let base = data as *mut u8;
+                core::ptr::write_bytes(base, 0, 88);
+                *base = t.syscall_info_op;
+                *(base.add(4) as *mut u32) = 0xC000_003E; // AUDIT_ARCH_X86_64
+                *(base.add(8) as *mut u64) = t.syscall_info_rip;
+                *(base.add(16) as *mut u64) = t.syscall_info_sp;
+                match t.syscall_info_op {
+                    1 => {
+                        *(base.add(24) as *mut u64) = t.syscall_info_nr;
+                        for (i, a) in t.syscall_info_args.iter().enumerate() {
+                            *(base.add(32 + i * 8) as *mut u64) = *a;
+                        }
+                    }
+                    2 => {
+                        *(base.add(24) as *mut i64) = t.syscall_info_ret;
+                        *(base.add(32) as *mut u8) =
+                            u8::from((-4095..0).contains(&t.syscall_info_ret));
+                    }
+                    _ => {}
+                }
+            }
+            // Linux returns the payload length for the op.
+            match t.syscall_info_op {
+                1 => 80,
+                2 => 33,
+                _ => 24,
+            }
+        }
+
+        PTRACE_GETFPREGS | PTRACE_SETFPREGS => {
+            if pid_arg <= 0 {
+                return EINVAL;
+            }
+            let target = match ptrace_target(pid_arg as u64) {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            let th = {
+                let p = target.lock();
+                if p.tracer_pid != me {
+                    return EPERM;
+                }
+                p.ptrace_thread.clone()
+            };
+            let Some(th) = th else { return EINVAL };
+            let t = th.lock();
+            if request == PTRACE_GETFPREGS {
+                if !validate_user_write_range(data, 512) {
+                    return EFAULT;
+                }
+                // SAFETY: range validated above; fpu.data is the
+                // 512-byte fxsave image (FpuBuf sole field).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        t.fpu.data.as_ptr(),
+                        data as *mut u8,
+                        512,
+                    );
+                }
+                0
+            } else {
+                if !validate_user_read_range(data, 512) {
+                    return EFAULT;
+                }
+                // SAFETY: range validated above; tracee is stopped
+                // (snapshot exists only in ptrace-stop) so no concurrent
+                // FPU save/restore can race this write; FpuBuf.data is
+                // at offset 0 of the allocation.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data as *const u8,
+                        alloc::sync::Arc::as_ptr(&t.fpu) as *mut u8,
+                        512,
+                    );
+                }
+                0
+            }
+        }
+
+        PTRACE_SYSCALL => {
+            if pid_arg <= 0 {
+                return EINVAL;
+            }
+            let target = match ptrace_target(pid_arg as u64) {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            {
+                let p = target.lock();
+                if p.tracer_pid != me {
+                    return EPERM;
+                }
+                if p.status == ProcessStatus::Zombie {
+                    return 0;
+                }
+            }
+            // Resume; the syscall entry/exit stops in the handler
+            // (syscalls/mod.rs) re-stop at the next syscall boundary.
+            ptrace_resume(&target, data as i32, false, me, true);
+            0
+        }
+
+        // SINGLESTEP needs a #DB/TF path DragOS does not have yet
+        // (exceptions panic); EIO is the honest answer for now.
+        PTRACE_SINGLESTEP => EIO,
 
         _ => EIO,
     }
@@ -1445,6 +1614,15 @@ const PTRACE_INTERRUPT: i32 = 0x4207;
 const PTRACE_LISTEN: i32 = 0x4208;
 const PTRACE_GETSIGMASK: i32 = 0x420a;
 const PTRACE_SETSIGMASK: i32 = 0x420b;
+const PTRACE_SETOPTIONS: i32 = 0x4200;
+const PTRACE_GETEVENTMSG: i32 = 0x4201;
+const PTRACE_GET_SYSCALL_INFO: i32 = 0x420e;
+const PTRACE_GETFPREGS: i32 = 14;
+const PTRACE_SETFPREGS: i32 = 15;
+/// Valid PTRACE_O_* bits (Ferrite/Linux mask).
+const PTRACE_O_MASK: u32 = 0x0030_00ff;
+/// PTRACE_O_TRACESYSGOOD: syscall stops report SIGTRAP|0x80 in wait4.
+const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
 
 const NT_PRSTATUS: u64 = 1;
 
@@ -1458,7 +1636,7 @@ fn ptrace_target(pid: u64) -> Option<Arc<SpinLock<Process>>> {
 /// waitpid(WUNTRACED). No locks are held on entry or exit. The signal is also
 /// queued so the tracee's next delivery boundary confirms the trap via
 /// `ptrace_trap` and halts the tracee; `ptrace_trap` discards the bit there.
-fn ptrace_stop(target: &Arc<SpinLock<Process>>, sig: i32) {
+pub(crate) fn ptrace_stop(target: &Arc<SpinLock<Process>>, sig: i32) {
     let tracer = {
         let mut p = target.lock();
         if p.status != ProcessStatus::Stopped {
@@ -1487,7 +1665,13 @@ fn ptrace_stop(target: &Arc<SpinLock<Process>>, sig: i32) {
 /// Resume `target` from a stop (`PTRACE_CONT` / `PTRACE_DETACH`). If `sig`
 /// is nonzero it is re-delivered (the consumed trap signal). `detach` clears
 /// the tracer relationship.
-fn ptrace_resume(target: &Arc<SpinLock<Process>>, sig: i32, detach: bool, tracer_pid: u64) {
+fn ptrace_resume(
+    target: &Arc<SpinLock<Process>>,
+    sig: i32,
+    detach: bool,
+    tracer_pid: u64,
+    syscall_mode: bool,
+) {
     let pid = target.lock().pid;
     {
         let mut p = target.lock();
@@ -1503,11 +1687,29 @@ fn ptrace_resume(target: &Arc<SpinLock<Process>>, sig: i32, detach: bool, tracer
                 value: 0,
             });
         }
+        // Synthetic event stops (FORK/VFORK/EXEC/EXIT) queue a SIGTRAP
+        // via ptrace_stop that is normally consumed by ptrace_trap at the
+        // tracee's next delivery boundary. The exec/fork-event parks never
+        // cross a delivery boundary before the tracer continues us, so an
+        // unconsumed trap bit would re-stop the tracee immediately after
+        // resume (event already cleared -> spurious SIGTRAP stop). Consume
+        // it here when the tracer continues with sig=0; an explicit
+        // redelivery (sig != 0) takes the queue path above instead.
+        if sig == 0
+            && p.ptrace_event != 0
+            && p.ptrace_sig == crate::arch::x86_64::abi::SIGTRAP
+        {
+            p.pending &= !(1u64 << (crate::arch::x86_64::abi::SIGTRAP - 1));
+            p.sigqueue.retain(|i| i.signo != crate::arch::x86_64::abi::SIGTRAP);
+        }
         p.ptrace_thread = None;
         p.status = ProcessStatus::Running;
         p.stopped.store(false, core::sync::atomic::Ordering::Release);
         p.stop_signal = 0;
         p.ptrace_sig = 0;
+        p.ptrace_event = 0;
+        p.ptrace_syscall_stop = false;
+        p.ptrace_syscall_mode = syscall_mode;
         if detach {
             p.tracer_pid = 0;
         }
@@ -1557,9 +1759,157 @@ fn ptrace_tracee_cr3(pid_arg: i64, me: u64) -> Result<PhysAddr, u64> {
     Ok(p.cr3)
 }
 
+/// Resolve a process_vm target's CR3 with Linux's PTRACE_MODE_ATTACH
+/// credibility rule (simplified): caller is euid 0, shares the target's
+/// real uid+gid, or is an ancestor of the target. No ptrace-attach state
+/// is required (process_vm never had that requirement).
+fn process_vm_target_cr3(pid: i64, me_pid: u64, me_uid: u32, me_gid: u32, me_euid: u32) -> Result<PhysAddr, u64> {
+    if pid <= 0 {
+        return Err(ESRCH);
+    }
+    let target = match crate::tasks::PROCESS_TABLE.lock().get(&(pid as u64)).cloned() {
+        Some(t) => t,
+        None => return Err(ESRCH),
+    };
+    let (cr3, allowed, mut ppid) = {
+        let p = target.lock();
+        if p.status == crate::tasks::ProcessStatus::Zombie {
+            return Err(ESRCH);
+        }
+        let cred_ok = me_euid == 0 || (me_uid == p.uid && me_gid == p.gid);
+        (p.cr3, cred_ok, p.ppid)
+    };
+    if allowed {
+        return Ok(cr3);
+    }
+    // Ancestor walk (bounded): any ancestor == caller?
+    for _ in 0..64 {
+        if ppid == me_pid {
+            return Ok(cr3);
+        }
+        if ppid == 0 || ppid == 1 && me_pid != 1 {
+            // ppid 1 is init; only init itself (handled by me_pid==1 check
+            // above on the first iteration if parent is 1) qualifies.
+            if ppid != me_pid {
+                break;
+            }
+        }
+        let parent = match crate::tasks::PROCESS_TABLE.lock().get(&ppid).cloned() {
+            Some(p) => p,
+            None => break,
+        };
+        ppid = parent.lock().ppid;
+        if ppid == 0 {
+            break;
+        }
+    }
+    if ppid == me_pid {
+        return Ok(cr3);
+    }
+    Err(EPERM)
+}
+
+fn process_vm_access(pid: i64, lvec: u64, liovcnt: i32, rvec: u64, riovcnt: i32, write: bool) -> u64 {
+    if liovcnt < 0 || riovcnt < 0 {
+        return EINVAL;
+    }
+    if liovcnt == 0 || riovcnt == 0 {
+        return 0;
+    }
+    if liovcnt > 1024 || riovcnt > 1024 {
+        return EINVAL;
+    }
+    if !validate_user_read_range(lvec, liovcnt as usize * 16)
+        || !validate_user_read_range(rvec, riovcnt as usize * 16)
+    {
+        return EFAULT;
+    }
+    let (me_pid, me_uid, me_gid, me_euid) = match crate::tasks::current_thread() {
+        Some(t) => {
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+            (p.pid, p.uid, p.gid, p.euid)
+        }
+        None => return ESRCH,
+    };
+    let cr3 = match process_vm_target_cr3(pid, me_pid, me_uid, me_gid, me_euid) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // Snapshot both iovec arrays (base,len pairs).
+    let mut pairs: alloc::vec::Vec<(u64, usize, u64, usize)> = alloc::vec::Vec::new();
+    let n = core::cmp::min(liovcnt, riovcnt) as usize;
+    for i in 0..n {
+        let lbase = unsafe { *(lvec.wrapping_add((i * 16) as u64) as *const u64) };
+        let llen = unsafe { *(lvec.wrapping_add((i * 16 + 8) as u64) as *const u64) } as usize;
+        let rbase = unsafe { *(rvec.wrapping_add((i * 16) as u64) as *const u64) };
+        let rlen = unsafe { *(rvec.wrapping_add((i * 16 + 8) as u64) as *const u64) } as usize;
+        // Directional validation: reads land in the local iovec (needs
+        // writable), writes source from it (needs only readable — a
+        // .rodata literal is a legitimate write source).
+        let valid = if write {
+            validate_user_read_range(lbase, llen)
+        } else {
+            validate_user_write_range(lbase, llen)
+        };
+        if llen > 0 && !valid {
+            return EFAULT;
+        }
+        pairs.push((lbase, llen, rbase, rlen));
+    }
+    let mut total: u64 = 0;
+    let mut tmp = [0u8; 4096];
+    for (lbase, llen, rbase, rlen) in pairs {
+        let mut amount = core::cmp::min(llen, rlen);
+        let mut off: usize = 0;
+        while amount > 0 {
+            let chunk = core::cmp::min(amount, tmp.len());
+            if write {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (lbase + off as u64) as *const u8,
+                        tmp.as_mut_ptr(),
+                        chunk,
+                    );
+                }
+                if !crate::memory::space::write_user_mem_cr3(cr3, rbase + off as u64, &tmp[..chunk]) {
+                    return if total == 0 { EFAULT } else { total };
+                }
+            } else if !crate::memory::space::read_user_mem_cr3(cr3, rbase + off as u64, &mut tmp[..chunk]) {
+                return if total == 0 { EFAULT } else { total };
+            } else {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        tmp.as_ptr(),
+                        (lbase + off as u64) as *mut u8,
+                        chunk,
+                    );
+                }
+            }
+            off += chunk;
+            amount -= chunk;
+            total += chunk as u64;
+        }
+    }
+    total
+}
+
+pub(super) fn sys_process_vm_readv(pid: i64, lvec: u64, liovcnt: i32, rvec: u64, riovcnt: i32, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    process_vm_access(pid, lvec, liovcnt, rvec, riovcnt, false)
+}
+
+pub(super) fn sys_process_vm_writev(pid: i64, lvec: u64, liovcnt: i32, rvec: u64, riovcnt: i32, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    process_vm_access(pid, lvec, liovcnt, rvec, riovcnt, true)
+}
+
 /// Validate `pid_arg` names a process traced by `me` and currently stopped;
 /// return its first thread and kernel-stack frame pointer.
-fn ptrace_tracee_stack(pid_arg: i64, me: u64) -> Result<(Arc<Thread>, u64), u64> {
+fn ptrace_tracee_stack(pid_arg: i64, me: u64) -> Result<(crate::tasks::ThreadHandle, u64), u64> {
     if pid_arg <= 0 {
         return Err(EINVAL);
     }
@@ -1576,7 +1926,8 @@ fn ptrace_tracee_stack(pid_arg: i64, me: u64) -> Result<(Arc<Thread>, u64), u64>
             return Err(ESRCH);
         }
         if let Some(pt) = &p.ptrace_thread {
-            return Ok((Arc::new(pt.clone()), pt.stack_ptr));
+            let sp = pt.lock().stack_ptr;
+            return Ok((pt.clone(), sp));
         }
         p.threads.values().next().cloned()
     };
@@ -1584,10 +1935,11 @@ fn ptrace_tracee_stack(pid_arg: i64, me: u64) -> Result<(Arc<Thread>, u64), u64>
         Some(t) => t,
         None => return Err(ESRCH),
     };
-    if t.stack_ptr == 0 || t.stack_ptr & 7 != 0 {
+    let sp0 = t.lock().stack_ptr;
+    if sp0 == 0 || sp0 & 7 != 0 {
         return Err(ESRCH);
     }
-    let sp = t.stack_ptr;
+    let sp = t.lock().stack_ptr;
     Ok((t, sp))
 }
 
@@ -1612,7 +1964,7 @@ pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
             Some(t) => t,
             None => return super::ESRCH,
         };
-        let p = thread.process.lock();
+        let proc = thread.lock().process.clone(); let p = proc.lock();
         // Linux cap v3 ABI: struct __user_cap_data_struct data[2], six u32 in
         // order [eff0, perm0, inh0, eff1, perm1, inh1] where [0] holds bits
         // 0..31 and [1] bits 32..63. Write that layout so libcap reads real

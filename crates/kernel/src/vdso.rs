@@ -229,6 +229,9 @@ fn tsc_mono_ns(info: &VdsoInfo) -> u64 {
 /// Per-tick vvar refresh (CPU0 timer path): seqlock around
 /// rt_offset/base_sec recompute. Cheap (a few stores per ms).
 pub fn tick_update() {
+    // LinuxKPI: mirror TICKS into `jiffies` and expire KPI timers
+    // (CPU0 per-tick; must precede the READY gate below).
+    crate::linuxkpi::timer::tick_update_cpu0();
     if !READY.load(Ordering::Relaxed) {
         return;
     }

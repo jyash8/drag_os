@@ -10,6 +10,7 @@ pub const SA_RESETHAND: u64 = 0x8000_0000;
 
 pub const SIGINT: i32 = 2;
 pub const SIGILL: i32 = 4;
+pub const SIGTRAP: i32 = 5;
 pub const SIGFPE: i32 = 8;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;

@@ -44,6 +44,18 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_ino = *start_sector | 2;
             st.st_dev = 2;
         }
+        crate::fs::vfs::VNode::UsbBlockDevice { index, .. } => {
+            // Linux sd: major 8, whole-disk minor = 16 * index.
+            let size = crate::drivers::usb::msc::capacity_bytes(*index);
+            st.st_mode = 0o060000 | 0o660;
+            st.st_nlink = 1;
+            st.st_size = size as i64;
+            st.st_blksize = 512;
+            st.st_blocks = ((size + 511) / 512) as i64;
+            st.st_ino = 0x5344_0000 | (*index as u64);
+            st.st_dev = 3;
+            st.st_rdev = (8 << 8) | ((*index as u64) * 16);
+        }
         crate::fs::vfs::VNode::InputEventDevice { minor } => {
             // Char device 13:64+N — must match the sysfs entry so
             // udev-style devnum lookups (libinput path backend) resolve.
@@ -148,6 +160,14 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
         }
+        crate::fs::vfs::VNode::SyncFile { .. } | crate::fs::vfs::VNode::SyncObjFile { .. } => {
+            // anon_inode-style: regular file, 0600 (Linux sync_file stat).
+            st.st_mode = 0o100000 | 0o600;
+            st.st_nlink = 1;
+            st.st_size = 0;
+            st.st_blksize = 512;
+            st.st_blocks = 0;
+        }
         crate::fs::vfs::VNode::PcSpeakerDevice | crate::fs::vfs::VNode::DspAudioDevice | crate::fs::vfs::VNode::FbDevice { .. } | crate::fs::vfs::VNode::Epoll(..) | crate::fs::vfs::VNode::EventFd(..) | crate::fs::vfs::VNode::TimerFd(..) | crate::fs::vfs::VNode::Inotify(..) | crate::fs::vfs::VNode::FuseDevice | crate::fs::vfs::VNode::SerialDevice => {
             // Character device
             st.st_mode = 0o020000 | 0o666;
@@ -156,29 +176,28 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
         }
-        crate::fs::vfs::VNode::SndControlDevice => {
+        crate::fs::vfs::VNode::SndControlDevice { card } => {
             st.st_mode = 0o020000 | 0o666;
             st.st_nlink = 1;
             st.st_size = 0;
             st.st_blksize = 512;
             st.st_blocks = 0;
-            st.st_rdev = (116 << 8) | 0; // sound major 116, minor 0
+            // major 116, minor = card*32 + control(0)
+            st.st_rdev = (116 << 8) | ((*card as u64) * 32 + crate::drivers::sound::MINOR_CONTROL);
         }
-        crate::fs::vfs::VNode::SndPlaybackDevice => {
+        crate::fs::vfs::VNode::SndPcmDevice { sub } => {
             st.st_mode = 0o020000 | 0o666;
             st.st_nlink = 1;
             st.st_size = 0;
             st.st_blksize = 512;
             st.st_blocks = 0;
-            st.st_rdev = (116 << 8) | 1; // sound major 116, minor 1
-        }
-        crate::fs::vfs::VNode::SndCaptureDevice => {
-            st.st_mode = 0o020000 | 0o666;
-            st.st_nlink = 1;
-            st.st_size = 0;
-            st.st_blksize = 512;
-            st.st_blocks = 0;
-            st.st_rdev = (116 << 8) | 2; // sound major 116, minor 2
+            // major 116, minor = card*32 + (16 playback | 24 capture) + device
+            let base = if sub.meta.stream == crate::drivers::sound::PLAYBACK {
+                crate::drivers::sound::MINOR_PCM_PLAYBACK
+            } else {
+                crate::drivers::sound::MINOR_PCM_CAPTURE
+            };
+            st.st_rdev = (116 << 8) | ((sub.meta.card as u64) * 32 + base + sub.meta.device as u64);
         }
         crate::fs::vfs::VNode::Namespace(_) => {
             // Namespace file descriptors have no meaningful stat; report as
@@ -295,7 +314,7 @@ pub(crate) fn fstat_internal(fd: usize, st: &mut Stat) -> u64 {
         None => return EBADF,
     };
     let arc_opt = {
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
         if fd < p.fd_table.len() {
             p.fd_table[fd].clone()
         } else {
@@ -453,7 +472,7 @@ fn magic_for_fstype(fstype: &str) -> u64 {
 /// Magic for a path, resolved through the caller's mount namespace.
 fn magic_for_path(path: &str) -> u64 {
     let cwd = crate::tasks::current_thread()
-        .map(|t| t.process.lock().cwd.clone())
+        .map(|t| crate::tasks::thread_process(&t).lock().cwd.clone())
         .unwrap_or_else(|| alloc::string::String::from("/"));
     let canonical = crate::fs::canonicalize_path(&cwd, path);
     match crate::fs::mount::resolve_mount_current(&canonical) {
@@ -514,7 +533,7 @@ pub(crate) fn sys_fstatfs(fd: usize, buf_ptr: *mut Statfs) -> u64 {
         None => return EBADF,
     };
     let file_opt = {
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
         if fd < p.fd_table.len() {
             p.fd_table[fd].clone()
         } else {

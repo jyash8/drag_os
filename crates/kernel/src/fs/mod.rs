@@ -14,9 +14,11 @@ pub mod dirent;
 pub mod ext2;
 pub mod ext4;
 pub mod firmware;
+pub mod kmsg;
 pub mod mount;
 pub mod ns;
 pub mod perm;
+pub mod pidfd;
 pub mod procfs;
 pub mod pty;
 pub mod reader;
@@ -163,7 +165,7 @@ pub fn canonicalize_path(cwd: &str, path: &str) -> alloc::string::String {
 pub fn canonicalize_user(path: &str) -> alloc::string::String {
     let (cwd, root) = match crate::tasks::current_thread() {
         Some(t) => {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.cwd.clone(), p.root.clone())
         }
         None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
@@ -222,10 +224,42 @@ pub fn resolve_symlink_path(path: &str) -> alloc::string::String {
     cur
 }
 
+/// Parse an ALSA node name under /dev/snd: `controlC<n>[D0]` or
+/// `pcmC<n>D<d>{p,c}`. Resolved against the live sound-core registry;
+/// `None` (unknown card/device/direction) is ENOENT to the caller.
+fn lookup_snd(rest: &str) -> Option<VNode> {
+    use crate::drivers::sound::{card, CAPTURE, PLAYBACK};
+    fn uint(s: &str) -> Option<u32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        s.parse().ok()
+    }
+    if let Some(n) = rest.strip_prefix("controlC") {
+        let num = n.strip_suffix("D0").unwrap_or(n);
+        let card_no = uint(num)?;
+        return card(card_no).map(|_| VNode::SndControlDevice { card: card_no });
+    }
+    if let Some(n) = rest.strip_prefix("pcmC") {
+        let (dir, body) = if let Some(b) = n.strip_suffix('p') {
+            (PLAYBACK, b)
+        } else if let Some(b) = n.strip_suffix('c') {
+            (CAPTURE, b)
+        } else {
+            return None;
+        };
+        let (card_s, dev_s) = body.split_once('D')?;
+        let card_no = uint(card_s)?;
+        let dev = uint(dev_s)?;
+        let c = card(card_no)?;
+        let pcm = c.pcms.iter().find(|p| p.device == dev)?;
+        return pcm.streams[dir].clone().map(|sub| VNode::SndPcmDevice { sub });
+    }
+    None
+}
+
 pub fn lookup(path: &str) -> Option<VNode> {
     let (cwd, root) = match crate::tasks::current_thread() {
         Some(t) => {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.cwd.clone(), p.root.clone())
         }
         None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
@@ -269,7 +303,7 @@ pub fn lookup_relative_to(cwd: &str, path: &str) -> Option<VNode> {
 pub fn lookup_checked(path: &str) -> Result<VNode, LookupError> {
     let (cwd, root) = match crate::tasks::current_thread() {
         Some(t) => {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.cwd.clone(), p.root.clone())
         }
         None => (alloc::string::String::from("/"), alloc::string::String::from("/")),
@@ -355,7 +389,7 @@ fn lookup_relative_to_checked_inner(
                     return Err(LookupError::NotFound);
                 }
                 let root_prefix = match crate::tasks::current_thread() {
-                    Some(t) => t.process.lock().root.clone(),
+                    Some(t) => crate::tasks::thread_process(&t).lock().root.clone(),
                     None => String::from("/"),
                 };
                 let mut resolved = root_prefix;
@@ -537,6 +571,12 @@ fn lookup_relative_to_checked_inner(
     if clean == "dev/null" || clean == "dev/full" {
         return Ok(VNode::NullDevice);
     }
+    if clean == "dev/kmsg" {
+        return Ok(VNode::FsNode {
+            node: Arc::new(kmsg::KmsgNode),
+            cursor: 0,
+        });
+    }
     if clean == "dev/zero" {
         return Ok(VNode::ZeroDevice);
     }
@@ -548,6 +588,17 @@ fn lookup_relative_to_checked_inner(
     // output gets to the host -- which is what the test harness reads.
     if clean == "dev/ttyS0" || clean == "dev/ttyS1" || clean == "dev/serial0" {
         return Ok(VNode::SerialDevice);
+    }
+    // USB mass-storage whole-disk nodes (/dev/sda, /dev/sdb, ...), gated
+    // on live registry entries (eventN pattern above).
+    if let Some(rest) = clean.strip_prefix("dev/sd") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
+            let idx = (rest.as_bytes()[0] - b'a') as usize;
+            if crate::drivers::usb::msc::exists(idx) {
+                return Ok(VNode::UsbBlockDevice { index: idx, cursor: 0 });
+            }
+            return Err(LookupError::NotFound);
+        }
     }
     if clean == "dev/dri" || clean == "dev/dri/" {
         // ponytail: listable alias — the nodes themselves resolve below
@@ -563,14 +614,13 @@ fn lookup_relative_to_checked_inner(
     if clean == "dev/dri/renderD128" || clean == "dev/dri/render" {
         return Ok(VNode::DrmDevice { minor: 128, file_id: crate::drivers::drm::next_drm_file_id() });
     }
-    if clean == "dev/snd/controlC0D0" || clean == "dev/snd/controlC0" {
-        return Ok(VNode::SndControlDevice);
-    }
-    if clean == "dev/snd/pcmC0D0p" {
-        return Ok(VNode::SndPlaybackDevice);
-    }
-    if clean == "dev/snd/pcmC0D0c" {
-        return Ok(VNode::SndCaptureDevice);
+    // ALSA nodes (/dev/snd/controlC<n>[D0], pcmC<n>D<d>{p,c}), resolved
+    // against the sound-core registry (evdev pattern: gated on live cards).
+    if let Some(rest) = clean.strip_prefix("dev/snd/") {
+        if let Some(v) = lookup_snd(rest) {
+            return Ok(v);
+        }
+        return Err(LookupError::NotFound);
     }
     if clean == "dev/fuse" {
         return Ok(VNode::FuseDevice);
@@ -584,7 +634,7 @@ fn lookup_relative_to_checked_inner(
         if let Some(fd_str) = clean.rsplit('/').next() {
             if let Ok(fd_num) = fd_str.parse::<usize>() {
                 if let Some(thread) = crate::tasks::current_thread() {
-                    let p = thread.process.lock();
+                    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                     if let Some(Some(slot)) = p.fd_table.get(fd_num) {
                         return Ok(slot.lock().clone_vnode());
                     }
@@ -714,7 +764,7 @@ fn lookup_relative_to_checked_inner(
                     // paths. Re-entering at the top also re-runs mount
                     // resolution for the target.
                     let root_prefix = match crate::tasks::current_thread() {
-                        Some(t) => t.process.lock().root.clone(),
+                        Some(t) => crate::tasks::thread_process(&t).lock().root.clone(),
                         None => String::from("/"),
                     };
                     resolved.push_str(&root_prefix);
@@ -791,7 +841,7 @@ pub fn dentry_clear() {
 pub fn create(path: &str, is_dir: bool, mode: u32) -> Option<VNode> {
     let (cwd, root) = match crate::tasks::current_thread() {
         Some(t) => {
-            let p = t.process.lock();
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             (p.cwd.clone(), p.root.clone())
         }
         None => (alloc::string::String::from("/"), alloc::string::String::from("/")),

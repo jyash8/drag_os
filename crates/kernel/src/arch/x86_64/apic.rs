@@ -160,10 +160,53 @@ pub fn send_sipi_ipi(target_lapic_id: u32, trampoline_page: u64) {
     icr_ready();
 }
 
-/// Programs the LAPIC timer to fire `vector` periodically every `period_us`
-/// microseconds (approx). Requires the LAPIC timer to be calibrated first via
-/// `calibrate_lapic()` (else the period is a wild guess).
+/// IA32_TSC_DEADLINE MSR (TSC-deadline timer mode, CPUID.1:ECX.24).
+const MSR_TSC_DEADLINE: u32 = 0x6E0;
+/// 0 = undetected, 1 = unsupported, 2 = TSC-deadline mode.
+static TSC_DEADLINE_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn tsc_deadline_mode() -> bool {
+    use core::sync::atomic::Ordering;
+    let m = TSC_DEADLINE_MODE.load(Ordering::Acquire);
+    if m != 0 {
+        return m == 2;
+    }
+    let ecx = unsafe { core::arch::x86_64::__cpuid(1) }.ecx;
+    let yes = ecx & (1 << 24) != 0;
+    // CAS, not swap: BSP and APs race here during bring-up. A swap race
+    // could let a later "unsupported" store overwrite TSC-deadline mode
+    // after some CPU already programmed LVT mode 0b10 — its rearms then
+    // write the count register (inert in deadline mode) and that CPU's
+    // timer silently dies (wb36 alsa drain hang: CPU0 tick sweep froze).
+    match TSC_DEADLINE_MODE.compare_exchange(0, if yes { 2 } else { 1 }, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            if yes {
+                crate::dprintln!("[APIC] TSC-deadline timer available");
+            }
+            yes
+        }
+        Err(winner) => winner == 2,
+    }
+}
+
+fn tsc_ticks_for_us(period_us: u32) -> u64 {
+    // Calibrated against the monotonic clock (prof calibration); the
+    // period is scheduler-tick scale, so display-grade accuracy suffices.
+    ((crate::prof::tsc_khz() as u64) * period_us as u64 / 1000).max(1)
+}
+
+/// Programs the LAPIC timer to fire `vector` every `period_us`
+/// microseconds (approx), one-shot with rearm. Uses TSC-deadline mode
+/// when the CPU supports it (LVT mode 0b10 + MSR 0x6E0), else the
+/// divide+init-count path (needs `calibrate_lapic()` first).
 pub fn lapic_timer_start(vector: u8, period_us: u32) {
+    if tsc_deadline_mode() {
+        // LVT timer mode 0b10 = TSC-deadline; unmasked.
+        lapic_write(LAPIC_LVT_TIMER, (0b10 << 17) | vector as u32);
+        let dl = unsafe { core::arch::x86_64::_rdtsc() } + tsc_ticks_for_us(period_us);
+        unsafe { wrmsr(MSR_TSC_DEADLINE, dl) };
+        return;
+    }
     lapic_write(LAPIC_TIMER_DIV, 0b1011);
     // One-shot mode (no periodic bit), unmasked
     lapic_write(LAPIC_LVT_TIMER, vector as u32);
@@ -172,6 +215,11 @@ pub fn lapic_timer_start(vector: u8, period_us: u32) {
 }
 
 pub fn lapic_timer_rearm(period_us: u32) {
+    if tsc_deadline_mode() {
+        let dl = unsafe { core::arch::x86_64::_rdtsc() } + tsc_ticks_for_us(period_us);
+        unsafe { wrmsr(MSR_TSC_DEADLINE, dl) };
+        return;
+    }
     let count = lapic_count_for_us(period_us);
     lapic_write(LAPIC_TIMER_INIT, count);
 }

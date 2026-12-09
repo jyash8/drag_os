@@ -94,6 +94,48 @@ fn log(msg: &str) {
     let _ = std::io::stdout().flush();
 }
 
+/// systemd/OpenRC-flavoured boot status lines, visible on the console
+/// while services start (before any shell/desktop). Fixed-width tags
+/// align like systemctl's output: `[  OK  ]`, `[FAILED]`, `[  *** ]`.
+/// Tags are colored like systemd's (bold green/red/yellow) when stdout
+/// is a tty and neither NO_COLOR nor TERM=dumb says otherwise; the
+/// DragOS VT renders SGR colors (graphics/vt.rs).
+fn boot_color_enabled() -> bool {
+    static COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COLOR.get_or_init(|| {
+        unsafe { libc::isatty(1) == 1 }
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
+    })
+}
+
+fn boot_ok(msg: &str) {
+    if boot_color_enabled() {
+        println!("\x1b[1;32m[  OK  ]\x1b[m {}", msg);
+    } else {
+        println!("[  OK  ] {}", msg);
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn boot_fail(msg: &str) {
+    if boot_color_enabled() {
+        println!("\x1b[1;31m[FAILED]\x1b[m {}", msg);
+    } else {
+        println!("[FAILED] {}", msg);
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn boot_wait(msg: &str) {
+    if boot_color_enabled() {
+        println!("\x1b[1;33m[  *** ]\x1b[m {}", msg);
+    } else {
+        println!("[  *** ] {}", msg);
+    }
+    let _ = std::io::stdout().flush();
+}
+
 fn load_configs() -> Vec<Daemon> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(CONFIG_DIR) {
@@ -135,7 +177,7 @@ fn load_configs() -> Vec<Daemon> {
 /// around exec that never completes on DragOS (parent blocks forever even
 /// though the child runs). Raw fork returns immediately; we reap with
 /// waitpid below. Single-threaded here, so fork is safe.
-fn spawn_daemon(d: &Daemon, initial: bool) -> Option<i32> {
+fn spawn_daemon(d: &Daemon, initial: bool, verb: &str) -> Option<i32> {
     // Initial spawn honors delay_ms (ordering, e.g. seatd before mywima);
     // restarts use restart_delay_ms instead (handled by the caller).
     if initial && d.delay_ms > 0 {
@@ -156,7 +198,7 @@ fn spawn_daemon(d: &Daemon, initial: bool) -> Option<i32> {
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        log(&format!("fork for {} failed", d.name));
+        boot_fail(&format!("fork for {} failed", d.name));
         return None;
     }
     if pid == 0 {
@@ -183,12 +225,14 @@ fn spawn_daemon(d: &Daemon, initial: bool) -> Option<i32> {
         }
     }
     let running_as = d.uid.map_or_else(|| "root".to_string(), |u| u.to_string());
-    log(&format!(
-        "started {} (pid {}) uid={}",
-        d.name,
-        pid,
-        running_as
-    ));
+    // Empty verb suppresses the OK line (caller reports readiness itself,
+    // e.g. after a wait_path wait).
+    if !verb.is_empty() {
+        boot_ok(&format!(
+            "{} {} (pid {}, uid {})",
+            verb, d.name, pid, running_as
+        ));
+    }
     Some(pid)
 }
 
@@ -221,6 +265,11 @@ fn bootstrap_env() {
         std::env::set_var("XCURSOR_THEME", "Adwaita");
         std::env::set_var("XCURSOR_SIZE", "24");
         std::env::set_var("XCURSOR_PATH", "/usr/share/icons");
+        // A color-capable default terminal type (the VT renders SGR);
+        // boot status lines key their colors off TERM != "dumb".
+        if std::env::var_os("TERM").is_none() {
+            std::env::set_var("TERM", "xterm");
+        }
         // ponytail: Mesa shader cache (saves ~2s on second boot).
         std::env::set_var("MESA_SHADER_CACHE_DIR", "/tmp");
         std::env::set_var("MESA_SHADER_CACHE_MAX_SIZE", "32M");
@@ -260,7 +309,7 @@ fn bootstrap_env() {
             std::env::set_var("MESA_LOADER_DRIVER_OVERRIDE", "virtio_gpu");
             std::env::set_var("GALLIUM_DRIVER", "virgl");
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "0");
-            log("virgl detected, using virtio_gpu");
+            boot_ok("VirGL detected (virtio_gpu)");
         } else {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         }
@@ -314,7 +363,7 @@ fn bootstrap_env() {
                 wait_path: None,
                 wait_timeout_ms: 5000,
             };
-            spawn_daemon(&d, true);
+            spawn_daemon(&d, true, "Started");
             break;
         }
     }
@@ -504,9 +553,12 @@ fn main() {
         exec_shell();
     }
 
-    log("starting daemons");
-
     let configs = load_configs();
+    let total_units = configs.len();
+    if total_units > 0 {
+        println!("DragOS init: starting {} services", total_units);
+        let _ = std::io::stdout().flush();
+    }
     let mut running: Vec<Running> = Vec::new();
     let mut started_services: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -522,19 +574,27 @@ fn main() {
             let all_deps_met = d.need.iter().all(|dep| started_services.contains(dep));
             if all_deps_met {
                 let d = pending.remove(i);
-                if let Some(pid) = spawn_daemon(&d, true) {
+                println!("Starting {}...", d.name);
+                let _ = std::io::stdout().flush();
+                // With a wait_path, the OK line waits until the path
+                // appears (verb suppressed in spawn_daemon).
+                let verb = if d.wait_path.is_some() { "" } else { "Started" };
+                if let Some(pid) = spawn_daemon(&d, true, verb) {
                     // If service declares a wait_path, wait for it before considering it ready
                     if let Some(ref wpath) = d.wait_path {
                         let start = std::time::Instant::now();
                         let timeout = Duration::from_millis(d.wait_timeout_ms);
-                        log(&format!("waiting for {} ({})", d.name, wpath));
+                        boot_wait(&format!("Waiting for {} ({})...", d.name, wpath));
                         while !std::path::Path::new(wpath).exists() && start.elapsed() < timeout {
                             std::thread::sleep(Duration::from_millis(50));
                         }
                         if std::path::Path::new(wpath).exists() {
-                            log(&format!("{} ready ({})", d.name, wpath));
+                            boot_ok(&format!("Started {} (ready: {})", d.name, wpath));
                         } else {
-                            log(&format!("warning: timeout waiting for {} ({})", d.name, wpath));
+                            boot_fail(&format!(
+                                "Timed out waiting for {} ({}); continuing",
+                                d.name, wpath
+                            ));
                         }
                     }
                     started_services.insert(d.name.clone());
@@ -549,10 +609,26 @@ fn main() {
 
     // Any remaining daemons with unmet or cyclic dependencies start as fallback
     for d in pending {
-        log(&format!("starting {} (fallback / unmet deps {:?})", d.name, d.need));
-        if let Some(pid) = spawn_daemon(&d, true) {
+        println!(
+            "Starting {} (fallback, unmet deps: {:?})...",
+            d.name, d.need
+        );
+        let _ = std::io::stdout().flush();
+        if let Some(pid) = spawn_daemon(&d, true, "Started") {
             started_services.insert(d.name.clone());
             running.push(Running { cfg: d, pid, spawned_at: Instant::now(), attempt: 0 });
+        }
+    }
+
+    if total_units > 0 {
+        if running.is_empty() {
+            boot_fail("all services failed to start");
+        } else {
+            boot_ok(&format!(
+                "Reached target Multi-User System ({} of {} services running)",
+                running.len(),
+                total_units
+            ));
         }
     }
 
@@ -612,7 +688,6 @@ fn main() {
         while let Some((pid, code, failed)) = reap_child() {
             if let Some(pos) = running.iter().position(|r| r.pid == pid) {
                 let r = running.remove(pos);
-                log(&format!("{} (pid {}) exited ({})", r.cfg.name, pid, code));
                 let should_restart = r.cfg.restart == "always"
                     || ((r.cfg.restart == "on-failure" || r.cfg.restart == "on_failure") && failed);
                 if should_restart {
@@ -623,12 +698,19 @@ fn main() {
                         r.attempt
                     };
                     let delay = backoff_delay(&r.cfg, attempt);
-                    log(&format!("restarting {} in {}ms", r.cfg.name, delay));
+                    boot_fail(&format!(
+                        "{} exited ({}); restarting in {}ms",
+                        r.cfg.name, code, delay
+                    ));
                     pending_restarts.push(Pending {
                         cfg: r.cfg,
                         deadline: Instant::now() + Duration::from_millis(delay),
                         attempt: attempt + 1,
                     });
+                } else if failed {
+                    boot_fail(&format!("{} exited ({})", r.cfg.name, code));
+                } else {
+                    boot_ok(&format!("{} exited ({})", r.cfg.name, code));
                 }
             } else {
                 log(&format!("reaped unknown pid {} ({})", pid, code));
@@ -640,7 +722,7 @@ fn main() {
         while i < pending_restarts.len() {
             if pending_restarts[i].deadline <= now {
                 let p = pending_restarts.remove(i);
-                if let Some(new_pid) = spawn_daemon(&p.cfg, false) {
+                if let Some(new_pid) = spawn_daemon(&p.cfg, false, "Restarted") {
                     running.push(Running {
                         cfg: p.cfg,
                         pid: new_pid,

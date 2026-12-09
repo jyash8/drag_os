@@ -54,12 +54,26 @@ pub const KERNEL_STACK_SIZE: usize = 32 * 1024;
 // canary proves overflow (deep syscall + nested IRQs). Remove after root cause.
 pub const STACK_CANARY: u64 = 0xDEADBEEFCAFEBABE;
 
+/// Sacrificial slack allocated below every stack's usable region, inside
+/// the same allocation. Deep syscall paths (exec + nested fault handling
+/// under IF=0) can overrun the usable base by a few words; without slack
+/// those writes land in the preceding heap block — which may be a slab
+/// chunk holding live BTree nodes / other stacks — and surface far away
+/// as e.g. a BTreeMap height assertion or a smashed neighbour canary.
+/// The canary word sits at the *allocation* base (below the slack), and
+/// debug_journal_dispatch reads top - SIZE - SLACK: an overrun trips it
+/// exactly when it reaches the slack's bottom — the last word before the
+/// heap neighbour — while overruns within the slack corrupt only dead
+/// space inside our own allocation.
+pub const STACK_GUARD_SLACK: usize = 4096;
+
 pub fn alloc_kernel_stack() -> u64 {
-    let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16).unwrap();
+    let layout =
+        Layout::from_size_align(KERNEL_STACK_SIZE + STACK_GUARD_SLACK, 16).unwrap();
     let ptr = unsafe { alloc_zeroed(layout) } as u64;
     assert_ne!(ptr, 0, "Kernel heap exhausted");
     unsafe { (ptr as *mut u64).write_volatile(STACK_CANARY) };
-    ptr + KERNEL_STACK_SIZE as u64
+    ptr + (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64
 }
 
 /// Allocates a small dedicated stack used by `syscall_entry` so that a thread's
@@ -69,11 +83,13 @@ pub const SYSCALL_STACK_BYTES: usize = 16384;
 
 pub fn alloc_syscall_stack() -> u64 {
     // ponytail: 16KB to match the original global; 4KB overflows deep syscall paths.
-    let layout = Layout::from_size_align(SYSCALL_STACK_BYTES, 16).unwrap();
+    // +STACK_GUARD_SLACK below the usable base (see alloc_kernel_stack).
+    let layout =
+        Layout::from_size_align(SYSCALL_STACK_BYTES + STACK_GUARD_SLACK, 16).unwrap();
     let ptr = unsafe { alloc_zeroed(layout) } as u64;
     assert_ne!(ptr, 0, "Kernel heap exhausted");
     unsafe { (ptr as *mut u64).write_volatile(STACK_CANARY) };
-    ptr + SYSCALL_STACK_BYTES as u64
+    ptr + (SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64
 }
 
 pub const THREAD_FRAME_SIZE: u64 = 0xA0;
@@ -209,7 +225,7 @@ pub fn kthread_spawn(entry: fn(u64) -> !, arg: u64) -> u64 {
         0,
     );
     thread.pipe_seq_baseline = IO_WAKE_SEQ.load(Ordering::Relaxed);
-    SCHEDULER.lock().enqueue(thread);
+    SCHEDULER.lock().enqueue(thread_handle(thread));
     tid
 }
 
@@ -321,9 +337,18 @@ pub struct Process {
     pub pid: u64,
     pub ppid: u64,
     pub cr3: PhysAddr,
+    /// PCID for this address space (0 = kernel/shared context, always
+    /// flushed on switch). Allocated in new/fork_from, freed in Drop.
+    pub pcid: u16,
+    /// TLB generation (Ferrite tlb_gen): bumped by shootdown_others;
+    /// per-CPU pcid_gen slots compare against it to skip flushes.
+    pub tlb_gen: core::sync::atomic::AtomicU64,
+    /// Bitmask of CPUs currently running this address space (Ferrite
+    /// active_cpus): shootdowns target only these.
+    pub active_cpus: core::sync::atomic::AtomicU64,
     pub heap_brk: VirtAddr,
     pub mmap_base: VirtAddr,
-    pub vmas: VmaList,
+    pub mm: alloc::sync::Arc<crate::memory::vma::Mm>,
     /// System V shared-memory segments currently attached (shmid values),
     /// tracked so `nattch` is decremented when the process exits without
     /// calling `shmdt`.
@@ -367,6 +392,11 @@ pub struct Process {
     pub gid: u32,
     pub egid: u32,
     pub sgid: u32,
+    /// File-system uid/gid (`setfsuid`/`setfsgid`): the identity file-access
+    /// checks run as. Follows euid/egid on credential changes (see proc.rs
+    /// setuid/setresid sync points); defaults to euid/egid at creation.
+    pub fsuid: u32,
+    pub fsgid: u32,
     /// File-creation mask, set by `umask(2)`.
     ///
     /// Needed because `umask` was not dispatched, so it returned the
@@ -460,7 +490,7 @@ pub struct Process {
     ///
     /// Holding the `Thread` means holding its kernel stack pointer, so this is
     /// also what makes it possible to signal or reap an individual thread.
-    pub threads: BTreeMap<u64, Arc<Thread>>,
+    pub threads: BTreeMap<u64, ThreadHandle>,
     /// CPU time accounted for `times`/`getrusage`, in timer ticks (1ms).
     /// `utime` counts ticks with the thread in user mode, `stime` in kernel.
     pub utime: u64,
@@ -481,14 +511,26 @@ pub struct Process {
     /// Snapshot of the traced process's current thread (kernel stack frame)
     /// captured when it entered a ptrace-stop. Register/memory access run
     /// against `*this`.
-    pub ptrace_thread: Option<Thread>,
+    pub ptrace_thread: Option<ThreadHandle>,
     /// The signal whose delivery was intercepted as a ptrace-stop (0 when the
     /// process is running or stopped by ordinary job control). The tracer
     /// re-delivers it via `PTRACE_CONT(pid, sig)` / `PTRACE_DETACH`.
     pub ptrace_sig: i32,
-    /// Options from `PTRACE_SEIZE` (PTRACE_O_*). Accepted and stored; none of
-    /// the event-reporting options are acted on yet, so the bits are inert.
+    /// Options from `PTRACE_SEIZE`/`PTRACE_SETOPTIONS` (PTRACE_O_*).
     pub ptrace_flags: u32,
+    /// Last ptrace event message for this tracee (PTRACE_GETEVENTMSG):
+    /// new child pid for FORK/VFORK/CLONE events, exit status for EXIT.
+    pub ptrace_eventmsg: u64,
+    /// Last ptrace event code (PTRACE_EVENT_*) for the current stop;
+    /// 0 = not an event stop. Encoded into wait4 status bit 16+.
+    pub ptrace_event: u8,
+    /// Current stop is a syscall-entry/exit stop (wait4 reports
+    /// SIGTRAP|0x80 when PTRACE_O_TRACESYSGOOD-style encoding applies).
+    pub ptrace_syscall_stop: bool,
+    /// Syscall-stop mode: set only by a PTRACE_SYSCALL resume, cleared
+    /// by CONT/DETACH. Boundary stops fire only in this mode (Linux
+    /// semantics — a plain CONT must not stop at syscall boundaries).
+    pub ptrace_syscall_mode: bool,
 }
 
 impl Process {
@@ -502,6 +544,9 @@ impl Process {
             pid,
             ppid,
             cr3,
+            pcid: crate::memory::space::alloc_pcid(),
+            tlb_gen: core::sync::atomic::AtomicU64::new(crate::memory::space::next_mm_gen()),
+            active_cpus: core::sync::atomic::AtomicU64::new(0),
             heap_brk: VirtAddr(0),
             mmap_base: VirtAddr(0x0000_7000_0000_0000),
             fd_table: alloc::vec![Some(tty_arc.clone()), Some(tty_arc.clone()), Some(tty_arc)], // 0: stdin, 1: stdout, 2: stderr
@@ -533,7 +578,9 @@ impl Process {
             gid: 0,
             egid: 0,
             sgid: 0,
-            vmas: VmaList::default(),
+            fsuid: 0,
+            fsgid: 0,
+            mm: crate::memory::vma::Mm::new_empty(),
             shm_attachments: Vec::new(),
             pgid: pid,
             sid: pid,
@@ -560,15 +607,25 @@ impl Process {
             ptrace_thread: None,
             ptrace_sig: 0,
             ptrace_flags: 0,
+            ptrace_eventmsg: 0,
+            ptrace_event: 0,
+            ptrace_syscall_stop: false,
+            ptrace_syscall_mode: false,
         }
     }
 
     pub fn fork_from(&self, child_pid: u64, child_cr3: PhysAddr) -> Self {
         let new_fd_table = self.fd_table.clone();
+        for &shmid in &self.shm_attachments {
+            crate::ipc::sysv::shm_inc_nattch(shmid);
+        }
         Self {
             pid: child_pid,
             ppid: self.pid,
             cr3: child_cr3,
+            pcid: crate::memory::space::alloc_pcid(),
+            tlb_gen: core::sync::atomic::AtomicU64::new(crate::memory::space::next_mm_gen()),
+            active_cpus: core::sync::atomic::AtomicU64::new(0),
             heap_brk: self.heap_brk,
             mmap_base: self.mmap_base,
             fd_table: new_fd_table,
@@ -600,8 +657,10 @@ impl Process {
             gid: self.gid,
             egid: self.egid,
             sgid: self.sgid,
-            vmas: self.vmas.clone(),
-            shm_attachments: Vec::new(),
+            fsuid: self.fsuid,
+            fsgid: self.fsgid,
+            mm: crate::memory::vma::Mm::from_table(self.mm.vmas.lock().clone()),
+            shm_attachments: self.shm_attachments.clone(),
             // A forked child starts in its parent's process group and session,
             // with no controlling terminal of its own. That is the POSIX rule
             // and it is what makes a shell's `fork(); setpgid();` the only way
@@ -635,6 +694,10 @@ impl Process {
             ptrace_thread: None,
             ptrace_sig: 0,
             ptrace_flags: 0,
+            ptrace_eventmsg: 0,
+            ptrace_event: 0,
+            ptrace_syscall_stop: false,
+            ptrace_syscall_mode: false,
         }
     }
 }
@@ -793,6 +856,7 @@ pub(crate) fn init_delivery_verdict(t: &Thread, sig: i32) -> Option<bool> {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        crate::memory::space::free_pcid(self.pcid);
         // Detach any shared-memory segments still attached, decrementing their
         // attach count. A segment marked IPC_RMID with zero attaches frees its
         // frames here. The frames themselves are not freed by destroy_address_space
@@ -801,11 +865,18 @@ impl Drop for Process {
             crate::ipc::sysv::shm_dec_nattch(shmid);
         }
         if self.cr3.0 != 0 {
-            crate::memory::space::destroy_address_space_with_vmas(self.cr3, Some(&self.vmas));
+            let snap = self.mm.vmas.lock().clone();
+            crate::memory::space::destroy_address_space_with_vmas(self.cr3, Some(&snap));
         }
     }
 }
-#[derive(Clone)]
+/// Shared handle to a thread's mutable state. The scheduler carries
+/// these (not Thread clones), so every core/queue sees one object:
+/// the §5 clone/write-back footgun class is gone by construction.
+/// Lock rule: the Thread guard is a LEAF-ish lock — never hold it
+/// while taking process.lock() (copy fields out, drop, then lock).
+pub type ThreadHandle = alloc::sync::Arc<SpinLock<Thread>>;
+
 pub struct Thread {
     pub id: u64,
     pub process: Arc<SpinLock<Process>>, // Multiple threads can share one process
@@ -816,9 +887,14 @@ pub struct Thread {
     /// `with_current_process` — would otherwise same-CPU re-enter).
     /// Set once in `Thread::new`, never mutated on clones.
     pub mm_lock: alloc::sync::Arc<MmLock>,
+    /// This process's `Mm` (VMA table) Arc, mirrored from `Process.mm` at
+    /// construction like `mm_lock`, so fault paths can lock the VMA table
+    /// without touching `process.lock()`. Exec swaps `Process.mm`; threads
+    /// forked/cloned after exec mirror the new Arc at their construction.
+    pub mm: alloc::sync::Arc<crate::memory::vma::Mm>,
     // NOTE: `context` has been removed. The authoritative CPU context lives on
     // the kernel stack at `stack_ptr` as a `CpuContext`-shaped frame built by
-    // the interrupt handler. Use `context_from_stack(thread.stack_ptr)` to
+    // the interrupt handler. Use `context_from_stack(thread.lock().stack_ptr)` to
     // read or mutate it. A separate `context` copy-field would create two
     // contradictory representations of the same architectural state.
     pub fs_base: u64,           // For Thread Local Storage
@@ -873,6 +949,61 @@ pub struct Thread {
     /// context is the interrupted user state — without it, callee-saved
     /// registers (rbp above all) were zeroed across handler return.
     pub syscall_user_regs: [u64; 15],
+    /// PTRACE_GET_SYSCALL_INFO snapshot for this thread: op
+    /// (0 none, 1 entry, 2 exit), syscall number, entry args, exit
+    /// return value, user RIP/RSP at the stop. Written by the syscall
+    /// handler entry/exit ptrace stops (syscalls/mod.rs).
+    /// Intrusive RB-tree links for the per-CPU run queues (sched_rb).
+    /// Only touched under the owning queue's lock; `in_tree` guards
+    /// double-linking. Embedded here so enqueue never allocates.
+    pub rb: crate::sched_rb::RbLinks,
+    pub syscall_info_op: u8,
+    pub syscall_info_nr: u64,
+    pub syscall_info_args: [u64; 6],
+    pub syscall_info_ret: i64,
+    pub syscall_info_rip: u64,
+    pub syscall_info_sp: u64,
+}
+
+impl Clone for Thread {
+    /// Value clone for construction-time copies only (spawn paths wrap
+    /// in a handle immediately). RB links always reset: a clone must
+    /// never alias the original's tree position.
+    fn clone(&self) -> Thread {
+        Thread {
+            id: self.id,
+            process: self.process.clone(),
+            mm_lock: self.mm_lock.clone(),
+            mm: self.mm.clone(),
+            fs_base: self.fs_base,
+            gs_base: self.gs_base,
+            stack_ptr: self.stack_ptr,
+            stack_limit: self.stack_limit,
+            kernel_stack_top: self.kernel_stack_top,
+            syscall_stack_top: self.syscall_stack_top,
+            sigmask: self.sigmask,
+            pending: self.pending,
+            sigqueue: self.sigqueue.clone(),
+            priority: self.priority,
+            nice: self.nice,
+            vruntime: self.vruntime,
+            pending_block: self.pending_block,
+            last_syscall_nr: self.last_syscall_nr,
+            pipe_seq_baseline: self.pipe_seq_baseline,
+            clear_child_tid: self.clear_child_tid,
+            fpu: self.fpu.clone(),
+            uc_fpu: self.uc_fpu.clone(),
+            alt_stack: self.alt_stack,
+            syscall_user_regs: self.syscall_user_regs,
+            rb: crate::sched_rb::RbLinks::new(),
+            syscall_info_op: self.syscall_info_op,
+            syscall_info_nr: self.syscall_info_nr,
+            syscall_info_args: self.syscall_info_args,
+            syscall_info_ret: self.syscall_info_ret,
+            syscall_info_rip: self.syscall_info_rip,
+            syscall_info_sp: self.syscall_info_sp,
+        }
+    }
 }
 
 impl Thread {
@@ -885,9 +1016,9 @@ impl Thread {
         priority: u8,
         stack_limit: u64,
     ) -> Self {
-        let (nice, mm_lock) = {
+        let (nice, mm_lock, mm) = {
             let p = process.lock();
-            (p.nice, p.mm_lock.clone())
+            (p.nice, p.mm_lock.clone(), p.mm.clone())
         };
         // INVARIANT: stack_ptr must point inside this thread's kernel stack,
         // at kernel_stack_top - THREAD_FRAME_SIZE (the CpuContext base).
@@ -903,6 +1034,7 @@ impl Thread {
             id,
             process,
             mm_lock,
+            mm,
             fs_base: 0,
             gs_base: 0,
             stack_ptr,
@@ -923,6 +1055,13 @@ impl Thread {
             uc_fpu: FpuBuf::init(),
             alt_stack: crate::arch::x86_64::abi::StackT::default(),
             syscall_user_regs: [0; 15],
+            rb: crate::sched_rb::RbLinks::new(),
+            syscall_info_op: 0,
+            syscall_info_nr: 0,
+            syscall_info_args: [0; 6],
+            syscall_info_ret: 0,
+            syscall_info_rip: 0,
+            syscall_info_sp: 0,
         }
     }
 
@@ -948,33 +1087,46 @@ use crate::arch::sync::spinlock::SpinLock;
 
 pub static SCHEDULER: SpinLock<crate::sched::SchedRunQueue> = SpinLock::named("SCHEDULER", crate::sched::SchedRunQueue::new());
 
-/// Returns the current thread for the CPU running this code (clone).
+/// Wrap a fresh Thread value in its shared handle.
+pub fn thread_handle(t: Thread) -> ThreadHandle {
+    alloc::sync::Arc::new(SpinLock::new(t))
+}
+
+/// Clone `h`'s process Arc under a short-lived guard. Use instead of
+/// `h.lock().process.lock()` chains, which hold the Thread guard
+/// across process.lock() (lock-order inversion vs paths that take
+/// process first) and drop a temporary early.
+pub fn thread_process(h: &ThreadHandle) -> alloc::sync::Arc<SpinLock<Process>> {
+    h.lock().process.clone()
+}
+
+/// Returns the current thread for the CPU running this code (Arc bump).
 #[track_caller]
-pub fn current_thread() -> Option<Thread> {
+pub fn current_thread() -> Option<ThreadHandle> {
     let cpu_id = crate::smp::current_cpu_id();
     let cpu_slot = &CPUS[cpu_id as usize];
     cpu_slot.lock().as_ref().unwrap().current.clone()
 }
 
-/// Returns the current process for the CPU running this code (clones only Arc<SpinLock<Process>>).
+/// Returns the current process for the CPU running this code.
 #[track_caller]
 pub fn current_process() -> Option<Arc<SpinLock<Process>>> {
     let cpu_id = crate::smp::current_cpu_id();
     let cpu_slot = &CPUS[cpu_id as usize];
-    cpu_slot.lock().as_ref().unwrap().current.as_ref().map(|t| t.process.clone())
+    cpu_slot.lock().as_ref().unwrap().current.as_ref().map(|t| t.lock().process.clone())
 }
 
 /// Returns the PID of the current thread.
 #[track_caller]
 pub fn get_current_pid() -> u64 {
     current_thread()
-        .map(|t| t.process.lock().pid)
+        .map(|t| crate::tasks::thread_process(&t).lock().pid)
         .unwrap_or(0)
 }
 
 /// Sets the current thread for the CPU running this code.
 #[track_caller]
-pub fn set_current_thread(t: Option<Thread>) {
+pub fn set_current_thread(t: Option<ThreadHandle>) {
     let cpu_id = crate::smp::current_cpu_id();
     CPUS[cpu_id as usize].lock().as_mut().unwrap().current = t;
 }
@@ -999,17 +1151,25 @@ pub static FAULT_PROC: [AtomicU64; crate::smp::MAX_CPUS] =
 /// `current_thread()` (held across resume_with_signals).
 pub static FAULT_MM: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+/// Per-CPU fault-path stash of the switching thread's `Mm` Arc, alongside
+/// FAULT_MM (same lifetime discipline). Lets demand-fault VMA lookups take
+/// `Mm.vmas` directly under the mm-read lock they already hold, with no
+/// `process.lock()` involvement at all.
+pub static FAULT_MMAR: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 pub static FAULT_TID: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
 /// Stash `t`'s process/mm-lock/tid for the fault path on this CPU. The
 /// Arcs stay alive in the dispatcher's owned thread across resume, so
 /// the raw pointers are valid.
-pub fn fault_stash_set(t: &Thread) {
+pub fn fault_stash_set(t: &ThreadHandle) {
     let me = crate::smp::current_cpu_id() as usize;
-    FAULT_PROC[me].store(Arc::as_ptr(&t.process) as u64, Ordering::Relaxed);
-    FAULT_MM[me].store(Arc::as_ptr(&t.mm_lock) as u64, Ordering::Relaxed);
-    FAULT_TID[me].store(t.id, Ordering::Relaxed);
+    let g = t.lock();
+    FAULT_PROC[me].store(Arc::as_ptr(&g.process) as u64, Ordering::Relaxed);
+    FAULT_MM[me].store(Arc::as_ptr(&g.mm_lock) as u64, Ordering::Relaxed);
+    FAULT_MMAR[me].store(Arc::as_ptr(&g.mm) as u64, Ordering::Relaxed);
+    FAULT_TID[me].store(g.id, Ordering::Relaxed);
 }
 
 /// Stash an explicit process for the fault path (kernel workers whose
@@ -1019,9 +1179,14 @@ pub fn fault_stash_set(t: &Thread) {
 pub fn fault_stash_set_process(p: &Arc<SpinLock<Process>>) {
     let me = crate::smp::current_cpu_id() as usize;
     FAULT_PROC[me].store(Arc::as_ptr(p) as u64, Ordering::Relaxed);
-    let mm = p.lock().mm_lock.clone();
+    let (mm, mmstruct) = {
+        let p = p.lock();
+        (p.mm_lock.clone(), p.mm.clone())
+    };
     FAULT_MM[me].store(Arc::as_ptr(&mm) as u64, Ordering::Relaxed);
     core::mem::forget(mm);
+    FAULT_MMAR[me].store(Arc::as_ptr(&mmstruct) as u64, Ordering::Relaxed);
+    core::mem::forget(mmstruct);
     FAULT_TID[me].store(0, Ordering::Relaxed);
 }
 
@@ -1030,6 +1195,7 @@ pub fn fault_stash_clear() {
     let me = crate::smp::current_cpu_id() as usize;
     FAULT_PROC[me].store(0, Ordering::Relaxed);
     FAULT_MM[me].store(0, Ordering::Relaxed);
+    FAULT_MMAR[me].store(0, Ordering::Relaxed);
     FAULT_TID[me].store(0, Ordering::Relaxed);
 }
 
@@ -1039,6 +1205,18 @@ pub fn fault_stash_clear() {
 /// (caller skips the mm-lock, as fault_process() returning None does).
 pub fn fault_mm_lock() -> Option<Arc<MmLock>> {
     let me = crate::smp::current_cpu_id() as usize;
+    // Installed current thread first (authoritative across exec, like
+    // fault_capture_proc); stash only when CPUS[me] is locked (fault
+    // inside resume_with_signals, where the dispatcher set the stash
+    // from this same thread). Stash-first went stale across exec.
+    match CPUS[me].try_lock() {
+        Some(slot) => {
+            if let Some(m) = slot.as_ref().and_then(|c| c.current.as_ref()).map(|t| t.lock().mm_lock.clone()) {
+                return Some(m);
+            }
+        }
+        None => {}
+    }
     let raw = FAULT_MM[me].load(Ordering::Relaxed);
     if raw != 0 {
         // SAFETY: reconstructed without disturbing the strong count
@@ -1050,13 +1228,39 @@ pub fn fault_mm_lock() -> Option<Arc<MmLock>> {
             Some(out)
         }
     } else {
-        match CPUS[me].try_lock() {
-            Some(slot) => slot
-                .as_ref()
-                .and_then(|c| c.current.as_ref())
-                .map(|t| t.mm_lock.clone()),
-            None => None,
+        None
+    }
+}
+
+/// `Mm` Arc for fault-path VMA lookups, without touching
+/// `process.lock()`: installed current thread first (authoritative,
+/// mirrors `fault_capture_proc`), stash as fallback when CPUS[me] is
+/// locked (fault inside resume_with_signals). Stash-first was wrong
+/// across exec: exec swaps Process.mm and jumps to user without going
+/// through a resume return that would refresh/clear the stash, so a
+/// stale pre-exec Mm was consulted for the new image's faults.
+pub fn fault_mm_arc() -> Option<alloc::sync::Arc<crate::memory::vma::Mm>> {
+    let me = crate::smp::current_cpu_id() as usize;
+    match CPUS[me].try_lock() {
+        Some(slot) => {
+            if let Some(m) = slot.as_ref().and_then(|c| c.current.as_ref()).map(|t| t.lock().mm.clone()) {
+                return Some(m);
+            }
         }
+        None => {}
+    }
+    let raw = FAULT_MMAR[me].load(Ordering::Relaxed);
+    if raw != 0 {
+        // SAFETY: reconstructed without disturbing the strong count
+        // (clone + forget nets zero); the Arc is alive in the dispatcher.
+        unsafe {
+            let a = Arc::from_raw(raw as *const crate::memory::vma::Mm);
+            let out = a.clone();
+            core::mem::forget(a);
+            Some(out)
+        }
+    } else {
+        None
     }
 }
 
@@ -1073,7 +1277,7 @@ pub fn fault_tid() -> u64 {
         Some(slot) => slot
             .as_ref()
             .and_then(|c| c.current.as_ref())
-            .map(|t| t.id)
+            .map(|t| t.lock().id)
             .unwrap_or(0),
         None => 0,
     }
@@ -1092,7 +1296,7 @@ pub fn fault_capture_proc() -> Option<Arc<SpinLock<Process>>> {
     let me = crate::smp::current_cpu_id() as usize;
     if let Some(slot) = CPUS[me].try_lock() {
         if let Some(t) = slot.as_ref().and_then(|s| s.current.as_ref()) {
-            return Some(t.process.clone());
+            return Some(t.lock().process.clone());
         }
     }
     fault_process()
@@ -1119,7 +1323,7 @@ pub fn fault_process() -> Option<Arc<SpinLock<Process>>> {
             Some(slot) => {
                 let out = match slot.as_ref() {
                     Some(c) => match c.current.as_ref() {
-                        Some(t) => Some(t.process.clone()),
+                        Some(t) => Some(t.lock().process.clone()),
                         None => None,
                     },
                     None => None,
@@ -1166,10 +1370,10 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     // Without this, the old thread is lost and the scheduler queue stays empty
     // after the exec'd program exits, causing the CPU into the idle loop
     // with no runnable threads.
-    if let Some(mut old_t) = current_thread() {
+    if let Some(old_t) = current_thread() {
         let mut sched = SCHEDULER.lock();
-        if old_t.stack_ptr != 0 {
-            old_t.pending_block = None;
+        if old_t.lock().stack_ptr != 0 {
+            old_t.lock().pending_block = None;
             sched.enqueue_with_boost(old_t, 4);
         }
     }
@@ -1183,7 +1387,7 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     crate::smp::with_cpu_tss(|tss| crate::arch::x86_64::tss::set_rsp0(tss, stack_top));
     crate::smp::with_cpu_state(|state| state.kernel_stack = syscall_stack_top);
     THREADS_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
-    let first = Thread::new(
+    let first = thread_handle(Thread::new(
         next_tid(),
         process.clone(),
         0, // stack_ptr will be set correctly upon execution
@@ -1191,12 +1395,12 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
         syscall_stack_top,
         10, // Default priority
         stack_top,        // stack_limit: set to kernel_stack_top (check disabled until page fault handler config)
-    );
+    ));
     // Register in the process's own thread list, for the same reason clone does:
     // "a runnable thread is always in Process::threads" has to hold from the
     // very first thread, or the first exit_group finds an empty list and cannot
     // reap anything.
-    process.lock().threads.insert(first.id, Arc::new(first.clone()));
+    process.lock().threads.insert(first.lock().id, first.clone());
     set_current_thread(Some(first));
 }
 
@@ -1249,7 +1453,8 @@ pub fn exit_group(exit_code: i32) -> ! {
 /// than `exit_current_thread`.
 pub fn exit_signal(sig: i32) -> ! {
     if let Some(t) = current_thread() {
-        t.process.lock().death_signal = sig;
+        let proc = t.lock().process.clone();
+        proc.lock().death_signal = sig;
     }
     exit_group(128 + sig)
 }
@@ -1386,13 +1591,56 @@ fn resolve_adopter(orphan: &Arc<SpinLock<Process>>) -> Option<Arc<SpinLock<Proce
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
+    let old_proc = old_thread.lock().process.clone();
+    let old_tid = old_thread.lock().id;
+    let old_ctid = old_thread.lock().clear_child_tid;
+
+    // PTRACE_O_TRACEEXIT: stop before any teardown so the tracer can
+    // inspect the dying process (eventmsg = exit status). Only when the
+    // tracer is still alive — a dead tracer must not strand the exit.
+    // `exit_tracer_pid` is retained for the ChildWait wake at the tail:
+    // a tracer blocked in waitpid on a traced *descendant* (whose real
+    // parent is the tracee, not the tracer) must also be woken when the
+    // descendant finally exits, or it sleeps forever.
+    let mut exit_tracer_pid: u64 = 0;
+    {
+        let (tracer, opts) = {
+            let p = old_proc.lock();
+            (p.tracer_pid, p.ptrace_flags)
+        };
+        exit_tracer_pid = tracer;
+        if tracer != 0 && opts & (1 << 6) != 0 {
+            let tracer_alive = PROCESS_TABLE
+                .lock()
+                .get(&tracer)
+                .map(|tp| tp.lock().status != ProcessStatus::Zombie)
+                .unwrap_or(false);
+            if tracer_alive {
+                {
+                    let mut p = old_proc.lock();
+                    p.ptrace_eventmsg = ((exit_code as i64) << 8) as u64;
+                    p.ptrace_event = 6; // PTRACE_EVENT_EXIT
+                }
+                crate::arch::x86_64::syscalls::ptrace_stop(
+                    &old_proc,
+                    crate::arch::x86_64::abi::SIGTRAP,
+                );
+                park_until_stopped_cleared(|| {
+                    !old_proc
+                        .lock()
+                        .stopped
+                        .load(core::sync::atomic::Ordering::Acquire)
+                });
+            }
+        }
+    }
+
     set_current_thread(None);
 
     let is_last_thread;
     let ppid;
     let mut old_fds = alloc::vec::Vec::new();
-    let child_pid = old_thread.process.lock().pid;
-    let old_thread_id = old_thread.id;
+    let (child_pid, old_thread_id) = { let g = old_thread.lock(); (g.process.lock().pid, g.id) };
     if exit_code != 0 {
         crate::println!("[THREAD-EXIT] pid={} tid={} code={} is_group={}", child_pid, old_thread_id, exit_code, is_group_exit);
     }
@@ -1400,14 +1648,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // under the process lock and acted on after it is dropped: waking a thread
     // takes SCHEDULER, and holding `process.lock()` across that inverts the
     // lock order (invariant 1 — process.lock() is innermost).
-    let mut siblings_to_kill: Vec<Arc<Thread>> = Vec::new();
+    let mut siblings_to_kill: Vec<ThreadHandle> = Vec::new();
     {
-        let mut p = old_thread.process.lock();
+        let mut p = old_proc.lock();
         // Always drop this thread from the list. Doing it only on the
         // group-exit path left the entry behind for a plain thread exit, so the
         // list grew monotonically and every later exit believed it had
         // siblings to wait for.
-        p.threads.remove(&old_thread.id);
+        p.threads.remove(&old_tid);
         if is_group_exit {
             // The whole group is going. Any thread still queued would keep
             // running against a process already marked dead — the exact state
@@ -1443,6 +1691,9 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // must not free buffers the surviving threads still use.)
     if is_last_thread {
         crate::drivers::drm::cleanup_process_resources(child_pid);
+        // POSIX file locks die with the process (OFD/flock locks are
+        // released per-fd in the old_fds loop below at last close).
+        crate::arch::x86_64::syscalls::fsio::release_all_posix_locks(child_pid);
     }
 
     // Remove the dying group's other threads from the run queue *and* every
@@ -1451,7 +1702,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // it ran against a process already marked dead.
     if !siblings_to_kill.is_empty() {
         let dead: alloc::collections::BTreeSet<u64> =
-            siblings_to_kill.iter().map(|t| t.id).collect();
+            siblings_to_kill.iter().map(|t| t.lock().id).collect();
         crate::tasks::purge_threads_from_queues(&dead);
     }
 
@@ -1465,7 +1716,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Done after the run-queue removal so a thread cannot be both reaped and
     // subsequently run its own exit path.
     for t in &siblings_to_kill {
-        if let Some(ctid_addr) = t.clear_child_tid {
+        if let Some(ctid_addr) = t.lock().clear_child_tid {
             if crate::memory::space::validate_user_write_range(ctid_addr, 4) {
                 unsafe {
                     core::ptr::write_volatile(ctid_addr as *mut u32, 0);
@@ -1498,6 +1749,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     crate::fs::vfs::VNode::PtyMaster(pty) => crate::fs::pty::pty_release(pty, true),
                     crate::fs::vfs::VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
                     crate::fs::vfs::VNode::SeccompListener(l) => l.close(),
+                    crate::fs::vfs::VNode::SndPcmDevice { sub } => sub.release(),
                     crate::fs::vfs::VNode::InputEventDevice { .. }
                     | crate::fs::vfs::VNode::InputMiceDevice { .. } => {
                         crate::drivers::keyboard::input_unregister(alloc::sync::Arc::as_ptr(&v) as usize);
@@ -1512,16 +1764,17 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     }
                     _ => {}
                 }
+                crate::arch::x86_64::syscalls::fsio::release_ofd_flock_for_openfile(&v, &vnode_kind);
             }
         }
     }
 
-    if let Some(ctid_addr) = old_thread.clear_child_tid {
+    if let Some(ctid_addr) = old_ctid {
         if crate::memory::space::validate_user_write_range(ctid_addr, 4) {
             unsafe {
                 core::ptr::write_volatile(ctid_addr as *mut u32, 0);
             }
-            let pid = old_thread.process.lock().pid;
+            let pid = old_proc.lock().pid;
             // Cross-process wake (see above): private=false.
             wake_futex_waiters(ctid_addr, 1, pid, false);
         }
@@ -1541,7 +1794,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         // Drain the dying process's children and snapshot its namespace
         // under its lock, alone.
         let (orphans, dying_pidns, dying_is_init, dying_is_global_init) = {
-            let mut p = old_thread.process.lock();
+            let mut p = old_proc.lock();
             // Root-ness via the pidns parent chain: the global namespace
             // is the parentless root, and in it local pid == global pid
             // (fs/ns.rs PidNamespace::to_local), so global init ⇔ init in
@@ -1736,9 +1989,9 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // LOCK ORDER INVARIANT: process/PROCESS_TABLE locks must never be held at
     // the same time as SCHEDULER.  Resolve the parent Arc and signal it *before*
     // taking SCHEDULER, so we never cross with sys_wait4's ordering:
-    //   sys_wait4:        parent.process → child.process → PROCESS_TABLE
-    //   exit (old/bad):   SCHEDULER → PROCESS_TABLE → parent.process  ← AB-BA
-    //   exit (fixed):     PROCESS_TABLE (brief) → parent.process → SCHEDULER
+    //   sys_wait4:        parent.lock().process → child.process → PROCESS_TABLE
+    //   exit (old/bad):   SCHEDULER → PROCESS_TABLE → parent.lock().process  ← AB-BA
+    //   exit (fixed):     PROCESS_TABLE (brief) → parent.lock().process → SCHEDULER
     // Stale-ppid race: `ppid` was captured when this process was marked
     // Zombie, before the reparenting block and the fd/DRM teardown above
     // — a long window. If the parent dies inside it, the parent's own
@@ -1763,7 +2016,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     //     happens between the ppid re-read above and the parent lock:
     //     by then the dead parent's list is drained, so we miss + skip.
     let cur_ppid = if is_last_thread {
-        old_thread.process.lock().ppid
+        old_proc.lock().ppid
     } else {
         0
     };
@@ -1793,7 +2046,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 let mut pp = p.lock();
                 let disposition = parent_auto_reaps(&pp);
                 let pos =
-                    pp.children.iter().position(|c| Arc::ptr_eq(c, &old_thread.process));
+                    pp.children.iter().position(|c| Arc::ptr_eq(c, &old_proc));
                 if disposition != AutoReap::No
                     && let Some(pos) = pos
                 {
@@ -1806,12 +2059,12 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     AutoReap::No => notify_child_exit(p, child_pid),
                     AutoReap::Ignore => {
                         PROCESS_TABLE.lock().remove(&child_pid);
-                        let dns = old_thread.process.lock().namespaces.pidns.clone();
+                        let dns = old_proc.lock().namespaces.pidns.clone();
                         dns.unregister(child_pid);
                     }
                     AutoReap::NoCldWait => {
                         PROCESS_TABLE.lock().remove(&child_pid);
-                        let dns = old_thread.process.lock().namespaces.pidns.clone();
+                        let dns = old_proc.lock().namespaces.pidns.clone();
                         dns.unregister(child_pid);
                         notify_child_exit(p, child_pid);
                     }
@@ -1855,7 +2108,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Now take SCHEDULER. Inside this block we only touch the scheduler queue
     // and the wait queues — never any process or PROCESS_TABLE locks.
     let mut queue = SCHEDULER.lock();
-    let next: Option<Thread>;
+    let next: Option<ThreadHandle>;
 
     {
         if is_last_thread {
@@ -1863,27 +2116,30 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // try_lock: holding SCHEDULER and blocking on process.lock() violates
             // AGENTS.md §1 (process.lock() is innermost). On contention, keep
             // the entry — it will be cleaned up on a later pass.
-            queue.retain(|t| t.process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            queue.retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
 
             // Purge sibling threads from wait-queues
-            KEYBOARD_WAIT_QUEUE.lock().retain(|t| t.process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
-            PIPE_WAIT_QUEUE.lock().retain(|t| t.process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
-            FUTEX_WAIT_QUEUE.lock().retain(|t| t.process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
-            INPUT_WAIT_QUEUE.lock().retain(|t| t.process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            KEYBOARD_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            PIPE_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            FUTEX_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            INPUT_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
             // DRM syncobj waiters too. Leaving them queued would let a later
             // SYNCOBJ_SIGNAL re-enqueue a thread whose process is already
             // gone, dispatching it against a zombie process.
-            SYNCOBJ_WAIT_QUEUE.lock().retain(|t| t.process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            SYNCOBJ_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
 
-            if ppid != 0 {
-                // Wake any thread from the parent that is blocked in waitpid/wait4.
+            if ppid != 0 || exit_tracer_pid != 0 {
+                // Wake any thread from the parent that is blocked in
+                // waitpid/wait4 — and likewise the ptrace tracer when the
+                // dying process is a traced descendant of it (ppid is the
+                // tracee there, not the tracer).
                 let mut child_wait = CHILD_WAIT_QUEUE.lock();
                 let mut kept = VecDeque::new();
                 while let Some(mut t) = child_wait.pop_front() {
-                    let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
+                    let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
                     match t_pid {
-                        t_pid if t_pid == ppid => {
-                            t.pending_block = None;
+                        t_pid if t_pid == ppid || (exit_tracer_pid != 0 && t_pid == exit_tracer_pid) => {
+                            t.lock().pending_block = None;
                             queue.enqueue_with_boost(t, 4);
                         }
                          _ => {
@@ -1911,14 +2167,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                         let mut cpu_guard = crate::smp::CPUS[cpu_id].lock();
                         let should_wake = cpu_guard.as_ref().map(|cpu| {
                             cpu.current.as_ref().map(|t| {
-                                t.pending_block == Some(crate::tasks::PendingBlock::ChildWait)
-                                    && t.process.try_lock().map(|p| p.pid == ppid).unwrap_or(false)
+                                t.lock().pending_block == Some(crate::tasks::PendingBlock::ChildWait)
+                                    && t.lock().process.try_lock().map(|p| p.pid == ppid).unwrap_or(false)
                             }).unwrap_or(false)
                         }).unwrap_or(false);
                         if should_wake {
                             let cpu = cpu_guard.as_mut().unwrap();
                             let mut t = cpu.current.take().unwrap();
-                            t.pending_block = None;
+                            t.lock().pending_block = None;
                             Some(t)
                         } else {
                             None
@@ -1937,40 +2193,57 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     drop(queue);
 
 
-    let (next_cr3, next_stack_ptr) = match next {
-        Some(ref t) => (t.process.lock().cr3, Some(t.stack_ptr)),
-        None => unsafe { (KERNEL_CR3, None) },
+    let (next_proc, next_stack_ptr) = match next {
+        Some(ref t) => {
+            let g = t.lock();
+            let proc = g.process.clone();
+            let sp = g.stack_ptr;
+            drop(g);
+            (Some(proc), Some(sp))
+        }
+        None => (None, None),
     };
 
-    unsafe {
-        if read_cr3() != next_cr3 {
-            write_cr3(next_cr3);
-        }
+    match &next_proc {
+        Some(proc) => crate::smp::switch_to_process(proc),
+        None => unsafe {
+            if read_cr3() != KERNEL_CR3 {
+                write_cr3(KERNEL_CR3);
+            }
+        },
     }
 
     match next_stack_ptr {
         Some(_ptr) => {
-            let mut next_thread = next.unwrap();
-            unsafe {
-                wrmsr(IA32_FS_BASE, next_thread.fs_base);
-                wrmsr(IA32_KERNEL_GS_BASE, next_thread.gs_base);
-                crate::smp::with_cpu_tss(|tss| set_rsp0(tss, next_thread.kernel_stack_top));
+            let next_thread = next.unwrap();
+            {
+                let g = next_thread.lock();
+                unsafe {
+                    wrmsr(IA32_FS_BASE, g.fs_base);
+                    wrmsr(IA32_KERNEL_GS_BASE, g.gs_base);
+                    crate::smp::with_cpu_tss(|tss| set_rsp0(tss, g.kernel_stack_top));
+                }
+                crate::smp::with_cpu_state(|state| state.kernel_stack = g.syscall_stack_top);
+                g.fpu_restore();
             }
-            crate::smp::with_cpu_state(|state| state.kernel_stack = next_thread.syscall_stack_top);
-            next_thread.fpu_restore();
             // Debug: check if can_deliver would return true by reading CS from frame
             // (gated: fires on every thread exit at desktop scale)
             if cfg!(feature = "dsp_verbose") {
-                let frame_ctx = unsafe { &*(next_thread.stack_ptr as *const crate::tasks::CpuContext) };
+                let sp0 = next_thread.lock().stack_ptr;
+                let frame_ctx = unsafe { &*(sp0 as *const crate::tasks::CpuContext) };
                 crate::dprintln!("[SIGCHK] frame.cs={:#x} rip={:#x} rsp={:#x} (user={}) stack_ptr={:#x} in_kernel={}",
-                    frame_ctx.cs, frame_ctx.rip, frame_ctx.rsp, (frame_ctx.cs & 3) == 3, next_thread.stack_ptr, crate::smp::current_cpu_id());
+                    frame_ctx.cs, frame_ctx.rip, frame_ctx.rsp, (frame_ctx.cs & 3) == 3, sp0, crate::smp::current_cpu_id());
             }
             // Deliver pending signals BEFORE taking ownership via set_current_thread.
             // resume_with_signals returns the stack pointer to iretq into, or None
             // if the signal's default action is to terminate the thread.
             // Stash for fault-path demand paging (see fault_process).
             fault_stash_set(&next_thread);
-            match crate::tasks::resume_with_signals(&mut next_thread) {
+            let resume_res = {
+                let mut g = next_thread.lock();
+                crate::tasks::resume_with_signals(&mut g)
+            };
+            match resume_res {
                 Ok(sp) => {
                     set_current_thread(Some(next_thread));
                     crate::smp::assert_no_cpus_leak("exit_current_thread");
@@ -2076,14 +2349,14 @@ pub fn fxrstor_scratch() {
 pub fn wake_parked_for_pid(pid: u64) {
     let mut sched = SCHEDULER.lock();
 
-    let mut sweep = |wq: &'static SpinLock<VecDeque<Thread>>| {
+    let mut sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
         let mut q = wq.lock();
         let mut kept = VecDeque::with_capacity(q.len());
         while let Some(mut t) = q.pop_front() {
-            let t_pid = t.process.try_lock().map(|p| p.pid).unwrap_or(0);
+            let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
             match t_pid {
                 t_pid if t_pid == pid => {
-                    t.pending_block = None;
+                    t.lock().pending_block = None;
                     sched.enqueue_with_boost(t, 4);
                 }
                  _ => {
@@ -2319,17 +2592,19 @@ pub fn check_scheduler(at: &str) {
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let q = SCHEDULER.lock();
     for t in q.to_vec() {
-        check_thread(&t, at);
-        if seen.contains(&t.id) {
-            panic!("INV2[{}]: duplicate id={} in SCHEDULER", at, t.id);
+        check_thread(&t.lock(), at);
+        let tid = t.lock().id;
+        if seen.contains(&tid) {
+            panic!("INV2[{}]: duplicate id={} in SCHEDULER", at, tid);
         }
-        seen.push(t.id);
+        seen.push(tid);
     }
 }
 
-pub fn check_no_double_owner(t: &Thread, at: &str, queue: &crate::sched::SchedRunQueue) {
-    if queue.to_vec().iter().any(|q| q.id == t.id) {
-        panic!("INV3[{}]: id={} also in SCHEDULER", at, t.id);
+pub fn check_no_double_owner(t: &ThreadHandle, at: &str, queue: &crate::sched::SchedRunQueue) {
+    let tid = t.lock().id;
+    if queue.to_vec().iter().any(|q| q.lock().id == tid) {
+        panic!("INV3[{}]: id={} also in SCHEDULER", at, tid);
     }
 }
 
@@ -2345,7 +2620,7 @@ pub fn debug_check_single_owner(tid: u64, at: &str) {
         if let Some(s) = slot.try_lock() {
             if let Some(c) = s.as_ref() {
                 if let Some(cur) = c.current.as_ref() {
-                    if cur.id == tid {
+                    if cur.lock().id == tid {
                         crate::dprintln!(
                             "[DOUBLE] tid={} current on cpu {} while cpu {} at {}",
                             tid, k, me, at
@@ -2401,11 +2676,15 @@ pub fn check_fatal_signal(sig: i32) {
         None => return,
     };
     let (handler, masked, pending, init) = {
-        let p = t.process.lock();
+        let (proc, tmask, tpending) = {
+            let g = t.lock();
+            (g.process.clone(), g.sigmask, g.pending)
+        };
+        let p = proc.lock();
         (
             p.sigactions[(sig - 1) as usize].sa_handler,
-            t.sigmask,
-            (t.pending | p.pending) & (1u64 << (sig - 1)),
+            tmask,
+            (tpending | p.pending) & (1u64 << (sig - 1)),
             is_init_process(&p),
         )
     };
@@ -2443,13 +2722,17 @@ pub fn check_any_fatal() {
 /// exit (e.g. `kill(getpid(), sig)`), using the saved user RIP/RSP/RFLAGS in
 /// `CpuState` and `deliver_pending` + `switch_to_stack_and_iretq`.
 pub fn deliver_self_signal_sync(ret_val: u64) {
-    let mut t = match current_thread() {
+    let t = match current_thread() {
         Some(t) => t,
         None => return,
     };
     let has_custom = {
-        let p = t.process.lock();
-        let ready = (t.pending | p.pending) & !t.sigmask;
+        let (proc, tmask, tpending) = {
+            let g = t.lock();
+            (g.process.clone(), g.sigmask, g.pending)
+        };
+        let p = proc.lock();
+        let ready = (tpending | p.pending) & !tmask;
         if ready == 0 {
             false
         } else {
@@ -2474,7 +2757,7 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
     // restored rbp/rbx/r12-r15 as 0 and the interrupted function faulted at
     // its `leave`.
     let mut frame = [0u64; 20];
-    frame[0..15].copy_from_slice(&t.syscall_user_regs);
+    frame[0..15].copy_from_slice(&t.lock().syscall_user_regs);
     frame[0] = ret_val; // rax — the syscall return value at the interruption point
     frame[15] = user_rip;
     frame[16] = crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64;
@@ -2482,7 +2765,11 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
     frame[18] = user_rsp;
     frame[19] = crate::arch::x86_64::gdt::USER_DATA_SELECTOR as u64;
     let frame_ptr = frame.as_mut_ptr() as u64;
-    if let Delivery::Handled = deliver_pending(&mut t, frame_ptr) {
+    let delivered = {
+        let mut g = t.lock();
+        deliver_pending(&mut g, frame_ptr)
+    };
+    if let Delivery::Handled = delivered {
         set_current_thread(Some(t));
         unsafe { switch_to_stack_and_iretq(frame_ptr) }
     }
@@ -2531,7 +2818,7 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
     if p.tracer_pid != 0 {
         let mut ptrace_res = ptrace_trap(current, &mut *p);
         if ptrace_res.is_some() {
-            p.ptrace_thread = Some((*current).clone());
+            p.ptrace_thread = None; // stamped by ptrace_stop with the handle
             return Delivery::Stopped;
         }
     }
@@ -2743,6 +3030,20 @@ pub static DISPATCH_J: [crate::arch::sync::spinlock::SpinLock<[DjEntry; 8]>; 4] 
 pub static DISPATCH_JIDX: [core::sync::atomic::AtomicUsize; 4] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 4];
 
+/// Tids (x2 + stack-kind) whose canary smash was already reported.
+/// Dedupe keeps the harness canary oracle signal clean: one line per
+/// smashed stack, not one per dispatch after the smash.
+static CANARY_REPORTED: crate::arch::sync::spinlock::SpinLock<alloc::collections::BTreeSet<u64>> =
+    crate::arch::sync::spinlock::SpinLock::new(alloc::collections::BTreeSet::new());
+
+fn canary_report_once(key: u64) -> bool {
+    // try_lock: dispatch path (IF=0) must never spin on the report set.
+    match CANARY_REPORTED.try_lock() {
+        Some(mut set) => set.insert(key),
+        None => false,
+    }
+}
+
 pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
     let cpu = crate::smp::current_cpu_id() as usize;
     if cpu >= crate::smp::MAX_CPUS {
@@ -2758,14 +3059,16 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
         let i = (DISPATCH_JIDX[cpu].fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 7) as usize;
         g[i] = DjEntry { tid: t.id, sp, rip, top: t.kernel_stack_top, in_range };
     }
-    // TEMP-DIAG canary check (see alloc_*_stack): smashed base = overflow.
-    // Read-only volatile loads; log-only.
-    let kcan = unsafe { ((t.kernel_stack_top.wrapping_sub(KERNEL_STACK_SIZE as u64)) as *const u64).read_volatile() };
-    if kcan != STACK_CANARY {
+    // Canary check (see alloc_*_stack): smashed base = stack overflow
+    // into the guard word. Read-only volatile loads; report once per
+    // (tid, stack) — the test harness canary oracle fails runs whose
+    // debugcon log contains a non-zero smash (see test_runner.rs).
+    let kcan = unsafe { ((t.kernel_stack_top.wrapping_sub((KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64)) as *const u64).read_volatile() };
+    if kcan != STACK_CANARY && canary_report_once(t.id * 2 + 1) {
         crate::dprintln!("CANARY-DEAD: tid={} kstack base smashed {:#x}", t.id, kcan);
     }
-    let scan = unsafe { ((t.syscall_stack_top.wrapping_sub(SYSCALL_STACK_BYTES as u64)) as *const u64).read_volatile() };
-    if scan != STACK_CANARY {
+    let scan = unsafe { ((t.syscall_stack_top.wrapping_sub((SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64)) as *const u64).read_volatile() };
+    if scan != STACK_CANARY && canary_report_once(t.id * 2) {
         crate::dprintln!("CANARY-DEAD: tid={} sstack base smashed {:#x}", t.id, scan);
     }
 }

@@ -13,6 +13,7 @@
 //!     └── DumbBuffers  – CPU-accessible BGRA dumb render targets
 
 pub mod kms;
+pub mod sync_file;
 pub mod syncobj;
 pub mod types;
 pub mod virtgpu;
@@ -1000,6 +1001,10 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, _file_id: u64) -> u64 {
         DRM_IOCTL_SYNCOBJ_RESET => handle_syncoff_reset(argp),
         DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => handle_syncoff_handle_to_fd(argp),
         DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => handle_syncoff_fd_to_handle(argp),
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => handle_syncoff_timeline_wait(argp),
+        DRM_IOCTL_SYNCOBJ_QUERY => handle_syncoff_query(argp),
+        DRM_IOCTL_SYNCOBJ_TRANSFER => handle_syncoff_transfer(argp),
+        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => handle_syncoff_timeline_signal(argp),
         other => {
             // Unimplemented ioctl. Linux returns ENOTTY from drm_ioctl when the
             // request is valid but the driver has no handler, and EINVAL only
@@ -2127,7 +2132,8 @@ fn handle_get_cap(argp: u64) -> u64 {
         DRM_CAP_DUMB_PREFER_SHADOW => 0, // no shadow needed
         DRM_CAP_VBLANK_HIGH_CRTC => 0,
         DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
-        DRM_CAP_SYNCOBJ => 1, // binary syncobjs (no timelines)
+        DRM_CAP_SYNCOBJ => 1, // binary syncobjs
+        DRM_CAP_SYNCOBJ_TIMELINE => 1,
         // ponytail: virgl needs PRIME import+export for buffer sharing;
         // Linux 6.6+ always advertises both. Our synthetic fd registry
         // covers the single-process case.
@@ -3809,7 +3815,7 @@ fn handle_create_dumb(argp: u64) -> u64 {
         is_3d: false,
         map_count: 0,
         owner_pid: crate::tasks::current_thread()
-            .map(|t| t.process.lock().pid as u32)
+            .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
             .unwrap_or(0),
     });
 
@@ -4103,7 +4109,7 @@ fn handle_gem_create(argp: u64) -> u64 {
         phys,
         virtio_rid: None,
         owner_pid: crate::tasks::current_thread()
-            .map(|t| t.process.lock().pid as u32)
+            .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
             .unwrap_or(0),
     });
 
@@ -4197,7 +4203,7 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
         Some(t) => t,
         None => return EINVAL,
     };
-    let mut p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
     let db_size = dma_buf.size;
     let db_is_blob = dma_buf.is_blob;
     let dma_buf_vnode = VNode::DmaBuf(Arc::new(SpinLock::new(dma_buf)));
@@ -4248,7 +4254,7 @@ fn handle_prime_fd_to_handle(argp: u64) -> u64 {
         Some(t) => t,
         None => return EINVAL,
     };
-    let p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
 
     let fd = req.fd as usize;
     if fd >= p.fd_table.len() {
@@ -4317,11 +4323,11 @@ fn handle_prime_fd_to_handle(argp: u64) -> u64 {
 
 // ── DRM_IOCTL_SYNCOBJ_* ──────────────────────────────────────────────────────
 //
-// ponytail: binary syncobjs only. Each handle owns one DmaFence; SIGNAL
-// signals it and wakes SYNCOBJ_WAIT_QUEUE via wake_syncoff_waiters (lock
-// released before the wake, per the data-queue/SCHEDULER invariant). WAIT
-// fast-paths already-signaled handles, otherwise parks with a tick deadline
-// (ETIMEDOUT on expiry). No timelines, no fd export yet (EINVAL).
+// Binary syncobjs + timeline points (see the TIMELINE_* handlers below).
+// SIGNAL signals the fence and wakes SYNCOBJ_WAIT_QUEUE via
+// wake_syncoff_waiters (lock released before the wake, per the
+// data-queue/SCHEDULER invariant). WAIT fast-paths already-signaled
+// handles, otherwise parks with a tick deadline (ETIMEDOUT on expiry).
 
 fn handle_syncoff_create(argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjCreate>()) {
@@ -4509,7 +4515,237 @@ fn handle_syncoff_reset(argp: u64) -> u64 {
     0
 }
 
+// ── DRM_IOCTL_SYNCOBJ_TIMELINE_* ────────────────────────────────────────────
+//
+// Timeline points ride on the same per-handle park/wake machinery as the
+// binary wait: TIMELINE_WAIT parks on the first unsatisfied handle via
+// PendingBlock::Syncobj and re-checks points on wake. Timeout expiry is
+// ETIME (62), matching Linux drm_syncobj (the binary WAIT above returns
+// ETIMEDOUT — a pre-existing divergence left untouched).
 
+const ETIME: u64 = (-62i64) as u64;
+const SYNCOBJ_WAIT_ALL: u32 = 1 << 0;
+const SYNCOBJ_WAIT_AVAILABLE: u32 = 1 << 2;
+
+fn syncobj_copy_points(ptr: u64, count: u32) -> Option<alloc::vec::Vec<u64>> {
+    if count == 0 || count > 64 || ptr == 0 {
+        return None;
+    }
+    let bytes = count as usize * 8;
+    if !crate::memory::space::validate_user_read_range(ptr, bytes) {
+        return None;
+    }
+    let mut out = alloc::vec![0u64; count as usize];
+    unsafe {
+        core::ptr::copy_nonoverlapping(ptr as *const u64, out.as_mut_ptr(), count as usize);
+    }
+    Some(out)
+}
+
+fn handle_syncoff_timeline_wait(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmSyncobjTimelineWait>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &mut *(argp as *mut DrmSyncobjTimelineWait) };
+    if req.count_handles == 0 {
+        return 0;
+    }
+    let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
+        Some(h) => h,
+        None => return EINVAL,
+    };
+    let points = match syncobj_copy_points(req.points, req.count_handles) {
+        Some(p) => p,
+        None => return EINVAL,
+    };
+    let wait_all = req.flags & SYNCOBJ_WAIT_ALL != 0;
+    let wait_avail = req.flags & SYNCOBJ_WAIT_AVAILABLE != 0;
+    let pid = crate::tasks::get_current_pid();
+    let deadline = if req.timeout_nsec < 0 {
+        u64::MAX
+    } else {
+        (req.timeout_nsec as u64) / 10_000_000 // absolute CLOCK_MONOTONIC in 10ms ticks (as binary WAIT)
+    };
+
+    let satisfied = |first: &mut u32| -> bool {
+        let map = syncobj::SYNCOBJS.lock();
+        if wait_all {
+            let mut ok = true;
+            for (i, &h) in handles.iter().enumerate() {
+                match map.get(&h) {
+                    Some(s) => {
+                        let ready = {
+                            let so = s.lock();
+                            if wait_avail {
+                                so.is_point_available(points[i])
+                            } else {
+                                so.is_point_signaled(points[i])
+                            }
+                        };
+                        if !ready {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        } else {
+            for (i, &h) in handles.iter().enumerate() {
+                if let Some(s) = map.get(&h) {
+                    let ready = {
+                        let so = s.lock();
+                        if wait_avail {
+                            so.is_point_available(points[i])
+                        } else {
+                            so.is_point_signaled(points[i])
+                        }
+                    };
+                    if ready {
+                        *first = i as u32;
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    };
+
+    let mut first = 0u32;
+    if satisfied(&mut first) {
+        req.first_signaled = first;
+        return 0;
+    }
+    if req.timeout_nsec == 0 {
+        return ETIME;
+    }
+    let park_handle = handles
+        .iter()
+        .find(|&&h| {
+            syncobj::SYNCOBJS.lock().get(&h).is_some()
+        })
+        .copied()
+        .unwrap_or(handles[0]);
+    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Syncobj {
+        handle: park_handle,
+        deadline,
+        pid,
+    });
+    if satisfied(&mut first) {
+        req.first_signaled = first;
+        return 0;
+    }
+    let now2 = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    if now2 >= deadline {
+        return ETIME;
+    }
+    EINVAL
+}
+
+fn handle_syncoff_timeline_signal(argp: u64) -> u64 {
+    if !vr_read(argp, core::mem::size_of::<DrmSyncobjTimelineArray>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &*(argp as *const DrmSyncobjTimelineArray) };
+    let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
+        Some(h) => h,
+        None => return EINVAL,
+    };
+    let points = match syncobj_copy_points(req.points, req.count_handles) {
+        Some(p) => p,
+        None => return EINVAL,
+    };
+    let pid = crate::tasks::get_current_pid();
+    for (i, &h) in handles.iter().enumerate() {
+        // Collect fences under the lock, signal them after dropping it
+        // (fence callbacks must never re-enter the syncobj lock — see
+        // SyncObj::signal_point_collect).
+        let to_signal = {
+            let map = syncobj::SYNCOBJS.lock();
+            match map.get(&h) {
+                Some(s) => {
+                    let mut so = s.lock();
+                    so.signal_point_collect(points[i])
+                }
+                None => return EINVAL,
+            }
+        };
+        for f in &to_signal {
+            f.signal();
+        }
+        crate::tasks::wake_syncoff_waiters(h, pid);
+    }
+    0
+}
+
+fn handle_syncoff_query(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmSyncobjTimelineArray>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &mut *(argp as *mut DrmSyncobjTimelineArray) };
+    let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
+        Some(h) => h,
+        None => return EINVAL,
+    };
+    if req.count_handles > 0
+        && !crate::memory::space::validate_user_write_range(
+            req.points,
+            req.count_handles as usize * 8,
+        )
+    {
+        return EFAULT;
+    }
+    let last_submitted = req.flags & 1 != 0; // DRM_SYNCOBJ_QUERY_FLAG_LAST_SUBMITTED
+    let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(handles.len());
+    {
+        let map = syncobj::SYNCOBJS.lock();
+        for &h in &handles {
+            match map.get(&h) {
+                Some(s) => out.push(s.lock().query_point(last_submitted)),
+                None => return EINVAL,
+            }
+        }
+    }
+    if !out.is_empty() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(out.as_ptr(), req.points as *mut u64, out.len());
+        }
+    }
+    0
+}
+
+fn handle_syncoff_transfer(argp: u64) -> u64 {
+    if !vr_read(argp, core::mem::size_of::<DrmSyncobjTransfer>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &*(argp as *const DrmSyncobjTransfer) };
+    if req.flags != 0 {
+        return EINVAL;
+    }
+    let fence = {
+        let map = syncobj::SYNCOBJS.lock();
+        match map.get(&req.src_handle) {
+            Some(s) => match s.lock().find_fence(req.src_point) {
+                Some(f) => f,
+                None => return EINVAL,
+            },
+            None => return EINVAL,
+        }
+    };
+    {
+        let map = syncobj::SYNCOBJS.lock();
+        match map.get(&req.dst_handle) {
+            Some(s) => s.lock().add_point(req.dst_point, fence),
+            None => return EINVAL,
+        }
+    }
+    crate::tasks::wake_syncoff_waiters(req.dst_handle, 0);
+    0
+}
 
 // ── DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD / FD_TO_HANDLE ─────────────────────
 //
@@ -4523,13 +4759,34 @@ fn handle_syncoff_handle_to_fd(argp: u64) -> u64 {
         return EFAULT;
     }
     let req = unsafe { &mut *(argp as *mut DrmSyncobjHandle) };
-
-    let efd = crate::arch::x86_64::syscalls::epoll::sys_eventfd(1, 0);
-    if efd > 0x8000_0000_0000_0000 {
-        return efd;
+    // flags: 1 = EXPORT_SYNC_FILE, 2 = HAS_POINT, 4 = CLOEXEC.
+    let obj_arc = match syncobj::SYNCOBJS.lock().get(&req.handle) {
+        Some(o) => o.clone(),
+        None => return ENOENT,
+    };
+    if req.flags & 1 != 0 {
+        // Export the fence at `point` (0 = binary) as a sync_file fd.
+        let point = if req.flags & 2 != 0 { req.point } else { 0 };
+        let fence = match obj_arc.lock().find_fence(point) {
+            Some(f) => f,
+            None => return EINVAL,
+        };
+        match sync_file::create_fd(fence, req.flags & 4 != 0) {
+            Ok(fd) => req.fd = fd,
+            Err(e) => return e,
+        }
+    } else {
+        let cloexec = req.flags & 4 != 0;
+        let flags = if cloexec { 0o2000000u64 } else { 0 };
+        match crate::arch::x86_64::syscalls::epoll::alloc_fd_for_vnode(
+            crate::fs::vfs::VNode::SyncObjFile { obj: obj_arc },
+            flags,
+        ) {
+            Ok((_, fd)) => req.fd = fd as i32,
+            Err(e) => return e,
+        }
     }
-    req.fd = efd as i32;
-    crate::dprintln!("[DRM] syncobj handle to fd: handle={} -> fd={}", req.handle, req.fd);
+    crate::dprintln!("[DRM] syncobj handle to fd: handle={} flags={} -> fd={}", req.handle, req.flags, req.fd);
     0
 }
 
@@ -4538,13 +4795,33 @@ fn handle_syncoff_fd_to_handle(argp: u64) -> u64 {
         return EFAULT;
     }
     let req = unsafe { &mut *(argp as *mut DrmSyncobjHandle) };
-
-    let id = crate::drivers::drm::syncobj::alloc_id();
-    crate::drivers::drm::syncobj::SYNCOBJS
-        .lock()
-        .insert(id, alloc::sync::Arc::new(crate::arch::sync::spinlock::SpinLock::new(
-            crate::drivers::drm::syncobj::SyncObj::new(true),
-        )));
+    // flags: 1 = IMPORT_SYNC_FILE, 2 = HAS_POINT.
+    if req.flags & 1 != 0 {
+        // Install the fd's sync_file fence into the existing syncobj
+        // named by `handle` (input), at `point` (0 = binary fence).
+        let fence = match sync_file::fence_from_fd(req.fd) {
+            Some(f) => f,
+            None => return EINVAL,
+        };
+        let obj_arc = match syncobj::SYNCOBJS.lock().get(&req.handle) {
+            Some(o) => o.clone(),
+            None => return ENOENT,
+        };
+        let point = if req.flags & 2 != 0 { req.point } else { 0 };
+        obj_arc.lock().add_point(point, fence);
+        crate::dprintln!("[DRM] syncobj import sync_file fd={} -> handle={} point={}", req.fd, req.handle, point);
+        return 0;
+    }
+    // Plain: fd carries a syncobj (SyncObjFile) — register it, return
+    // the new handle. Fds from other sources are EINVAL (the previous
+    // behavior of minting a fresh signaled syncobj for any fd silently
+    // lied to callers; wlroots only round-trips HANDLE_TO_FD fds here).
+    let obj = match sync_file::syncobj_from_fd(req.fd) {
+        Some(o) => o,
+        None => return EINVAL,
+    };
+    let id = syncobj::alloc_id();
+    syncobj::SYNCOBJS.lock().insert(id, obj);
     req.handle = id;
     crate::dprintln!("[DRM] syncobj fd to handle: fd={} -> handle={}", req.fd, req.handle);
     0
@@ -4561,7 +4838,7 @@ fn align_up_32(val: u32, align: u32) -> u32 {
 /// context routing).
 pub(crate) fn current_pid() -> u64 {
     crate::tasks::current_thread()
-        .map(|t| t.process.lock().pid)
+        .map(|t| crate::tasks::thread_process(&t).lock().pid)
         .unwrap_or(0)
 }
 
@@ -4661,7 +4938,11 @@ pub fn periodic_flush() {
         // the heartbeat has nothing useful to contribute.
         return;
     }
-    let rid = db.virtio_rid.unwrap();
+    // Defensive: a dumb buffer without a virtio resource has nothing to
+    // scan out — skip instead of panicking the tick path.
+    let Some(rid) = db.virtio_rid else {
+        return;
+    };
     drop(drm);
     if let Some(mut guard) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.try_lock() {
         if let Some(g) = guard.as_mut() {

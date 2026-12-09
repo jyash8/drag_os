@@ -210,8 +210,74 @@ pub fn ioapic_base_virt() -> VirtAddr {
     VirtAddr(HHDM_BASE.0 + IOAPIC_BASE_PHYS)
 }
 
+/// Explicitly MMIO-mapped IOAPIC base (0 = not yet mapped; the HHDM
+/// alias above is only valid when 0xFEC00000 happens to be RAM-covered,
+/// so init maps the device page properly like other BARs).
+static IOAPIC_VIRT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn default_ioapic() -> IoApic {
-    IoApic::new(ioapic_base_virt())
+    let mapped = IOAPIC_VIRT.load(core::sync::atomic::Ordering::Acquire);
+    if mapped != 0 {
+        IoApic::new(VirtAddr(mapped))
+    } else {
+        IoApic::new(ioapic_base_virt())
+    }
+}
+
+/// Map the legacy IOAPIC page (0xFEC00000) into the kernel MMIO window
+/// and sanity-probe it. False ⇒ no usable IOAPIC (caller keeps the
+/// legacy PIC path untouched).
+pub fn init_ioapic() -> bool {
+    use shared::memory::address::PhysAddr;
+    if IOAPIC_VIRT.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        return true;
+    }
+    let virt = match crate::memory::mmio::map_device_memory(PhysAddr(IOAPIC_BASE_PHYS), 0x1000) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    IOAPIC_VIRT.store(virt.0, core::sync::atomic::Ordering::Release);
+    let ver = ioapic_version();
+    let maxr = ioapic_max_redirection_entries();
+    // IO82093-class sanity: nonzero/non-FF version, plausible pin count.
+    ver != 0 && ver != 0xFF && maxr >= 8 && maxr <= 239
+}
+
+/// Route the legacy ISA IRQs the kernel already handles (keyboard GSI1,
+/// COM1 GSI4) through the IOAPIC to their existing IDT vectors, then
+/// mask the legacy PICs. Vectors/destinations are read back and
+/// verified; on any mismatch the routes are re-masked and false is
+/// returned with the PIC path still live. BSP-only (dest = BSP LAPIC).
+pub fn init_and_route_legacy() -> bool {
+    if !init_ioapic() {
+        crate::dprintln!("[IOAPIC] no usable IOAPIC; legacy PIC path kept");
+        return false;
+    }
+    let maxr = ioapic_max_redirection_entries();
+    for gsi in 0..(maxr as u32).min(0xFF) as u8 {
+        ioapic_mask_irq(gsi);
+    }
+    let dest = crate::arch::x86_64::apic::lapic_id() as u8;
+    let routes = [
+        (1u8, crate::interrupts::KEYBOARD_INTERRUPT_ID),
+        (4u8, crate::interrupts::COM1_INTERRUPT_ID),
+    ];
+    for (gsi, vec) in routes {
+        ioapic_set_redirection(gsi, RedirectionEntry::new(vec, dest));
+        let back = ioapic_get_redirection(gsi);
+        if back.vector != vec || back.masked || back.destination != dest {
+            ioapic_mask_irq(gsi);
+            crate::dprintln!("[IOAPIC] route verify failed gsi={} vec={} (got {:?}); PIC kept", gsi, vec, back);
+            return false;
+        }
+    }
+    // Both verified: mask the legacy 8259s so each IRQ is delivered once.
+    unsafe {
+        crate::arch::x86_64::io::outb(0x21, 0xFF);
+        crate::arch::x86_64::io::outb(0xA1, 0xFF);
+    }
+    crate::println!("[IOAPIC] legacy IRQs routed (kbd/com1), PIC masked");
+    true
 }
 
 pub fn ioapic_read(reg: u8) -> u32 {

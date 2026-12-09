@@ -40,6 +40,7 @@ const VIRTGPU_WAIT_NOWAIT: u32 = 1;
 const ENOMEM: u64 = (-12i64) as u64;
 const ENOENT: u64 = (-2i64) as u64;
 const ENOSYS: u64 = (-38i64) as u64;
+const EINTR: u64 = (-4i64) as u64;
 
 
 /// The context id this process should address for a blob/submit.
@@ -704,7 +705,7 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
                 is_3d: true,
                 map_count: 0,
                 owner_pid: crate::tasks::current_thread()
-                    .map(|t| t.process.lock().pid as u32)
+                    .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
                     .unwrap_or(0),
             });
         }
@@ -1039,7 +1040,19 @@ fn signal_out_syncobjs(objs: &[DrmVirtgpuExecbufferSyncobj]) {
     let reg = crate::drivers::drm::syncobj::SYNCOBJS.lock();
     for e in objs {
         if let Some(arc) = reg.get(&e.handle) {
-            arc.lock().signal();
+            if e.point == 0 {
+                arc.lock().signal();
+            } else {
+                // Timeline point: collect fences under the lock, signal
+                // after dropping it (fence callbacks may re-enter).
+                let to_signal = {
+                    let mut so = arc.lock();
+                    so.signal_point_collect(e.point)
+                };
+                for f in &to_signal {
+                    f.signal();
+                }
+            }
         } else {
             crate::dprintln!("[VIRTGPU] execbuffer: unknown out-syncobj handle={}", e.handle);
         }
@@ -1506,8 +1519,15 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
     // `bo_handle` -- the value the client passed -- because that is what
     // `drm_virtgpu_3d_wait.handle` names.
     if let Some(fid) = my_fence_id {
-        let ids: alloc::vec::Vec<u32> = handles_for_fence.iter().copied().collect();
-        note_fence_resources(fid, &ids);
+        // Pre-register BEFORE submitting: the tick reaper may retire this
+        // submit (and raise the fence) before any post-submit bookkeeping
+        // could insert the entry lazily.
+        PENDING_FENCES.lock().push(PendingFence {
+            id: fid,
+            efd: out_fence.fd(),
+            out_syncobjs: out_syncobjs.clone(),
+            res_ids: handles_for_fence.clone(),
+        });
     }
 
     // Completion wakeup: drain whatever the host has already finished before
@@ -1520,20 +1540,95 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
     // a second and every submit failed.
     reap_before_submit();
 
-    let (ok, host_fenced) = {
-        crate::drivers::drm::diag_trace_submit(&trace, cmd_len as u64);
-        let mut gpu = GLOBAL_VIRTIO_GPU.lock();
-        if let Some(g) = gpu.as_mut() {
-            let r = g.submit_3d(ctx_id, ring_idx, req.command, cmd_len, my_fence_id);
-            // DIAGNOSTIC: count the submit even when it fails, so "the
-            // compositor submitted nothing" stays distinguishable from "the
-            // compositor submitted and the host refused it".
-            crate::drivers::drm::diag_note_submit(cmd_len as u64);
-            r
-        } else {
-            (false, None)
+    // Async submit (Linux shape): queue the command and let the tick
+    // reaper retire it; completion is observed below by parking WITHOUT
+    // the GPU lock (previously a spin-wait in submit_3d timed out under
+    // emulation on large submits and cascaded EINVAL into the client).
+    crate::drivers::drm::diag_trace_submit(&trace, cmd_len as u64);
+    let mut direct_head: Option<u16> = None;
+    let mut deferred = false;
+    let mut sync_result: Option<(bool, Option<u64>)> = None;
+    {
+        let ctx_busy = ctx_slot(ctx_id)
+            .map(|s| CTX_BUSY[s].load(core::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false);
+        let mut pushed = false;
+        // The async/parked path needs a fence to park on, and a ctx slot
+        // for the busy/defer bookkeeping; without either, fall through to
+        // the synchronous submit below (same semantics as before).
+        if my_fence_id.is_some() && ctx_slot(ctx_id).is_some() && !ctx_busy {
+            let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+            // Re-check under the device lock: the busy flag is set under
+            // this same lock, so two submitters racing the outer check
+            // cannot both push to one context.
+            let busy_inside = ctx_slot(ctx_id)
+                .map(|s| CTX_BUSY[s].load(core::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(true);
+            if !busy_inside {
+                if let Some(g) = gpu.as_mut() {
+                    if let Some(h) =
+                        g.submit_3d_async(ctx_id, ring_idx, req.command, cmd_len, my_fence_id)
+                    {
+                        if let Some(s) = ctx_slot(ctx_id) {
+                            CTX_BUSY[s].store(true, core::sync::atomic::Ordering::Relaxed);
+                        }
+                        direct_head = Some(h);
+                        pushed = true;
+                    }
+                }
+            }
         }
-    };
+        if !pushed && my_fence_id.is_some() && ctx_slot(ctx_id).is_some() {
+            // Defer behind the context's in-flight submit. The command
+            // must be copied: req.command is a user pointer that may not
+            // outlive this ioctl.
+            if let Some(mut dmabuf) = crate::drivers::virtio::DmaBuf::new(cmd_len) {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        req.command as *const u8,
+                        dmabuf.as_mut_ptr(),
+                        cmd_len,
+                    );
+                }
+                DEFERRED.lock().push(DeferredSubmit {
+                    ctx_id,
+                    ring_idx,
+                    cmd: dmabuf,
+                    cmd_len,
+                    fence_id: my_fence_id,
+                });
+                deferred = true;
+            }
+        }
+        if !pushed && !deferred {
+            // Synchronous fallback (spin): no fence to park on, or the
+            // deferred copy could not be allocated. Semantics unchanged
+            // from the pre-async path.
+            let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+            sync_result = Some(match gpu.as_mut() {
+                Some(g) => g.submit_3d(ctx_id, ring_idx, req.command, cmd_len, my_fence_id),
+                None => (false, None),
+            });
+        }
+        // DIAGNOSTIC: count the submit even when it fails, so "the
+        // compositor submitted nothing" stays distinguishable from "the
+        // compositor submitted and the host refused it".
+        crate::drivers::drm::diag_note_submit(cmd_len as u64);
+    }
+    let async_parked = direct_head.is_some() || deferred;
+    if async_parked {
+        // Parked completion: the tick/opportunistic reaper retires the
+        // command, raises the fence + out-syncobjs on confirmation (or
+        // records unconfirmed/failed), and wakes us -- all without the
+        // GPU lock held. On failure the ioctl fails exactly as the old
+        // synchronous path did.
+        let fid = my_fence_id.unwrap_or(0);
+        if !wait_for_fence_outcome(fid) {
+            crate::dprintln!("[VIRTGPU] execbuffer async submit failed size={}", cmd_len);
+            return EINVAL;
+        }
+    } else {
+    let (ok, host_fenced) = sync_result.unwrap_or((false, None));
 
     // `submit_3d` is synchronous: `queue.wait_for(head)` blocks until the host
     // completes this command and, when the fence flag was requested, returns the
@@ -1598,6 +1693,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
             }
         }
     }
+    } // sync fallback (async path already raised/recorded the fence above)
 
     // Hand the out-fence fd to the client only now, once the submit has
     // succeeded -- upstream's `virtio_gpu_install_out_fence_fd()`, likewise
@@ -1617,6 +1713,8 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
 struct PendingFence {
     id: u64,
     efd: i32,
+    /// Out-syncobjs to signal when this fence raises (async path).
+    out_syncobjs: alloc::vec::Vec<DrmVirtgpuExecbufferSyncobj>,
     /// The BO handles this submit drew into.
     ///
     /// Upstream `VIRTGPU_WAIT` waits on *that object's* `dma_resv`
@@ -1637,6 +1735,118 @@ static PENDING_FENCES: SpinLock<alloc::vec::Vec<PendingFence>> = SpinLock::new(a
 
 /// Fences whose id we requested and the host never confirmed.
 static UNSIGNALLED_FENCES: SpinLock<alloc::vec::Vec<u64>> = SpinLock::new(alloc::vec::Vec::new());
+
+/// Resolved outcomes for fences an execbuffer thread is parked on:
+/// `(fence_id, host_accepted_the_command)`. Inserted by the reaper BEFORE
+/// the pending entry is dropped, so a waiter that wakes (or re-checks in
+/// the park branch) always finds its outcome; the waiter consumes/removes
+/// its own entry. `false` = host rejected the submit (ioctl returns
+/// EINVAL, matching the old synchronous path); `true` for both confirmed
+/// and unconfirmed-but-accepted responses (the fence fd/syncobjs are
+/// still only signalled on confirmation, as before).
+static FENCE_OUTCOMES: SpinLock<alloc::vec::Vec<(u64, bool)>> = SpinLock::new(alloc::vec::Vec::new());
+
+fn record_fence_outcome(id: u64, ok: bool) {
+    if id == 0 {
+        return;
+    }
+    let mut outcomes = FENCE_OUTCOMES.lock();
+    if !outcomes.iter().any(|(f, _)| *f == id) {
+        outcomes.push((id, ok));
+    }
+}
+
+fn take_fence_outcome(id: u64) -> Option<bool> {
+    let mut outcomes = FENCE_OUTCOMES.lock();
+    let pos = outcomes.iter().position(|(f, _)| *f == id)?;
+    Some(outcomes.remove(pos).1)
+}
+
+fn fence_is_pending(id: u64) -> bool {
+    PENDING_FENCES.lock().iter().any(|p| p.id == id)
+}
+
+fn fence_is_unsignalled(id: u64) -> bool {
+    UNSIGNALLED_FENCES.lock().contains(&id)
+}
+
+/// Park-branch recheck: true once this fence has resolved. Try-locks only
+/// (the park branch runs in interrupt context under SCHEDULER): a contended
+/// leaf lock reads as "not resolved yet" and the waker re-runs after we
+/// queue, so no wakeup is lost.
+pub(crate) fn fence_resolved_try(id: u64) -> bool {
+    if let Some(outcomes) = FENCE_OUTCOMES.try_lock() {
+        if outcomes.iter().any(|(f, _)| *f == id) {
+            return true;
+        }
+    } else {
+        return false;
+    }
+    match PENDING_FENCES.try_lock() {
+        Some(pending) => !pending.iter().any(|p| p.id == id),
+        None => false,
+    }
+}
+
+/// Detach a timed-out fence from its eventfd/syncobjs so a late completion
+/// cannot signal a descriptor number the failed ioctl already closed
+/// (and the client may since have reused for an unrelated file).
+fn detach_fence_outputs(id: u64) {
+    let mut pending = PENDING_FENCES.lock();
+    if let Some(p) = pending.iter_mut().find(|p| p.id == id) {
+        p.efd = -1;
+        p.out_syncobjs.clear();
+    }
+}
+
+/// Park (without the GPU lock) until the reaper resolves `fid`.
+/// Returns the host outcome: true = command accepted by the host,
+/// false = rejected or timed out.
+fn wait_for_fence_outcome(fid: u64) -> bool {
+    // TEMP-DIAG: rate-limited park trace (remove with the other submit traces).
+    {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Relaxed);
+        if n < 40 || n % 1000 == 0 {
+            crate::dprintln!("[vfence] park fid={} n={}", fid, n);
+        }
+    }
+    let pid = crate::tasks::get_current_pid();
+    let deadline: u64 = (crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64)
+        .saturating_add(30_000); // ~30 s at the 1 ms tick; a wedged host must not hang the submitter forever
+    loop {
+        // Opportunistic reap: completes this fence without waiting for
+        // the next tick, and is a no-op (try_lock) if the tick reaper on
+        // another CPU is already running.
+        reap_gpu_fences();
+        if let Some(ok) = take_fence_outcome(fid) {
+            return ok;
+        }
+        if !fence_is_pending(fid) {
+            // Pending vanished with no outcome recorded: the confirmed
+            // cascade removes entries only alongside an outcome, so this
+            // is the tiny window in `release_fence` -- or an unsignalled
+            // resolution whose outcome a racing loop already consumed.
+            // Unsignalled-without-outcome means rejected/unconfirmed;
+            // distinguish via the unsignalled list.
+            let ok = !fence_is_unsignalled(fid);
+            crate::dprintln!("[vfence] resolved-no-outcome fid={} ok={}", fid, ok);
+            return ok;
+        }
+        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        if now >= deadline {
+            crate::dprintln!("[vfence] TIMEOUT fid={} pid={}", fid, pid);
+            detach_fence_outputs(fid);
+            return false;
+        }
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::VirtgpuFence {
+            fence_id: fid,
+            deadline,
+            pid,
+        });
+    }
+}
 
 /// Poll the control queue for completed commands and raise their fences.
 ///
@@ -1757,6 +1967,8 @@ pub fn reap_gpu_fences() {
         return;
     }
     let mut ids: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut unconfirmed: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut failed: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut ctxs: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     {
         let mut gpu = match GLOBAL_VIRTIO_GPU.try_lock() {
@@ -1764,7 +1976,7 @@ pub fn reap_gpu_fences() {
             None => return,
         };
         match gpu.as_mut() {
-            Some(g) => g.reap_all_completions(&mut ids, &mut ctxs),
+            Some(g) => g.reap_all_completions(&mut ids, &mut unconfirmed, &mut failed, &mut ctxs),
             None => return,
         }
     }
@@ -1777,9 +1989,49 @@ pub fn reap_gpu_fences() {
     }
     // Raise outside the device lock. Each id cascades: raising it also raises
     // every earlier pending fence, exactly as virtio_gpu_fence_event_process
-    // does. Ids are in retirement order, so the cascade covers the rest.
+    // does. Ids are in retirement (FIFO) order, so the cascade covers the rest.
+    // Out-syncobjs ride along: extract them for the cascade set BEFORE
+    // release_fence removes those entries, signal after.
     for id in ids {
+        // Outcomes first (before release_fence drops the pending entries):
+        // every waiter in the cascade set resolves successfully.
+        let cascade: alloc::vec::Vec<u64> = {
+            let pending = PENDING_FENCES.lock();
+            pending.iter().filter(|p| p.id <= id).map(|p| p.id).collect()
+        };
+        for cid in &cascade {
+            record_fence_outcome(*cid, true);
+        }
+        record_fence_outcome(id, true);
+        let raised_syncobjs: alloc::vec::Vec<DrmVirtgpuExecbufferSyncobj> = {
+            let pending = PENDING_FENCES.lock();
+            pending
+                .iter()
+                .filter(|p| p.id <= id)
+                .flat_map(|p| p.out_syncobjs.iter().copied())
+                .collect()
+        };
         release_fence(id, id, -1);
+        if !raised_syncobjs.is_empty() {
+            signal_out_syncobjs(&raised_syncobjs);
+        }
+        crate::tasks::wake_virtgpu_fence_waiters_up_to(id);
+    }
+    // Accepted by the host but no fence confirmation: resolve the waiter
+    // as success (the old synchronous path returned 0 here) while keeping
+    // the eventfd/syncobjs unraised and VIRTGPU_WAIT truthful.
+    for id in unconfirmed {
+        record_fence_outcome(id, true);
+        note_fence_unsignalled(id, -1);
+        crate::tasks::wake_virtgpu_fence_waiters_exact(id);
+    }
+    // Host rejected the command: resolve the waiter as failure so the
+    // ioctl returns EINVAL instead of hanging on a fence that never comes.
+    for id in failed {
+        record_fence_outcome(id, false);
+        note_fence_unsignalled(id, -1);
+        crate::dprintln!("[VIRTGPU] host rejected async submit fence={id}");
+        crate::tasks::wake_virtgpu_fence_waiters_exact(id);
     }
 }
 
@@ -1808,6 +2060,7 @@ fn release_fence(signalled_id: u64, own_id: u64, own_efd: i32) -> usize {
         pending.push(PendingFence {
             id: own_id,
             efd: own_efd,
+            out_syncobjs: alloc::vec::Vec::new(),
             res_ids: alloc::vec::Vec::new(),
         });
     }
@@ -1878,13 +2131,14 @@ fn fence_outstanding_for(handle: u32) -> bool {
 
 /// Record that a fence was requested and the host never confirmed it.
 fn note_fence_unsignalled(id: u64, _efd: i32) {
+    // Fences are pre-registered now, so drop the pending entry: it must
+    // not be cascade-signalled later. VIRTGPU_WAIT consults the
+    // unsignalled list to stay truthful (see fence_outstanding_for).
+    PENDING_FENCES.lock().retain(|p| p.id != id);
     let mut un = UNSIGNALLED_FENCES.lock();
     if !un.contains(&id) {
         un.push(id);
     }
-    // The fence is *not* in PENDING_FENCES, so the cascade will never reach it.
-    // That is correct -- we must not signal work we have not seen finished --
-    // but it means VIRTGPU_WAIT has to consult this list to stay truthful.
 }
 
 /// True if any requested fence has not been confirmed complete.
@@ -1973,23 +2227,37 @@ pub fn handle_virtgpu_wait(argp: u64) -> u64 {
         }
         return 0;
     }
-    // Blocking wait: poll/yield until the fence completes, with a timeout.
-    // Linux: dma_resv_wait_timeout(..., 15 * HZ) ~= 15 s; on timeout -> -EBUSY.
-    let deadline_ns = {
-        let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-        crate::time::monotonic_nanos(ticks) as u64 + 15_000_000_000u64
-    };
+    // Blocking wait: park until the fence completes, with a timeout.
+    // Linux: dma_resv_wait_timeout(..., 15 * HZ) ~= 15 s; on timeout -> -EBUSY,
+    // on signal -> -ERESTARTSYS. Parks in bounded Sleep slices (tick sweep
+    // wakes) instead of busy-spinning a core for up to 15 s.
+    let deadline_ticks: u64 =
+        (crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64) + 15_000;
     loop {
         if !fence_outstanding_for(req.handle) {
             return 0;
         }
-        let now = crate::time::monotonic_nanos(
-            crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed),
-        ) as u64;
-        if now >= deadline_ns {
+        // Opportunistic reap: completes fences without waiting for the tick.
+        reap_gpu_fences();
+        if !fence_outstanding_for(req.handle) {
+            return 0;
+        }
+        let now_ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        if now_ticks >= deadline_ticks {
             return EBUSY;
         }
-        core::hint::spin_loop();
+        if let Some(t) = crate::tasks::current_thread() {
+            let ready = {
+                let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+                let g = t.lock();
+                (g.pending | p.pending) & !g.sigmask
+            };
+            if ready != 0 {
+                return EINTR;
+            }
+        }
+        let wake = (now_ticks + 5).min(deadline_ticks);
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline: wake });
     }
 }
 
@@ -2446,7 +2714,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
                 is_3d: false,
                 map_count: 0,
                 owner_pid: crate::tasks::current_thread()
-                    .map(|t| t.process.lock().pid as u32)
+                    .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
                     .unwrap_or(0),
             });
         }

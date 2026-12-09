@@ -558,6 +558,7 @@ fn map_pages_at_new_vaddr(cr3: u64, phys_list: &[u64]) -> Result<u64, u64> {
         let base = p.mmap_base.0;
         p.mmap_base = VirtAddr(base + aligned);
 
+        let mut vg = p.mm.vmas.lock();
         let mut va = base;
         for &phys in phys_list {
             let vma = Vma {
@@ -567,7 +568,7 @@ fn map_pages_at_new_vaddr(cr3: u64, phys_list: &[u64]) -> Result<u64, u64> {
                 flags: MAP_PRIVATE | MAP_ANONYMOUS,
                 kind: VmaKind::Anonymous,
             };
-            if p.vmas.insert(vma).is_err() {
+            if vg.insert(vma).is_err() {
                 return Err(ENOMEM);
             }
             va += PAGE_SIZE;
@@ -624,6 +625,7 @@ fn map_pages_at_vaddr(cr3: u64, uaddr: u64, phys_list: &[u64]) -> Result<(), u64
 
     // Record the VMA.
     with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
         let mut va = uaddr;
         for _ in 0..npages {
             let vma = Vma {
@@ -633,7 +635,7 @@ fn map_pages_at_vaddr(cr3: u64, uaddr: u64, phys_list: &[u64]) -> Result<(), u64
                 flags: MAP_PRIVATE | MAP_ANONYMOUS,
                 kind: VmaKind::Anonymous,
             };
-            if p.vmas.insert(vma).is_err() {
+            if vg.insert(vma).is_err() {
                 return Err(ENOMEM);
             }
             va += PAGE_SIZE;
@@ -751,7 +753,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
     let slot = alloc_ring_slot();
 
     let owner = match crate::tasks::current_thread() {
-        Some(t) => t.process.clone(),
+        Some(t) => t.lock().process.clone(),
         None => return EBADF,
     };
     let ctx = RingContext::new(
@@ -789,7 +791,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
         Some(t) => t,
         None => return EBADF,
     };
-    let mut p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
     let fd = p
         .fd_table
         .iter()
@@ -850,7 +852,7 @@ pub(super) fn is_ring_fd(fd: usize) -> bool {
         Some(t) => t,
         None => return false,
     };
-    let p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
     match p.fd_table.get(fd).cloned().flatten() {
         Some(of) => of.lock().flags & IORING_FD_FLAG != 0,
         None => false,
@@ -860,7 +862,7 @@ pub(super) fn is_ring_fd(fd: usize) -> bool {
 /// Look up the shared RingContext for an io_uring fd.
 fn ring_from_fd(fd: usize) -> Option<Arc<RingContext>> {
     let t = crate::tasks::current_thread()?;
-    let p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
     let open = p.fd_table.get(fd).cloned().flatten()?;
     drop(p);
     let vnode = open.lock().clone_vnode();
@@ -994,6 +996,7 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
 
     // Record the VMA.
     if with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
         let mut va = uaddr;
         for _ in 0..phys_list.len() {
             let vma = Vma {
@@ -1003,7 +1006,7 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
                 flags: MAP_PRIVATE | MAP_ANONYMOUS,
                 kind: VmaKind::Anonymous,
             };
-            if p.vmas.insert(vma).is_err() {
+            if vg.insert(vma).is_err() {
                 return Err(ENOMEM);
             }
             va += PAGE_SIZE;
@@ -2057,7 +2060,7 @@ fn ring_worker(ring_id: u64) -> ! {
                 // (same-CPU slot, only this thread touches it).
                 let saved_thread = crate::tasks::current_thread();
                 if let Some(mut t) = saved_thread.clone() {
-                    t.process = ctx.owner.clone();
+                    t.lock().process = ctx.owner.clone();
                     crate::tasks::set_current_thread(Some(t));
                 }
                 // Multishot accept (IORING_ACCEPT_MULTISHOT in ioprio,
@@ -2097,7 +2100,7 @@ fn ring_worker(ring_id: u64) -> ! {
                         }
                         if res == EAGAIN_NEG {
                             if let Some(mut t) = crate::tasks::current_thread() {
-                                t.pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ
+                                t.lock().pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ
                                     .load(core::sync::atomic::Ordering::Relaxed);
                                 crate::tasks::set_current_thread(Some(t));
                             }
@@ -2778,8 +2781,9 @@ pub(super) fn sys_io_uring_enter(
         // Signal check (mirrors block_current_thread's pre-park check):
         // a pending unblocked signal aborts the wait.
         let sig_pending = crate::tasks::current_thread().map(|t| {
-            let p = t.process.lock();
-            (t.pending | p.pending) & !t.sigmask != 0
+            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+            let g = t.lock();
+            (g.pending | p.pending) & !g.sigmask != 0
         }).unwrap_or(false);
         if sig_pending {
             return if submitted_total == 0 { EINTR } else { submitted_total };
@@ -2787,7 +2791,7 @@ pub(super) fn sys_io_uring_enter(
         // Park baseline: record current wake seq so a post_cqe wake
         // racing this park is not lost (park branch re-checks).
         if let Some(mut t) = crate::tasks::current_thread() {
-            t.pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+            t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
             crate::tasks::set_current_thread(Some(t));
         }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id: ctx.ring_id() });
@@ -2905,7 +2909,7 @@ fn do_write_at(
 /// Look up the ring slot number from an io_uring fd.
 fn fd_slot_from_fd(fd: usize) -> Option<u32> {
     let t = crate::tasks::current_thread()?;
-    let p = t.process.lock();
+    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
     let open = p.fd_table.get(fd).cloned().flatten()?;
     let vnode = open.lock().clone_vnode();
     drop(p);

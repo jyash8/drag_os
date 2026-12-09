@@ -41,16 +41,24 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // if any existing VMA overlaps the requested range.
     if (flags & MAP_FIXED_NOREPLACE_MMAP) != 0 && addr != 0 && addr & PAGE_SIZE - 1 == 0 {
         let overlaps = with_current_process(|p| {
-            p.vmas.vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end)
+            p.mm.vmas.lock().vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end)
         });
         if overlaps {
             return EEXIST;
         }
     }
 
+    // mm-write BEFORE the VMA-list mutation inside the closure below
+    // (remove_range/insert under process.lock()): the old order let a
+    // concurrent demand fault snapshot the new VMA while leaves still
+    // held frames from the replaced mapping. Dropped explicitly before
+    // MAP_POPULATE prefaulting (its faults take mm-read).
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
     let (vaddr, need_unmap, cr3) = match with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
         let (vaddr, need_unmap) = if (flags & MAP_FIXED) != 0 {
-            let removed = p.vmas.remove_range(addr, addr + aligned_len);
+            let removed = vg.remove_range(addr, addr + aligned_len);
             (addr, !removed.is_empty())
         } else if (flags & MAP_32BIT_MMAP) != 0 {
             // Low (<4GiB) bump range in 64MiB steps from 0x40000000;
@@ -68,7 +76,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
                     flags,
                     kind: VmaKind::Anonymous,
                 };
-                if p.vmas.insert(probe).is_ok() {
+                if vg.insert(probe).is_ok() {
                     chosen = Some(cand);
                     break;
                 }
@@ -93,7 +101,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
             kind: VmaKind::Anonymous,
         };
 
-        if p.vmas.insert(vma).is_err() {
+        if vg.insert(vma).is_err() {
             return Err(());
         }
         Ok((vaddr, need_unmap, p.cr3))
@@ -103,9 +111,8 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     };
 
     if need_unmap {
-        // mm-write before FRAME_ALLOCATOR (unmap_user_range contract).
-        let mm_arc = with_current_process(|p| p.mm_lock.clone());
-        let _mm_guard = mm_arc.write();
+        // mm-write already held (acquired above, before the VMA-list
+        // mutation); unmap_user_range's contract is mm-write first.
         let mut alloc = FRAME_ALLOCATOR.lock();
         unmap_user_range(vaddr, vaddr + aligned_len, &mut *alloc, HHDM_BASE.0);
     }
@@ -113,6 +120,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     let mut alloc = FRAME_ALLOCATOR.lock();
     map_demand_range(cr3, vaddr, vaddr + aligned_len, prot_to_flags(prot), &mut *alloc);
     drop(alloc);
+    drop(_mm_guard);
     if (flags & MAP_POPULATE_MMAP) != 0 {
         // Prefault the range (errors ignored, as on Linux).
         let _ = crate::memory::space::validate_user_read_range(vaddr, aligned_len as usize);
@@ -138,7 +146,7 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
             flags,
             kind: VmaKind::Device { phys: start },
         };
-        if p.vmas.insert(vma).is_err() {
+        if p.mm.vmas.lock().insert(vma).is_err() {
             return Err(());
         }
         Ok((vaddr, p.cr3))
@@ -169,7 +177,7 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
 /// start). Shared by mprotect/msync/madvise coverage checks.
 fn range_covered(p: &crate::tasks::Process, start: u64, end: u64) -> bool {
     let mut cur = start;
-    for v in &p.vmas.vmas {
+    for v in &p.mm.vmas.lock().vmas {
         if v.end <= cur {
             continue;
         }
@@ -193,22 +201,50 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     if prot & !0x7u64 != 0 {
         return EINVAL;
     }
+    // mm-write BEFORE the VMA-list mutation (mprotect_range below):
+    // mutating p.vmas under process.lock() first let a concurrent
+    // demand fault snapshot the new prot/VMA while leaves still held
+    // old-prot frames (deferred-PTE-update window). Order is
+    // mm_lock -> process.lock() throughout (AGENTS.md §1).
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
+
     let covered = with_current_process(|p| range_covered(p, start, end));
     if !covered {
         return ENOMEM;
     }
 
-    let cr3 = with_current_process(|p| p.vmas.mprotect_range(start, end, prot).then_some(p.cr3));
+    let cr3 = with_current_process(|p| p.mm.vmas.lock().mprotect_range(start, end, prot).then_some(p.cr3));
     let Some(cr3) = cr3 else {
         return ENOMEM;
     };
 
     let pt_flags = prot_to_flags(prot);
+    // MAP_PRIVATE file pages must never become writable in place on the
+    // shared DSO-cache frame, even via mprotect(PROT_WRITE): ld.so's
+    // RELRO READ->RW->READ dance would otherwise let relocation stores
+    // land in the cache frame (DIRTY set, no COW), and teardown would
+    // flush relocated bytes to the on-disk library. Linux keeps private
+    // file PTEs read-only here; the first store faults into a private
+    // COW copy. Strip WRITABLE for pages covered by private file VMAs.
+    let private_ranges: alloc::vec::Vec<(u64, u64)> = with_current_process(|p| {
+        p.mm.vmas.lock().vmas.iter()
+            .filter(|v| {
+                (v.flags & crate::memory::vma::MAP_PRIVATE) != 0
+                    && matches!(v.kind, crate::memory::vma::VmaKind::File { .. } | crate::memory::vma::VmaKind::MappedFile { .. })
+            })
+            .map(|v| (v.start, v.end))
+            .collect()
+    });
     let mut mapper = mapper_for(cr3);
-    let mm_arc = with_current_process(|p| p.mm_lock.clone());
-    let _mm_guard = mm_arc.write();
     for page in (start..end).step_by(PAGE_SIZE as usize) {
-        let _ = mapper.update_prot_4k(VirtAddr(page), pt_flags);
+        let flags = if pt_flags.contains(PageTableFlags::WRITABLE)
+            && private_ranges.iter().any(|&(s, e)| page >= s && page < e) {
+            pt_flags & !PageTableFlags::WRITABLE
+        } else {
+            pt_flags
+        };
+        let _ = mapper.update_prot_4k(VirtAddr(page), flags);
         invlpg(page);
     }
     0
@@ -221,16 +257,20 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     let start = align_down(addr, PAGE_SIZE);
     let end = align_up(addr + len as u64, PAGE_SIZE);
 
-    let removed = with_current_process(|p| p.vmas.remove_range(start, end));
+    // mm-write BEFORE remove_range mutates the VMA list: doing the list
+    // mutation under process.lock() first (the old order) let a
+    // concurrent demand fault snapshot the post-removal VMA list while
+    // leaves still held pre-removal frames — installs then landed stale
+    // frames in changed mappings. Held through the teardown below.
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
+    let removed = with_current_process(|p| p.mm.vmas.lock().remove_range(start, end));
     if removed.is_empty() {
         return 0;
     }
     // Needed to build a Mapper for the device-unmap path below. Taken from the
     // process rather than read_cr3(), which may be KERNEL_CR3 here.
     let cr3 = with_current_process(|p| p.cr3);
-
-    let mm_arc = with_current_process(|p| p.mm_lock.clone());
-    let _mm_guard = mm_arc.write();
     let mut alloc = FRAME_ALLOCATOR.lock();
     for v in &removed {
         if let VmaKind::Device { phys } = v.kind {
@@ -325,9 +365,17 @@ pub(super) fn sys_mremap(
         return old_addr;
     }
 
-    // Growing:
+    // Growing/moving: mm-write BEFORE any VMA-list mutation below
+    // (expand-in-place end adjustment, new-range insert, page moves).
+    // Without it a concurrent demand fault could snapshot a VMA list
+    // mid-mutation and install against stale leaves (the shrink path
+    // above delegates to sys_munmap, which takes mm-write itself).
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
+
     let (vma_prot, vma_flags, vma_kind, cr3) = match with_current_process(|p| {
-        let vma = p.vmas.find(old_addr)?;
+        let vg = p.mm.vmas.lock();
+        let vma = vg.find(old_addr)?;
         if vma.start != old_addr {
             return None;
         }
@@ -341,14 +389,14 @@ pub(super) fn sys_mremap(
     let can_expand_in_place = with_current_process(|p| {
         let expand_start = old_addr + old_aligned_size;
         let expand_end = old_addr + new_aligned_size;
-        !p.vmas.vmas.iter().any(|v| v.start < expand_end && v.end > expand_start)
+        !p.mm.vmas.lock().vmas.iter().any(|v| v.start < expand_end && v.end > expand_start)
     });
 
     if can_expand_in_place {
         let expand_start = old_addr + old_aligned_size;
         let expand_end = old_addr + new_aligned_size;
         let inserted = with_current_process(|p| {
-            if let Some(vma) = p.vmas.vmas.iter_mut().find(|v| v.start == old_addr) {
+            if let Some(vma) = p.mm.vmas.lock().vmas.iter_mut().find(|v| v.start == old_addr) {
                 vma.end = expand_end;
                 true
             } else {
@@ -382,7 +430,7 @@ pub(super) fn sys_mremap(
             flags: vma_flags,
             kind: vma_kind,
         };
-        if p.vmas.insert(new_vma).is_err() {
+        if p.mm.vmas.lock().insert(new_vma).is_err() {
             return Err(());
         }
         Ok(base)
@@ -427,7 +475,7 @@ pub(super) fn sys_mremap(
     }
 
     // Remove the old VMA
-    let _ = with_current_process(|p| p.vmas.remove_range(old_addr, old_addr + old_aligned_size));
+    let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(old_addr, old_addr + old_aligned_size));
 
     new_base
 }
@@ -444,13 +492,17 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             }
         }
     }
-    // Shrink unmaps are deferred until after the closure: they need the
-    // mm-write, which must be taken before FRAME_ALLOCATOR and never
-    // while holding process.lock() (unmap_user_range contract). The
-    // grow path's map_demand_range stays inline (no mm acquisition).
+    // mm-write BEFORE the closure mutates the VMA list (grow: remove +
+    // insert heap VMA + demand leaves; shrink: remove_range): mutating
+    // p.vmas under process.lock() without it let a concurrent demand
+    // fault snapshot a half-updated list (AGENTS.md §1: mm_lock is the
+    // outermost mm lock). Held through the shrink unmaps below; the
+    // closure's process.lock() nests inside it (mm -> process -> FRAME).
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
     let (ret, shrink_ranges) = with_current_process(|p| {
         if p.heap_brk.0 == 0 {
-            let max_end = p.vmas.vmas.iter()
+            let max_end = p.mm.vmas.lock().vmas.iter()
                 .filter(|v| v.kind != VmaKind::Stack && v.start < 0x7000_0000_0000)
                 .map(|v| v.end)
                 .max()
@@ -461,21 +513,24 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             return (p.heap_brk.0, Vec::new());
         }
         let current_brk = p.heap_brk.0;
-        let _has_heap_vma = p.vmas.has_heap();
+        let _has_heap_vma = p.mm.vmas.lock().has_heap();
 
         let mut shrink_ranges = Vec::new();
         if addr > current_brk {
             let start_page = align_down(current_brk, PAGE_SIZE);
             let end_page = align_up(addr, PAGE_SIZE);
             if end_page > start_page {
-                p.vmas.remove_range(start_page, end_page);
-                let _ = p.vmas.insert(Vma {
-                    start: start_page,
-                    end: end_page,
-                    prot: 3,
-                    flags: 0,
-                    kind: VmaKind::Heap,
-                });
+                {
+                    let mut vg = p.mm.vmas.lock();
+                    vg.remove_range(start_page, end_page);
+                    let _ = vg.insert(Vma {
+                        start: start_page,
+                        end: end_page,
+                        prot: 3,
+                        flags: 0,
+                        kind: VmaKind::Heap,
+                    });
+                }
                 let mut alloc = FRAME_ALLOCATOR.lock();
                 map_demand_range(
                     p.cr3,
@@ -489,9 +544,10 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
         } else if addr < current_brk {
             let start_page = align_up(addr, PAGE_SIZE);
             let end_page = align_up(current_brk, PAGE_SIZE);
-            let removed = p.vmas.remove_range(start_page, end_page);
+            let mut vg = p.mm.vmas.lock();
+            let removed = vg.remove_range(start_page, end_page);
             shrink_ranges = removed.iter().map(|v| (v.start, v.end)).collect();
-            if let Some(v) = p.vmas.heap_mut() {
+            if let Some(v) = vg.heap_mut() {
                 v.end = addr;
             }
         }
@@ -499,8 +555,7 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
         (addr, shrink_ranges)
     });
     if !shrink_ranges.is_empty() {
-        let mm_arc = with_current_process(|p| p.mm_lock.clone());
-        let _mm_guard = mm_arc.write();
+        // mm-write already held (acquired above, before the closure).
         let mut alloc = FRAME_ALLOCATOR.lock();
         for (s, e) in &shrink_ranges {
             unmap_user_range(*s, *e, &mut *alloc, HHDM_BASE.0);
@@ -544,7 +599,7 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
             // proc lock), then unmapped per piece.
             let pieces: alloc::vec::Vec<(u64, u64, u64)> = with_current_process(|p| {
                 let mut out = alloc::vec::Vec::new();
-                for v in &p.vmas.vmas {
+                for v in &p.mm.vmas.lock().vmas {
                     let s = v.start.max(start);
                     let e = v.end.min(end);
                     if s < e {
@@ -589,7 +644,7 @@ pub(super) fn sys_mincore(addr: u64, length: usize, vec_ptr: u64) -> u64 {
         let mut out = alloc::vec::Vec::with_capacity(npages);
         let mut page = addr;
         while page < end {
-            if p.vmas.find(page).is_none() {
+            if p.mm.vmas.lock().find(page).is_none() {
                 return None;
             }
             let present = crate::memory::space::probe_leaf_pte(p.cr3, page)
@@ -638,7 +693,7 @@ pub(super) fn sys_msync(addr: u64, length: usize, flags: i32) -> u64 {
             if !range_covered(p, start, end) {
                 return out;
             }
-            for v in &p.vmas.vmas {
+            for v in &p.mm.vmas.lock().vmas {
                 if let crate::memory::vma::VmaKind::File { file, offset } = &v.kind {
                     let s = v.start.max(start);
                     let e = v.end.min(end);

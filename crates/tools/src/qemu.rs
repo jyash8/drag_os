@@ -14,6 +14,24 @@ pub struct QemuConfig {
     pub extra_args: Vec<String>,
 }
 
+/// Create the raw USB-storage test image (64 MiB) if absent: sector 0
+/// carries the "USBSTOR!" signature + 0x55AA boot signature the guest
+/// probe asserts on. `*.img` is gitignored.
+fn ensure_usb_storage_image(path: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    if path.exists() {
+        return;
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).open(path) else {
+        return;
+    };
+    let _ = f.set_len(64 << 20);
+    let _ = f.seek(SeekFrom::Start(0));
+    let _ = f.write_all(b"USBSTOR!");
+    let _ = f.seek(SeekFrom::Start(510));
+    let _ = f.write_all(&[0x55, 0xAA]);
+}
+
 impl Default for QemuConfig {
     fn default() -> Self {
         Self {
@@ -115,11 +133,18 @@ impl QemuConfig {
             ]);
         }
 
+        // DRAGOS_ORACLE_NET=1: modern-only virtio-net (0x1041) for the
+        // LinuxKPI C oracle, which rejects the transitional device.
+        let net_device = if std::env::var_os("DRAGOS_ORACLE_NET").is_some() {
+            "virtio-net-pci,netdev=n0,disable-legacy=on"
+        } else {
+            "virtio-net-pci,netdev=n0"
+        };
         cmd.args([
             "-netdev",
             "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::2222-:22",
             "-device",
-            "virtio-net-pci,netdev=n0",
+            net_device,
         ]);
 
         // VirGL flag: create/remove esp/efi/boot/virgl for guest auto-detect
@@ -168,6 +193,19 @@ impl QemuConfig {
             "-serial",
             "mon:stdio",
         ]);
+
+        // DRAGOS_USB_STORAGE=1: attach a raw usb-storage image (MSC test rig).
+        // Gate off => argv unchanged.
+        if std::env::var("DRAGOS_USB_STORAGE").ok().as_deref() == Some("1") {
+            let usb_img = root.join("usb_storage.img");
+            ensure_usb_storage_image(&usb_img);
+            cmd.args([
+                "-drive",
+                &format!("file={},format=raw,if=none,id=usbst0", usb_img.display()),
+                "-device",
+                "usb-storage,drive=usbst0",
+            ]);
+        }
 
         if self.gl {
             // virgl host GPU: requires host virglrenderer + GL display.

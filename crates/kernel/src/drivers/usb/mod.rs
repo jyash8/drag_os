@@ -7,4 +7,5 @@
 //! port detect at init (no hotplug). Add descriptor-driven HID parsing,
 //! hub support and MSI when a consumer needs them.
 
+pub mod msc;
 pub mod xhci;

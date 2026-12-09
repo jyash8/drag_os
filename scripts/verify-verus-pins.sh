@@ -181,6 +181,14 @@ else:
 kpage_src = read("crates/shared/src/memory/page.rs")
 vpage = read("crates/kernel/src/verus/paging.rs")
 kpage = const_map(kpage_src)
+# VALID_HARDWARE_BITS is a multi-line shift/or expression; evaluate it
+# directly (sanitized charset only) when the single-line parser misses it.
+if "VALID_HARDWARE_BITS" not in kpage:
+    m = re.search(r"VALID_HARDWARE_BITS: u64 =\s*(.*?);", kpage_src, re.S)
+    if m:
+        expr = m.group(1).replace("!", "~")
+        if re.fullmatch(r"[0-9a-fA-Fx_()|&<>~ \n]+", expr):
+            kpage["VALID_HARDWARE_BITS"] = eval(expr, {}, {}) & (2**64 - 1)
 
 def spec_fn_value(src, fname):
     mm = re.search(rf"spec fn {fname}\(\) -> u64 \{{ (0x[0-9a-fA-F_]+) \}}", src)
@@ -248,6 +256,46 @@ for name in ("IPC_CREAT", "IPC_EXCL", "IPC_NOWAIT"):
               vsys.get(name), ksys[name])
     else:
         failures.append(f"{name}: kernel const not found in ipc/sysv.rs")
+
+# ---- virtqueue: MAX_INFLIGHT/MAX_CHAIN spec literals -----------------------
+kvq = read("crates/kernel/src/drivers/virtio/mod.rs")
+vvq = read("crates/kernel/src/verus/virtqueue.rs")
+
+def spec_int(src, fname):
+    m = re.search(rf"spec fn {fname}\(\) -> int \{{\s*(\d+)", src)
+    return int(m.group(1)) if m else None
+
+def kernel_const(src, name):
+    m = re.search(rf"const {name}: \w+ = (\d+);", src)
+    return int(m.group(1)) if m else None
+
+check("MAX_INFLIGHT", "crates/kernel/src/verus/virtqueue.rs vs drivers/virtio/mod.rs",
+      spec_int(vvq, "max_inflight"), kernel_const(kvq, "MAX_INFLIGHT"))
+check("MAX_CHAIN", "crates/kernel/src/verus/virtqueue.rs vs drivers/virtio/mod.rs",
+      spec_int(vvq, "max_chain"), kernel_const(kvq, "MAX_CHAIN"))
+
+# ---- slab: BLOCK_SIZES class table ------------------------------------------
+kslab = read("crates/kernel/src/memory/slab.rs")
+vslab = read("crates/kernel/src/verus/slab.rs")
+km = re.search(r"BLOCK_SIZES: &\[usize\] = &\[(.*?)\];", kslab, re.S)
+want_sizes = [int(x) for x in re.findall(r"\d+", km.group(1))] if km else []
+vm = re.search(r"spec fn class_capacity\(cls: int\) -> int \{(.*?)\n\}", vslab, re.S)
+got_sizes = [int(x) for x in re.findall(r"^\s+(\d+)\s*$", vm.group(1), re.M)] if vm else []
+if got_sizes and got_sizes[-1] == 0:
+    got_sizes = got_sizes[:-1]  # class_capacity out-of-range guard (else -> 0)
+checked += 1
+if got_sizes != want_sizes:
+    failures.append(
+        f"slab BLOCK_SIZES: verus {got_sizes} != kernel {want_sizes} "
+        f"(crates/kernel/src/verus/slab.rs vs memory/slab.rs)")
+
+# ---- demand_fault: PAGE_SIZE (snap divisor / file_off multiplier) ------------
+kalloc = read("crates/shared/src/memory/allocator.rs")
+vdf = read("crates/kernel/src/verus/demand_fault.rs")
+km = re.search(r"snap_page\(cr2: int, vma_start: int\) -> int \{\s*\(cr2 - vma_start\) / (\d+)", vdf)
+check("demand_fault PAGE_SIZE (snap_page divisor)",
+      "crates/kernel/src/verus/demand_fault.rs vs shared/memory/allocator.rs",
+      int(km.group(1)) if km else None, kernel_const(kalloc, "PAGE_SIZE"))
 
 # ---- report ------------------------------------------------------------------
 print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")

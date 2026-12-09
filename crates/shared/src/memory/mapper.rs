@@ -11,15 +11,16 @@ pub struct Mapper<'a> {
     phys_offset: u64,
 }
 
-/// Mask out software-only page-table flags (MMIO, SHARED) that must not be
-/// written into hardware PTEs. Bits 52-62 are reserved by x86-64; writing
-/// them into a PTE causes a reserved-bit page fault (error code bit 3) on
-/// access. Bits 9-11 (COW, DEMAND_PAGING, FILE_CACHE) are available to
-/// software and may be written into hardware PTEs.
+/// Mask out the MMIO software flag, which must not be written into
+/// hardware PTEs. Bits 9-11 (COW, DEMAND_PAGING, FILE_CACHE) are
+/// available to software. Bits 52-61 are IGNORED by the CPU in 4-level
+/// paging (only bit 62 is reserved), so the SHARED and COUNTED_SHARED
+/// markers in that range are safe to leave in hardware PTEs — and
+/// SHARED *must* survive: `free_leaf` keys segment-frame lifetime on
+/// it, so stripping it made SysV shmat detach free the segment's
+/// frames back to the allocator (cross-process shm corruption).
 fn hardware_flags(flags: PageTableFlags) -> PageTableFlags {
-    PageTableFlags::from_bits(
-        flags.bits() & !(PageTableFlags::MMIO.bits() | PageTableFlags::SHARED.bits()),
-    )
+    PageTableFlags::from_bits(flags.bits() & !PageTableFlags::MMIO.bits())
 }
 
 impl<'a> Mapper<'a> {

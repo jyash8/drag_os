@@ -1,0 +1,22 @@
+[package]
+name = "linuxkpi"
+version = "0.1.0"
+edition = "2021"
+description = "DragOS LinuxKPI foundation (M0): clean-room shims for upstream Linux drivers"
+
+# TODO(linuxkpi): integration — add "crates/linuxkpi" to the workspace
+# members list in the root Cargo.toml, then gate the kernel's dependency
+# on this crate behind a feature. The root Cargo.toml is owned by the
+# parent session during parallel work, so this crate is deliberately not
+# a workspace member yet and must build standalone until then.
+
+[dependencies]
+# Intentionally dependency-free: this foundation crate must not pull in
+# anything that would grow the kernel image (AGENTS.md dependency-size
+# rule for mywima-adjacent work applies to the kernel generally).
+
+[build-dependencies]
+# Host-only: used by build.rs to compile oracle/*.c into a static archive
+# (see README.md "Build step (item 2)"). Never linked into the kernel
+# image; only the compiled C archive is.
+cc = "1"

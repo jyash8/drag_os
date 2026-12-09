@@ -1,5 +1,5 @@
 use super::*;
-use super::super::epoll::{EPOLLOUT, EPOLLIN};
+use super::super::epoll::{EPOLLOUT, EPOLLIN, EPOLLHUP, EPOLLERR};
 
 pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> u64 {
     if nfds == 0 {
@@ -22,6 +22,8 @@ pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> u64 {
 fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
     const POLLIN: i16 = 0x001;
     const POLLOUT: i16 = 0x004;
+    const POLLERR: i16 = 0x008;
+    const POLLHUP: i16 = 0x010;
     const POLLNVAL: i16 = 0x040;
 
     let thread = match crate::tasks::current_thread() {
@@ -55,19 +57,19 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
             }
             let efd = efd as usize;
 
-            let pid = thread.process.lock().pid;
+            let pid = crate::tasks::thread_process(&thread).lock().pid;
             if let Some(poll_rev) = epoll::check_poll_fd(pid, entry.fd, entry.events) {
                 revents = poll_rev;
                 watch_pipe = true;
             } else {
                 let vnode_opt = {
-                    let p = thread.process.lock();
+                    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
                     p.fd_table.get(efd).cloned().flatten()
                 };
                  match vnode_opt {
                     None => {
                         let fd0_slot_empty =
-                            efd == 0 && thread.process.lock().fd_table.first().cloned().flatten().is_none();
+                            efd == 0 && crate::tasks::thread_process(&thread).lock().fd_table.first().cloned().flatten().is_none();
                         if fd0_slot_empty {
                             if entry.events & POLLIN != 0 {
                                 watch_stdin = true;
@@ -118,6 +120,14 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     } else {
                                         watch_pipe = true;
                                     }
+                                }
+                                // HUP/ERR are always reported (not gated on
+                                // entry.events), as in Linux poll.
+                                if rev & EPOLLHUP != 0 {
+                                    revents |= POLLHUP;
+                                }
+                                if rev & EPOLLERR != 0 {
+                                    revents |= POLLERR;
                                 }
                             }
                             VNode::InetSocket(inet) => {
@@ -268,6 +278,23 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     revents |= POLLOUT;
                                 }
                             }
+                            VNode::SndPcmDevice { sub } => {
+                                // ALSA PCM readiness from the substream state
+                                // machine; POLLERR passes through unrequested.
+                                let ready = sub.poll();
+                                revents |= ((ready & (entry.events as u32)) | (ready & 0x8)) as i16;
+                            }
+                            VNode::SyncFile { fence } => {
+                                // sync_file: ready iff the fence signaled.
+                                if fence.is_signaled() {
+                                    if entry.events & POLLIN != 0 {
+                                        revents |= POLLIN | 0x0040; // | POLLRDNORM
+                                    }
+                                    if entry.events & POLLOUT != 0 {
+                                        revents |= POLLOUT;
+                                    }
+                                }
+                            }
                             _ => {
                                 if entry.events & POLLIN != 0 {
                                     revents |= POLLIN;
@@ -287,6 +314,20 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         }
 
         if ready > 0 {
+            // TEMP-DIAG (ffspin): lightweight ready trace (no fd-table
+            // locks beyond poll_core's own); REMOVE after diagnosis.
+            if crate::tasks::thread_process(&thread).lock().pid == 8 {
+                use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Relaxed);
+                if n < 60 {
+                    for (i, e) in fds.iter().enumerate() {
+                        if e.revents != 0 || i == 0 {
+                            crate::dprintln!("[ffpoll2] n={} tid={} i={} fd={} ev={:#x} rev={:#x} timeout={}", n, thread.lock().id, i, e.fd, e.events, e.revents, timeout);
+                        }
+                    }
+                }
+            }
             return ready as u64;
         }
         if timeout == 0 {
@@ -307,10 +348,10 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         // loop back and re-check fds instead of failing. For bounded polls,
         // return EINTR so userspace can retry.
         {
-            let p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
             // select()/poll() return EINTR for ANY pending signal regardless
             // of the signal mask (the mask only affects handler delivery).
-            let ready_sigs = thread.pending | p.pending;
+            let ready_sigs = thread.lock().pending | p.pending;
             if ready_sigs != 0 {
                 return (-4i64) as u64; // EINTR
             }
@@ -332,7 +373,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                 // Record baseline before parking (lost-wakeup closure in
                 // the IoWait park branch compares IO_WAKE_SEQ).
                 if let Some(mut t) = crate::tasks::current_thread() {
-                    t.pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+                    t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
                     crate::tasks::set_current_thread(Some(t));
                 }
                 block_current_thread(PendingBlock::IoWait { ring_id: rid });

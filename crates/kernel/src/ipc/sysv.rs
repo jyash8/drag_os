@@ -45,7 +45,7 @@ pub type key_t = i32;
 
 fn with_current_process<T>(f: impl FnOnce(&mut crate::tasks::Process) -> T) -> T {
     let t = crate::tasks::current_thread().expect("syscall with no current thread");
-    let result = f(&mut t.process.lock());
+    let result = f(&mut crate::tasks::thread_process(&t).lock());
     set_current_thread(Some(t));
     result
 }
@@ -135,6 +135,15 @@ pub fn shm_dec_nattch(shmid: i32) {
     }
 }
 
+/// Fork inherits SysV attachments: each inherited mapping counts as an
+/// attach (Linux bumps nattch on fork), balanced by the child's exit
+/// drain over its cloned `shm_attachments` list.
+pub fn shm_inc_nattch(shmid: i32) {
+    if let Some(seg) = shm_lookup(shmid) {
+        seg.nattch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub fn sys_shmget(key: key_t, size: usize, shmflg: i32) -> u64 {
     let pages = if size == 0 { 1 } else { align_up(size as u64, PAGE_SIZE) as usize / PAGE_SIZE as usize };
 
@@ -165,7 +174,7 @@ pub fn sys_shmget(key: key_t, size: usize, shmflg: i32) -> u64 {
     let id = tbl.next_id.fetch_add(1, Ordering::SeqCst);
     let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
     let (uid, gid) = current_thread().map(|t| {
-        let p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         (p.euid, p.egid)
     }).unwrap_or((0, 0));
     let seg = Arc::new(ShmSegment {
@@ -202,11 +211,16 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
     let aligned_len = align_up((seg.pages as u64) * PAGE_SIZE, PAGE_SIZE);
     let pt_flags = PageTableFlags::USER | PageTableFlags::WRITABLE | PageTableFlags::SHARED;
 
+    // mm-write before any VMA-list mutation (remove_range/insert below),
+    // held through the PTE install — same ordering as mmap_file.
+    let mm_arc = current_thread().map(|t| t.lock().mm_lock.clone());
+    let _mm_guard = mm_arc.as_ref().map(|l| l.write());
     let (vaddr, cr3) = match with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
         let base = if shmaddr != 0 && (shmflg & SHM_RDONLY) == 0 {
             let start = align_down(shmaddr, PAGE_SIZE);
             let end = start + aligned_len;
-            let _ = p.vmas.remove_range(start, end);
+            let _ = vg.remove_range(start, end);
             start
         } else {
             let base = p.mmap_base.0;
@@ -221,7 +235,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
             flags: 0,
             kind: VmaKind::Shm { shmid },
         };
-        if p.vmas.insert(vma).is_err() {
+        if vg.insert(vma).is_err() {
             return Err(());
         }
         p.shm_attachments.push(shmid);
@@ -251,13 +265,19 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
 
 /// shmdt(2): detach a shared-memory segment.
 pub fn sys_shmdt(shmaddr: u64) -> u64 {
+    // mm-write BEFORE the VMA removal below (was process.lock() only,
+    // with mm-write taken later for teardown — the deferred-unmap
+    // window again). Held through the teardown at the end.
+    let mm_arc = current_thread().map(|t| t.lock().mm_lock.clone());
+    let _mm_guard = mm_arc.as_ref().map(|l| l.write());
     let shmid = with_current_process(|p| {
-        let idx = p.vmas.vmas.iter().position(|v| {
+        let mut vg = p.mm.vmas.lock();
+        let idx = vg.vmas.iter().position(|v| {
             matches!(v.kind, VmaKind::Shm { .. }) && v.start == shmaddr
         });
         match idx {
             Some(i) => {
-                let vma = p.vmas.vmas.remove(i);
+                let vma = vg.vmas.remove(i);
                 let shmid = match vma.kind {
                     VmaKind::Shm { shmid } => shmid,
                     _ => unreachable!(),
@@ -276,9 +296,8 @@ pub fn sys_shmdt(shmaddr: u64) -> u64 {
     let seg_len = shm_lookup(shmid).map(|s| s.pages as u64 * PAGE_SIZE).unwrap_or(0);
 
     {
-        // mm-write before FRAME_ALLOCATOR (unmap_user_range contract).
-        let mm_arc = current_thread().map(|t| t.mm_lock.clone());
-        let _mm_guard = mm_arc.as_ref().map(|l| l.write());
+        // mm-write already held (acquired above, before the VMA removal);
+        // unmap_user_range's contract is mm-write before FRAME_ALLOCATOR.
         let mut alloc = FRAME_ALLOCATOR.lock();
         unmap_user_range(shmaddr, shmaddr + seg_len, &mut *alloc, shared::boot::boot_info::HHDM_BASE.0);
     }
@@ -399,7 +418,7 @@ pub fn sys_msgget(key: key_t, msgflg: i32) -> u64 {
     let id = tbl.next_id.fetch_add(1, Ordering::SeqCst);
     let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
     let (uid, gid) = current_thread().map(|t| {
-        let p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         (p.euid, p.egid)
     }).unwrap_or((0, 0));
     let q = Arc::new(MsgQueue {
@@ -511,10 +530,10 @@ pub fn sys_msgsnd(msqid: i32, msgp: u64, msgsz: usize, msgflg: i32) -> u64 {
         {
             let mut cpu = smp::CPUS[cpu_id as usize].lock();
             if let Some(cur) = cpu.as_mut().unwrap().current.as_mut() {
-                cur.pending_block = Some(PendingBlock::PipeWait);
+                cur.lock().pending_block = Some(PendingBlock::PipeWait);
             }
         }
-        q.senders.lock().push((msgsz as u64, msgp as usize, msgsz, nonblock, t.id));
+        q.senders.lock().push((msgsz as u64, msgp as usize, msgsz, nonblock, t.lock().id));
         block_current_thread(PendingBlock::PipeWait);
         return EINTR as u64;
     }
@@ -606,10 +625,10 @@ pub fn sys_msgrcv(msqid: i32, msgp: u64, msgsz: usize, msgtyp: i64, msgflg: i32)
         {
             let mut cpu = smp::CPUS[cpu_id as usize].lock();
             if let Some(cur) = cpu.as_mut().unwrap().current.as_mut() {
-                cur.pending_block = Some(PendingBlock::PipeWait);
+                cur.lock().pending_block = Some(PendingBlock::PipeWait);
             }
         }
-        q.receivers.lock().push((msgtyp, msgp as usize, msgsz, nonblock, t.id));
+        q.receivers.lock().push((msgtyp, msgp as usize, msgsz, nonblock, t.lock().id));
     }
     block_current_thread(PendingBlock::PipeWait);
     EINTR as u64
@@ -708,7 +727,7 @@ pub fn sys_semget(key: key_t, nsems: i32, semflg: i32) -> u64 {
     let id = tbl.next_id.fetch_add(1, Ordering::SeqCst);
     let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
     let (uid, gid) = current_thread().map(|t| {
-        let p = t.process.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         (p.euid, p.egid)
     }).unwrap_or((0, 0));
     let count = nsems.max(1) as usize;
@@ -849,10 +868,10 @@ pub fn sys_semop(semid: i32, sops_ptr: u64, nsops: usize) -> u64 {
             {
                 let mut cpu = smp::CPUS[cpu_id as usize].lock();
                 if let Some(cur) = cpu.as_mut().unwrap().current.as_mut() {
-                    cur.pending_block = Some(PendingBlock::PipeWait);
+                    cur.lock().pending_block = Some(PendingBlock::PipeWait);
                 }
             }
-            a.waiters.lock().push((idx, op.sem_op, false, t.id));
+            a.waiters.lock().push((idx, op.sem_op, false, t.lock().id));
             block_current_thread(PendingBlock::PipeWait);
             return EINTR as u64;
         }

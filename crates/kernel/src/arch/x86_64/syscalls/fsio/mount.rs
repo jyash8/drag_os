@@ -23,7 +23,7 @@ pub(crate) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data
     // host rootfs — e.g. mkdir("proc") inside the tmpfs found /proc).
     let tgt = {
         let cwd = crate::tasks::current_thread()
-            .map(|t| t.process.lock().cwd.clone())
+            .map(|t| crate::tasks::thread_process(&t).lock().cwd.clone())
             .unwrap_or_else(|| alloc::string::String::from("/"));
         crate::fs::canonicalize_path(&cwd, &tgt_raw)
     };
@@ -201,7 +201,7 @@ pub(crate) fn sys_umount2(target: u64, flags: u64) -> u64 {
     // old root after pivot_root(".", ".")).
     let tgt = {
         let cwd = crate::tasks::current_thread()
-            .map(|t| t.process.lock().cwd.clone())
+            .map(|t| crate::tasks::thread_process(&t).lock().cwd.clone())
             .unwrap_or_else(|| alloc::string::String::from("/"));
         crate::fs::canonicalize_path(&cwd, &tgt_raw)
     };
@@ -232,7 +232,7 @@ pub(crate) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
 
     // CAP_SYS_ADMIN required.
     {
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
         if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
             return EPERM;
         }
@@ -248,7 +248,7 @@ pub(crate) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
     }
 
     let cwd = {
-        let p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
         p.cwd.clone()
     };
 
@@ -264,7 +264,7 @@ pub(crate) fn sys_pivot_root(new_root: u64, put_old: u64) -> u64 {
     crate::fs::mount::pivot_mounts(&new_root_canonical, &put_old_canonical);
 
     {
-        let mut p = thread.process.lock();
+        let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
         // cwd under the new root rebases onto it ("/tmp/newroot/x" -> "/x");
         // cwd elsewhere (old root) stays — Linux moves such refs to the
         // put_old location, but callers chdir("/") right after pivot.
@@ -362,7 +362,7 @@ pub(crate) fn sys_mount_setattr(
                 Some(t) => t,
                 None => return ESRCH,
             };
-            let p = thread.process.lock();
+            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
             if dfd < 0 || dfd as usize >= p.fd_table.len() {
                 return EBADF;
             }
@@ -455,14 +455,14 @@ pub(crate) fn sys_mknodat(dirfd: i32, pathname: u64, mode: u32, _dev: u64) -> u6
 
     // Resolve against cwd; absolute paths use root.
     let path = if pathname.starts_with('/') {
-        let mut p = thread.process.lock().root.clone();
+        let mut p = crate::tasks::thread_process(&thread).lock().root.clone();
         if !p.ends_with('/') {
             p.push('/');
         }
         p.push_str(&pathname[1..]);
         p
     } else {
-        thread.process.lock().cwd.clone() + "/" + &pathname
+        crate::tasks::thread_process(&thread).lock().cwd.clone() + "/" + &pathname
     };
     drop(thread);
 

@@ -629,7 +629,7 @@ pub fn register_master_fd(id: u32, flags: u32, pty: Arc<SpinLock<PtyPair>>) -> u
         Some(t) => t,
         None => return crate::arch::x86_64::syscalls::EBADF,
     };
-    let mut p = thread.process.lock();
+    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
             *slot = Some(arc_vnode);
@@ -952,7 +952,7 @@ fn is_foreground(pty: &Arc<SpinLock<PtyPair>>) -> bool {
         return true;
     }
     let pgid = match crate::tasks::current_thread() {
-        Some(t) => t.process.lock().pgid as i32,
+        Some(t) => crate::tasks::thread_process(&t).lock().pgid as i32,
         None => return true,
     };
     fg == pgid

@@ -94,6 +94,12 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
     idt.entries[TLB_SHOOTDOWN_IPI_ID as usize]
         .set_handler(tlb_shootdown_handler as *const () as u64, cs);
 
+    // LinuxKPI device vectors (pool 0x50..=0x57): generic
+    // request_irq trampolines (linuxkpi/irq.rs; anchor in
+    // oracle/TRANSPORT.md). Installed at IDT build time - the
+    // global IDT is loaded once (AGENTS.md section 16.9).
+    crate::linuxkpi::irq::install_kpi_irq_hooks(&mut idt, cs);
+
     idt
 });
 
@@ -219,19 +225,21 @@ fn nmi_block_tag(pb: &Option<crate::tasks::PendingBlock>) -> &'static str {
         Some(crate::tasks::PendingBlock::Input { .. }) => "input",
         Some(crate::tasks::PendingBlock::Sleep { .. }) => "sleep",
         Some(crate::tasks::PendingBlock::Syncobj { .. }) => "syncobj",
+        Some(crate::tasks::PendingBlock::VirtgpuFence { .. }) => "vgfence",
         Some(crate::tasks::PendingBlock::JobControl) => "jobctl",
         Some(crate::tasks::PendingBlock::IoWait { .. }) => "iowait",
     }
 }
 
-fn nmi_thread(kind: &str, idx: usize, t: &crate::tasks::Thread) {
-    let pid = t.process.try_lock().map(|p| p.pid as i64).unwrap_or(-1);
-    let user_rip = if t.stack_ptr != 0 {
-        unsafe { (*(t.stack_ptr as *const crate::tasks::CpuContext)).rip }
+fn nmi_thread(kind: &str, idx: usize, t: &crate::tasks::ThreadHandle) {
+    let g = t.lock();
+    let pid = g.process.try_lock().map(|p| p.pid as i64).unwrap_or(-1);
+    let user_rip = if g.stack_ptr != 0 {
+        unsafe { (*(g.stack_ptr as *const crate::tasks::CpuContext)).rip }
     } else {
         0
     };
-    let extra = match &t.pending_block {
+    let extra = match &g.pending_block {
         Some(crate::tasks::PendingBlock::Futex { uaddr, expected, deadline, pid: fpid, .. }) => {
             alloc::format!(" uaddr={:#x} exp={} dl={} fpid={}", uaddr, expected, deadline, fpid)
         }
@@ -241,18 +249,18 @@ fn nmi_thread(kind: &str, idx: usize, t: &crate::tasks::Thread) {
         "[nmi] {}:{} tid={} pid={} nr={} rip={:#x} blk={}{}\n",
         kind,
         idx,
-        t.id,
+        g.id,
         pid,
-        t.last_syscall_nr,
+        g.last_syscall_nr,
         user_rip,
-        nmi_block_tag(&t.pending_block),
+        nmi_block_tag(&g.pending_block),
         extra
     ));
 }
 
 fn nmi_threads<'a>(
     tag: &str,
-    it: impl Iterator<Item = &'a crate::tasks::Thread>,
+    it: impl Iterator<Item = &'a crate::tasks::ThreadHandle>,
     total: usize,
 ) {
     let mut n = 0usize;
@@ -334,17 +342,38 @@ extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame
     let addr = crate::smp::TLB_SHOOTDOWN_ADDR.load(core::sync::atomic::Ordering::Relaxed);
     let flush_all =
         crate::smp::TLB_SHOOTDOWN_ALL.load(core::sync::atomic::Ordering::Relaxed);
-
-    if flush_all {
-        unsafe {
-            let cr3 = crate::arch::x86_64::cpu::read_cr3();
-            core::arch::asm!("mov cr3, {}", in(reg) cr3.0 as u64, options(nostack, preserves_flags));
+    // Ferrite-style lazy flush: only act if this CPU runs the target Mm
+    // (SD_PML4 == 0 is the legacy all-CPU flush). Either way we ack below.
+    let pml4 = crate::smp::TLB_SD_PML4.load(core::sync::atomic::Ordering::Relaxed);
+    let pcid = crate::smp::TLB_SD_PCID.load(core::sync::atomic::Ordering::Relaxed);
+    let tgen = crate::smp::TLB_SD_GEN.load(core::sync::atomic::Ordering::Relaxed);
+    let send = crate::smp::TLB_SD_END.load(core::sync::atomic::Ordering::Relaxed);
+    crate::smp::with_cpu_state(|st| {
+        if pml4 == 0 || st.active_mm_cr3 == pml4 {
+            let cur = crate::arch::x86_64::cpu::read_cr3().0;
+            let flush_reload = flush_all || send <= addr || (send - addr) > 32 * 4096;
+            if flush_reload {
+                // SAFETY: reloading the current (masked) CR3 phys flushes
+                // all non-global entries for the current PCID context.
+                unsafe {
+                    crate::arch::x86_64::cpu::write_cr3(shared::memory::address::PhysAddr(cur));
+                }
+            } else {
+                let mut a = addr;
+                while a < send {
+                    // SAFETY: invlpg on a user address is always valid.
+                    unsafe {
+                        core::arch::asm!("invlpg [{}]", in(reg) a, options(nostack, preserves_flags));
+                    }
+                    a += 4096;
+                }
+            }
+            if pcid != 0 {
+                st.pcid_gen[(pcid as usize) & 63] =
+                    ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
+            }
         }
-    } else {
-        unsafe {
-            core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
-        }
-    }
+    });
 
     crate::arch::x86_64::apic::lapic_eoi();
     crate::smp::TLB_SHOOTDOWN_ACKS.fetch_add(1, core::sync::atomic::Ordering::Release);
@@ -362,6 +391,8 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
+    // prof: zero-cost no-op unless --features prof.
+    let _prof_span = crate::prof::span(crate::prof::P::PageFault);
 
     let cr2: u64;
     unsafe {
@@ -376,13 +407,14 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     // interrupts), which previously misrouted file faults to the
     // anonymous zero-page path.
     let fault_proc = crate::tasks::fault_capture_proc();
+    let fault_mm = crate::tasks::fault_mm_arc();
     let mut file_failed = false;
 
     // Check for Not Present (bit 0 is 0)
     if (error_code & 1) == 0 {
         let is_write = (error_code & (1 << 1)) != 0;
         // Try file-backed demand paging first (mmap of a regular file).
-        match crate::memory::filemmap::dispatch_demand_fault(fault_proc.as_ref(), cr2, is_write) {
+        match crate::memory::filemmap::dispatch_demand_fault(fault_mm.as_ref(), cr2, is_write) {
             crate::memory::filemmap::DispatchRes::Handled => {
                 // No cross-core flush: a not-present -> present install
                 // cannot leave stale writable translations elsewhere
@@ -402,7 +434,7 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             crate::memory::filemmap::DispatchRes::NotFile => {}
         }
         if !file_failed {
-            if crate::memory::space::stack_demand_fault(fault_proc.as_ref(), cr2, HHDM_BASE.0) {
+            if crate::memory::space::stack_demand_fault(fault_mm.as_ref(), cr2, HHDM_BASE.0) {
                 if from_user {
                     unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
                 }
@@ -414,7 +446,7 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             // FRAME_ALLOCATOR across that wait makes the preempting thread's
             // own FRAME_ALLOCATOR.lock() a same-CPU reentry panic. The ext
             // path locks FRAME_ALLOCATOR itself, after the mm-read.
-            if crate::memory::space::demand_paging_fault_ext(fault_proc.as_ref(), cr2, is_write, HHDM_BASE.0) {
+            if crate::memory::space::demand_paging_fault_ext(fault_mm.as_ref(), cr2, is_write, HHDM_BASE.0) {
                 if from_user {
                     unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
                 }
@@ -426,7 +458,10 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     // Write fault (error bit 1) to a present page? Try COW first.
     if !file_failed && (error_code & (1 << 1)) != 0 {
         if cow_write_fault(cr2, HHDM_BASE.0) {
-            crate::smp::flush_tlb_page(cr2);
+            match &fault_proc {
+                Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
+                None => crate::smp::flush_tlb_page(cr2),
+            }
             if from_user {
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
             }
@@ -446,7 +481,10 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             let is_u = (flags_bits & 4) != 0;
             let is_write_fault = (error_code & (1 << 1)) != 0;
             if is_p && is_u && (!is_write_fault || is_w) {
-                crate::smp::flush_tlb_page(cr2);
+                match &fault_proc {
+                    Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
+                    None => crate::smp::flush_tlb_page(cr2),
+                }
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
                 return;
             }
@@ -459,10 +497,10 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             let proc = p.lock();
             // Try to get thread's sigmask via CPUS try_lock
             let sigmask = crate::smp::CPUS[crate::smp::current_cpu_id() as usize].try_lock()
-                .and_then(|slot| slot.as_ref()?.current.as_ref().map(|t| t.sigmask))
+                .and_then(|slot| slot.as_ref()?.current.as_ref().map(|t| t.lock().sigmask))
                 .unwrap_or(0);
             (
-                proc.vmas.vmas.clone(),
+                proc.mm.vmas.lock().vmas.clone(),
                 proc.cr3,
                 proc.pid,
                 proc.sigactions,
@@ -489,6 +527,21 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             "UNRESOLVABLE USER PAGE FAULT: pid={} cr2={:#x}, rip={:#x}, err={:b}, cr3={:#x}, sigmask={:#x}",
             pid, cr2, stack_frame.instruction_pointer, error_code, cur_cr3.0, sigmask
         );
+        // TEMP-DIAG: PTE + covering-VMA state for the SIGSEGV (the
+        // dprintln! dump below goes to debugcon only, lost on kill).
+        if cr2 >= 0x7000_0000_0000 {
+            let cpu_cr3 = crate::arch::x86_64::cpu::read_cr3();
+            match crate::memory::space::probe_leaf_pte(cpu_cr3, cr2) {
+                Some((fb, phys)) => crate::println!("[ffsegvdiag] pid={} cr2={:#x} pte_flags={:#x} frame={:#x}\n", pid, cr2, fb, phys),
+                None => crate::println!("[ffsegvdiag] pid={} cr2={:#x} no-leaf\n", pid, cr2),
+            }
+            if let Some(mm) = fault_mm.as_ref() {
+                let g = mm.vmas.lock();
+                for v in g.vmas.iter().filter(|v| v.start <= cr2 && cr2 < v.end) {
+                    crate::println!("[ffsegvdiag]  vma {:#x}-{:#x} prot={} flags={:#x}\n", v.start, v.end, v.prot, v.flags);
+                }
+            }
+        }
         for (i, a) in sigactions.iter().enumerate() {
             if a.sa_handler != 0 && a.sa_handler != 1 {
                 crate::dprintln!("  sigaction[{}] handler={:#x} restorer={:#x}", i + 1, a.sa_handler, a.sa_restorer);
@@ -629,6 +682,14 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
         // we already did swapgs at entry, so active=kernel gs, KERNEL=user gs.
         // switch_to_stack_and_iretq sees user CS on its own frame and swapgs's
         // again, restoring the correct state for return to user.
+        // COM1 copy (one line): debugcon tail is lost on QEMU kill.
+        crate::print!(
+            "[ffsegv] pid={} cr2={:#x} rip={:#x} err={:#x}\n",
+            crate::tasks::get_current_pid(),
+            cr2,
+            stack_frame.instruction_pointer,
+            error_code
+        );
         crate::tasks::exit_signal(11);
     }
 
@@ -640,18 +701,28 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     let diag_t = match crate::smp::CPUS[cpu as usize].try_lock() {
         Some(slot) => match slot.as_ref() {
             Some(c) => match c.current.as_ref() {
-                Some(t) => Some((t.id, t.process.lock().pid, t.stack_ptr)),
+                Some(t) => { let g = t.lock(); let proc = g.process.clone(); Some((g.id, proc.lock().pid, g.stack_ptr)) }
                 None => None,
             },
             None => None,
         },
         None => Some((u64::MAX, u64::MAX, u64::MAX)),
     };
+    // TEMP-DIAG: GS slots at fault time (handler entered from kernel CS=8
+    // does not swapgs, so active = the faulting base).
+    // SAFETY: MSR reads are side-effect-free.
+    let (fault_gsact, fault_gskgs) = unsafe {
+        (
+            crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_GS_BASE),
+            crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE),
+        )
+    };
+    let expect_state = crate::smp::with_cpu_state(|st| st as *mut _ as u64);
     crate::dprintln!(
-        "PF-DIAG cpu={} thr={:?} cr2={:#x} err={:b} rip={:#x} cs={:#x} rsp={:#x}",
+        "PF-DIAG cpu={} thr={:?} cr2={:#x} err={:b} rip={:#x} cs={:#x} rsp={:#x} gsact={:#x} gskgs={:#x} expect={:#x}",
         cpu, diag_t, cr2, error_code,
         stack_frame.instruction_pointer, stack_frame.code_segment,
-        stack_frame.stack_pointer
+        stack_frame.stack_pointer, fault_gsact, fault_gskgs, expect_state
     );
     // TEMP-DIAG call-chain dump (iret-to-garbage hunt): 16 words below the
     // pre-fault RSP hold the return-address chain naming the faulting caller.
@@ -677,8 +748,8 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
                     // IRQs build frames on the wrong stack (forged frames).
                     let rsp0 = c.tss.previlege_stack_table[0];
                     match c.current.as_ref() {
-                        Some(t) => crate::dprintln!("  OWN cpu{}: tid={} sp={:#x} rsp0={:#x} kstack={:#x}",
-                            k, t.id, t.stack_ptr, rsp0, t.kernel_stack_top),
+                        Some(t) => { let g = t.lock(); crate::dprintln!("  OWN cpu{}: tid={} sp={:#x} rsp0={:#x} kstack={:#x}",
+                            k, g.id, g.stack_ptr, rsp0, g.kernel_stack_top) }
                         None => crate::dprintln!("  OWN cpu{}: idle rsp0={:#x}", k, rsp0),
                     }
                 }
@@ -715,7 +786,7 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
         for (k, slot) in crate::smp::CPUS.iter().enumerate() {
             if let Some(s) = slot.try_lock() {
                 if let Some(c) = s.as_ref().and_then(|c| c.current.as_ref()) {
-                    note(c.id, 10 + k as u8);
+                    note(c.lock().id, 10 + k as u8);
                 }
             }
         }
@@ -724,25 +795,25 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             let mut s = alloc::string::String::new();
             
             for t in v.iter().take(10) {
-                let _ = core::fmt::write(&mut s, format_args!("{} ", t.id));
+                let _ = core::fmt::write(&mut s, format_args!("{} ", t.lock().id));
             }
             crate::dprintln!("  OWNQ SCHED: len={} [{}]", v.len(), s);
             for t in v.iter() {
-                note(t.id, 20);
+                note(t.lock().id, 20);
             }
         } else {
             crate::dprintln!("  OWNQ SCHED: <busy>");
         }
-        let mut dump = |name: &str, code: u8, q: &crate::arch::sync::spinlock::SpinLock<alloc::collections::VecDeque<crate::tasks::Thread>>| {
+        let mut dump = |name: &str, code: u8, q: &crate::arch::sync::spinlock::SpinLock<alloc::collections::VecDeque<crate::tasks::ThreadHandle>>| {
             if let Some(g) = q.try_lock() {
                 let mut s = alloc::string::String::new();
                 
                 for t in g.iter().take(10) {
-                    let _ = core::fmt::write(&mut s, format_args!("{} ", t.id));
+                    let _ = core::fmt::write(&mut s, format_args!("{} ", t.lock().id));
                 }
                 crate::dprintln!("  OWNQ {}: len={} [{}]", name, g.len(), s);
                 for t in g.iter() {
-                    note(t.id, code);
+                    note(t.lock().id, code);
                 }
             } else {
                 crate::dprintln!("  OWNQ {}: <busy>", name);
@@ -816,8 +887,8 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
         {
             let mut sched = crate::tasks::SCHEDULER.lock();
             let mut wait_queue = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
-            while let Some(mut t) = wait_queue.pop_front() {
-                t.pending_block = None;
+            while let Some(t) = wait_queue.pop_front() {
+                t.lock().pending_block = None;
                 sched.enqueue_with_boost(t, 4);
             }
             drop(wait_queue);
@@ -898,9 +969,9 @@ extern "x86-interrupt" fn com1_interrupt_handler(stack_frame: InterruptStackFram
     let mut sched = crate::tasks::SCHEDULER.lock();
     let mut wait_queue = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
     crate::dprint!("[com1] wq={}\n", wait_queue.len());
-    while let Some(mut t) = wait_queue.pop_front() {
-        crate::dprint!("[com1] waking {}\n", t.id);
-        t.pending_block = None;
+    while let Some(t) = wait_queue.pop_front() {
+        crate::dprint!("[com1] waking {}\n", t.lock().id);
+        t.lock().pending_block = None;
         sched.enqueue_with_boost(t, 4);
     }
     drop(wait_queue);
@@ -936,8 +1007,8 @@ extern "x86-interrupt" fn gpf_handler(
         let pid = match crate::smp::CPUS[cpu as usize].try_lock() {
             Some(slot) => match slot.as_ref().and_then(|c| c.current.as_ref()) {
                 Some(t) => {
-                    let p = t.process.lock();
-                    p.pid
+                    let proc = t.lock().process.clone();
+                    proc.lock().pid
                 }
                 None => 0,
             },
@@ -958,7 +1029,7 @@ extern "x86-interrupt" fn gpf_handler(
         Some(slot) => {
             let pid_opt = match slot.as_ref() {
                 Some(c) => match c.current.as_ref() {
-                    Some(t) => Some(t.process.lock().pid),
+                    Some(t) => { let proc = t.lock().process.clone(); Some(proc.lock().pid) }
                     None => None,
                 },
                 None => None,
@@ -986,7 +1057,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(
             .and_then(|slot| {
                 slot.as_ref()
                     .and_then(|c| c.current.as_ref())
-                    .map(|t| t.process.try_lock().map(|p| p.pid).unwrap_or(0))
+                    .map(|t| { let proc = t.lock().process.clone(); proc.try_lock().map(|p| p.pid).unwrap_or(0) })
             })
             .unwrap_or(0);
         crate::println!(
@@ -1004,12 +1075,11 @@ extern "x86-interrupt" fn invalid_opcode_handler(
 /// pending on the current thread's process so it is delivered when the thread
 /// next returns to user mode.
 pub fn signal_ctrl_c() {
-    let mut t = match crate::tasks::current_thread() {
+    let t = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return,
     };
-    t.pending |= 1u64 << (2 - 1); // SIGINT = signal 2
-    crate::tasks::set_current_thread(Some(t));
+    t.lock().pending |= 1u64 << (2 - 1); // SIGINT = signal 2
 
     // Wake the thread if it is blocked reading the keyboard, so the signal can
     // be delivered rather than waiting indefinitely on input.
@@ -1025,8 +1095,11 @@ pub fn signal_ctrl_c_from_isr() {
     let mut slot_guard = slot.lock();
     if let Some(cpu_local) = slot_guard.as_mut() {
         if let Some(current) = cpu_local.current.as_mut() {
-            current.pending |= 1u64 << (2 - 1);
-            crate::tasks::set_current_thread(Some(current.clone()));
+            current.lock().pending |= 1u64 << (2 - 1);
+            let h = current.clone();
+            drop(slot_guard);
+            crate::tasks::set_current_thread(Some(h));
+            let slot_guard = slot.lock();
             drop(slot_guard);
             // Wake the thread if it is blocked reading the keyboard
             crate::tasks::wake_keyboard_waiters();

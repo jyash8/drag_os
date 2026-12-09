@@ -21,6 +21,12 @@ struct CacheInner {
 
 pub struct BlockCache {
     inner: SpinLock<CacheInner>,
+    /// JBD2 journaling (ext4 only): when set, dirty blocks are never
+    /// flushed to their home location by eviction/sync — evicted dirty
+    /// blocks move to `limbo`, `sync()` becomes a no-op, and the journal
+    /// layer drives home writes explicitly (see fs/ext4/jbd2.rs).
+    defer_dirty: core::sync::atomic::AtomicBool,
+    limbo: SpinLock<BTreeMap<u32, Vec<u8>>>,
     block_size: u32,
     /// Sector reader for block I/O. Currently reads/writes go through the
     /// global block device (`crate::drivers::block`); this field is reserved
@@ -41,9 +47,55 @@ impl BlockCache {
                 order: VecDeque::new(),
                 last_block: None,
             }),
+            defer_dirty: core::sync::atomic::AtomicBool::new(false),
+            limbo: SpinLock::named("BlockCacheLimbo", BTreeMap::new()),
             block_size,
             reader,
         }
+    }
+
+    pub fn set_defer_dirty(&self, v: bool) {
+        self.defer_dirty.store(v, core::sync::atomic::Ordering::Release);
+    }
+
+    pub fn defer_dirty(&self) -> bool {
+        self.defer_dirty.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Collect every dirty block (cache + limbo) and mark them clean.
+    /// Used by the journal layer to snapshot a commit's payload.
+    pub fn drain_dirty(&self) -> BTreeMap<u32, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        {
+            let mut limbo = self.limbo.lock();
+            out.append(&mut *limbo);
+        }
+        {
+            let mut cache = self.inner.lock();
+            for (blk, entry) in cache.blocks.iter_mut() {
+                if entry.dirty {
+                    entry.dirty = false;
+                    out.insert(*blk, entry.data.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Write a full block straight through the reader, bypassing the
+    /// cache (journal + checkpoint home writes). No flush semantics
+    /// beyond the reader's synchronous write completion.
+    pub fn write_direct(&self, block: u32, buf: &[u8]) -> Result<(), ()> {
+        let sectors = (block as u64) * (self.block_size / 512) as u64;
+        self.reader.write_sectors(sectors, buf).map_err(|_| ())
+    }
+
+    /// Durability barrier for direct writes. The block layer completes
+    /// writes synchronously and has no FLUSH command yet, so ordering
+    /// of completed writes is the barrier (same assumption cache.sync
+    /// has always made).
+    pub fn flush_direct(&self) -> Result<(), ()> {
+        Ok(())
     }
 
     pub fn read_block(&self, block: u32, buf: &mut [u8]) -> Result<(), ()> {
@@ -70,7 +122,21 @@ impl BlockCache {
         let sectors_per_block = self.block_size / 512;
         let start_sector = (block as u64) * (sectors_per_block as u64);
 
-        self.reader.read_sectors(start_sector, &mut data).map_err(|_| ())?;
+        // Journal limbo first: a dirty block evicted while home writes
+        // are deferred lives there, not on disk yet.
+        let from_limbo = {
+            let mut limbo = self.limbo.lock();
+            match limbo.remove(&block) {
+                Some(d) => {
+                    data = d;
+                    true
+                }
+                None => false,
+            }
+        };
+        if !from_limbo {
+            self.reader.read_sectors(start_sector, &mut data).map_err(|_| ())?;
+        }
         buf.copy_from_slice(&data);
 
         // Check if readahead is appropriate
@@ -88,7 +154,7 @@ impl BlockCache {
         };
 
         let mut ra_blocks = Vec::new();
-        if is_sequential && ra_count > 0 {
+        if !from_limbo && is_sequential && ra_count > 0 {
             let ra_start = block + 1;
             let mut ra_data = Vec::new();
             ra_data.resize((ra_count * self.block_size) as usize, 0);
@@ -106,7 +172,7 @@ impl BlockCache {
         // Now acquire lock to insert into cache and handle eviction
         let to_evict = {
             let mut cache = self.inner.lock();
-            cache.blocks.insert(block, CachedBlock { data, dirty: false });
+            cache.blocks.insert(block, CachedBlock { data, dirty: from_limbo });
             cache.order.push_back(block);
             cache.last_block = Some(block);
 
@@ -150,8 +216,13 @@ impl BlockCache {
             let Some(oldest) = cache.order.pop_front() else { break };
             let Some(cached) = cache.blocks.remove(&oldest) else { continue };
             if cached.dirty {
-                let start_sector = (oldest as u64) * (sectors_per_block as u64);
-                to_flush.push((start_sector, cached.data));
+                if self.defer_dirty() {
+                    // Journal owns the home write: park it in limbo.
+                    self.limbo.lock().insert(oldest, cached.data);
+                } else {
+                    let start_sector = (oldest as u64) * (sectors_per_block as u64);
+                    to_flush.push((start_sector, cached.data));
+                }
             }
         }
         to_flush
@@ -164,7 +235,11 @@ impl BlockCache {
     }
 
     pub fn sync(&self) -> Result<(), ()> {
-        let to_flush = {
+        if self.defer_dirty() {
+            // The journal layer owns flush ordering (commit -> checkpoint).
+            return Ok(());
+        }
+        let mut to_flush = {
             let mut cache = self.inner.lock();
             let sectors_per_block = self.block_size / 512;
             let mut list = Vec::new();
@@ -177,6 +252,15 @@ impl BlockCache {
             }
             list
         };
+        // Any limbo residents (defer was on when they were evicted) flush
+        // now that defer is off.
+        {
+            let sectors_per_block = self.block_size / 512;
+            let taken = core::mem::take(&mut *self.limbo.lock());
+            for (blk, data) in taken {
+                to_flush.push(((blk as u64) * (sectors_per_block as u64), data));
+            }
+        }
 
         for (start_sector, data) in to_flush {
             self.reader.write_sectors(start_sector, &data).map_err(|_| ())?;
