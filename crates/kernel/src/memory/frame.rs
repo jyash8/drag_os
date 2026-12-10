@@ -286,9 +286,10 @@ impl BootInfoFrameAllocator {
         if next != NONE {
             self.set_word(next, 8, NONE);
         }
-        if let Some(m) = meta_of_mut((addr >> 12) as usize) {
-            m.state = META_ALLOC;
-        }
+        // Head meta intentionally left FREE here: alloc_pages' guard
+        // loop sets ALLOC per page (and would false-panic on a
+        // pop-time ALLOC set). All under the FRAME lock, so no
+        // coalesce probe can observe the transient FREE head.
         self.counts[order] -= 1;
         self.free_blocks -= 1;
         addr
