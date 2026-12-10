@@ -621,6 +621,23 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
         // Check if the current thread requested to be blocked
         let pending = current.lock().pending_block;
 
+        // Wake-while-running consumption (Ferrite WAKE_PENDING): a
+        // waker that found this thread RUNNING set the bit instead of
+        // enqueueing it. Consume it here: skip the park and fall into
+        // the preempt/resume logic below (frame is saved correctly).
+        let pending = if crate::sched_rq::on_cpu_of(&current) == crate::sched_rq::OC_WAKE_PENDING {
+            crate::sched_rq::clear_wake_pending(&current);
+            current.lock().pending_block = None;
+            None
+        } else {
+            pending
+        };
+        let mut parked_handle = if pending.is_some() {
+            Some(current.clone())
+        } else {
+            None
+        };
+
         if let Some(target) = pending {
             // Non-panicking diagnostic (try_lock only, safe under SCHEDULER):
             // if `current` is ALSO the running thread on another core, a
@@ -658,6 +675,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let resumed = wq.pop_back().unwrap();
                         drop(wq);
                         resumed.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&resumed);
                         cpu_slot.as_mut().unwrap().current = Some(resumed);
                         return current_stack_ptr;
                     }
@@ -673,6 +691,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     if has_zombie {
                         let mut cur = current;
                         cur.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&cur);
                         cpu_slot.as_mut().unwrap().current = Some(cur);
                         return current_stack_ptr;
                     }
@@ -696,6 +715,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     if seq != current.lock().pipe_seq_baseline {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&current);
                         cpu_slot.as_mut().unwrap().current = Some(current);
                         return current_stack_ptr;
                     }
@@ -709,6 +729,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     if seq != current.lock().pipe_seq_baseline {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&current);
                         cpu_slot.as_mut().unwrap().current = Some(current);
                         return current_stack_ptr;
                     }
@@ -724,6 +745,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     if seq != current.lock().pipe_seq_baseline {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&current);
                         cpu_slot.as_mut().unwrap().current = Some(current);
                         return current_stack_ptr;
                     }
@@ -741,6 +763,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             if crate::arch::x86_64::syscalls::net::sock_entry_ready(&entry) {
                                 let resumed = entry.q.lock().pop_back().unwrap();
                                 resumed.lock().pending_block = None;
+                                crate::sched_rq::clear_wake_pending(&resumed);
                                 cpu_slot.as_mut().unwrap().current = Some(resumed);
                                 return current_stack_ptr;
                             }
@@ -764,6 +787,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let resumed = wq.pop_back().unwrap();
                         drop(wq);
                         resumed.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&resumed);
                         cpu_slot.as_mut().unwrap().current = Some(resumed);
                         return current_stack_ptr;
                     }
@@ -779,6 +803,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let resumed = wq.pop_back().unwrap();
                         drop(wq);
                         resumed.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&resumed);
                         cpu_slot.as_mut().unwrap().current = Some(resumed);
                         return current_stack_ptr;
                     }
@@ -814,6 +839,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let resumed = wq.pop_back().unwrap();
                         drop(wq);
                         resumed.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&resumed);
                         cpu_slot.as_mut().unwrap().current = Some(resumed);
                         return current_stack_ptr;
                     }
@@ -830,6 +856,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let resumed = wq.pop_back().unwrap();
                         drop(wq);
                         resumed.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&resumed);
                         cpu_slot.as_mut().unwrap().current = Some(resumed);
                         return current_stack_ptr;
                     }
@@ -844,11 +871,39 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     if seq != current.lock().pipe_seq_baseline {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&current);
                         cpu_slot.as_mut().unwrap().current = Some(current);
                         return current_stack_ptr;
                     }
                     crate::tasks::IO_WAIT_QUEUE.lock().push_back(current);
                 }
+            }
+
+            // Parked: the match pushed `current` into its wait queue
+            // and no recheck resumed it. Transition to SLEEPING --
+            // unless a wake raced this park (WAKE_PENDING set during
+            // the match, or pending_block cleared by a mid-park
+            // waker): then unqueue self and resume in place rather
+            // than losing that wake (the Sleep arm has no recheck).
+            if parked_handle.is_some() {
+                let raced_wake = {
+                    let h = parked_handle.as_ref().unwrap();
+                    crate::sched_rq::on_cpu_of(h) == crate::sched_rq::OC_WAKE_PENDING
+                        || h.lock().pending_block.is_none()
+                };
+                if raced_wake {
+                    let h = parked_handle.take().unwrap();
+                    crate::tasks::remove_thread_from_wait_queue(&h, &target);
+                    crate::sched_rq::clear_wake_pending(&h);
+                    h.lock().pending_block = None;
+                    cpu_slot.as_mut().unwrap().current = Some(h);
+                    return current_stack_ptr;
+                }
+                crate::sched_rq::force_state(
+                    parked_handle.as_ref().unwrap(),
+                    crate::sched_rq::ST_SLEEPING,
+                    crate::sched_rq::OC_OFF,
+                );
             }
 
             if let Some(mut next) = queue.pop_front() {

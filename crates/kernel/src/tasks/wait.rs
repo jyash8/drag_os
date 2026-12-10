@@ -961,7 +961,13 @@ pub(crate) fn wake_jobcontrol_waiters() {
 /// the same tid repeated). Idempotent: retain over ptr_eq.
 pub(crate) fn remove_self_from_wait_queue(target: &PendingBlock) {
     let Some(cur) = current_thread() else { return };
-    let same = |t: &ThreadHandle| alloc::sync::Arc::ptr_eq(t, &cur);
+    remove_thread_from_wait_queue(&cur, target);
+}
+
+/// Retain-out `cur` from the wait queue for `target` (park-branch
+/// raced-wake path in smp.rs uses this for a specific handle).
+pub(crate) fn remove_thread_from_wait_queue(cur: &ThreadHandle, target: &PendingBlock) {
+    let same = |t: &ThreadHandle| alloc::sync::Arc::ptr_eq(t, cur);
     match target {
         PendingBlock::Futex { .. } | PendingBlock::Sleep { .. } => {
             FUTEX_WAIT_QUEUE.lock().retain(|t| !same(t));
@@ -982,7 +988,7 @@ pub(crate) fn remove_self_from_wait_queue(target: &PendingBlock) {
             CHILD_WAIT_QUEUE.lock().retain(|t| !same(t));
         }
         PendingBlock::SocketWait { id, .. } => {
-            crate::arch::x86_64::syscalls::net::socket_wq_remove(*id, &cur);
+            crate::arch::x86_64::syscalls::net::socket_wq_remove(*id, cur);
         }
         // Input: per-reader queues under INPUT_DEV own cleanup.
         _ => {}
