@@ -1192,8 +1192,16 @@ pub fn current_thread() -> Option<ThreadHandle> {
     if let Some(o) = out {
         return Some(o);
     }
+    // Slow path: try_lock only. The atomic is null exactly during the
+    // tick take->install window where this CPU's CPUS slot is held by
+    // the tick handler itself -- a blocking lock here reenters and
+    // panics (observed SAME-CPU REENTRY on CPUS[2]). None is the
+    // honest answer there; fault capture falls back to the stash.
     let cpu_slot = &CPUS[cpu_id as usize];
-    cpu_slot.lock().as_ref().unwrap().current.clone()
+    match cpu_slot.try_lock() {
+        Some(slot) => slot.as_ref().and_then(|c| c.current.clone()),
+        None => None,
+    }
 }
 
 /// Returns the current process for the CPU running this code.
@@ -1246,6 +1254,20 @@ pub static FAULT_MMAR: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 pub static FAULT_TID: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+
+/// Stash `t`'s process/mm-lock/tid for the fault path on this CPU. The
+/// Arcs stay alive in the dispatcher's owned thread across resume, so
+/// the raw pointers are valid. Covers the take->install window in the
+/// tick where the lock-free current atomic is null (installed thread
+/// not yet published) and a resume fault must still resolve its mm.
+pub fn fault_stash_set(t: &ThreadHandle) {
+    let me = crate::smp::current_cpu_id() as usize;
+    let g = t.lock();
+    FAULT_PROC[me].store(Arc::as_ptr(&g.process) as u64, Ordering::Relaxed);
+    FAULT_MM[me].store(Arc::as_ptr(&g.mm_lock) as u64, Ordering::Relaxed);
+    FAULT_MMAR[me].store(Arc::as_ptr(&g.mm) as u64, Ordering::Relaxed);
+    FAULT_TID[me].store(g.id, Ordering::Relaxed);
+}
 
 /// Stash an explicit process for the fault path (kernel workers whose
 /// current thread is the dummy kernel process, not the ring owner).
