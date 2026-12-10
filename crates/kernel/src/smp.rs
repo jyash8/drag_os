@@ -1022,7 +1022,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // Stash the process for fault-path demand paging: resume may
                 // fault on user memory while SCHEDULER/CPUS are held, where
                 // current_thread() would self-deadlock (see fault_process).
-                crate::tasks::fault_stash_set(&next);
                 // `None` = nothing left to dispatch (every remaining thread
                 // belongs to a stopped process). It must NOT become sp=0:
                 // the caller returns this straight to the naked handler, which
@@ -1050,7 +1049,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                 // Move (not clone) back: `next_opt` is replaced
                                 // by the next candidate below, or the loop
                                 // breaks to idle with it safely queued.
-                                crate::tasks::fault_stash_clear();
                                 queue.enqueue(next_opt.take().unwrap());
                                 match queue.pop_front() {
                                     Some(mut n) => {
@@ -1078,11 +1076,10 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                             });
                                         }
                                         next_opt = Some(n);
-                                        crate::tasks::fault_stash_set(next_opt.as_ref().unwrap());
+                                        
                                         continue;
                                     }
                                     None => {
-                                        crate::tasks::fault_stash_clear();
                                         break None; // will idle
                                     }
                                 }
@@ -1257,7 +1254,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     // `current_stack_ptr` above), so resume it directly.
                     //
                     // Must NOT call current_thread() here — cpu_slot is already held.
-                    crate::tasks::fault_stash_set(&next);
                     let r = {
                         let mut g = next.lock();
                         crate::tasks::resume_with_signals(&mut g)
@@ -1334,7 +1330,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
 
                 // Deliver pending signals before returning to user mode.
                 // Stash for fault-path demand paging (see fault_process).
-                crate::tasks::fault_stash_set(&next);
                 let resume_res = {
                     let mut g = next.lock();
                     crate::tasks::resume_with_signals(&mut g)
@@ -1346,7 +1341,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     // Stopped before it ever ran again. Put it back so it keeps
                     // its saved frame, and try the next candidate.
                     Err(STOPPED) => {
-                        crate::tasks::fault_stash_clear();
                         queue.enqueue(next);
                         continue;
                     }
@@ -1639,7 +1633,6 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
     // return None, turning the fault UNRESOLVABLE (Firefox clone3
     // child threads died exactly this way). The timer-tick dispatch
     // paths already leave the stash set after a successful resume.
-    crate::tasks::fault_stash_set(&t);
     let resume_res = {
         let mut g = t.lock();
         crate::tasks::resume_with_signals(&mut g)
@@ -1656,7 +1649,6 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
         // it, which surfaced as a double fault once the doomed thread's exit
         // path ran on a process the parent still considered stopped.
         Err(STOPPED) => {
-            crate::tasks::fault_stash_clear();
             {
                 let mut q = crate::tasks::SCHEDULER.lock();
                 q.enqueue(t);

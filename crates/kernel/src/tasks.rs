@@ -1237,18 +1237,6 @@ pub static FAULT_MMAR: [AtomicU64; crate::smp::MAX_CPUS] =
 pub static FAULT_TID: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
-/// Stash `t`'s process/mm-lock/tid for the fault path on this CPU. The
-/// Arcs stay alive in the dispatcher's owned thread across resume, so
-/// the raw pointers are valid.
-pub fn fault_stash_set(t: &ThreadHandle) {
-    let me = crate::smp::current_cpu_id() as usize;
-    let g = t.lock();
-    FAULT_PROC[me].store(Arc::as_ptr(&g.process) as u64, Ordering::Relaxed);
-    FAULT_MM[me].store(Arc::as_ptr(&g.mm_lock) as u64, Ordering::Relaxed);
-    FAULT_MMAR[me].store(Arc::as_ptr(&g.mm) as u64, Ordering::Relaxed);
-    FAULT_TID[me].store(g.id, Ordering::Relaxed);
-}
-
 /// Stash an explicit process for the fault path (kernel workers whose
 /// current thread is the dummy kernel process, not the ring owner).
 /// Same lifetime discipline: the caller must keep the Arc alive across
@@ -1277,23 +1265,19 @@ pub fn fault_stash_clear() {
 }
 
 /// Mm-lock Arc for fault-path acquisition, without touching
-/// `process.lock()`: stash first, else the installed current thread
-/// via CPUS try_lock. `None` only when CPUS[me] is held with no stash
-/// (caller skips the mm-lock, as fault_process() returning None does).
+/// `process.lock()` or `CPUS[me].lock()`: lock-free current_thread
+/// (stage-1 fast path) + immutable mm_lock field read via data_ptr
+/// (set once in Thread::new; no Thread-lock reentry in fault
+/// context). Stash fallback only when there is no current thread
+/// (io_uring owner override regions set it explicitly).
 pub fn fault_mm_lock() -> Option<Arc<MmLock>> {
-    let me = crate::smp::current_cpu_id() as usize;
-    // Installed current thread first (authoritative across exec, like
-    // fault_capture_proc); stash only when CPUS[me] is locked (fault
-    // inside resume_with_signals, where the dispatcher set the stash
-    // from this same thread). Stash-first went stale across exec.
-    match CPUS[me].try_lock() {
-        Some(slot) => {
-            if let Some(m) = slot.as_ref().and_then(|c| c.current.as_ref()).map(|t| t.lock().mm_lock.clone()) {
-                return Some(m);
-            }
-        }
-        None => {}
+    if let Some(t) = current_thread() {
+        // SAFETY: mm_lock field is set once at Thread::new and never
+        // mutated; clone via data_ptr avoids the Thread lock (held
+        // across resume_with_signals in fault context).
+        return Some(unsafe { (*t.data_ptr()).mm_lock.clone() });
     }
+    let me = crate::smp::current_cpu_id() as usize;
     let raw = FAULT_MM[me].load(Ordering::Relaxed);
     if raw != 0 {
         // SAFETY: reconstructed without disturbing the strong count
@@ -1310,22 +1294,18 @@ pub fn fault_mm_lock() -> Option<Arc<MmLock>> {
 }
 
 /// `Mm` Arc for fault-path VMA lookups, without touching
-/// `process.lock()`: installed current thread first (authoritative,
-/// mirrors `fault_capture_proc`), stash as fallback when CPUS[me] is
-/// locked (fault inside resume_with_signals). Stash-first was wrong
-/// across exec: exec swaps Process.mm and jumps to user without going
-/// through a resume return that would refresh/clear the stash, so a
-/// stale pre-exec Mm was consulted for the new image's faults.
+/// `process.lock()`: lock-free current + immutable mm mirror read
+/// via data_ptr. The mirror is refreshed by exec on the same
+/// thread (sys_execve tail) before user entry, so post-exec faults
+/// see the new image's table; stash fallback for owner-override
+/// (io_uring) regions and no-current contexts.
 pub fn fault_mm_arc() -> Option<alloc::sync::Arc<crate::memory::vma::Mm>> {
-    let me = crate::smp::current_cpu_id() as usize;
-    match CPUS[me].try_lock() {
-        Some(slot) => {
-            if let Some(m) = slot.as_ref().and_then(|c| c.current.as_ref()).map(|t| t.lock().mm.clone()) {
-                return Some(m);
-            }
-        }
-        None => {}
+    if let Some(t) = current_thread() {
+        // SAFETY: mm field read via data_ptr (see fault_mm_lock);
+        // exec updates the mirror on this same thread before entry.
+        return Some(unsafe { (*t.data_ptr()).mm.clone() });
     }
+    let me = crate::smp::current_cpu_id() as usize;
     let raw = FAULT_MMAR[me].load(Ordering::Relaxed);
     if raw != 0 {
         // SAFETY: reconstructed without disturbing the strong count
@@ -1342,39 +1322,33 @@ pub fn fault_mm_arc() -> Option<alloc::sync::Arc<crate::memory::vma::Mm>> {
 }
 
 /// Current tid for mm-lock owner checks, without `current_thread()`'s
-/// blocking CPUS lock: stash first, else CPUS try_lock. 0 = unknown
-/// (no reentrancy privileges, matching the old fallback).
+/// blocking CPUS lock: stash first (io_uring owner regions write 0,
+/// dispatch stashes are gone), else lock-free current's immutable id.
 pub fn fault_tid() -> u64 {
     let me = crate::smp::current_cpu_id() as usize;
     let stashed = FAULT_TID[me].load(Ordering::Relaxed);
     if stashed != 0 {
         return stashed;
     }
-    match CPUS[me].try_lock() {
-        Some(slot) => slot
-            .as_ref()
-            .and_then(|c| c.current.as_ref())
-            .map(|t| t.lock().id)
-            .unwrap_or(0),
-        None => 0,
-    }
+    // SAFETY: id is set once at Thread::new and immutable.
+    current_thread().map(|t| unsafe { (*t.data_ptr()).id }).unwrap_or(0)
 }
 
 /// Capture the faulting process ONCE for a whole fault handling
-/// (Ferrite `Mm::fault(&self)` shape): prefer the CPUS slot's current
-/// thread (authoritative for a user-mode fault — the slot current IS
-/// the faulting thread), falling back to the dispatch stash when the
-/// slot is locked (fault inside resume_with_signals). Callers must
-/// thread the returned Arc through every helper instead of re-calling
-/// fault_process(): the stash can be overwritten by another dispatch
-/// if this handler is preempted mid-way (mm-read waits enable IRQs),
-/// which made later lookups run against the wrong address space.
+/// (Ferrite `Mm::fault(&self)` shape): lock-free current_thread is
+/// authoritative even under CPUS-hold (resume windows publish the
+/// atomic before the slot swap), so no dispatch stash is needed;
+/// the io_uring owner stash remains as fallback when there is no
+/// current thread. Callers must thread the returned Arc through
+/// every helper instead of re-calling fault_process(): the capture
+/// can be invalidated by a dispatch if this handler is preempted
+/// mid-way (mm-read waits enable IRQs), which made later lookups
+/// run against the wrong address space.
 pub fn fault_capture_proc() -> Option<Arc<SpinLock<Process>>> {
-    let me = crate::smp::current_cpu_id() as usize;
-    if let Some(slot) = CPUS[me].try_lock() {
-        if let Some(t) = slot.as_ref().and_then(|s| s.current.as_ref()) {
-            return Some(t.lock().process.clone());
-        }
+    if let Some(t) = current_thread() {
+        // SAFETY: process field set once at Thread::new, never mutated
+        // (exec morphs in place on the same Process Arc).
+        return Some(unsafe { (*t.data_ptr()).process.clone() });
     }
     fault_process()
 }
@@ -2427,7 +2401,6 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // resume_with_signals returns the stack pointer to iretq into, or None
             // if the signal's default action is to terminate the thread.
             // Stash for fault-path demand paging (see fault_process).
-            fault_stash_set(&next_thread);
             let resume_res = {
                 let mut g = next_thread.lock();
                 crate::tasks::resume_with_signals(&mut g)
