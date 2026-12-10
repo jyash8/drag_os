@@ -499,7 +499,20 @@ impl<T> RawSpinLock<T> {
         {
             while self.is_locked.load(Ordering::Relaxed) {
                 spins += 1;
-                if spins > 100_000_000 {
+                // Preemptible holders (IF=1) can be scheduled out for
+                // arbitrarily long under load; a fixed spin budget
+                // panics on healthy contention (FRAME_TO_KEY under
+                // FF clone bursts). Yield a slice periodically so
+                // the holder reliably gets a CPU — the same idiom
+                // block_current_thread uses (sti; int 0x81). Never
+                // yields with IRQs masked (IRQ-context holders stay
+                // bounded-spin as before).
+                if spins % 1_000_000 == 0 && interrupts_enabled() {
+                    unsafe {
+                        core::arch::asm!("sti", "int 0x81");
+                    }
+                }
+                if spins > 2_000_000_000 {
                     let mut end = 0;
                     while end < self.name.len() && self.name[end] != 0 {
                         end += 1;
@@ -550,6 +563,10 @@ impl<T> RawSpinLock<T> {
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
             self.holder_line
                 .store(core::panic::Location::caller().line(), Ordering::Relaxed);
+            self.holder_file
+                .store(core::panic::Location::caller().file().as_ptr() as u64, Ordering::Relaxed);
+            self.holder_file_len
+                .store(core::panic::Location::caller().file().len() as u32, Ordering::Relaxed);
             Some(RawSpinLockGuard { lock: self })
         } else {
             None
