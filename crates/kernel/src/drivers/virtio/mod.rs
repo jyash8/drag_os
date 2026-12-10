@@ -67,9 +67,17 @@ impl DmaBuf {
     pub fn new(bytes: usize) -> Option<Self> {
         let pages = bytes.div_ceil(PAGE_SIZE as usize);
         let phys = FRAME_ALLOCATOR.lock().alloc_pages(pages, PAGE_SIZE).ok()?;
+        let virt = VirtAddr::new(HHDM_BASE.0 + phys.0);
+        // SAFETY: frames are freshly allocated DMA memory; zeroing
+        // matches the virgin-RAM assumption ring initialization
+        // relies on (avail/used indices start at 0). Buddy frames
+        // may carry stale freelist link words in their first bytes.
+        unsafe {
+            core::ptr::write_bytes(virt.0 as *mut u8, 0, pages * PAGE_SIZE as usize);
+        }
         Some(Self {
             phys,
-            virt: VirtAddr::new(HHDM_BASE.0 + phys.0),
+            virt,
             len: pages * PAGE_SIZE as usize,
         })
     }
@@ -84,9 +92,14 @@ impl DmaBuf {
             .alloc_pages(pages + extra, PAGE_SIZE)
             .ok()?;
         let phys = PhysAddr::new((raw.0 + align as u64 - 1) & !(align as u64 - 1));
+        let virt = VirtAddr::new(HHDM_BASE.0 + phys.0);
+        // SAFETY: see new() — DMA memory must start zeroed.
+        unsafe {
+            core::ptr::write_bytes(virt.0 as *mut u8, 0, pages * PAGE_SIZE as usize);
+        }
         Some(Self {
             phys,
-            virt: VirtAddr::new(HHDM_BASE.0 + phys.0),
+            virt,
             len: pages * PAGE_SIZE as usize,
         })
     }

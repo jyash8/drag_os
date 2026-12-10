@@ -76,21 +76,75 @@ pub fn init(boot_info: *const BootInfo) {
 
     // Frame allocator from the boot memory map.
     {
-        // Never hand out the initrd tarball frames (InitrdFile vnodes
-        // reference them for life) or the kernel image itself.
-        let mut exclude = [(0u64, 0u64); 2];
+        // Never hand out: the initrd tarball frames (InitrdFile vnodes
+        // reference them for life; clear_initrd later adopts them via
+        // the buddy adopt range), the kernel image, the BootInfo /
+        // memory-map pages, or ANY frame that is part of the live
+        // page tables. The loader's tables may sit in regions marked
+        // Usable; handing those frames out destroyed HHDM mappings
+        // (DMA buffers read back as zeros, tar lookup wedged).
+        static mut TABLE_EXCLUDE: [(u64, u64); 4096] = [(0, 0); 4096];
+        let exclude: &mut [(u64, u64)] = unsafe { &mut *core::ptr::addr_of_mut!(TABLE_EXCLUDE) };
         let mut n = 0usize;
+        let mut push_excl = |r: (u64, u64), exclude: &mut [(u64, u64)], n: &mut usize| {
+            if *n < exclude.len() {
+                let a = r.0 & !0xFFFu64;
+                let b = (r.1 + 0xFFF) & !0xFFFu64;
+                if b > a {
+                    exclude[*n] = (a, b);
+                    *n += 1;
+                }
+            }
+        };
+        let mut adopt = None;
         if let Some(ir) = &boot_info.initrd {
-            exclude[n] = (ir.base.0, ir.base.0 + ir.size as u64);
-            n += 1;
+            push_excl((ir.base.0, ir.base.0 + ir.size as u64), exclude, &mut n);
+            adopt = Some((ir.base.0, ir.base.0 + ir.size as u64));
         }
         const KTEXT_BASE: u64 = 0xffffffff80000000;
-        exclude[n] = (
-            boot_info.kernel_start.0.wrapping_sub(KTEXT_BASE),
-            boot_info.kernel_end.0.wrapping_sub(KTEXT_BASE),
+        push_excl(
+            (
+                boot_info.kernel_start.0.wrapping_sub(KTEXT_BASE),
+                boot_info.kernel_end.0.wrapping_sub(KTEXT_BASE),
+            ),
+            exclude,
+            &mut n,
         );
-        n += 1;
-        unsafe { FRAME_ALLOCATOR.lock().init(boot_info.memory_map, &exclude[..n]); }
+        // BootInfo struct + memory-map array pages (loader HHDM virt
+        // translated back through the loader's own HHDM base).
+        let lhhdm = boot_info.hhdm_info.base.0;
+        let bi_phys = (boot_info as *const _ as u64).wrapping_sub(lhhdm);
+        push_excl((bi_phys, bi_phys + core::mem::size_of::<shared::boot::boot_info::BootInfo>() as u64), exclude, &mut n);
+        let map_phys = boot_info.memory_map.as_ptr() as u64 - lhhdm;
+        push_excl(
+            (map_phys, map_phys + (boot_info.memory_map.len() * core::mem::size_of::<shared::boot::MemoryRegion>()) as u64),
+            exclude,
+            &mut n,
+        );
+        // Walk the live CR3 tables: every table frame is excluded.
+        {
+            let hhdm = shared::boot::boot_info::HHDM_BASE.0;
+            let pml4 = unsafe { &*(crate::arch::x86_64::cpu::read_cr3().0.wrapping_add(hhdm) as *const shared::memory::page::PageTable) };
+            for i in 0..512 {
+                let e = pml4.entry(i);
+                if !e.is_present() { continue; }
+                push_excl((e.address().0, e.address().0 + 4096), exclude, &mut n);
+                let pdpt = unsafe { &*(e.address().0.wrapping_add(hhdm) as *const shared::memory::page::PageTable) };
+                for jj in 0..512 {
+                    let e2 = pdpt.entry(jj);
+                    if !e2.is_present() || e2.flags().contains(shared::memory::flags::PageTableFlags::HUGE_PAGE) { continue; }
+                    push_excl((e2.address().0, e2.address().0 + 4096), exclude, &mut n);
+                    let pd = unsafe { &*(e2.address().0.wrapping_add(hhdm) as *const shared::memory::page::PageTable) };
+                    for kk in 0..512 {
+                        let e3 = pd.entry(kk);
+                        if !e3.is_present() || e3.flags().contains(shared::memory::flags::PageTableFlags::HUGE_PAGE) { continue; }
+                        push_excl((e3.address().0, e3.address().0 + 4096), exclude, &mut n);
+                    }
+                }
+            }
+        }
+        crate::dprintln!("[buddy] exclusions={} adopt={:?}", n, adopt);
+        unsafe { FRAME_ALLOCATOR.lock().init(boot_info.memory_map, &exclude[..n], adopt); }
     }
     // Print memory map for diagnostics.
     {

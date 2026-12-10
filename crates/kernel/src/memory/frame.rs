@@ -73,6 +73,13 @@ pub struct BootInfoFrameAllocator {
     alloc_count: u64,
     /// Total pages deallocated via dealloc_pages.
     dealloc_count: u64,
+    /// Initrd range eligible for adoption on first free: the initrd
+    /// frames are excluded from decomposition (never allocated, refs
+    /// stay 0) and clear_initrd() returns them to the pool after a
+    /// successful ext4 mount. A dealloc into this range adopts the
+    /// page (marks it allocated-then-free) instead of tripping the
+    /// double-free guard; any other refs==0 free still panics.
+    adopt: Option<(u64, u64)>,
 }
 
 impl BootInfoFrameAllocator {
@@ -84,6 +91,7 @@ impl BootInfoFrameAllocator {
             free_blocks: 0,
             alloc_count: 0,
             dealloc_count: 0,
+            adopt: None,
         }
     }
 
@@ -93,8 +101,9 @@ impl BootInfoFrameAllocator {
     /// image. The old bump allocator only reached such frames after
     /// ~2 GiB of allocation, hiding the bug; buddy decomposition
     /// makes every usable frame available immediately.
-    pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion], exclude: &[(u64, u64)]) {
+    pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion], exclude: &[(u64, u64)], adopt: Option<(u64, u64)>) {
         self.memory_map = memory_map;
+        self.adopt = adopt;
         // Decompose each usable region into aligned buddy blocks.
         for region in memory_map.iter() {
             if region.kind != MemoryRegionKind::Usable {
@@ -183,6 +192,12 @@ impl BootInfoFrameAllocator {
     // the intrusive links at its first 24 bytes is sound. Block
     // contents are otherwise dead (free frames hold no live data —
     // teardown clears PTEs and flushes TLBs before dealloc).
+    /// Free-block marker word (offset 16) with the block order
+    /// encoded in the low bits: FREE_MAGIC + order. Coalesce must
+    /// only merge with a buddy free AT THE SAME ORDER (Ferrite
+    /// PageMeta.order check); a bare magic match merged across
+    /// order boundaries and corrupted both freelists (unlinking a
+    /// block from the wrong order's list via its prev/next words).
     const FREE_MAGIC: u64 = 0xB0DD_1E55_FEE1_F00D;
 
     fn set_word(&self, addr: u64, off: u64, v: u64) {
@@ -199,7 +214,7 @@ impl BootInfoFrameAllocator {
         let head = self.heads[order];
         self.set_word(addr, 0, head);
         self.set_word(addr, 8, NONE);
-        self.set_word(addr, 16, Self::FREE_MAGIC);
+        self.set_word(addr, 16, Self::FREE_MAGIC + order as u64);
         if head != NONE {
             self.set_word(head, 8, addr);
         }
@@ -226,7 +241,7 @@ impl BootInfoFrameAllocator {
     /// Unlink `target` from order's list in O(1) via its prev/next
     /// words. Returns true iff the block was free (magic present).
     fn remove_block(&mut self, target: u64, order: usize) -> bool {
-        if self.get_word(target, 16) != Self::FREE_MAGIC {
+        if self.get_word(target, 16) != Self::FREE_MAGIC + order as u64 {
             return false;
         }
         let prev = self.get_word(target, 8);
@@ -307,7 +322,15 @@ impl FrameAllocator for BootInfoFrameAllocator {
         for i in 0..pages as u64 {
             let idx = (addr.as_u64() >> 12) + i;
             if ref_get(idx) == 0 {
-                panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i);
+                // Adopt-on-first-free for the initrd reclaim path
+                // (clear_initrd): excluded frames were never marked
+                // allocated; adopting marks them so the normal
+                // coalesce/push below takes ownership exactly once.
+                let phys = addr.as_u64() + i * PAGE_SIZE as u64;
+                match self.adopt {
+                    Some((a, b)) if phys >= a && phys < b => {}
+                    _ => panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i),
+                }
             }
             ref_set(idx, 0);
         }
