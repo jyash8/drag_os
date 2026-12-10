@@ -210,6 +210,7 @@ pub(crate) fn apply_pending_signals_sync() {
                 }
             }
             drop(p);
+            drop(g);
             (
                 if fatal0 != 0 {
                     init_delivery_verdict(&t.lock(), fatal0).map(|v| (fatal0, v))
