@@ -79,7 +79,7 @@ pub fn alloc_kernel_stack() -> u64 {
 /// Allocates a small dedicated stack used by `syscall_entry` so that a thread's
 /// syscall frame is not clobbered by another thread's syscalls (the previous
 /// single global `SYSCALL_STACK` corrupted frames across fork/exec).
-pub const SYSCALL_STACK_BYTES: usize = 16384;
+pub const SYSCALL_STACK_BYTES: usize = 49152;
 
 pub fn alloc_syscall_stack() -> u64 {
     // ponytail: 16KB to match the original global; 4KB overflows deep syscall paths.
