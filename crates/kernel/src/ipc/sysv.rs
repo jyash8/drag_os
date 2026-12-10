@@ -298,8 +298,7 @@ pub fn sys_shmdt(shmaddr: u64) -> u64 {
     {
         // mm-write already held (acquired above, before the VMA removal);
         // unmap_user_range's contract is mm-write before FRAME_ALLOCATOR.
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        unmap_user_range(shmaddr, shmaddr + seg_len, &mut *alloc, shared::boot::boot_info::HHDM_BASE.0);
+        unmap_user_range(shmaddr, shmaddr + seg_len, shared::boot::boot_info::HHDM_BASE.0);
     }
 
     if let Some(seg) = shm_lookup(shmid) {

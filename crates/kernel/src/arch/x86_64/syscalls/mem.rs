@@ -113,8 +113,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     if need_unmap {
         // mm-write already held (acquired above, before the VMA-list
         // mutation); unmap_user_range's contract is mm-write first.
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        unmap_user_range(vaddr, vaddr + aligned_len, &mut *alloc, HHDM_BASE.0);
+        unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
     }
 
     let mut alloc = FRAME_ALLOCATOR.lock();
@@ -330,7 +329,9 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
             alloc = FRAME_ALLOCATOR.lock();
             continue;
         }
-        unmap_user_range(v.start, v.end, &mut *alloc, HHDM_BASE.0);
+        drop(alloc);
+        unmap_user_range(v.start, v.end, HHDM_BASE.0);
+        alloc = FRAME_ALLOCATOR.lock();
     }
     0
 }
@@ -557,9 +558,8 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
     });
     if !shrink_ranges.is_empty() {
         // mm-write already held (acquired above, before the closure).
-        let mut alloc = FRAME_ALLOCATOR.lock();
         for (s, e) in &shrink_ranges {
-            unmap_user_range(*s, *e, &mut *alloc, HHDM_BASE.0);
+            unmap_user_range(*s, *e, HHDM_BASE.0);
         }
     }
     ret
@@ -612,8 +612,8 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
             let mm_arc = with_current_process(|p| p.mm_lock.clone());
             let _mm_guard = mm_arc.write();
             for (s, e, prot) in pieces {
+                crate::memory::space::unmap_user_range(s, e, HHDM_BASE.0);
                 let mut alloc = FRAME_ALLOCATOR.lock();
-                crate::memory::space::unmap_user_range(s, e, &mut *alloc, HHDM_BASE.0);
                 crate::memory::space::map_demand_range(cr3, s, e, prot_to_flags(prot), &mut *alloc);
                 drop(alloc);
             }

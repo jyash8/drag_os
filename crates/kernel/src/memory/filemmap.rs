@@ -191,8 +191,7 @@ pub fn mmap_file(
     if need_unmap {
         // mm-write already held (acquired above, before the VMA-list
         // mutation); unmap_user_range's contract is mm-write first.
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        unmap_user_range(vaddr, vaddr + aligned_len, &mut *alloc, HHDM_BASE.0);
+        unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
     }
 
     if res == vaddr {

@@ -358,7 +358,7 @@ pub fn get_or_init_zero_frame(allocator: &mut impl FrameAllocator) -> Option<Phy
     Some(frame)
 }
 
-fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator) {
+fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
     if !entry.is_present() || entry.flags().contains(PageTableFlags::MMIO) {
         return;
     }
@@ -386,7 +386,7 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator) {
             c
         };
         if c == 0 && !is_zero_page {
-            allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
+            to_free.push(PhysAddr((frame as u64) << 12));
         }
         return;
     }
@@ -434,7 +434,7 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator) {
             c
         };
         if c == 0 && !is_zero_page {
-            allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
+            to_free.push(PhysAddr((frame as u64) << 12));
         }
     } else if !is_zero_page {
         // Non-COW leaf: deallocate. Guarded for the same reason, and here it
@@ -454,7 +454,7 @@ fn free_leaf(entry: PageTableEntry, allocator: &mut impl FrameAllocator) {
         if !in_table {
             return;
         }
-        allocator.dealloc_pages(PhysAddr((frame as u64) << 12), 1);
+        to_free.push(PhysAddr((frame as u64) << 12));
     }
 }
 
@@ -476,7 +476,10 @@ pub fn destroy_address_space_with_vmas(
     // destroy logic. [ponytail: this is the real function, previously
     // replaced by a temporary diagnostic no-op.]
     let phys_offset = HHDM_BASE.0;
-    let mut allocator = FRAME_ALLOCATOR.lock();
+    // Frames are collected and freed in one batch AFTER the walk: never
+    // hold FRAME_ALLOCATOR across the loop (a fault taken mid-walk on
+    // this CPU reenters it via the COW/demand alloc paths).
+    let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
 
     unsafe {
         let pml4 = &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>();
@@ -492,7 +495,7 @@ pub fn destroy_address_space_with_vmas(
                     continue;
                 }
                 if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    free_leaf(pdpte, &mut *allocator);
+                    free_leaf(pdpte, &mut to_free);
                     continue;
                 }
                 let pd = &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -502,7 +505,7 @@ pub fn destroy_address_space_with_vmas(
                         continue;
                     }
                     if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
-                        free_leaf(pde, &mut *allocator);
+                        free_leaf(pde, &mut to_free);
                         continue;
                     }
                     let pt = &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -532,20 +535,26 @@ pub fn destroy_address_space_with_vmas(
                                 pte.address().as_u64() >> 12,
                                 dirty,
                             ) {
-                                allocator.dealloc_pages(f, 1);
+                                to_free.push(f);
                             }
                             continue;
                         }
-                        free_leaf(pte, &mut *allocator);
+                        free_leaf(pte, &mut to_free);
                     }
-                    free_leaf(pde, &mut *allocator);
+                    free_leaf(pde, &mut to_free);
                 }
-                free_leaf(pdpte, &mut *allocator);
+                free_leaf(pdpte, &mut to_free);
             }
-            free_leaf(pml4e, &mut *allocator);
+            free_leaf(pml4e, &mut to_free);
         }
     }
-    allocator.dealloc_pages(pml4_phys, 1);
+    to_free.push(pml4_phys);
+    {
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        for f in &to_free {
+            allocator.dealloc_pages(*f, 1);
+        }
+    }
 }
 
 fn leaf_entry_mut(
@@ -1553,12 +1562,11 @@ pub fn pte_is_cow(addr: u64) -> bool {
 /// panics in the preempting thread). Callers: `sys_munmap`,
 /// `sys_mmap`/`sys_mmap_file` MAP_FIXED replacement, `sys_brk`
 /// shrink, `sys_shmdt` — all take mm-write first.
-pub fn unmap_user_range(
-    start: u64,
-    end: u64,
-    allocator: &mut impl FrameAllocator,
-    phys_offset: u64,
-) {
+pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) {
+    // Frames are collected during the walk and freed in one batch at
+    // the end under a fresh FRAME_ALLOCATOR lock — never held across
+    // the walk (a mid-walk fault on this CPU would reenter it).
+    let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
     let mut page = start;
     while page < end {
         if crate::vdso::is_vdso_range(page) {
@@ -1571,10 +1579,10 @@ pub fn unmap_user_range(
             if e.is_present() && !e.flags().contains(PageTableFlags::MMIO) {
                 if e.flags().contains(PageTableFlags::FILE_CACHE) {
                     if let Some(f) = crate::memory::filemmap::release_file_page(page) {
-                        allocator.dealloc_pages(f, 1);
+                        to_free.push(f);
                     }
                 } else {
-                    free_leaf(e, allocator);
+                    free_leaf(e, &mut to_free);
                 }
             }
         }
@@ -1585,6 +1593,12 @@ pub fn unmap_user_range(
             invlpg(page);
         }
         page += PAGE_SIZE;
+    }
+    if !to_free.is_empty() {
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        for f in &to_free {
+            allocator.dealloc_pages(*f, 1);
+        }
     }
 }
 
