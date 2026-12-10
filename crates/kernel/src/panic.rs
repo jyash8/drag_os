@@ -60,6 +60,22 @@ fn panic(info: &PanicInfo) -> ! {
         crate::tprintln!("Location: Unknown");
     }
 
+    // Return-address chain (TEMP-DIAG): panic locations in alloc.rs
+    // (capacity overflow) name the machinery, not the caller; the
+    // stack words at the panic point identify the allocation site
+    // via nm. Mirrors the REENTRY panic stk dump.
+    {
+        let rsp: u64;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
+        }
+        for i in 0..16u64 {
+            let w = unsafe { ((rsp + i * 8) as *const u64).read_volatile() };
+            crate::dprintln!("  [panic stk+{:#x}] = {:#x}", i * 8, w);
+            crate::println!("  [panic stk+{:#x}] = {:#x}", i * 8, w);
+        }
+    }
+
     crate::tprintln!("==================================================");
     crate::tprintln!("System halted.");
 

@@ -161,14 +161,15 @@ pub(crate) fn dump_thread_states(reason: &str) {
             // it was written to prevent.
         };
         crate::dprintln!(
-            "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={}",
+            "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={} state={:#x}",
             class,
             queue,
             g.id,
             pid,
             exe,
             g.last_syscall_nr,
-            blk
+            blk,
+            g.sched_state.load(core::sync::atomic::Ordering::Relaxed)
         );
     }
 
