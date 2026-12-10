@@ -890,8 +890,20 @@ pub(crate) fn wake_blocked_for_pid(pid: u64) {
             let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
             match t_pid {
                 t_pid if t_pid == pid => {
-                    t.lock().pending_block = None;
-                    sched.enqueue_with_boost(t, 4);
+                    // Claim-gated (see wake_pipe_waiters): only enqueue
+                    // if still parked; a running thread lingering in
+                    // the queue until self-removal must not re-enqueue.
+                    let claimed = {
+                        let mut g = t.lock();
+                        let c = g.pending_block.is_some();
+                        if c {
+                            g.pending_block = None;
+                        }
+                        c
+                    };
+                    if claimed {
+                        sched.enqueue_with_boost(t, 4);
+                    }
                 }
                  _ => {
                     kept.push_back(t);

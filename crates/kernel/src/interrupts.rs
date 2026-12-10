@@ -930,8 +930,19 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
             let mut sched = crate::tasks::SCHEDULER.lock();
             let mut wait_queue = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
             while let Some(t) = wait_queue.pop_front() {
-                t.lock().pending_block = None;
-                sched.enqueue_with_boost(t, 4);
+                // Claim-gated wake (see tasks::wait::wake_pipe_waiters):
+                // only enqueue if still parked (pending_block Some).
+                let claimed = {
+                    let mut g = t.lock();
+                    let c = g.pending_block.is_some();
+                    if c {
+                        g.pending_block = None;
+                    }
+                    c
+                };
+                if claimed {
+                    sched.enqueue_with_boost(t, 4);
+                }
             }
             drop(wait_queue);
             drop(sched);
@@ -1012,9 +1023,20 @@ extern "x86-interrupt" fn com1_interrupt_handler(stack_frame: InterruptStackFram
     let mut wait_queue = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
     crate::dprint!("[com1] wq={}\n", wait_queue.len());
     while let Some(t) = wait_queue.pop_front() {
-        crate::dprint!("[com1] waking {}\n", t.lock().id);
-        t.lock().pending_block = None;
-        sched.enqueue_with_boost(t, 4);
+        // Claim-gated wake (see above): skip threads already claimed
+        // by another path and lingering here until self-removal.
+        let claimed = {
+            let mut g = t.lock();
+            let c = g.pending_block.is_some();
+            if c {
+                g.pending_block = None;
+            }
+            c
+        };
+        if claimed {
+            crate::dprint!("[com1] waking {}\n", t.lock().id);
+            sched.enqueue_with_boost(t, 4);
+        }
     }
     drop(wait_queue);
     drop(sched);

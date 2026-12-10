@@ -2171,8 +2171,19 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
                     match t_pid {
                         t_pid if t_pid == ppid || (exit_tracer_pid != 0 && t_pid == exit_tracer_pid) => {
-                            t.lock().pending_block = None;
-                            queue.enqueue_with_boost(t, 4);
+                            // Claim-gated (see wake_pipe_waiters): only
+                            // enqueue if still parked.
+                            let claimed = {
+                                let mut g = t.lock();
+                                let c = g.pending_block.is_some();
+                                if c {
+                                    g.pending_block = None;
+                                }
+                                c
+                            };
+                            if claimed {
+                                queue.enqueue_with_boost(t, 4);
+                            }
                         }
                          _ => {
                             kept.push_back(t);
@@ -2192,28 +2203,25 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 // parked by timer_tick (still in CPUS[current].pending_block).
                 // Check current slots directly and wake.
                 for cpu_id in 0..crate::smp::MAX_CPUS {
-                    // ponytail: drop cpu_guard BEFORE enqueue_with_boost so the
-                    // scheduler queue is touched without any per-CPU lock held.
-                    // Also avoids any future same-CPU re-entry via the heap push.
-                    let stolen = {
-                        let mut cpu_guard = crate::smp::CPUS[cpu_id].lock();
-                        let should_wake = cpu_guard.as_ref().map(|cpu| {
-                            cpu.current.as_ref().map(|t| {
-                                t.lock().pending_block == Some(crate::tasks::PendingBlock::ChildWait)
-                                    && t.lock().process.try_lock().map(|p| p.pid == ppid).unwrap_or(false)
-                            }).unwrap_or(false)
-                        }).unwrap_or(false);
-                        if should_wake {
-                            let cpu = cpu_guard.as_mut().unwrap();
-                            let mut t = cpu.current.take().unwrap();
-                            t.lock().pending_block = None;
-                            Some(t)
-                        } else {
-                            None
+                    // Clear-only (midpark idiom, cf. wake_midpark_cpus):
+                    // the matched thread is still installed as current
+                    // heading into sti;int 0x81. Clearing pending_block
+                    // makes its yield handler treat the park as a
+                    // voluntary yield: it saves stack_ptr and enqueues
+                    // the thread exactly once. The previous take()+enqueue
+                    // removed it from the slot before its frame was saved,
+                    // so a later dispatch resumed a STALE stack_ptr
+                    // (corrupted user registers -- pid6 arena crashes
+                    // correlated with child-exit bursts).
+                    let mut cpu_guard = crate::smp::CPUS[cpu_id].lock();
+                    if let Some(cpu) = cpu_guard.as_mut() {
+                        if let Some(t) = cpu.current.as_mut() {
+                            let should_wake = t.lock().pending_block == Some(crate::tasks::PendingBlock::ChildWait)
+                                && t.lock().process.try_lock().map(|p| p.pid == ppid).unwrap_or(false);
+                            if should_wake {
+                                t.lock().pending_block = None;
+                            }
                         }
-                    }; // cpu_guard dropped here
-                    if let Some(t) = stolen {
-                        queue.enqueue_with_boost(t, 4);
                     }
                 }
             }
