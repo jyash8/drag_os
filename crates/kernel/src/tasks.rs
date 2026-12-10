@@ -940,6 +940,14 @@ pub struct Thread {
     pub clear_child_tid: Option<u64>,
     /// Robust futex list head (set_robust_list) for exit_robust_list walk.
     pub robust_list_head: u64,
+    /// Self-reference held while linked in a run-queue tree: the
+    /// intrusive RB tree stores raw node pointers, so the tree
+    /// itself must own a strong ref (Linux get_task_struct at
+    /// enqueue). Set by sched_rq::enqueue, cleared at pick/erase.
+    /// Without it, kthread_spawn's local handle was the ONLY ref and
+    /// dropped at spawn return, freeing the Thread (and stacks)
+    /// under the live tree link.
+    pub rq_self: Option<ThreadHandle>,
     /// True only on the owning instance (created by Thread::new inside
     /// Arc<SpinLock<Thread>>): Drop frees both stacks. Value clones
     /// (Clone impl) carry false and never free.
@@ -1019,6 +1027,7 @@ impl Clone for Thread {
             ),
             clear_child_tid: self.clear_child_tid,
             robust_list_head: self.robust_list_head,
+            rq_self: None,
             stacks_owned: false,
             fpu: self.fpu.clone(),
             uc_fpu: self.uc_fpu.clone(),
@@ -1089,6 +1098,7 @@ impl Thread {
             )),
             clear_child_tid: None,
             robust_list_head: 0,
+            rq_self: None,
             stacks_owned: true,
             fpu: FpuBuf::init(),
             uc_fpu: FpuBuf::init(),

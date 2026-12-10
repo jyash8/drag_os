@@ -180,7 +180,14 @@ impl PerCpuRunQueue {
             if g.sched_deadline < g.vruntime {
                 g.sched_deadline = g.vruntime + slice;
             }
+            // Tree self-reference: the intrusive node must keep the
+            // Thread alive while linked (raw NodePtr otherwise).
+            g.rq_self = Some(t.clone());
         }
+        debug_assert!(
+            alloc::sync::Arc::strong_count(t) >= 2,
+            "rq enqueue without a second strong ref (tree self-ref missing?)"
+        );
         // SAFETY: caller holds the rq lock and a live handle clone for
         // the linkage duration (same contract as sched_rb::insert).
         unsafe { self.tree.insert(node) };
@@ -232,6 +239,15 @@ impl PerCpuRunQueue {
                 // Terminal entry (exec purge / exit raced unlink):
                 // erase and move on; never dispatch a corpse. Capture
                 // next BEFORE erase (erase invalidates cand links).
+                // Clear the tree self-ref first (may be the final drop).
+                {
+                    // SAFETY: cand is a live linked handle (rq_self set
+                    // at enqueue); clone+forget nets zero on the count.
+                    let a = unsafe { alloc::sync::Arc::from_raw(cand) };
+                    let h = a.clone();
+                    core::mem::forget(a);
+                    h.lock().rq_self = None;
+                }
                 let next = self.tree.next(cand);
                 self.tree.erase(cand);
                 match next {
@@ -284,6 +300,9 @@ impl PerCpuRunQueue {
         // dispatching CPU path owns it from here (install sites do
         // not touch sched_state). A wake racing install sets
         // WAKE_PENDING (see enqueue), consumed at park/preempt.
+        // Tree self-ref cleared: dispatch ownership moves to the
+        // CPU slot/local handles from here on.
+        out.lock().rq_self = None;
         force_state(&out, ST_RUNNING, OC_ON);
         Some(out)
     }
@@ -292,6 +311,7 @@ impl PerCpuRunQueue {
     /// exit paths). Iterative.
     pub fn remove(&mut self, t: &ThreadHandle) {
         self.tree.erase(alloc::sync::Arc::as_ptr(t));
+        t.lock().rq_self = None;
         mark_dead(t);
     }
 
