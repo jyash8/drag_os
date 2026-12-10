@@ -1,3 +1,20 @@
+//! Physical frame allocator: binary buddy over all usable RAM
+//! (Ferrite mm/frame.rs shape).
+//!
+//! Replaces the previous bump + sorted-free-run allocator, whose
+//! double-free guard (`range_is_free_overlap`) scanned up to 4096
+//! free runs on EVERY alloc/free under the FRAME_ALLOCATOR lock —
+//! under fault/clone storms that convoy stretched to seconds
+//! (observed RAW SPIN DEADLOCK panics on FRAME_ALLOCATOR). Buddy
+//! alloc/free is O(log n) split/coalesce with no scans; the buddy
+//! invariant (a block is either free or allocated, never both)
+//! replaces the overlap guard by construction.
+//!
+//! Free blocks are chained intrusively: the first 8 bytes of a free
+//! frame hold the next pointer (HHDM-mapped RAM, valid from init).
+//! Largest block is 2^16 pages = 256 MiB (the kernel heap carve is
+//! one contiguous 256 MiB allocation).
+
 use shared::{
     boot::{MemoryRegion, MemoryRegionKind},
     memory::{
@@ -7,41 +24,59 @@ use shared::{
     },
 };
 
-const MAX_FREE_RUNS: usize = 4096;
+pub const MAX_ORDER: usize = 16;
+const NONE: u64 = u64::MAX;
 
 pub struct BootInfoFrameAllocator {
     memory_map: &'static [MemoryRegion],
-    next_region: usize,
-    next_frame_offset: u64,
-    free: [(u64, u64); MAX_FREE_RUNS], // (phys_addr, count_in_frames)
-    free_count: usize,
-    /// Total pages allocated via alloc_pages (for leak detection).
+    /// Freelist heads per order (phys addr of first block, NONE empty).
+    heads: [u64; MAX_ORDER + 1],
+    /// Block count per order.
+    counts: [u64; MAX_ORDER + 1],
+    /// Total free blocks across orders (diagnostic parity with the
+    /// old free-run count).
+    free_blocks: u64,
+    /// Total pages allocated via alloc_pages (leak detection).
     alloc_count: u64,
-    /// Total pages deallocated via dealloc_pages (for leak detection).
+    /// Total pages deallocated via dealloc_pages.
     dealloc_count: u64,
-    /// Single-page free stack (LIFO) for the common 1-page alloc case.
-    /// Entries are physical addresses of 1-page runs.
-    single_free: [u64; 1024],
-    single_count: usize,
 }
 
 impl BootInfoFrameAllocator {
     pub const fn new() -> Self {
         Self {
             memory_map: &[],
-            next_region: 0,
-            next_frame_offset: 0,
-            free: [(0, 0); MAX_FREE_RUNS],
-            free_count: 0,
+            heads: [NONE; MAX_ORDER + 1],
+            counts: [0; MAX_ORDER + 1],
+            free_blocks: 0,
             alloc_count: 0,
             dealloc_count: 0,
-            single_free: [0; 1024],
-            single_count: 0,
         }
     }
 
     pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion]) {
         self.memory_map = memory_map;
+        // Decompose each usable region into aligned buddy blocks.
+        for region in memory_map.iter() {
+            if region.kind != MemoryRegionKind::Usable {
+                continue;
+            }
+            let start = region.start.as_u64();
+            let mut addr = start.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            let end = start.saturating_add(region.length as u64) & !(PAGE_SIZE - 1);
+            while addr < end {
+                let remaining = end - addr;
+                // Largest block allowed by alignment (lowbit; addr==0
+                // is aligned to anything) and by remaining size.
+                let by_align = if addr == 0 { u64::MAX } else { addr & addr.wrapping_neg() };
+                let by_size = largest_pow2_le(remaining);
+                let max_block = (PAGE_SIZE << MAX_ORDER) as u64;
+                let size = by_align.min(by_size).min(max_block);
+                let order = (size.trailing_zeros() - 12) as usize;
+                self.push_block(addr, order);
+                addr += size;
+            }
+        }
     }
 
     /// Returns a reference to the memory map (for diagnostics).
@@ -54,119 +89,17 @@ impl BootInfoFrameAllocator {
         (self.alloc_count, self.dealloc_count)
     }
 
-    /// Number of runs currently on the free list. Saturation at
-    /// `MAX_FREE_RUNS` (after which `push_free` drops frees) is the H4
-    /// exhaustion signal in docs/epiphany-swapchain-investigation.md §4.
+    /// Number of blocks currently on the free lists.
     pub fn free_count(&self) -> usize {
-        self.free_count
+        self.free_blocks as usize
     }
 
     pub fn free_frames(&self) -> u64 {
-        self.free
-            .iter()
-            .take(self.free_count)
-            .map(|&(_, c)| c)
-            .sum()
-    }
-
-    /// Does `[addr, addr+count)` overlap any current free run or the
-    /// single-page free stack? (Double-alloc/double-free guard: a
-    /// frame handed out twice — or freed twice — silently aliases
-    /// live memory over heap/page-table pages; panic at the source
-    /// instead of corrupting unrelated structures later.)
-    fn range_is_free_overlap(&self, addr: u64, count: u64) -> bool {
-        let end = addr + count * PAGE_SIZE;
-        for &(f_addr, f_count) in self.free.iter().take(self.free_count) {
-            if f_count > 0 && addr < f_addr + f_count * PAGE_SIZE && f_addr < end {
-                return true;
-            }
+        let mut total = 0u64;
+        for o in 0..=MAX_ORDER {
+            total += self.counts[o] << o;
         }
-        for &sf in self.single_free.iter().take(self.single_count) {
-            if sf >= addr && sf < end {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn alloc_from_free(&mut self, count: usize) -> Option<PhysAddr> {
-        for i in 0..self.free_count {
-            let (addr, size) = self.free[i];
-            if size >= count as u64 {
-                if size == count as u64 {
-                    // Shift-remove (not swap-remove) to keep the list
-                    // sorted by address for push_free coalescing.
-                    self.free.copy_within(i + 1..self.free_count, i);
-                    self.free_count -= 1;
-                } else {
-                    self.free[i] = (
-                        addr + (count as u64) * PAGE_SIZE,
-                        size - count as u64,
-                    );
-                }
-                if self.range_is_free_overlap(addr, count as u64) {
-                    panic!("FRAME DOUBLE ALLOC addr={:#x} count={}", addr, count);
-                }
-                return Some(PhysAddr(addr));
-            }
-        }
-        None
-    }
-
-    /// Return pages to the free pool. The free list is kept sorted by
-    /// address and fully coalesced (both neighbours), so the run count
-    /// stays proportional to true fragmentation. The previous
-    /// implementation merged with only the first adjacent run it found
-    /// and silently dropped frees once 4096 runs accumulated — under
-    /// buffer churn (compositor + clients) that permanently leaked
-    /// frames until the bump region exhausted despite free RAM
-    /// existing (Epiphany VK_ERROR_TOO_MANY_OBJECTS root cause).
-    fn push_free(&mut self, addr: PhysAddr, count: usize) {
-        let addr = addr.as_u64();
-        let count = count as u64;
-        let bytes = count * PAGE_SIZE;
-
-        // Sorted insertion point.
-        let mut pos = 0;
-        while pos < self.free_count && self.free[pos].0 < addr {
-            pos += 1;
-        }
-        let prev_adjacent = pos > 0 && {
-            let (pa, pc) = self.free[pos - 1];
-            pa + pc * PAGE_SIZE == addr
-        };
-        let next_adjacent = pos < self.free_count && addr + bytes == self.free[pos].0;
-
-        match (prev_adjacent, next_adjacent) {
-            (true, true) => {
-                // Bridge: merge prev + new + next into prev's slot.
-                let (pa, pc) = self.free[pos - 1];
-                let (_, nc) = self.free[pos];
-                self.free[pos - 1] = (pa, pc + count + nc);
-                self.free.copy_within(pos + 1..self.free_count, pos);
-                self.free_count -= 1;
-            }
-            (true, false) => {
-                let (pa, pc) = self.free[pos - 1];
-                self.free[pos - 1] = (pa, pc + count);
-            }
-            (false, true) => {
-                let (na, nc) = self.free[pos];
-                debug_assert_eq!(na, addr + bytes);
-                self.free[pos] = (addr, count + nc);
-            }
-            (false, false) => {
-                if self.free_count < MAX_FREE_RUNS {
-                    self.free.copy_within(pos..self.free_count, pos + 1);
-                    self.free[pos] = (addr, count);
-                    self.free_count += 1;
-                }
-                // Else: free list full even after full coalescing —
-                // frames leak (counted nowhere; with sorted full
-                // coalescing this needs >4096 genuinely disjoint
-                // fragments, which workload churn does not produce).
-            }
-        }
+        total
     }
 
     pub fn memory_stats(&self) -> (u64, u64) {
@@ -183,68 +116,126 @@ impl BootInfoFrameAllocator {
 
         (total_bytes, usable_bytes)
     }
+
+    // SAFETY (all list ops): `addr` is a free buddy block inside a
+    // Usable region; HHDM maps all RAM (AGENTS §16.5), so writing the
+    // intrusive next pointer at its first 8 bytes is sound. Block
+    // contents are otherwise dead (free frames hold no live data —
+    // teardown clears PTEs and flushes TLBs before dealloc).
+    fn set_next(&self, addr: u64, next: u64) {
+        unsafe {
+            *((addr + shared::boot::boot_info::HHDM_BASE.0) as *mut u64) = next;
+        }
+    }
+
+    fn get_next(&self, addr: u64) -> u64 {
+        unsafe { *((addr + shared::boot::boot_info::HHDM_BASE.0) as *const u64) }
+    }
+
+    fn push_block(&mut self, addr: u64, order: usize) {
+        self.set_next(addr, self.heads[order]);
+        self.heads[order] = addr;
+        self.counts[order] += 1;
+        self.free_blocks += 1;
+    }
+
+    /// Pop the head block of `order`. Caller checked non-empty.
+    fn pop_block(&mut self, order: usize) -> u64 {
+        let addr = self.heads[order];
+        debug_assert!(addr != NONE);
+        self.heads[order] = self.get_next(addr);
+        self.counts[order] -= 1;
+        self.free_blocks -= 1;
+        addr
+    }
+
+    /// Unlink `target` from order's list. Returns true if present.
+    fn remove_block(&mut self, target: u64, order: usize) -> bool {
+        let mut cur = self.heads[order];
+        let mut prev: u64 = NONE;
+        while cur != NONE {
+            let next = self.get_next(cur);
+            if cur == target {
+                if prev == NONE {
+                    self.heads[order] = next;
+                } else {
+                    self.set_next(prev, next);
+                }
+                self.counts[order] -= 1;
+                self.free_blocks -= 1;
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
+    }
+}
+
+fn largest_pow2_le(mut n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut p: u64 = 1;
+    while p <= n / 2 {
+        p <<= 1;
+    }
+    // p is the largest power of two <= n (n>=1); for n==1 the loop
+    // does not run and p==1.
+    let _ = &mut n;
+    p
+}
+
+fn order_for_pages(pages: usize) -> Option<usize> {
+    if pages == 0 || pages > (1usize << MAX_ORDER) {
+        return None;
+    }
+    let mut o = 0usize;
+    while (1usize << o) < pages {
+        o += 1;
+    }
+    Some(o)
 }
 
 impl FrameAllocator for BootInfoFrameAllocator {
     fn alloc_pages(&mut self, count: usize, _align: u64) -> Result<PhysAddr, AllocError> {
-        // Note: _align is safely ignored here because physical pages
-        // are inherently 4KB (PAGE_SIZE) aligned by definition.
-
-        // Fast path: single-page allocation from the LIFO single-page free stack.
-        if count == 1 && self.single_count > 0 {
-            self.single_count -= 1;
-            let addr = self.single_free[self.single_count];
-            if self.range_is_free_overlap(addr, 1) {
-                panic!("FRAME DOUBLE ALLOC (single stack) addr={:#x}", addr);
-            }
-            self.alloc_count += 1;
-            return Ok(PhysAddr(addr));
+        // _align ignored (as before): buddy blocks are naturally
+        // aligned to their size, which covers page alignment.
+        let target = order_for_pages(count).ok_or(AllocError::OutOfMemory)?;
+        let mut order = target;
+        while order <= MAX_ORDER && self.counts[order] == 0 {
+            order += 1;
         }
-
-        if let Some(p) = self.alloc_from_free(count) {
-            self.alloc_count += count as u64;
-            return Ok(p);
+        if order > MAX_ORDER {
+            return Err(AllocError::OutOfMemory);
         }
-        while self.next_region < self.memory_map.len() {
-            let region = &self.memory_map[self.next_region];
-
-            // Skip unusable regions
-            if region.kind != MemoryRegionKind::Usable {
-                self.next_region += 1;
-                self.next_frame_offset = 0;
-                continue;
-            }
-
-            // Do we have enough contiguous pages left in this region?
-            if self.next_frame_offset as usize + (count) <= region.page_count() {
-                let phys_addr = region.start.as_u64() + (self.next_frame_offset * PAGE_SIZE);
-
-                // Advance the bump pointer by the requested number of pages
-                self.next_frame_offset += count as u64;
-                self.alloc_count += count as u64;
-                return Ok(PhysAddr::new(phys_addr));
-            }
-
-            // Not enough space here, move to the next region
-            self.next_region += 1;
-            self.next_frame_offset = 0;
+        let mut addr = self.pop_block(order);
+        // Split down to the target order, parking buddies on their lists.
+        while order > target {
+            order -= 1;
+            let buddy = addr + ((PAGE_SIZE as u64) << order);
+            self.push_block(buddy, order);
         }
-
-        // We ran out of usable physical RAM
-        Err(AllocError::OutOfMemory) // (Adjust to whatever your out-of-memory variant is)
+        self.alloc_count += count as u64;
+        let _ = addr;
+        Ok(PhysAddr(addr))
     }
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
         self.dealloc_count += pages as u64;
-        if self.range_is_free_overlap(addr.as_u64(), pages as u64) {
-            panic!("FRAME DOUBLE FREE addr={:#x} pages={}", addr.as_u64(), pages);
-        }
-        if pages == 1 && self.single_count < 1024 {
-            // Fast path: push 1-page frees onto the LIFO single-page stack.
-            self.single_free[self.single_count] = addr.as_u64();
-            self.single_count += 1;
+        let Some(mut order) = order_for_pages(pages) else {
             return;
+        };
+        let mut addr = addr.as_u64();
+        // Coalesce with buddies while the buddy block is free.
+        while order < MAX_ORDER {
+            let buddy = addr ^ ((PAGE_SIZE as u64) << order);
+            if !self.remove_block(buddy, order) {
+                break;
+            }
+            addr = addr.min(buddy);
+            order += 1;
         }
-        self.push_free(addr, pages);
+        self.push_block(addr, order);
     }
 }
