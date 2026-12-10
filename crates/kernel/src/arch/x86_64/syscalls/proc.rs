@@ -1422,7 +1422,10 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // `-no-reboot`, so the resulting triple fault resets the machine and QEMU
     // exits with no message at all (docs/virgl-vs-linux.md 37). It looks like
     // the guest hung, or like a rendering fault, because no panic ever prints.
-    let sibling_ids: alloc::collections::BTreeSet<u64> = {
+    let (sibling_ids, sibling_handles): (
+        alloc::collections::BTreeSet<u64>,
+        alloc::vec::Vec<crate::tasks::ThreadHandle>,
+    ) = {
         let proc_tmp = t.lock().process.clone();
         let mut old_p = proc_tmp.lock();
         let me = t.lock().id;
@@ -1432,6 +1435,12 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             .copied()
             .filter(|id| *id != me)
             .collect();
+        // Handles captured before removal: purge needs them to erase
+        // siblings from per-CPU RQ trees + mark sched_state Dead.
+        let handles: alloc::vec::Vec<crate::tasks::ThreadHandle> = ids
+            .iter()
+            .filter_map(|id| old_p.threads.get(id).cloned())
+            .collect();
         // Remove them from the process's thread list too, so nothing later
         // treats them as live members of a process whose mm is about to go.
         for id in &ids {
@@ -1440,10 +1449,10 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         if !ids.is_empty() {
             crate::print!("[execve] reaping {} sibling thread(s) first\n", ids.len());
         }
-        ids
+        (ids, handles)
     };
     if !sibling_ids.is_empty() {
-        crate::tasks::purge_threads_from_queues(&sibling_ids);
+        crate::tasks::purge_threads_from_queues(&sibling_ids, &sibling_handles);
     }
     // FDs marked `O_CLOEXEC` do not survive exec (Linux closes them in
     // `begin_new_exec`). Collect their Arcs under the process lock, then tear

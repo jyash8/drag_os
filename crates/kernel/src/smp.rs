@@ -584,6 +584,16 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
     let mut cpu_slot = CPUS[cpu_id as usize].lock();
 
     if let Some(current) = cpu_slot.as_mut().unwrap().current.take() {
+        // Dead sibling (exec purge marked it while it was current
+        // here): exit instead of continuing in the torn-down AS.
+        // Voluntary exits never mark Dead (see exit_thread_internal),
+        // so this only fires for purged threads.
+        if crate::sched_rq::state_of(&current) == crate::sched_rq::ST_DEAD {
+            drop(queue);
+            drop(cpu_slot);
+            crate::tasks::set_current_thread(Some(current));
+            crate::tasks::exit_current_thread(0);
+        }
         // INVARIANT: current.lock().stack_ptr must always point at this thread's own
         // CpuContext inside its kernel stack (kernel_stack_top - THREAD_FRAME_SIZE).
         // Store it here so the thread has a persistent resume frame. This must
@@ -888,7 +898,11 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             if parked_handle.is_some() {
                 let raced_wake = {
                     let h = parked_handle.as_ref().unwrap();
-                    crate::sched_rq::on_cpu_of(h) == crate::sched_rq::OC_WAKE_PENDING
+                    // Dead (exec purge raced this park) is treated as a
+                    // raced wake: unqueue + resume in place; the next
+                    // tick's Dead-current check exits the thread.
+                    crate::sched_rq::state_of(h) == crate::sched_rq::ST_DEAD
+                        || crate::sched_rq::on_cpu_of(h) == crate::sched_rq::OC_WAKE_PENDING
                         || h.lock().pending_block.is_none()
                 };
                 if raced_wake {

@@ -259,7 +259,10 @@ pub(crate) fn dump_thread_states(reason: &str) {
 /// Takes one lock at a time, never two: the global order is
 /// `SCHEDULER -> CPUS[k] -> wait-queues -> process.lock()`, and a wait queue is
 /// always released before the next is taken.
-pub(crate) fn purge_threads_from_queues(ids: &alloc::collections::BTreeSet<u64>) {
+pub(crate) fn purge_threads_from_queues(
+    ids: &alloc::collections::BTreeSet<u64>,
+    handles: &[ThreadHandle],
+) {
     if ids.is_empty() {
         return;
     }
@@ -270,6 +273,22 @@ pub(crate) fn purge_threads_from_queues(ids: &alloc::collections::BTreeSet<u64>)
     CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    // Erase from per-CPU run queues too (retains above cover only the
+    // legacy heap + wait queues): a sibling left linked in an RQ tree
+    // would be picked and dispatched into the exec'd image's address
+    // space. remove() also transitions sched_state -> Dead, so the
+    // tick current-check and pick_next dead-skip refuse stragglers
+    // (e.g. an RQ try_lock that lost a race below). try_lock only:
+    // a racing tick pick holding that RQ will dead-skip at pick.
+    for h in handles {
+        for cpu in 0..crate::smp::MAX_CPUS {
+            if let Some(mut rq) = crate::sched::RQS[cpu].try_lock() {
+                rq.remove(h);
+            }
+        }
+        // Handles whose every RQ try_lock lost still need the mark.
+        crate::sched_rq::mark_dead(h);
+    }
 }
 
 /// Pre-wake pass over CPUS slots for the non-futex/non-syncobj wait queues.

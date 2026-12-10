@@ -1623,9 +1623,11 @@ fn resolve_adopter(orphan: &Arc<SpinLock<Process>>) -> Option<Arc<SpinLock<Proce
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
-    // Terminal sched_state: wakes/enqueues CAS-fail on Dead from here
-    // on (a wake racing exit must never resurrect/link this thread).
-    crate::sched_rq::mark_dead(&old_thread);
+    // NOTE: voluntary exit does NOT mark sched_state Dead (that is
+    // reserved for exec-purged siblings, see purge_threads_from_queues).
+    // A tick preempting this teardown must requeue-and-resume it like
+    // any kernel path; marking Dead here would drop it from every
+    // queue mid-teardown with locks held.
     let old_proc = old_thread.lock().process.clone();
     let old_tid = old_thread.lock().id;
     let old_ctid = old_thread.lock().clear_child_tid;
@@ -1738,7 +1740,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     if !siblings_to_kill.is_empty() {
         let dead: alloc::collections::BTreeSet<u64> =
             siblings_to_kill.iter().map(|t| t.lock().id).collect();
-        crate::tasks::purge_threads_from_queues(&dead);
+        crate::tasks::purge_threads_from_queues(&dead, &siblings_to_kill);
     }
 
     // A reaped sibling never runs its own exit path, so its `CLONE_CHILD_CLEARTID`
