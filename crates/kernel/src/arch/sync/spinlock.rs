@@ -436,6 +436,7 @@ pub struct RawSpinLock<T> {
     is_locked: AtomicBool,
     holder_cpu: AtomicU8,
     holder_line: AtomicU32,
+    holder_rsp: AtomicU64,
     holder_file: AtomicU64,
     holder_file_len: AtomicU32,
     name: [u8; 32],
@@ -451,6 +452,7 @@ impl<T> RawSpinLock<T> {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_line: AtomicU32::new(0),
+            holder_rsp: AtomicU64::new(0),
             holder_file: AtomicU64::new(0),
             holder_file_len: AtomicU32::new(0),
             name: Self::make_name("unnamed"),
@@ -463,6 +465,7 @@ impl<T> RawSpinLock<T> {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_line: AtomicU32::new(0),
+            holder_rsp: AtomicU64::new(0),
             holder_file: AtomicU64::new(0),
             holder_file_len: AtomicU32::new(0),
             name: Self::make_name(name),
@@ -512,6 +515,43 @@ impl<T> RawSpinLock<T> {
                         core::arch::asm!("sti", "int 0x81");
                     }
                 }
+                if spins == 50_000_000 {
+                    // TEMP-DIAG: dump holder + currents so a stuck holder
+                    // is identifiable (parked? running elsewhere? dead?)
+                    // instead of guessing from holder_cpu alone.
+                    crate::dprintln!(
+                        "RAWSPIN-DIAG lock={:#x} waiter_cpu={} holder_cpu={} holder_rsp={:#x} holder_line={}",
+                        self as *const _ as usize,
+                        crate::smp::current_cpu_id(),
+                        self.holder_cpu.load(Ordering::Relaxed),
+                        self.holder_rsp.load(Ordering::Relaxed),
+                        self.holder_line.load(Ordering::Relaxed),
+                    );
+                    for (k, slot) in crate::smp::CPUS.iter().enumerate() {
+                        if let Some(sg) = slot.try_lock() {
+                            match sg.as_ref().and_then(|c| c.current.as_ref()) {
+                                Some(h) => {
+                                    if let Some(g) = h.try_lock() {
+                                        crate::dprintln!(
+                                            "  RAWSPIN-DIAG cpu{} tid={} pid={} sp={:#x} kstop={:#x} systop={:#x} sched_state={:#x} pending={:?}",
+                                            k,
+                                            g.id,
+                                            g.process.try_lock().map(|p| p.pid).unwrap_or(9999),
+                                            g.stack_ptr,
+                                            g.kernel_stack_top,
+                                            g.syscall_stack_top,
+                                            g.sched_state.load(Ordering::Relaxed),
+                                            g.pending_block,
+                                        );
+                                    } else {
+                                        crate::dprintln!("  RAWSPIN-DIAG cpu{} <thread lock contended>", k);
+                                    }
+                                }
+                                None => crate::dprintln!("  RAWSPIN-DIAG cpu{} idle", k),
+                            }
+                        }
+                    }
+                }
                 if spins > 2_000_000_000 {
                     let mut end = 0;
                     while end < self.name.len() && self.name[end] != 0 {
@@ -545,6 +585,13 @@ impl<T> RawSpinLock<T> {
         self.holder_cpu
             .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
         self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
+        {
+            let rsp: u64;
+            unsafe {
+                core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
+            }
+            self.holder_rsp.store(rsp, Ordering::Relaxed);
+        }
         self.holder_file
             .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
         self.holder_file_len
@@ -563,6 +610,13 @@ impl<T> RawSpinLock<T> {
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
             self.holder_line
                 .store(core::panic::Location::caller().line(), Ordering::Relaxed);
+            {
+                let rsp: u64;
+                unsafe {
+                    core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
+                }
+                self.holder_rsp.store(rsp, Ordering::Relaxed);
+            }
             self.holder_file
                 .store(core::panic::Location::caller().file().as_ptr() as u64, Ordering::Relaxed);
             self.holder_file_len
@@ -588,6 +642,7 @@ impl<T> RawSpinLock<T> {
     pub unsafe fn force_unlock(&self) {
         self.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.holder_line.store(0, Ordering::Relaxed);
+        self.holder_rsp.store(0, Ordering::Relaxed);
         self.is_locked.store(false, Ordering::Release);
     }
 }
@@ -613,6 +668,7 @@ impl<'a, T> Drop for RawSpinLockGuard<'a, T> {
     fn drop(&mut self) {
         self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
+        self.lock.holder_rsp.store(0, Ordering::Relaxed);
         self.lock.is_locked.store(false, Ordering::Release);
     }
 }

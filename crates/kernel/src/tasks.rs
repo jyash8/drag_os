@@ -930,13 +930,6 @@ pub struct Thread {
     /// empty-check but before the park, and the wake would otherwise be lost.
     /// See `timer_tick_on_core`'s `PipeWait` arm.
     pub pipe_seq_baseline: u64,
-    /// Cross-CPU single-owner run-queue membership (Ferrite
-    /// Task.state CAS shape): set atomically by sched_rq::enqueue,
-    /// cleared at pick/erase. Racing wakers on different CPUs both
-    /// calling wake_to_local would otherwise link the intrusive
-    /// node into two per-CPU RB trees — the per-queue contains()
-    /// guard cannot see cross-queue placement.
-    pub queued: core::sync::atomic::AtomicBool,
     /// Packed scheduler state word (Ferrite `sched_state` shape):
     /// `(State, on_cpu)` in one AtomicU32 -- the single CAS truth for
     /// sleep/runnable/running/dead transitions. Access only via the
@@ -1015,7 +1008,6 @@ impl Clone for Thread {
             pending_block: self.pending_block,
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
-            queued: core::sync::atomic::AtomicBool::new(false),
             sched_state: core::sync::atomic::AtomicU32::new(
                 self.sched_state.load(core::sync::atomic::Ordering::Relaxed),
             ),
@@ -1083,7 +1075,6 @@ impl Thread {
             pending_block: None,
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
-            queued: core::sync::atomic::AtomicBool::new(false),
             sched_state: core::sync::atomic::AtomicU32::new(crate::sched_rq::pack_state(
                 crate::sched_rq::ST_NEW,
                 crate::sched_rq::OC_OFF,
@@ -1632,6 +1623,9 @@ fn resolve_adopter(orphan: &Arc<SpinLock<Process>>) -> Option<Arc<SpinLock<Proce
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
+    // Terminal sched_state: wakes/enqueues CAS-fail on Dead from here
+    // on (a wake racing exit must never resurrect/link this thread).
+    crate::sched_rq::mark_dead(&old_thread);
     let old_proc = old_thread.lock().process.clone();
     let old_tid = old_thread.lock().id;
     let old_ctid = old_thread.lock().clear_child_tid;
