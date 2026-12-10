@@ -89,6 +89,37 @@ pub fn clear_wake_pending(t: &ThreadHandle) {
     }
 }
 
+/// Atomically transition a RUNNING task to SLEEPING for parking.
+/// Returns: 0 = slept (CAS won), 1 = raced wake (WAKE_PENDING set:
+/// caller resumes in place), 2 = already Runnable/Sleeping (a waker
+/// linked it; caller falls through to normal dispatch). The CAS
+/// loop closes the window where a plain force_state store would
+/// wipe a WAKE_PENDING bit set by a racing wake after the check.
+pub fn try_sleep(t: &ThreadHandle) -> u8 {
+    let cell = sched_state_ref(t);
+    let mut cur = cell.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        let st = cur & 0xff;
+        let oc = (cur >> 8) & 0xff;
+        match st {
+            ST_RUNNING if oc == OC_WAKE_PENDING => return 1,
+            ST_RUNNING => {
+                match cell.compare_exchange_weak(
+                    cur,
+                    pack_state(ST_SLEEPING, OC_OFF),
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => return 0,
+                    Err(v) => cur = v,
+                }
+            }
+            ST_DEAD => return 1,
+            _ => return 2,
+        }
+    }
+}
+
 pub struct PerCpuRunQueue {
     tree: RbTree,
     pub min_vruntime: u64,
@@ -145,7 +176,29 @@ impl PerCpuRunQueue {
                 }
                 // RUNNABLE (already queued), RUNNING+WAKE_PENDING
                 // (wake already signalled), DEAD: not ours to link.
-                _ => return,
+                _ => {
+                    // TEMP-DIAG: a PREEMPT enqueue (schedule-out of the
+                    // running thread) must always win the CAS. Finding
+                    // RUNNABLE here means state/tree disagreement (the
+                    // thread is linked elsewhere or was never unlinked)
+                    // -- the lost-runnable shape behind the mid-syscall
+                    // freezes. Log tid+state to identify the thread.
+                    if preempt && st == ST_RUNNABLE {
+                        static N: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                            let tid = t.lock().id;
+                            crate::dprintln!(
+                                "[rqdiag] preempt-enqueue drop tid={} state={} oc={} tree_contains={}",
+                                tid,
+                                st,
+                                oc,
+                                self.tree.contains(node)
+                            );
+                        }
+                    }
+                    return;
+                }
             };
             match cell.compare_exchange_weak(
                 cur,

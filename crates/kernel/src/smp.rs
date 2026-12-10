@@ -945,22 +945,28 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             }
 
             // Parked: the match pushed `current` into its wait queue
-            // and no recheck resumed it. Transition to SLEEPING --
-            // unless a wake raced this park (WAKE_PENDING set during
-            // the match, or pending_block cleared by a mid-park
-            // waker): then unqueue self and resume in place rather
-            // than losing that wake (the Sleep arm has no recheck).
+            // and no recheck resumed it. Transition to SLEEPING via
+            // try_sleep's CAS loop -- a wake racing this park either
+            // sets WAKE_PENDING (resume in place below), links the
+            // thread Runnable (waker drain won; dispatch normally),
+            // or loses to the CAS (truly asleep in its wait queue).
+            // Dead (exec purge raced) counts as raced: unqueue +
+            // resume; the next tick's Dead-current check exits it.
+            // A pending_block already cleared by a mid-park sweep
+            // (without WAKE_PENDING) also counts as raced.
             if parked_handle.is_some() {
-                let raced_wake = {
+                let outcome = {
                     let h = parked_handle.as_ref().unwrap();
-                    // Dead (exec purge raced this park) is treated as a
-                    // raced wake: unqueue + resume in place; the next
-                    // tick's Dead-current check exits the thread.
-                    crate::sched_rq::state_of(h) == crate::sched_rq::ST_DEAD
-                        || crate::sched_rq::on_cpu_of(h) == crate::sched_rq::OC_WAKE_PENDING
-                        || h.lock().pending_block.is_none()
+                    let st = crate::sched_rq::state_of(h);
+                    if st == crate::sched_rq::ST_RUNNABLE {
+                        2 // waker already linked it: dispatch below
+                    } else if st == crate::sched_rq::ST_DEAD || h.lock().pending_block.is_none() {
+                        1
+                    } else {
+                        crate::sched_rq::try_sleep(h)
+                    }
                 };
-                if raced_wake {
+                if outcome == 1 {
                     let h = parked_handle.take().unwrap();
                     crate::tasks::remove_thread_from_wait_queue(&h, &target);
                     crate::sched_rq::clear_wake_pending(&h);
@@ -968,11 +974,8 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     install_current_atomic(cpu_slot.as_mut().unwrap(), Some(h));
                     return current_stack_ptr;
                 }
-                crate::sched_rq::force_state(
-                    parked_handle.as_ref().unwrap(),
-                    crate::sched_rq::ST_SLEEPING,
-                    crate::sched_rq::OC_OFF,
-                );
+                // outcome 0 (asleep in queue) or 2 (runnable, waker
+                // linked it): fall through to dispatch either way.
             }
 
             if let Some(mut next) = queue.pop_front() {
