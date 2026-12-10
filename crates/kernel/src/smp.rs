@@ -646,7 +646,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
     if with_cpu_state(|st| st.no_preempt) > 0 {
         return current_stack_ptr;
     }
-    let mut queue = crate::tasks::SCHEDULER.lock();
     let cpu_id = current_cpu_id();
     let mut cpu_slot = CPUS[cpu_id as usize].lock();
 
@@ -656,7 +655,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
         // Voluntary exits never mark Dead (see exit_thread_internal),
         // so this only fires for purged threads.
         if crate::sched_rq::state_of(&current) == crate::sched_rq::ST_DEAD {
-            drop(queue);
             drop(cpu_slot);
             crate::tasks::set_current_thread(Some(current));
             crate::tasks::exit_current_thread(0);
@@ -716,11 +714,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
         };
 
         if let Some(target) = pending {
-            // Non-panicking diagnostic (try_lock only, safe under SCHEDULER):
-            // if `current` is ALSO the running thread on another core, a
-            // producer double-owned it. Log where so the double-queue origin
-            // is visible before the INV3 check below fires.
-            crate::tasks::check_no_double_owner(&current, "park", &queue);
             match target {
                 crate::tasks::PendingBlock::Keyboard => {
                     // SMP lost-wakeup closure: a keystroke ISR on another core
@@ -759,74 +752,84 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     drop(wq);
                 }
                 crate::tasks::PendingBlock::ChildWait => {
-                    // Lost-wakeup fix: child may have exited before this park.
-                    // If a zombie already exists, don't park — let wait4 reap it.
-                    // try_lock: holding SCHEDULER and blocking on process.lock() violates
-                    // AGENTS.md §1 (process.lock() is innermost). On contention,
-                    // assume not a zombie — it will be caught on the next tick.
-                    let has_zombie = current.lock().process.try_lock().map(|p| p.children.iter().any(|c| c.lock().status == crate::tasks::ProcessStatus::Zombie)).unwrap_or(false);
+                    // Register-then-recheck: push first, then probe for a
+                    // zombie. Exit sets zombie status before its queue
+                    // sweep, so either the probe sees it here or the
+                    // sweep drains us after the push. try_lock on the
+                    // process (innermost, AGENTS §1); on contention
+                    // assume no zombie -- the sweep/next tick catches up.
+                    crate::tasks::CHILD_WAIT_QUEUE.lock().push_back(current.clone());
+                    let has_zombie = parked_handle.as_ref().unwrap().lock().process.try_lock().map(|p| p.children.iter().any(|c| c.lock().status == crate::tasks::ProcessStatus::Zombie)).unwrap_or(false);
                     if has_zombie {
-                        let mut cur = current;
+                        let cur = parked_handle.take().unwrap();
+                        crate::tasks::remove_thread_from_wait_queue(&cur, &target);
                         cur.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&cur);
                         install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
                         return current_stack_ptr;
                     }
-                    crate::tasks::CHILD_WAIT_QUEUE.lock().push_back(current);
                 }
                 crate::tasks::PendingBlock::PipeWait => {
-                    // SMP lost-wakeup closure, same class as Keyboard/Input but
-                    // keyed on a global sequence instead of a probe-able buffer
-                    // (the buffer lives in whichever subsystem parked us: pty,
-                    // pipe, socket, eventfd). A producer can push and call
-                    // wake_pipe_waiters() *after* this thread saw the buffer
-                    // empty but *before* it parks; that wake finds
-                    // PIPE_WAIT_QUEUE empty and is otherwise lost forever, so
-                    // the reader sleeps with data available. If the sequence
-                    // advanced since this thread last checked, resume it so its
-                    // loop re-checks; it will park again if still empty. We hold
-                    // SCHEDULER, which wake_pipe_waiters() also takes, so the
-                    // compare and the enqueue cannot interleave with a wake.
+                    // Register-then-recheck (seq lost-wakeup closure
+                    // without SCHEDULER serialization): push first,
+                    // then compare seq. A wake racing the push either
+                    // drains us (claim; WAKE_PENDING consumed at the
+                    // fallthrough) or bumps PIPE_WAKE_SEQ before our
+                    // compare (resume here and re-check readiness).
+                    let baseline = current.lock().pipe_seq_baseline;
+                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                     let seq = crate::tasks::PIPE_WAKE_SEQ
                         .load(core::sync::atomic::Ordering::Relaxed);
-                    if seq != current.lock().pipe_seq_baseline {
-                        current.lock().pipe_seq_baseline = seq;
-                        current.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&current);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
+                    if seq != baseline {
+                        let cur = parked_handle.take().unwrap();
+                        crate::tasks::remove_thread_from_wait_queue(&cur, &target);
+                        cur.lock().pipe_seq_baseline = seq;
+                        cur.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&cur);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
                         return current_stack_ptr;
                     }
-                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                 }
                 // ponytail: epoll parks on the pipe queue (broad wakes) with
                 // deadline expiry via the tick sweep; see PendingBlock docs.
                 crate::tasks::PendingBlock::EpollWait { .. } => {
+                    // Register-then-recheck (seq lost-wakeup closure
+                    // without SCHEDULER serialization): push first,
+                    // then compare seq. A wake racing the push either
+                    // drains us (claim; WAKE_PENDING consumed at the
+                    // fallthrough) or bumps PIPE_WAKE_SEQ before our
+                    // compare (resume here and re-check readiness).
+                    let baseline = current.lock().pipe_seq_baseline;
+                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                     let seq = crate::tasks::PIPE_WAKE_SEQ
                         .load(core::sync::atomic::Ordering::Relaxed);
-                    if seq != current.lock().pipe_seq_baseline {
-                        current.lock().pipe_seq_baseline = seq;
-                        current.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&current);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
+                    if seq != baseline {
+                        let cur = parked_handle.take().unwrap();
+                        crate::tasks::remove_thread_from_wait_queue(&cur, &target);
+                        cur.lock().pipe_seq_baseline = seq;
+                        cur.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&cur);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
                         return current_stack_ptr;
                     }
-                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                 }
                 crate::tasks::PendingBlock::PipeWaitDeadline { .. } => {
-                    // Identical lost-wakeup closure to the EpollWait arm:
-                    // same queue, same seq baseline; the tick sweep
-                    // expires the deadline and broad pipe wakes arrive
-                    // early on new data.
+                    // Register-then-recheck (see PipeWait arm): push
+                    // first, then compare seq; the tick sweep expires
+                    // the deadline and broad pipe wakes arrive early.
+                    let baseline = current.lock().pipe_seq_baseline;
+                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                     let seq = crate::tasks::PIPE_WAKE_SEQ
                         .load(core::sync::atomic::Ordering::Relaxed);
-                    if seq != current.lock().pipe_seq_baseline {
-                        current.lock().pipe_seq_baseline = seq;
-                        current.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&current);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
+                    if seq != baseline {
+                        let cur = parked_handle.take().unwrap();
+                        crate::tasks::remove_thread_from_wait_queue(&cur, &target);
+                        cur.lock().pipe_seq_baseline = seq;
+                        cur.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&cur);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
                         return current_stack_ptr;
                     }
-                    crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
                 }
                 crate::tasks::PendingBlock::SocketWait { id, .. } => {
                     // Per-socket poll park: register on the socket's own
@@ -943,16 +946,25 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // PipeWait lost-wakeup re-check (seq advanced since the
                 // worker last looked → resume so it re-checks its queue).
                 crate::tasks::PendingBlock::IoWait { .. } => {
+                    // Register-then-recheck (seq lost-wakeup closure
+                    // without SCHEDULER serialization): push first,
+                    // then compare seq. A wake racing the push either
+                    // drains us (claim; WAKE_PENDING consumed at the
+                    // fallthrough) or bumps IO_WAKE_SEQ before our
+                    // compare (resume here and re-check readiness).
+                    let baseline = current.lock().pipe_seq_baseline;
+                    crate::tasks::IO_WAIT_QUEUE.lock().push_back(current);
                     let seq = crate::tasks::IO_WAKE_SEQ
                         .load(core::sync::atomic::Ordering::Relaxed);
-                    if seq != current.lock().pipe_seq_baseline {
-                        current.lock().pipe_seq_baseline = seq;
-                        current.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&current);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
+                    if seq != baseline {
+                        let cur = parked_handle.take().unwrap();
+                        crate::tasks::remove_thread_from_wait_queue(&cur, &target);
+                        cur.lock().pipe_seq_baseline = seq;
+                        cur.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&cur);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
                         return current_stack_ptr;
                     }
-                    crate::tasks::IO_WAIT_QUEUE.lock().push_back(current);
                 }
             }
 
@@ -990,12 +1002,11 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // linked it): fall through to dispatch either way.
             }
 
-            if let Some(mut next) = queue.pop_front() {
+            if let Some(mut next) = crate::sched::RQS[cpu_id as usize].lock().pick_next() {
                 crate::tasks::check_thread(&next.lock(), "block-pop");
                 if next.lock().stack_ptr == 0 {
-                    queue.push_front(next);
+                    { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
                     install_current_atomic(cpu_slot.as_mut().unwrap(), None);
-                    drop(queue);
                     drop(cpu_slot);
                     unsafe {
                         if crate::arch::x86_64::cpu::read_cr3() != crate::arch::x86_64::cpu::KERNEL_CR3 {
@@ -1066,11 +1077,11 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                 // by the next candidate below, or the loop
                                 // breaks to idle with it safely queued.
                                 crate::tasks::fault_stash_clear();
-                                queue.enqueue(next_opt.take().unwrap());
-                                match queue.pop_front() {
+                                { let h = next_opt.take().unwrap(); crate::sched::rq_push(cpu_id as usize, &h, true); }
+                                match crate::sched::RQS[cpu_id as usize].lock().pick_next() {
                                     Some(mut n) => {
                                         if n.lock().stack_ptr == 0 {
-                                            queue.push_front(n);
+                                            { n.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &n, true); }
                                             break None; // will idle
                                         }
                                         let n_proc = { let g = n.lock(); g.process.clone() };
@@ -1105,7 +1116,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             }
                             // SIG_DFL termination: drop locks, then exit this thread group.
                             let t = next_opt.take().unwrap();
-                            drop(queue);
                             drop(cpu_slot);
                             crate::tasks::set_current_thread(Some(t));
                             crate::tasks::exit_signal(code - 128);
@@ -1125,7 +1135,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // safe: SIGCONT clears the stopped flag and the idle
                         // loop picks it up again.
                         install_current_atomic(cpu_slot.as_mut().unwrap(), None);
-                        drop(queue);
                         drop(cpu_slot);
                         unsafe {
                             if crate::arch::x86_64::cpu::read_cr3()
@@ -1143,7 +1152,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             } else {
                 // Nobody else to run — park this CPU into cpu_idle_loop
                 install_current_atomic(cpu_slot.as_mut().unwrap(), None);
-                drop(queue);
                 drop(cpu_slot);
                 unsafe {
                     if crate::arch::x86_64::cpu::read_cr3() != crate::arch::x86_64::cpu::KERNEL_CR3 {
@@ -1179,9 +1187,10 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         .lock()
                         .peek()
                         .map(|h| h.lock().sched_deadline);
-                    let heap_vr = queue.peek_vruntime();
-                    let better = matches!(local_dl, Some(dl) if dl < schedin_dl)
-                        || matches!(heap_vr, Some(vr) if vr < schedin_vr);
+                    // Heap fallback deleted: the global heap is empty by
+                    // construction (enqueue goes to per-CPU RQs); the
+                    // local candidate is the only preemption probe.
+                    let better = matches!(local_dl, Some(dl) if dl < schedin_dl);
                     if !better {
                         // Slice-end arming (Ferrite set_slice_end): fire
                         // the next tick exactly at MIN_RUN expiry for
@@ -1193,7 +1202,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         return current_stack_ptr;
                     }
                 }
-                queue.enqueue(current);
+                crate::sched::rq_push(cpu_id as usize, &current, true);
             }
 
             // Pick-and-dispatch loop.
@@ -1208,7 +1217,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             // userspace. Loop here instead: put the stopped thread back and
             // pick the next candidate while the locks are already held.
             loop {
-                let mut next = match queue.pop_front() {
+                let mut next = match crate::sched::RQS[cpu_id as usize].lock().pick_next() {
                     Some(n) => n,
                     None => {
                         // Nothing runnable. `current` was enqueued above
@@ -1219,7 +1228,6 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // `current_stack_ptr` here would resume a thread the
                         // scheduler just refused to hand out. Park instead.
                         install_current_atomic(cpu_slot.as_mut().unwrap(), None);
-                        drop(queue);
                         drop(cpu_slot);
                         unsafe {
                             if crate::arch::x86_64::cpu::read_cr3()
@@ -1248,9 +1256,8 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     // Unreachable today: only the boot thread can lack a frame,
                     // and while it does it is always `current`. Re-queue and
                     // park rather than resume the wrong context.
-                    queue.push_front(next);
+                    { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
                     install_current_atomic(cpu_slot.as_mut().unwrap(), None);
-                    drop(queue);
                     drop(cpu_slot);
                     unsafe {
                         if crate::arch::x86_64::cpu::read_cr3()
@@ -1289,13 +1296,12 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // again until SIGCONT clears the flag.
                         Err(STOPPED) => {
                             crate::tasks::fault_stash_clear();
-                            queue.enqueue(next);
+                            crate::sched::rq_push(cpu_id as usize, &next, true);
                             continue;
                         }
                         // SIG_DFL termination: drop locks, then exit this thread group.
                         Err(code) => {
                             let t = next;
-                            drop(queue);
                             drop(cpu_slot);
                             crate::tasks::set_current_thread(Some(t));
                             crate::tasks::exit_signal(code - 128);
@@ -1363,14 +1369,13 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     // Stopped before it ever ran again. Put it back so it keeps
                     // its saved frame, and try the next candidate.
                     Err(STOPPED) => {
-                        queue.enqueue(next);
+                        crate::sched::rq_push(cpu_id as usize, &next, true);
                         continue;
                     }
                     Err(code) => {
                         // Stash stays set for exit's clear_child_tid write;
                         // exit_group clears it afterwards.
                         let t = next;
-                        drop(queue);
                         drop(cpu_slot);
                         crate::tasks::set_current_thread(Some(t));
                         crate::tasks::exit_signal(code - 128);
@@ -1400,7 +1405,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
 ///
 /// ```text
 /// let last = RUNNABLE_COUNT.load();          // (1) snapshot
-/// let next = SCHEDULER.lock().pop_front();   // (2) pop attempt
+/// let next = RQS[cpu].lock().pick_next();     // (2) pop attempt (local RQ only)
 /// // --- thread pushed here, count bumped ---
 /// while RUNNABLE_COUNT.load() == last { hlt; }  // (3) races (2)→(3) window
 /// ```
