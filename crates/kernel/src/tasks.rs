@@ -930,6 +930,13 @@ pub struct Thread {
     /// empty-check but before the park, and the wake would otherwise be lost.
     /// See `timer_tick_on_core`'s `PipeWait` arm.
     pub pipe_seq_baseline: u64,
+    /// Cross-CPU single-owner run-queue membership (Ferrite
+    /// Task.state CAS shape): set atomically by sched_rq::enqueue,
+    /// cleared at pick/erase. Racing wakers on different CPUs both
+    /// calling wake_to_local would otherwise link the intrusive
+    /// node into two per-CPU RB trees — the per-queue contains()
+    /// guard cannot see cross-queue placement.
+    pub queued: core::sync::atomic::AtomicBool,
     pub clear_child_tid: Option<u64>,
     /// Saved FPU/SSE state. Only restored when this thread is iretq'd back in,
     /// only saved when the thread is parked/switched out. `Arc` so all clones
@@ -1001,6 +1008,7 @@ impl Clone for Thread {
             pending_block: self.pending_block,
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
+            queued: core::sync::atomic::AtomicBool::new(false),
             clear_child_tid: self.clear_child_tid,
             fpu: self.fpu.clone(),
             uc_fpu: self.uc_fpu.clone(),
@@ -1065,6 +1073,7 @@ impl Thread {
             pending_block: None,
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
+            queued: core::sync::atomic::AtomicBool::new(false),
             clear_child_tid: None,
             fpu: FpuBuf::init(),
             uc_fpu: FpuBuf::init(),

@@ -44,10 +44,21 @@ impl PerCpuRunQueue {
     /// tree stores the raw handle pointer).
     pub fn enqueue(&mut self, t: &ThreadHandle) {
         let node = alloc::sync::Arc::as_ptr(t);
-        // Single-owner guard: racing wake paths (pipe + futex + signal
-        // sweeps) can each try to place the same thread. The intrusive
-        // tree must never link a node twice — skip if already linked.
+        // Cross-CPU single-owner guard: racing wakers on DIFFERENT
+        // CPUs both call wake_to_local -> rq_push into their own
+        // queues; the per-queue contains() below cannot see the
+        // other queue, so the intrusive node would link into two
+        // trees. The atomic queued flag (Ferrite Task.state CAS
+        // shape) admits exactly one winner system-wide.
+        let tp = unsafe { (*node).data_ptr() };
+        let qflag = unsafe { &(*tp).queued };
+        if qflag.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         if self.tree.contains(node) {
+            // Should be unreachable under the flag discipline;
+            // keep the tree guard as belt-and-suspenders.
+            qflag.store(false, core::sync::atomic::Ordering::Release);
             return;
         }
         {
@@ -138,6 +149,10 @@ impl PerCpuRunQueue {
         }
         crate::sched::note_min_vruntime(vr);
         self.tree.erase(chosen);
+        // SAFETY: chosen is live (clone made below from the same raw
+        // handle); clearing the queued flag admits a future enqueue
+        // once this dispatch is installed.
+        unsafe { &*((*chosen).data_ptr()) }.queued.store(false, core::sync::atomic::Ordering::Release);
         // SAFETY: as peek() — clone from raw without disturbing count.
         Some(unsafe {
             let a = alloc::sync::Arc::from_raw(chosen);
@@ -150,6 +165,7 @@ impl PerCpuRunQueue {
     /// Erase a specific linked thread (sleep/exit path). Iterative.
     pub fn remove(&mut self, t: &ThreadHandle) {
         self.tree.erase(alloc::sync::Arc::as_ptr(t));
+        unsafe { &*t.data_ptr() }.queued.store(false, core::sync::atomic::Ordering::Release);
     }
 
     /// Steal the minimum from this (locked) queue for an idle peer:
