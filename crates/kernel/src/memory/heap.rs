@@ -11,9 +11,8 @@ pub const HEAP_START: u64 = 0xFFFF_9000_0000_0000;
 pub const HEAP_SIZE: u64 = 256 * 1024 * 1024; // 256 MiB (tmpfs backing is sparse: pool ftruncate only records size, pages allocate on write)
 
 #[global_allocator]
-pub static ALLOCATOR: crate::arch::sync::spinlock::SpinLock<
-    crate::memory::slab::FixedSizeBlockAllocator,
-> = crate::arch::sync::spinlock::SpinLock::new(crate::memory::slab::FixedSizeBlockAllocator::new());
+pub static ALLOCATOR: crate::memory::slab::PerCpuSlab =
+    crate::memory::slab::PerCpuSlab::new();
 pub fn init_heap(
     mapper: &mut Mapper,
     allocator: &mut impl FrameAllocator,
@@ -33,9 +32,7 @@ pub fn init_heap(
     )?;
 
     unsafe {
-        ALLOCATOR
-            .lock()
-            .init(HEAP_START as *mut u8, HEAP_SIZE as usize);
+        ALLOCATOR.init(HEAP_START as *mut u8, HEAP_SIZE as usize);
     }
 
     Ok(())
