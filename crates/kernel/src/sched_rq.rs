@@ -21,6 +21,74 @@
 use crate::tasks::{thread_process, ThreadHandle};
 use crate::sched_rb::RbTree;
 
+// ---- packed sched_state (Ferrite shape) ----
+// Single CAS truth for task state transitions. `pending_block` remains
+// as payload (park target/deadline/uaddr for selective wakes); enqueue
+// eligibility is decided here, never by pending_block alone.
+pub const ST_NEW: u32 = 0;
+pub const ST_RUNNABLE: u32 = 1;
+pub const ST_RUNNING: u32 = 2;
+pub const ST_SLEEPING: u32 = 3;
+/// Stopped (job control) is not modelled in the word: stopped tasks keep
+/// their Runnable/Running state and pick_next skips them via the process
+/// flag, as before.
+pub const ST_DEAD: u32 = 5;
+pub const OC_OFF: u32 = 0;
+pub const OC_ON: u32 = 1;
+pub const OC_WAKE_PENDING: u32 = 2;
+
+pub const fn pack_state(st: u32, oc: u32) -> u32 {
+    st | (oc << 8)
+}
+
+fn sched_state_ref(t: &ThreadHandle) -> &core::sync::atomic::AtomicU32 {
+    // SAFETY: caller holds a ThreadHandle (Arc) clone for the whole
+    // access, so the Thread inside the SpinLock is alive; sched_state
+    // is only ever touched atomically, so there is no data race on
+    // the word itself.
+    unsafe { &(*t.data_ptr()).sched_state }
+}
+
+pub fn state_of(t: &ThreadHandle) -> u32 {
+    sched_state_ref(t).load(core::sync::atomic::Ordering::Acquire) & 0xff
+}
+
+pub fn on_cpu_of(t: &ThreadHandle) -> u32 {
+    (sched_state_ref(t).load(core::sync::atomic::Ordering::Acquire) >> 8) & 0xff
+}
+
+pub fn force_state(t: &ThreadHandle, st: u32, oc: u32) {
+    sched_state_ref(t).store(pack_state(st, oc), core::sync::atomic::Ordering::Release);
+}
+
+pub fn mark_dead(t: &ThreadHandle) {
+    force_state(t, ST_DEAD, OC_OFF);
+}
+
+/// Clear a pending wake (WAKE_PENDING -> ON), preserving task state.
+/// Used when a wake lands while the task is running: the park branch
+/// consumes it to skip parking, resume arms clear it on immediate
+/// resume, and preempt-enqueue clears it by transitioning to Runnable.
+pub fn clear_wake_pending(t: &ThreadHandle) {
+    let cell = sched_state_ref(t);
+    let mut cur = cell.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        if (cur >> 8) & 0xff != OC_WAKE_PENDING {
+            return;
+        }
+        let next = pack_state(cur & 0xff, OC_ON);
+        match cell.compare_exchange_weak(
+            cur,
+            next,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(v) => cur = v,
+        }
+    }
+}
+
 pub struct PerCpuRunQueue {
     tree: RbTree,
     pub min_vruntime: u64,

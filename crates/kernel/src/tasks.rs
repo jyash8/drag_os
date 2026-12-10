@@ -937,6 +937,13 @@ pub struct Thread {
     /// node into two per-CPU RB trees — the per-queue contains()
     /// guard cannot see cross-queue placement.
     pub queued: core::sync::atomic::AtomicBool,
+    /// Packed scheduler state word (Ferrite `sched_state` shape):
+    /// `(State, on_cpu)` in one AtomicU32 -- the single CAS truth for
+    /// sleep/runnable/running/dead transitions. Access only via the
+    /// real Thread object (ThreadHandle data_ptr / t.lock()), never
+    /// through a value clone: current_thread() snapshots would carry
+    /// a stale copy. See sched_rq.rs state helpers.
+    pub sched_state: core::sync::atomic::AtomicU32,
     pub clear_child_tid: Option<u64>,
     /// Saved FPU/SSE state. Only restored when this thread is iretq'd back in,
     /// only saved when the thread is parked/switched out. `Arc` so all clones
@@ -1009,6 +1016,9 @@ impl Clone for Thread {
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
             queued: core::sync::atomic::AtomicBool::new(false),
+            sched_state: core::sync::atomic::AtomicU32::new(
+                self.sched_state.load(core::sync::atomic::Ordering::Relaxed),
+            ),
             clear_child_tid: self.clear_child_tid,
             fpu: self.fpu.clone(),
             uc_fpu: self.uc_fpu.clone(),
@@ -1074,6 +1084,10 @@ impl Thread {
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
             queued: core::sync::atomic::AtomicBool::new(false),
+            sched_state: core::sync::atomic::AtomicU32::new(crate::sched_rq::pack_state(
+                crate::sched_rq::ST_NEW,
+                crate::sched_rq::OC_OFF,
+            )),
             clear_child_tid: None,
             fpu: FpuBuf::init(),
             uc_fpu: FpuBuf::init(),
