@@ -2474,10 +2474,22 @@ pub fn wake_socket_id(id: u64) {
     if waiters.is_empty() {
         return;
     }
-    for t in &waiters {
-        t.lock().pending_block = None;
-    }
-    for t in &waiters {
+    // Claim-gated wake (see wake_pipe_waiters): only waiters still
+    // parked (pending_block Some) transition to runnable here. A
+    // waiter already claimed by another path and still lingering in
+    // the queue until self-removal must not be enqueued again.
+    let claimed: alloc::vec::Vec<crate::tasks::ThreadHandle> = waiters
+        .into_iter()
+        .filter(|t| {
+            let mut g = t.lock();
+            let claimed = g.pending_block.is_some();
+            if claimed {
+                g.pending_block = None;
+            }
+            claimed
+        })
+        .collect();
+    for t in &claimed {
         crate::sched::wake_to_local(t, 4);
     }
 }

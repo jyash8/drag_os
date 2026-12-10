@@ -325,12 +325,24 @@ pub(crate) fn wake_pipe_waiters() {
     let mut wq = PIPE_WAIT_QUEUE.lock();
     let mut woken: Vec<ThreadHandle> = Vec::new();
     while let Some(t) = wq.pop_front() {
-        {
+        let claimed = {
             let mut g = t.lock();
-            g.pending_block = None;
-            g.pipe_seq_baseline = seq;
+            // Parked->runnable claim: only the waker that transitions
+            // pending_block Some->None may enqueue. A thread already
+            // claimed (woken, picked, running) still lingering in this
+            // queue until self-removal must NOT be enqueued again --
+            // that double-dispatches it (current on two CPUs at once,
+            // corrupted saved frames). Mirrors expire_timers' claim.
+            let claimed = g.pending_block.is_some();
+            if claimed {
+                g.pending_block = None;
+                g.pipe_seq_baseline = seq;
+            }
+            claimed
+        };
+        if claimed {
+            woken.push(t);
         }
-        woken.push(t);
     }
     drop(wq);
     drop(sched);
@@ -370,8 +382,23 @@ pub(crate) fn wake_input_waiters() {
     let mut wq = INPUT_WAIT_QUEUE.lock();
     let mut woken: Vec<ThreadHandle> = Vec::new();
     while let Some(t) = wq.pop_front() {
-        t.lock().pending_block = None;
-        woken.push(t);
+        let claimed = {
+            let mut g = t.lock();
+            // Parked->runnable claim: only the waker that transitions
+            // pending_block Some->None may enqueue. A thread already
+            // claimed (woken, picked, running) still lingering in this
+            // queue until self-removal must NOT be enqueued again --
+            // that double-dispatches it (current on two CPUs at once,
+            // corrupted saved frames). Mirrors expire_timers' claim.
+            let claimed = g.pending_block.is_some();
+            if claimed {
+                g.pending_block = None;
+            }
+            claimed
+        };
+        if claimed {
+            woken.push(t);
+        }
     }
     drop(wq);
     drop(sched);
@@ -389,8 +416,23 @@ pub(crate) fn wake_keyboard_waiters() {
     let mut wq = KEYBOARD_WAIT_QUEUE.lock();
     let mut woken: Vec<ThreadHandle> = Vec::new();
     while let Some(t) = wq.pop_front() {
-        t.lock().pending_block = None;
-        woken.push(t);
+        let claimed = {
+            let mut g = t.lock();
+            // Parked->runnable claim: only the waker that transitions
+            // pending_block Some->None may enqueue. A thread already
+            // claimed (woken, picked, running) still lingering in this
+            // queue until self-removal must NOT be enqueued again --
+            // that double-dispatches it (current on two CPUs at once,
+            // corrupted saved frames). Mirrors expire_timers' claim.
+            let claimed = g.pending_block.is_some();
+            if claimed {
+                g.pending_block = None;
+            }
+            claimed
+        };
+        if claimed {
+            woken.push(t);
+        }
     }
     drop(wq);
     drop(sched);
