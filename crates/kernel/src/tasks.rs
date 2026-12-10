@@ -1141,6 +1141,36 @@ pub fn thread_process(h: &ThreadHandle) -> alloc::sync::Arc<SpinLock<Process>> {
 #[track_caller]
 pub fn current_thread() -> Option<ThreadHandle> {
     let cpu_id = crate::smp::current_cpu_id();
+    // Lock-free fast path (Ferrite current() shape, stage 1: atomic
+    // load via CPU_STATES index; GS-relative asm deferred). The
+    // IRQ-masked load+clone window excludes same-CPU switch/drop
+    // interleaving (only this CPU writes its own slot, and
+    // install_current_atomic stores the ptr before dropping the old
+    // Arc), so a non-null loaded ptr is always live. Null
+    // (transition/early boot) falls back to the locked slot below.
+    let was_enabled = crate::interrupts::interrupts_enabled();
+    if was_enabled {
+        crate::arch::x86_64::cpu::cli();
+    }
+    let raw = crate::smp::with_cpu_state(|st| {
+        st.current_data.load(core::sync::atomic::Ordering::Acquire)
+    });
+    let out = if raw.is_null() {
+        None
+    } else {
+        // SAFETY: see above. from_raw+clone+forget nets exactly one
+        // strong ref for the returned handle.
+        let a = unsafe { alloc::sync::Arc::from_raw(raw) };
+        let o = a.clone();
+        core::mem::forget(a);
+        Some(o)
+    };
+    if was_enabled {
+        crate::arch::x86_64::cpu::sti();
+    }
+    if let Some(o) = out {
+        return Some(o);
+    }
     let cpu_slot = &CPUS[cpu_id as usize];
     cpu_slot.lock().as_ref().unwrap().current.clone()
 }
@@ -1148,9 +1178,7 @@ pub fn current_thread() -> Option<ThreadHandle> {
 /// Returns the current process for the CPU running this code.
 #[track_caller]
 pub fn current_process() -> Option<Arc<SpinLock<Process>>> {
-    let cpu_id = crate::smp::current_cpu_id();
-    let cpu_slot = &CPUS[cpu_id as usize];
-    cpu_slot.lock().as_ref().unwrap().current.as_ref().map(|t| t.lock().process.clone())
+    current_thread().map(|t| t.lock().process.clone())
 }
 
 /// Returns the PID of the current thread.
@@ -1165,7 +1193,8 @@ pub fn get_current_pid() -> u64 {
 #[track_caller]
 pub fn set_current_thread(t: Option<ThreadHandle>) {
     let cpu_id = crate::smp::current_cpu_id();
-    CPUS[cpu_id as usize].lock().as_mut().unwrap().current = t;
+    let mut slot = CPUS[cpu_id as usize].lock();
+    crate::smp::install_current_atomic(slot.as_mut().unwrap(), t);
 }
 
 /// Per-CPU fault-path process stash. resume_with_signals() touches user

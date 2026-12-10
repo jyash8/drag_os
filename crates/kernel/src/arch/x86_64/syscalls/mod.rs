@@ -271,6 +271,12 @@ pub struct CpuState {
     /// away — a nested fault on this CPU would re-enter the
     /// shootdown lock (same-CPU reentry) mid-wait.
     pub no_preempt: u64,
+    /// Lock-free current-thread data pointer (Arc data ptr of the
+    /// installed ThreadHandle, null when the slot is empty or mid-
+    /// transition). tasks::current_thread fast path (Ferrite
+    /// current() shape; GS-relative asm load deferred). Appended
+    /// last: asm touches only offsets 0..32 above.
+    pub current_data: core::sync::atomic::AtomicPtr<crate::arch::sync::spinlock::SpinLock<crate::tasks::Thread>>,
 }
 
 pub const SYSCALL_STACK_SIZE: usize = 16384;
@@ -287,6 +293,7 @@ pub static mut CPU_STATE: CpuState = CpuState {
     slice_end_tsc: 0,
     timer_armed_tsc: 0,
     no_preempt: 0,
+    current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
 };
 
 // The shell's register state while a user program runs (saved/restored by

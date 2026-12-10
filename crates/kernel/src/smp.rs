@@ -60,10 +60,10 @@ pub struct CpuStateArray([core::cell::UnsafeCell<CpuState>; MAX_CPUS]);
 unsafe impl Sync for CpuStateArray {}
 
 pub static CPU_STATES: CpuStateArray = CpuStateArray([
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
 ]);
 
 /// Flipped to `false` once `detect_cpu_count()` has finished populating
@@ -270,6 +270,46 @@ pub fn current_cpu_id() -> u32 {
         panic!("current_cpu_id: APIC ID {} not in lookup table — called after early boot on unknown core", lapic_id);
     }
     idx as u32
+}
+
+/// Install `h` as `slot`'s current and publish it to the lock-free
+/// `current_data` atomic (tasks::current_thread fast path). The
+/// atomic store happens BEFORE the slot assignment drops any previous
+/// Arc, so a lock-free reader (IRQs masked across load+clone) always
+/// sees a live allocation. Writers run only on the owning CPU
+/// (established slot discipline); `slot` must be this CPU's slot.
+pub(crate) fn install_current_atomic(
+    slot: &mut CpuLocal,
+    h: Option<crate::tasks::ThreadHandle>,
+) {
+    let cpu = current_cpu_id() as usize;
+    let raw = h
+        .as_ref()
+        .map(|x| alloc::sync::Arc::as_ptr(x) as *mut _)
+        .unwrap_or(core::ptr::null_mut());
+    // SAFETY: CPU_STATES[cpu] is this CPU's own cell (slot discipline:
+    // only the owning CPU installs its current).
+    unsafe {
+        (*CPU_STATES.0[cpu].get())
+            .current_data
+            .store(raw, Ordering::Release);
+    }
+    slot.current = h;
+}
+
+/// Take `slot`'s current, clearing the lock-free pointer first
+/// (readers fall back to the locked slot during the transition).
+pub(crate) fn take_current_atomic(
+    slot: &mut CpuLocal,
+) -> Option<crate::tasks::ThreadHandle> {
+    let cpu = current_cpu_id() as usize;
+    // SAFETY: as install_current_atomic.
+    unsafe {
+        (*CPU_STATES.0[cpu].get())
+            .current_data
+            .store(core::ptr::null_mut(), Ordering::Release);
+    }
+    slot.current.take()
 }
 
 /// Calls the closure with a mutable reference to this CPU's `CpuState`.
@@ -583,7 +623,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
     let cpu_id = current_cpu_id();
     let mut cpu_slot = CPUS[cpu_id as usize].lock();
 
-    if let Some(current) = cpu_slot.as_mut().unwrap().current.take() {
+    if let Some(current) = take_current_atomic(cpu_slot.as_mut().unwrap()) {
         // Dead sibling (exec purge marked it while it was current
         // here): exit instead of continuing in the torn-down AS.
         // Voluntary exits never mark Dead (see exit_thread_internal),
@@ -686,7 +726,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         drop(wq);
                         resumed.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&resumed);
-                        cpu_slot.as_mut().unwrap().current = Some(resumed);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
                         return current_stack_ptr;
                     }
                     drop(wq);
@@ -702,7 +742,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let mut cur = current;
                         cur.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&cur);
-                        cpu_slot.as_mut().unwrap().current = Some(cur);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
                         return current_stack_ptr;
                     }
                     crate::tasks::CHILD_WAIT_QUEUE.lock().push_back(current);
@@ -726,7 +766,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&current);
-                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
                         return current_stack_ptr;
                     }
                     crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
@@ -740,7 +780,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&current);
-                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
                         return current_stack_ptr;
                     }
                     crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
@@ -756,7 +796,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&current);
-                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
                         return current_stack_ptr;
                     }
                     crate::tasks::PIPE_WAIT_QUEUE.lock().push_back(current);
@@ -774,7 +814,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                 let resumed = entry.q.lock().pop_back().unwrap();
                                 resumed.lock().pending_block = None;
                                 crate::sched_rq::clear_wake_pending(&resumed);
-                                cpu_slot.as_mut().unwrap().current = Some(resumed);
+                                install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
                                 return current_stack_ptr;
                             }
                         }
@@ -798,7 +838,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         drop(wq);
                         resumed.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&resumed);
-                        cpu_slot.as_mut().unwrap().current = Some(resumed);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
                         return current_stack_ptr;
                     }
                 }
@@ -814,7 +854,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         drop(wq);
                         resumed.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&resumed);
-                        cpu_slot.as_mut().unwrap().current = Some(resumed);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
                         return current_stack_ptr;
                     }
                     drop(wq);
@@ -850,7 +890,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         drop(wq);
                         resumed.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&resumed);
-                        cpu_slot.as_mut().unwrap().current = Some(resumed);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
                         return current_stack_ptr;
                     }
                     drop(wq);
@@ -867,7 +907,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         drop(wq);
                         resumed.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&resumed);
-                        cpu_slot.as_mut().unwrap().current = Some(resumed);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
                         return current_stack_ptr;
                     }
                     drop(wq);
@@ -882,7 +922,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         current.lock().pipe_seq_baseline = seq;
                         current.lock().pending_block = None;
                         crate::sched_rq::clear_wake_pending(&current);
-                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
                         return current_stack_ptr;
                     }
                     crate::tasks::IO_WAIT_QUEUE.lock().push_back(current);
@@ -910,7 +950,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     crate::tasks::remove_thread_from_wait_queue(&h, &target);
                     crate::sched_rq::clear_wake_pending(&h);
                     h.lock().pending_block = None;
-                    cpu_slot.as_mut().unwrap().current = Some(h);
+                    install_current_atomic(cpu_slot.as_mut().unwrap(), Some(h));
                     return current_stack_ptr;
                 }
                 crate::sched_rq::force_state(
@@ -924,7 +964,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 crate::tasks::check_thread(&next.lock(), "block-pop");
                 if next.lock().stack_ptr == 0 {
                     queue.push_front(next);
-                    cpu_slot.as_mut().unwrap().current = None;
+                    install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                     drop(queue);
                     drop(cpu_slot);
                     unsafe {
@@ -1045,7 +1085,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     Some(new_rsp) => {
                         let next = next_opt.take().unwrap();
                         next.lock().fpu_restore();
-                        cpu_slot.as_mut().unwrap().current = Some(next);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(next));
                         return new_rsp;
                     }
                     None => {
@@ -1053,7 +1093,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // thread is back on the run queue, so parking here is
                         // safe: SIGCONT clears the stopped flag and the idle
                         // loop picks it up again.
-                        cpu_slot.as_mut().unwrap().current = None;
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                         drop(queue);
                         drop(cpu_slot);
                         unsafe {
@@ -1071,7 +1111,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 }
             } else {
                 // Nobody else to run — park this CPU into cpu_idle_loop
-                cpu_slot.as_mut().unwrap().current = None;
+                install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                 drop(queue);
                 drop(cpu_slot);
                 unsafe {
@@ -1118,7 +1158,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // rearm clamp (AP rearm targets slice_end_tsc;
                         // CPU0 rearm takes the min with the wheel).
                         with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
-                        cpu_slot.as_mut().unwrap().current = Some(current);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
                         return current_stack_ptr;
                     }
                 }
@@ -1147,7 +1187,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // there is nothing to iretq into -- returning
                         // `current_stack_ptr` here would resume a thread the
                         // scheduler just refused to hand out. Park instead.
-                        cpu_slot.as_mut().unwrap().current = None;
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                         drop(queue);
                         drop(cpu_slot);
                         unsafe {
@@ -1171,14 +1211,14 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         // point. Keep it `current` and return; it must NOT stay
                         // in the run queue, or a thread that is both `current`
                         // and enqueued trips INV3 the moment it parks.
-                        cpu_slot.as_mut().unwrap().current = Some(next);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(next));
                         return current_stack_ptr;
                     }
                     // Unreachable today: only the boot thread can lack a frame,
                     // and while it does it is always `current`. Re-queue and
                     // park rather than resume the wrong context.
                     queue.push_front(next);
-                    cpu_slot.as_mut().unwrap().current = None;
+                    install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                     drop(queue);
                     drop(cpu_slot);
                     unsafe {
@@ -1210,7 +1250,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     match r {
                         Ok(sp) => {
                             next.lock().fpu_restore();
-                            cpu_slot.as_mut().unwrap().current = Some(next);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(next));
                             return sp;
                         }
                         // Stopped: it stays in the run queue but pick_next now
@@ -1308,7 +1348,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
 
                 let new_rsp = sp;
                 next.lock().fpu_restore();
-                cpu_slot.as_mut().unwrap().current = Some(next);
+                install_current_atomic(cpu_slot.as_mut().unwrap(), Some(next));
                 return new_rsp;
             }
         }
@@ -1612,13 +1652,13 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
         Err(code) => {
             // Stash stays set for exit's clear_child_tid write;
             // exit_current_thread clears it afterwards.
-            cpu_slot.as_mut().unwrap().current = Some(t);
+            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(t));
             drop(cpu_slot);
             crate::tasks::exit_signal(code - 128);
         }
     };
     { let g = t.lock(); g.fpu_restore(); }
-    cpu_slot.as_mut().unwrap().current = Some(t);
+    install_current_atomic(cpu_slot.as_mut().unwrap(), Some(t));
     drop(cpu_slot);
     // NOTE: do NOT sti() here. IF stays 0 through switch_to_stack_and_iretq;
     // the iretq re-enables interrupts atomically with entering user mode. An
