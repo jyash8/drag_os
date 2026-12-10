@@ -436,6 +436,8 @@ pub struct RawSpinLock<T> {
     is_locked: AtomicBool,
     holder_cpu: AtomicU8,
     holder_line: AtomicU32,
+    holder_file: AtomicU64,
+    holder_file_len: AtomicU32,
     name: [u8; 32],
     data: UnsafeCell<T>,
 }
@@ -449,6 +451,8 @@ impl<T> RawSpinLock<T> {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_line: AtomicU32::new(0),
+            holder_file: AtomicU64::new(0),
+            holder_file_len: AtomicU32::new(0),
             name: Self::make_name("unnamed"),
             data: UnsafeCell::new(data),
         }
@@ -459,6 +463,8 @@ impl<T> RawSpinLock<T> {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_line: AtomicU32::new(0),
+            holder_file: AtomicU64::new(0),
+            holder_file_len: AtomicU32::new(0),
             name: Self::make_name(name),
             data: UnsafeCell::new(data),
         }
@@ -499,14 +505,24 @@ impl<T> RawSpinLock<T> {
                         end += 1;
                     }
                     let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
+                    let hf_len = self.holder_file_len.load(Ordering::Relaxed) as usize;
+                    let hf_ptr = self.holder_file.load(Ordering::Relaxed) as *const u8;
+                    let hf = if hf_ptr.is_null() || hf_len == 0 {
+                        "?"
+                    } else {
+                        // SAFETY: holder_file points at a static str
+                        // (Location::file) recorded at acquire time.
+                        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(hf_ptr, hf_len)) }
+                    };
                     panic!(
-                        "RAW SPIN DEADLOCK on {:#x} ({}) my_cpu={} caller={}:{} holder_cpu={} holder_line={}",
+                        "RAW SPIN DEADLOCK on {:#x} ({}) my_cpu={} caller={}:{} holder_cpu={} holder={}:{}",
                         self as *const _ as usize,
                         name_str,
                         crate::smp::current_cpu_id(),
                         caller_loc.file(),
                         caller_loc.line(),
                         self.holder_cpu.load(Ordering::Relaxed),
+                        hf,
                         self.holder_line.load(Ordering::Relaxed),
                     );
                 }
@@ -516,6 +532,10 @@ impl<T> RawSpinLock<T> {
         self.holder_cpu
             .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
         self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
+        self.holder_file
+            .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
+        self.holder_file_len
+            .store(caller_loc.file().len() as u32, Ordering::Relaxed);
         RawSpinLockGuard { lock: self }
     }
 

@@ -174,23 +174,35 @@ impl BootInfoFrameAllocator {
         (total_bytes, usable_bytes)
     }
 
+    // Doubly-linked intrusive freelists: offset 0 = next,
+    // offset 8 = prev, offset 16 = FREE_MAGIC while free. O(1)
+    // unlink keeps coalescing walks off the FRAME lock's critical
+    // path (batch teardown frees are O(1) each, not O(list)).
     // SAFETY (all list ops): `addr` is a free buddy block inside a
-    // Usable region; HHDM maps all RAM (AGENTS §16.5), so writing the
-    // intrusive next pointer at its first 8 bytes is sound. Block
+    // Usable region; HHDM maps all RAM (AGENTS §16.5), so writing
+    // the intrusive links at its first 24 bytes is sound. Block
     // contents are otherwise dead (free frames hold no live data —
     // teardown clears PTEs and flushes TLBs before dealloc).
-    fn set_next(&self, addr: u64, next: u64) {
+    const FREE_MAGIC: u64 = 0xB0DD_1E55_FEE1_F00D;
+
+    fn set_word(&self, addr: u64, off: u64, v: u64) {
         unsafe {
-            *((addr + shared::boot::boot_info::HHDM_BASE.0) as *mut u64) = next;
+            *((addr + shared::boot::boot_info::HHDM_BASE.0 + off) as *mut u64) = v;
         }
     }
 
-    fn get_next(&self, addr: u64) -> u64 {
-        unsafe { *((addr + shared::boot::boot_info::HHDM_BASE.0) as *const u64) }
+    fn get_word(&self, addr: u64, off: u64) -> u64 {
+        unsafe { *((addr + shared::boot::boot_info::HHDM_BASE.0 + off) as *const u64) }
     }
 
     fn push_block(&mut self, addr: u64, order: usize) {
-        self.set_next(addr, self.heads[order]);
+        let head = self.heads[order];
+        self.set_word(addr, 0, head);
+        self.set_word(addr, 8, NONE);
+        self.set_word(addr, 16, Self::FREE_MAGIC);
+        if head != NONE {
+            self.set_word(head, 8, addr);
+        }
         self.heads[order] = addr;
         self.counts[order] += 1;
         self.free_blocks += 1;
@@ -200,32 +212,38 @@ impl BootInfoFrameAllocator {
     fn pop_block(&mut self, order: usize) -> u64 {
         let addr = self.heads[order];
         debug_assert!(addr != NONE);
-        self.heads[order] = self.get_next(addr);
+        let next = self.get_word(addr, 0);
+        self.heads[order] = next;
+        if next != NONE {
+            self.set_word(next, 8, NONE);
+        }
+        self.set_word(addr, 16, 0);
         self.counts[order] -= 1;
         self.free_blocks -= 1;
         addr
     }
 
-    /// Unlink `target` from order's list. Returns true if present.
+    /// Unlink `target` from order's list in O(1) via its prev/next
+    /// words. Returns true iff the block was free (magic present).
     fn remove_block(&mut self, target: u64, order: usize) -> bool {
-        let mut cur = self.heads[order];
-        let mut prev: u64 = NONE;
-        while cur != NONE {
-            let next = self.get_next(cur);
-            if cur == target {
-                if prev == NONE {
-                    self.heads[order] = next;
-                } else {
-                    self.set_next(prev, next);
-                }
-                self.counts[order] -= 1;
-                self.free_blocks -= 1;
-                return true;
-            }
-            prev = cur;
-            cur = next;
+        if self.get_word(target, 16) != Self::FREE_MAGIC {
+            return false;
         }
-        false
+        let prev = self.get_word(target, 8);
+        let next = self.get_word(target, 0);
+        if prev == NONE {
+            debug_assert!(self.heads[order] == target);
+            self.heads[order] = next;
+        } else {
+            self.set_word(prev, 0, next);
+        }
+        if next != NONE {
+            self.set_word(next, 8, prev);
+        }
+        self.set_word(target, 16, 0);
+        self.counts[order] -= 1;
+        self.free_blocks -= 1;
+        true
     }
 }
 
