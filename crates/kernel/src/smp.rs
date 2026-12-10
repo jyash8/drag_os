@@ -1112,6 +1112,12 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     let better = matches!(local_dl, Some(dl) if dl < schedin_dl)
                         || matches!(heap_vr, Some(vr) if vr < schedin_vr);
                     if !better {
+                        // Slice-end arming (Ferrite set_slice_end): fire
+                        // the next tick exactly at MIN_RUN expiry for
+                        // this dispatch instead of relying on the <=4ms
+                        // rearm clamp (AP rearm targets slice_end_tsc;
+                        // CPU0 rearm takes the min with the wheel).
+                        with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
                         cpu_slot.as_mut().unwrap().current = Some(current);
                         return current_stack_ptr;
                     }

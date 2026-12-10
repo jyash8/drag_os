@@ -76,6 +76,27 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
         }
     }
     rq_push(cpu, t, false);
+    // Ferrite wakeup slice-end: the woken thread lands on THIS cpu; if
+    // it wants the CPU (vruntime beats the runner's dispatch-time
+    // vruntime -- the MIN_RUN gate's `better` test) but the runner is
+    // still inside MIN_RUN, arm slice_end at MIN_RUN expiry so
+    // preemption lands then instead of at the 4ms slice end.
+    if let Some(cur) = crate::tasks::current_thread() {
+        // SAFETY: _rdtsc is a bare register read.
+        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
+        let woken_vr = t.lock().vruntime;
+        let (schedin_tsc, schedin_vr) = {
+            let g = cur.lock();
+            (g.last_sched_in_tsc, g.vruntime_at_sched_in)
+        };
+        if schedin_tsc != 0
+            && now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
+            && woken_vr < schedin_vr
+        {
+            crate::smp::with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
+        }
+    }
 }
 
 

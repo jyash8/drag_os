@@ -688,10 +688,23 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             // TSC-based; RX is IRQ-driven with tick poll as fallback).
             let nd = GLOBAL_NEXT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
             let now_ticks = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
-            if nd == u64::MAX || nd <= now_ticks {
+            let wheel_us = if nd == u64::MAX || nd <= now_ticks {
                 crate::arch::x86_64::apic::lapic_period_us()
             } else {
                 (((nd - now_ticks) * 1000) as u32).clamp(50, 4000)
+            };
+            // Slice-end arming (MIN_RUN gate expiry): fire no later
+            // than the armed slice end either; APs rearm to slice_end
+            // alone (branch below).
+            let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
+            // SAFETY: _rdtsc is a bare register read.
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            if slice_end == 0 || slice_end <= now_tsc {
+                wheel_us
+            } else {
+                let khz = crate::prof::tsc_khz().max(1);
+                let rem_us = ((slice_end - now_tsc) * 1000 / khz) as u32;
+                wheel_us.min(rem_us.clamp(50, 4000))
             }
         } else {
             let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
