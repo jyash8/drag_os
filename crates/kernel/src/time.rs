@@ -55,7 +55,12 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
 /// lock-free. Returns woken count.
 pub fn expire_timers(now: u64) -> usize {
     let due: alloc::vec::Vec<crate::tasks::ThreadHandle> = {
-        let mut w = TIMER_WHEEL.lock();
+        // Tick context (pre-EOI): NEVER block on the wheel lock — the
+        // interrupted thread on this CPU may hold it (register path);
+        // a blocking acquire self-deadlocks the CPU0 tick and freezes
+        // TICKS globally (observed at clone/park storms). Contention
+        // defers expiry to the next tick (entries stay queued).
+        let Some(mut w) = TIMER_WHEEL.try_lock() else { return 0 };
         let mut due = alloc::vec::Vec::new();
         loop {
             let first = w.map.keys().next().copied();
