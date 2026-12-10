@@ -705,7 +705,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
             // diverge per-process copies. SIGSEGV (shared pages are
             // installed writable; a RO one is genuinely protected).
             return CowOutcome::Failed;
-        } else {
+        } else if entry.is_present() {
             // Already a private frame (post-COW-break copy or anon),
             // currently RO under a writable VMA — e.g. a RELRO page
             // whose stores land after the PTE was read-protected while
@@ -715,13 +715,18 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
             invlpg(cr2);
             return CowOutcome::Handled;
         }
+        // !present private entry (COW clear-window sentinel, see the
+        // copy branch): fall through so the copy branch snapshots the
+        // kept address and installs a private copy. Flipping WRITABLE
+        // on a not-present entry fault-loops into the anon demand
+        // path and zero-fills the page.
     }
     let frame = entry.address().as_u64() >> 12;
     let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| zf.0 >> 12 == frame);
     // MAP_SHARED pages must stay shared: flip writable in place so all writers
     // see each other's writes instead of splitting into private copies
     // (Wayland client render buffers are FILE_CACHE + MAP_SHARED).
-    if (!is_file_cache || is_map_shared) && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
+    if entry.is_present() && (!is_file_cache || is_map_shared) && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
         // Last owner (or shared buffer): flip writable in place, no copy.
         // COUNTED_SHARED must clear too: count just hit 0, so this PTE is
         // now the sole private reference. Leaving the bit set makes the
@@ -758,6 +763,33 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
         core::ptr::copy_nonoverlapping(src, dst, PAGE_SIZE as usize);
     }
 
+    // Clear -> flush -> install (Linux wp_page_copy ptep_clear_flush):
+    // remove the old translation from every TLB BEFORE the new RW
+    // frame becomes visible, so no CPU can read the old frame via a
+    // stale RO entry after the new frame is published to (the
+    // faulting thread storing a pointer + flag pair through the new
+    // frame while a sibling reads the old frame through its stale
+    // RO entry is the exact torn-read shape behind pid6's arena
+    // crashes and COW_CONC hangs). The cleared PTE keeps addr+flags
+    // as a sentinel: sibling faults in the window take the copy
+    // branch (flips are !present-guarded above) and copy the old
+    // frame; the install loser frees its speculative copy in the
+    // recheck below. mm-read stays held across the flush so no
+    // unmap/remap interleaves; the install lock is dropped across
+    // it (shootdown ack IPIs need no PT lock).
+    {
+        let pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        if let Some(e) = leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
+            if e.address() == expected_addr && e.is_present() {
+                e.clear_flags(PageTableFlags::PRESENT);
+            }
+        }
+        drop(pt);
+    }
+    if let Some(proc) = crate::tasks::fault_process() {
+        crate::smp::flush_tlb_page_mm(&proc, cr2);
+    }
+
     pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
         Some(e) => e,
@@ -785,7 +817,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
         };
     }
     entry.set_address(new_frame);
-    entry.set_flags(PageTableFlags::WRITABLE);
+    entry.set_flags(PageTableFlags::WRITABLE | PageTableFlags::PRESENT);
     entry.clear_flags(PageTableFlags::COW | PageTableFlags::FILE_CACHE);
 
     invlpg(cr2);
