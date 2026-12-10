@@ -200,7 +200,8 @@ pub fn tick_update_cpu0() {
     let mut due_fns: [Option<TimerCallback>; MAX_TIMERS] = [None; MAX_TIMERS];
     let mut due_len = 0usize;
     {
-        let mut armed = ARMED.lock();
+        // Tick context: never block pre-EOI (see wake_expired_waiters).
+        let Some(mut armed) = ARMED.try_lock() else { return };
         let mut i = 0;
         while i < armed.len {
             let timer = armed.slots[i];

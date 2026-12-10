@@ -80,6 +80,22 @@ pub enum PendingBlock {
     IoWait { ring_id: u64 },
 }
 
+impl PendingBlock {
+    /// Expiry deadline (TICKS) for timed variants; None = event-only.
+    pub fn deadline(&self) -> Option<u64> {
+        match self {
+            PendingBlock::Futex { deadline, .. }
+            | PendingBlock::Sleep { deadline }
+            | PendingBlock::EpollWait { deadline }
+            | PendingBlock::PipeWaitDeadline { deadline }
+            | PendingBlock::SocketWait { deadline, .. }
+            | PendingBlock::Syncobj { deadline, .. }
+            | PendingBlock::VirtgpuFence { deadline, .. } => Some(*deadline),
+            _ => None,
+        }
+    }
+}
+
 /// Dump every thread's scheduling state: runnable, running, and blocked (with
 /// the reason it is blocked on).
 ///
@@ -95,7 +111,10 @@ pub enum PendingBlock {
 pub(crate) fn dump_thread_states(reason: &str) {
     use alloc::string::ToString;
     fn line(t: &ThreadHandle, class: &str, queue: &str) {
-        let g = t.lock();
+        let Some(g) = t.try_lock() else {
+            crate::dprintln!("  [{:<8}] {:<14} tid=<contended>", class, queue);
+            return;
+        };
         let (pid, exe) = g
             .process
             .try_lock()
@@ -200,7 +219,10 @@ pub(crate) fn dump_thread_states(reason: &str) {
     // Blocked, per queue.
     macro_rules! dump_q {
         ($q:expr, $name:expr) => {{
-            let v: Vec<ThreadHandle> = $q.lock().iter().cloned().collect();
+            let v: Vec<ThreadHandle> = match $q.try_lock() {
+                Some(g) => g.iter().cloned().collect(),
+                None => alloc::vec::Vec::new(),
+            };
             if !v.is_empty() {
                 crate::dprintln!("[threads] blocked in {}: {}", $name, v.len());
                 for t in &v {
@@ -646,6 +668,12 @@ pub(crate) fn wake_sleep_waiters_for_pid(pid: u64) {
 pub static NEXT_DEADLINE_TICKS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
+// NOTE (2026-12-10): blocking locks are correct HERE — this runs
+// from idle service (smp.rs cpu_idle_loop_inner), no locks held,
+// IF=0 but other-CPU holders always progress. It must NEVER be
+// called from the timer tick (pre-EOI): the SCHEDULER -> queue ->
+// thread.lock chain formed cross-CPU cycles vs park arms and wedged
+// CPU0's tick, freezing TICKS and all timed wakeups globally.
 pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     // ponytail: fast path — most ticks nothing expires. Peek under the
     // wait-queue lock alone; take SCHEDULER + rebuild only when something
@@ -935,8 +963,18 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
     // Store the blocking reason on the thread itself, not in a global, so
     // that only the CPU currently running this thread can ever see it.
     let cpu_id = crate::smp::current_cpu_id();
+    let self_handle = current_thread();
     if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
         t.lock().pending_block = Some(target);
+    }
+    // Ferrite wheel (time.rs): register the deadline so CPU0's tick
+    // expires this wait by popping the wheel — no wait-queue scans
+    // in tick context. Stale entries are harmless (expiry rechecks
+    // pending_block). CPUS lock was released above (statement temp).
+    if let (Some(h), Some(d)) = (self_handle, target.deadline()) {
+        if d != u64::MAX {
+            crate::time::register_wait_deadline(&h, d);
+        }
     }
     unsafe {
         // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).

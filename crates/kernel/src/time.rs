@@ -6,6 +6,80 @@ use crate::drivers::rtc::DateTime;
 // This will increment 1000 times a second
 pub static TICKS: AtomicUsize = AtomicUsize::new(0);
 
+// ---- Global deadline wheel (Ferrite time.rs shape) ----
+// Threads parked with a deadline register (deadline, seq) -> handle
+// (block_current_thread). CPU0's tick pops due entries under this
+// lock, DROPS it, then wakes each thread whose pending_block still
+// shows an expired deadline — no wait-queue scans and no locks held
+// across wakes in tick context. Stale entries (woken by other paths
+// first) are skipped by the pending_block recheck; a thread that
+// re-parked with a later deadline is likewise skipped (its current
+// pending deadline governs). GLOBAL_NEXT_TICKS mirrors the wheel
+// minimum for tickless rearm.
+struct TimerWheel {
+    map: alloc::collections::BTreeMap<(u64, u64), crate::tasks::ThreadHandle>,
+    seq: u64,
+}
+static TIMER_WHEEL: SpinLock<TimerWheel> = SpinLock::named(
+    "TIMER_WHEEL",
+    TimerWheel { map: alloc::collections::BTreeMap::new(), seq: 0 },
+);
+pub static GLOBAL_NEXT_TICKS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
+    if deadline == u64::MAX {
+        return;
+    }
+    let mut w = TIMER_WHEEL.lock();
+    w.seq += 1;
+    let seq = w.seq;
+    w.map.insert((deadline, seq), t.clone());
+    let next = w.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX);
+    GLOBAL_NEXT_TICKS.store(next, core::sync::atomic::Ordering::Release);
+}
+
+/// CPU0 tick: pop all due wheel entries (one short lock), then wake
+/// lock-free. Returns woken count.
+pub fn expire_timers(now: u64) -> usize {
+    let due: alloc::vec::Vec<crate::tasks::ThreadHandle> = {
+        let mut w = TIMER_WHEEL.lock();
+        let mut due = alloc::vec::Vec::new();
+        loop {
+            let first = w.map.keys().next().copied();
+            match first {
+                Some(k) if k.0 <= now => {
+                    if let Some(h) = w.map.remove(&k) {
+                        due.push(h);
+                    }
+                }
+                _ => break,
+            }
+        }
+        let next = w.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX);
+        GLOBAL_NEXT_TICKS.store(next, core::sync::atomic::Ordering::Release);
+        due
+    };
+    let mut woken = 0;
+    for h in &due {
+        let expired = match h.try_lock() {
+            Some(mut g) => {
+                let ex = matches!(&g.pending_block, Some(pb) if pb.deadline().map_or(false, |d| d <= now));
+                if ex {
+                    g.pending_block = None;
+                }
+                ex
+            }
+            None => false,
+        };
+        if expired {
+            crate::sched::wake_to_local(h, 4);
+            woken += 1;
+        }
+    }
+    woken
+}
+
 /// TSC of the last whole-ms boundary accounted into TICKS (tickless
 /// jump accounting: handler entries no longer imply exactly 1ms).
 static LAST_TICK_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -304,7 +378,7 @@ fn deliver_timer_signal(pid: u64, signo: i32, value: u64) -> bool {
 pub fn expire_posix_timers(now: u64) {
     let mut due: alloc::vec::Vec<(u64, i32, u64)> = alloc::vec::Vec::new();
     {
-        let mut timers = POSIX_TIMERS.lock();
+        let Some(mut timers) = POSIX_TIMERS.try_lock() else { return };
         for t in timers.iter_mut() {
             if t.next_tick == TIMER_DISARMED || t.next_tick > now {
                 continue;
@@ -331,7 +405,7 @@ pub fn expire_posix_timers(now: u64) {
         if !deliver_timer_signal(pid, signo, value) {
             // Owner is gone: drop every timer it owned instead of leaving an
             // armed timer to fire at nothing forever.
-            POSIX_TIMERS.lock().retain(|t| t.owner_pid != pid);
+            if let Some(mut timers) = POSIX_TIMERS.try_lock() { timers.retain(|t| t.owner_pid != pid); }
         }
     }
 }
@@ -451,6 +525,22 @@ pub extern "C" fn yield_rust_handler(current_stack_ptr: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     let tick_start = unsafe { core::arch::x86_64::_rdtsc() };
+    // This CPU's LAPIC deadline just fired: disarm the rearm guard.
+    crate::smp::with_cpu_state(|st| st.timer_armed_tsc = 0);
+    #[cfg(feature = "prof")]
+    if crate::smp::current_cpu_id() != 0 {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static AP_TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+        static PREV_TICKS: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let c = AP_TICK_COUNT.fetch_add(1, Relaxed) + 1;
+        if c % 4096 == 0 {
+            let t = TICKS.load(Relaxed);
+            let prev = PREV_TICKS.swap(t, Relaxed);
+            if t == prev {
+                crate::dprintln!("[tick-watch] CPU0 TICKS stale at {} after {} AP ticks", t, c);
+            }
+        }
+    }
     if crate::smp::current_cpu_id() == 0 {
         // Tickless jump accounting: advance TICKS by whole elapsed ms
         // since the last accounted boundary (remainder carries over),
@@ -474,8 +564,16 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             }
         }
         crate::vdso::tick_update();
-        // Expire timed futex/epoll waits (parked, never spinning).
-        crate::tasks::wake_expired_waiters(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        // Ferrite wheel expiry (pop due under one short lock, wake
+        // lock-free). Queue-scan expiry remains as idle-service
+        // safety net (wake_expired_waiters in smp.rs idle loop).
+        expire_timers(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        // Timed-wait expiry (wake_expired_waiters), POSIX timer
+        // expiry and GPU fence reaping moved to idle service
+        // (smp.rs): blocking locks pre-EOI here wedged the CPU0 tick
+        // (SCHEDULER -> queue -> thread.lock cycles vs park arms),
+        // freezing TICKS and every timed wakeup. Tick keeps only
+        // try_lock housekeeping (vdso) + port IO (pcspeaker).
         #[cfg(feature = "prof")]
         {
             static LAST_TDUMP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -486,12 +584,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
                 crate::tasks::dump_thread_states("tick-periodic");
             }
         }
-        // POSIX interval timers: expire due timers and queue their signals.
-        crate::time::expire_posix_timers(TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
         crate::drivers::audio::pcspeaker::timer_tick();
-        // Reap completed virtio-gpu commands and raise their fences.
-        crate::drivers::drm::virtgpu::reap_gpu_fences();
-        crate::drivers::drm::virtgpu::drain_deferred_submits();
         // (periodic_flush moved to idle-loop service: tick handler
         // must never block pre-EOI on drm locks.)
         // ponytail: diagnostic stats, only compiled with dsp_verbose.
@@ -569,11 +662,13 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
         let cpu = crate::smp::current_cpu_id();
         if cpu == 0 {
             // Tickless-lite: stretch the heartbeat toward the next wait
-            // deadline (refreshed by wake_expired_waiters this tick);
+            // deadline (refreshed by wake_expired_waiters in idle service);
             // housekeeping cadence is preserved whenever a deadline is
             // near, and vdso/net now tolerate <=4ms cadence (vdso is
             // TSC-based; RX is IRQ-driven with tick poll as fallback).
-            let nd = crate::tasks::NEXT_DEADLINE_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let nd = crate::tasks::NEXT_DEADLINE_TICKS
+                .load(core::sync::atomic::Ordering::Relaxed)
+                .min(GLOBAL_NEXT_TICKS.load(core::sync::atomic::Ordering::Relaxed));
             let now_ticks = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
             if nd == u64::MAX || nd <= now_ticks {
                 crate::arch::x86_64::apic::lapic_period_us()

@@ -60,10 +60,10 @@ pub struct CpuStateArray([core::cell::UnsafeCell<CpuState>; MAX_CPUS]);
 unsafe impl Sync for CpuStateArray {}
 
 pub static CPU_STATES: CpuStateArray = CpuStateArray([
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
 ]);
 
 /// Flipped to `false` once `detect_cpu_count()` has finished populating
@@ -1383,6 +1383,15 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
                 crate::tasks::dump_thread_states("idle-periodic");
             }
         }
+        // Timed-wait expiry + POSIX timers + GPU fence reaping
+        // (moved out of the CPU0 tick handler — see time.rs). Runs
+        // with no locks held; cadence <=1ms via the hlt wake below
+        // whenever a CPU idles, which is exactly when sleepers that
+        // need waking are the only remaining work.
+        crate::tasks::wake_expired_waiters(crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        crate::time::expire_posix_timers(crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        crate::drivers::drm::virtgpu::reap_gpu_fences();
+        crate::drivers::drm::virtgpu::drain_deferred_submits();
         crate::drivers::usb::xhci::poll();
         crate::drivers::drm::periodic_flush();
         // IRQ-driven RX harvest (Ferrite-style): virtio-net INTx sets

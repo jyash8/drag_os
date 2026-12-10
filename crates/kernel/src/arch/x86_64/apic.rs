@@ -217,6 +217,14 @@ pub fn lapic_timer_start(vector: u8, period_us: u32) {
 pub fn lapic_timer_rearm(period_us: u32) {
     if tsc_deadline_mode() {
         let dl = unsafe { core::arch::x86_64::_rdtsc() } + tsc_ticks_for_us(period_us);
+        // Ferrite reprogram_local: skip the MSR write (a VM exit
+        // under KVM) when the armed deadline is already earlier;
+        // firing early is harmless (handler rearms with fresh state).
+        let armed = crate::smp::with_cpu_state(|st| st.timer_armed_tsc);
+        if armed != 0 && dl >= armed {
+            return;
+        }
+        crate::smp::with_cpu_state(|st| st.timer_armed_tsc = dl);
         unsafe { wrmsr(MSR_TSC_DEADLINE, dl) };
         return;
     }

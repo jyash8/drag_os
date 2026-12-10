@@ -261,6 +261,11 @@ pub struct CpuState {
     /// TSC deadline of the current preemption slice on this CPU
     /// (0 = none set; AP timer rearms to it, Ferrite set_slice_end).
     pub slice_end_tsc: u64,
+    /// TSC deadline currently programmed in this CPU's LAPIC timer
+    /// (0 = none/fired). Rearm skips the MSR write when the desired
+    /// deadline is not earlier (Ferrite reprogram_local): an early
+    /// wake is harmless; the MSR write is a VM exit under KVM.
+    pub timer_armed_tsc: u64,
 }
 
 pub const SYSCALL_STACK_SIZE: usize = 16384;
@@ -275,6 +280,7 @@ pub static mut CPU_STATE: CpuState = CpuState {
     active_mm_cr3: 0,
     pcid_gen: [0; 64],
     slice_end_tsc: 0,
+    timer_armed_tsc: 0,
 };
 
 // The shell's register state while a user program runs (saved/restored by
