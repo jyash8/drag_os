@@ -41,11 +41,10 @@ pub(super) fn sys_sysinfo(info_ptr: *mut u8) -> u64 {
         return EFAULT;
     }
     let uptime = (crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) / 1000) as i64;
-    let total_pages = crate::memory::space::COW_COUNTS
-        .lock()
-        .as_ref()
-        .map(|c| c.len())
-        .unwrap_or(32768) as u64;
+    let total_pages = {
+        let (total_bytes, _usable) = crate::memory::FRAME_ALLOCATOR.lock().memory_stats();
+        (total_bytes / 4096).max(1)
+    };
     let page_size = 4096u64;
     let procs_count = PROCESS_TABLE.lock().len() as u16;
 

@@ -30,8 +30,7 @@ pub unsafe fn force_unlock_serial() {
 pub unsafe fn force_unlock_kernel_locks() {
     unsafe {
         crate::memory::FRAME_ALLOCATOR.force_unlock();
-        crate::memory::space::COW_COUNTS.force_unlock();
-    }
+            }
 }
 
 #[cfg(not(test))] // blog_os: separate test-mode panic handler (see test_panic_handler)

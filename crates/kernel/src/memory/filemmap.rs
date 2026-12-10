@@ -551,11 +551,9 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
 /// Gives back one reference to a cached page, and frees the frame if that was
 /// the last one (the cache removed the entry).
 fn drop_cache_ref(inode: u64, page_offset: u64) {
-    if let Some(f) = dsocache::release(inode, page_offset) {
-        let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-        alloc.dealloc_pages(f, 1);
-        drop(alloc);
-    }
+    // Unified refcount: dropping the caller ref never reaches zero
+    // here (the cache residency ref remains for eviction).
+    crate::memory::dsocache::release(inode, page_offset);
 }
 
 fn file_demand_paging_fault(
@@ -967,33 +965,13 @@ pub fn dispatch_demand_fault(
 /// Drops the DSO-cache refcount for the FILE_CACHE page at `cr2`. Returns the
 /// frame to dealloc when refs reached 0; the caller deallocs it with its
 /// already-held FRAME_ALLOCATOR (this lock is non-reentrant).
-/// Marks the cached page dirty from the hardware PTE DIRTY bit (a MAP_SHARED
-/// write sets it; MAP_PRIVATE pages are COW/read-only and never set it) before
-/// releasing, so the page is written back on last unmap.
-pub fn release_file_page(cr2: u64) -> Option<PhysAddr> {
-    let Some(frame) = crate::memory::space::frame_at(cr2) else { return None };
-    // Never write back a COW (private) page, dirty bit or not: only
-    // MAP_SHARED cache frames are written back. (A single window-written
-    // private page once poisoned libgkcodecs.so on disk permanently.)
-    let dirty = crate::memory::space::pte_is_dirty(cr2) && !crate::memory::space::pte_is_cow(cr2);
-    release_file_page_from_frame_dirty(frame, dirty)
-}
-
-/// Frame-based variant used at destroy time, when the covering process/VMA is
-/// already gone. The cache key is resolved from the FRAME_TO_KEY reverse map.
-/// The destroy loop passes the DIRTY bit it reads from the PTE it holds.
-pub fn release_file_page_from_frame(frame: u64) -> Option<PhysAddr> {
-    release_file_page_from_frame_dirty(frame, false)
-}
-
-/// Releases a FILE_CACHE frame, writing the frame contents back to its file if
-/// the cached page is dirty (MAP_SHARED was written). `dirty` is the hardware
-/// PTE DIRTY bit observed by the caller. Returns the frame to dealloc when refs
-/// reached 0; the caller deallocs it.
-pub fn release_file_page_from_frame_dirty(frame: u64, dirty: bool) -> Option<PhysAddr> {
+/// Frame-based FILE_CACHE writeback (shared-dirty only; see the
+/// poisoning note in the body). Drops NO reference: callers
+/// put_page the PTE reference separately (unified PageMeta refcount).
+pub fn writeback_file_page(frame: u64, dirty: bool) {
     let Some((inode, page_offset)) = crate::memory::dsocache::FRAME_TO_KEY.lock().get(&frame).copied()
     else {
-        return None;
+        return;
     };
     // Write back only if dirty AND the page is shared-mapped. The DIRTY
     // bit alone is NOT sufficient evidence of a shared write: an
@@ -1039,7 +1017,6 @@ pub fn release_file_page_from_frame_dirty(frame: u64, dirty: bool) -> Option<Phy
             e.dirty = false;
         }
     }
-    crate::memory::dsocache::release(inode, page_offset)
 }
 
 /// Reads up to `buf.len()` bytes from a BlockFile at absolute file offset `off`.

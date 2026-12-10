@@ -43,7 +43,10 @@ const NONE: u64 = u64::MAX;
 pub struct PageMeta {
     pub refcount: core::sync::atomic::AtomicU32,
     pub order: u8,
-    pub state: u8,
+    /// Buddy state (FREE/ALLOC/RESERVED). Atomic because put_page
+    /// reads it outside the FRAME lock (teardown paths); buddy ops
+    /// still only mutate it under the lock.
+    pub state: core::sync::atomic::AtomicU8,
     pub _pad: [u8; 2],
 }
 
@@ -54,7 +57,7 @@ const META_PAGES: usize = 1 << 21;
 const META_ZERO: PageMeta = PageMeta {
     refcount: core::sync::atomic::AtomicU32::new(0),
     order: 0,
-    state: META_FREE,
+    state: core::sync::atomic::AtomicU8::new(META_FREE),
     _pad: [0; 2],
 };
 static mut PAGE_META: [PageMeta; META_PAGES] = [const { META_ZERO }; META_PAGES];
@@ -92,6 +95,22 @@ pub fn page_ref_add(frame_pfn: u64, delta: u32) {
         m.refcount
             .fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Drop one PTE/owner reference (Linux put_page): returns true iff
+/// the count hit zero (caller deallocs after its TLB flush).
+/// Non-buddy frames (state != ALLOC) are ignored -- there is no
+/// reference to drop (non-RAM PTE bits, free/reserved frames).
+pub fn put_page(frame_pfn: u64) -> bool {
+    let Some(m) = meta_of(frame_pfn as usize) else {
+        return false;
+    };
+    if m.state.load(core::sync::atomic::Ordering::Relaxed) != META_ALLOC {
+        return false;
+    }
+    m.refcount
+        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel)
+        == 1
 }
 
 /// Drop one reference; returns true iff this was the last (now 0).
@@ -160,7 +179,7 @@ impl BootInfoFrameAllocator {
             .unwrap_or(0) as usize;
         for pfn in 0..max_pfn.min(META_PAGES) {
             if let Some(m) = meta_of_mut(pfn) {
-                m.state = META_RESERVED;
+                m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
             }
         }
         // Decompose each usable region into aligned buddy blocks.
@@ -267,7 +286,7 @@ impl BootInfoFrameAllocator {
         self.set_word(addr, 8, NONE);
         if let Some(m) = meta_of_mut((addr >> 12) as usize) {
             m.order = order as u8;
-            m.state = META_FREE;
+            m.state.store(META_FREE, core::sync::atomic::Ordering::Relaxed);
         }
         if head != NONE {
             self.set_word(head, 8, addr);
@@ -301,7 +320,9 @@ impl BootInfoFrameAllocator {
         // Coalesce probe (Ferrite PageMeta check): only a head page
         // marked FREE at exactly this order may merge.
         match meta_of((target >> 12) as usize) {
-            Some(m) if m.state == META_FREE && m.order == order as u8 => {}
+            Some(m)
+                if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_FREE
+                    && m.order == order as u8 => {}
             _ => return false,
         }
         let prev = self.get_word(target, 8);
@@ -316,7 +337,7 @@ impl BootInfoFrameAllocator {
             self.set_word(next, 8, prev);
         }
         if let Some(m) = meta_of_mut((target >> 12) as usize) {
-            m.state = META_RESERVED;
+            m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
         }
         self.counts[order] -= 1;
         self.free_blocks -= 1;
@@ -372,10 +393,10 @@ impl FrameAllocator for BootInfoFrameAllocator {
         for i in 0..count as u64 {
             let pfn = ((addr >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
-                if m.state == META_ALLOC {
+                if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
                     panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
                 }
-                m.state = META_ALLOC;
+                m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
                 m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -387,7 +408,18 @@ impl FrameAllocator for BootInfoFrameAllocator {
         for i in 0..pages as u64 {
             let pfn = ((addr.as_u64() >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
-                if m.state != META_ALLOC {
+                if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
+                    let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
+                    if rc > 1 {
+                        panic!(
+                            "BUDDY DEALLOC WITH REFS addr={:#x} page={} refs={}",
+                            addr.as_u64(),
+                            i,
+                            rc
+                        );
+                    }
+                }
+                if m.state.load(core::sync::atomic::Ordering::Relaxed) != META_ALLOC {
                     // Adopt-on-first-free for the initrd reclaim path
                     // (clear_initrd): excluded frames were never marked
                     // allocated; adopting marks them so the normal
@@ -398,7 +430,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                         _ => panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i),
                     }
                 }
-                m.state = META_RESERVED;
+                m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
             }
         }

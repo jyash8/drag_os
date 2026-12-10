@@ -18,13 +18,6 @@ use crate::arch::x86_64::cpu::{read_cr3, write_cr3};
 
 use crate::memory::FRAME_ALLOCATOR;
 
-pub static COW_COUNTS: crate::arch::sync::spinlock::RawSpinLock<Option<Vec<u32>>> =
-    crate::arch::sync::spinlock::RawSpinLock::named("COW_COUNTS", None);
-
-pub fn init_cow_table(max_frame: usize) {
-    *COW_COUNTS.lock() = Some(vec![0; max_frame]);
-}
-
 pub fn mapper_for(cr3: PhysAddr) -> Mapper<'static> {
     Mapper::new_with_offset(
         unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() },
@@ -45,10 +38,21 @@ pub fn map_demand_range(
     }
 }
 
-/// Frames outside the COW table are non-RAM PTEs (MMIO without flag bits,
-/// stale entries). There is nothing to refcount: log (first few) and skip
-/// instead of panicking, so fork/exit survive them.
-// ponytail: bounds guard + forensic log; the underlying stray-PTE producer is still open.
+/// Drop one PTE reference to a frame (unified PageMeta refcount,
+/// Linux put_page shape). Returns true iff it was the last ref
+/// (caller deallocs after TLB flush). The global zero frame is
+/// never freed (permanent owner ref from get_or_init_zero_frame).
+fn cow_put_page(frame_pfn: u64) -> bool {
+    let is_zero = GLOBAL_ZERO_FRAME
+        .lock()
+        .map_or(false, |zf| (zf.0 >> 12) == frame_pfn);
+    if is_zero {
+        crate::memory::frame::page_ref_sub(frame_pfn);
+        return false;
+    }
+    crate::memory::frame::put_page(frame_pfn)
+}
+
 fn cow_oob(frame: u64, len: usize) -> bool {
     if (frame as usize) < len {
         return false;
@@ -58,75 +62,6 @@ fn cow_oob(frame: u64, len: usize) -> bool {
         crate::dprintln!("[fork] cow SKIP frame={:#x} table_len={}", frame, len);
     }
     true
-}
-
-#[inline(always)]
-fn cow_add(frame: u64, delta: u32) -> u32 {
-    let mut guard = COW_COUNTS.lock();
-    let table = guard.as_mut().expect("COW table not init");
-    if cow_oob(frame, table.len()) {
-        return 0;
-    }
-    let count = &mut table[frame as usize];
-    *count = count.checked_add(delta).expect("COW count overflow");
-    *count
-}
-
-fn cow_dec(frame: u64) -> u32 {
-    cow_dec_at(frame, "cow_dec")
-}
-
-/// COW referencecount decrement, tagged with the call site.
-///
-/// The table's invariant is `count == number of user PTEs referencing this frame
-/// with COW set`. When that is violated the decrement underflows, and the only
-/// thing the bare `expect("COW count underflow")` could tell us was *that* it
-/// happened -- not which of the three decrement paths did it, or which frame.
-/// Both are needed to locate the producer, so report them before panicking.
-fn cow_dec_at(frame: u64, site: &str) -> u32 {
-    let mut guard = COW_COUNTS.lock();
-    let table = guard.as_mut().expect("COW table not init");
-    if cow_oob(frame, table.len()) {
-        return 0;
-    }
-    let count = &mut table[frame as usize];
-    // ponytail: COW count underflow means `cow_add` was never called for this
-    // frame — a genuine bug. Panic loudly so it cannot silently corrupt memory.
-    if *count == 0 {
-        panic!("COW count underflow frame={:#x} count=0 site={}", frame, site);
-    }
-    *count -= 1;
-    *count
-}
-
-/// Non-fatal COW decrement for the write-fault path.
-///
-/// A COW-marked page whose refcount is 0 has no other tracked COW sharer, so
-/// the write fault is safe to resolve as the last owner (flip writable in
-/// place — `cow_write_fault` does exactly that when this returns 0). Panicking
-/// here, from a page-fault handler in user mode, freezes the running core and
-/// escalates to a machine-wide `SPIN DEADLOCK` (the `free_leaf` teardown path
-/// hit the same evil and now clamps; see its comment). Report the imbalance so
-/// it stays visible, then return 0 so the caller takes the safe last-owner
-/// branch. Consistent with that decision, we never free a frame here — we only
-/// stop sharing it, so leaking is the safe failure mode.
-fn cow_dec_at_no_panic(frame: u64, site: &str) -> u32 {
-    let mut guard = COW_COUNTS.lock();
-    let table = guard.as_mut().expect("COW table not init");
-    if cow_oob(frame, table.len()) {
-        return 0;
-    }
-    let count = &mut table[frame as usize];
-    if *count == 0 {
-        crate::dprintln!(
-            "COW write-fault underflow frame={:#x} count=0 site={} -> treat as sole owner",
-            frame,
-            site
-        );
-        return 0;
-    }
-    *count -= 1;
-    *count
 }
 
 pub fn create_address_space(
@@ -261,25 +196,11 @@ pub fn fork_address_space_with_vmas(
                             *child_pt.entry_mut(pti) = pte;
                             crate::memory::dsocache::retain_from_frame(frame);
                         } else {
-                            let already_counted = pte.flags().contains(PageTableFlags::COUNTED_SHARED);
-                            let mut spte = pte;
-                            spte.set_flags(PageTableFlags::COUNTED_SHARED);
-                            pt.entry_mut(pti).set_flags(PageTableFlags::COUNTED_SHARED);
-                            *child_pt.entry_mut(pti) = spte;
-                            if already_counted {
-                                // Desync guard: COUNTED_SHARED set implies
-                                // COW_COUNTS holds >=1 for this frame.
-                                // (Flip-in-place previously left the bit
-                                // set at count 0 — see cow_write_fault.)
-                                assert!(COW_COUNTS
-                                    .lock()
-                                    .as_ref()
-                                    .map_or(0, |c| if crate::memory::space::cow_oob(frame, c.len()) { 0 } else { c[frame as usize] }) >= 1,
-                                    "COUNTED_SHARED with zero cow_count frame={:#x}", frame);
-                                cow_add(frame, 1);
-                            } else {
-                                cow_add(frame, 2);
-                            }
+                            // Unified refcount: parent PTE ref pre-exists
+                            // (counted at install); child copy adds one.
+                            // Writable stays writable in both (MAP_SHARED).
+                            *child_pt.entry_mut(pti) = pte;
+                            crate::memory::frame::page_ref_add(frame, 1);
                         }
                         continue;
                     }
@@ -322,13 +243,13 @@ pub fn fork_address_space_with_vmas(
                     let mut shared = pte;
                     let frame = pte.address().as_u64() >> 12;
                     if pte.flags().contains(PageTableFlags::COW) {
-                        cow_add(frame, 1);
+                        crate::memory::frame::page_ref_add(frame, 1);
                     } else {
                         shared.clear_flags(PageTableFlags::WRITABLE);
                         shared.set_flags(PageTableFlags::COW);
                         pt.entry_mut(pti).clear_flags(PageTableFlags::WRITABLE);
                         pt.entry_mut(pti).set_flags(PageTableFlags::COW);
-                        cow_add(frame, 2);
+                        crate::memory::frame::page_ref_add(frame, 1);
                     }
                     *child_pt.entry_mut(pti) = shared;
                 }
@@ -375,91 +296,16 @@ fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
     if entry.flags().contains(PageTableFlags::SHARED) {
         return;
     }
-    let frame = (entry.address().as_u64() >> 12) as usize;
-    let is_zero_page = GLOBAL_ZERO_FRAME.lock().map_or(false, |zf| (zf.0 >> 12) as usize == frame);
-    if entry.flags().contains(PageTableFlags::COUNTED_SHARED) {
-        // MAP_SHARED anon fork-shared frame: COW_COUNTS holds one
-        // count per PTE; free at zero.
-        let c = {
-            let mut guard = COW_COUNTS.lock();
-            let counts = guard.as_mut().expect("COW table not init");
-            if cow_oob(frame as u64, counts.len()) {
-                return;
-            }
-            let c = counts[frame].saturating_sub(1);
-            counts[frame] = c;
-            c
-        };
-        if c == 0 && !is_zero_page {
-            to_free.push(PhysAddr((frame as u64) << 12));
-        }
-        return;
-    }
-    if entry.flags().contains(PageTableFlags::FILE_CACHE) {
-        // Frame is owned by the DSO cache; dsocache::release handles the
-        // refcount and dealloc. Just clear the PTE.
-        return;
-    }
-    if entry.flags().contains(PageTableFlags::COW) {
-        // Bounds-guard exactly as cow_add/cow_dec do (cow_oob). This index was
-        // previously raw, which turns any out-of-range frame into a kernel-wide
-        // panic during teardown:
-        //
-        //   KERNEL PANIC: index out of bounds: the len is 1310720
-        //                  but the index is 1092758798078   (0xfe6d7ffefe)
-        //   PANIC@ crates/kernel/src/memory/space.rs:221
-        //
-        // That frame is not RAM at all -- it is a non-RAM PTE (MMIO without flag
-        // bits, or a stale entry) that happens to carry the COW flag. The same
-        // situation is already handled and logged by cow_oob for the *add*
-        // path; this is the free path, which had no guard at all.
-        //
-        // Skipping the refcount is correct here: there is nothing to refcount for
-        // a frame outside the table, and deallocating it would be worse -- it
-        // would free an address we do not own.
-        let c = {
-            let mut guard = COW_COUNTS.lock();
-            let counts = guard.as_mut().expect("COW table not init");
-            if cow_oob(frame as u64, counts.len()) {
-                return;
-            }
-            // ponytail: TEMP-DIAG.
-        let c = match counts[frame].checked_sub(1) {
-            Some(v) => v,
-            None => {
-                crate::dprintln!(
-                    "[cow] UNDERFLOW frame={:#x} count=0 site=free_leaf pte_flags={:#x}",
-                    frame,
-                    entry.flags().bits()
-                );
-                1
-            }
-        };
-            counts[frame] = c;
-            c
-        };
-        if c == 0 && !is_zero_page {
-            to_free.push(PhysAddr((frame as u64) << 12));
-        }
-    } else if !is_zero_page {
-        // Non-COW leaf: deallocate. Guarded for the same reason, and here it
-        // matters more: `dealloc_pages` -> `push_free` merely *records* the
-        // address, and `alloc_pages` later hands recorded addresses back out as
-        // if they were RAM. Freeing a non-RAM frame therefore does not fail --
-        // it silently poisons the free list, so the corruption resurfaces as an
-        // unrelated mystery much later. A panic here would at least be loud.
-        //
-        // COW_COUNTS is sized from the highest end of any memory-map region
-        // (lib.rs init_cow_table(max_frame)), so any frame at or beyond its
-        // length is definitionally not RAM we own.
-        let in_table = {
-            let g = COW_COUNTS.lock();
-            !cow_oob(frame as u64, g.as_ref().map_or(0, |v| v.len()))
-        };
-        if !in_table {
-            return;
-        }
-        to_free.push(PhysAddr((frame as u64) << 12));
+    // Unified put_page (Linux): every installed PTE holds one
+    // PageMeta refcount (anon, COW, shared-anon, FILE_CACHE alike --
+    // counted at install/fork; DSO residency is its own +1). Drop
+    // this PTE's ref; collect iff it was the last (caller frees
+    // after TLB flush). Non-buddy frames (state != ALLOC) are
+    // skipped inside put_page -- a garbage PTE can never poison the
+    // free list this way.
+    let frame_pfn = entry.address().as_u64() >> 12;
+    if cow_put_page(frame_pfn) {
+        to_free.push(PhysAddr(frame_pfn << 12));
     }
 }
 
@@ -536,11 +382,10 @@ pub fn destroy_address_space_with_vmas(
                             // dirty pages flush to the file.
                             let dirty = pte.flags().contains(PageTableFlags::DIRTY)
                                 && !pte.flags().contains(PageTableFlags::COW);
-                            if let Some(f) = crate::memory::filemmap::release_file_page_from_frame_dirty(
-                                pte.address().as_u64() >> 12,
-                                dirty,
-                            ) {
-                                to_free.push(f);
+                            let fpfn = pte.address().as_u64() >> 12;
+                            crate::memory::filemmap::writeback_file_page(fpfn, dirty);
+                            if cow_put_page(fpfn) {
+                                to_free.push(PhysAddr(pte.address().as_u64()));
                             }
                             continue;
                         }
@@ -637,20 +482,17 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
 /// install that observed a DEMAND leaf can blindly `set_address` over a
 /// private COW frame a sibling thread just installed (and vice versa),
 /// silently losing the COW copy's writes / installing stale content.
-/// Lock order: mm_lock -> PAGE_TABLE_INSTALL_LOCK -> FRAME_ALLOCATOR /
-/// COW_COUNTS. `mark_cow` deliberately does NOT take it (its race
+/// Lock order: mm_lock -> PAGE_TABLE_INSTALL_LOCK -> FRAME_ALLOCATOR.
+/// `mark_cow` deliberately does NOT take it (its race
 /// degrades to a benign extra COW copy; its loader caller holds
 /// FRAME_ALLOCATOR, which would invert PT -> FRAME).
 pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
 
-/// COW fault outcome. `HandledDeferredFree` carries the source
-/// FILE_CACHE frame whose DSO refcount hit 0: the caller must free
-/// it only AFTER the remote TLB flush for the install (freeing
-/// first lets a sibling write through its stale RO entry into a
-/// reused frame).
+/// COW fault outcome. The source frame's PTE ref is dropped inside
+/// cow_write_fault after the clear-flush-install sequence (no TLB
+/// points at it by then, so a hit-zero free is immediate-safe).
 pub enum CowOutcome {
     Handled,
-    HandledDeferredFree(PhysAddr),
     Failed,
 }
 
@@ -726,7 +568,11 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // MAP_SHARED pages must stay shared: flip writable in place so all writers
     // see each other's writes instead of splitting into private copies
     // (Wayland client render buffers are FILE_CACHE + MAP_SHARED).
-    if entry.is_present() && (!is_file_cache || is_map_shared) && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
+    if entry.is_present()
+        && (!is_file_cache || is_map_shared)
+        && !is_zero_page
+        && crate::memory::frame::page_refcount(frame) == 1
+    {
         // Last owner (or shared buffer): flip writable in place, no copy.
         // COUNTED_SHARED must clear too: count just hit 0, so this PTE is
         // now the sole private reference. Leaving the bit set makes the
@@ -734,7 +580,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
         // first writer then flips the still-shared frame writable in
         // place and corrupts the sibling (COUNTED_SHARED desync).
         entry.set_flags(PageTableFlags::WRITABLE);
-        entry.clear_flags(PageTableFlags::COW | PageTableFlags::COUNTED_SHARED);
+        entry.clear_flags(PageTableFlags::COW);
         invlpg(cr2);
         return CowOutcome::Handled;
     }
@@ -747,9 +593,6 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // A sibling thread that breaks COW first simply wins: our recheck
     // sees a changed frame, we free the speculative copy, and the
     // resident private/writable entry is success (finish_fault).
-    if is_zero_page {
-        let _ = cow_dec_at_no_panic(frame, "cow_write_fault:zero");
-    }
     let expected_addr = entry.address();
     drop(pt_guard.take());
 
@@ -821,11 +664,15 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     entry.clear_flags(PageTableFlags::COW | PageTableFlags::FILE_CACHE);
 
     invlpg(cr2);
+    // Drop the old frame's PTE reference now: the clear-flush above
+    // already removed every TLB translation to it, so a hit-zero
+    // free is safe immediately (no deferred-free window). Cache
+    // pages write back first (shared-dirty only, inside the helper).
     if is_file_cache {
-        if let Some(f) = crate::memory::filemmap::release_file_page_from_frame(frame) {
-            // Deferred: caller frees AFTER remote TLB flush.
-            return CowOutcome::HandledDeferredFree(f);
-        }
+        crate::memory::filemmap::writeback_file_page(frame, false);
+    }
+    if cow_put_page(frame) {
+        FRAME_ALLOCATOR.lock().dealloc_pages(PhysAddr(frame << 12), 1);
     }
     CowOutcome::Handled
 }
@@ -839,41 +686,13 @@ pub fn invlpg(addr: u64) {
 /// Marks the (present) leaf page at `addr` as COW in place: clears WRITABLE,
 /// sets COW, so a later write fault invokes `cow_write_fault`.
 ///
-/// The COW table's invariant is **count == the number of user PTEs that
-/// reference this frame with COW set** (see `fork_address_space`: `+1` when the
-/// child copies an already-COW page, `+2` when parent and child are both
-/// converted). Turning exactly one PTE into a COW reference therefore owes the
-/// table `+1`, and this function used to owe it nothing.
-///
-/// That left the page COW-flagged with a count of 0, so the first decrement
-/// underflowed. It is reachable from an ordinary `execve` pair, because
-/// `load_image` (`elf/loader.rs`) calls `mark_cow` on the private segments of
-/// every image it loads, and the *next* `execve` tears that address space down
-/// via `destroy_address_space` -> `free_leaf` -> `counts[frame] -= 1`:
-///
-/// ```text
-/// [execve] destroying old cr3=PhysAddr(427745280)...
-/// [execve] starting path=/bin/foot
-/// KERNEL PANIC: COW count underflow
-/// PANIC@ crates/kernel/src/memory/space.rs:79
-/// ```
-///
-/// The panic then took the whole machine with it, because the panicking core
-/// immediately hit a second one while the fault was still on screen:
-///
-/// ```text
-/// KERNEL PANIC: SPIN DEADLOCK on 0xffffffff80926218 my_cpu=0 holder_cpu=1
-/// ```
-///
-/// Only pages the COW table actually owns are counted. `FILE_CACHE` frames are
-/// refcounted by `dsocache` instead, and neither `free_leaf` nor
-/// `cow_write_fault` decrements the COW count for them, so counting them would
-/// grow the table without bound and never balance.
+/// Refcount note: the PTE's reference was already counted when the
+/// page was installed (unified PageMeta.refcount counts every PTE),
+/// so marking COW owes no extra count -- unlike the old COW_COUNTS
+/// scheme, where this owed +1 and its absence underflowed at exec
+/// teardown.
 pub fn mark_cow(cr2: u64, phys_offset: u64) {
     if let Some(entry) = leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
-        if entry.is_present() && !entry.flags().contains(PageTableFlags::COW) {
-            cow_add(entry.address().as_u64() >> 12, 1);
-        }
         entry.clear_flags(PageTableFlags::WRITABLE);
         entry.set_flags(PageTableFlags::COW);
         invlpg(cr2);
@@ -1069,10 +888,6 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
             match cow_write_fault(page, HHDM_BASE.0) {
                 CowOutcome::Failed => return false,
                 CowOutcome::Handled => {}
-                CowOutcome::HandledDeferredFree(f) => match current_proc_arc() {
-                    Some(p) => flush_then_free(&p, &[f]),
-                    None => free_frame_batch(&[f]),
-                },
             }
             flags = match user_page_flags(page) {
                 Some(flags) => flags,
@@ -1362,7 +1177,7 @@ pub fn demand_paging_fault_ext(
             let pml4_phys = read_cr3();
             if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
                 if entry.flags().contains(PageTableFlags::DEMAND_PAGING) || !entry.is_present() {
-                    cow_add(zero_frame.0 >> 12, 1);
+                    crate::memory::frame::page_ref_add(zero_frame.0 >> 12, 1);
                     entry.set_address(zero_frame);
                     entry.clear_flags(PageTableFlags::DEMAND_PAGING | PageTableFlags::WRITABLE);
                     entry.set_flags(entry.flags() | PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW);
@@ -1383,12 +1198,12 @@ pub fn demand_paging_fault_ext(
 
             let mut mapper = mapper_for(pml4_phys);
             let flags = PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW;
-            cow_add(zero_frame.0 >> 12, 1);
+            crate::memory::frame::page_ref_add(zero_frame.0 >> 12, 1);
             if mapper.map_4k(allocator, VirtAddr(cr2), zero_frame, flags).is_ok() {
                 invlpg(cr2);
                 return true;
             }
-            cow_dec(zero_frame.0 >> 12);
+            crate::memory::frame::page_ref_sub(zero_frame.0 >> 12);
         }
     }
 
@@ -1685,8 +1500,12 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
         if let Some(e) = entry_copy {
             if e.is_present() && !e.flags().contains(PageTableFlags::MMIO) {
                 if e.flags().contains(PageTableFlags::FILE_CACHE) {
-                    if let Some(f) = crate::memory::filemmap::release_file_page(page) {
-                        to_free.push(f);
+                    let fpfn = e.address().as_u64() >> 12;
+                    let dirty = e.flags().contains(PageTableFlags::DIRTY)
+                        && !e.flags().contains(PageTableFlags::COW);
+                    crate::memory::filemmap::writeback_file_page(fpfn, dirty);
+                    if cow_put_page(fpfn) {
+                        to_free.push(e.address());
                     }
                 } else {
                     free_leaf(e, &mut to_free);

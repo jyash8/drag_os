@@ -50,7 +50,7 @@ use crate::{
     },
     graphics::{Display, terminal::WRITER},
     memory::{
-        FRAME_ALLOCATOR, heap::init_heap, space::{init_cow_table, mapper_for},
+        FRAME_ALLOCATOR, heap::init_heap, space::mapper_for,
     },
 };
 use core::sync::atomic::Ordering;
@@ -160,45 +160,6 @@ pub fn init(boot_info: *const BootInfo) {
     let mut mapper = mapper_for(read_cr3());
     init_heap(&mut mapper, &mut *FRAME_ALLOCATOR.lock()).expect("heap init failed");
 
-    // COW table sized to the highest frame the frame allocator can actually
-    // hand out.
-    //
-    // This used to take the maximum `start + length` over *every* region in the
-    // memory map, including MMIO and reserved ones. On a machine whose map
-    // contains a high MMIO region (this host does -- the map reaches ~1 TiB),
-    // that produced `vec![0u32; 268_435_456]` and the kernel died at boot:
-    //
-    //   [heap-big] alloc 0x40000000 bytes
-    //   KERNEL PANIC: memory allocation of 1073741824 bytes failed
-    //
-    // MMIO is not RAM and can never be COW-tracked, so it must not size the
-    // table. This is the hazard AGENTS.md 16.10 records -- "max_frame comes from
-    // the bootloader memory map" -- with the consequence spelled out: one
-    // unclamped region turns a 4 MB table into a 1 GiB allocation.
-    //
-    // Two guards, because either alone is insufficient:
-    //   1. only count frames the allocator can actually produce (usable RAM);
-    //   2. clamp the result to that same count, so the table can never exceed
-    //      the allocator's capacity even if the map is wrong in some new way.
-    let usable_frames: usize = boot_info
-        .memory_map
-        .iter()
-        .filter(|r| matches!(r.kind, shared::boot::MemoryRegionKind::Usable))
-        .map(|r| ((r.start.as_u64() + r.length) / 4096) as usize)
-        .max()
-        .unwrap_or(0);
-    let highest_any: usize = boot_info
-        .memory_map
-        .iter()
-        .map(|r| ((r.start.as_u64() + r.length) / 4096) as usize)
-        .max()
-        .unwrap_or(0);
-    let max_frame = usable_frames;
-    crate::dprintln!(
-        "[cow] table frames={} (highest usable; highest region end was {})",
-        max_frame, highest_any
-    );
-    init_cow_table(max_frame);
 
     // Framebuffer console.
     // Establish the kernel's own .text bounds from linker-provided symbols, before

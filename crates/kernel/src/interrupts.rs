@@ -516,10 +516,6 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
                 None => crate::smp::flush_tlb_page(cr2),
             }
-            // Deferred source-frame free: only after the flush above.
-            if let crate::memory::space::CowOutcome::HandledDeferredFree(f) = cow_outcome {
-                crate::memory::space::free_frame_batch(&[f]);
-            }
             if from_user {
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
             }

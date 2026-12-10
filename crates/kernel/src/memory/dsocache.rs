@@ -4,9 +4,11 @@
 //! frame carry `PageTableFlags::FILE_CACHE`; the frame is refcounted here
 //! rather than freed by the COW accounting in `space.rs`.
 //!
-//! Reclaim policy: `release` at refs==0 KEEPS the entry as a reclaimable
-//! cache resident (bounded by MAX_CACHED_ENTRIES, enforced in `retain`);
-//! `evict_lru` frees coldest refs==0 entries, writing dirty pages back
+//! Reclaim policy: the cache holds one PageMeta refcount per resident
+//! (its residency ref); `release` drops caller refs but keeps the
+//! entry resident (bounded by MAX_CACHED_ENTRIES, enforced in
+//! `retain`); `evict_lru` frees coldest entries whose refcount is
+//! exactly the residency ref (==1), writing dirty pages back
 //! first. Previously release removed the entry and freed the frame
 //! immediately, which made evict_lru a no-op (no refs==0 entries could
 //! ever exist) and left the file-demand OOM path with nothing to reclaim
@@ -22,7 +24,6 @@ use shared::boot::boot_info::HHDM_BASE;
 
 pub struct CachedPage {
     pub frame: PhysAddr,
-    pub refs: u32,
     pub access_count: u64,     // incremented on every lookup/retain; used for LRU eviction
     pub dirty: bool,
     /// True once this page has been installed for a MAP_SHARED mapping.
@@ -92,16 +93,21 @@ pub fn mark_shared(inode: u64, page_offset: u64) {
 /// a library's dynamic section read as garbage, so the loader dereferences a
 /// null pointer.
 pub fn lookup_and_retain(inode: u64, page_offset: u64) -> Option<PhysAddr> {
-    let mut cache = DSO_CACHE.lock();
-    match cache.get_mut(&(inode, page_offset)) {
-        Some(c) => {
-            c.refs += 1;
-            c.access_count = c.access_count.saturating_add(1);
-            *DSO_HITS.lock() += 1;
-            Some(c.frame)
+    let frame = {
+        let mut cache = DSO_CACHE.lock();
+        match cache.get_mut(&(inode, page_offset)) {
+            Some(c) => {
+                c.access_count = c.access_count.saturating_add(1);
+                *DSO_HITS.lock() += 1;
+                c.frame
+            }
+            None => return None,
         }
-        None => None,
-    }
+    };
+    // Unified refcount: caller's PTE/transient ref against the
+    // cache residency ref.
+    crate::memory::frame::page_ref_add(frame.0 >> 12, 1);
+    Some(frame)
 }
 
 /// Bound on cache residency (entries, mapped + reclaimable). 65536
@@ -118,18 +124,22 @@ pub fn retain(inode: u64, page_offset: u64, frame: PhysAddr, node: Option<alloc:
     let (result, inserted) = {
         let mut cache = DSO_CACHE.lock();
         if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
-            entry.refs += 1;
             entry.access_count = entry.access_count.saturating_add(1);
             (entry.frame, false)
         } else {
             cache.insert(
                 (inode, page_offset),
-                CachedPage { frame, refs: 1, access_count: 1, dirty: false, shared: false, node },
+                CachedPage { frame, access_count: 1, dirty: false, shared: false, node },
             );
             FRAME_TO_KEY.lock().insert(frame.0 >> 12, (inode, page_offset));
             (frame, true)
         }
     };
+    // retain always takes the caller's reference: on insert the buddy
+    // alloc ref becomes the cache residency ref and this add is the
+    // caller's (PTE/transient) ref; on hit it is the caller's ref
+    // against the existing residency ref.
+    crate::memory::frame::page_ref_add(result.0 >> 12, 1);
     if inserted && DSO_CACHE.lock().len() > MAX_CACHED_ENTRIES {
         evict_and_free(256);
     }
@@ -152,33 +162,23 @@ pub fn evict_and_free(n: usize) {
 /// Bumps the refcount of the cached page whose frame is `frame` (frame number,
 /// i.e. physical address >> 12). Used by fork to keep shared pages shared.
 pub fn retain_from_frame(frame: u64) {
-    let mut cache = DSO_CACHE.lock();
-    for entry in cache.values_mut() {
-        if entry.frame.0 >> 12 == frame {
-            entry.refs += 1;
-            return;
-        }
-    }
+    // Unified refcount: fork's child PTE takes its own reference; no
+    // cache scan needed (the old CachedPage.refs bump).
+    crate::memory::frame::page_ref_add(frame, 1);
 }
 
-/// Drops one reference. At refs==0 the entry is KEPT as a reclaimable
-/// resident (see module doc): no frame is returned for the caller to
-/// free — eviction (retain-time bound enforcement and the demand-fault
-/// OOM path) frees frames. The return type is kept for caller
-/// compatibility; it is now always None. Dirty pages are assumed already
-/// written back by the caller before calling this (eviction writeback
-/// is a backstop, not the primary path). access_count is bumped so a
-/// just-unmapped entry is evicted last, not first (its PTE may not have
-/// been cleared by the caller yet).
-pub fn release(inode: u64, page_offset: u64) -> Option<PhysAddr> {
-    let mut cache = DSO_CACHE.lock();
-    if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
-        entry.refs = entry.refs.saturating_sub(1);
-        if entry.refs == 0 {
-            entry.access_count = entry.access_count.saturating_add(1);
-        }
+/// Drop one caller reference to a cached page (unified PageMeta
+/// refcount). The cache residency ref keeps the entry resident and
+/// reclaimable; eviction (retain-time bound enforcement and the
+/// demand-fault OOM path) frees frames whose refcount is exactly
+/// the residency ref. Dirty pages are assumed already written back
+/// by the caller before calling this (eviction writeback is a
+/// backstop, not the primary path).
+pub fn release(inode: u64, page_offset: u64) {
+    let frame = DSO_CACHE.lock().get(&(inode, page_offset)).map(|e| e.frame);
+    if let Some(f) = frame {
+        crate::memory::frame::page_ref_sub(f.0 >> 12);
     }
-    None
 }
 
 /// Write back every cached page of `inode` with page offset in
@@ -240,7 +240,7 @@ pub fn evict_lru(n: usize) -> Vec<PhysAddr> {
         let mut victims: Vec<(u64, u64)> = Vec::with_capacity(n);
         let mut last_key = cur;
         for (k, e) in cache.range(cur..).chain(cache.range(..cur)) {
-            if e.refs == 0 {
+            if crate::memory::frame::page_refcount(e.frame.0 >> 12) == 1 {
                 victims.push(*k);
                 last_key = *k;
                 if victims.len() >= n {
@@ -277,7 +277,7 @@ pub fn evict_lru(n: usize) -> Vec<PhysAddr> {
     let mut evicted: Vec<PhysAddr> = Vec::new();
     for (inode, page_offset) in victims {
         if let Some(entry) = cache.get(&(inode, page_offset)) {
-            if entry.refs == 0 {
+            if crate::memory::frame::page_refcount(entry.frame.0 >> 12) == 1 {
                 let frame = entry.frame;
                 cache.remove(&(inode, page_offset));
                 FRAME_TO_KEY.lock().remove(&(frame.0 >> 12));
