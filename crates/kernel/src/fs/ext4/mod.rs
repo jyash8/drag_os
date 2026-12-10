@@ -1408,11 +1408,13 @@ impl Ext4Node {
 
 impl FileNode for Ext4Node {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
-        // Snapshot-then-drop (Ferrite inode.rs read_at shape): the inode
-        // lock is held only to copy metadata out; the device reads below
-        // run unlocked so parallel faults on the same file don't
-        // serialize on the inode lock across device latency.
-        let inode = self.inode.lock().clone();
+        // Hold the inode lock across the data read. The previous
+        // snapshot-then-drop shape raced concurrent truncate/realloc:
+        // blocks freed and reused mid-read returned another file's
+        // data (guest corruption class). SleepMutex sleep-waits, so
+        // holding across device latency is safe, and BlockCache
+        // makes concurrent readers cheap after the first miss.
+        let inode = self.inode.lock();
         self.fs
             .read_inode_data(&inode, offset, buf)
             .map_err(|_| EIO)
