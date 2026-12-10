@@ -841,11 +841,32 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         Some(entry) => {
                             entry.q.lock().push_back(current);
                             if crate::arch::x86_64::syscalls::net::sock_entry_ready(&entry) {
-                                let resumed = entry.q.lock().pop_back().unwrap();
-                                resumed.lock().pending_block = None;
-                                crate::sched_rq::clear_wake_pending(&resumed);
-                                install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
-                                return current_stack_ptr;
+                                // Pop only if still queued at the back: a
+                                // racing wake_socket_id drain (no longer
+                                // serialized by tick's SCHEDULER lock) may
+                                // have claimed us already -- then pending
+                                // is cleared and the fallthrough raced-wake
+                                // path resumes us. (Previously this
+                                // pop_back().unwrap() panicked on the drain.)
+                                let mut q = entry.q.lock();
+                                let still_ours = q.back().map_or(false, |t| {
+                                    alloc::sync::Arc::ptr_eq(
+                                        t,
+                                        parked_handle.as_ref().unwrap(),
+                                    )
+                                });
+                                if still_ours {
+                                    let resumed = q.pop_back().unwrap();
+                                    drop(q);
+                                    resumed.lock().pending_block = None;
+                                    crate::sched_rq::clear_wake_pending(&resumed);
+                                    install_current_atomic(
+                                        cpu_slot.as_mut().unwrap(),
+                                        Some(resumed),
+                                    );
+                                    return current_stack_ptr;
+                                }
+                                drop(q);
                             }
                         }
                         None => {
