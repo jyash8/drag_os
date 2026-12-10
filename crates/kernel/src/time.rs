@@ -40,7 +40,9 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
     drop(w);
     // Ferrite update_global_next: wake CPU0 so it arms its LAPIC for
     // this earlier deadline instead of waiting out the <=4ms clamp.
-    if next < prev && crate::smp::current_cpu_id() != 0 {
+    // DISABLED pending GPF investigation (post-IPI boot panics at
+    // clone bursts; <=4ms clamp bounds latency meanwhile).
+    if false && next < prev && crate::smp::current_cpu_id() != 0 {
         let apic0 = crate::smp::CPU_APIC_IDS[0].load(core::sync::atomic::Ordering::Relaxed);
         crate::arch::x86_64::apic::lapic_send_ipi(
             apic0,
