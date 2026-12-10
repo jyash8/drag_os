@@ -1158,6 +1158,11 @@ pub fn current_thread() -> Option<ThreadHandle> {
     if was_enabled {
         crate::arch::x86_64::cpu::cli();
     }
+    // Stage 1 load via the CPU_STATES index. (GS-relative asm load
+    // was tried and reverted: active GS base is 0 during early boot
+    // before the first entry swapgs, so gs:[off] faults at bringup;
+    // Ferrite's discipline assumes percpu GS from the first call.
+    // Revisit only with bringup-time GS_BASE programming.)
     let raw = crate::smp::with_cpu_state(|st| {
         st.current_data.load(core::sync::atomic::Ordering::Acquire)
     });

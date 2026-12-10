@@ -60,10 +60,10 @@ pub struct CpuStateArray([core::cell::UnsafeCell<CpuState>; MAX_CPUS]);
 unsafe impl Sync for CpuStateArray {}
 
 pub static CPU_STATES: CpuStateArray = CpuStateArray([
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), self_cpu: 0, magic: crate::arch::x86_64::syscalls::CPU_STATE_MAGIC }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), self_cpu: 1, magic: crate::arch::x86_64::syscalls::CPU_STATE_MAGIC }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), self_cpu: 2, magic: crate::arch::x86_64::syscalls::CPU_STATE_MAGIC }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0, current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()), self_cpu: 3, magic: crate::arch::x86_64::syscalls::CPU_STATE_MAGIC }),
 ]);
 
 /// Flipped to `false` once `detect_cpu_count()` has finished populating

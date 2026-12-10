@@ -277,7 +277,15 @@ pub struct CpuState {
     /// current() shape; GS-relative asm load deferred). Appended
     /// last: asm touches only offsets 0..32 above.
     pub current_data: core::sync::atomic::AtomicPtr<crate::arch::sync::spinlock::SpinLock<crate::tasks::Thread>>,
+    /// This CPU's kernel index (self_cpu validation for GS-relative
+    /// current loads: gs:[off] must belong to the LAPIC-derived CPU).
+    pub self_cpu: u64,
+    /// CPU_STATE_MAGIC when this CpuState is live (GS validation).
+    pub magic: u64,
 }
+
+/// Magic marking a live per-CPU CpuState (GS-relative load validation).
+pub const CPU_STATE_MAGIC: u64 = 0x5354_4137_4543_5055;
 
 pub const SYSCALL_STACK_SIZE: usize = 16384;
 pub static mut SYSCALL_STACK: [u8; SYSCALL_STACK_SIZE] = [0; SYSCALL_STACK_SIZE];
@@ -294,6 +302,8 @@ pub static mut CPU_STATE: CpuState = CpuState {
     timer_armed_tsc: 0,
     no_preempt: 0,
     current_data: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    self_cpu: 0,
+    magic: CPU_STATE_MAGIC,
 };
 
 // The shell's register state while a user program runs (saved/restored by
