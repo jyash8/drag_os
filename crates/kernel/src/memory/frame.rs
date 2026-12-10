@@ -145,7 +145,23 @@ pub struct BootInfoFrameAllocator {
     /// page (marks it allocated-then-free) instead of tripping the
     /// double-free guard; any other refs==0 free still panics.
     adopt: Option<(u64, u64)>,
+    /// Exclusion ranges retained for carve-time decomposition
+    /// (deferred segments must honor the same exclusions).
+    exclude: &'static [(u64, u64)],
+    /// Deferred RAM ranges [start,end) not yet decomposed (Ferrite
+    /// deferred carving): large boots avoid touching every block up
+    /// front; alloc carves <=64MiB chunks on miss.
+    deferred: [(u64, u64); 128],
+    ndeferred: usize,
+    deferred_pages: u64,
 }
+
+/// Usable RAM decomposed eagerly at init up to this many pages
+/// (512 MiB: covers the 256 MiB heap carve + early allocations);
+/// remaining segments are deferred and carved on demand.
+const DEFER_THRESHOLD_PAGES: u64 = 131_072;
+/// On-demand carve chunk (Ferrite CARVE_CHUNK_PAGES = 64 MiB).
+const CARVE_CHUNK_PAGES: u64 = 16_384;
 
 impl BootInfoFrameAllocator {
     pub const fn new() -> Self {
@@ -157,6 +173,10 @@ impl BootInfoFrameAllocator {
             alloc_count: 0,
             dealloc_count: 0,
             adopt: None,
+            exclude: &[],
+            deferred: [(0, 0); 128],
+            ndeferred: 0,
+            deferred_pages: 0,
         }
     }
 
@@ -182,45 +202,90 @@ impl BootInfoFrameAllocator {
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
             }
         }
-        // Decompose each usable region into aligned buddy blocks.
+        // Retain exclusions for carve-time decomposition (SAFETY:
+        // the caller passes the 'static TABLE_EXCLUDE slice).
+        self.exclude =
+            unsafe { core::mem::transmute::<&[(u64, u64)], &'static [(u64, u64)]>(exclude) };
+        // Decompose usable regions into aligned buddy blocks until
+        // DEFER_THRESHOLD_PAGES cumulative pages; defer the rest
+        // (carved on demand in alloc_pages).
+        let mut decomposed: u64 = 0;
         for region in memory_map.iter() {
             if region.kind != MemoryRegionKind::Usable {
                 continue;
             }
             let start = region.start.as_u64();
-            let mut addr = start.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            let end = start.saturating_add(region.length as u64) & !(PAGE_SIZE - 1);
-            while addr < end {
-                // Jump over exclusion ranges; cap blocks at their start.
-                let mut limit = end;
-                let mut jumped = false;
-                for &(es, ee) in exclude {
-                    if addr >= es && addr < ee {
-                        addr = ee.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-                        jumped = true;
-                    }
-                    if es > addr && es < limit {
-                        limit = es;
-                    }
-                }
-                if jumped {
-                    continue;
-                }
-                if addr >= limit {
-                    break;
-                }
-                let remaining = limit - addr;
-                // Largest block allowed by alignment (lowbit; addr==0
-                // is aligned to anything) and by remaining size.
-                let by_align = if addr == 0 { u64::MAX } else { addr & addr.wrapping_neg() };
-                let by_size = largest_pow2_le(remaining);
-                let max_block = (PAGE_SIZE << MAX_ORDER) as u64;
-                let size = by_align.min(by_size).min(max_block);
-                let order = (size.trailing_zeros() - 12) as usize;
-                self.push_block(addr, order);
-                addr += size;
+            let seg_start = start.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            let seg_end = start.saturating_add(region.length as u64) & !(PAGE_SIZE - 1);
+            if seg_end <= seg_start {
+                continue;
             }
+            if decomposed >= DEFER_THRESHOLD_PAGES && self.ndeferred < self.deferred.len() {
+                let pages = (seg_end - seg_start) >> 12;
+                self.deferred[self.ndeferred] = (seg_start, seg_end);
+                self.ndeferred += 1;
+                self.deferred_pages += pages;
+                continue;
+            }
+            self.decompose_range(seg_start, seg_end, exclude);
+            decomposed += (seg_end - seg_start) >> 12;
         }
+    }
+
+    /// Decompose [start, end) into aligned buddy blocks honoring
+    /// exclusion ranges (jump over, cap at their start).
+    fn decompose_range(&mut self, start: u64, end: u64, exclude: &[(u64, u64)]) {
+        let mut addr = start;
+        while addr < end {
+            let mut limit = end;
+            let mut jumped = false;
+            for &(es, ee) in exclude {
+                if addr >= es && addr < ee {
+                    addr = ee.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+                    jumped = true;
+                }
+                if es > addr && es < limit {
+                    limit = es;
+                }
+            }
+            if jumped {
+                continue;
+            }
+            if addr >= limit {
+                break;
+            }
+            let remaining = limit - addr;
+            let by_align = if addr == 0 { u64::MAX } else { addr & addr.wrapping_neg() };
+            let by_size = largest_pow2_le(remaining);
+            let max_block = (PAGE_SIZE << MAX_ORDER) as u64;
+            let size = by_align.min(by_size).min(max_block);
+            let order = (size.trailing_zeros() - 12) as usize;
+            self.push_block(addr, order);
+            addr += size;
+        }
+    }
+
+    /// Carve one chunk (<=64MiB) from the first deferred segment into
+    /// the freelists. Returns false when nothing remains deferred.
+    fn carve_one_chunk(&mut self) -> bool {
+        if self.ndeferred == 0 {
+            return false;
+        }
+        let (seg_start, seg_end) = self.deferred[0];
+        let take_end = seg_end.min(seg_start + CARVE_CHUNK_PAGES * PAGE_SIZE);
+        // Swap-remove the segment, re-defer the remainder.
+        self.ndeferred -= 1;
+        if take_end < seg_end {
+            self.deferred.swap(0, self.ndeferred);
+            self.deferred[self.ndeferred] = (take_end, seg_end);
+            self.ndeferred += 1;
+        } else {
+            self.deferred.swap(0, self.ndeferred);
+        }
+        self.deferred_pages -= (take_end - seg_start) >> 12;
+        let exclude = self.exclude;
+        self.decompose_range(seg_start, take_end, exclude);
+        true
     }
 
     /// Returns a reference to the memory map (for diagnostics).
@@ -239,7 +304,7 @@ impl BootInfoFrameAllocator {
     }
 
     pub fn free_frames(&self) -> u64 {
-        let mut total = 0u64;
+        let mut total = self.deferred_pages;
         for o in 0..=MAX_ORDER {
             total += self.counts[o] << o;
         }
@@ -376,11 +441,19 @@ impl FrameAllocator for BootInfoFrameAllocator {
         // aligned to their size, which covers page alignment.
         let target = order_for_pages(count).ok_or(AllocError::OutOfMemory)?;
         let mut order = target;
-        while order <= MAX_ORDER && self.counts[order] == 0 {
-            order += 1;
-        }
-        if order > MAX_ORDER {
-            return Err(AllocError::OutOfMemory);
+        loop {
+            while order <= MAX_ORDER && self.counts[order] == 0 {
+                order += 1;
+            }
+            if order <= MAX_ORDER {
+                break;
+            }
+            // Deferred carving (Ferrite): refill freelists from
+            // deferred RAM and retry the search.
+            if !self.carve_one_chunk() {
+                return Err(AllocError::OutOfMemory);
+            }
+            order = target;
         }
         let mut addr = self.pop_block(order);
         // Split down to the target order, parking buddies on their lists.
