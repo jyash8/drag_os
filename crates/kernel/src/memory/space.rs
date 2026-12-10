@@ -1336,7 +1336,8 @@ pub fn demand_paging_fault_ext(
         }
     }
 
-    demand_paging_fault_with_source(Some(mm), cr2, allocator, phys_offset, None)
+    drop(alloc_guard);
+    demand_paging_fault_with_source(Some(mm), cr2, phys_offset, None)
 }
 
 pub fn demand_paging_fault(
@@ -1351,7 +1352,6 @@ pub fn demand_paging_fault(
 pub fn demand_paging_fault_with_source(
     mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,
-    allocator: &mut impl FrameAllocator,
     phys_offset: u64,
     fill: Option<&[u8]>,
 ) -> bool {
@@ -1386,27 +1386,48 @@ pub fn demand_paging_fault_with_source(
         }
     }
     let pml4_phys = read_cr3();
-    if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
-        if entry.flags().contains(PageTableFlags::DEMAND_PAGING) {
-            let new_frame = match allocator.alloc_pages(1, PAGE_SIZE) {
-                Ok(f) => f,
-                Err(_) => return false,
-            };
-
-            let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
-            unsafe {
-                write_bytes(dst, 0, PAGE_SIZE as usize);
-                if let Some(src) = fill {
-                    let n = src.len().min(PAGE_SIZE as usize);
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
-                }
+    // Installs are serialized by PAGE_TABLE_INSTALL_LOCK with a
+    // recheck (finish_fault semantics): without it, two CPUs
+    // faulting the same VA each allocate+zero their own frame and
+    // the second set_address silently replaces the first — the
+    // winner's TLB keeps pointing at an orphaned frame while the
+    // loser writes the installed one, so threads diverge on the
+    // same VA (Firefox mmap-arena corruption class). Lock order:
+    // mm_lock -> PAGE_TABLE_INSTALL_LOCK -> FRAME_ALLOCATOR; frame
+    // allocation happens OUTSIDE the PT lock (brief FRAME locks).
+    let demand_leaf = leaf_entry_current(VirtAddr(cr2), phys_offset)
+        .map_or(false, |e| e.flags().contains(PageTableFlags::DEMAND_PAGING));
+    if demand_leaf {
+        let new_frame = match FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
+        unsafe {
+            write_bytes(dst, 0, PAGE_SIZE as usize);
+            if let Some(src) = fill {
+                let n = src.len().min(PAGE_SIZE as usize);
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
             }
-
-            entry.set_address(new_frame);
-            entry.clear_flags(PageTableFlags::DEMAND_PAGING);
-            entry.set_flags(entry.flags() | PageTableFlags::PRESENT | PageTableFlags::USER);
-            invlpg(cr2);
-            return true;
+        }
+        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        match leaf_entry_current(VirtAddr(cr2), phys_offset) {
+            Some(entry) if entry.flags().contains(PageTableFlags::DEMAND_PAGING) => {
+                entry.set_address(new_frame);
+                entry.clear_flags(PageTableFlags::DEMAND_PAGING);
+                entry.set_flags(entry.flags() | PageTableFlags::PRESENT | PageTableFlags::USER);
+                invlpg(cr2);
+                return true;
+            }
+            Some(entry) if entry.is_present() => {
+                // Racer installed first: resident frame is correct.
+                FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+                return true;
+            }
+            _ => {
+                FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+                return false;
+            }
         }
     }
 
@@ -1433,12 +1454,12 @@ pub fn demand_paging_fault_with_source(
         return false;
     }
 
-    // Allocate fresh frame and map via mapper
-    let new_frame = match allocator.alloc_pages(1, PAGE_SIZE) {
+    // Allocate fresh frame and map via mapper, serialized against a
+    // concurrent installer for the same VA (see demand_leaf above).
+    let new_frame = match FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE) {
         Ok(f) => f,
         Err(_) => return false,
     };
-
     let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
     unsafe {
         write_bytes(dst, 0, PAGE_SIZE as usize);
@@ -1447,15 +1468,21 @@ pub fn demand_paging_fault_with_source(
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
         }
     }
-
-    let mut mapper = mapper_for(pml4_phys);
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
-    if mapper.map_4k(allocator, VirtAddr(cr2), new_frame, flags).is_ok() {
+    let installed = {
+        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        let mut mapper = mapper_for(pml4_phys);
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
+        let mut alloc = FRAME_ALLOCATOR.lock();
+        mapper.map_4k(&mut *alloc, VirtAddr(cr2), new_frame, flags).is_ok()
+    };
+    if installed {
         invlpg(cr2);
         return true;
     }
-    allocator.dealloc_pages(new_frame, 1);
-    false
+    FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+    // A racer may have installed the page meanwhile (finish_fault).
+    leaf_entry_current(VirtAddr(cr2), phys_offset)
+        .map_or(false, |e| e.is_present())
 }
 
 /// Fills the demand-paged PTE at `cr2` with an existing (cached) frame.

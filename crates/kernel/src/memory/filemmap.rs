@@ -806,9 +806,7 @@ fn file_demand_paging_fault(
     if verify && !reverified(mm, cr2, snap) {
         return false;
     }
-    let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-    let ok = demand_paging_fault_with_source(Some(mm), cr2, &mut *alloc, HHDM_BASE.0, Some(&frame[..read]));
-    drop(alloc);
+    let ok = demand_paging_fault_with_source(Some(mm), cr2, HHDM_BASE.0, Some(&frame[..read]));
 
     if !ok {
         return false;
