@@ -993,22 +993,39 @@ pub fn release_file_page_from_frame_dirty(frame: u64, dirty: bool) -> Option<Phy
     // the file permanently poisons the library (libgkcodecs). Linux
     // writes back only VM_SHARED pages; `shared` tracks exactly that.
     if dirty {
-        let mut cache = crate::memory::dsocache::DSO_CACHE.lock();
-        if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
-            if let Some(node) = &entry.node {
-                if !entry.shared {
-                    entry.dirty = false;
-                } else {
-                let frame_va = (entry.frame.0 + HHDM_BASE.0) as *const u8;
-                let buf = unsafe { core::slice::from_raw_parts(frame_va, PAGE_SIZE as usize) };
-                // Written back now: clear the flag so eviction does not
-                // rewrite it later (e.g. after the node was truncated).
-                // On failure leave it set — eviction retries the write.
-                entry.dirty = node.write_at(page_offset as usize, buf).is_err();
+        // Collect under lock, write UNLOCKED (write_at sleep-waits on
+        // the journal; holding DSO_CACHE across it let a same-CPU
+        // demand fault reenter via prefetch contains_mask), then
+        // clear the dirty flag under a fresh lock on success.
+        let writeback: Option<(
+            alloc::sync::Arc<dyn crate::fs::vfs::FileNode>,
+            PhysAddr,
+        )> = {
+            let cache = crate::memory::dsocache::DSO_CACHE.lock();
+            match cache.get(&(inode, page_offset)) {
+                Some(entry) if entry.shared => {
+                    entry.node.as_ref().map(|n| (n.clone(), entry.frame))
                 }
-            } else {
-                entry.dirty = false;
+                _ => None,
             }
+        };
+        if let Some((node, eframe)) = writeback {
+            let buf = unsafe {
+                core::slice::from_raw_parts((eframe.0 + HHDM_BASE.0) as *const u8, PAGE_SIZE as usize)
+            };
+            // Written back now: clear the flag so eviction does not
+            // rewrite it later (e.g. after the node was truncated).
+            // On failure leave it set — eviction retries the write.
+            if node.write_at(page_offset as usize, buf).is_ok() {
+                if let Some(e) = crate::memory::dsocache::DSO_CACHE.lock().get_mut(&(inode, page_offset)) {
+                    if e.frame == eframe {
+                        e.dirty = false;
+                    }
+                }
+            }
+        } else if let Some(e) = crate::memory::dsocache::DSO_CACHE.lock().get_mut(&(inode, page_offset)) {
+            // Not shared (or no backing node): never write back.
+            e.dirty = false;
         }
     }
     crate::memory::dsocache::release(inode, page_offset)
