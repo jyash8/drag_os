@@ -36,6 +36,12 @@ pub unsafe fn force_unlock_kernel_locks() {
 #[cfg(not(test))] // blog_os: separate test-mode panic handler (see test_panic_handler)
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Snapshot RSP first: the dump below must walk the FAULTING
+    // call chain, not the panic printer's own frames.
+    let panic_rsp: u64;
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) panic_rsp, options(nomem, nostack));
+    }
     // Disable interrupts immediately.
     // We don't want a timer interrupt to context-switch away from our panic,
     // and we don't want hardware interrupts muddying the state.
@@ -65,12 +71,8 @@ fn panic(info: &PanicInfo) -> ! {
     // stack words at the panic point identify the allocation site
     // via nm. Mirrors the REENTRY panic stk dump.
     {
-        let rsp: u64;
-        unsafe {
-            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
-        }
-        for i in 0..16u64 {
-            let w = unsafe { ((rsp + i * 8) as *const u64).read_volatile() };
+        for i in 0..48u64 {
+            let w = unsafe { ((panic_rsp + i * 8) as *const u64).read_volatile() };
             crate::dprintln!("  [panic stk+{:#x}] = {:#x}", i * 8, w);
             crate::println!("  [panic stk+{:#x}] = {:#x}", i * 8, w);
         }

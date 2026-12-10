@@ -363,7 +363,15 @@ impl PerCpuRunQueue {
     /// Erase a specific linked thread and mark it Dead (exec purge /
     /// exit paths). Iterative.
     pub fn remove(&mut self, t: &ThreadHandle) {
-        self.tree.erase(alloc::sync::Arc::as_ptr(t));
+        // Containment check FIRST: erase() keys off the node's global
+        // in_tree flag, so calling it on a tree that does not contain
+        // the node (purge loops all CPUs) splices the node's real tree
+        // links into THIS tree -- corrupting both (link cycles ->
+        // collect_nodes Vec growth -> capacity overflow panic).
+        let node = alloc::sync::Arc::as_ptr(t);
+        if self.tree.contains(node) {
+            self.tree.erase(node);
+        }
         t.lock().rq_self = None;
         mark_dead(t);
     }
