@@ -940,6 +940,10 @@ pub struct Thread {
     pub clear_child_tid: Option<u64>,
     /// Robust futex list head (set_robust_list) for exit_robust_list walk.
     pub robust_list_head: u64,
+    /// True only on the owning instance (created by Thread::new inside
+    /// Arc<SpinLock<Thread>>): Drop frees both stacks. Value clones
+    /// (Clone impl) carry false and never free.
+    pub stacks_owned: bool,
     /// Saved FPU/SSE state. Only restored when this thread is iretq'd back in,
     /// only saved when the thread is parked/switched out. `Arc` so all clones
     /// of a Thread share one buffer (Box would deep-copy on clone).
@@ -1015,6 +1019,7 @@ impl Clone for Thread {
             ),
             clear_child_tid: self.clear_child_tid,
             robust_list_head: self.robust_list_head,
+            stacks_owned: false,
             fpu: self.fpu.clone(),
             uc_fpu: self.uc_fpu.clone(),
             alt_stack: self.alt_stack,
@@ -1084,6 +1089,7 @@ impl Thread {
             )),
             clear_child_tid: None,
             robust_list_head: 0,
+            stacks_owned: true,
             fpu: FpuBuf::init(),
             uc_fpu: FpuBuf::init(),
             alt_stack: crate::arch::x86_64::abi::StackT::default(),
@@ -1495,6 +1501,49 @@ pub unsafe extern "C" fn switch_to_stack_and_iretq(stack_ptr: u64) -> ! {
         "1:",
         "iretq",
     );
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        if !self.stacks_owned {
+            return;
+        }
+        // Free both stacks to the heap slab (alloc sites:
+        // alloc_kernel_stack / alloc_syscall_stack: Layout
+        // size+STACK_GUARD_SLACK align 16, base = top - (size+slack)).
+        // Only the owning instance frees; value clones carry
+        // stacks_owned=false. Heap-range guard rejects dummy tops
+        // (test threads pass 0). Last-Arc drop implies no dispatch
+        // references remain (RQ/waitqueue strong refs + slot
+        // install-before-drop discipline); slab free lists reuse the
+        // blocks, acting as Ferrite's per-CPU kstack cache.
+        unsafe {
+            if self.kernel_stack_top >= (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64 {
+                let base =
+                    self.kernel_stack_top - (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
+                if base >= crate::memory::heap::HEAP_START && base % 16 == 0 {
+                    let layout = alloc::alloc::Layout::from_size_align(
+                        KERNEL_STACK_SIZE + STACK_GUARD_SLACK,
+                        16,
+                    )
+                    .unwrap();
+                    alloc::alloc::dealloc(base as *mut u8, layout);
+                }
+            }
+            if self.syscall_stack_top >= (SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64 {
+                let base =
+                    self.syscall_stack_top - (SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64;
+                if base >= crate::memory::heap::HEAP_START && base % 16 == 0 {
+                    let layout = alloc::alloc::Layout::from_size_align(
+                        SYSCALL_STACK_BYTES + STACK_GUARD_SLACK,
+                        16,
+                    )
+                    .unwrap();
+                    alloc::alloc::dealloc(base as *mut u8, layout);
+                }
+            }
+        }
+    }
 }
 
 pub fn exit_current_thread(exit_code: i32) -> ! {

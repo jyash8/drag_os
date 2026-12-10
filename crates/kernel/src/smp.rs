@@ -87,6 +87,9 @@ pub struct CpuLocal {
     pub idle_stack_top: u64,
     /// Dedicated IST stack for double faults on this core.
     pub df_stack_top: u64,
+    /// Dedicated IST stacks for NMI / machine-check on this core.
+    pub nmi_stack_top: u64,
+    pub mc_stack_top: u64,
     /// Set once this core's GDT/TSS/IDT/timer are installed.
     pub active: AtomicBool,
     /// Process whose CR3 is loaded on this core (mirrors
@@ -353,10 +356,14 @@ pub fn init_bsp() {
     let mut slot = CPUS[0].lock();
     let idle_stack = crate::tasks::alloc_kernel_stack();
     let df_stack = crate::tasks::alloc_kernel_stack();
+    let nmi_stack = crate::tasks::alloc_kernel_stack();
+    let mc_stack = crate::tasks::alloc_kernel_stack();
     IDLE_STACK_TOPS[0].store(idle_stack, Ordering::Release);
 
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[crate::arch::x86_64::tss::DOUBLE_FAULT_IST_INDEX as usize] = df_stack;
+    tss.interrupt_stack_table[crate::arch::x86_64::tss::NMI_IST_INDEX as usize] = nmi_stack;
+    tss.interrupt_stack_table[crate::arch::x86_64::tss::MC_IST_INDEX as usize] = mc_stack;
     tss.previlege_stack_table[0] = idle_stack;
 
     let cpu = slot.get_or_insert(CpuLocal {
@@ -371,6 +378,8 @@ pub fn init_bsp() {
         // get resumed on another CPU mid-borrow → mutual smashing).
         idle_stack_top: idle_stack,
         df_stack_top: df_stack,
+        nmi_stack_top: nmi_stack,
+        mc_stack_top: mc_stack,
         active: AtomicBool::new(true),
         active_proc: None,
     });
@@ -395,10 +404,14 @@ pub fn prepare_cpu(id: u32) {
     let mut slot = CPUS[id as usize].lock();
     let idle_stack = crate::tasks::alloc_kernel_stack();
     let df_stack = crate::tasks::alloc_kernel_stack();
+    let nmi_stack = crate::tasks::alloc_kernel_stack();
+    let mc_stack = crate::tasks::alloc_kernel_stack();
     IDLE_STACK_TOPS[id as usize].store(idle_stack, Ordering::Release);
 
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[crate::arch::x86_64::tss::DOUBLE_FAULT_IST_INDEX as usize] = df_stack;
+    tss.interrupt_stack_table[crate::arch::x86_64::tss::NMI_IST_INDEX as usize] = nmi_stack;
+    tss.interrupt_stack_table[crate::arch::x86_64::tss::MC_IST_INDEX as usize] = mc_stack;
     tss.previlege_stack_table[0] = idle_stack;
 
     let cpu = slot.get_or_insert(CpuLocal {
@@ -413,6 +426,8 @@ pub fn prepare_cpu(id: u32) {
         // triple-faults with zero output (silent reset on first fork).
         idle_stack_top: idle_stack,
         df_stack_top: df_stack,
+        nmi_stack_top: nmi_stack,
+        mc_stack_top: mc_stack,
         active: AtomicBool::new(false),
         active_proc: None,
     });

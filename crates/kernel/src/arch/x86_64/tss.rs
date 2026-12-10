@@ -28,6 +28,8 @@ impl TaskStateSegment {
 }
 
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+pub const NMI_IST_INDEX: u16 = 1;
+pub const MC_IST_INDEX: u16 = 2;
 
 static mut DOUBLE_FAULT_STACK: [u8; 16384] = [0; 16384];
 static mut PREVILEGE_STACK: [u8; 16384] = [0; 16384];

@@ -73,6 +73,11 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
     // NMI (vector 2): hang dump (see nmi_handler). Always installed;
     // triggered by Ctrl+Alt+F10 self-IPI, never by QEMU inject-nmi (broken).
     idt.entries[2].set_handler(nmi_handler as *const () as u64, cs);
+    // NMI + machine-check run on dedicated IST stacks (Ferrite shape):
+    // a wedged main stack must not mask the hang/MCE diagnostics.
+    idt.entries[2].set_ist(crate::arch::x86_64::tss::NMI_IST_INDEX as u8 + 1);
+    idt.entries[18].set_handler(machine_check_handler as *const () as u64, cs);
+    idt.entries[18].set_ist(crate::arch::x86_64::tss::MC_IST_INDEX as u8 + 1);
 
     // Setup Double Fault handler to use our new safe stack
     idt.entries[8].set_handler(double_fault_handler as *const () as u64, cs);
@@ -905,6 +910,15 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
     panic!(
         "EXCEPTION: PAGE FAULT\nAccessed Address: {:#x}\nError Code: {:b}\n{:#?}",
         cr2, error_code, stack_frame
+    );
+}
+
+extern "x86-interrupt" fn machine_check_handler(
+    stack_frame: InterruptStackFrame,
+) -> ! {
+    panic!(
+        "EXCEPTION: MACHINE CHECK\n{:#?}",
+        stack_frame
     );
 }
 
