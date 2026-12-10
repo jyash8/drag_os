@@ -27,6 +27,39 @@ use shared::{
 pub const MAX_ORDER: usize = 16;
 const NONE: u64 = u64::MAX;
 
+/// Per-page allocation reference counts (guard bitmap): 1 while a
+/// page is handed out, 0 while free. Buddy operations are serialized
+/// by the FRAME_ALLOCATOR lock, so plain accesses are exact — a
+/// double-free or double-alloc panics HERE instead of silently
+/// cycling a freelist (the previous allocator's overlap scan caught
+/// these loudly; buddy must too). Covers the first 8 GiB of RAM;
+/// pages beyond are unguarded (documented limit).
+const REF_PAGES: usize = 1 << 21;
+struct RefBitmap(core::cell::UnsafeCell<[u8; REF_PAGES]>);
+// SAFETY: every access is under the FRAME_ALLOCATOR RawSpinLock
+// (all BootInfoFrameAllocator entry points are called with it held
+// via the FRAME_ALLOCATOR static or LockedFrameAllocator).
+unsafe impl Sync for RefBitmap {}
+static PAGE_REFS: RefBitmap = RefBitmap(core::cell::UnsafeCell::new([0; REF_PAGES]));
+
+fn ref_get(idx: u64) -> u8 {
+    if idx >= REF_PAGES as u64 {
+        return 1; // unguarded: treat as allocated (free allowed)
+    }
+    // SAFETY: serialized by FRAME_ALLOCATOR lock (see above).
+    unsafe { (*PAGE_REFS.0.get())[idx as usize] }
+}
+
+fn ref_set(idx: u64, v: u8) {
+    if idx >= REF_PAGES as u64 {
+        return;
+    }
+    // SAFETY: serialized by FRAME_ALLOCATOR lock (see above).
+    unsafe {
+        (*PAGE_REFS.0.get())[idx as usize] = v;
+    }
+}
+
 pub struct BootInfoFrameAllocator {
     memory_map: &'static [MemoryRegion],
     /// Freelist heads per order (phys addr of first block, NONE empty).
@@ -241,12 +274,25 @@ impl FrameAllocator for BootInfoFrameAllocator {
             self.push_block(buddy, order);
         }
         self.alloc_count += count as u64;
-        let _ = addr;
+        for i in 0..count as u64 {
+            let idx = (addr >> 12) + i;
+            if ref_get(idx) != 0 {
+                panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
+            }
+            ref_set(idx, 1);
+        }
         Ok(PhysAddr(addr))
     }
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
         self.dealloc_count += pages as u64;
+        for i in 0..pages as u64 {
+            let idx = (addr.as_u64() >> 12) + i;
+            if ref_get(idx) == 0 {
+                panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i);
+            }
+            ref_set(idx, 0);
+        }
         let Some(mut order) = order_for_pages(pages) else {
             return;
         };
