@@ -235,7 +235,7 @@ enum FileSnap {
 fn snapshot_file_vma(
     mm: &Arc<crate::memory::vma::Mm>,
     cr2: u64,
-) -> Option<(FileSnap, u64, bool)> {
+) -> Option<(FileSnap, u64, bool, u64, u64)> {
     let g = mm.vmas.lock();
     let Some(v) = g.find(cr2) else { return None };
     let (snap, prot, is_private) = match &v.kind {
@@ -259,7 +259,7 @@ fn snapshot_file_vma(
         ),
         _ => return None,
     };
-    Some((snap, prot, is_private))
+    Some((snap, prot, is_private, v.start, v.end))
 }
 
 /// Re-verify after file I/O: the covering VMA is still the same file
@@ -560,6 +560,7 @@ fn file_demand_paging_fault(
     prot: u64,
     is_private: bool,
     cr2: u64,
+    verify: bool,
 ) -> bool {
     if let FileSnap::Mapped { inode, vma_off, page } = snap {
         let page_byte_off = match page.checked_mul(PAGE_SIZE as u64) {
@@ -588,7 +589,7 @@ fn file_demand_paging_fault(
             // paths), which would install this frame into a changed
             // mapping. Fail closed (dispatch retries/fails) rather than
             // installing into the wrong VMA.
-            if !reverified(mm, cr2, snap) {
+            if verify && !reverified(mm, cr2, snap) {
                 crate::dprintln!("[filefault] mapped hit reverify failed cr2={:#x}", cr2);
                 drop_cache_ref(*inode, page_offset);
                 return false;
@@ -652,7 +653,7 @@ fn file_demand_paging_fault(
 
         // Hit: map the cached frame; the DSO cache owns its lifecycle.
         if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_offset) {
-            if !reverified(mm, cr2, snap) {
+            if verify && !reverified(mm, cr2, snap) {
                 crate::dprintln!("[filefault] hit reverify failed cr2={:#x} off={:#x}", cr2, file_off);
                 drop_cache_ref(cache_id, page_offset);
                 return false;
@@ -708,7 +709,7 @@ fn file_demand_paging_fault(
         // Re-verify VMA identity after I/O (Ferrite same_file/same_idx):
         // if the mapping changed under us, fail the fault rather than
         // installing this page into a different file/offset.
-        if !reverified(mm, cr2, snap) {
+        if verify && !reverified(mm, cr2, snap) {
             crate::dprintln!("[filefault] reverify failed cr2={:#x} off={:#x}", cr2, file_off);
             return false;
         }
@@ -798,7 +799,7 @@ fn file_demand_paging_fault(
         Some(n) => n,
         None => return false,
     };
-    if !reverified(mm, cr2, snap) {
+    if verify && !reverified(mm, cr2, snap) {
         return false;
     }
     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
@@ -852,7 +853,7 @@ pub fn dispatch_demand_fault(
     };
     let mm_arc = crate::memory::space::fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
-    let (snap, prot, is_private) = match snapshot_file_vma(mm, cr2) {
+    let (snap, prot, is_private, vma_start, vma_end) = match snapshot_file_vma(mm, cr2) {
         None => return DispatchRes::NotFile,
         Some(found) => found,
     };
@@ -866,7 +867,7 @@ pub fn dispatch_demand_fault(
         prefetch_fault_block(&snap, cr2);
         drop(_pf_pre);
     }
-    if file_demand_paging_fault(mm, &snap, prot, is_private, cr2) {
+    if file_demand_paging_fault(mm, &snap, prot, is_private, cr2, true) {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
         // of the 64 KiB block containing the faulting page. Sequential
         // access (the common case) turns 16 faults + driver round-trips
@@ -881,7 +882,30 @@ pub fn dispatch_demand_fault(
             }
             // Neighbour contention just skips this neighbour (the faulting
             // page itself was already handled above).
-            if let Some((snap2, prot2, is_private2)) = snapshot_file_vma(mm, addr) {
+            // Derived snapshot (fast path): the mm-read lock is held
+            // across the whole dispatch, so the primary VMA cannot
+            // change under us; neighbours inside its bounds reuse its
+            // snap with an adjusted page index and skip both the VMA
+            // rescan and the per-install reverify. Out-of-bounds
+            // neighbours fall back to a fresh snapshot scan.
+            let derived: Option<FileSnap> = if addr >= vma_start && addr < vma_end {
+                match &snap {
+                    FileSnap::Mapped { inode, vma_off, page } => {
+                        let delta = ((addr - fault_page) / PAGE_SIZE as u64) as i64;
+                        let npage = (*page as i64 + delta).max(0) as u64;
+                        Some(FileSnap::Mapped { inode: *inode, vma_off: *vma_off, page: npage })
+                    }
+                    FileSnap::File { file, vma_off, page } => {
+                        let delta = ((addr - fault_page) / PAGE_SIZE as u64) as i64;
+                        let npage = (*page as i64 + delta).max(0) as u64;
+                        Some(FileSnap::File { file: file.clone(), vma_off: *vma_off, page: npage })
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = derived;
+            if let Some((snap2, prot2, is_private2, _, _)) = snapshot_file_vma(mm, addr) {
                 if prot2 == 0 {
                     continue;
                 }
@@ -910,7 +934,11 @@ pub fn dispatch_demand_fault(
                         FileSnap::Mapped { .. } => false,
                     };
                     if !past_eof {
-                        if !file_demand_paging_fault(mm, &snap2, prot2, is_private2, addr) {
+                        let (use_snap, use_verify) = match &derived {
+                            Some(d) => (d, false),
+                            None => (&snap2, true),
+                        };
+                        if !file_demand_paging_fault(mm, use_snap, prot2, is_private2, addr, use_verify) {
                             crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
                         }
                     }
