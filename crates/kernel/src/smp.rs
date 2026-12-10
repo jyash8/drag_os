@@ -1567,27 +1567,23 @@ pub fn assert_no_cpus_leak(at: &str) {
     }
 }
 
-/// Serializes concurrent shootdowns.
+/// Serializes concurrent shootdowns (Ferrite SHOOTDOWN_LOCK shape).
 ///
 /// The shootdown state (ADDR/ALL/ACKS) is a single global slot. Without
 /// serialization two initiators can interleave stores/IPIs and a target's
 /// ack can satisfy the wrong initiator (or be wiped by the second reset).
-/// This is a raw AtomicBool spin, NOT SpinLock: the waiting core must keep
-/// IF=1 so it can still take the other initiator's IPI. (SpinLock::lock
-/// cli's — a core spinning on it with IF=0 is exactly how a target misses
-/// its ack.) The IPI handler never takes this lock, so the holder can
-/// always make progress.
-static TLB_SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
-
-fn tlb_shootdown_lock_acquire() {
-    while TLB_SHOOTDOWN_LOCK.swap(true, Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
-}
-
-fn tlb_shootdown_lock_release() {
-    TLB_SHOOTDOWN_LOCK.store(false, Ordering::Release);
-}
+/// RawSpinLock (IRQs stay enabled!) so two CPUs shooting down
+/// concurrently can still service each other's IPIs without deadlock:
+/// the previous AtomicBool spin preserved the caller's IF, and in a
+/// page-fault handler (IF=0) two concurrent initiators masked each
+/// other's IPIs, both timed out, and proceeded with stale TLBs —
+/// the Firefox wild-write corruption class. shootdown_common also
+/// sti's across acquire+wait and restores IF on exit; the IPI handler
+/// never takes this lock, so the holder always makes progress.
+/// Caller contract (audited at all flush sites): no IRQ-disabling
+/// lock held across the call.
+static TLB_SHOOTDOWN_LOCK: crate::arch::sync::spinlock::RawSpinLock<()> =
+    crate::arch::sync::spinlock::RawSpinLock::new(());
 
 /// Total spin budget per shootdown, and the resend interval within it.
 /// A target core may sit in a long IF=0 section (e.g. spinning on
@@ -1595,14 +1591,14 @@ fn tlb_shootdown_lock_release() {
 /// old 1M-spin budget (~a few ms) expired before such a core could ever
 /// take the IPI. Resending periodically also covers a lost edge.
 ///
-/// Budget kept short (5M spins ≈ tens of ms): under fault load the
-/// 200M budget became the dominant cost — every unacked shootdown
-/// froze the initiator's kernel (IF=0 in fault paths, LAPIC timer
-/// masked) for seconds, dilating guest time ~9x and starving the
-/// whole guest. The timeout path below already proceeds without acks
-/// (accepting the stale-TLB risk on that core); a core that is going
-/// to ack does so within the first resend interval in practice.
-const TLB_SHOOTDOWN_MAX_SPINS: u64 = 5_000_000;
+/// The wait now runs with IRQs enabled (preemptible), so unlike the
+/// old IF=0 spin a long wait does not freeze the initiator's kernel.
+/// Budget is a wedge backstop only (Ferrite waits unbounded): legit
+/// acks land within the first resend interval; hitting the backstop
+/// means a target is wedged in an IF=0 section whose holder needs
+/// this lock — proceeding then accepts the stale-TLB risk on that
+/// core rather than hanging the guest forever.
+const TLB_SHOOTDOWN_MAX_SPINS: u64 = 500_000_000;
 const TLB_SHOOTDOWN_RESEND_SPINS: u64 = 1_000_000;
 
 fn send_ipi_mask(targets: u64, num_cpus: usize) {
@@ -1630,7 +1626,13 @@ fn shootdown_common(
 ) {
     let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
 
-    tlb_shootdown_lock_acquire();
+    // IRQs on across acquire+wait (see lock comment); IF restored below.
+    let saved_flags: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
+    }
+    crate::arch::x86_64::cpu::sti();
+    let _sd_guard = TLB_SHOOTDOWN_LOCK.lock();
 
     TLB_SHOOTDOWN_ADDR.store(addr, Ordering::Relaxed);
     TLB_SHOOTDOWN_ALL.store(all, Ordering::Relaxed);
@@ -1666,7 +1668,10 @@ fn shootdown_common(
         }
     }
     TLB_SPIN_TOTAL.fetch_add(spins, Ordering::Relaxed);
-    tlb_shootdown_lock_release();
+    drop(_sd_guard);
+    if saved_flags & (1 << 9) == 0 {
+        crate::arch::x86_64::cpu::cli();
+    }
 }
 
 /// Ferrite `shootdown_others`: bump the Mm generation, refresh this
