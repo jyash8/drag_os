@@ -454,6 +454,50 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
     // Check for Not Present (bit 0 is 0)
     if (error_code & 1) == 0 {
         let is_write = (error_code & (1 << 1)) != 0;
+        // COW clear-window sentinel: cow_write_fault's copy branch
+        // clears PRESENT (addr+COW kept) before its TLB flush, then
+        // installs the private copy. A sibling fault in that window
+        // must NOT take demand dispatch below (it would install the
+        // canonical cache/zero frame over the sentinel and fail the
+        // breaker -- spurious SIGSEGV, observed [cowfail] loser).
+        // Route writes to cow_write_fault (its copy branch handles
+        // the sentinel); reads retry until the install lands
+        // (bounded: the breaker holds mm-read across the window, so
+        // teardown cannot strand the sentinel).
+        {
+            use shared::memory::flags::PageTableFlags;
+            let sentinel = crate::memory::space::leaf_entry_current(
+                shared::memory::address::VirtAddr(cr2),
+                HHDM_BASE.0,
+            )
+            .map_or(false, |e| {
+                !e.is_present() && e.flags().contains(PageTableFlags::COW)
+            });
+            if sentinel {
+                if is_write {
+                    let _pf_cow = crate::prof::span(crate::prof::P::FaultCow);
+                    let outcome = crate::memory::space::cow_write_fault(cr2, HHDM_BASE.0);
+                    drop(_pf_cow);
+                    if !matches!(outcome, crate::memory::space::CowOutcome::Failed) {
+                        match &fault_proc {
+                            Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
+                            None => crate::smp::flush_tlb_page(cr2),
+                        }
+                        if from_user {
+                            unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                        }
+                        return;
+                    }
+                    // Lost the install race: fall through to demand
+                    // dispatch for a fresh retry decision.
+                } else {
+                    if from_user {
+                        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                    }
+                    return;
+                }
+            }
+        }
         // Try file-backed demand paging first (mmap of a regular file).
         let _pf_file = crate::prof::span(crate::prof::P::FaultFileRead);
         let dispatch_res = crate::memory::filemmap::dispatch_demand_fault(fault_mm.as_ref(), cr2, is_write);
