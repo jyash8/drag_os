@@ -40,9 +40,9 @@ pub fn slice_vruntime(nice: i32) -> u64 {
     (4 * 1024) / weight(nice).max(1)
 }
 
-pub fn rq_push(cpu: usize, t: &crate::tasks::ThreadHandle) {
+pub fn rq_push(cpu: usize, t: &crate::tasks::ThreadHandle, preempt: bool) {
     let mut rq = RQS[cpu].lock();
-    rq.enqueue(t);
+    rq.enqueue(t, preempt);
     if rq.len() == 1 {
         RQ_NONEMPTY.fetch_or(1u64 << cpu, AtomicOrdering::Release);
     }
@@ -75,7 +75,7 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
             g.sched_deadline = g.sched_deadline.saturating_sub(boost);
         }
     }
-    rq_push(cpu, t);
+    rq_push(cpu, t, false);
 }
 
 
@@ -189,7 +189,7 @@ impl SchedRunQueue {
         // Migration step 3: place on the caller's local RQ. The global
         // heap is retained only as a legacy fallback surface.
         let cpu = crate::smp::current_cpu_id() as usize;
-        rq_push(cpu, &thread);
+        rq_push(cpu, &thread, true);
     }
 
     /// Enqueues a thread with an interactivity boost (for wakeups from I/O or sleep).
@@ -285,7 +285,7 @@ impl SchedRunQueue {
             g.vruntime = MIN_VRUNTIME.load(AtomicOrdering::Relaxed);
         }
         let cpu = crate::smp::current_cpu_id() as usize;
-        rq_push(cpu, &thread);
+        rq_push(cpu, &thread, true);
     }
 
     pub fn is_empty(&self) -> bool {

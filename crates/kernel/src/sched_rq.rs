@@ -110,23 +110,57 @@ impl PerCpuRunQueue {
     /// (Linux place_entity). Iterative insert; caller holds the rq lock.
     /// Caller must hold a strong handle for the whole linkage (the
     /// tree stores the raw handle pointer).
-    pub fn enqueue(&mut self, t: &ThreadHandle) {
+    pub fn enqueue(&mut self, t: &ThreadHandle, preempt: bool) {
         let node = alloc::sync::Arc::as_ptr(t);
-        // Cross-CPU single-owner guard: racing wakers on DIFFERENT
-        // CPUs both call wake_to_local -> rq_push into their own
-        // queues; the per-queue contains() below cannot see the
-        // other queue, so the intrusive node would link into two
-        // trees. The atomic queued flag (Ferrite Task.state CAS
-        // shape) admits exactly one winner system-wide.
-        let tp = unsafe { (*node).data_ptr() };
-        let qflag = unsafe { &(*tp).queued };
-        if qflag.swap(true, core::sync::atomic::Ordering::AcqRel) {
-            return;
+        // Single-owner gate on the packed sched_state word (Ferrite
+        // wake() CAS): exactly one caller transitions the task to
+        // Runnable and links it; everyone else returns. `preempt`
+        // distinguishes schedule-out of a RUNNING task (tick/idle
+        // requeue: Running->Runnable, always links) from a wake
+        // (Sleeping/New->Runnable links; Running->sets WAKE_PENDING
+        // instead of linking a second time).
+        let cell = sched_state_ref(t);
+        let mut cur = cell.load(core::sync::atomic::Ordering::Acquire);
+        loop {
+            let st = cur & 0xff;
+            let oc = (cur >> 8) & 0xff;
+            let target = match st {
+                ST_NEW | ST_SLEEPING => Some(pack_state(ST_RUNNABLE, OC_OFF)),
+                ST_RUNNING if preempt => Some(pack_state(ST_RUNNABLE, OC_OFF)),
+                ST_RUNNING if oc != OC_WAKE_PENDING => {
+                    // Wake while running: flag it for the owner CPU to
+                    // consume at park/preempt time; never link twice.
+                    match cell.compare_exchange_weak(
+                        cur,
+                        pack_state(ST_RUNNING, OC_WAKE_PENDING),
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(v) => {
+                            cur = v;
+                            continue;
+                        }
+                    }
+                }
+                // RUNNABLE (already queued), RUNNING+WAKE_PENDING
+                // (wake already signalled), DEAD: not ours to link.
+                _ => return,
+            };
+            match cell.compare_exchange_weak(
+                cur,
+                target.unwrap(),
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
         }
         if self.tree.contains(node) {
-            // Should be unreachable under the flag discipline;
-            // keep the tree guard as belt-and-suspenders.
-            qflag.store(false, core::sync::atomic::Ordering::Release);
+            // Unreachable under the CAS discipline (linked here would
+            // imply state was Runnable). Belt-and-suspenders: the task
+            // is queued exactly once in this tree, matching Runnable.
             return;
         }
         {
@@ -182,13 +216,35 @@ impl PerCpuRunQueue {
             // without taking the thread guard (rq lock excludes writers
             // of vruntime except sched_account on the owning CPU, which
             // cannot run concurrently with this queue's lock held).
-            let (stopped, vr, nice) = {
+            let (stopped, vr, nice, st) = {
                 let tp = unsafe { (*cand).data_ptr() };
                 let g = unsafe { &*tp };
                 let proc = g.process.clone();
                 let stopped = proc.lock().stopped.load(core::sync::atomic::Ordering::Acquire);
-                (stopped, g.vruntime, g.nice)
+                (
+                    stopped,
+                    g.vruntime,
+                    g.nice,
+                    g.sched_state.load(core::sync::atomic::Ordering::Relaxed) & 0xff,
+                )
             };
+            if st == ST_DEAD {
+                // Terminal entry (exec purge / exit raced unlink):
+                // erase and move on; never dispatch a corpse. Capture
+                // next BEFORE erase (erase invalidates cand links).
+                let next = self.tree.next(cand);
+                self.tree.erase(cand);
+                match next {
+                    Some(n) => {
+                        cand = n;
+                        continue;
+                    }
+                    None => {
+                        chosen = fallback?;
+                        break;
+                    }
+                }
+            }
             if !stopped {
                 if fallback.is_none() {
                     fallback = Some(cand);
@@ -217,23 +273,26 @@ impl PerCpuRunQueue {
         }
         crate::sched::note_min_vruntime(vr);
         self.tree.erase(chosen);
-        // SAFETY: chosen is live (clone made below from the same raw
-        // handle); clearing the queued flag admits a future enqueue
-        // once this dispatch is installed.
-        unsafe { &*((*chosen).data_ptr()) }.queued.store(false, core::sync::atomic::Ordering::Release);
         // SAFETY: as peek() — clone from raw without disturbing count.
-        Some(unsafe {
+        let out = unsafe {
             let a = alloc::sync::Arc::from_raw(chosen);
             let out = a.clone();
             core::mem::forget(a);
             out
-        })
+        };
+        // The picked task leaves the tree as RUNNING+ON: the
+        // dispatching CPU path owns it from here (install sites do
+        // not touch sched_state). A wake racing install sets
+        // WAKE_PENDING (see enqueue), consumed at park/preempt.
+        force_state(&out, ST_RUNNING, OC_ON);
+        Some(out)
     }
 
-    /// Erase a specific linked thread (sleep/exit path). Iterative.
+    /// Erase a specific linked thread and mark it Dead (exec purge /
+    /// exit paths). Iterative.
     pub fn remove(&mut self, t: &ThreadHandle) {
         self.tree.erase(alloc::sync::Arc::as_ptr(t));
-        unsafe { &*t.data_ptr() }.queued.store(false, core::sync::atomic::Ordering::Release);
+        mark_dead(t);
     }
 
     /// Steal the minimum from this (locked) queue for an idle peer:
