@@ -941,6 +941,42 @@ pub(crate) fn wake_jobcontrol_waiters() {
 
     }
 
+/// Self-remove from the wait queue for `target` after a park/wake
+/// cycle (Ferrite finish_wait pattern). Broad wakes pop the queue
+/// themselves; the timer wheel wakes lock-free and never touches
+/// queues, so without this a wheel-woken thread leaks one queue
+/// entry per park cycle (observed: 642-entry FUTEX_WAIT_QUEUE with
+/// the same tid repeated). Idempotent: retain over ptr_eq.
+pub(crate) fn remove_self_from_wait_queue(target: &PendingBlock) {
+    let Some(cur) = current_thread() else { return };
+    let same = |t: &ThreadHandle| alloc::sync::Arc::ptr_eq(t, &cur);
+    match target {
+        PendingBlock::Futex { .. } | PendingBlock::Sleep { .. } => {
+            FUTEX_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
+        PendingBlock::EpollWait { .. }
+        | PendingBlock::PipeWaitDeadline { .. }
+        | PendingBlock::PipeWait
+        | PendingBlock::JobControl => {
+            PIPE_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
+        PendingBlock::Syncobj { .. } | PendingBlock::VirtgpuFence { .. } => {
+            SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
+        PendingBlock::Keyboard => {
+            KEYBOARD_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
+        PendingBlock::ChildWait => {
+            CHILD_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
+        PendingBlock::SocketWait { id, .. } => {
+            crate::arch::x86_64::syscalls::net::socket_wq_remove(*id, &cur);
+        }
+        // Input: per-reader queues under INPUT_DEV own cleanup.
+        _ => {}
+    }
+}
+
 pub(crate) fn block_current_thread(target: PendingBlock) {
     let is_zombie = current_thread().map(|t| { let proc = t.lock().process.clone(); proc.lock().status == ProcessStatus::Zombie }).unwrap_or(false);
     if is_zombie {
@@ -988,6 +1024,7 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
     if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
         t.lock().pending_block = None;
     }
+    remove_self_from_wait_queue(&target);
     let is_zombie = current_thread().map(|t| { let proc = t.lock().process.clone(); proc.lock().status == ProcessStatus::Zombie }).unwrap_or(false);
     if is_zombie {
         exit_current_thread(0);

@@ -2450,6 +2450,14 @@ pub fn sock_entry_ready(e: &SockWqEntry) -> bool {
 
 /// Wake every waiter parked on socket `id` (targeted wake; waiters
 /// re-scan readiness on resume — level-triggered correctness).
+/// Remove `cur` from socket `id`'s wait queue (self-remove on
+/// park resume; see remove_self_from_wait_queue).
+pub fn socket_wq_remove(id: u64, cur: &crate::tasks::ThreadHandle) {
+    if let Some(entry) = socket_wq_lookup(id) {
+        entry.q.lock().retain(|t| !alloc::sync::Arc::ptr_eq(t, cur));
+    }
+}
+
 pub fn wake_socket_id(id: u64) {
     // Serialize with the tick park arms under SCHEDULER (like
     // wake_pipe_waiters): without it a targeted wake can drain the
