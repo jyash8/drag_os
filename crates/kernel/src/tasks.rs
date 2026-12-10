@@ -1394,17 +1394,16 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
         .lock()
         .insert(process.lock().pid, process.clone());
 
-    // Enqueue the old current thread (if any) so it can resume after exec.
-    // Without this, the old thread is lost and the scheduler queue stays empty
-    // after the exec'd program exits, causing the CPU into the idle loop
-    // with no runnable threads.
-    if let Some(old_t) = current_thread() {
-        let mut sched = SCHEDULER.lock();
-        if old_t.lock().stack_ptr != 0 {
-            old_t.lock().pending_block = None;
-            sched.enqueue_with_boost(old_t, 4);
-        }
-    }
+    // The pre-exec thread handle is NOT re-enqueued: exec replaces it
+    // wholesale (new Process + Thread installed below), so the old
+    // object must never be dispatched again. The previous code
+    // enqueued it "to resume after exec", which later resumed a stale
+    // mid-execve kernel frame in the destroyed address space
+    // (double teardown/release of the old AS) -- a corruption source
+    // correlated with fork+exec bursts. When the exec'd program
+    // exits, exit_current_thread picks the next runnable thread or
+    // the CPU idles; there is no return to the execve caller (Linux
+    // exec keeps one task, and that task is the new Thread below).
 
     let stack_top = alloc_kernel_stack();
     let syscall_stack_top = alloc_syscall_stack();
