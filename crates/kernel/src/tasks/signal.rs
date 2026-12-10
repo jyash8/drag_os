@@ -228,6 +228,14 @@ pub(crate) fn apply_pending_signals_sync() {
             let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
             let g = t.lock();
             let ready = (g.pending | p.pending) & !g.sigmask;
+            // Drop the thread guard before the ptrace/fatal/stop
+            // branches: all three re-lock this thread (inner ptrace
+            // guard, stop-branch clears, exit_signal's t.lock()) --
+            // holding `g` across them is a same-CPU reentry panic
+            // (observed in FF runs, wave2). `ready` is a copy; every
+            // later use re-locks fresh, as the verdict pre-pass above
+            // already does.
+            drop(g);
             if ready == 0 {
                 return;
             }

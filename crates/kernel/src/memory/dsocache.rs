@@ -93,21 +93,20 @@ pub fn mark_shared(inode: u64, page_offset: u64) {
 /// a library's dynamic section read as garbage, so the loader dereferences a
 /// null pointer.
 pub fn lookup_and_retain(inode: u64, page_offset: u64) -> Option<PhysAddr> {
-    let frame = {
-        let mut cache = DSO_CACHE.lock();
-        match cache.get_mut(&(inode, page_offset)) {
-            Some(c) => {
-                c.access_count = c.access_count.saturating_add(1);
-                *DSO_HITS.lock() += 1;
-                c.frame
-            }
-            None => return None,
+    let mut cache = DSO_CACHE.lock();
+    match cache.get_mut(&(inode, page_offset)) {
+        Some(c) => {
+            c.access_count = c.access_count.saturating_add(1);
+            *DSO_HITS.lock() += 1;
+            // Add the caller's ref UNDER the cache lock: releasing it
+            // first opens an eviction window (refcount==1 reads as
+            // cache-only, evict frees the frame, we install a reused
+            // frame -- VA aliasing corruption).
+            crate::memory::frame::page_ref_add(c.frame.0 >> 12, 1);
+            Some(c.frame)
         }
-    };
-    // Unified refcount: caller's PTE/transient ref against the
-    // cache residency ref.
-    crate::memory::frame::page_ref_add(frame.0 >> 12, 1);
-    Some(frame)
+        None => None,
+    }
 }
 
 /// Bound on cache residency (entries, mapped + reclaimable). 65536
@@ -125,6 +124,9 @@ pub fn retain(inode: u64, page_offset: u64, frame: PhysAddr, node: Option<alloc:
         let mut cache = DSO_CACHE.lock();
         if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
             entry.access_count = entry.access_count.saturating_add(1);
+            // Caller's ref under the cache lock (eviction window, cf.
+            // lookup_and_retain).
+            crate::memory::frame::page_ref_add(entry.frame.0 >> 12, 1);
             (entry.frame, false)
         } else {
             cache.insert(
@@ -132,14 +134,14 @@ pub fn retain(inode: u64, page_offset: u64, frame: PhysAddr, node: Option<alloc:
                 CachedPage { frame, access_count: 1, dirty: false, shared: false, node },
             );
             FRAME_TO_KEY.lock().insert(frame.0 >> 12, (inode, page_offset));
+            // Insert: buddy alloc ref becomes the cache residency ref;
+            // this add is the caller's (PTE/transient) ref. Under the
+            // lock so eviction can never observe refcount==1 for a
+            // just-inserted entry whose caller is about to install.
+            crate::memory::frame::page_ref_add(frame.0 >> 12, 1);
             (frame, true)
         }
     };
-    // retain always takes the caller's reference: on insert the buddy
-    // alloc ref becomes the cache residency ref and this add is the
-    // caller's (PTE/transient) ref; on hit it is the caller's ref
-    // against the existing residency ref.
-    crate::memory::frame::page_ref_add(result.0 >> 12, 1);
     if inserted && DSO_CACHE.lock().len() > MAX_CACHED_ENTRIES {
         evict_and_free(256);
     }
