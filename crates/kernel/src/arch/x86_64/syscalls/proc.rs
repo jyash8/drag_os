@@ -1539,8 +1539,9 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // the per-CPU fault stash itself (exec bypasses the resume-return
     // path that would otherwise clear/refresh it).
     t.lock().mm = exec_proc.lock().mm.clone();
-    // No dispatch stash needed: fault capture reads the lock-free
-    // current (mm mirror already refreshed above).
+    // Refresh the fault stash for the new image (first-instruction
+    // faults resolve via the stash while dispatch frames unwind).
+    crate::tasks::fault_stash_set(&t);
     crate::tasks::set_current_thread(Some(t));
 
     crate::print!("[execve] destroying old cr3={:?}...\n", old_cr3_to_destroy);
