@@ -87,6 +87,9 @@ pub fn expire_timers(now: u64) -> usize {
             woken += 1;
         }
     }
+    if woken > 0 {
+        crate::tasks::FD_ACTIVITY_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     woken
 }
 

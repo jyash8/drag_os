@@ -820,8 +820,17 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         u64::MAX
     };
 
+    let mut last_scan_gen = u64::MAX;
+    let mut has_timerfd = false;
     loop {
+        let activity_gen = crate::tasks::FD_ACTIVITY_GEN.load(core::sync::atomic::Ordering::Relaxed);
         let mut count = 0;
+        // Ferrite generation discipline: if no fd activity happened
+        // since the last scan (and no timerfd — clock-derived
+        // readiness), skip the full readiness rescan and re-park.
+        if activity_gen == last_scan_gen && !has_timerfd {
+        } else {
+        last_scan_gen = activity_gen;
         let ep_guard = epoll_arc.lock();
         // Preload the last_reported map (clone to avoid holding lock too long)
         let mut last_reported = ep_guard.last_reported_events.clone();
@@ -845,6 +854,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             let g = epoll_arc.lock();
             g.interest.iter().map(|(&fd, &i)| (fd, i)).collect()
         };
+        has_timerfd = interest_snapshot.iter().any(|(fd, _)| get_timerfd_state(*fd).is_some());
 
         for (target_fd, interest) in interest_snapshot {
             if count >= maxevents as usize {
@@ -922,16 +932,8 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             }
         }
 
+        } // end generation-gated scan
         if count > 0 {
-            // TEMP-DIAG (ffspin): rate-limited ready trace; REMOVE after diagnosis.
-            if pid == 8 {
-                use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-                static N: AtomicU64 = AtomicU64::new(0);
-                let n = N.fetch_add(1, Relaxed);
-                if n < 40 {
-                    crate::dprintln!("[ffepwait] n={} epfd={} count={}", n, epfd, count);
-                }
-            }
             return count as u64;
         }
         if timeout == 0 {
@@ -955,16 +957,6 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
             if now >= deadline {
                 return 0;
-            }
-        }
-        // TEMP-DIAG (ffspin): rate-limited park trace; REMOVE after diagnosis.
-        if pid == 8 {
-            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-            static N: AtomicU64 = AtomicU64::new(0);
-            let n = N.fetch_add(1, Relaxed);
-            if n < 40 {
-                let n_interest = epoll_arc.lock().interest.len();
-                crate::dprintln!("[ffeppark] n={} epfd={} timeout={} deadline={} interest={}", n, epfd, timeout, park_deadline, n_interest);
             }
         }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::EpollWait { deadline: park_deadline });

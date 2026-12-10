@@ -2459,6 +2459,7 @@ pub fn socket_wq_remove(id: u64, cur: &crate::tasks::ThreadHandle) {
 }
 
 pub fn wake_socket_id(id: u64) {
+    crate::tasks::FD_ACTIVITY_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // Serialize with the tick park arms under SCHEDULER (like
     // wake_pipe_waiters): without it a targeted wake can drain the
     // queue between a parking thread's push_back and its readiness

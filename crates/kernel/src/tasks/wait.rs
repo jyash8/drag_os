@@ -24,6 +24,14 @@ pub static IO_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// the buffer. Bumped only under `SCHEDULER`, in `wake_pipe_waiters`.
 pub static PIPE_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Ferrite-style activity generation for epoll_wait: bumped on every
+/// fd-activity wake (pipe/socket/input/keyboard/timer-wheel expiry).
+/// epoll_wait skips its readiness rescan when unchanged since the
+/// last scan (timerfd-bearing sets excluded: their readiness is
+/// clock-derived). Bumped under SCHEDULER in the wake helpers (and
+/// lock-free in wake_socket_id/expire_timers).
+pub static FD_ACTIVITY_GEN: AtomicU64 = AtomicU64::new(0);
+
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 pub fn next_pid() -> u64 {
     NEXT_PID.fetch_add(1, Ordering::Relaxed)
@@ -310,6 +318,7 @@ pub(crate) fn wake_pipe_waiters() {
     // park branch and re-check instead of sleeping through this wake. Wakers
     // and the park branch both hold SCHEDULER, so this compare is exact.
     let seq = PIPE_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    FD_ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
     // Clear a still-`current` mid-park pipe waiter (skip enqueue; its park
     // re-check sees seq changed and resumes). Avoids INV3[park] double-owner.
     wake_midpark_cpus(|p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. } | PendingBlock::PipeWaitDeadline { .. }));
@@ -353,6 +362,7 @@ pub(crate) fn wake_io_waiters(ring_id: u64) {
 }
 
 pub(crate) fn wake_input_waiters() {
+    FD_ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
     let mut sched = SCHEDULER.lock();
     // Mid-park Input waiter on a CPUS slot: clear pending_block (its park
     // re-check sees the pushed event and resumes). No enqueue -> no double-owner.
@@ -371,6 +381,7 @@ pub(crate) fn wake_input_waiters() {
 }
 
 pub(crate) fn wake_keyboard_waiters() {
+    FD_ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
     let mut sched = SCHEDULER.lock();
     // Mid-park Keyboard waiter on a CPUS slot: clear pending_block (its park
     // re-check sees the keystroke and resumes). No enqueue -> no double-owner.
