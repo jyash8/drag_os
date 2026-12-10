@@ -36,7 +36,17 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
     let seq = w.seq;
     w.map.insert((deadline, seq), t.clone());
     let next = w.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX);
-    GLOBAL_NEXT_TICKS.store(next, core::sync::atomic::Ordering::Release);
+    let prev = GLOBAL_NEXT_TICKS.swap(next, core::sync::atomic::Ordering::AcqRel);
+    drop(w);
+    // Ferrite update_global_next: wake CPU0 so it arms its LAPIC for
+    // this earlier deadline instead of waiting out the <=4ms clamp.
+    if next < prev && crate::smp::current_cpu_id() != 0 {
+        let apic0 = crate::smp::CPU_APIC_IDS[0].load(core::sync::atomic::Ordering::Relaxed);
+        crate::arch::x86_64::apic::lapic_send_ipi(
+            apic0,
+            (crate::interrupts::TIMER_INTERRUPT_ID as u32) | (1 << 14),
+        );
+    }
 }
 
 /// CPU0 tick: pop all due wheel entries (one short lock), then wake
@@ -666,9 +676,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             // housekeeping cadence is preserved whenever a deadline is
             // near, and vdso/net now tolerate <=4ms cadence (vdso is
             // TSC-based; RX is IRQ-driven with tick poll as fallback).
-            let nd = crate::tasks::NEXT_DEADLINE_TICKS
-                .load(core::sync::atomic::Ordering::Relaxed)
-                .min(GLOBAL_NEXT_TICKS.load(core::sync::atomic::Ordering::Relaxed));
+            let nd = GLOBAL_NEXT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
             let now_ticks = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
             if nd == u64::MAX || nd <= now_ticks {
                 crate::arch::x86_64::apic::lapic_period_us()

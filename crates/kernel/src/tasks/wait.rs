@@ -661,13 +661,6 @@ pub(crate) fn wake_sleep_waiters_for_pid(pid: u64) {
 /// Same lock order as the wake helpers: SCHEDULER -> wait-queue.
 /// Called once per timer tick (CPU0) with no locks held.
 /// Established: time.rs timer_rust_handler (lock-free tick context).
-/// Next wait-deadline (in TICKS) across all deadline queues, refreshed
-/// by wake_expired_waiters each tick. u64::MAX = none. The CPU0 tickless
-/// rearm (time.rs) reads it to stretch the heartbeat toward the next
-/// real deadline instead of waking every 1ms unconditionally.
-pub static NEXT_DEADLINE_TICKS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(u64::MAX);
-
 // NOTE (2026-12-10): blocking locks are correct HERE — this runs
 // from idle service (smp.rs cpu_idle_loop_inner), no locks held,
 // IF=0 but other-CPU holders always progress. It must NEVER be
@@ -767,52 +760,6 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
                 woken += 1;
             }
         }
-    }
-    // Next-deadline scan for tickless rearm (same lock discipline as the
-    // peek scans above: one queue at a time, brief thread locks).
-    {
-        let mut next_dl = u64::MAX;
-        let mut scan = |t: &ThreadHandle| {
-            let pb = t.lock().pending_block;
-            let d = match pb {
-                Some(PendingBlock::Futex { deadline, .. })
-                | Some(PendingBlock::Sleep { deadline })
-                | Some(PendingBlock::EpollWait { deadline })
-                | Some(PendingBlock::PipeWaitDeadline { deadline })
-                | Some(PendingBlock::Syncobj { deadline, .. })
-                | Some(PendingBlock::VirtgpuFence { deadline, .. })
-                | Some(PendingBlock::SocketWait { deadline, .. }) => deadline,
-                _ => u64::MAX,
-            };
-            if d > now && d < next_dl {
-                next_dl = d;
-            }
-        };
-        if let Some(g) = FUTEX_WAIT_QUEUE.try_lock() {
-            for t in g.iter() {
-                scan(t);
-            }
-        }
-        if let Some(g) = PIPE_WAIT_QUEUE.try_lock() {
-            for t in g.iter() {
-                scan(t);
-            }
-        }
-        if let Some(g) = SYNCOBJ_WAIT_QUEUE.try_lock() {
-            for t in g.iter() {
-                scan(t);
-            }
-        }
-        if !crate::arch::x86_64::syscalls::net::socket_wq_is_empty() {
-            for (_sid, e) in crate::arch::x86_64::syscalls::net::socket_wq_snapshot() {
-                if let Some(g) = e.q.try_lock() {
-                    for t in g.iter() {
-                        scan(t);
-                    }
-                }
-            }
-        }
-        NEXT_DEADLINE_TICKS.store(next_dl, core::sync::atomic::Ordering::Relaxed);
     }
     woken
 }
