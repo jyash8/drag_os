@@ -625,26 +625,30 @@ pub(super) fn sys_clone(
         let mm_arc = { let proc = parent.lock().process.clone(); proc.lock().mm_lock.clone() };
         let child_cr3 = {
             let _mm_guard = mm_arc.write();
-            let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
-            let vmas_snap = p.mm.vmas.lock().clone();
-            match crate::memory::space::fork_address_space_with_vmas(
-                p.cr3,
-                HHDM_BASE.0,
-                Some(&vmas_snap),
-            ) {
-                Ok(p) => p,
-                Err(_) => return EAGAIN,
-            }
+            let proc_arc = { let g = parent.lock(); g.process.clone() };
+            let child_cr3 = {
+                let p = proc_arc.lock();
+                let vmas_snap = p.mm.vmas.lock().clone();
+                match crate::memory::space::fork_address_space_with_vmas(
+                    p.cr3,
+                    HHDM_BASE.0,
+                    Some(&vmas_snap),
+                ) {
+                    Ok(c) => c,
+                    Err(_) => return EAGAIN,
+                }
+            };
+            // Flush INSIDE mm-lock WRITE (Rank-2 lost-store closure):
+            // sibling COW-breaks take mm READ and stay blocked until
+            // stale RW entries are gone, so no thread can break COW
+            // (memcpy from the shared frame) while another writes it
+            // through a stale RW TLB entry -- stores during the copy
+            // were silently discarded. Ack targets need no mm lock
+            // (IPI handler is mm-free) and their mm-read waits run
+            // with IRQs enabled, so no AB-BA against the ack wait.
+            crate::smp::flush_tlb_all_mm(&proc_arc);
+            child_cr3
         };
-
-        // Flush stale writable TLB entries on other cores now that the
-        // FRAME_ALLOCATOR/process locks are dropped — a core spinning on
-        // either lock has IF=0 and could never take the shootdown IPI
-        // (see memory/space.rs fork_address_space_with_vmas).
-        {
-            let p = { let g = parent.lock(); g.process.clone() };
-            crate::smp::flush_tlb_all_mm(&p);
-        }
 
         let child_process_obj = {
             let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
@@ -842,27 +846,24 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
         let parent = crate::tasks::current_thread().expect("fork: no current thread");
         let mm_arc = { let proc = parent.lock().process.clone(); proc.lock().mm_lock.clone() };
         let _mm_guard = mm_arc.write();
-        let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
-        let vmas_snap = p.mm.vmas.lock().clone();
-        match crate::memory::space::fork_address_space_with_vmas(
-            p.cr3,
-            HHDM_BASE.0,
-            Some(&vmas_snap),
-        ) {
-            Ok(p) => p,
-            Err(_) => return EAGAIN,
-        }
+        let proc_arc = { let g = parent.lock(); g.process.clone() };
+        let child_cr3 = {
+            let p = proc_arc.lock();
+            let vmas_snap = p.mm.vmas.lock().clone();
+            match crate::memory::space::fork_address_space_with_vmas(
+                p.cr3,
+                HHDM_BASE.0,
+                Some(&vmas_snap),
+            ) {
+                Ok(c) => c,
+                Err(_) => return EAGAIN,
+            }
+        };
+        // Flush inside mm WRITE (see sys_clone): closes the stale-RW
+        // lost-store window against concurrent COW breaks.
+        crate::smp::flush_tlb_all_mm(&proc_arc);
+        child_cr3
     };
-
-    // Flush stale writable TLB entries on other cores now that the
-    // FRAME_ALLOCATOR/process locks are dropped — a core spinning on
-    // either lock has IF=0 and could never take the shootdown IPI
-    // (see memory/space.rs fork_address_space_with_vmas).
-    {
-        let me = crate::tasks::current_thread().expect("fork: no current thread");
-        let p = { let g = me.lock(); g.process.clone() };
-        crate::smp::flush_tlb_all_mm(&p);
-    }
 
     let new_tid = next_tid();
     let new_pid = crate::tasks::next_pid();

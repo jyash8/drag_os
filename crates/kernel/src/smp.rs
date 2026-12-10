@@ -1839,10 +1839,47 @@ fn shootdown_common(
         }
         if spins > TLB_SHOOTDOWN_MAX_SPINS {
             TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-            crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: timeout acks={}/{}",
+            // TEMP-DIAG EXPERIMENT (Rank 1): proceeding on timeout
+            // silently keeps stale writable TLB entries alive on the
+            // unacked CPU -- the prime suspect for FF arena corruption
+            // (writes into freed/reused frames). Panic instead, with
+            // per-CPU current-thread state, to name the IF=0 blocker
+            // in one boot. Revert to warn+proceed once diagnosed.
+            crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT acks={}/{} targets={:#x}",
                              if all { "all-cores" } else { "page" }, addr,
-                             TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want);
-            break;
+                             TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets);
+            for cpu in 0..num_cpus {
+                if targets & (1u64 << cpu) == 0 {
+                    continue;
+                }
+                match CPUS[cpu].try_lock() {
+                    Some(slot) => match slot.as_ref().and_then(|c| c.current.as_ref()) {
+                        Some(t) => {
+                            let (tid, st) = unsafe {
+                                let tp = t.data_ptr();
+                                ((*tp).id, (*tp).sched_state.load(Ordering::Relaxed))
+                            };
+                            crate::dprintln!(
+                                "  [shootdown-timeout] cpu{} tid={} sched_state={:#x} frame_lock={} pt_lock={}",
+                                cpu,
+                                tid,
+                                st,
+                                crate::memory::FRAME_ALLOCATOR.is_locked(),
+                                crate::memory::space::PAGE_TABLE_INSTALL_LOCK.is_locked(),
+                            );
+                        }
+                        None => crate::dprintln!("  [shootdown-timeout] cpu{} idle/no-current", cpu),
+                    },
+                    None => crate::dprintln!("  [shootdown-timeout] cpu{} CPUS locked", cpu),
+                }
+            }
+            panic!(
+                "TLB SHOOTDOWN TIMEOUT acks={}/{} addr={:#x} targets={:#x}",
+                TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed),
+                want,
+                addr,
+                targets
+            );
         }
     }
     TLB_SPIN_TOTAL.fetch_add(spins, Ordering::Relaxed);
