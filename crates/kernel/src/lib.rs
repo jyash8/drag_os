@@ -75,7 +75,23 @@ pub fn init(boot_info: *const BootInfo) {
     crate::arch::x86_64::random::init(boot_info.rng_seed);
 
     // Frame allocator from the boot memory map.
-    unsafe { FRAME_ALLOCATOR.lock().init(boot_info.memory_map); }
+    {
+        // Never hand out the initrd tarball frames (InitrdFile vnodes
+        // reference them for life) or the kernel image itself.
+        let mut exclude = [(0u64, 0u64); 2];
+        let mut n = 0usize;
+        if let Some(ir) = &boot_info.initrd {
+            exclude[n] = (ir.base.0, ir.base.0 + ir.size as u64);
+            n += 1;
+        }
+        const KTEXT_BASE: u64 = 0xffffffff80000000;
+        exclude[n] = (
+            boot_info.kernel_start.0.wrapping_sub(KTEXT_BASE),
+            boot_info.kernel_end.0.wrapping_sub(KTEXT_BASE),
+        );
+        n += 1;
+        unsafe { FRAME_ALLOCATOR.lock().init(boot_info.memory_map, &exclude[..n]); }
+    }
     // Print memory map for diagnostics.
     {
         let alloc = FRAME_ALLOCATOR.lock();

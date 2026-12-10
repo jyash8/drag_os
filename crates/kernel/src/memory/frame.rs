@@ -54,7 +54,13 @@ impl BootInfoFrameAllocator {
         }
     }
 
-    pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion]) {
+    /// `exclude` ranges (phys start,end) are carved out of usable
+    /// regions and never handed out: the initrd tarball (referenced
+    /// by InitrdFile vnodes for the system's lifetime) and the kernel
+    /// image. The old bump allocator only reached such frames after
+    /// ~2 GiB of allocation, hiding the bug; buddy decomposition
+    /// makes every usable frame available immediately.
+    pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion], exclude: &[(u64, u64)]) {
         self.memory_map = memory_map;
         // Decompose each usable region into aligned buddy blocks.
         for region in memory_map.iter() {
@@ -65,7 +71,25 @@ impl BootInfoFrameAllocator {
             let mut addr = start.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             let end = start.saturating_add(region.length as u64) & !(PAGE_SIZE - 1);
             while addr < end {
-                let remaining = end - addr;
+                // Jump over exclusion ranges; cap blocks at their start.
+                let mut limit = end;
+                let mut jumped = false;
+                for &(es, ee) in exclude {
+                    if addr >= es && addr < ee {
+                        addr = ee.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+                        jumped = true;
+                    }
+                    if es > addr && es < limit {
+                        limit = es;
+                    }
+                }
+                if jumped {
+                    continue;
+                }
+                if addr >= limit {
+                    break;
+                }
+                let remaining = limit - addr;
                 // Largest block allowed by alignment (lowbit; addr==0
                 // is aligned to anything) and by remaining size.
                 let by_align = if addr == 0 { u64::MAX } else { addr & addr.wrapping_neg() };
