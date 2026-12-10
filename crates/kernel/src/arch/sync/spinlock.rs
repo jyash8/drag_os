@@ -478,31 +478,37 @@ impl<T> RawSpinLock<T> {
     #[track_caller]
     pub fn lock(&self) -> RawSpinLockGuard<'_, T> {
         let caller_loc = core::panic::Location::caller();
-        let mut my_cpu: u8 = u8::MAX;
+        // Ferrite shape: NO same-CPU reentry panic here. Raw holders
+        // are preemptible (IF=1), so holder_cpu==my_cpu during a spin
+        // usually means "holder scheduled out, we are a different
+        // thread on the same CPU" — legitimate contention, and the
+        // old check panicked on exactly that (DSO_CACHE under clone
+        // bursts). True same-thread reentry becomes a bounded-spin
+        // deadlock panic below instead of an instant false panic.
+        let mut spins: u64 = 0;
         while self
             .is_locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             while self.is_locked.load(Ordering::Relaxed) {
-                if my_cpu == u8::MAX {
-                    my_cpu = crate::smp::current_cpu_id() as u8;
-                    if self.holder_cpu.load(Ordering::Relaxed) == my_cpu {
-                        let mut end = 0;
-                        while end < self.name.len() && self.name[end] != 0 {
-                            end += 1;
-                        }
-                        let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
-                        panic!(
-                            "RAW SAME-CPU REENTRY on {:#x} ({}) my_cpu={} caller={}:{} holder_line={}",
-                            self as *const _ as usize,
-                            name_str,
-                            my_cpu,
-                            caller_loc.file(),
-                            caller_loc.line(),
-                            self.holder_line.load(Ordering::Relaxed),
-                        );
+                spins += 1;
+                if spins > 100_000_000 {
+                    let mut end = 0;
+                    while end < self.name.len() && self.name[end] != 0 {
+                        end += 1;
                     }
+                    let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
+                    panic!(
+                        "RAW SPIN DEADLOCK on {:#x} ({}) my_cpu={} caller={}:{} holder_cpu={} holder_line={}",
+                        self as *const _ as usize,
+                        name_str,
+                        crate::smp::current_cpu_id(),
+                        caller_loc.file(),
+                        caller_loc.line(),
+                        self.holder_cpu.load(Ordering::Relaxed),
+                        self.holder_line.load(Ordering::Relaxed),
+                    );
                 }
                 spin_loop();
             }
