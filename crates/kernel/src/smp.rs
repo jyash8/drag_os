@@ -863,12 +863,15 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
 
                 // [DSP] block-pop dispatch (gated: fires per wakeup at desktop scale)
                 if cfg!(feature = "dsp_verbose") {
-                    let npid = next.lock().process.lock().pid;
-                    let fctx = unsafe { &*(next.lock().stack_ptr as *const crate::tasks::CpuContext) };
-                    let bad = next.lock().stack_ptr >= 0xffff_ff00_0000_0000;
+                    let (ntid, npid, nsp) = {
+                        let g = next.lock();
+                        (g.id, g.process.lock().pid, g.stack_ptr)
+                    };
+                    let fctx = unsafe { &*(nsp as *const crate::tasks::CpuContext) };
+                    let bad = nsp >= 0xffff_ff00_0000_0000;
                     crate::dprintln!(
                         "[DSP] block-pop tid={} pid={} sp={:#x} rip={:#x}{}",
-                        next.lock().id, npid, next.lock().stack_ptr, fctx.rip,
+                        ntid, npid, nsp, fctx.rip,
                         if bad { " !!BADSP" } else { "" }
                     );
                 }
@@ -1150,12 +1153,18 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // [DSP] cfs-switch dispatch diagnostics (dsp_verbose only).
                 #[cfg(feature = "dsp_verbose")]
                 {
-                    let npid = next.lock().process.lock().pid;
-                    let fctx = unsafe { &*(next.lock().stack_ptr as *const crate::tasks::CpuContext) };
-                    let bad = next.lock().stack_ptr >= 0xffff_ff00_0000_0000;
+                    // Hoist out of next.lock(): temps in one expression
+                    // stay alive together (reentry), and a let-bound
+                    // reference extends the guard temp's lifetime.
+                    let (ntid, npid, nsp) = {
+                        let g = next.lock();
+                        (g.id, g.process.lock().pid, g.stack_ptr)
+                    };
+                    let fctx = unsafe { &*(nsp as *const crate::tasks::CpuContext) };
+                    let bad = nsp >= 0xffff_ff00_0000_0000;
                     crate::dprintln!(
                         "[DSP] cfs tid={} pid={} sp={:#x} rip={:#x} rax={:#x} rbp={:#x} rsp={:#x} rcx={:#x} rflags={:#x}{}",
-                        next.lock().id, npid, next.lock().stack_ptr, fctx.rip, fctx.rax, fctx.rbp, fctx.rsp, fctx.rcx, fctx.rflags,
+                        ntid, npid, nsp, fctx.rip, fctx.rax, fctx.rbp, fctx.rsp, fctx.rcx, fctx.rflags,
                         if bad { " !!BADSP" } else { "" }
                     );
                 }
@@ -1172,10 +1181,14 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     let cur_rsp0 = core::ptr::addr_of!(cpu_slot.as_ref().unwrap().tss.previlege_stack_table[0]).read_unaligned();
                     let tss_ptr = core::ptr::addr_of!(cpu_slot.as_ref().unwrap().tss) as u64;
                     if cfg!(feature = "dsp_verbose") {
+                        let (ntid, nkst) = {
+                            let g = next.lock();
+                            (g.id, g.kernel_stack_top)
+                        };
                         crate::dprintln!(
                             "[RSP0W] cfs tid={} wrote={:#x} readback={:#x} tss_addr={:#x}",
-                            next.lock().id,
-                            next.lock().kernel_stack_top,
+                            ntid,
+                            nkst,
                             cur_rsp0,
                             tss_ptr
                         );
@@ -1351,13 +1364,21 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // run here, outside XHCI, so AGENTS.md §1 lock order is preserved and
         // USB/PS2 input cannot deadlock the kernel cross-core.
         crate::drivers::keyboard::service_keyboard_wakeups();
-        // TEMP-DIAG: periodic thread dump from idle service (safe
-        // context: IF=1 sections, locks brief) for freeze hunts.
+        #[cfg(feature = "prof")]
+        {
+            static LAST_PROF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            let now_t = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let last = LAST_PROF.load(core::sync::atomic::Ordering::Relaxed);
+            if now_t >= last + 8192 {
+                LAST_PROF.store(now_t, core::sync::atomic::Ordering::Relaxed);
+                crate::prof::dump();
+            }
+        }
         {
             static LAST_DUMP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
             let now_t = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
             let last = LAST_DUMP.load(core::sync::atomic::Ordering::Relaxed);
-            if now_t >= last + 4096 {
+            if now_t >= last + 16384 {
                 LAST_DUMP.store(now_t, core::sync::atomic::Ordering::Relaxed);
                 crate::tasks::dump_thread_states("idle-periodic");
             }

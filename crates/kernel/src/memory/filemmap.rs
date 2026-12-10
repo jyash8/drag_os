@@ -421,7 +421,7 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
             _ => None,
         };
     let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
-    let block_base = fault_page & !0xFFFFu64;
+    let block_base = fault_page & !0x3FFFFu64;
     let back = (fault_page - block_base) / PAGE_SIZE as u64;
     let Some(first_page) = page.checked_sub(back) else { return };
     let block_off = match vma_off.checked_add(first_page.saturating_mul(PAGE_SIZE as u64)) {
@@ -433,12 +433,13 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
         return;
     }
     // One lock pass: which of the block's pages are missing?
-    let npages = (((fsize - block_off) / PAGE_SIZE as u64).min(16)) as u32;
+    let npages = (((fsize - block_off) / PAGE_SIZE as u64).min(64)) as u32;
     if npages == 0 {
         return;
     }
     let mask = dsocache::contains_mask(cache_id, block_off, npages);
-    if mask == (1u32 << npages) - 1 {
+    if npages >= 64 && mask == u64::MAX { return; }
+    if mask == (1u64 << npages) - 1 {
         return;
     }
     let first_miss = mask.trailing_ones();
@@ -873,8 +874,8 @@ pub fn dispatch_demand_fault(
         // into one; each neighbour is identity-checked against the same
         // file snap and skipped if already present or outside the VMA.
         let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
-        let block_base = fault_page & !0xFFFFu64;
-        for i in 0..16u64 {
+        let block_base = fault_page & !0x3FFFFu64;
+        for i in 0..64u64 {
             let addr = block_base + i * PAGE_SIZE as u64;
             if addr == fault_page {
                 continue;
@@ -890,12 +891,12 @@ pub fn dispatch_demand_fault(
             let derived: Option<FileSnap> = if addr >= vma_start && addr < vma_end {
                 match &snap {
                     FileSnap::Mapped { inode, vma_off, page } => {
-                        let delta = ((addr - fault_page) / PAGE_SIZE as u64) as i64;
+                        let delta = (addr as i64 - fault_page as i64) / PAGE_SIZE as i64;
                         let npage = (*page as i64 + delta).max(0) as u64;
                         Some(FileSnap::Mapped { inode: *inode, vma_off: *vma_off, page: npage })
                     }
                     FileSnap::File { file, vma_off, page } => {
-                        let delta = ((addr - fault_page) / PAGE_SIZE as u64) as i64;
+                        let delta = (addr as i64 - fault_page as i64) / PAGE_SIZE as i64;
                         let npage = (*page as i64 + delta).max(0) as u64;
                         Some(FileSnap::File { file: file.clone(), vma_off: *vma_off, page: npage })
                     }
@@ -903,49 +904,57 @@ pub fn dispatch_demand_fault(
             } else {
                 None
             };
-            let _ = derived;
-            if let Some((snap2, prot2, is_private2, _, _)) = snapshot_file_vma(mm, addr) {
-                if prot2 == 0 {
-                    continue;
-                }
-                let same_file = match (&snap, &snap2) {
-                    (FileSnap::Mapped { inode: a, .. }, FileSnap::Mapped { inode: b, .. }) => a == b,
-                    (FileSnap::File { file: a, .. }, FileSnap::File { file: b, .. }) => {
-                        alloc::sync::Arc::ptr_eq(a, b)
+            // Fast path (derived, inside primary VMA): no rescan, primary
+            // prot/privacy, same file by construction, skip reverify.
+            // Slow path: fresh snapshot + identity check + reverify.
+            let mut owned_snap2: Option<FileSnap> = None;
+            let (use_snap, prot2, is_private2, use_verify, same_file): (&FileSnap, u64, bool, bool, bool) =
+                if let Some(d) = &derived {
+                    (d, prot, is_private, false, true)
+                } else {
+                    match snapshot_file_vma(mm, addr) {
+                        Some((s2, p2, pr2, _, _)) => {
+                            let same = match (&snap, &s2) {
+                                (FileSnap::Mapped { inode: a, .. }, FileSnap::Mapped { inode: b, .. }) => a == b,
+                                (FileSnap::File { file: a, .. }, FileSnap::File { file: b, .. }) => {
+                                    alloc::sync::Arc::ptr_eq(a, b)
+                                }
+                                _ => false,
+                            };
+                            owned_snap2 = Some(s2);
+                            (owned_snap2.as_ref().unwrap(), p2, pr2, true, same)
+                        }
+                        None => continue,
                     }
-                    _ => false,
                 };
-                if same_file {
-                    // Skip neighbours already present (a concurrent fault
-                    // or an anon BSS overlay already installed the page)
-                    // and pages at/past EOF: fault-around blocks straddling
-                    // EOF otherwise manufactured beyond-EOF failures (and
-                    // install conflicts against the overlay) as pure noise.
-                    // A later genuine touch faults again as a primary.
-                    if crate::memory::space::frame_at(addr).is_some() {
-                        continue;
-                    }
-                    let past_eof = match &snap2 {
-                        FileSnap::File { file, vma_off: off2, page: pg2 } => {
-                            (*off2).saturating_add((*pg2).saturating_mul(PAGE_SIZE as u64))
-                                >= file_size_of(file)
-                        }
-                        FileSnap::Mapped { .. } => false,
-                    };
-                    if !past_eof {
-                        let (use_snap, use_verify) = match &derived {
-                            Some(d) => (d, false),
-                            None => (&snap2, true),
-                        };
-                        if !file_demand_paging_fault(mm, use_snap, prot2, is_private2, addr, use_verify) {
-                            crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
-                        }
-                    }
+            if prot2 == 0 || !same_file {
+                continue;
+            }
+            // Skip neighbours already present (a concurrent fault or an
+            // anon BSS overlay already installed the page) and pages
+            // at/past EOF: fault-around blocks straddling EOF otherwise
+            // manufactured beyond-EOF failures as pure noise. A later
+            // genuine touch faults again as a primary.
+            if crate::memory::space::frame_at(addr).is_some() {
+                continue;
+            }
+            let past_eof = match use_snap {
+                FileSnap::File { file, vma_off: off2, page: pg2 } => {
+                    (*off2).saturating_add((*pg2).saturating_mul(PAGE_SIZE as u64))
+                        >= file_size_of(file)
                 }
+                FileSnap::Mapped { .. } => false,
+            };
+            if !past_eof
+                && !file_demand_paging_fault(mm, use_snap, prot2, is_private2, addr, use_verify)
+            {
+                #[cfg(feature = "dsp_verbose")]
+                crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
             }
         }
         DispatchRes::Handled
     } else {
+        #[cfg(feature = "dsp_verbose")]
         crate::dprintln!("[filefault] primary failed pid={} cr2={:#x}", crate::tasks::get_current_pid(), cr2);
         // COM1 too: debugcon tail is lost when QEMU is killed at test end.
         crate::print!("[ffprimary] pid={} cr2={:#x}\n", crate::tasks::get_current_pid(), cr2);

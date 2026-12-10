@@ -59,9 +59,9 @@ pub fn contains(inode: u64, page_offset: u64) -> bool {
 /// Presence bitmask for `n` consecutive pages starting at `base_off`
 /// (bit i set = present). One lock acquisition for the whole block —
 /// fault-around prefetch planning under parallel fault load.
-pub fn contains_mask(inode: u64, base_off: u64, n: u32) -> u32 {
+pub fn contains_mask(inode: u64, base_off: u64, n: u32) -> u64 {
     let cache = DSO_CACHE.lock();
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for i in 0..n {
         if cache.contains_key(&(inode, base_off + i as u64 * PAGE_SIZE as u64)) {
             mask |= 1 << i;
