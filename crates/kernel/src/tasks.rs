@@ -938,6 +938,8 @@ pub struct Thread {
     /// a stale copy. See sched_rq.rs state helpers.
     pub sched_state: core::sync::atomic::AtomicU32,
     pub clear_child_tid: Option<u64>,
+    /// Robust futex list head (set_robust_list) for exit_robust_list walk.
+    pub robust_list_head: u64,
     /// Saved FPU/SSE state. Only restored when this thread is iretq'd back in,
     /// only saved when the thread is parked/switched out. `Arc` so all clones
     /// of a Thread share one buffer (Box would deep-copy on clone).
@@ -1012,6 +1014,7 @@ impl Clone for Thread {
                 self.sched_state.load(core::sync::atomic::Ordering::Relaxed),
             ),
             clear_child_tid: self.clear_child_tid,
+            robust_list_head: self.robust_list_head,
             fpu: self.fpu.clone(),
             uc_fpu: self.uc_fpu.clone(),
             alt_stack: self.alt_stack,
@@ -1080,6 +1083,7 @@ impl Thread {
                 crate::sched_rq::OC_OFF,
             )),
             clear_child_tid: None,
+            robust_list_head: 0,
             fpu: FpuBuf::init(),
             uc_fpu: FpuBuf::init(),
             alt_stack: crate::arch::x86_64::abi::StackT::default(),
@@ -1620,6 +1624,70 @@ fn resolve_adopter(orphan: &Arc<SpinLock<Process>>) -> Option<Arc<SpinLock<Proce
     out_of_ns_subreaper.or(global_init)
 }
 
+/// Walk the dying thread's robust futex list (Linux exit_robust_list;
+/// Ferrite task/futex.rs shape): for each entry whose futex word is
+/// owned by this tid, cmpxchg it to OWNER_DIED (keeping WAITERS) and
+/// wake one waiter. Head layout: {next, futex_offset, pending};
+/// entry futex word at entry+futex_offset. Reads are probe-guarded
+/// (present in the dying mm, still current here); entries on absent
+/// pages are skipped (fixup uaccess reads land with the uaccess task).
+fn exit_robust_list_walk(head_ptr: u64, tid: u64, cr3: PhysAddr) {
+    if head_ptr == 0 {
+        return;
+    }
+    fn read_u64(cr3: PhysAddr, addr: u64) -> Option<u64> {
+        let (bits, _) = crate::memory::space::probe_leaf_pte(cr3, addr)?;
+        if bits & 1 == 0 {
+            return None;
+        }
+        // SAFETY: page present in the dying mm (probed above); the
+        // dying thread's CR3 is still current at the call site.
+        Some(unsafe { (addr as *const u64).read_volatile() })
+    }
+    fn read_u32(cr3: PhysAddr, addr: u64) -> Option<u32> {
+        let (bits, _) = crate::memory::space::probe_leaf_pte(cr3, addr)?;
+        if bits & 1 == 0 {
+            return None;
+        }
+        // SAFETY: as read_u64.
+        Some(unsafe { (addr as *const u32).read_volatile() })
+    }
+    let Some(first) = read_u64(cr3, head_ptr) else { return };
+    let Some(off) = read_u64(cr3, head_ptr + 8) else { return };
+    let pending = read_u64(cr3, head_ptr + 16).unwrap_or(0);
+    let off = off as i64;
+    let handle = |entry: u64| {
+        let fa = (entry as i64).wrapping_add(off) as u64;
+        if let Some(v) = read_u32(cr3, fa) {
+            if v & 0x3fff_ffff == (tid as u32) & 0x3fff_ffff {
+                let nv = (v & 0x8000_0000) | 0x4000_0000;
+                // SAFETY: fa is 4-aligned (futex word) and present
+                // (probed by read_u32 above, same mm).
+                let cell = unsafe { &*(fa as *const core::sync::atomic::AtomicU32) };
+                let swapped = cell
+                    .compare_exchange(v, nv, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed)
+                    .is_ok();
+                if swapped && v & 0x8000_0000 != 0 {
+                    crate::tasks::wake_futex_waiters(fa, 1, 0, false);
+                }
+            }
+        }
+    };
+    let mut e = first;
+    let mut n = 0usize;
+    while e != head_ptr && e != 0 && n < 2048 {
+        let next = read_u64(cr3, e).unwrap_or(0);
+        if e != pending {
+            handle(e);
+        }
+        e = next;
+        n += 1;
+    }
+    if pending != 0 {
+        handle(pending);
+    }
+}
+
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
@@ -1670,6 +1738,17 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 });
             }
         }
+    }
+
+    // Robust futex walk before teardown drops the mm (Linux
+    // exit_robust_list): owned robust mutexes become OWNER_DIED and
+    // their waiters are woken instead of hanging forever.
+    {
+        let (head, cr3) = {
+            let g = old_thread.lock();
+            (g.robust_list_head, g.process.lock().cr3)
+        };
+        exit_robust_list_walk(head, old_tid, cr3);
     }
 
     set_current_thread(None);
