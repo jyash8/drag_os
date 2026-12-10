@@ -244,12 +244,25 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     });
     let mut mapper = mapper_for(cr3);
     for page in (start..end).step_by(PAGE_SIZE as usize) {
-        let flags = if pt_flags.contains(PageTableFlags::WRITABLE)
+        let mut flags = if pt_flags.contains(PageTableFlags::WRITABLE)
             && private_ranges.iter().any(|&(s, e)| page >= s && page < e) {
             pt_flags & !PageTableFlags::WRITABLE
         } else {
             pt_flags
         };
+        // Never make a COW / COUNTED_SHARED PTE writable in place:
+        // the frame is still shared (fork child / sibling threads);
+        // an in-place RW flip corrupts the sibling. Leave it
+        // RO|COW — the first store faults into cow_write_fault and
+        // breaks COW cleanly (same rule as private FILE_CACHE above,
+        // generalized to anon COW pages, e.g. JIT arenas after fork).
+        if flags.contains(PageTableFlags::WRITABLE) {
+            if let Some((fbits, _)) = crate::memory::space::probe_leaf_pte(cr3, page) {
+                if fbits & (PageTableFlags::COW.bits() | PageTableFlags::COUNTED_SHARED.bits()) != 0 {
+                    flags &= !PageTableFlags::WRITABLE;
+                }
+            }
+        }
         let _ = mapper.update_prot_4k(VirtAddr(page), flags);
         invlpg(page);
     }

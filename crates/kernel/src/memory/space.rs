@@ -267,6 +267,15 @@ pub fn fork_address_space_with_vmas(
                             pt.entry_mut(pti).set_flags(PageTableFlags::COUNTED_SHARED);
                             *child_pt.entry_mut(pti) = spte;
                             if already_counted {
+                                // Desync guard: COUNTED_SHARED set implies
+                                // COW_COUNTS holds >=1 for this frame.
+                                // (Flip-in-place previously left the bit
+                                // set at count 0 — see cow_write_fault.)
+                                assert!(COW_COUNTS
+                                    .lock()
+                                    .as_ref()
+                                    .map_or(0, |c| if crate::memory::space::cow_oob(frame, c.len()) { 0 } else { c[frame as usize] }) >= 1,
+                                    "COUNTED_SHARED with zero cow_count frame={:#x}", frame);
                                 cow_add(frame, 1);
                             } else {
                                 cow_add(frame, 2);
@@ -714,8 +723,13 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // (Wayland client render buffers are FILE_CACHE + MAP_SHARED).
     if (!is_file_cache || is_map_shared) && !is_zero_page && cow_dec_at_no_panic(frame, "cow_write_fault") == 0 {
         // Last owner (or shared buffer): flip writable in place, no copy.
+        // COUNTED_SHARED must clear too: count just hit 0, so this PTE is
+        // now the sole private reference. Leaving the bit set makes the
+        // next fork add only +1 (already_counted) for two PTEs — the
+        // first writer then flips the still-shared frame writable in
+        // place and corrupts the sibling (COUNTED_SHARED desync).
         entry.set_flags(PageTableFlags::WRITABLE);
-        entry.clear_flags(PageTableFlags::COW);
+        entry.clear_flags(PageTableFlags::COW | PageTableFlags::COUNTED_SHARED);
         invlpg(cr2);
         return CowOutcome::Handled;
     }
