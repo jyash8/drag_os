@@ -437,7 +437,7 @@ fn leaf_entry_mut(
 /// SAFETY/`'static`: like mapper_for below, the root derives from a raw
 /// HHDM pointer, not from a Rust borrow, so it outlives this frame.
 /// Callers must use it transiently, never across address-space teardown.
-fn leaf_entry_current(vaddr: VirtAddr, phys_offset: u64) -> Option<&'static mut PageTableEntry> {
+pub fn leaf_entry_current(vaddr: VirtAddr, phys_offset: u64) -> Option<&'static mut PageTableEntry> {
     let pml4_phys = read_cr3();
     let pml4: &'static mut PageTable =
         unsafe { &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>() };
