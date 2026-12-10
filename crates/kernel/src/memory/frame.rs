@@ -27,36 +27,82 @@ use shared::{
 pub const MAX_ORDER: usize = 16;
 const NONE: u64 = u64::MAX;
 
-/// Per-page allocation reference counts (guard bitmap): 1 while a
-/// page is handed out, 0 while free. Buddy operations are serialized
-/// by the FRAME_ALLOCATOR lock, so plain accesses are exact — a
-/// double-free or double-alloc panics HERE instead of silently
-/// cycling a freelist (the previous allocator's overlap scan caught
-/// these loudly; buddy must too). Covers the first 8 GiB of RAM;
-/// pages beyond are unguarded (documented limit).
-const REF_PAGES: usize = 1 << 21;
-struct RefBitmap(core::cell::UnsafeCell<[u8; REF_PAGES]>);
-// SAFETY: every access is under the FRAME_ALLOCATOR RawSpinLock
-// (all BootInfoFrameAllocator entry points are called with it held
-// via the FRAME_ALLOCATOR static or LockedFrameAllocator).
-unsafe impl Sync for RefBitmap {}
-static PAGE_REFS: RefBitmap = RefBitmap(core::cell::UnsafeCell::new([0; REF_PAGES]));
-
-fn ref_get(idx: u64) -> u8 {
-    if idx >= REF_PAGES as u64 {
-        return 1; // unguarded: treat as allocated (free allowed)
-    }
-    // SAFETY: serialized by FRAME_ALLOCATOR lock (see above).
-    unsafe { (*PAGE_REFS.0.get())[idx as usize] }
+/// Per-page metadata (Ferrite `PageMeta` / Linux `struct page` shape):
+/// one small record per frame in a static array, indexed by pfn.
+/// `state`/`order` are buddy-internal (only touched under the
+/// FRAME_ALLOCATOR lock); `refcount` counts references (buddy owner +
+/// PTE mappings + DSO-cache residency — wired up in the refcount
+/// unification step; alloc sets 1, free requires 1 today).
+///
+/// BSS-zero-initialized: META_FREE=0 is the zero state, and `init`
+/// marks every covered page RESERVED before decomposition so stale
+/// FREE+order0 interiors can never alias a coalesce probe. Coverage
+/// is the first 8 GiB (1<<21 pages, same as the old bitmap); pages
+/// beyond are unguarded (documented limit).
+#[repr(C)]
+pub struct PageMeta {
+    pub refcount: core::sync::atomic::AtomicU32,
+    pub order: u8,
+    pub state: u8,
+    pub _pad: [u8; 2],
 }
 
-fn ref_set(idx: u64, v: u8) {
-    if idx >= REF_PAGES as u64 {
-        return;
+pub const META_FREE: u8 = 0;
+pub const META_ALLOC: u8 = 1;
+pub const META_RESERVED: u8 = 2;
+const META_PAGES: usize = 1 << 21;
+const META_ZERO: PageMeta = PageMeta {
+    refcount: core::sync::atomic::AtomicU32::new(0),
+    order: 0,
+    state: META_FREE,
+    _pad: [0; 2],
+};
+static mut PAGE_META: [PageMeta; META_PAGES] = [const { META_ZERO }; META_PAGES];
+
+fn meta_of(pfn: usize) -> Option<&'static PageMeta> {
+    if pfn >= META_PAGES {
+        return None;
     }
-    // SAFETY: serialized by FRAME_ALLOCATOR lock (see above).
-    unsafe {
-        (*PAGE_REFS.0.get())[idx as usize] = v;
+    // SAFETY: static array, never moves; pfn bounds-checked above.
+    // Shared ref used only for buddy-lock-serialized reads of
+    // order/state and atomic refcount access.
+    Some(unsafe { &*(core::ptr::addr_of!(PAGE_META) as *const PageMeta).add(pfn) })
+}
+
+fn meta_of_mut(pfn: usize) -> Option<&'static mut PageMeta> {
+    if pfn >= META_PAGES {
+        return None;
+    }
+    // SAFETY: as meta_of; callers hold FRAME_ALLOCATOR (all buddy ops
+    // serialized), so no concurrent &mut exists.
+    Some(unsafe { &mut *(core::ptr::addr_of_mut!(PAGE_META) as *mut PageMeta).add(pfn) })
+}
+
+/// Current refcount for a frame (0 beyond meta coverage: unguarded).
+pub fn page_refcount(frame_pfn: u64) -> u32 {
+    match meta_of(frame_pfn as usize) {
+        Some(m) => m.refcount.load(core::sync::atomic::Ordering::Relaxed),
+        None => 0,
+    }
+}
+
+/// Add references to a frame (one per new PTE mapping / cache hold).
+pub fn page_ref_add(frame_pfn: u64, delta: u32) {
+    if let Some(m) = meta_of(frame_pfn as usize) {
+        m.refcount
+            .fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Drop one reference; returns true iff this was the last (now 0).
+pub fn page_ref_sub(frame_pfn: u64) -> bool {
+    match meta_of(frame_pfn as usize) {
+        Some(m) => {
+            m.refcount
+                .fetch_sub(1, core::sync::atomic::Ordering::AcqRel)
+                == 1
+        }
+        None => false,
     }
 }
 
@@ -104,6 +150,19 @@ impl BootInfoFrameAllocator {
     pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion], exclude: &[(u64, u64)], adopt: Option<(u64, u64)>) {
         self.memory_map = memory_map;
         self.adopt = adopt;
+        // Mark every covered page RESERVED before decomposition so
+        // free-block interiors never alias a FREE+order0 coalesce
+        // probe (BSS zero state is FREE=0/order=0).
+        let max_pfn = memory_map
+            .iter()
+            .map(|r| (r.start.as_u64() + r.length as u64) >> 12)
+            .max()
+            .unwrap_or(0) as usize;
+        for pfn in 0..max_pfn.min(META_PAGES) {
+            if let Some(m) = meta_of_mut(pfn) {
+                m.state = META_RESERVED;
+            }
+        }
         // Decompose each usable region into aligned buddy blocks.
         for region in memory_map.iter() {
             if region.kind != MemoryRegionKind::Usable {
@@ -192,14 +251,6 @@ impl BootInfoFrameAllocator {
     // the intrusive links at its first 24 bytes is sound. Block
     // contents are otherwise dead (free frames hold no live data —
     // teardown clears PTEs and flushes TLBs before dealloc).
-    /// Free-block marker word (offset 16) with the block order
-    /// encoded in the low bits: FREE_MAGIC + order. Coalesce must
-    /// only merge with a buddy free AT THE SAME ORDER (Ferrite
-    /// PageMeta.order check); a bare magic match merged across
-    /// order boundaries and corrupted both freelists (unlinking a
-    /// block from the wrong order's list via its prev/next words).
-    const FREE_MAGIC: u64 = 0xB0DD_1E55_FEE1_F00D;
-
     fn set_word(&self, addr: u64, off: u64, v: u64) {
         unsafe {
             *((addr + shared::boot::boot_info::HHDM_BASE.0 + off) as *mut u64) = v;
@@ -214,7 +265,10 @@ impl BootInfoFrameAllocator {
         let head = self.heads[order];
         self.set_word(addr, 0, head);
         self.set_word(addr, 8, NONE);
-        self.set_word(addr, 16, Self::FREE_MAGIC + order as u64);
+        if let Some(m) = meta_of_mut((addr >> 12) as usize) {
+            m.order = order as u8;
+            m.state = META_FREE;
+        }
         if head != NONE {
             self.set_word(head, 8, addr);
         }
@@ -232,7 +286,9 @@ impl BootInfoFrameAllocator {
         if next != NONE {
             self.set_word(next, 8, NONE);
         }
-        self.set_word(addr, 16, 0);
+        if let Some(m) = meta_of_mut((addr >> 12) as usize) {
+            m.state = META_ALLOC;
+        }
         self.counts[order] -= 1;
         self.free_blocks -= 1;
         addr
@@ -241,8 +297,11 @@ impl BootInfoFrameAllocator {
     /// Unlink `target` from order's list in O(1) via its prev/next
     /// words. Returns true iff the block was free (magic present).
     fn remove_block(&mut self, target: u64, order: usize) -> bool {
-        if self.get_word(target, 16) != Self::FREE_MAGIC + order as u64 {
-            return false;
+        // Coalesce probe (Ferrite PageMeta check): only a head page
+        // marked FREE at exactly this order may merge.
+        match meta_of((target >> 12) as usize) {
+            Some(m) if m.state == META_FREE && m.order == order as u8 => {}
+            _ => return false,
         }
         let prev = self.get_word(target, 8);
         let next = self.get_word(target, 0);
@@ -255,7 +314,9 @@ impl BootInfoFrameAllocator {
         if next != NONE {
             self.set_word(next, 8, prev);
         }
-        self.set_word(target, 16, 0);
+        if let Some(m) = meta_of_mut((target >> 12) as usize) {
+            m.state = META_RESERVED;
+        }
         self.counts[order] -= 1;
         self.free_blocks -= 1;
         true
@@ -308,11 +369,14 @@ impl FrameAllocator for BootInfoFrameAllocator {
         }
         self.alloc_count += count as u64;
         for i in 0..count as u64 {
-            let idx = (addr >> 12) + i;
-            if ref_get(idx) != 0 {
-                panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
+            let pfn = ((addr >> 12) + i) as usize;
+            if let Some(m) = meta_of_mut(pfn) {
+                if m.state == META_ALLOC {
+                    panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
+                }
+                m.state = META_ALLOC;
+                m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
             }
-            ref_set(idx, 1);
         }
         Ok(PhysAddr(addr))
     }
@@ -320,19 +384,22 @@ impl FrameAllocator for BootInfoFrameAllocator {
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
         self.dealloc_count += pages as u64;
         for i in 0..pages as u64 {
-            let idx = (addr.as_u64() >> 12) + i;
-            if ref_get(idx) == 0 {
-                // Adopt-on-first-free for the initrd reclaim path
-                // (clear_initrd): excluded frames were never marked
-                // allocated; adopting marks them so the normal
-                // coalesce/push below takes ownership exactly once.
-                let phys = addr.as_u64() + i * PAGE_SIZE as u64;
-                match self.adopt {
-                    Some((a, b)) if phys >= a && phys < b => {}
-                    _ => panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i),
+            let pfn = ((addr.as_u64() >> 12) + i) as usize;
+            if let Some(m) = meta_of_mut(pfn) {
+                if m.state != META_ALLOC {
+                    // Adopt-on-first-free for the initrd reclaim path
+                    // (clear_initrd): excluded frames were never marked
+                    // allocated; adopting marks them so the normal
+                    // coalesce/push below takes ownership exactly once.
+                    let phys = addr.as_u64() + i * PAGE_SIZE as u64;
+                    match self.adopt {
+                        Some((a, b)) if phys >= a && phys < b => {}
+                        _ => panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i),
+                    }
                 }
+                m.state = META_RESERVED;
+                m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
             }
-            ref_set(idx, 0);
         }
         let Some(mut order) = order_for_pages(pages) else {
             return;
