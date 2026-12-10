@@ -266,6 +266,11 @@ pub struct CpuState {
     /// deadline is not earlier (Ferrite reprogram_local): an early
     /// wake is harmless; the MSR write is a VM exit under KVM.
     pub timer_armed_tsc: u64,
+    /// >0 while this CPU is inside a TLB shootdown wait: the timer
+    /// tick still runs (accounting, IPIs land) but must not schedule
+    /// away — a nested fault on this CPU would re-enter the
+    /// shootdown lock (same-CPU reentry) mid-wait.
+    pub no_preempt: u64,
 }
 
 pub const SYSCALL_STACK_SIZE: usize = 16384;
@@ -281,6 +286,7 @@ pub static mut CPU_STATE: CpuState = CpuState {
     pcid_gen: [0; 64],
     slice_end_tsc: 0,
     timer_armed_tsc: 0,
+    no_preempt: 0,
 };
 
 // The shell's register state while a user program runs (saved/restored by

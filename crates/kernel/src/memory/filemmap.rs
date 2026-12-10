@@ -191,7 +191,11 @@ pub fn mmap_file(
     if need_unmap {
         // mm-write already held (acquired above, before the VMA-list
         // mutation); unmap_user_range's contract is mm-write first.
-        unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
+        let to_free = unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            None => crate::memory::space::free_frame_batch(&to_free),
+        }
     }
 
     if res == vaddr {

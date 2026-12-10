@@ -492,12 +492,17 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     // Write fault (error bit 1) to a present page? Try COW first.
     if !file_failed && (error_code & (1 << 1)) != 0 {
         let _pf_cow = crate::prof::span(crate::prof::P::FaultCow);
-        let cow_ok = cow_write_fault(cr2, HHDM_BASE.0);
+        let cow_outcome = cow_write_fault(cr2, HHDM_BASE.0);
         drop(_pf_cow);
+        let cow_ok = !matches!(cow_outcome, crate::memory::space::CowOutcome::Failed);
         if cow_ok {
             match &fault_proc {
                 Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
                 None => crate::smp::flush_tlb_page(cr2),
+            }
+            // Deferred source-frame free: only after the flush above.
+            if let crate::memory::space::CowOutcome::HandledDeferredFree(f) = cow_outcome {
+                crate::memory::space::free_frame_batch(&[f]);
             }
             if from_user {
                 unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };

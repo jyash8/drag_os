@@ -113,7 +113,13 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     if need_unmap {
         // mm-write already held (acquired above, before the VMA-list
         // mutation); unmap_user_range's contract is mm-write first.
-        unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
+        // Flush-before-free: remote stale entries must be gone before
+        // the collected frames become reusable.
+        let to_free = unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            None => crate::memory::space::free_frame_batch(&to_free),
+        }
     }
 
     let mut alloc = FRAME_ALLOCATOR.lock();
@@ -247,6 +253,12 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
         let _ = mapper.update_prot_4k(VirtAddr(page), flags);
         invlpg(page);
     }
+    // Protection downgrades must reach remote TLBs before return: a
+    // sibling holding a stale writable entry would write straight
+    // into frames mprotect just made read-only.
+    if let Some(p) = crate::memory::space::current_proc_arc() {
+        crate::smp::flush_tlb_all_mm(&p);
+    }
     0
 }
 
@@ -272,6 +284,7 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     // process rather than read_cr3(), which may be KERNEL_CR3 here.
     let cr3 = with_current_process(|p| p.cr3);
     let mut alloc = FRAME_ALLOCATOR.lock();
+    let mut pending_free = alloc::vec::Vec::new();
     for v in &removed {
         if let VmaKind::Device { phys } = v.kind {
             // Device mappings DO get their page-table entries torn down here.
@@ -330,8 +343,16 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
             continue;
         }
         drop(alloc);
-        unmap_user_range(v.start, v.end, HHDM_BASE.0);
+        pending_free.extend(unmap_user_range(v.start, v.end, HHDM_BASE.0));
         alloc = FRAME_ALLOCATOR.lock();
+    }
+    drop(alloc);
+    // Flush-before-free (see unmap_user_range): PTEs are cleared
+    // above (incl. the device branch); remote stale entries must be
+    // gone before the collected frames become reusable.
+    match crate::memory::space::current_proc_arc() {
+        Some(p) => crate::memory::space::flush_then_free(&p, &pending_free),
+        None => crate::memory::space::free_frame_batch(&pending_free),
     }
     0
 }
@@ -558,8 +579,13 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
     });
     if !shrink_ranges.is_empty() {
         // mm-write already held (acquired above, before the closure).
+        let mut pending_free = alloc::vec::Vec::new();
         for (s, e) in &shrink_ranges {
-            unmap_user_range(*s, *e, HHDM_BASE.0);
+            pending_free.extend(unmap_user_range(*s, *e, HHDM_BASE.0));
+        }
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &pending_free),
+            None => crate::memory::space::free_frame_batch(&pending_free),
         }
     }
     ret
@@ -612,7 +638,11 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
             let mm_arc = with_current_process(|p| p.mm_lock.clone());
             let _mm_guard = mm_arc.write();
             for (s, e, prot) in pieces {
-                crate::memory::space::unmap_user_range(s, e, HHDM_BASE.0);
+                let to_free = crate::memory::space::unmap_user_range(s, e, HHDM_BASE.0);
+                match crate::memory::space::current_proc_arc() {
+                    Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+                    None => crate::memory::space::free_frame_batch(&to_free),
+                }
                 let mut alloc = FRAME_ALLOCATOR.lock();
                 crate::memory::space::map_demand_range(cr3, s, e, prot_to_flags(prot), &mut *alloc);
                 drop(alloc);

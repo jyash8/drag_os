@@ -638,7 +638,18 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
 /// FRAME_ALLOCATOR, which would invert PT -> FRAME).
 pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
 
-pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
+/// COW fault outcome. `HandledDeferredFree` carries the source
+/// FILE_CACHE frame whose DSO refcount hit 0: the caller must free
+/// it only AFTER the remote TLB flush for the install (freeing
+/// first lets a sibling write through its stale RO entry into a
+/// reused frame).
+pub enum CowOutcome {
+    Handled,
+    HandledDeferredFree(PhysAddr),
+    Failed,
+}
+
+pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // Serialize against fork's table copy / teardown / mprotect:
     // entry read + COW dec + PTE stores must be atomic w.r.t. them.
     let mm_arc = fault_mm_lock_arc();
@@ -649,7 +660,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
     let mut pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
         Some(e) => e,
-        None => return false,
+        None => return CowOutcome::Failed,
     };
 
     let has_cow = entry.flags().contains(PageTableFlags::COW);
@@ -674,7 +685,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
     // writable in place, letting a child write where it should fault
     // (initrd/mprotect_fault_test.c).
     if !is_writable_vma {
-        return false;
+        return CowOutcome::Failed;
     }
     if !has_cow {
         if is_file_cache {
@@ -682,13 +693,13 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
             // private mprotect stripped WRITABLE): fall through to the
             // copy branch below (is_file_cache forces it for private).
             if is_map_shared {
-                return false;
+                return CowOutcome::Failed;
             }
         } else if is_map_shared {
             // Shared anon RO page under a writable VMA: flipping would
             // diverge per-process copies. SIGSEGV (shared pages are
             // installed writable; a RO one is genuinely protected).
-            return false;
+            return CowOutcome::Failed;
         } else {
             // Already a private frame (post-COW-break copy or anon),
             // currently RO under a writable VMA — e.g. a RELRO page
@@ -697,7 +708,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
             // do_wp_page for an owned copy); stores then proceed.
             entry.set_flags(PageTableFlags::WRITABLE);
             invlpg(cr2);
-            return true;
+            return CowOutcome::Handled;
         }
     }
     let frame = entry.address().as_u64() >> 12;
@@ -710,7 +721,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
         entry.set_flags(PageTableFlags::WRITABLE);
         entry.clear_flags(PageTableFlags::COW);
         invlpg(cr2);
-        return true;
+        return CowOutcome::Handled;
     }
 
     // Copy branch (Ferrite stage-2 shape): snapshot the expected frame,
@@ -742,7 +753,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
         Some(e) => e,
         None => {
             FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
-            return false;
+            return CowOutcome::Failed;
         }
     };
     if entry.address() != expected_addr
@@ -754,22 +765,27 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> bool {
         // already made through the flipped PTE. Free and report the
         // resident entry's state (writable-private = retry succeeds).
         FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
-        return entry.is_present()
+        return if entry.is_present()
             && entry.flags().contains(PageTableFlags::WRITABLE)
-            && !entry.flags().contains(PageTableFlags::COW);
+            && !entry.flags().contains(PageTableFlags::COW)
+        {
+            CowOutcome::Handled
+        } else {
+            CowOutcome::Failed
+        };
     }
     entry.set_address(new_frame);
     entry.set_flags(PageTableFlags::WRITABLE);
     entry.clear_flags(PageTableFlags::COW | PageTableFlags::FILE_CACHE);
 
+    invlpg(cr2);
     if is_file_cache {
         if let Some(f) = crate::memory::filemmap::release_file_page_from_frame(frame) {
-            FRAME_ALLOCATOR.lock().dealloc_pages(f, 1);
+            // Deferred: caller frees AFTER remote TLB flush.
+            return CowOutcome::HandledDeferredFree(f);
         }
     }
-
-    invlpg(cr2);
-    true
+    CowOutcome::Handled
 }
 
 pub fn invlpg(addr: u64) {
@@ -1008,8 +1024,13 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
         }
 
         if write && flags.contains(PageTableFlags::COW) {
-            if !cow_write_fault(page, HHDM_BASE.0) {
-                return false;
+            match cow_write_fault(page, HHDM_BASE.0) {
+                CowOutcome::Failed => return false,
+                CowOutcome::Handled => {}
+                CowOutcome::HandledDeferredFree(f) => match current_proc_arc() {
+                    Some(p) => flush_then_free(&p, &[f]),
+                    None => free_frame_batch(&[f]),
+                },
             }
             flags = match user_page_flags(page) {
                 Some(flags) => flags,
@@ -1562,10 +1583,13 @@ pub fn pte_is_cow(addr: u64) -> bool {
 /// panics in the preempting thread). Callers: `sys_munmap`,
 /// `sys_mmap`/`sys_mmap_file` MAP_FIXED replacement, `sys_brk`
 /// shrink, `sys_shmdt` — all take mm-write first.
-pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) {
-    // Frames are collected during the walk and freed in one batch at
-    // the end under a fresh FRAME_ALLOCATOR lock — never held across
-    // the walk (a mid-walk fault on this CPU would reenter it).
+pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::Vec<PhysAddr> {
+    // PTEs are cleared (local invlpg) and frames COLLECTED, not freed:
+    // callers must flush remote TLBs (flush_then_free) before freeing —
+    // freeing first lets a sibling CPU write through its stale TLB
+    // into a frame already reused by someone else (the Firefox
+    // wild-write corruption class: freed JIT/arena frames reused
+    // while sibling threads kept writable stale entries).
     let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
     let mut page = start;
     while page < end {
@@ -1594,12 +1618,31 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) {
         }
         page += PAGE_SIZE;
     }
-    if !to_free.is_empty() {
-        let mut allocator = FRAME_ALLOCATOR.lock();
-        for f in &to_free {
-            allocator.dealloc_pages(*f, 1);
-        }
+    to_free
+}
+
+/// Free collected frames under one FRAME_ALLOCATOR lock. Callers must
+/// have completed remote TLB flushes first (flush_then_free).
+pub fn free_frame_batch(frames: &[PhysAddr]) {
+    if frames.is_empty() {
+        return;
     }
+    let mut allocator = FRAME_ALLOCATOR.lock();
+    for f in frames {
+        allocator.dealloc_pages(*f, 1);
+    }
+}
+
+/// Current thread's Process handle (for TLB flush targeting).
+pub fn current_proc_arc() -> Option<crate::smp::ProcArc> {
+    crate::tasks::current_thread().map(|t| t.lock().process.clone())
+}
+
+/// Flush remote TLBs for `proc`, THEN free `frames`. Order is
+/// load-bearing: see unmap_user_range.
+pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) {
+    crate::smp::flush_tlb_all_mm(proc);
+    free_frame_batch(frames);
 }
 
 // ---- PCIDs (Ferrite mm/paging.rs design) ----

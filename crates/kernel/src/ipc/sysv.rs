@@ -297,8 +297,12 @@ pub fn sys_shmdt(shmaddr: u64) -> u64 {
 
     {
         // mm-write already held (acquired above, before the VMA removal);
-        // unmap_user_range's contract is mm-write before FRAME_ALLOCATOR.
-        unmap_user_range(shmaddr, shmaddr + seg_len, shared::boot::boot_info::HHDM_BASE.0);
+        // flush-before-free (see unmap_user_range).
+        let to_free = unmap_user_range(shmaddr, shmaddr + seg_len, shared::boot::boot_info::HHDM_BASE.0);
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            None => crate::memory::space::free_frame_batch(&to_free),
+        }
     }
 
     if let Some(seg) = shm_lookup(shmid) {

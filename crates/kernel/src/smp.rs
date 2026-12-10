@@ -60,10 +60,10 @@ pub struct CpuStateArray([core::cell::UnsafeCell<CpuState>; MAX_CPUS]);
 unsafe impl Sync for CpuStateArray {}
 
 pub static CPU_STATES: CpuStateArray = CpuStateArray([
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
-    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
+    core::cell::UnsafeCell::new(CpuState { kernel_stack: 0, user_stack: 0, user_rip: 0, user_rflags: 0, fpu_scratch: [0; 512], active_mm_cr3: 0, pcid_gen: [0; 64], slice_end_tsc: 0, timer_armed_tsc: 0, no_preempt: 0 }),
 ]);
 
 /// Flipped to `false` once `detect_cpu_count()` has finished populating
@@ -573,6 +573,12 @@ fn clear_active_mm(my_id: usize) {
 }
 
 pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
+    // Shootdown wait in progress on this CPU: tick accounting already
+    // happened in the handler; do not schedule away (nested fault ->
+    // nested shootdown -> same-CPU lock reentry). IPIs still land.
+    if with_cpu_state(|st| st.no_preempt) > 0 {
+        return current_stack_ptr;
+    }
     let mut queue = crate::tasks::SCHEDULER.lock();
     let cpu_id = current_cpu_id();
     let mut cpu_slot = CPUS[cpu_id as usize].lock();
@@ -1631,6 +1637,7 @@ fn shootdown_common(
     unsafe {
         core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
     }
+    with_cpu_state(|st| st.no_preempt += 1);
     crate::arch::x86_64::cpu::sti();
     let _sd_guard = TLB_SHOOTDOWN_LOCK.lock();
 
@@ -1669,6 +1676,7 @@ fn shootdown_common(
     }
     TLB_SPIN_TOTAL.fetch_add(spins, Ordering::Relaxed);
     drop(_sd_guard);
+    with_cpu_state(|st| st.no_preempt -= 1);
     if saved_flags & (1 << 9) == 0 {
         crate::arch::x86_64::cpu::cli();
     }
