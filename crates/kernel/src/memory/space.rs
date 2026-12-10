@@ -1332,6 +1332,16 @@ pub fn demand_paging_fault_ext(
                     entry.set_flags(entry.flags() | PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW);
                     invlpg(cr2);
                     return true;
+                } else if entry.is_present() {
+                    // A sibling fault already installed a real frame
+                    // (finish_fault already-present semantics): the
+                    // read succeeds on the resident frame. Falling
+                    // through to map_4k(zero_frame) below CLOBBERED
+                    // the live frame with the zero page -- divergent
+                    // VAs across CPUs, lost sibling writes, pages
+                    // reverting to zeros under running code.
+                    invlpg(cr2);
+                    return true;
                 }
             }
 
