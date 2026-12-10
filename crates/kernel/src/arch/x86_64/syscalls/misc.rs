@@ -201,7 +201,10 @@ pub(super) fn sys_futex(
             if cmd == FUTEX_WAIT_BITSET && val3 == 0 {
                 return EINVAL;
             }
-            let current_val = unsafe { core::ptr::read_volatile(uaddr) };
+            let current_val = match crate::memory::uaccess::read::<u32>(uaddr as u64) {
+                Ok(v) => v,
+                Err(_) => return EFAULT,
+            };
             if current_val != val {
                 return EAGAIN;
             }
@@ -212,7 +215,14 @@ pub(super) fn sys_futex(
             // Deadline unit is timer ticks (~1ms); sub-ms timeouts expire on
             // the next tick (~1ms late), which condvar users tolerate.
             let deadline = if _timeout_ptr != 0 && validate_user_read_range(_timeout_ptr, 16) {
-                let ts = unsafe { *(_timeout_ptr as *const (i64, i64)) };
+                let mut tsb = [0u8; 16];
+                if crate::memory::uaccess::copy_from_user(&mut tsb, _timeout_ptr).is_err() {
+                    return EFAULT;
+                }
+                let ts = (
+                    i64::from_le_bytes(tsb[0..8].try_into().unwrap()),
+                    i64::from_le_bytes(tsb[8..16].try_into().unwrap()),
+                );
                 let target_ns = (ts.0.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ts.1.max(0) as u64);
                 let now_ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
                 if cmd == FUTEX_WAIT_BITSET {
@@ -245,7 +255,10 @@ pub(super) fn sys_futex(
             // deadline with value unchanged -> the tick sweep expired us.
             // A WAKE with unchanged value (pthread_cond_signal) is success —
             // the waiter re-checks its own predicate, not the futex word.
-            let cv = unsafe { core::ptr::read_volatile(uaddr) };
+            let cv = match crate::memory::uaccess::read::<u32>(uaddr as u64) {
+                Ok(v) => v,
+                Err(_) => return EFAULT,
+            };
             if cv != val {
                 return 0;
             }
@@ -267,7 +280,10 @@ pub(super) fn sys_futex(
             if _uaddr2.is_null() || !validate_user_read_range(_uaddr2 as u64, 4) {
                 return EFAULT;
             }
-            let current_val = unsafe { core::ptr::read_volatile(uaddr) };
+            let current_val = match crate::memory::uaccess::read::<u32>(uaddr as u64) {
+                Ok(v) => v,
+                Err(_) => return EFAULT,
+            };
             if current_val != val3 {
                 return EAGAIN;
             }

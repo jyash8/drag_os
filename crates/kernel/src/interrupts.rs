@@ -409,7 +409,7 @@ extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame
 }
 
 // Note: Page faults push an extra 'error_code' to the stack.
-extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) {
+extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFrame, error_code: u64) {
     // ponytail: x86-interrupt ABI doesn't swapgs; we must do it ourselves on
     // user-mode entry/exit, else KERNEL_GS_BASE gets clobbered on the next syscall.
     let from_user = (stack_frame.code_segment & 3) == 3;
@@ -434,6 +434,17 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
     let fault_proc = crate::tasks::fault_capture_proc();
     let fault_mm = crate::tasks::fault_mm_arc();
     let mut file_failed = false;
+
+    // Uaccess nofault fixup FIRST (Ferrite shape): a kernel fault
+    // inside a nofault copy stub must never invoke demand paging
+    // (callers may hold mm/PT locks). Redirect RIP to the fixup
+    // stub, which returns the fault flag to the wrapper.
+    if !from_user {
+        if let Some(fix) = crate::memory::uaccess::fixup_nofault(stack_frame.instruction_pointer) {
+            stack_frame.instruction_pointer = fix;
+            return;
+        }
+    }
 
     // Check for Not Present (bit 0 is 0)
     if (error_code & 1) == 0 {
@@ -733,6 +744,16 @@ extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, e
             error_code
         );
         crate::tasks::exit_signal(11);
+    }
+
+    // Demand-variant uaccess fixup: demand handling above already
+    // failed for this fault (bad user pointer). Redirect to the
+    // fixup stub so the copy returns EFAULT instead of panicking.
+    if !from_user {
+        if let Some(fix) = crate::memory::uaccess::fixup_for(stack_frame.instruction_pointer) {
+            stack_frame.instruction_pointer = fix;
+            return;
+        }
     }
 
     // Mirror the fault to debugcon (locked) so SMP-interleaved serial output

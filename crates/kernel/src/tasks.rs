@@ -1631,42 +1631,23 @@ fn resolve_adopter(orphan: &Arc<SpinLock<Process>>) -> Option<Arc<SpinLock<Proce
 /// entry futex word at entry+futex_offset. Reads are probe-guarded
 /// (present in the dying mm, still current here); entries on absent
 /// pages are skipped (fixup uaccess reads land with the uaccess task).
-fn exit_robust_list_walk(head_ptr: u64, tid: u64, cr3: PhysAddr) {
+fn exit_robust_list_walk(head_ptr: u64, tid: u64) {
     if head_ptr == 0 {
         return;
     }
-    fn read_u64(cr3: PhysAddr, addr: u64) -> Option<u64> {
-        let (bits, _) = crate::memory::space::probe_leaf_pte(cr3, addr)?;
-        if bits & 1 == 0 {
-            return None;
-        }
-        // SAFETY: page present in the dying mm (probed above); the
-        // dying thread's CR3 is still current at the call site.
-        Some(unsafe { (addr as *const u64).read_volatile() })
-    }
-    fn read_u32(cr3: PhysAddr, addr: u64) -> Option<u32> {
-        let (bits, _) = crate::memory::space::probe_leaf_pte(cr3, addr)?;
-        if bits & 1 == 0 {
-            return None;
-        }
-        // SAFETY: as read_u64.
-        Some(unsafe { (addr as *const u32).read_volatile() })
-    }
-    let Some(first) = read_u64(cr3, head_ptr) else { return };
-    let Some(off) = read_u64(cr3, head_ptr + 8) else { return };
-    let pending = read_u64(cr3, head_ptr + 16).unwrap_or(0);
-    let off = off as i64;
+    // Fixup reads (demand variant): unreadable list memory ends the
+    // walk for that entry instead of faulting the dying thread.
+    let Ok(first) = crate::memory::uaccess::read::<u64>(head_ptr) else { return };
+    let Ok(off) = crate::memory::uaccess::read::<i64>(head_ptr + 8) else { return };
+    let pending = crate::memory::uaccess::read::<u64>(head_ptr + 16).unwrap_or(0);
     let handle = |entry: u64| {
         let fa = (entry as i64).wrapping_add(off) as u64;
-        if let Some(v) = read_u32(cr3, fa) {
+        if let Ok(v) = crate::memory::uaccess::read::<u32>(fa) {
             if v & 0x3fff_ffff == (tid as u32) & 0x3fff_ffff {
                 let nv = (v & 0x8000_0000) | 0x4000_0000;
-                // SAFETY: fa is 4-aligned (futex word) and present
-                // (probed by read_u32 above, same mm).
-                let cell = unsafe { &*(fa as *const core::sync::atomic::AtomicU32) };
-                let swapped = cell
-                    .compare_exchange(v, nv, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed)
-                    .is_ok();
+                let swapped = crate::memory::uaccess::cmpxchg32(fa, v, nv)
+                    .map(|prev| prev == v)
+                    .unwrap_or(false);
                 if swapped && v & 0x8000_0000 != 0 {
                     crate::tasks::wake_futex_waiters(fa, 1, 0, false);
                 }
@@ -1676,7 +1657,7 @@ fn exit_robust_list_walk(head_ptr: u64, tid: u64, cr3: PhysAddr) {
     let mut e = first;
     let mut n = 0usize;
     while e != head_ptr && e != 0 && n < 2048 {
-        let next = read_u64(cr3, e).unwrap_or(0);
+        let next = crate::memory::uaccess::read::<u64>(e).unwrap_or(0);
         if e != pending {
             handle(e);
         }
@@ -1744,11 +1725,8 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // exit_robust_list): owned robust mutexes become OWNER_DIED and
     // their waiters are woken instead of hanging forever.
     {
-        let (head, cr3) = {
-            let g = old_thread.lock();
-            (g.robust_list_head, g.process.lock().cr3)
-        };
-        exit_robust_list_walk(head, old_tid, cr3);
+        let head = old_thread.lock().robust_list_head;
+        exit_robust_list_walk(head, old_tid);
     }
 
     set_current_thread(None);

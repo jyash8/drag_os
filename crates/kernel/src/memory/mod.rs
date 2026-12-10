@@ -9,6 +9,7 @@ pub mod space;
 pub mod vma;
 pub mod filemmap;
 pub mod vmalloc;
+pub mod uaccess;
 
 pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFrameAllocator> =
     crate::arch::sync::spinlock::RawSpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());

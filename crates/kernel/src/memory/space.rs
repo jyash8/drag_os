@@ -1154,22 +1154,26 @@ pub fn read_user_cstring(ptr: u64) -> Option<String> {
     if ptr == 0 || !is_user_range(ptr, 1) {
         return None;
     }
+    // Chunked fixup copies (demand variant: mmapable-but-unmapped
+    // pages fault in via the PF handler, as the old per-byte reads did).
     let mut bytes = Vec::new();
-    let mut checked_page = u64::MAX;
-    for i in 0..shared::memory::address::PAGE_SIZE {
-        let addr = ptr.checked_add(i)?;
-        let page = addr & !(PAGE_SIZE - 1);
-        if page != checked_page {
-            if !validate_user_read_range(page, 1) {
-                return None;
+    let mut addr = ptr;
+    while (addr - ptr) < PAGE_SIZE as u64 {
+        let to_page_end = (addr & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+        let remaining = (PAGE_SIZE as usize) - bytes.len();
+        let want = ((to_page_end - addr) as usize).min(remaining).min(256);
+        let mut buf = [0u8; 256];
+        let n = crate::memory::uaccess::copy_from_user_partial(&mut buf[..want], addr).ok()?;
+        match buf[..n].iter().position(|&b| b == 0) {
+            Some(z) => {
+                bytes.extend_from_slice(&buf[..z]);
+                break;
             }
-            checked_page = page;
+            None => {
+                bytes.extend_from_slice(&buf[..n]);
+                addr += n as u64;
+            }
         }
-        let b = unsafe { *(addr as *const u8) };
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
     }
     String::from_utf8(bytes).ok()
 }
@@ -1177,7 +1181,7 @@ pub fn read_user_cstring(ptr: u64) -> Option<String> {
 pub fn read_user_string_array(ptr: u64) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for i in 0..256 {
-        let sptr = unsafe { *((ptr + i * 8) as *const u64) };
+        let sptr = crate::memory::uaccess::read::<u64>(ptr.checked_add(i * 8)?).ok()?;
         if sptr == 0 {
             break;
         }
