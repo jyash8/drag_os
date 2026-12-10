@@ -2766,6 +2766,17 @@ pub(super) fn sys_io_uring_enter(
         // signal is pending -> EINTR semantics: -EINTR if nothing was
         // submitted this call, else the submitted count).
         let need = if min_complete == 0 { 1 } else { min_complete };
+        // Park baseline BEFORE the pending check (lost-wakeup closure):
+        // capturing it after the check let a post_cqe wake land in
+        // between, get absorbed into the baseline, and the park-arm
+        // seq recheck then passed with a CQE sitting in the ring --
+        // the waiter slept forever (io_uring READV hang). With the
+        // baseline captured first, any wake after this point bumps
+        // the seq past it and the park recheck resumes us to re-test.
+        if let Some(mut t) = crate::tasks::current_thread() {
+            t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+            crate::tasks::set_current_thread(Some(t));
+        }
         let pending_cq = {
             let inner = ctx.inner.lock();
             if inner.cq_ring_uaddr == 0 {
@@ -2787,12 +2798,6 @@ pub(super) fn sys_io_uring_enter(
         }).unwrap_or(false);
         if sig_pending {
             return if submitted_total == 0 { EINTR } else { submitted_total };
-        }
-        // Park baseline: record current wake seq so a post_cqe wake
-        // racing this park is not lost (park branch re-checks).
-        if let Some(mut t) = crate::tasks::current_thread() {
-            t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
-            crate::tasks::set_current_thread(Some(t));
         }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id: ctx.ring_id() });
         // Loop: re-submit any new SQEs, then re-check completions.
