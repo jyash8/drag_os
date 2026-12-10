@@ -28,7 +28,7 @@
 - vDSO timekeeping; seccomp incl. USER_NOTIF
 - mmap correctness incl. MAP_SHARED fork, GROWSDOWN, beyond-EOF SIGBUS (mmap_probe PASS)
 - PTY parity: VMIN/VTIME, packet mode, hangup/SIGHUP, group kill (pty_probe PASS)
-- Verus: 312 proofs / 17 modules / 0 errors, pins 39/39 (§13; sched_rq added)
+- Verus: 414 proofs / 20 modules / 0 errors, pins 40/40 (§13; buddy/timer_wheel/sheaf added)
 - Ptrace options/events + SYSCALL_INFO (ptrace_probe PASS)
 - Fault-path hardening: try_lock_spin snapshots, rt_sigaction restructure,
   loader retain-before-install, 4KiB stack guard slack (4 probes PASS)

@@ -707,7 +707,7 @@ to formally prove kernel invariants. Verus modules live in
 `crates/kernel/src/verus/` and are compiled separately from the kernel (they do
 not affect the kernel binary).
 
-**Modules:** (all seventeen in `crates/kernel/src/verus/`; counts are Verus
+**Modules:** (all twenty in `crates/kernel/src/verus/`; counts are Verus
 `verified` per module — first nine from the 2026-12-05 Task 6 run, next seven
 added 2026-12-08, `sched_rq.rs` added 2026-12-09)
 - `signals.rs` (30) — Signal delivery invariants (AGENTS.md §8): `can_deliver` user-mode
@@ -755,14 +755,32 @@ added 2026-12-08, `sched_rq.rs` added 2026-12-09)
   sorted-sequence model only — RB pointer surgery and sorted-insert
   position are NOT proved (kernel `debug_validate` + host model tests cover
   the implementation); no kernel constants referenced, pins unchanged.
+- `buddy.rs` (27) — Binary buddy allocator (`memory/frame.rs`):
+  split halves partition the parent, pop conserves total pages,
+  alloc preserves free/allocated disjointness (freshness),
+  alignment in recursive int form; buddy-xor involution omitted
+  (variable-shift reasoning limits in this Verus version).
+- `timer_wheel.rs` (32) — Global deadline wheel + shootdown acks
+  (`time.rs` TIMER_WHEEL/`expire_timers`, `smp.rs`
+  shootdown_common): expiry partition (due<=now prefix, rest
+  future suffix, length conservation), GLOBAL_NEXT minimality,
+  wake soundness (woken => pending expired) + stale classification,
+  round-completion ack coverage (cross-round acks filtered by
+  round tag; no phantom completion under lock serialization).
+- `sheaf.rs` (43) — Per-CPU magazine slab (`memory/slab.rs`
+  PerCpuSlab): mag/depot/allocd pairwise disjoint + nodup +
+  frontier bound preserved by alloc/refill/dealloc/drain;
+  conservation across transitions (carve only growth, by exactly
+  the chunk); double-free no-op in model (kernel panics).
 
-**Status:** 312 verified, 0 errors across all seventeen modules (119 from
+**Status:** 414 verified, 0 errors across all twenty modules (119 from
 2026-12-05 Task 6 run + 163 added 2026-12-08: virtqueue 44, locks 21,
 fence_outcomes 18, predicates 20, slab 18, flock_range 15, demand_fault 27
-+ 30 added 2026-12-09: sched_rq 30). The modules remain standalone hand-copied models — not compiled or linked
++ 30 added 2026-12-09: sched_rq 30 + 102 added 2026-12-10: buddy 27,
+  timer_wheel 32, sheaf 43). The modules remain standalone hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
-values by `scripts/verify-verus-pins.sh` (39 checked, 0 mismatched as of
-2026-12-08, including virtqueue/slab constants; the same run caught and fixed
+values by `scripts/verify-verus-pins.sh` (40 checked, 0 mismatched as of
+2026-12-10, including virtqueue/slab constants; the same run caught and fixed
 pre-existing paging drift — kernel bits 53/54 added to `VALID_HARDWARE_BITS`
 for SysV SHARED, model updated to match).
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.

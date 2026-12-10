@@ -22,6 +22,7 @@
 #   epoll:   EPOLL* consts + the `depth >= 4` literal in syscalls/epoll.rs
 #            vs epoll.rs (DEPTH_LIMIT).
 #   sysv_ipc: IPC_CREAT/EXCL/NOWAIT (octal) in ipc/sysv.rs vs sysv_ipc.rs.
+#   buddy: MAX_ORDER in memory/frame.rs vs buddy.rs max_order().
 #
 # Constants that exist only on one side are reported as notes, not drift:
 # verus SIGQUIT (no named const in abi.rs) and kernel SA_* flags (no copy in
@@ -288,6 +289,15 @@ if got_sizes != want_sizes:
     failures.append(
         f"slab BLOCK_SIZES: verus {got_sizes} != kernel {want_sizes} "
         f"(crates/kernel/src/verus/slab.rs vs memory/slab.rs)")
+
+# ---- buddy: MAX_ORDER -------------------------------------------------------
+kframe = read("crates/kernel/src/memory/frame.rs")
+vbuddy = read("crates/kernel/src/verus/buddy.rs")
+km = re.search(r"pub const MAX_ORDER: usize = (\d+);", kframe)
+vm = re.search(r"pub open spec fn max_order\(\) -> int \{\s*(\d+)\s*\}", vbuddy)
+check("buddy MAX_ORDER",
+      "crates/kernel/src/verus/buddy.rs vs memory/frame.rs",
+      int(vm.group(1)) if vm else None, int(km.group(1)) if km else None)
 
 # ---- demand_fault: PAGE_SIZE (snap divisor / file_off multiplier) ------------
 kalloc = read("crates/shared/src/memory/allocator.rs")
