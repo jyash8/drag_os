@@ -566,20 +566,32 @@ pub type ProcArc = alloc::sync::Arc<crate::arch::sync::spinlock::SpinLock<crate:
 /// holds the CPUS[k] guard (see `switch_to_process` for guard-free use).
 pub fn switch_mm_locked(cpu: &mut CpuLocal, proc: &ProcArc) {
     let my_bit = 1u64 << cpu.id;
-    let (phys, pcid, tgen) = {
-        let p = proc.lock();
-        (p.cr3.0, p.pcid, p.tlb_gen.load(Ordering::Relaxed))
-    };
     let same = cpu
         .active_proc
         .as_ref()
         .map(|a| alloc::sync::Arc::ptr_eq(a, proc))
         .unwrap_or(false);
+    // Bit-set and gen-read under ONE proc.lock hold, bit first: the
+    // flusher bumps tlb_gen under the same lock, then loads the
+    // active mask. Either we read the new gen (slot mismatch ->
+    // flushing CR3 load) or the flusher's mask load sees our bit
+    // (IPI before first user insn). Reading gen first (separate
+    // lock) let a flush miss our bit AND us NOFLUSH with stale gen.
+    let (phys, pcid, tgen) = {
+        let p = proc.lock();
+        if !same {
+            p.active_cpus.fetch_or(my_bit, Ordering::SeqCst);
+        }
+        (
+            p.cr3.0,
+            p.pcid,
+            p.tlb_gen.load(core::sync::atomic::Ordering::SeqCst),
+        )
+    };
     if !same {
         if let Some(prev) = cpu.active_proc.take() {
             prev.lock().active_cpus.fetch_and(!my_bit, Ordering::SeqCst);
         }
-        proc.lock().active_cpus.fetch_or(my_bit, Ordering::SeqCst);
         cpu.active_proc = Some(proc.clone());
     }
     with_cpu_state(|st| {

@@ -507,7 +507,10 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     let mut pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
         Some(e) => e,
-        None => return CowOutcome::Failed,
+        None => {
+            crate::dprintln!("[cowfail] leaf-none cr2={:#x}", cr2);
+            return CowOutcome::Failed;
+        }
     };
 
     let has_cow = entry.flags().contains(PageTableFlags::COW);
@@ -532,6 +535,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // writable in place, letting a child write where it should fault
     // (initrd/mprotect_fault_test.c).
     if !is_writable_vma {
+        crate::dprintln!("[cowfail] vma-ro cr2={:#x} flags={:#x}", cr2, entry.flags().bits());
         return CowOutcome::Failed;
     }
     if !has_cow {
@@ -540,12 +544,14 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
             // private mprotect stripped WRITABLE): fall through to the
             // copy branch below (is_file_cache forces it for private).
             if is_map_shared {
+                crate::dprintln!("[cowfail] filecache-shared cr2={:#x} flags={:#x}", cr2, entry.flags().bits());
                 return CowOutcome::Failed;
             }
         } else if is_map_shared {
             // Shared anon RO page under a writable VMA: flipping would
             // diverge per-process copies. SIGSEGV (shared pages are
             // installed writable; a RO one is genuinely protected).
+            crate::dprintln!("[cowfail] shared-ro cr2={:#x} flags={:#x}", cr2, entry.flags().bits());
             return CowOutcome::Failed;
         } else if entry.is_present() {
             // Already a private frame (post-COW-break copy or anon),
@@ -637,6 +643,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
         Some(e) => e,
         None => {
+            crate::dprintln!("[cowfail] recheck-none cr2={:#x}", cr2);
             FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
             return CowOutcome::Failed;
         }
@@ -656,6 +663,13 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
         {
             CowOutcome::Handled
         } else {
+            crate::dprintln!(
+                "[cowfail] loser cr2={:#x} addr={:#x} expected={:#x} flags={:#x}",
+                cr2,
+                entry.address().0,
+                expected_addr.0,
+                entry.flags().bits()
+            );
             CowOutcome::Failed
         };
     }
