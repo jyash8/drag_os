@@ -272,6 +272,19 @@ SCHEDULER  →  CPUS[k]  →  wait-queues (KEYBOARD/CHILD/PIPE/FUTEX)  →  proc
   callers take mm-write first, then FRAME_ALLOCATOR).
   Established: `tasks/mm_lock.rs`; Epiphany-boot wedge root-cause fix
   2026-12-05 (fork-vs-fault torn PTEs / COW desync).
+- **Packed `sched_state` word (`Thread.sched_state: AtomicU32`, Ferrite shape):**
+  `(State, on_cpu)` in one CAS word (New=0 Runnable=1 Running=2 Sleeping=3
+  Dead=5 × OFF=0 ON=1 WAKE_PENDING=2) is the SINGLE truth for enqueue
+  eligibility. `sched_rq::enqueue` is the only CAS gate: Wake mode
+  Sleeping/New→Runnable links, Running→sets WAKE_PENDING (never links);
+  Preempt mode Running→Runnable links. `pick_next` transitions to
+  Running+ON and clears `rq_self` (the tree's strong self-ref, set at
+  enqueue). Park fallthrough transitions via `try_sleep` CAS loop
+  (Slept / RacedWake / AlreadyRunnable) — never force-store Sleeping.
+  Wake paths must claim via the CAS (their `pending_block` match+clear
+  is payload hygiene only, not the gate). Dead is purge-only (exec
+  siblings); voluntary exit never marks Dead. Established:
+  `sched_rq.rs` (pack_state/try_sleep), `smp.rs` park fallthrough.
 
 **Exception:** `exit_current_thread` takes `PROCESS_TABLE` briefly,
 drops it, then takes `process.lock()`, drops it, then takes `SCHEDULER`.
@@ -1050,26 +1063,33 @@ per-CPU (§16.7) but the IDT is not.
 **If you break this:** a core that has not loaded the IDT takes a triple fault
 on its first interrupt.
 
-### 16.10 COW table is sized from the highest physical frame, and is bounds-checked
+### 16.10 Frame refcounts live in PageMeta (COW_COUNTS deleted)
 
-`init_cow_table(max_frame)` allocates `vec![0; max_frame]` where `max_frame` is
-the **highest** end of any memory-map region divided by 4096
-(`lib.rs:71-77`).
+`PageMeta.refcount` (AtomicU32, `memory/frame.rs`) counts buddy owner
+(1 at alloc) + one per PTE mapping + DSO-cache residency — the Linux
+`get_page`/`put_page` shape. It replaced the separate COW_COUNTS table
+(sized from the bootloader memory map, §16.10's old hazard), the
+COUNTED_SHARED two-scheme accounting (fork-desync class), the
+PAGE_REFS alloc bitmap, and `CachedPage.refs`.
 
 **Rules:**
-- The table is indexed by **frame number**, and every index is bounds-checked
-  via `cow_oob(frame, table.len())` (`space.rs:64, 75`). A frame beyond the
-  table returns 0 rather than indexing out of bounds. Keep it that way: a new
-  COW access that skips `cow_oob` is an OOB write on a shared `SpinLock<Vec>`.
-- `max_frame` comes from the bootloader memory map. If the map is ever clamped
-  (e.g. a hotplug range or a reserved-hole heuristic), the table shrinks with
-  it and COW accounting silently stops working for high frames.
-- Counts are `u32` and use `checked_add(...).expect("COW count overflow")` —
-  an overflow panics rather than wrapping. A frame shared more than 2^32 times
-  is a bug, and this makes it loud.
+- Every PTE install takes exactly one ref (demand install retains,
+  fork copy adds, zero-page install adds); every PTE removal drops
+  exactly one (`cow_put_page` in free_leaf/unmap, COW-break put).
+  Cache residency is its own +1 taken at insert (buddy alloc ref) —
+  eviction frees only at refcount==1 and drops the last via dealloc.
+- Refcount adds for cache lookups happen UNDER the DSO_CACHE lock
+  (add-after-unlock opens an eviction window: evictor sees ==1,
+  frees, caller installs a reused frame).
+- `put_page` ignores non-ALLOC frames (non-RAM PTE bits); beyond
+  meta coverage (8GiB) refcount ops are no-ops (unguarded, as before).
+- `dealloc_pages` requires refcount<=1 per page (1 = sole owner ref
+  returned; 0 = already put-to-zero by teardown collect).
 
-**If you break this:** a missing bounds check writes past the `Vec`, and since
-it holds a `SpinLock`, the corruption is visible to every core.
+**If you break this:** a missed/extra ref either leaks frames until
+OOM or frees a live frame into a second VA — the aliasing corruption
+shape behind the arena-crash class. The flip-in-place condition is
+`refcount==1` at fault time; never resurrect per-scheme counters.
 
 ### 16.11 Kernel/syscall stacks carry a 4 KiB sacrificial slack below the usable base
 
