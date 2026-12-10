@@ -1577,7 +1577,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     crate::smp::flush_tlb_all_mm(&exec_proc);
     crate::smp::switch_to_process(&exec_proc);
     with_cpu_tss(|tss| set_rsp0(tss, new_kernel_stack_top));
-    crate::smp::with_cpu_state(|state| state.kernel_stack = new_syscall_stack_top);
+    crate::smp::with_cpu_state(|state| state.kernel_stack = new_kernel_stack_top);
     unsafe { switch_to_stack_and_iretq(frame) }
 }
 

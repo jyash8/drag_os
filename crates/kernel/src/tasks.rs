@@ -47,7 +47,7 @@ pub fn next_tid() -> u64 {
 pub static PROCESS_TABLE: SpinLock<BTreeMap<u64, Arc<SpinLock<Process>>>> =
     SpinLock::named("PROCESS_TABLE", BTreeMap::new());
 
-pub const KERNEL_STACK_SIZE: usize = 32 * 1024;
+pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 
 // TEMP-DIAG stack-overflow canary (iret-to-garbage panic): magic word at the
 // base of every kernel/syscall stack; checked on every dispatch. A smashed
@@ -109,7 +109,9 @@ pub fn build_child_kernel_stack(
     child_r8: u64,
 ) -> (u64, u64, u64) {
     let stack_top = alloc_kernel_stack();
-    let syscall_stack_top = alloc_syscall_stack();
+    // Single-stack model: syscalls run on the kernel stack directly
+    // (Linux shape); no dedicated syscall stack is allocated.
+    let syscall_stack_top = 0u64;
     crate::dprintln!(
         "[KSTK] build frame base={:#x} ktop={:#x} systop={:#x} rip={:#x}",
         stack_top - THREAD_FRAME_SIZE, stack_top, syscall_stack_top, user_rip
@@ -163,7 +165,9 @@ pub fn build_child_kernel_stack(
 /// RDI (slot 5) carries the entry argument.
 pub fn build_kernel_thread_stack(entry_addr: u64, arg: u64) -> (u64, u64, u64) {
     let stack_top = alloc_kernel_stack();
-    let syscall_stack_top = alloc_syscall_stack();
+    // Single-stack model: syscalls run on the kernel stack directly
+    // (Linux shape); no dedicated syscall stack is allocated.
+    let syscall_stack_top = 0u64;
     let base = stack_top - THREAD_FRAME_SIZE;
     let frame = base as *mut u64;
     unsafe {
@@ -902,7 +906,7 @@ pub struct Thread {
     pub stack_ptr: u64,         // Saved RSP pointing at the in-kernel CpuContext frame
     pub stack_limit: u64,       // Lowest valid user/RSP address (guard page base - 1)
     pub kernel_stack_top: u64,  // Top of the thread's Ring 0 stack
-    pub syscall_stack_top: u64, // Top of a dedicated stack used by `syscall_entry` for this thread.
+    pub syscall_stack_top: u64, // Unused (0): syscalls run on kernel_stack_top (single-stack).
     pub sigmask: u64,           // Signal mask
     pub pending: u64,
     pub sigqueue: VecDeque<SigInfo>,
@@ -1461,13 +1465,13 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     // exec keeps one task, and that task is the new Thread below).
 
     let stack_top = alloc_kernel_stack();
-    let syscall_stack_top = alloc_syscall_stack();
+    let syscall_stack_top = 0u64; // single-stack model (see build_child_kernel_stack)
     crate::dprintln!(
         "[KSTK] register_exec ktop={:#x} systop={:#x}",
         stack_top, syscall_stack_top
     );
     crate::smp::with_cpu_tss(|tss| crate::arch::x86_64::tss::set_rsp0(tss, stack_top));
-    crate::smp::with_cpu_state(|state| state.kernel_stack = syscall_stack_top);
+    crate::smp::with_cpu_state(|state| state.kernel_stack = stack_top);
     THREADS_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
     let first = thread_handle(Thread::new(
         next_tid(),
@@ -2418,7 +2422,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     wrmsr(IA32_KERNEL_GS_BASE, g.gs_base);
                     crate::smp::with_cpu_tss(|tss| set_rsp0(tss, g.kernel_stack_top));
                 }
-                crate::smp::with_cpu_state(|state| state.kernel_stack = g.syscall_stack_top);
+                crate::smp::with_cpu_state(|state| state.kernel_stack = g.kernel_stack_top);
                 g.fpu_restore();
             }
             // Debug: check if can_deliver would return true by reading CS from frame
@@ -2770,7 +2774,6 @@ pub fn check_thread(t: &Thread, at: &str) {
     let bad = rawproc == 0
         || !kernel_ptr_ok(rawproc)
         || !kernel_ptr_ok(t.kernel_stack_top)
-        || !kernel_ptr_ok(t.syscall_stack_top)
         || (t.stack_ptr != 0 && !thread_in_frame_ok(t));
     if bad && !INV_VIOLATED.load(core::sync::atomic::Ordering::Relaxed) {
         INV_VIOLATED.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -3249,7 +3252,11 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
     if kcan != STACK_CANARY && canary_report_once(t.id * 2 + 1) {
         crate::dprintln!("CANARY-DEAD: tid={} kstack base smashed {:#x}", t.id, kcan);
     }
-    let scan = unsafe { ((t.syscall_stack_top.wrapping_sub((SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64)) as *const u64).read_volatile() };
+    let scan = if t.syscall_stack_top != 0 {
+        unsafe { ((t.syscall_stack_top.wrapping_sub((SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64)) as *const u64).read_volatile() }
+    } else {
+        STACK_CANARY // single-stack: no syscall stack to check
+    };
     if scan != STACK_CANARY && canary_report_once(t.id * 2) {
         crate::dprintln!("CANARY-DEAD: tid={} sstack base smashed {:#x}", t.id, scan);
     }

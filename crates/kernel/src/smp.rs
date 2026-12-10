@@ -1042,7 +1042,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         &mut cpu_slot.as_mut().unwrap().tss,
                         next.lock().kernel_stack_top,
                     );
-                    with_cpu_state(|state| state.kernel_stack = next.lock().syscall_stack_top);
+                    with_cpu_state(|state| state.kernel_stack = next.lock().kernel_stack_top);
                 }
                 // Deliver pending signals before returning to user mode.
                 // Stash the process for fault-path demand paging: resume may
@@ -1100,7 +1100,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                                 n.lock().kernel_stack_top,
                                             );
                                             with_cpu_state(|state| {
-                                                state.kernel_stack = n.lock().syscall_stack_top
+                                                state.kernel_stack = n.lock().kernel_stack_top
                                             });
                                         }
                                         next_opt = Some(n);
@@ -1352,7 +1352,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             tss_ptr
                         );
                     }
-                    with_cpu_state(|state| state.kernel_stack = next.lock().syscall_stack_top);
+                    with_cpu_state(|state| state.kernel_stack = next.lock().kernel_stack_top);
                 }
 
                 // Deliver pending signals before returning to user mode.
@@ -1629,7 +1629,7 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
     let (t_fs, t_gs, t_kstack, t_systack, t_tid, t_proc) = {
         let g = t.lock();
         let proc = g.process.clone();
-        let v = (g.fs_base, g.gs_base, g.kernel_stack_top, g.syscall_stack_top, g.id);
+        let v = (g.fs_base, g.gs_base, g.kernel_stack_top, g.kernel_stack_top, g.id);
         drop(g);
         (v.0, v.1, v.2, v.3, v.4, proc)
     };
