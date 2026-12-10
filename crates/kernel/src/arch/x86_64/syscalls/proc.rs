@@ -627,10 +627,8 @@ pub(super) fn sys_clone(
             let _mm_guard = mm_arc.write();
             let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
             let vmas_snap = p.mm.vmas.lock().clone();
-            let mut alloc = FRAME_ALLOCATOR.lock();
             match crate::memory::space::fork_address_space_with_vmas(
                 p.cr3,
-                &mut *alloc,
                 HHDM_BASE.0,
                 Some(&vmas_snap),
             ) {
@@ -846,10 +844,8 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
         let _mm_guard = mm_arc.write();
         let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
         let vmas_snap = p.mm.vmas.lock().clone();
-        let mut alloc = FRAME_ALLOCATOR.lock();
         match crate::memory::space::fork_address_space_with_vmas(
             p.cr3,
-            &mut *alloc,
             HHDM_BASE.0,
             Some(&vmas_snap),
         ) {

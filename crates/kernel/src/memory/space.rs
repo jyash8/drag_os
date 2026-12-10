@@ -156,21 +156,17 @@ fn is_device_vaddr(vmas: Option<&crate::memory::vma::VmaList>, vaddr: u64) -> bo
     false
 }
 
-pub fn fork_address_space(
-    parent_pml4: PhysAddr,
-    allocator: &mut impl FrameAllocator,
-    phys_offset: u64,
-) -> Result<PhysAddr, AllocError> {
-    fork_address_space_with_vmas(parent_pml4, allocator, phys_offset, None)
-}
-
 pub fn fork_address_space_with_vmas(
     parent_pml4: PhysAddr,
-    allocator: &mut impl FrameAllocator,
     phys_offset: u64,
     vmas: Option<&crate::memory::vma::VmaList>,
 ) -> Result<PhysAddr, AllocError> {
-    let child_pml4 = create_address_space(allocator, phys_offset)?;
+    // Per-call frame allocation (LockedFrameAllocator locks
+    // FRAME_ALLOCATOR per table): holding FRAME_ALLOCATOR across the
+    // whole copy (the old caller pattern) convoys every other fault
+    // for seconds on large address spaces (RAW SPIN DEADLOCK panics).
+    let mut allocator = crate::memory::LockedFrameAllocator;
+    let child_pml4 = create_address_space(&mut allocator, phys_offset)?;
 
     let parent = unsafe { &mut *(parent_pml4 + phys_offset).as_mut_ptr::<PageTable>() };
     let child = unsafe { &mut *(child_pml4 + phys_offset).as_mut_ptr::<PageTable>() };
