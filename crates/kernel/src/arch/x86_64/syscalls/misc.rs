@@ -70,11 +70,42 @@ pub(super) fn sys_sysinfo(info_ptr: *mut u8) -> u64 {
     0
 }
 
-pub(super) fn sys_set_robust_list(_head_ptr: u64, _len: usize) -> u64 {
+pub(super) fn sys_set_robust_list(head_ptr: u64, _len: usize) -> u64 {
+    if let Some(t) = crate::tasks::current_thread() {
+        t.lock().robust_list_head = head_ptr;
+    }
     0
 }
 
-pub(super) fn sys_get_robust_list(_pid: i32, _head_ptr_ptr: u64, _len_ptr: u64) -> u64 {
+pub(super) fn sys_get_robust_list(pid: i32, head_ptr_ptr: u64, _len_ptr: u64) -> u64 {
+    if !validate_user_write_range(head_ptr_ptr, 8) {
+        return EFAULT;
+    }
+    // pid==0 -> caller; otherwise the named thread in the caller's
+    // own thread group (Linux cross-process reads need ptrace access;
+    // same-group is the case glibc/tests exercise).
+    let Some(me) = crate::tasks::current_thread() else {
+        return ESRCH;
+    };
+    let (my_tid, my_head) = {
+        let g = me.lock();
+        (g.id as i32, g.robust_list_head)
+    };
+    let head = if pid == 0 || pid == my_tid {
+        my_head
+    } else {
+        let proc = me.lock().process.clone();
+        let p = proc.lock();
+        match p.threads.get(&(pid as u64)) {
+            Some(h) => h.lock().robust_list_head,
+            None => return ESRCH,
+        }
+    };
+    // SAFETY: range validated above; write in syscall context under
+    // the caller's mm (fixup uaccess write lands with the uaccess task).
+    unsafe {
+        (head_ptr_ptr as *mut u64).write_volatile(head);
+    }
     0
 }
 
