@@ -560,27 +560,38 @@ impl VirtQueue {
         self.push_at(0, parts)
     }
 
-    /// Spins until the device completes the in-flight request.
-    /// Wait for the next used entry (descriptor 0 chains), returning the
-    /// device-written response length.
+    /// Non-blocking completion check for the head-0 chain `wait` waits on.
     ///
-    /// The length is the used ring's `len` word. Callers may ignore it, but for
-    /// variable-length virtio-gpu responses it is the only authoritative measure
-    /// of how much the host sent -- see `consume_used_until`.
+    /// `None` = device has not retired the request yet (nothing consumed).
+    /// `Some(Ok(len))` = retired, `len` is the device-written used length.
+    /// `Some(Err(..))` = retired with a non-zero descriptor id (the entry
+    /// *is* consumed, exactly as `wait` has always consumed it). This is the
+    /// single poll `wait` spins on; splitting it out lets a caller interleave
+    /// its own bounded spin / park loop between polls without changing what
+    /// a poll observes.
+    pub fn try_wait(&mut self) -> Option<Result<u32, &'static str>> {
+        let used_idx = unsafe { read_volatile((self.used.virt_addr().0 + 2) as *const u16) };
+        if used_idx == self.last_used {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let slot = (self.last_used & (self.size - 1)) as usize;
+        let base = (self.used.virt_addr().0 + 4) as *const u32;
+        let id = unsafe { read_volatile(base.add(slot * 2)) };
+        let len = unsafe { read_volatile(base.add(slot * 2 + 1)) };
+        self.last_used = self.last_used.wrapping_add(1);
+        if id as u16 != 0 {
+            return Some(Err("unexpected used-ring descriptor id"));
+        }
+        Some(Ok(len))
+    }
+
+    /// Spins until the device completes the in-flight request, returning the
+    /// device-written response length (see `try_wait`).
     pub fn wait(&mut self) -> Result<u32, &'static str> {
         for _ in 0..100_000_000 {
-            let used_idx = unsafe { read_volatile((self.used.virt_addr().0 + 2) as *const u16) };
-            if used_idx != self.last_used {
-                fence(Ordering::Acquire);
-                let slot = (self.last_used & (self.size - 1)) as usize;
-                let base = (self.used.virt_addr().0 + 4) as *const u32;
-                let id = unsafe { read_volatile(base.add(slot * 2)) };
-                let len = unsafe { read_volatile(base.add(slot * 2 + 1)) };
-                self.last_used = self.last_used.wrapping_add(1);
-                if id as u16 != 0 {
-                    return Err("unexpected used-ring descriptor id");
-                }
-                return Ok(len);
+            if let Some(r) = self.try_wait() {
+                return r;
             }
             core::hint::spin_loop();
         }
