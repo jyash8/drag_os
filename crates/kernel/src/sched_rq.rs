@@ -318,21 +318,26 @@ impl PerCpuRunQueue {
                     g.sched_state.load(core::sync::atomic::Ordering::Relaxed) & 0xff,
                 )
             };
-            if st == ST_DEAD {
-                // Terminal entry (exec purge / exit raced unlink):
-                // erase and move on; never dispatch a corpse. Capture
-                // next BEFORE erase (erase invalidates cand links).
-                // Clear the tree self-ref first (may be the final drop).
-                {
-                    // SAFETY: cand is a live linked handle (rq_self set
-                    // at enqueue); clone+forget nets zero on the count.
-                    let a = unsafe { alloc::sync::Arc::from_raw(cand) };
-                    let h = a.clone();
-                    core::mem::forget(a);
-                    h.lock().rq_self = None;
-                }
+            if st != ST_RUNNABLE {
+                // Terminal/broken entry: DEAD (exec purge raced the
+                // unlink), or any linked node whose state left
+                // Runnable -- a running thread must never be linked,
+                // and dispatching it here would run one kernel stack
+                // on two CPUs. Erase and move on; never dispatch it.
+                // Capture next BEFORE erase (erase invalidates cand
+                // links). Hold `h` across the erase and clear the
+                // tree self-ref only AFTER: rq_self may be the last
+                // strong ref, and clearing it first drops the Thread
+                // (freeing its kernel stack and allocation) under
+                // erase's feet.
+                // SAFETY: cand is a live linked handle (rq_self set
+                // at enqueue); clone+forget nets zero on the count.
+                let a = unsafe { alloc::sync::Arc::from_raw(cand) };
+                let h = a.clone();
+                core::mem::forget(a);
                 let next = self.tree.next(cand);
                 self.tree.erase(cand);
+                h.lock().rq_self = None;
                 match next {
                     Some(n) => {
                         cand = n;
