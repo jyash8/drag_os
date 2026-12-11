@@ -1544,16 +1544,23 @@ impl Drop for Thread {
         // alloc_kernel_stack / alloc_syscall_stack: Layout
         // size+STACK_GUARD_SLACK align 16, base = top - (size+slack)).
         // Only the owning instance frees; value clones carry
-        // stacks_owned=false. Heap-range guard rejects dummy tops
-        // (test threads pass 0). Last-Arc drop implies no dispatch
-        // references remain (RQ/waitqueue strong refs + slot
-        // install-before-drop discipline); slab free lists reuse the
-        // blocks, acting as Ferrite's per-CPU kstack cache.
+        // stacks_owned=false. Range guard rejects dummy tops (test
+        // threads pass 0): accepts the HEAP_START slab window AND
+        // buddy-allocation HHDM pointers (< HEAP_START) returned by
+        // the >2048B direct-buddy path — without the HHDM arm those
+        // stacks leaked (~112KB per thread lifecycle). Last-Arc drop
+        // implies no dispatch references remain (RQ/waitqueue strong
+        // refs + slot install-before-drop discipline); slab free
+        // lists reuse the blocks, acting as Ferrite's per-CPU kstack
+        // cache.
         unsafe {
             if self.kernel_stack_top >= (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64 {
                 let base =
                     self.kernel_stack_top - (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
-                if base >= crate::memory::heap::HEAP_START && base % 16 == 0 {
+                if (base >= crate::memory::heap::HEAP_START
+                    || base >= shared::boot::boot_info::HHDM_BASE.0)
+                    && base % 16 == 0
+                {
                     let layout = alloc::alloc::Layout::from_size_align(
                         KERNEL_STACK_SIZE + STACK_GUARD_SLACK,
                         16,
@@ -1565,7 +1572,10 @@ impl Drop for Thread {
             if self.syscall_stack_top >= (SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64 {
                 let base =
                     self.syscall_stack_top - (SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64;
-                if base >= crate::memory::heap::HEAP_START && base % 16 == 0 {
+                if (base >= crate::memory::heap::HEAP_START
+                    || base >= shared::boot::boot_info::HHDM_BASE.0)
+                    && base % 16 == 0
+                {
                     let layout = alloc::alloc::Layout::from_size_align(
                         SYSCALL_STACK_BYTES + STACK_GUARD_SLACK,
                         16,
