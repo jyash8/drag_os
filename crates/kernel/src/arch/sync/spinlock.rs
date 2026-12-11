@@ -582,6 +582,21 @@ impl<T> RawSpinLock<T> {
                 spin_loop();
             }
         }
+        // Close the CAS->tag window: mask interrupts until the holder
+        // fields are stored and the guard exists. A preemptible holder
+        // preempted exactly here (CAS won, stores pending) can be
+        // exec-purged as a Runnable sibling (purge_threads_from_queues
+        // mark_dead path): erased from every queue, never resumed, so
+        // the guard is never constructed, Drop never runs, and the
+        // lock wedges with is_locked=true under the previous holder's
+        // cleared fields (FF FRAME_TO_KEY incident). With IF=0 the
+        // tick cannot dispatch this thread out mid-window: it stays
+        // RUNNING, purge takes the boundary-death path, and the
+        // syscall completes. This cannot mask a real deadlock: the
+        // guard is returned with IF restored and the holder remains
+        // preemptible for the whole hold, as designed for tier 2.
+        let was_enabled = interrupts_enabled();
+        disable_interrupts();
         self.holder_cpu
             .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
         self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
@@ -596,6 +611,9 @@ impl<T> RawSpinLock<T> {
             .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
         self.holder_file_len
             .store(caller_loc.file().len() as u32, Ordering::Relaxed);
+        if was_enabled {
+            enable_interrupts();
+        }
         RawSpinLockGuard { lock: self }
     }
 
@@ -606,6 +624,9 @@ impl<T> RawSpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            // Same CAS->tag window as lock() above: mask until tagged.
+            let was_enabled = interrupts_enabled();
+            disable_interrupts();
             self.holder_cpu
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
             self.holder_line
@@ -621,6 +642,9 @@ impl<T> RawSpinLock<T> {
                 .store(core::panic::Location::caller().file().as_ptr() as u64, Ordering::Relaxed);
             self.holder_file_len
                 .store(core::panic::Location::caller().file().len() as u32, Ordering::Relaxed);
+            if was_enabled {
+                enable_interrupts();
+            }
             Some(RawSpinLockGuard { lock: self })
         } else {
             None
@@ -730,9 +754,16 @@ impl<T> SleepMutex<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            // Same CAS->tag window as RawSpinLock::lock: mask until
+            // tagged so a purge cannot strand this acquire guardless.
+            let was_enabled = interrupts_enabled();
+            disable_interrupts();
             self.holder_cpu
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
             self.holder_line.store(caller_line, Ordering::Relaxed);
+            if was_enabled {
+                enable_interrupts();
+            }
             true
         } else {
             false

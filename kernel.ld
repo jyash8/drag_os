@@ -41,4 +41,11 @@ SECTIONS
         *(.bss*)
         *(COMMON)
     }
+
+    /* End of the loaded kernel image (memsz end of the last PT_LOAD:
+     * .data filesz tail + .bss). lib.rs extends the frame-allocator
+     * kernel exclusion to this bound so it never depends solely on
+     * the loader-supplied BootInfo.kernel_end, whose filesz-vs-memsz
+     * basis is the loader's choice, not the kernel's. */
+    __kernel_end = ADDR(.bss) + SIZEOF(.bss);
 }
