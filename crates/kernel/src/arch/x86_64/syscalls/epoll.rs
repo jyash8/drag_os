@@ -28,6 +28,14 @@ pub const EPOLLHUP: u32 = 0x010;
 pub const EPOLLRDHUP: u32 = 0x2000;
 pub const EPOLLNVAL: u32 = 0x020;
 pub const EPOLLET: u32 = 0x8000_0000;
+// EPOLLEXCLUSIVE/EPOLLWAKEUP are accepted and stored in the interest
+// mask but not acted on: exclusive one-waiter wakeup needs cross-
+// instance wake suppression in the scheduler, and WAKEUP only pins
+// suspend (no suspend states here). Both are wakeup hints, not
+// readiness semantics, so ignoring them cannot lose events.
+pub const EPOLLEXCLUSIVE: u32 = 0x1000_0000;
+pub const EPOLLWAKEUP: u32 = 0x2000_0000;
+pub const EPOLLONESHOT: u32 = 0x4000_0000;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timespec {
@@ -421,6 +429,13 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
                 let ev_events = unsafe { core::ptr::read_unaligned(event as *const u32) };
                 crate::dprintln!("[epoll-add] fd={} events={:#x} pid={}", fd, ev_events, current_pid_and_thread().map(|x| x.0).unwrap_or(0));
                 ep.interest.insert(fd, ev);
+                // Fresh epitem: drop any stale scan state for this fd
+                // number left by a previous watch. sys_close removes
+                // the interest entry but not last_reported (fsio.rs),
+                // so close+reuse+ADD would otherwise suppress the
+                // first ET event on the new file (ready == stale last).
+                // Linux allocates a fresh epitem on ADD; MOD/DEL clear.
+                ep.last_reported_events.remove(&fd);
                 0
             }
         }
@@ -478,18 +493,24 @@ pub fn note_accept_drained(listener_fd: i32) {
 }
 
 pub(crate) fn check_fd_readiness(_pid: u64, fd: i32) -> u32 {
-    check_fd_readiness_depth(_pid, fd, 0)
+    // io_uring/poll callers keep the historical u32 contract;
+    // unknown (try_lock contention) reads as not-ready there.
+    check_fd_readiness_depth(_pid, fd, 0).unwrap_or(0)
 }
 
 /// Readiness probe with nesting depth for epoll-in-epoll. Nested instance
-/// locks use try_lock (never block): contention just reports not-ready and
-/// level-triggered polling retries. Depth cap breaks A-watches-B-watches-A
-/// cycles (Linux rejects those with ELOOP at ADD time; we bound instead).
-fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
+/// locks use try_lock (never block). Returns None when the probe could
+/// not run (try_lock contention in the inet/udp/nested arms): callers
+/// must not record None as a not-ready transition -- for EPOLLET that
+/// would clear last_reported on a still-ready fd and lose the edge
+/// behind the generation gate. Some(0) is a proven not-ready.
+/// Depth cap breaks A-watches-B-watches-A cycles (Linux rejects those
+/// with ELOOP at ADD time; we bound instead, reporting Some(0)).
+fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> Option<u32> {
     let ufd = fd as usize;
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
-        None => return EPOLLERR,
+        None => return Some(EPOLLERR),
     };
     let (vnode_opt, fd_len) = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
@@ -510,18 +531,18 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
         // epoll has no idea which one this descriptor names, and reporting
         // ready when any VT has input is the conservative answer for a
         // level-triggered watcher.
-        return if (1..=crate::graphics::vt::MAX_VTS as u16)
+        return Some(if (1..=crate::graphics::vt::MAX_VTS as u16)
             .any(|n| crate::tty::has_input(n))
         {
             EPOLLIN
         } else {
             0
-        };
+        });
     } else if (ufd == 1 || ufd == 2) && is_console_desc {
-        return EPOLLOUT;
+        return Some(EPOLLOUT);
     }
 
-    match vnode_opt {
+    Some(match vnode_opt {
         None => {
             crate::dprintln!("[epoll-ready] fd={} missing (pid={}, fd_len={})", ufd, _pid, fd_len);
             0
@@ -567,9 +588,31 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                     crate::arch::x86_64::syscalls::net::sock_readiness(sock)
                 }
                 VNode::InetSocket(inet) => {
+                    // inet_readiness returns 0 both for "not ready" and
+                    // for try_lock contention on InetInner/SOCKETS
+                    // (net.rs). Report contention as unknown (None) so
+                    // the ET scan does not record it as a not-ready
+                    // transition. Guards are scoped to this block so
+                    // they drop before the probe try_locks again.
+                    // Residual race: a lock taken between this check
+                    // and the probe still folds into a plain 0.
+                    let contended = {
+                        let a = inet.try_lock().is_none();
+                        let b = crate::net::SOCKETS.try_lock().is_none();
+                        a || b
+                    };
+                    if contended {
+                        return None;
+                    }
                     crate::arch::x86_64::syscalls::net::inet_readiness(inet)
                 }
                 VNode::UdpSocket(udp) => {
+                    // udp_readiness folds SOCKETS try_lock failure into
+                    // readable=false; surface contention as unknown.
+                    let contended = crate::net::SOCKETS.try_lock().is_none();
+                    if contended {
+                        return None;
+                    }
                     let (r, w) = crate::arch::x86_64::syscalls::net::udp_readiness(udp);
                     let mut rev = 0;
                     if r { rev |= EPOLLIN; }
@@ -621,21 +664,32 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                     // compositor's dispatch loop at 17K iters/sec. Propagate
                     // member readiness like Linux (level-triggered).
                     if depth >= 4 {
-                        return 0;
+                        return Some(0);
                     }
                     match nested.try_lock() {
                         Some(nst) => {
                             let mut rev = 0;
+                            let mut member_unknown = false;
                             for (&mfd, &interest) in nst.interest.iter() {
-                                let r = check_fd_readiness_depth(_pid, mfd, depth + 1);
-                                rev |= r & (interest.events | EPOLLERR | EPOLLHUP);
-                                if rev != 0 {
-                                    break;
+                                match check_fd_readiness_depth(_pid, mfd, depth + 1) {
+                                    Some(r) => {
+                                        rev |= r & (interest.events | EPOLLERR | EPOLLHUP);
+                                        if rev != 0 {
+                                            break;
+                                        }
+                                    }
+                                    None => member_unknown = true,
                                 }
+                            }
+                            // Unknown member + nothing proven ready:
+                            // propagate unknown like the inet/udp arms.
+                            if rev == 0 && member_unknown {
+                                return None;
                             }
                             rev
                         }
-                        None => 0,
+                        // Contention, not not-ready (see inet arm).
+                        None => return None,
                     }
                 }
                 VNode::Inotify(state) => {
@@ -649,7 +703,7 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> u32 {
                 _ => EPOLLIN | EPOLLOUT,
             }
         }
-    }
+    })
 }
 
 /// Earliest tick deadline among armed TimerFds in an epoll set, for
@@ -833,6 +887,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         crate::net::poll();
         let activity_gen = crate::tasks::FD_ACTIVITY_GEN.load(core::sync::atomic::Ordering::Relaxed);
         let mut count = 0;
+        let mut probe_unknown = false;
         // Ferrite generation discipline: if no fd activity happened
         // since the last scan (and no timerfd — clock-derived
         // readiness), skip the full readiness rescan and re-park.
@@ -870,16 +925,54 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             }
             let interest_events = interest.events;
             let interest_data = interest.data;
-            let ready = check_fd_readiness(pid, target_fd);
+            // EPOLLONESHOT: once an event has been reported for this fd
+            // it stays disabled until EPOLL_CTL_MOD re-arms it (MOD
+            // clears last_reported). The marker is the EPOLLONESHOT bit
+            // OR-ed into the stored last_reported events at report
+            // time below; effective_ready can never carry that bit (no
+            // probe returns it), so the marker cannot alias a real
+            // mask. Checked before probing so a disabled fd's probe
+            // side effects (timerfd accounting, socket state) are
+            // not touched.
+            let oneshot = interest_events & EPOLLONESHOT != 0;
+            if oneshot
+                && last_reported
+                    .get(&target_fd)
+                    .map_or(false, |l| l.events & EPOLLONESHOT != 0)
+            {
+                continue;
+            }
+            // None = probe could not run (try_lock contention in the
+            // inet/udp/nested arms). Skip without touching ET state:
+            // recording it as not-ready would clear last_reported and
+            // lose the pending edge. probe_unknown (below) forces a
+            // near-term rescan instead of an indefinite park.
+            let ready = match check_fd_readiness_depth(pid, target_fd, 0) {
+                Some(r) => r,
+                None => {
+                    probe_unknown = true;
+                    continue;
+                }
+            };
             // Mask readiness with interest BEFORE any reporting decision.
             // This prevents spurious wakeups where a fd is ready for an event
             // the caller didn't register interest in (e.g. EPOLLOUT when only
             // EPOLLIN was requested), which would deliver events==0 to userspace.
-            let effective_ready = ready & (interest_events | EPOLLERR | EPOLLHUP | EPOLLRDHUP);
+            // EPOLLERR/EPOLLHUP are always reported (Linux ep_send_events
+            // masks with `events | EPOLLERR | EPOLLHUP`); EPOLLRDHUP is
+            // reported only when explicitly requested.
+            let effective_ready = ready & (interest_events | EPOLLERR | EPOLLHUP);
             let mut report = false;
 
             if interest_events & EPOLLET != 0 {
-                // Edge-triggered: report only if effective readiness has changed since last report
+                // Edge-triggered: report only if effective readiness has changed since last report.
+                // Scan-model limitation (documented, no fix here): a
+                // drain-and-refill that happens entirely between scans
+                // (no scan observes not-ready) keeps last == effective
+                // and the new edge is lost; Linux fires from the poll
+                // callback instead. Mitigated only for accept listeners
+                // (note_accept_drained). A general fix needs per-fd
+                // edge generation at the producers, outside this file.
                 let mut updated = false;
                 {
                     if let Some(last) = last_reported.get_mut(&target_fd) {
@@ -937,6 +1030,26 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                     core::ptr::write_unaligned(events.add(count), out_ev);
                 }
                 count += 1;
+                if oneshot {
+                    // Disable until EPOLL_CTL_MOD (which removes the
+                    // last_reported entry, re-arming the fd).
+                    let mut ep = epoll_arc.lock();
+                    match ep.last_reported_events.get_mut(&target_fd) {
+                        Some(existing) => existing.events |= EPOLLONESHOT,
+                        None => {
+                            ep.last_reported_events.insert(
+                                target_fd,
+                                EpollEvent {
+                                    events: effective_ready | EPOLLONESHOT,
+                                    data: interest_data,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(l) = last_reported.get_mut(&target_fd) {
+                        l.events |= EPOLLONESHOT;
+                    }
+                }
             }
         }
 
@@ -960,6 +1073,15 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             if let Some(d) = earliest_timerfd_deadline(&epoll_arc) {
                 park_deadline = d;
             }
+        }
+        if probe_unknown {
+            // A probe could not run (contention): re-scan on the next
+            // tick instead of parking until the next fd-activity bump
+            // that may never come (the data is already queued).
+            // last_scan_gen reset forces the rescan past the gen gate.
+            let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            park_deadline = park_deadline.min(now + 1);
+            last_scan_gen = u64::MAX;
         }
         if timeout > 0 {
             let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
