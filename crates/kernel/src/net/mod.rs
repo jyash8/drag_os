@@ -246,8 +246,54 @@ pub fn poll() {
     let Some(mut sock_guard) = SOCKETS.try_lock() else { return };
     let Some(sockets) = sock_guard.as_mut() else { return };
     let mut device = VirtioNetDevice;
+    // Ferrite NAPI-style bounded drain (ferrite inet.rs poll_locked):
+    // loop iface.poll() until a pass makes no progress, capped at
+    // NET_POLL_BUDGET passes. smoltcp 0.11 poll()->bool already loops
+    // ingress/egress internally until quiescent *at its final device
+    // probe*, so a repeat pass only reports activity if frames arrived
+    // during the poll or work became visible after that last probe
+    // (audit-ffstall Rank 3: single-pass + activity-edge wake missed
+    // that readiness transition until the next tick).
+    //
+    // `now` is captured once and reused for every pass, like Ferrite:
+    // TICKS is 1ms-granular (its value usually does not change within
+    // one drain anyway), and a frozen instant makes termination hold -
+    // timer-gated egress (retransmit, delayed ACK) cannot become newly
+    // permitted mid-drain at a constant timestamp, so continued
+    // activity means new RX work, not clock edges. Refreshing `now`
+    // per pass could let timer edges self-sustain the loop and burn
+    // the budget without draining anything new.
+    //
+    // RX-arrival probe without a driver has_rx(): NET_RX_DIRTY is set
+    // by the virtio-net INTx handler on every RX interrupt. Clear it
+    // once the locks are held (the early try_lock returns above leave
+    // it set for the idle loop), then swap-probe it between passes: an
+    // IRQ landing during a pass forces one more pass even if that pass
+    // quiesced before the frame arrived. Swapping (not loading)
+    // consumes the edge, so a frame already drained by the pass that
+    // raced the IRQ costs at most one extra no-op pass, not the whole
+    // budget. On budget exhaustion the flag is left as-is: if an IRQ
+    // landed during the final pass it stays set and the idle loop
+    // re-enters poll() immediately (Ferrite's PENDING re-arm);
+    // otherwise the unconditional tick poll resumes next tick. The cap
+    // is what stops TX/RX flood activity from holding the tick (or a
+    // syscall) in poll() indefinitely: at most NET_POLL_BUDGET passes,
+    // then return and let the next tick/idle entry resume the drain.
+    const NET_POLL_BUDGET: usize = 64;
     let now = Instant::from_millis(crate::time::TICKS.load(Ordering::Relaxed) as i64);
-    let activity = iface.poll(now, &mut device, sockets);
+    NET_RX_DIRTY.swap(false, Ordering::Relaxed);
+    let mut activity = false;
+    for _ in 0..NET_POLL_BUDGET {
+        let did_something = iface.poll(now, &mut device, sockets);
+        activity |= did_something;
+        if did_something {
+            continue;
+        }
+        if NET_RX_DIRTY.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        break;
+    }
     if activity {
         crate::tasks::wake_pipe_waiters();
     }
