@@ -16,7 +16,8 @@
   guards/counters/hysteresis); dynamic `PageMeta` sized to RAM
   (`NPAGES` runtime bound, capped at the largest fitting region — no
   static 8 GiB array); slab whole-sheaf exchange + buddy large path;
-  2 MiB THP install + split hooks (promotion gated — see Broken).
+  2 MiB THP install + split hooks (widening gated on the
+  huge-blind `map_range` audit — AGENTS §16.14).
 - Fault/exec/sched on main: CAS anon + file demand install,
   `CLONE_VFORK` parent suspension, W1 exec barrier (purge-before-morph,
   sibling exit barrier), RB owner-tag membership, gap `mmap`.
@@ -30,8 +31,8 @@
   stall root still open).
 - vmstress EXECBURST: buddy double-alloc race under
   exec+sibling-fault storms.
-- THP promotion gated off (`THP_ENABLED=false`): remaining huge-blind
-  `map_range` audit (io_uring/loader/sysv) must close before the flip.
+- THP: huge-blind `map_range` audit outstanding (io_uring/loader/sysv,
+  `map_demand_range`) — promotion must not widen until it closes (§16.14).
 - ALSA capture open hangs; mywima crash-loops under `--no-gl`;
   ~122 syscalls unimplemented; no overlayfs/eBPF/veth/iptables.
 
@@ -40,4 +41,4 @@
 2. Gated QEMU verification: build → `demand_probe` → `vmstress_probe`
    → Firefox navigation.
 3. Niri pixel proof (host/QMP screendump); THP `map_range` audit
-   before any `THP_ENABLED` flip.
+   before widening promotion (AGENTS §16.14).

@@ -1256,15 +1256,13 @@ subsequent `mmap` with `ENOMEM` despite free space below it; dropping
 the VMA lock between `find_range` and `insert` races concurrent `mmap`s
 into overlapping `insert` failures.
 
-### 16.14 THP: 2 MiB huge anon PMDs are per-page-accounted, split-on-partial-op, and gated off until the huge-blind mapper audit closes
+### 16.14 THP: 2 MiB huge anon PMDs are per-page-accounted and split-on-partial-op; promotion must not widen past the huge-blind mapper audit
 
 `try_huge_anon_install` (in `memory/space.rs`) can satisfy an aligned
 anon write fault with one present HUGE PMD covering a whole 2 MiB
 chunk, backed by one order-9 (512-page) buddy block. It is
 fallback-heavy: every doubt returns `Decline` and the unchanged 4K
-demand path runs. Promotion is currently **gated off** (see the
-`THP_ENABLED` rule below) — the invariants describe what must hold
-when it is flipped back on, and the split hooks already run today.
+demand path runs.
 
 **Rules:**
 - **Per-page refs on huge blocks.** `alloc_pages` marks every page of
@@ -1278,20 +1276,15 @@ when it is flipped back on, and the split hooks already run today.
   (`fill.is_none()` in `demand_paging_fault_with_source`); the whole
   chunk lies inside ONE VMA passing `Vma::huge_chunk_eligible`
   (private `Anonymous`, non-growdown, not shared, `PROT_READ|PROT_WRITE`
-  — never file/cache/device/shm/stack/heap kinds); and
-  `huge_tables_consistent(mm)` — the faulting `mm` is still the mm
-  whose tables the CPU walks (`fault_process()` `try_lock` only,
-  `Arc::ptr_eq(&p.mm, mm) && p.cr3 == read_cr3()`), so promotion
-  declines during the exec load window (HW CR3/`process.cr3` already
-  the new pml4 while `Thread.mm` still mirrors the old `Mm`) and for
-  foreign-mm kernel-worker faults. Empty PMD slot: CAS install
-  (present HUGE = loser frees its block; never overwrite a COW
+  — never file/cache/device/shm/stack/heap kinds). Empty PMD slot: CAS
+  install (present HUGE = loser frees its block; never overwrite a COW
   sentinel). PT present: promote **only** if all 512 leaves are still
   pure demand placeholders — sentinelize under
   `PAGE_TABLE_INSTALL_LOCK`, then CAS the PMD; any present/foreign
   leaf aborts and rolls the sentinels back exactly (a read-first-touch
   of a chunk therefore disables promotion for it). Read faults never
-  install huge.
+  install huge. Do not add promotion sites that bypass
+  `demand_paging_fault_with_source` eligibility.
 - **Split hooks.** Any operation that needs 4K leaves over (part of) a
   chunk must split first: `unmap_user_range` pre-splits overlapping
   chunks (full-chunk split failure clears the PMD and collects all
@@ -1300,29 +1293,38 @@ when it is flipped back on, and the split hooks already run today.
   per-page COW copy (the child never sees a huge entry);
   `cow_write_fault` splits at entry before its 4K walk;
   `destroy_address_space_with_vmas` puts all 512 pages;
-  `sys_mprotect` and `sys_mremap` (MAYMOVE) split the range via
-  `split_huge_range` first and **fail with `ENOMEM`** if a PMD
-  survives (PT-frame OOM) instead of proceeding huge-blind with an
-  unapplied downgrade or a stale PMD at the old VA; `map_demand_range`
-  splits-or-skips overlapping chunks under the PT lock. Fault-side 4K
-  fallbacks must re-check `huge_pmd_cr3` under the PT lock before
-  `map_4k` (`demand_paging_fault_with_source` fallback,
+  `sys_mprotect` and `sys_mremap` (MAYMOVE) run `split_huge_at` over
+  the range before their 4K loops. `split_huge_at` returns whether a
+  PMD was actually split: a caller that cannot tolerate a surviving
+  PMD must check it and fail the operation rather than proceed
+  huge-blind (an unapplied `mprotect` downgrade, or a stale PMD at
+  the old VA after `mremap`). Fault-side 4K fallbacks must re-check
+  `huge_pmd_cr3` under the PT lock before `map_4k`
+  (`demand_paging_fault_with_source` fallback,
   `demand_paging_fault_ext` zero-page path,
   `demand_paging_fault_use_frame` fallback): `Mapper::ensure_pt` is
   huge-blind and walks a huge PMD as a page table.
-- **`THP_ENABLED` gate.** `const THP_ENABLED: bool = false` at
-  `try_huge_anon_install` (thp-reenable): promotion returns `Decline`
-  immediately, so demand faults always take the 4K path —
-  disabled-but-correct. **Do not flip it** until every
-  `Mapper::map_range`/`map_4k`/`map_demand_4k` caller that can target
-  a user CR3 already containing huge PMDs splits-or-skips or is proven
-  fresh-range-only. Outstanding at gate time: io_uring registered
-  buffers (`arch/x86_64/syscalls/io_uring.rs`), the ELF loader
+- **Promotion widening requires the huge-blind mapper audit.** Keep
+  promotion behind the single entry point `try_huge_anon_install`
+  (if a master gate is added, it lives there, checked first).
+  Before widening promotion past the gates above, or flipping any
+  such gate on,
+  close this audit: every `Mapper::map_range`/`map_4k`/`map_demand_4k`
+  caller that can target a user CR3 already containing huge PMDs must
+  split-or-skip or be proven fresh-range-only — including
+  `map_demand_range` itself; `sys_mprotect`/`sys_mremap` must
+  split-or-fail on a surviving PMD (above); and promotion must decline
+  whenever eligibility resolved via the faulting `mm` can disagree
+  with the tables actually walked (the exec load window: HW CR3
+  already the new pml4 while the `Thread.mm` mirror still names the
+  old `Mm`). Callers to classify first: io_uring registered buffers
+  (`arch/x86_64/syscalls/io_uring.rs`), the ELF loader
   (`elf/loader.rs`), SysV IPC shm attach (`ipc/sysv.rs`). Re-grep
-  tree-wide before flipping and classify the rest too (`sys_mmap`
+  tree-wide before widening and classify the rest too (`sys_mmap`
   device map and `sys_mremap` new range in `syscalls/mem.rs`, growdown
-  stack `map_range` in `space.rs`, `sys_get_fb_info` in `syscalls/fsio.rs`,
-  kernel-side `mmio`/`vmalloc`/`vdso` maps).
+  stack `map_range` in `space.rs`, `sys_get_fb_info` in
+  `syscalls/fsio.rs`, kernel-side `mmio`/`vmalloc`/`vdso` maps,
+  `map_demand_range` in `space.rs`).
 - **Orphaned-PT leak accepted.** Promotion over an existing PT
   sentinelizes its 512 leaves and CASes the PMD; the orphaned PT page
   (4 KiB per chunk) is leaked, never freed: lock-free demand-CAS
@@ -1336,15 +1338,13 @@ when it is flipped back on, and the split hooks already run today.
   clear/modify PTEs flush per their existing contracts.
 
 **Established:** `memory/space.rs` huge-section header,
-`try_huge_anon_install`/`THP_ENABLED`/`huge_tables_consistent`/
-`split_huge_at`/`split_huge_range`/`split_pmd_huge_entry`/
+`try_huge_anon_install`/`split_huge_at`/`split_pmd_huge_entry`/
 `huge_pmd_cr3`; `memory/vma.rs:Vma::huge_chunk_eligible` /
 `HUGE_PAGE_SIZE`; split hooks in `unmap_user_range`, fork
 (`fork_address_space_with_vmas`), `cow_write_fault`,
-`destroy_address_space_with_vmas`, `map_demand_range`, and
-`sys_mprotect`/`sys_mremap` in `arch/x86_64/syscalls/mem.rs`. Install
-+ split hooks: `da7b949`, `918255f`; gate + exec-window +
-`map_demand_range` hardening: thp-reenable (`7a333ed`).
+`destroy_address_space_with_vmas`, and `sys_mprotect`/`sys_mremap` in
+`arch/x86_64/syscalls/mem.rs`. Install + split hooks: `da7b949`,
+`918255f` (huge-PMD races at the 4K fallback).
 
 **If you break this:** a `map_4k`/`map_range` walk over a huge PMD
 writes PTEs into frame 0 of the user block — once that frame is freed
