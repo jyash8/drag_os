@@ -200,9 +200,12 @@ row 18). Rows 11/20/21 carry the `*` OOM-swallow caveat.
 Split call shape used below (exported, `space.rs:1097/1122`):
 `split_huge_at(cr3, vaddr, HHDM_BASE.0) -> bool` (true iff split),
 `split_huge_range(cr3, start, end, HHDM_BASE.0) -> bool` (false iff
-a PMD survives). Lock shape: caller holds mm WRITE (all three
-sites already do), *not* `FRAME_ALLOCATOR` across the split
-(`split_huge_at` locks internally; PT→FRAME order, §1/§16.14).
+a PMD survives). Lock shape: caller holds mm WRITE, *not*
+`FRAME_ALLOCATOR` across the split (`split_huge_at` locks
+internally; PT→FRAME order, §1/§16.14). Only sketch 1's site
+(shmat) already holds mm-write (`sysv.rs:217`); sketches 2 and 3
+must acquire it first — `io_uring_mmap` and `sys_get_fb_info`
+currently take no mm_lock guard (verifier nit on `254f51c`).
 
 ### 1. `sys_shmat` fixed-address (`ipc/sysv.rs:224-255`) — MUST-FIX
 
@@ -226,7 +229,8 @@ the split comes free inside it.
 
 ### 2. `io_uring_mmap` (`io_uring.rs:970-1000`) — MUST-FIX
 
-For `MAP_FIXED`: split-or-fail + replace, and roll back partial
+Acquire mm-write first (no mm guard exists at this site today),
+then for `MAP_FIXED`: split-or-fail + replace, and roll back partial
 maps on error (also switch the non-fixed branch from `mmap_base`
 bump to `find_range` gap search, matching every other site):
 
