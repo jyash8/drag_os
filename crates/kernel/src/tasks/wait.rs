@@ -2,6 +2,7 @@ use super::*;
 
 pub static THREADS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static CHILD_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("CHILD_WAIT_QUEUE", VecDeque::new());
+pub static VFORK_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("VFORK_WAIT_QUEUE", VecDeque::new());
 pub static KEYBOARD_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("KEYBOARD_WAIT_QUEUE", VecDeque::new());
 pub static INPUT_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("INPUT_WAIT_QUEUE", VecDeque::new());
 pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("PIPE_WAIT_QUEUE", VecDeque::new());
@@ -86,6 +87,11 @@ pub enum PendingBlock {
     // Lives on IO_WAIT_QUEUE; woken by `wake_io_waiters(ring_id)` with
     // the PIPE_WAKE_SEQ-style lost-wakeup re-check in the park branch.
     IoWait { ring_id: u64 },
+    // CLONE_VFORK parent park (suspended in clone/vfork until the
+    // child execs or exits). Unit variant: the sticky done-flag Arc
+    // lives on `Thread::vfork_wait` (probed by the smp park arm),
+    // keeping this enum Copy+Eq. No deadline (event-only).
+    VforkWait,
 }
 
 impl PendingBlock {
@@ -137,6 +143,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::JobControl) => "JobControl".to_string(),
             Some(crate::tasks::PendingBlock::Keyboard) => "Keyboard".to_string(),
             Some(crate::tasks::PendingBlock::ChildWait) => "ChildWait".to_string(),
+            Some(crate::tasks::PendingBlock::VforkWait) => "VforkWait".to_string(),
             Some(crate::tasks::PendingBlock::Sleep { deadline }) => {
                 alloc::format!("Sleep{{deadline={deadline}}}")
             }
@@ -244,6 +251,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
     dump_q!(PIPE_WAIT_QUEUE, "PIPE_WAIT_QUEUE");
     dump_q!(KEYBOARD_WAIT_QUEUE, "KEYBOARD_WAIT_QUEUE");
     dump_q!(CHILD_WAIT_QUEUE, "CHILD_WAIT_QUEUE");
+    dump_q!(VFORK_WAIT_QUEUE, "VFORK_WAIT_QUEUE");
     dump_q!(FUTEX_WAIT_QUEUE, "FUTEX_WAIT_QUEUE");
     dump_q!(SYNCOBJ_WAIT_QUEUE, "SYNCOBJ_WAIT_QUEUE");
     dump_q!(IO_WAIT_QUEUE, "IO_WAIT_QUEUE");
@@ -272,6 +280,7 @@ pub(crate) fn purge_threads_from_queues(
     INPUT_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     KEYBOARD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
+    VFORK_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
     // Erase from per-CPU run queues too (retains above cover only the
@@ -897,6 +906,95 @@ pub(crate) fn park_until_stopped_cleared<F: FnMut() -> bool>(mut pred: F) {
     }
 }
 
+/// CLONE_VFORK parent park (vfork audit B): suspend the calling
+/// thread until the child signals `done` (successful exec or
+/// last-thread exit, via [`release_vfork`]). Modeled on
+/// `park_until_stopped_cleared`: publish the probe (`vfork_wait`)
+/// BEFORE the first test so a release landing in the park window is
+/// findable by the wake sweep, then re-test the sticky flag on every
+/// wake. The loop condition is the captured `done` Arc itself, so a
+/// spurious wake (broad sweep, unrelated SIGCHLD — see
+/// `block_current_thread`'s VforkWait exemption) simply re-parks. A
+/// zombie process exits here instead of re-parking; `block_current_thread`
+/// enforces the same guard.
+pub(crate) fn park_vfork_done(done: &Arc<core::sync::atomic::AtomicU32>) {
+    set_current_vfork_wait(Some(Arc::clone(done)));
+    loop {
+        if done.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        if current_thread()
+            .map(|t| {
+                let proc = t.lock().process.clone();
+                proc.lock().status == ProcessStatus::Zombie
+            })
+            .unwrap_or(false)
+        {
+            set_current_vfork_wait(None);
+            exit_current_thread(0);
+        }
+        block_current_thread(PendingBlock::VforkWait);
+    }
+    set_current_vfork_wait(None);
+}
+
+/// Write `vfork_wait` on this CPU's current thread (CPUS-slot path,
+/// like [`set_current_pending_block`]; never via a `current_thread()`
+/// clone, invariant 5).
+fn set_current_vfork_wait(v: Option<Arc<core::sync::atomic::AtomicU32>>) {
+    let cpu_id = crate::smp::current_cpu_id();
+    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
+        t.lock().vfork_wait = v;
+    }
+}
+
+/// Release a CLONE_VFORK parent parked on `proc`'s child (audit C):
+/// idempotently take the child's sticky done-flag, latch it, then
+/// wake the matching waiter. Lock order (AGENTS §1):
+/// `process.lock()` is taken and DROPPED before SCHEDULER is taken;
+/// then SCHEDULER -> CPUS[k] (midpark clear) -> VFORK_WAIT_QUEUE.
+/// Waiters match by Arc identity, so releasing one child never wakes
+/// a parent parked on another. A mid-park parent (still `current`,
+/// not yet queued) is cleared by `wake_midpark_cpus` and resumes in
+/// place via the park arm's register-then-recheck — the sticky flag
+/// makes that race safe either way.
+pub(crate) fn release_vfork(proc: &Arc<SpinLock<Process>>) {
+    let Some(done) = proc.lock().vfork_done.take() else { return; };
+    done.store(1, Ordering::Release);
+    let sched = SCHEDULER.lock();
+    wake_midpark_cpus(|p| matches!(p, PendingBlock::VforkWait));
+    let mut wq = VFORK_WAIT_QUEUE.lock();
+    let mut kept: VecDeque<ThreadHandle> = VecDeque::new();
+    let mut woken: Vec<ThreadHandle> = Vec::new();
+    while let Some(t) = wq.pop_front() {
+        // Claim-gated (see wake_pipe_waiters): only the waiter still
+        // parked on THIS child's done flag may be woken/enqueued.
+        let claimed = {
+            let mut g = t.lock();
+            let mine = g
+                .vfork_wait
+                .as_ref()
+                .map_or(false, |w| Arc::ptr_eq(w, &done));
+            let c = mine && g.pending_block.is_some();
+            if c {
+                g.pending_block = None;
+            }
+            c
+        };
+        if claimed {
+            woken.push(t);
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
+    drop(wq);
+    drop(sched);
+    for t in &woken {
+        crate::sched::wake_to_local(t, 4);
+    }
+}
+
 /// Write `pending_block` on the thread this CPU is running, bypassing
 /// `current_thread()` (which would re-lock `CPUS[k]`, invariant 5).
 pub(crate) fn set_current_pending_block(pb: Option<PendingBlock>) {
@@ -961,6 +1059,7 @@ pub(crate) fn wake_blocked_for_pid(pid: u64) {
     sweep(&INPUT_WAIT_QUEUE);
     sweep(&KEYBOARD_WAIT_QUEUE);
     sweep(&SYNCOBJ_WAIT_QUEUE);
+    sweep(&VFORK_WAIT_QUEUE);
 }
 
 /// Wake every thread parked in [`PendingBlock::JobControl`].
@@ -1025,6 +1124,9 @@ pub(crate) fn remove_thread_from_wait_queue(cur: &ThreadHandle, target: &Pending
         PendingBlock::ChildWait => {
             CHILD_WAIT_QUEUE.lock().retain(|t| !same(t));
         }
+        PendingBlock::VforkWait => {
+            VFORK_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
         PendingBlock::SocketWait { id, .. } => {
             crate::arch::x86_64::syscalls::net::socket_wq_remove(*id, cur);
         }
@@ -1048,7 +1150,11 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
         let t = current_thread().expect("block_current_thread: no current thread");
         let proc = t.lock().process.clone();
         let p = proc.lock();
-        if p.pending & (1u64 << 16) != 0 {
+        // VforkWait excepted: an unrelated child's SIGCHLD must not
+        // release a suspended vfork parent early (Ferrite's
+        // wait_uninterruptible ignores non-fatal signals; audit B2).
+        // park_vfork_done's loop re-tests the sticky flag regardless.
+        if !matches!(target, PendingBlock::VforkWait) && p.pending & (1u64 << 16) != 0 {
             return;
         }
     }
