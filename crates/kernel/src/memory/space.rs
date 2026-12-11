@@ -824,13 +824,22 @@ fn ptl_lock_leaf_entry(
 //   orphaned-PT leak per promotion is retained: lock-free demand-CAS
 //   walkers hold leaf pointers into it with no grace-period
 //   reclamation, so freeing it cannot be proven safe.
+//
+// * File-backed sibling (v1, this change): `try_huge_file_install`
+//   below extends the same sentinelize-then-CAS discipline to private
+//   File/MappedFile chunks whose 512 DSO-cache frames are resident,
+//   clean, unshared and physically contiguous (see its doc for the
+//   eligibility gates, refcount transfer, and the split/teardown
+//   safety argument for a FILE_CACHE PMD). MAP_SHARED stays 4K.
 
 /// Master gate for 2MiB huge-anon promotion. FALSE since the FF exec
 /// PF (see ROOT-CAUSE NOTE in the section header above): the remaining
 /// huge-blind `map_range` caller audit (io_uring/loader/sysv in
 /// shared/mapper.rs `ensure_pt` shape) is outstanding, so promotion
 /// stays disabled-but-correct until that closes. Flip to true only
-/// together with that audit.
+/// together with that audit. File-backed promotion
+/// (`try_huge_file_install`, reached from filemmap faults) checks
+/// this same constant first — one gate for both flavours.
 const THP_ENABLED: bool = false;
 
 const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
@@ -1336,6 +1345,393 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
         }
         free_block(block);
         outcome
+    }
+}
+
+
+/// Release one retained DSO-cache reference per frame in `frames`
+/// (keys `chunk_file_off + i * PAGE_SIZE`): undo a failed
+/// `try_huge_file_install` collection pass in full.
+fn release_file_refs(cache_id: u64, chunk_file_off: u64, frames: &[PhysAddr]) {
+    for i in 0..frames.len() {
+        crate::memory::dsocache::release(cache_id, chunk_file_off + i as u64 * PAGE_SIZE);
+    }
+}
+
+/// Undo `try_huge_file_install`'s sentinelization: CAS each touched
+/// leaf from the sentinel word written for it back to its exact
+/// original word. A word that is neither the sentinel nor the
+/// original belongs to a concurrent installer and is left alone
+/// (the PMD was never published, so declining is always safe).
+fn rollback_file_sentinels(pt: &mut PageTable, orig: &[u64], was_present: &[bool], zero_addr: u64) {
+    let present_bit = PageTableFlags::PRESENT.bits();
+    let cow_bit = PageTableFlags::COW.bits();
+    for i in 0..orig.len() {
+        let entry = pt.entry_mut(i);
+        // SAFETY: as in `sentinelize_demand_pt` (HHDM-walked slot,
+        // repr(transparent) u64; caller holds ptl(PT)).
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+        let sentinel = if was_present[i] {
+            (orig[i] & !present_bit) | cow_bit
+        } else {
+            huge_sentinel_word(orig[i], zero_addr)
+        };
+        for _ in 0..64 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs == orig[i] || obs != sentinel {
+                break;
+            }
+            if slot
+                .compare_exchange(obs, orig[i], Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Try to satisfy the aligned file fault at `cr2` with one 2 MiB PMD
+/// entry over the 512 DSO-cache frames of
+/// `[chunk_file_off, chunk_file_off + 2 MiB)` (file-THP v1).
+///
+/// Eligibility was proven by the caller (`filemmap.rs`): `cr2` is the
+/// 2 MiB-aligned chunk base, the whole chunk lies inside ONE private
+/// `File`/`MappedFile` VMA, and faults of any kind (read/write/exec)
+/// may arrive here. Every other condition is re-checked below; any
+/// doubt returns false and the caller runs the unchanged 4K path:
+///
+/// * Same master gate + exec-window guard as anon THP
+///   (`THP_ENABLED` checked first, then `huge_tables_consistent`):
+///   file promotion can never run while anon promotion is disabled.
+/// * All 512 pages resident in the DSO cache, none `dirty`, none
+///   `shared` (MAP_SHARED stays 4K in v1: a sticky-shared entry can
+///   be written through another mapping and is never PMD-published),
+///   and the 512 frames physically CONTIGUOUS under a 2 MiB-aligned
+///   base — a PMD masks its address to 2 MiB, so anything else would
+///   alias. Cache frames are buddy-allocated singly, so contiguity
+///   is the exception today (order-9 cache blocks are a follow-up;
+///   the fault-around prefetcher's bump chunks help only within
+///   64 KiB). Retained refs pin the entries (refcount above the
+///   residency-only value) across both checks, so no entry can be
+///   evicted or re-framed mid-check.
+/// * PMD slot empty (CAS install) or holding a PT whose leaves are
+///   each a pure demand placeholder OR a present clean FILE_CACHE
+///   leaf already pointing at exactly this chunk's cache frame (the
+///   ELF loader's eagerly mapped read-only segments). Any present
+///   private/COW copy (diverged page), writable/dirty/MMIO/shared/
+///   non-USER leaf, COW-breaker sentinel, or empty leaf declines
+///   with the sentinels rolled back. `CachedPage.dirty` is checked
+///   too, but no writer sets it today — leaf divergence above is the
+///   operative private-dirty test.
+/// * The PMD is never WRITABLE (private mapping over shared cache
+///   frames). Read/exec faults are served in place; the first write
+///   faults present-RO into `cow_write_fault`, whose entry splits
+///   the PMD before its 4K walk — a private write can never store
+///   through the PMD into a cache frame. `cow` (writable prot) sets
+///   the PMD-level software COW bit so post-split leaves match the
+///   `mark_cow` state the 4K installer produces; RX chunks omit it
+///   and a stray write fails at cow_write_fault's VMA check.
+///
+/// Refcounts (AGENTS §16.10 — one ref per covered 4K frame at the
+/// PMD): placeholder leaves contribute nothing, so their retained
+/// refs BECOME the PMD refs; present leaves already hold their PTE
+/// ref, which transfers to the PMD on the CAS, so after publication
+/// only our extra retained ref for those leaves is released.
+/// Decline paths release every retained ref and roll sentinels
+/// back, leaving the PT untouched. Publication orphans (leaks) the
+/// PT page exactly as anon promotion does: lock-free demand CAS
+/// spinners may still hold its slots; they classify the sentinels,
+/// spin bounded, and reclassify onto the huge entry.
+///
+/// Split/teardown safety for a FILE_CACHE PMD (all hooks
+/// pre-existing): `split_pmd_huge_entry` copies the PMD flags minus
+/// HUGE to the 512 leaves — present FILE_CACHE leaves over the same
+/// frames, no refcount transfer (the PMD per-page refs transfer).
+/// Reached from unmap (pre-split, then per-leaf FILE_CACHE handling;
+/// its writeback is a no-op here since private-clean pages are never
+/// dirty and shared writeback is excluded in v1), fork (splits the
+/// parent PMD before the per-page COW copy; the child never sees a
+/// huge entry), `cow_write_fault` entry, and
+/// `sys_mprotect`/`sys_mremap` (`split_huge_range`, fail-closed on a
+/// surviving PMD). Whole-PMD teardown (address-space destroy,
+/// full-chunk unmap fallback) puts all 512 pages individually with
+/// no writeback — correct because a private RO PMD can never become
+/// dirty. `mark_cow` over a huge PMD is a no-op (no leaf), as for
+/// anon THP; the pre-set PMD COW bit covers writable-prot chunks.
+pub fn try_huge_file_install(
+    mm: &Arc<crate::memory::vma::Mm>,
+    cr2: u64,
+    cache_id: u64,
+    chunk_file_off: u64,
+    cow: bool,
+    phys_offset: u64,
+) -> bool {
+    if !THP_ENABLED {
+        return false;
+    }
+    if cr2 & (HUGE_SIZE - 1) != 0 {
+        return false;
+    }
+    if !huge_tables_consistent(mm) {
+        return false;
+    }
+    let chunk = cr2;
+    let cr3 = read_cr3();
+    let peek_present = match pmd_entry_copy(cr3, chunk) {
+        None => return false,
+        Some(e) if e.is_present() && e.flags().contains(PageTableFlags::HUGE_PAGE) => {
+            // Sibling promoter won before we touched anything; the
+            // resident entry serves this fault.
+            return true;
+        }
+        Some(e) => e.is_present(),
+    };
+    // Collect + retain all 512 cache frames first (each retain is
+    // atomic under the cache lock). Any miss releases the prefix and
+    // declines: partial chunks and beyond-EOF tails land here.
+    let mut frames: Vec<PhysAddr> = Vec::with_capacity(HUGE_PAGES as usize);
+    for i in 0..HUGE_PAGES {
+        let off = match chunk_file_off.checked_add(i * PAGE_SIZE) {
+            Some(o) => o,
+            None => {
+                release_file_refs(cache_id, chunk_file_off, &frames);
+                return false;
+            }
+        };
+        match crate::memory::dsocache::lookup_and_retain(cache_id, off) {
+            Some(f) => frames.push(f),
+            None => {
+                release_file_refs(cache_id, chunk_file_off, &frames);
+                return false;
+            }
+        }
+    }
+    let clean = {
+        let cache = crate::memory::dsocache::DSO_CACHE.lock();
+        let mut ok = true;
+        for i in 0..HUGE_PAGES as usize {
+            let off = chunk_file_off + i as u64 * PAGE_SIZE;
+            match cache.get(&(cache_id, off)) {
+                Some(e) if e.frame == frames[i] && !e.dirty && !e.shared => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok
+    };
+    if !clean {
+        release_file_refs(cache_id, chunk_file_off, &frames);
+        return false;
+    }
+    let base = frames[0].0;
+    if base & (HUGE_SIZE - 1) != 0
+        || frames.iter().enumerate().any(|(i, f)| f.0 != base + i as u64 * PAGE_SIZE)
+    {
+        release_file_refs(cache_id, chunk_file_off, &frames);
+        return false;
+    }
+    // Never WRITABLE (see doc). FILE_CACHE (bit 11) and COW (bit 9)
+    // are below bit 12, so both survive the VALID_HARDWARE_BITS mask.
+    let mut set_bits = (PageTableFlags::PRESENT
+        | PageTableFlags::USER
+        | PageTableFlags::FILE_CACHE
+        | PageTableFlags::HUGE_PAGE)
+        .bits();
+    if cow {
+        set_bits |= PageTableFlags::COW.bits();
+    }
+    let set_bits = set_bits & PageTableEntry::VALID_HARDWARE_BITS;
+    let present_bit = PageTableFlags::PRESENT.bits();
+    let cow_bit = PageTableFlags::COW.bits();
+    let huge_bit = PageTableFlags::HUGE_PAGE.bits();
+    let addr_mask = PageTableEntry::ADDRESS_MASK;
+    if peek_present {
+        let zero_phys = {
+            let mut a = FRAME_ALLOCATOR.lock();
+            match get_or_init_zero_frame(&mut *a) {
+                Some(f) => f,
+                None => {
+                    release_file_refs(cache_id, chunk_file_off, &frames);
+                    return false;
+                }
+            }
+        };
+        let chain = pt_chain_phys(cr3, chunk, phys_offset);
+        let (Some(pd_phys), Some(locked_pt_phys)) = (chain[2], chain[3]) else {
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        };
+        let _ptl = ptl_lock_tables(&[pd_phys.0, locked_pt_phys.0]);
+        let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(chunk)) else {
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        };
+        if !pmd.is_present()
+            || pmd.flags().contains(PageTableFlags::HUGE_PAGE)
+            || pmd.address() != locked_pt_phys
+        {
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        }
+        let pt_phys = pmd.address();
+        let pt: &'static mut PageTable =
+            unsafe { &mut *(pt_phys + phys_offset).as_mut_ptr::<PageTable>() };
+        // Sentinelize every leaf: placeholders take the anon demand
+        // sentinel (zero-frame carrier, lossless rollback); present
+        // clean FILE_CACHE leaves keep addr+flags and only lose
+        // PRESENT / gain COW, so their exact word rolls back too.
+        // Demand CAS installers spin on either sentinel form and
+        // reclassify onto the huge entry; the COW breaker is
+        // excluded by ptl(PT) for the whole section.
+        let reject_bits = (PageTableFlags::WRITABLE
+            | PageTableFlags::DIRTY
+            | PageTableFlags::DEMAND_PAGING
+            | PageTableFlags::MMIO
+            | PageTableFlags::SHARED
+            | PageTableFlags::COUNTED_SHARED)
+            .bits();
+        let mut orig: Vec<u64> = Vec::with_capacity(HUGE_PAGES as usize);
+        let mut was_present: Vec<bool> = Vec::with_capacity(HUGE_PAGES as usize);
+        let mut decline = false;
+        'sentinelize: for i in 0..HUGE_PAGES as usize {
+            let entry = pt.entry_mut(i);
+            // SAFETY: as in `sentinelize_demand_pt`.
+            let slot: &AtomicU64 =
+                unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+            let mut done = false;
+            for _ in 0..64 {
+                let obs = slot.load(Ordering::Acquire);
+                let (want, is_present_leaf) = if is_pure_demand_leaf(obs) {
+                    (huge_sentinel_word(obs, zero_phys.0), false)
+                } else if obs & present_bit != 0
+                    && obs & PageTableFlags::FILE_CACHE.bits() != 0
+                    && obs & PageTableFlags::USER.bits() != 0
+                    && obs & addr_mask == (frames[i].0 & addr_mask)
+                    && obs & reject_bits == 0
+                {
+                    ((obs & !present_bit) | cow_bit, true)
+                } else {
+                    decline = true;
+                    break 'sentinelize;
+                };
+                if slot
+                    .compare_exchange(obs, want, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    orig.push(obs);
+                    was_present.push(is_present_leaf);
+                    done = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !done {
+                decline = true;
+                break;
+            }
+        }
+        if decline {
+            rollback_file_sentinels(pt, &orig, &was_present, zero_phys.0);
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        }
+        // SAFETY: as in the anon promotion CAS (mm READ held by the
+        // caller, ptls exclude PMD writers, classified, never blind).
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*pmd) as *const AtomicU64) };
+        let mut published = false;
+        for _ in 0..128 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & present_bit == 0
+                || obs & huge_bit != 0
+                || obs & addr_mask != (pt_phys.0 & addr_mask)
+            {
+                break;
+            }
+            let mut new = obs;
+            new &= !(addr_mask | PageTableEntry::RESERVED_BITS);
+            new |= (base & addr_mask) | set_bits;
+            if slot
+                .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                published = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !published {
+            rollback_file_sentinels(pt, &orig, &was_present, zero_phys.0);
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        }
+        invlpg(chunk);
+        // Present leaves: their PTE refs transferred to the PMD, so
+        // drop only our extra retained refs. Placeholder leaves:
+        // the retained refs ARE the PMD refs now — keep them.
+        for i in 0..HUGE_PAGES as usize {
+            if was_present[i] {
+                crate::memory::dsocache::release(
+                    cache_id,
+                    chunk_file_off + i as u64 * PAGE_SIZE,
+                );
+            }
+        }
+        true
+    } else {
+        let Some(pd_phys) = pd_table_phys(cr3, chunk, phys_offset) else {
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        };
+        let _pt = ptl_lock_table(pd_phys.0);
+        let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(chunk)) else {
+            release_file_refs(cache_id, chunk_file_off, &frames);
+            return false;
+        };
+        // SAFETY: as in the anon empty-slot CAS.
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*pmd) as *const AtomicU64) };
+        let mut published = false;
+        let mut sentinel_seen = false;
+        for _ in 0..128 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & present_bit != 0 {
+                // PT (or a sibling's huge entry) appeared: decline;
+                // the 4K path reclassifies onto the resident entry.
+                break;
+            }
+            if obs & cow_bit != 0 {
+                sentinel_seen = true;
+                break;
+            }
+            let mut new = obs;
+            new &= !(addr_mask | PageTableEntry::RESERVED_BITS);
+            new |= (base & addr_mask) | set_bits;
+            if slot
+                .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                published = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if published {
+            invlpg(chunk);
+            // Retained refs become the PMD refs — release nothing.
+            return true;
+        }
+        drop(_pt);
+        if sentinel_seen {
+            sentinel_spin_slice();
+        }
+        release_file_refs(cache_id, chunk_file_off, &frames);
+        false
     }
 }
 

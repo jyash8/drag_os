@@ -633,6 +633,85 @@ fn drop_cache_ref(inode: u64, page_offset: u64) {
     crate::memory::dsocache::release(inode, page_offset);
 }
 
+/// File-THP v1 attempt (contract in `space::try_huge_file_install`):
+/// resolve the DSO-cache identity of the chunk containing `cr2` from
+/// the fault snapshot, prove the whole aligned chunk lies inside
+/// this single VMA, and offer it to the PMD installer. Caller gates
+/// `is_private`; MAP_SHARED, non-cacheable vnodes, unaligned faults
+/// and any doubt decline to the 4K path. Fault kind (read/write/
+/// exec) deliberately does not gate: the PMD is read-only, so a
+/// write is served by splitting in `cow_write_fault` — the same
+/// verdict a 4K private leaf gets, without ever writing through
+/// the PMD into a cache frame.
+fn try_file_huge_promotion(
+    mm: &Arc<crate::memory::vma::Mm>,
+    snap: &FileSnap,
+    prot: u64,
+    cr2: u64,
+    verify: bool,
+) -> bool {
+    use crate::memory::vma::HUGE_PAGE_SIZE;
+    if cr2 & (HUGE_PAGE_SIZE - 1) != 0 {
+        return false;
+    }
+    let (cache_id, chunk_off) = match snap {
+        FileSnap::Mapped {
+            inode,
+            vma_off,
+            page,
+        } => {
+            let Some(b) = page.checked_mul(PAGE_SIZE as u64) else {
+                return false;
+            };
+            let Some(o) = vma_off.checked_add(b) else {
+                return false;
+            };
+            (*inode, align_down(o, PAGE_SIZE))
+        }
+        FileSnap::File {
+            file,
+            vma_off,
+            page,
+        } => {
+            let Some(cid) = vnode_cache_id(&file.lock().vnode) else {
+                return false;
+            };
+            let Some(b) = page.checked_mul(PAGE_SIZE as u64) else {
+                return false;
+            };
+            let Some(o) = vma_off.checked_add(b) else {
+                return false;
+            };
+            (cid, align_down(o, PAGE_SIZE))
+        }
+    };
+    if verify && !reverified(mm, cr2, snap) {
+        return false;
+    }
+    // Whole chunk inside the one covering VMA (mm-read is held by
+    // the dispatch caller, so this snapshot cannot change under us).
+    let in_bounds = {
+        let g = mm.vmas.lock();
+        match g.find(cr2) {
+            Some(v)
+                if matches!(
+                    v.kind,
+                    VmaKind::File { .. } | VmaKind::MappedFile { .. }
+                ) =>
+            {
+                cr2.checked_add(HUGE_PAGE_SIZE)
+                    .map_or(false, |e| e <= v.end)
+            }
+            _ => false,
+        }
+    };
+    if !in_bounds {
+        return false;
+    }
+    let cow = prot & crate::memory::vma::PROT_WRITE != 0;
+    crate::memory::space::try_huge_file_install(mm, cr2, cache_id, chunk_off, cow, HHDM_BASE.0)
+}
+
 fn file_demand_paging_fault(
     mm: &Arc<crate::memory::vma::Mm>,
     snap: &FileSnap,
@@ -641,6 +720,15 @@ fn file_demand_paging_fault(
     cr2: u64,
     verify: bool,
 ) -> bool {
+    // File-THP v1 (gated identically to anon THP inside
+    // `space::try_huge_file_install`, which checks THP_ENABLED
+    // first): an aligned private fault may be served by one PMD
+    // entry over the chunk's contiguous DSO frames. Attempted
+    // before the single-page install so a win takes no per-page
+    // refs here; any decline runs the unchanged path below.
+    if is_private && try_file_huge_promotion(mm, snap, prot, cr2, verify) {
+        return true;
+    }
     if let FileSnap::Mapped { inode, vma_off, page } = snap {
         let page_byte_off = match page.checked_mul(PAGE_SIZE as u64) {
             Some(v) => v,
