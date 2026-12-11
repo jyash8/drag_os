@@ -657,6 +657,10 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
         // already made through the flipped PTE. Free and report the
         // resident entry's state (writable-private = retry succeeds).
         FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+        // Our PTE ref to the old frame was overwritten by the winner's
+        // install: drop it (leak otherwise; winner's clear-flush
+        // already removed every TLB translation to the old frame).
+        cow_put_page(expected_addr.0 >> 12);
         return if entry.is_present()
             && entry.flags().contains(PageTableFlags::WRITABLE)
             && !entry.flags().contains(PageTableFlags::COW)

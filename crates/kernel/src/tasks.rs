@@ -284,20 +284,28 @@ pub struct RLimit {
 ///
 /// `Box<FpuBuf>` is shared by all clones of a Thread (like Arc), so the
 /// fxsave/fxrstor buffer is unique per logical thread, never per-clone.
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 pub struct FpuBuf {
-    pub data: [u8; 512],
+    // XSAVEOPT area for XCR0=0x7 (x87|SSE|AVX): 512B legacy FXSAVE
+    // area + 256B YMM area + header, rounded to Ferrite's 1024B.
+    // fxsave/fxrstor would silently discard upper YMM halves on
+    // every context switch (AVX corruption in JIT/NSS code).
+    pub data: [u8; 1024],
 }
 
 pub fn fpu_save_to(addr: u64) {
+    // SAFETY: addr is a 64B-aligned FpuBuf (init/Arc<FpuBuf>); XSAVEOPT
+    // requires 64B alignment. XCR0=0x7 set by init_fpu_sse on BSP+APs.
     unsafe {
-        core::arch::asm!("fxsave [{}]", in(reg) addr, options(nostack));
+        core::arch::asm!("xsaveopt [{}]", in(reg) addr, options(nostack));
     }
 }
 
 pub fn fpu_restore_from(addr: u64) {
+    // SAFETY: as fpu_save_to (XRSTOR reads XCR0-selected components;
+    // xstate_bv in the buffer header selects saved components).
     unsafe {
-        core::arch::asm!("fxrstor [{}]", in(reg) addr, options(nostack));
+        core::arch::asm!("xrstor [{}]", in(reg) addr, options(nostack));
     }
 }
 
@@ -305,7 +313,7 @@ impl FpuBuf {
     /// Capture the current CPU FPU state (used to seed a fresh thread so the
     /// buffer always holds a valid fxsave image, never a zero MXCSR).
     pub fn init() -> alloc::sync::Arc<FpuBuf> {
-        let b = alloc::sync::Arc::new(FpuBuf { data: [0; 512] });
+        let b = alloc::sync::Arc::new(FpuBuf { data: [0; 1024] });
         fpu_save_to(core::ptr::addr_of!(b.data) as u64);
         b
     }
