@@ -778,10 +778,29 @@ fn ptl_lock_leaf_entry(
 //   downgrade over a huge chunk is not applied to the PMD (VMA prot
 //   still updates — stages that re-check VMA prot stay safe, raw
 //   stores through the stale RW PMD are not). `split_huge_at` is
-//   exported so that loop can split first with a one-line hook.
-//   `sys_mremap`'s MAYMOVE relocation copy likewise reads exact phys
-//   via the huge-aware `probe_leaf_pte`, but its `unmap_4k` loop cannot
-//   clear a PMD (pre-existing huge-blindness there, documented).
+//   exported for that loop and it splits first (`mem.rs` mprotect
+//   and mremap MAYMOVE both do, under mm-write), so those two paths
+//   are covered in practice.
+// * Gate + table-consistency guard (`THP_ENABLED`,
+//   `huge_tables_consistent` below): promotion additionally requires
+//   the eligibility snapshot's `Mm` to still be the process's live
+//   `Mm` and `Process.cr3` to still equal the live CR3. This closes
+//   the execve morph window: `sys_execve_path` swaps `Process.mm`
+//   for a fresh table and flips `Process.cr3`/hardware CR3 to the
+//   half-built new image BEFORE `load_elf`, but the faulting
+//   thread's `Mm` mirror (and fault stash) are only refreshed after
+//   the load completes — without the guard, a fault taken mid-load
+//   snapshots eligibility from the OLD image's VMAs while
+//   `try_huge_anon_install` walks the NEW tables (the Firefox exec
+//   PF root cause). Any doubt declines to the 4K path.
+// * Shared-layer defense in depth: `Mapper::ensure_table`
+//   (`crates/shared/src/memory/mapper.rs`) refuses present-HUGE
+//   intermediate entries with `Err(AlreadyMapped)`, so no 4K walker
+//   (demand fallbacks here, loader, io_uring, SysV shm, device
+//   mappings) can dereference a huge data block as a page table.
+//   Callers either split first or classify the `Err` and fail/retry
+//   cleanly (audited per caller; see the audit note on
+//   `THP_ENABLED` below).
 // * Read faults never install huge (zero-page path unchanged, 4K); a
 //   read-first-touch of a chunk therefore disables promotion for it
 //   (a present zero/COW leaf aborts sentinelization) — accepted subset.
@@ -816,6 +835,28 @@ const THP_ENABLED: bool = false;
 
 const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
 const HUGE_PAGES: u64 = HUGE_SIZE / PAGE_SIZE;
+
+/// Master gate for 2 MiB anon promotion (`try_huge_anon_install`).
+/// Re-enabled after the caller audit: every `map_4k`/`map_range`/
+/// `map_demand_4k` caller that can reach a VA whose PMD may be a
+/// huge leaf either pre-splits (`unmap_user_range`, mprotect/mremap
+/// via `split_huge_at`), pre-checks `huge_pmd_cr3` (the demand
+/// fallbacks in this file), walks fresh/gap-searched VAs that no
+/// eligible VMA covers (loader segments on fresh tables, io_uring
+/// `find_range` rings, SysV shmat), or now fails cleanly on the
+/// shared `ensure_table` `Err` instead of corrupting (io_uring
+/// MAP_FIXED rings, `mmap_device`, vmalloc, vDSO). Setting this
+/// false declines every promotion to the unchanged 4K path.
+///
+/// Backing allocation is the order-9 buddy block in
+/// `try_huge_anon_install` (`FRAME_ALLOCATOR.alloc_pages` /
+/// `dealloc_pages`): this base has no PCP huge allocator
+/// (`pcp_alloc_huge`/`pcp_free_huge` do not exist in `frame.rs`;
+/// only the single-page `pcp_alloc_one`/`pcp_free_one`), so the
+/// buddy path remains until that lands. That is a performance
+/// note, not a correctness gate: `alloc_pages` marks each of the
+/// 512 pages refcount=1, which is the accounting a huge PMD needs.
+pub const THP_ENABLED: bool = true;
 
 /// Copy of the PMD entry covering `vaddr` in `cr3` (None when an
 /// intermediate entry is missing or a 1G PDPT huge entry is in the way).
@@ -1080,23 +1121,49 @@ enum HugeOutcome {
     Decline,
 }
 
-/// True iff the faulting `mm` is still the mm whose tables the CPU is
-/// walking. Promotion walks `read_cr3()` tables but takes eligibility
-/// from `mm`; those disagree during the exec load window (HW CR3 and
-/// process.cr3 already the new pml4, Thread.mm mirror still the old
-/// Mm — see section header) and for foreign-mm kernel-worker faults
-/// (stash mm, KERNEL_CR3 walked). `try_lock` only: a contended
-/// process.lock on the fault path declines promotion (the 4K path
-/// remains, and it tolerates the mismatch the same way it always
-/// has). Any doubt returns false.
+/// True iff the fault snapshot's `Mm` and the walk's page tables
+/// still belong to the same, stable address space. Promotion must
+/// decline whenever they diverge — the execve morph window is the
+/// concrete case: `sys_execve_path` installs a fresh `Process.mm`
+/// (proc.rs VMA reset) and `load_image` flips both `Process.cr3`
+/// and hardware CR3 to the half-built new PML4 before `load_elf`,
+/// while the executing thread's `Mm` mirror / fault stash still
+/// name the OLD `Mm` until the exec tail refreshes them after a
+/// successful load. A fault taken mid-load would otherwise prove
+/// eligibility against the old image's VMAs and install a huge PMD
+/// into the new image's tables at a VA the new image may map as
+/// file/segment/stack pages.
+///
+/// Lock discipline (fault path, AGENTS.md sections 1/16.12):
+/// `fault_capture_proc` resolves the process lock-free (the same
+/// capture the PF handler itself uses). The process is then
+/// `try_lock`ed — never a blocking lock, because this fault may be
+/// nested inside a syscall frame on this CPU that already holds
+/// `process.lock()` (e.g. `with_current_process` in the loader's
+/// VMA inserts); contention therefore DECLINES promotion instead
+/// of deadlocking, and the 4K fallback (which needs no process
+/// lock) still runs. The guard is taken under the caller's mm-read
+/// (order mm -> process, established), scoped to the two field
+/// reads, and dropped before any FRAME/PT lock is taken in
+/// `try_huge_anon_install`. `try_lock` failure, a missing process,
+/// a CR3 mismatch, or a non-identical `Mm` Arc all decline: the
+/// guard only ever narrows promotion, never widens it. The boot
+/// path needs no special case: `register_exec_thread` mirrors the
+/// new `Process.mm` into the thread at construction, so mid-load
+/// faults there snapshot the NEW image's VMAs — the same tables
+/// the walk sees — and present segment leaves abort sentinelizing
+/// while gap/data promotions land on truthful anon-RW VMAs.
 fn huge_tables_consistent(mm: &Arc<crate::memory::vma::Mm>) -> bool {
-    let Some(proc) = crate::tasks::fault_process() else {
+    let Some(proc) = crate::tasks::fault_capture_proc() else {
         return false;
     };
-    let Some(p) = proc.try_lock() else {
-        return false;
+    let consistent = {
+        let Some(p) = proc.try_lock() else {
+            return false;
+        };
+        p.cr3 == read_cr3() && Arc::ptr_eq(mm, &p.mm)
     };
-    Arc::ptr_eq(&p.mm, mm) && p.cr3 == read_cr3()
+    consistent
 }
 
 /// Try to satisfy the aligned anon write fault at `cr2` with one 2 MiB
@@ -2533,6 +2600,10 @@ pub fn demand_paging_fault_with_source(
     // fill=Some means the filemmap caller already snapshot-verified
     // the VMA before reading the page, so it is trusted here.
     let mut huge_eligible = false;
+    // The snapshot Arc that proved eligibility, kept alive for the
+    // `huge_tables_consistent` re-check at the promotion site below
+    // (the snapshot block's local refs die at its closing brace).
+    let mut huge_mm: Option<Arc<crate::memory::vma::Mm>> = None;
     if fill.is_none() {
         let owned;
         let mm: &Arc<crate::memory::vma::Mm> = match mm_opt {
@@ -2558,8 +2629,10 @@ pub fn demand_paging_fault_with_source(
                     return false;
                 }
                 Some(vma) => {
-                    huge_eligible = vma.huge_chunk_eligible(cr2)
-                        && huge_tables_consistent(mm);
+                    huge_eligible = vma.huge_chunk_eligible(cr2);
+                    if huge_eligible {
+                        huge_mm = Some(mm.clone());
+                    }
                     vma.prot != 0
                 }
                 None => false,
@@ -2571,8 +2644,19 @@ pub fn demand_paging_fault_with_source(
     }
     // 2 MiB huge attempt (anon write faults only; see the huge section
     // header for the subset). Decline on any doubt -> the unchanged 4K
-    // demand install below runs.
+    // demand install below runs. `THP_ENABLED` is the master gate; the
+    // consistency guard re-validates that the eligibility snapshot's
+    // mm is still the live process mm for the CR3 the promotion walk
+    // will use, closing the execve morph window described on
+    // `huge_tables_consistent` (same synchronous fault handling, so
+    // no morph can interpose on this thread between check and walk;
+    // siblings are purged before the morph and would snapshot the
+    // same stale mirror, which the guard likewise declines).
     if huge_eligible
+        && THP_ENABLED
+        && huge_mm
+            .as_ref()
+            .map_or(false, |mm| huge_tables_consistent(mm))
         && matches!(
             try_huge_anon_install(cr2, phys_offset),
             HugeOutcome::Handled
