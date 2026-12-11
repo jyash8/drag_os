@@ -24,6 +24,103 @@ pub static RQ_NONEMPTY: AtomicU64 = AtomicU64::new(0);
 /// sched_state CAS in `PerCpuRunQueue::enqueue` remains the single
 /// enqueue gate on whichever RQ is chosen.
 pub static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU load average for wake placement. Ferrite has none (it
+/// trusts the idle bit, `last_cpu`, and rotation); Linux scans
+/// per-CPU load averages / `nr_running`. DragOS keeps Ferrite's
+/// simplicity and adds one scalar per CPU: an EWMA of runnable
+/// count (runner + queued), sampled in `sched_account` and decayed
+/// on read by elapsed TSC. Units are fixed point: 1.0 runnable ==
+/// `LOAD_SCALE`. The owning CPU is the only writer; readers apply
+/// `decay_load` without writing back, so no cross-CPU CAS traffic
+/// beyond the owner's own update.
+///
+/// Staleness bounds (heuristic only — correctness never depends on
+/// this: the sched_state CAS in `PerCpuRunQueue::enqueue`, the
+/// idle-bit claim, and the empty-RQ `try_lock` probe are the gates,
+/// and a stale load only misplaces a wakeup to a suboptimal CPU,
+/// never loses it):
+/// - Busy side: the EWMA lags true load by up to ~8 accounting
+///   samples (~8ms at the 1ms tick; one 7/8 step per `sched_account`
+///   call regardless of `ticks`).
+/// - Idle side: a CPU that stops accounting keeps its last stored
+///   EWMA, but every read decays it by elapsed TSC — ~1/32 after
+///   5 half-lives (~50ms), exactly 0 after 64 (~640ms) — so a
+///   formerly long-running CPU reads as idle again quickly without
+///   any idle-loop upkeep (no smp.rs hook needed).
+pub static CPU_LOAD_EWMA: [AtomicU64; crate::smp::MAX_CPUS] = [
+    const { AtomicU64::new(0) };
+    crate::smp::MAX_CPUS
+];
+/// TSC of the last `sched_account` EWMA update per CPU (0 = never).
+pub static CPU_LOAD_TSC: [AtomicU64; crate::smp::MAX_CPUS] = [
+    const { AtomicU64::new(0) };
+    crate::smp::MAX_CPUS
+];
+/// Fixed-point unit: load values are runnable-count scaled by this.
+pub const LOAD_SCALE: u64 = 256;
+/// EWMA decay half-life applied on read.
+pub const LOAD_HALF_LIFE_MS: u64 = 10;
+
+/// One EWMA step (`load*7/8 + nr_running/8`, scaled). Pure.
+fn ewma_step(old: u64, nr_running: u64) -> u64 {
+    old * 7 / 8 + nr_running * LOAD_SCALE / 8
+}
+
+/// Decay a stored EWMA by `elapsed_tsc`: one right-shift per
+/// half-life. Pure. A zero half-life (un-calibrated TSC clock)
+/// decays nothing — keep the stored value rather than zeroing a
+/// live load on a guess.
+fn decay_load(stored: u64, elapsed_tsc: u64, half_life_tsc: u64) -> u64 {
+    if half_life_tsc == 0 || stored == 0 {
+        return stored;
+    }
+    let periods = elapsed_tsc / half_life_tsc;
+    if periods >= 64 {
+        0
+    } else {
+        stored >> periods
+    }
+}
+
+/// Decayed EWMA load of `cpu` as of `now_tsc` (read-only).
+fn decayed_cpu_load(cpu: usize, now_tsc: u64) -> u64 {
+    let stored = CPU_LOAD_EWMA[cpu].load(AtomicOrdering::Relaxed);
+    let last = CPU_LOAD_TSC[cpu].load(AtomicOrdering::Relaxed);
+    if last == 0 {
+        return stored;
+    }
+    let half_life_tsc = (crate::prof::tsc_khz() * LOAD_HALF_LIFE_MS).max(1);
+    decay_load(stored, now_tsc.wrapping_sub(last), half_life_tsc)
+}
+
+/// Effective load for placement comparison: the decayed EWMA
+/// floored by the instantaneous runnable count — never a sum, so
+/// queued work is not double-counted (the EWMA already samples
+/// 1+queued). The floor is what makes a fresh runner count before
+/// its first `sched_account` EWMA sample lands (the MIN_RUN-window
+/// wakeup: EWMA ~0, queued 0, but a runner is present). Pure.
+fn effective_load(decayed_ewma: u64, queued: u64, runner: bool) -> u64 {
+    let instantaneous = (queued + u64::from(runner)) * LOAD_SCALE;
+    decayed_ewma.max(instantaneous)
+}
+
+/// Load probe for wake placement: `effective_load` over the decayed
+/// EWMA and the RQ length sampled under `try_lock` (never a
+/// blocking peer lock — placement must stay deadlock-free against
+/// the tick path). `runner` marks a thread currently running on
+/// `cpu` (true for the waker CPU, whose caller is executing the
+/// wakeup; false for idle-bit candidates, parked by construction).
+/// Returns `(queued_len, load)`; `None` means the RQ lock was
+/// contended (holder mid-operation), so callers treat the CPU as
+/// busy/ineligible rather than guessing a length.
+fn probe_cpu_load(cpu: usize, now_tsc: u64, runner: bool) -> Option<(u64, u64)> {
+    let queued = {
+        let rq = RQS[cpu].try_lock()?;
+        rq.len() as u64
+    };
+    Some((queued, effective_load(decayed_cpu_load(cpu, now_tsc), queued, runner)))
+}
+
 pub static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic global vruntime floor (Ferrite MIN_VRUNTIME): raised to
@@ -97,8 +194,18 @@ fn waker_cpu_busy(waker: usize, t: &crate::tasks::ThreadHandle) -> bool {
 /// then that CPU, claimed by clearing its idle bit so racing
 /// wakers spread instead of piling on (Ferrite `pick_target_cpu`
 /// shape, minus affinity/P-core/`last_cpu`, which DragOS lacks).
-/// Rotation after the waker (the `try_steal` precedent) picks
-/// among multiple idle CPUs. Falls back to the waker on any doubt.
+/// Falls back to the waker on any doubt.
+///
+/// Load-aware ranking among eligible candidates (idle bit + empty
+/// RQ under probe — eligibility unchanged): lowest decayed-EWMA
+/// load wins, ties keep rotation-after-waker order (the
+/// `try_steal` precedent) so equal-load wakers still spread. If
+/// the best candidate's load is >= the waker CPU's own effective
+/// load (decayed EWMA floored by instantaneous 1+queued — the
+/// runner counts even inside its first MIN_RUN window, before any
+/// EWMA sample), stay local: migrating to an equally loaded CPU
+/// only buys ping-pong. The claim-bit race is handled as before —
+/// a lost claim drops that candidate and retries the next-best.
 fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
     let ncpus = crate::smp::CPU_COUNT.load(AtomicOrdering::Relaxed).min(crate::smp::MAX_CPUS);
     if ncpus <= 1 || !waker_cpu_busy(waker, t) {
@@ -109,25 +216,59 @@ fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
     if idle_mask == 0 {
         return waker;
     }
+    // SAFETY: _rdtsc is a bare register read.
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    // Waker side counts its runner (the caller executing this
+    // wakeup) via the instantaneous floor in `effective_load`.
+    let waker_load = match probe_cpu_load(waker, now_tsc, true) {
+        Some((_, load)) => load,
+        // Contended waker RQ: runner + active lock holder are both
+        // runnable-equivalent — floor at 2 so a plainly idle
+        // candidate still wins, without guessing a queued length.
+        None => effective_load(decayed_cpu_load(waker, now_tsc), 1, true),
+    };
+    // Probe every idle-bit candidate once (`try_lock` only), in
+    // rotation order, so load ties resolve deterministically.
+    let mut cands = [(0usize, 0u64); crate::smp::MAX_CPUS];
+    let mut ncands = 0usize;
     for step in 1..ncpus {
         let cand = (waker + step) % ncpus;
         if idle_mask & (1u64 << cand) == 0 {
             continue;
         }
-        let empty = match RQS[cand].try_lock() {
-            Some(rq) => rq.is_empty(),
-            None => false,
-        };
-        if !empty {
-            continue;
+        match probe_cpu_load(cand, now_tsc, false) {
+            Some((0, load)) => {
+                cands[ncands] = (cand, load);
+                ncands += 1;
+            }
+            _ => continue,
         }
+    }
+    // Lowest load first; claim in ascending order until one claim
+    // succeeds (a lost claim means a racing waker took that idle
+    // bit — drop the candidate and retry the next-best).
+    loop {
+        if ncands == 0 {
+            return waker;
+        }
+        let mut best = 0usize;
+        for i in 1..ncands {
+            if cands[i].1 < cands[best].1 {
+                best = i;
+            }
+        }
+        let (cand, load) = cands[best];
+        if load >= waker_load {
+            return waker;
+        }
+        cands.copy_within(best + 1..ncands, best);
+        ncands -= 1;
         let prev = IDLE_CPUS.fetch_and(!(1u64 << cand), AtomicOrdering::AcqRel);
         if prev & (1u64 << cand) == 0 {
             continue;
         }
         return cand;
     }
-    waker
 }
 
 /// Wake placement (Linux wake_up placement, simplified): the woken
@@ -267,6 +408,41 @@ pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
     };
     let _ = delta;
     proc.lock().utime += ticks;
+    // Per-CPU load EWMA for wake placement (see CPU_LOAD_EWMA): this
+    // CPU is by construction running `thread` at accounting time, so
+    // the sample is 1 (the runner) + queued length. `try_lock` only
+    // — accounting runs in the tick path with CPUS[k] held, and a
+    // contended RQ means a peer is mid-placement; count that holder
+    // as one extra runnable instead of blocking. One 7/8 step per
+    // call (the caller gates on >=1ms elapsed), stamped with the
+    // TSC so reads can decay by wall-clock age.
+    let cpu = crate::smp::current_cpu_id() as usize;
+    if cpu < crate::smp::MAX_CPUS {
+        let nr_running = {
+            let probed = RQS[cpu].try_lock();
+            match probed {
+                Some(rq) => 1 + rq.len() as u64,
+                None => 2,
+            }
+        };
+        // SAFETY: _rdtsc is a bare register read.
+        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let slot = &CPU_LOAD_EWMA[cpu];
+        let mut old = slot.load(AtomicOrdering::Relaxed);
+        loop {
+            let new = ewma_step(old, nr_running);
+            match slot.compare_exchange_weak(
+                old,
+                new,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => old = actual,
+            }
+        }
+        CPU_LOAD_TSC[cpu].store(now_tsc, AtomicOrdering::Relaxed);
+    }
 }
 
 /// An entry in the scheduler's runqueue, ordered such that the smallest `vruntime`
@@ -566,6 +742,46 @@ mod tests {
         // Same vruntime: smaller thread id pops first.
         assert_eq!(heap.pop().unwrap().thread.lock().id, 5);
         assert_eq!(heap.pop().unwrap().thread.lock().id, 7);
+    }
+
+    #[test_case]
+    fn test_ewma_step_converges_to_sample() {
+        // From empty, one runner converges by 1/8 per accounting call.
+        assert_eq!(ewma_step(0, 1), LOAD_SCALE / 8);
+        // A constant sample is a fixed point at sample * LOAD_SCALE.
+        assert_eq!(ewma_step(2 * LOAD_SCALE, 2), 2 * LOAD_SCALE);
+        // An idle sample decays geometrically toward 0.
+        assert_eq!(ewma_step(LOAD_SCALE, 0), LOAD_SCALE * 7 / 8);
+    }
+
+    #[test_case]
+    fn test_effective_load_floors_at_instantaneous() {
+        // Fresh runner in its MIN_RUN window: no EWMA sample yet,
+        // but the runner must count — otherwise any candidate with
+        // load 0 would tie-win and the spill path would be dead.
+        assert_eq!(effective_load(0, 0, true), LOAD_SCALE);
+        // Steady state: EWMA already reflects 1+queued — floor, not
+        // sum (no double-counting).
+        assert_eq!(effective_load(3 * LOAD_SCALE, 2, true), 3 * LOAD_SCALE);
+        // Backlog spike above the EWMA: instantaneous wins.
+        assert_eq!(effective_load(LOAD_SCALE, 4, true), 5 * LOAD_SCALE);
+        // Idle candidate: history (decayed EWMA) only, no runner.
+        assert_eq!(effective_load(2 * LOAD_SCALE, 0, false), 2 * LOAD_SCALE);
+        assert_eq!(effective_load(0, 0, false), 0);
+    }
+
+    #[test_case]
+    fn test_decay_load_halving_and_expiry() {
+        let hl = 1_000u64;
+        assert_eq!(decay_load(800, 0, hl), 800);
+        assert_eq!(decay_load(800, hl - 1, hl), 800);
+        assert_eq!(decay_load(800, hl, hl), 400);
+        assert_eq!(decay_load(800, 3 * hl, hl), 100);
+        assert_eq!(decay_load(800, 64 * hl, hl), 0);
+        assert_eq!(decay_load(800, u64::MAX, hl), 0);
+        // Un-calibrated clock (half-life 0): never zero a live load.
+        assert_eq!(decay_load(800, u64::MAX, 0), 800);
+        assert_eq!(decay_load(0, u64::MAX, hl), 0);
     }
 
     #[test_case]
