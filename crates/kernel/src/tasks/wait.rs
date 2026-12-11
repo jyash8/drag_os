@@ -43,7 +43,11 @@ pub enum PendingBlock {
     Keyboard,
     ChildWait,
     PipeWait,
-    Futex { uaddr: u64, expected: u32, deadline: u64, pid: u64, private: bool },
+    // bitset: FUTEX_BITSET_MATCH_ANY for plain WAIT (Linux forces it),
+    // the caller's val3 for WAIT_BITSET. WAKE_BITSET only matches
+    // waiters whose bitset intersects the wake bitset (Linux
+    // futex_wake: `!(this->bitset & bitset)` skips).
+    Futex { uaddr: u64, expected: u32, deadline: u64, pid: u64, private: bool, bitset: u32 },
     // ponytail: epoll_wait park. Lives on PIPE_WAIT_QUEUE (broad fd-activity
     // wakes hit it there); the tick sweep expires deadline!=MAX. No park-time
     // re-check (unlike Futex): re-scanning epoll sets under SCHEDULER would
@@ -517,6 +521,12 @@ pub(crate) fn wake_keyboard_waiters() {
 }
 
 pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, private: bool) -> usize {
+    // Every non-BITSET wake (plain WAKE, WAKE_OP, robust/ctid walks)
+    // is MATCH_ANY in Linux (do_futex forces val3=FUTEX_BITSET_MATCH_ANY).
+    wake_futex_waiters_bitset(uaddr, max_wake, caller_pid, private, u32::MAX)
+}
+
+pub(crate) fn wake_futex_waiters_bitset(uaddr: u64, max_wake: usize, caller_pid: u64, private: bool, wake_bitset: u32) -> usize {
     let mut sched = SCHEDULER.lock();
     let mut woken = 0;
 
@@ -539,8 +549,8 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, p
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
                 let pb = t.lock().pending_block;
-                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = pb {
-                    if a == uaddr && pid_matches(pid) {
+                if let Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. }) = pb {
+                    if a == uaddr && pid_matches(pid) && bitset & wake_bitset != 0 {
                         t.lock().pending_block = None;
                         woken += 1;
                     }
@@ -553,7 +563,7 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, p
     let mut kept = VecDeque::with_capacity(wq.len());
     while let Some(t) = wq.pop_front() {
         if woken < max_wake
-            && matches!(t.lock().pending_block, Some(PendingBlock::Futex { uaddr: a, pid, .. }) if a == uaddr && pid_matches(pid))
+            && matches!(t.lock().pending_block, Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. }) if a == uaddr && pid_matches(pid) && bitset & wake_bitset != 0)
         {
             let mut t = t;
             t.lock().pending_block = None;

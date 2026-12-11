@@ -1799,37 +1799,68 @@ fn exit_robust_list_walk(head_ptr: u64, tid: u64) {
     if head_ptr == 0 {
         return;
     }
+    // Linux fetch_robust_entry: bit 0 of EVERY robust-list pointer
+    // (head next, each entry next, and list_op_pending) is
+    // FUTEX_ROBUST_MOD_PI; the entry address is the value with that
+    // bit masked off. Unmasked, a PI robust mutex's futex word was
+    // read/written one byte off and OWNER_DIED was never set, and
+    // the walk continued at a misaligned address and stopped early.
+    const FUTEX_ROBUST_MOD_PI: u64 = 0x1;
+    let fetch = |ptr: u64| (ptr & !FUTEX_ROBUST_MOD_PI, ptr & FUTEX_ROBUST_MOD_PI != 0);
     // Fixup reads (demand variant): unreadable list memory ends the
     // walk for that entry instead of faulting the dying thread.
-    let Ok(first) = crate::memory::uaccess::read::<u64>(head_ptr) else { return };
+    let Ok(first_raw) = crate::memory::uaccess::read::<u64>(head_ptr) else { return };
+    let (first, mut cur_pi) = fetch(first_raw);
     let Ok(off) = crate::memory::uaccess::read::<i64>(head_ptr + 8) else { return };
-    let pending = crate::memory::uaccess::read::<u64>(head_ptr + 16).unwrap_or(0);
-    let handle = |entry: u64| {
+    let pending_raw = crate::memory::uaccess::read::<u64>(head_ptr + 16).unwrap_or(0);
+    let (pending, pending_pi) = fetch(pending_raw);
+    let handle = |entry: u64, pi: bool, is_pending: bool| {
         let fa = (entry as i64).wrapping_add(off) as u64;
+        if fa & 3 != 0 {
+            // Linux handle_futex_death rejects unaligned futex words
+            // (and exit_robust_list aborts the walk on that failure).
+            // DragOS instead skips this entry and continues: benign
+            // divergence -- an unaligned word was never a valid futex
+            // the dying thread could own, and later entries may still
+            // need OWNER_DIED.
+            return;
+        }
         if let Ok(v) = crate::memory::uaccess::read::<u32>(fa) {
             if v & 0x3fff_ffff == (tid as u32) & 0x3fff_ffff {
                 let nv = (v & 0x8000_0000) | 0x4000_0000;
                 let swapped = crate::memory::uaccess::cmpxchg32(fa, v, nv)
                     .map(|prev| prev == v)
                     .unwrap_or(false);
-                if swapped && v & 0x8000_0000 != 0 {
+                // Linux wakes PI futexes in exit_pi_state (rtmutex
+                // handoff), not here. DragOS parks no PI waiters
+                // (LOCK_PI is ENOSYS), so !pi matches current state.
+                if swapped && !pi && v & 0x8000_0000 != 0 {
                     crate::tasks::wake_futex_waiters(fa, 1, 0, false);
                 }
+            } else if is_pending && !pi && (v & 0x3fff_ffff == 0 || v & 0x8000_0000 == 0) {
+                // Linux handle_futex_death pending_op case: the dying
+                // thread never finished acquiring (not the owner).
+                // If the word is free or lacks WAITERS, a waiter woken
+                // by the dying thread's unlock path may have died
+                // before acquiring -- wake the next one, no OWNER_DIED.
+                crate::tasks::wake_futex_waiters(fa, 1, 0, false);
             }
         }
     };
     let mut e = first;
     let mut n = 0usize;
     while e != head_ptr && e != 0 && n < 2048 {
-        let next = crate::memory::uaccess::read::<u64>(e).unwrap_or(0);
+        let next_raw = crate::memory::uaccess::read::<u64>(e).unwrap_or(0);
+        let (next, next_pi) = fetch(next_raw);
         if e != pending {
-            handle(e);
+            handle(e, cur_pi, false);
         }
         e = next;
+        cur_pi = next_pi;
         n += 1;
     }
     if pending != 0 {
-        handle(pending);
+        handle(pending, pending_pi, true);
     }
 }
 
