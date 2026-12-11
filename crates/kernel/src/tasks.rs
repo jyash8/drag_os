@@ -2550,6 +2550,27 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     match next_stack_ptr {
         Some(_ptr) => {
             let next_thread = next.unwrap();
+            // Frame gate (exec-dispatch shape): this funnel popped
+            // from SCHEDULER without the stack_ptr usability check
+            // every smp.rs funnel applies. resume_frame_usable
+            // covers stack_ptr==0 (never-dispatched sentinel),
+            // unaligned / non-kernel sp, and bad CS/RIP/RSP/SS --
+            // and carries its own rate-limited [framegate] log.
+            // Never iretq (or deref, cf. the dsp_verbose probe
+            // below) into such a frame: requeue + park exactly
+            // like the STOPPED arm below, so cpu_idle_loop own
+            // gate strands the thread instead of dispatching it.
+            if !crate::smp::resume_frame_usable(&next_thread) {
+                fault_stash_clear();
+                SCHEDULER.lock().enqueue(next_thread);
+                unsafe {
+                    if read_cr3() != KERNEL_CR3 {
+                        write_cr3(KERNEL_CR3);
+                    }
+                    crate::arch::x86_64::cpu::sti();
+                }
+                crate::smp::cpu_idle_loop(crate::smp::current_cpu_id() as usize);
+            }
             {
                 let g = next_thread.lock();
                 unsafe {
