@@ -204,7 +204,12 @@ pub const BLK_PIPELINE_DEPTH: usize = 4;
 /// Master gate for intra-transfer pipelining. `false` restores the
 /// exact legacy single-flight path (`io_legacy`, head 0, slot 0) for
 /// every chunk -- the A/B switch if the pipelined path ever misbehaves.
-pub const BLK_PIPELINE_ENABLED: bool = true;
+/// Currently FALSE: the pipelined path wedged a holder under
+/// correctness_probe (BLK_DEV waiter exhausted its RawSpinLock
+/// budget at block.rs read_sectors, holder parked mid-batch) on the
+/// first merged-tree run — runtime-unproven, keep off until the
+/// completion-matching race is pinned (verifier caveat at merge).
+pub const BLK_PIPELINE_ENABLED: bool = false;
 
 /// One pipelining slot: its own request header (status byte at +16)
 /// and its own 64 KiB data bounce buffer. Per-slot DMA is what makes
