@@ -3072,6 +3072,12 @@ pub fn stack_demand_fault(
             invlpg(cr2);
         }
         invlpg(cr2);
+        // FRAME_ALLOCATOR is dead from here (install done, loser frame
+        // already returned above): drop it before taking Mm.vmas.
+        // Every other vmas->FRAME site drops the VMA guard first
+        // (mem.rs/filemmap.rs); holding FRAME across vmas.lock()
+        // would be the sole FRAME->vmas inversion of that order.
+        drop(allocator);
         if let Some(old_start) = growdown_old_start {
             // Best-effort VMA-start lowering only: the page is already
             // installed. Brief Mm.vmas lock (µs list scan); a later fault
