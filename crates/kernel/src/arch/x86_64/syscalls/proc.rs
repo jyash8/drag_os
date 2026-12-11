@@ -756,7 +756,21 @@ pub(super) fn sys_clone(
             }
         }
 
+        // CLONE_VFORK: arm the child's sticky done-flag BEFORE the
+        // child becomes runnable (it may exec/exit on another CPU
+        // before we park), then park this parent after the push until
+        // the child execs or exits (audit B3).
+        let vfork_done = if flags & 0x4000 != 0 {
+            let done = Arc::new(core::sync::atomic::AtomicU32::new(0));
+            child_process.lock().vfork_done = Some(done.clone());
+            Some(done)
+        } else {
+            None
+        };
         tasks::SCHEDULER.lock().push_back(new_thread);
+        if let Some(done) = &vfork_done {
+            crate::tasks::park_vfork_done(done);
+        }
         new_pid
     } else {
         // Thread creation within shared process
@@ -827,7 +841,10 @@ pub(super) fn sys_clone(
     }
 }
 
-pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
+pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
+    // is_vfork (syscall 58): additionally arm the child's vfork_done
+    // and park the parent until the child execs/exits (audit B3) —
+    // the least invasive shape vs. re-dispatching through sys_clone.
     crate::dprintln!("[fork] enter");
     let user_rip = crate::smp::with_cpu_state(|state| state.user_rip);
     let user_rflags = crate::smp::with_cpu_state(|state| state.user_rflags);
@@ -930,14 +947,15 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
     {
         let (tracer, opts) = (fork_tracer, fork_opts);
         if tracer != 0 {
-            let stop_it = opts & (1u32 << 1) != 0;
+            let ev: u8 = if is_vfork { 2 } else { 1 }; // PTRACE_EVENT_VFORK/FORK
+            let stop_it = opts & (if ev == 2 { 1u32 << 2 } else { 1u32 << 1 }) != 0;
             {
                 let mut cp = child_process_for_list.lock();
                 cp.tracer_pid = tracer;
                 cp.ptrace_flags = opts; // options follow the tracer (see clone path)
                 if stop_it {
                     cp.ptrace_eventmsg = new_pid;
-                    cp.ptrace_event = 1; // PTRACE_EVENT_FORK
+                    cp.ptrace_event = ev;
                 }
             }
             if stop_it {
@@ -955,7 +973,18 @@ pub(super) fn sys_fork(regs: SyscallRegs) -> u64 {
         }
     }
 
+    // vfork(2): arm before runnable, park after the push (audit B3).
+    let vfork_done = if is_vfork {
+        let done = Arc::new(core::sync::atomic::AtomicU32::new(0));
+        child_process_for_list.lock().vfork_done = Some(done.clone());
+        Some(done)
+    } else {
+        None
+    };
     SCHEDULER.lock().push_back(new_thread);
+    if let Some(done) = &vfork_done {
+        crate::tasks::park_vfork_done(done);
+    }
     crate::dprintln!("[fork] done pid={}", new_pid);
 
     new_pid
@@ -1550,6 +1579,13 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         crate::memory::space::destroy_address_space(old_cr3_to_destroy);
     }
     crate::print!("[execve] destroyed old cr3, jumping to user\n");
+
+    // CLONE_VFORK: the child has a new image — release the suspended
+    // parent now (audit C1): after cloexec teardown and old-CR3 free,
+    // BEFORE the TRACEEXEC stop, so a tracing parent cannot deadlock
+    // against its own stop. Exec *failure* never reaches here and
+    // correctly leaves the parent parked (child retries or _exits).
+    crate::tasks::release_vfork(&exec_proc);
 
     // PTRACE_O_TRACEEXEC: stop in the new image (before first user
     // instruction) with an EXEC event when traced.

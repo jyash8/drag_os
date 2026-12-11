@@ -986,7 +986,8 @@ pub extern "C" fn syscall_rust_handler(
         56 => sys_clone(56, arg1, arg2, arg3, arg4, arg5, arg6, regs),
         435 => sys_clone(435, arg1, arg2, arg3, arg4, arg5, arg6, regs),
         247 => sys_waitid(arg1 as u32, arg2 as u32, arg3, arg4 as u32),
-        57 | 58 => sys_fork(regs),
+        57 => sys_fork(regs, false),
+        58 => sys_fork(regs, true), // vfork(2): parent parks until child exec/exit
         59 => sys_execve(arg1, arg2, arg3),
         60 => sys_exit(arg1 as i32),
         231 => sys_exit_group(arg1 as i32),

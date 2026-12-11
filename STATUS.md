@@ -23,12 +23,13 @@
 
 ## Broken / Blockers
 - Firefox navigation: pid6 null-deref at first data (`OnDataAvailable`),
-  `PR_Poll` stalls; ~1/3 runs hang at helper exec (`CLONE_VFORK` not blocking).
+  `PR_Poll` stalls; helper exec hang fixed in-tree (`CLONE_VFORK` parent
+  park landed, QEMU re-verify pending coordinator).
 - vmstress EXECBURST: buddy double-alloc under exec+sibling-fault storms.
 - ALSA capture open hangs; mywima crash-loops under `--no-gl`; ~122 syscalls
   unimplemented; no overlayfs/eBPF/veth/iptables.
 
 ## Next Step
-1. Land `CLONE_VFORK` parent-park/wake (`VforkWait`, design in /tmp audit).
+1. QEMU-verify `CLONE_VFORK` parent-park (landed; build-verified only).
 2. Run NOFLUSH CR3 experiment and `mprotect`-ring diagnostic for `[cowfail]`.
 3. Re-verify `vmstress_probe` + Firefox stability → Niri pixel proof.

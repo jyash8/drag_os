@@ -769,6 +769,29 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         return current_stack_ptr;
                     }
                 }
+                crate::tasks::PendingBlock::VforkWait => {
+                    // Register-then-recheck (audit B): push first, then
+                    // probe the sticky done flag on this thread. A
+                    // release racing the push either drains us in
+                    // release_vfork (claim; WAKE_PENDING consumed at
+                    // the fallthrough) or latches the flag before this
+                    // probe (resume here; park_vfork_done's loop
+                    // re-tests). A missing vfork_wait counts as done:
+                    // the loop re-tests the captured Arc and re-parks
+                    // if it is not actually latched. A purged parent
+                    // (ST_DEAD) takes the generic outcome==1 fallthrough
+                    // below and aborts the sleep.
+                    crate::tasks::VFORK_WAIT_QUEUE.lock().push_back(current.clone());
+                    let done = parked_handle.as_ref().unwrap().lock().vfork_wait.as_ref().map(|a| a.load(core::sync::atomic::Ordering::Acquire) != 0).unwrap_or(true);
+                    if done {
+                        let cur = parked_handle.take().unwrap();
+                        crate::tasks::remove_thread_from_wait_queue(&cur, &target);
+                        cur.lock().pending_block = None;
+                        crate::sched_rq::clear_wake_pending(&cur);
+                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(cur));
+                        return current_stack_ptr;
+                    }
+                }
                 crate::tasks::PendingBlock::PipeWait => {
                     // Register-then-recheck (seq lost-wakeup closure
                     // without SCHEDULER serialization): push first,

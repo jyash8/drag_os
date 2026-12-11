@@ -543,6 +543,13 @@ pub struct Process {
     /// by CONT/DETACH. Boundary stops fire only in this mode (Linux
     /// semantics — a plain CONT must not stop at syscall boundaries).
     pub ptrace_syscall_mode: bool,
+    /// CLONE_VFORK completion (vfork audit A/C): sticky done-flag on
+    /// the CHILD process, armed by the cloning parent (`Some`, 0 =
+    /// pending) and taken+latched to 1 by `release_vfork` on the
+    /// child's successful exec or last-thread exit. On `Process`
+    /// (shared Arc, not a Thread clone) so it survives the in-place
+    /// exec morph and any thread of the child can release it.
+    pub vfork_done: Option<Arc<core::sync::atomic::AtomicU32>>,
 }
 
 impl Process {
@@ -623,6 +630,7 @@ impl Process {
             ptrace_event: 0,
             ptrace_syscall_stop: false,
             ptrace_syscall_mode: false,
+            vfork_done: None,
         }
     }
 
@@ -710,6 +718,7 @@ impl Process {
             ptrace_event: 0,
             ptrace_syscall_stop: false,
             ptrace_syscall_mode: false,
+            vfork_done: None,
         }
     }
 }
@@ -929,6 +938,12 @@ pub struct Thread {
     /// eliminating the SMP race where another CPU's timer interrupt could steal
     /// a blocking request that belongs to a different core.
     pub pending_block: Option<PendingBlock>,
+    /// CLONE_VFORK park: this thread's sticky done-flag while it is
+    /// the suspended vfork parent (`park_vfork_done`). The smp park
+    /// arm probes it register-then-recheck; cleared when the park
+    /// returns. CPU-local-current ownership like `pending_block`:
+    /// written via the CPUS slot, never through a clone (invariant 5).
+    pub vfork_wait: Option<Arc<core::sync::atomic::AtomicU32>>,
     /// Exec-purge boundary death: set by purge_threads_from_queues on
     /// a sibling that was RUNNING on another CPU at exec time.
     /// resume_with_signals turns it into PURGE_KILLED at the next
@@ -1039,6 +1054,7 @@ impl Clone for Thread {
             nice: self.nice,
             vruntime: self.vruntime,
             pending_block: self.pending_block,
+            vfork_wait: self.vfork_wait.clone(),
             purge_killed: self.purge_killed,
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
@@ -1110,6 +1126,7 @@ impl Thread {
             nice,
             vruntime: 0,
             pending_block: None,
+            vfork_wait: None,
             purge_killed: false,
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
@@ -1897,6 +1914,18 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         }
     }
 
+    // CLONE_VFORK: a last-thread exit releases the suspended vfork
+    // parent (audit C3) — covers _exit/exit_group/fatal signals.
+    // Gated on is_last_thread: an exec-purged sibling (was_purged,
+    // never last) must never wake the parent. Placed before pidns
+    // teardown below. Caveat (audit): a PTRACE_O_TRACEEXIT stop above
+    // precedes this release; if the tracer IS the vfork parent that
+    // ordering can stall — accepted, matches pre-existing TRACEEXIT
+    // behaviour for plain forks.
+    if is_last_thread {
+        crate::tasks::release_vfork(&old_proc);
+    }
+
     // Release the dying process's DRM resources. Done AFTER the process lock is
     // dropped: `cleanup_process_resources` takes GLOBAL_DRM -> GLOBAL_VIRTIO_GPU,
     // and AGENTS.md puts process.lock() innermost, so holding process.lock()
@@ -2346,6 +2375,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // SYNCOBJ_SIGNAL re-enqueue a thread whose process is already
             // gone, dispatching it against a zombie process.
             SYNCOBJ_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
+            VFORK_WAIT_QUEUE.lock().retain(|t| t.lock().process.try_lock().map(|p| p.pid != child_pid).unwrap_or(true));
 
             if ppid != 0 || exit_tracer_pid != 0 {
                 // Wake any thread from the parent that is blocked in
