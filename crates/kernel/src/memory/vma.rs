@@ -14,6 +14,8 @@ pub const MAP_ANONYMOUS: u64 = 0x20;
 /// is unused by Linux mmap flags.
 pub const MAP_DEVICE: u64 = 0x8000_0000;
 pub const MAP_GROWSDOWN: u64 = 0x100;
+/// 2 MiB huge-page span (one PMD entry / 512 4K pages, buddy order 9).
+pub const HUGE_PAGE_SIZE: u64 = 2 << 20;
 
 #[derive(Clone)]
 pub enum VmaKind {
@@ -76,6 +78,27 @@ pub struct Vma {
 impl Vma {
     pub fn contains(&self, addr: u64) -> bool {
         (self.start..self.end).contains(&addr)
+    }
+
+    /// True iff a 2 MiB huge page may be installed for a write fault at
+    /// `addr` in this VMA (first cut, `memory/space.rs`): `addr` is the
+    /// 2 MiB-aligned chunk base, the whole chunk lies inside this single
+    /// VMA, the mapping is private anonymous memory (never file/cache/
+    /// device/shared/shm/stack/heap), not grow-down, and prot allows
+    /// READ|WRITE. Any doubt returns false and the caller falls back to
+    /// the existing 4K demand path.
+    pub fn huge_chunk_eligible(&self, addr: u64) -> bool {
+        let chunk = addr & !(HUGE_PAGE_SIZE - 1);
+        addr == chunk
+            && chunk >= self.start
+            && chunk
+                .checked_add(HUGE_PAGE_SIZE)
+                .map_or(false, |end| end <= self.end)
+            && self.kind == VmaKind::Anonymous
+            && (self.flags & MAP_SHARED) == 0
+            && (self.flags & MAP_GROWSDOWN) == 0
+            && (self.prot & PROT_READ) != 0
+            && (self.prot & PROT_WRITE) != 0
     }
 }
 
@@ -427,6 +450,55 @@ mod tests {
         let removed = l.remove_range(0x1000, 0x2000);
         assert_eq!(removed.len(), 1);
         assert!(l.vmas.is_empty());
+    }
+
+    #[test_case]
+    fn huge_eligible_aligned_inside() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x20_0000, 0x60_0000)).unwrap();
+        let v = &l.vmas[0];
+        assert!(v.huge_chunk_eligible(0x20_0000), "chunk base, fully inside");
+        assert!(v.huge_chunk_eligible(0x40_0000), "second chunk");
+        assert!(!v.huge_chunk_eligible(0x21_0000), "unaligned fault addr");
+        assert!(!v.huge_chunk_eligible(0x60_0000), "chunk past end");
+    }
+
+    #[test_case]
+    fn huge_eligible_rejections() {
+        let base = || Vma {
+            start: 0x20_0000,
+            end: 0x60_0000,
+            prot: PROT_READ | PROT_WRITE,
+            flags: MAP_PRIVATE | MAP_ANONYMOUS,
+            kind: VmaKind::Anonymous,
+        };
+        // Chunk straddling the VMA end.
+        let mut v = base();
+        v.end = 0x20_0000 + HUGE_PAGE_SIZE - 0x1000;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "straddles end");
+        // Chunk starting before the VMA.
+        let mut v = base();
+        v.start = 0x20_1000;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "starts before VMA");
+        // Shared / growdown / non-RW prot / non-anon kinds.
+        let mut v = base();
+        v.flags |= MAP_SHARED;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "shared");
+        let mut v = base();
+        v.flags |= MAP_GROWSDOWN;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "growdown");
+        let mut v = base();
+        v.prot = PROT_READ;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "read-only prot");
+        let mut v = base();
+        v.prot = PROT_WRITE;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "write-only prot");
+        let mut v = base();
+        v.kind = VmaKind::Heap;
+        assert!(!v.huge_chunk_eligible(0x20_0000), "heap kind excluded");
+        let mut v = base();
+        v.kind = VmaKind::MappedFile { inode: 7, offset: 0 };
+        assert!(!v.huge_chunk_eligible(0x20_0000), "file-backed excluded");
     }
 
     #[test_case]

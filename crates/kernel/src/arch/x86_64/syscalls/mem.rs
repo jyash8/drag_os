@@ -270,6 +270,20 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
             .map(|v| (v.start, v.end))
             .collect()
     });
+    // Split any 2MiB huge PMDs overlapping the range first (mm-write
+    // held): the update_prot_4k loop below walks 4K leaves and
+    // silently skips huge PMDs, which would leave a protection
+    // downgrade over a huge chunk unapplied at the PMD.
+    {
+        let mut chunk = start & !(crate::memory::vma::HUGE_PAGE_SIZE - 1);
+        while chunk < end {
+            crate::memory::space::split_huge_at(cr3, chunk, HHDM_BASE.0);
+            match chunk.checked_add(crate::memory::vma::HUGE_PAGE_SIZE) {
+                Some(n) => chunk = n,
+                None => break,
+            }
+        }
+    }
     let mut mapper = mapper_for(cr3);
     for page in (start..end).step_by(PAGE_SIZE as usize) {
         let mut flags = if pt_flags.contains(PageTableFlags::WRITABLE)
@@ -509,6 +523,23 @@ pub(super) fn sys_mremap(
         Ok(x) => x,
         Err(_) => return ENOMEM,
     };
+
+    // Split any 2MiB huge PMDs in the old range first (mm-write held):
+    // probe_leaf_pte then reports real 4K leaves for the copy loop,
+    // and the unmap_4k loop below can actually clear the old range —
+    // unmap_4k silently skips huge PMDs, which would strand a stale
+    // mapping at old_addr after the move.
+    {
+        let old_end = old_addr + old_aligned_size;
+        let mut chunk = old_addr & !(crate::memory::vma::HUGE_PAGE_SIZE - 1);
+        while chunk < old_end {
+            crate::memory::space::split_huge_at(cr3, chunk, HHDM_BASE.0);
+            match chunk.checked_add(crate::memory::vma::HUGE_PAGE_SIZE) {
+                Some(n) => chunk = n,
+                None => break,
+            }
+        }
+    }
 
     // Move existing populated pages from old_addr to new_base
     for page_idx in 0..(old_aligned_size / PAGE_SIZE) {
