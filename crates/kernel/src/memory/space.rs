@@ -146,7 +146,13 @@ pub fn fork_address_space_with_vmas(
             continue;
         }
         let pdpt = unsafe { &mut *(pml4e.address() + phys_offset).as_mut_ptr::<PageTable>() };
-        let child_pdpt_d = allocator.alloc_pages(1, PAGE_SIZE)?;
+        let child_pdpt_d = match allocator.alloc_pages(1, PAGE_SIZE) {
+            Ok(f) => f,
+            Err(e) => {
+                destroy_address_space_inner(child_pml4, vmas, false);
+                return Err(e);
+            }
+        };
         let child_pdpt = unsafe { &mut *(child_pdpt_d + phys_offset).as_mut_ptr::<PageTable>() };
         child_pdpt.zero();
         child.entry_mut(pml4i).set_address(child_pdpt_d);
@@ -159,8 +165,27 @@ pub fn fork_address_space_with_vmas(
             if !pdpte.is_present() {
                 continue;
             }
+            if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+                // 1G leaf (large aligned device mapping via
+                // `Mapper::map_range`): copy the entry verbatim like
+                // a 4K device leaf below (no ref taken -- the device
+                // owns the frames). Walking `pdpte.address()` as a
+                // PD table would read device memory as PTEs.
+                *child_pdpt.entry_mut(pdpti) = pdpte;
+                crate::memory::frame::mark_device_owned_range(
+                    pdpte.address().as_u64() >> 12,
+                    (1u64 << 30) / PAGE_SIZE as u64,
+                );
+                continue;
+            }
             let pd = unsafe { &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>() };
-            let child_pd_p = allocator.alloc_pages(1, PAGE_SIZE)?;
+            let child_pd_p = match allocator.alloc_pages(1, PAGE_SIZE) {
+                Ok(f) => f,
+                Err(e) => {
+                    destroy_address_space_inner(child_pml4, vmas, false);
+                    return Err(e);
+                }
+            };
             let child_pd = unsafe { &mut *(child_pd_p + phys_offset).as_mut_ptr::<PageTable>() };
             child_pd.zero();
             child_pdpt.entry_mut(pdpti).set_address(child_pd_p);
@@ -184,12 +209,19 @@ pub fn fork_address_space_with_vmas(
                     // and the caller's post-copy TLB flush (inside
                     // mm WRITE) covers the COW markings on parent.
                     if !split_pmd_huge_entry(pd.entry_mut(pdi), phys_offset, &mut allocator) {
+                        destroy_address_space_inner(child_pml4, vmas, false);
                         return Err(AllocError::OutOfMemory);
                     }
                 }
                 let pde = *pd.entry(pdi);
                 let pt = unsafe { &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>() };
-                let child_pt_p = allocator.alloc_pages(1, PAGE_SIZE)?;
+                let child_pt_p = match allocator.alloc_pages(1, PAGE_SIZE) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        destroy_address_space_inner(child_pml4, vmas, false);
+                        return Err(e);
+                    }
+                };
                 let child_pt =
                     unsafe { &mut *(child_pt_p + phys_offset).as_mut_ptr::<PageTable>() };
                 child_pt.zero();
@@ -205,6 +237,20 @@ pub fn fork_address_space_with_vmas(
                         | ((pdi as u64) << 21)
                         | ((pti as u64) << 12);
                     if pte.flags().contains(PageTableFlags::MMIO) || is_device_vaddr(vmas, vaddr) {
+                        // Device-owned frame: its PTE holds no
+                        // PageMeta ref (the device layer owns it and
+                        // frees it at buffer release), so the child's
+                        // copy takes none either. Mark it so a later
+                        // exec teardown -- which walks with NO VMA
+                        // list and cannot recognise this leaf --
+                        // does not put the owner's sole ref and free
+                        // a live device frame (see frame.rs
+                        // META_DEVICE_OWNED). Present-only: a
+                        // !present placeholder's address field is
+                        // not a frame.
+                        if pte.is_present() {
+                            crate::memory::frame::mark_device_owned(pte.address().as_u64() >> 12);
+                        }
                         *child_pt.entry_mut(pti) = pte;
                         continue;
                     }
@@ -371,10 +417,22 @@ pub fn destroy_address_space_with_vmas(
     // the exec'ing thread owns the transition).
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.write());
-    // Revert the diagnostic no-op: the actual corruption root cause was
-    // missing VMA insertion in load_image (fixed below). Restore real
-    // destroy logic. [ponytail: this is the real function, previously
-    // replaced by a temporary diagnostic no-op.]
+    destroy_address_space_inner(pml4_phys, vmas, true);
+}
+
+/// Teardown walk with NO mm-lock acquisition (public wrapper above
+/// takes mm WRITE; `fork_address_space_with_vmas` calls this on its
+/// error paths while its caller already holds mm WRITE, and a second
+/// acquire would only nest). `writeback=false` (fork-error cleanup)
+/// drops refs without flushing dirty FILE_CACHE pages: those leaves
+/// are copies -- the parent still maps the frame and its own teardown
+/// owns the flush -- and it keeps file/node locks out from under the
+/// caller's process.lock.
+fn destroy_address_space_inner(
+    pml4_phys: PhysAddr,
+    vmas: Option<&crate::memory::vma::VmaList>,
+    writeback: bool,
+) {
     let phys_offset = HHDM_BASE.0;
     // Frames are collected and freed in one batch AFTER the walk: never
     // hold FRAME_ALLOCATOR across the loop (a fault taken mid-walk on
@@ -395,7 +453,31 @@ pub fn destroy_address_space_with_vmas(
                     continue;
                 }
                 if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    free_leaf(pdpte, &mut to_free);
+                    // 1G leaf. Mirror the 2MiB PMD arm below: a
+                    // SHARED (non-FILE_CACHE) or MMIO leaf is owned
+                    // elsewhere (SysV segment / device), and a
+                    // device-VMA leaf's frames belong to the device
+                    // (no PTE ref was ever taken) -- none of those
+                    // may be put here. The previous single
+                    // `free_leaf` put only the base frame's ref and
+                    // ignored the device check entirely, freeing
+                    // one interior page of a live mapping.
+                    let chunk_va = ((pml4i as u64) << 39) | ((pdpti as u64) << 30);
+                    let fl = pdpte.flags();
+                    if fl.contains(PageTableFlags::MMIO)
+                        || (fl.contains(PageTableFlags::SHARED)
+                            && !fl.contains(PageTableFlags::FILE_CACHE))
+                        || is_device_vaddr(vmas, chunk_va)
+                    {
+                        continue;
+                    }
+                    let base_pfn = (pdpte.address().as_u64() & !((1u64 << 30) - 1)) >> 12;
+                    for i in 0..(1u64 << 30) / PAGE_SIZE as u64 {
+                        let pfn = base_pfn + i;
+                        if cow_put_page(pfn) {
+                            to_free.push(PhysAddr(pfn << 12));
+                        }
+                    }
                     continue;
                 }
                 let pd = &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -405,6 +487,32 @@ pub fn destroy_address_space_with_vmas(
                         continue;
                     }
                     if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+                        // Classification first (the 4K walk below has
+                        // always had it; this arm used to put blindly):
+                        //  - SHARED && !FILE_CACHE (SysV shm >= 2MiB:
+                        //    `Mapper::map_range` huge-decomposes the
+                        //    attach): frames are segment-owned,
+                        //    freed by the segment at IPC_RMID +
+                        //    nattch==0. Putting here freed live
+                        //    segment frames under other attaches.
+                        //  - MMIO / device-VMA (>= 2MiB dumb buffer):
+                        //    device-owned, no PTE ref exists to drop
+                        //    (see META_DEVICE_OWNED; the VMA check
+                        //    covers the exit path where vmas is Some).
+                        // FILE_CACHE huge (try_huge_file_install)
+                        // keeps its per-page puts: each frame was
+                        // retained per page at install.
+                        let chunk_va = ((pml4i as u64) << 39)
+                            | ((pdpti as u64) << 30)
+                            | ((pdi as u64) << 21);
+                        let fl = pde.flags();
+                        if fl.contains(PageTableFlags::MMIO)
+                            || (fl.contains(PageTableFlags::SHARED)
+                                && !fl.contains(PageTableFlags::FILE_CACHE))
+                            || is_device_vaddr(vmas, chunk_va)
+                        {
+                            continue;
+                        }
                         // 2MiB huge PMD (order-9 block, one ref per
                         // page): put every page; last-ref pages are
                         // collected below and freed count=1 each, and
@@ -439,10 +547,13 @@ pub fn destroy_address_space_with_vmas(
                             // even if a DIRTY bit was set through some
                             // writable-window alias. Only genuinely shared
                             // dirty pages flush to the file.
-                            let dirty = pte.flags().contains(PageTableFlags::DIRTY)
+                            let dirty = writeback
+                                && pte.flags().contains(PageTableFlags::DIRTY)
                                 && !pte.flags().contains(PageTableFlags::COW);
                             let fpfn = pte.address().as_u64() >> 12;
-                            crate::memory::filemmap::writeback_file_page(fpfn, dirty);
+                            if writeback {
+                                crate::memory::filemmap::writeback_file_page(fpfn, dirty);
+                            }
                             if cow_put_page(fpfn) {
                                 to_free.push(PhysAddr(pte.address().as_u64()));
                             }
@@ -3767,7 +3878,7 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
             page += PAGE_SIZE;
             continue;
         }
-        if let Some((base, _)) = huge_pmd_cr3(read_cr3(), page) {
+        if let Some((base, huge_flags)) = huge_pmd_cr3(read_cr3(), page) {
             let chunk = page & !(HUGE_SIZE - 1);
             let chunk_end = chunk.checked_add(HUGE_SIZE).unwrap_or(u64::MAX);
             if chunk >= start && chunk_end <= end {
@@ -3775,14 +3886,23 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                 // PT-alloc OOM, and a full-range unmap needs no PT —
                 // clear the PMD and collect every page (freed by the
                 // caller after its remote flush, as for 4K leaves).
+                // Exception, mirroring `free_leaf` on the 4K path: a
+                // SHARED (non-FILE_CACHE) or MMIO PMD is owned by the
+                // SysV segment / a device, never by this PTE range --
+                // clear the PMD (detach) but do not put its frames.
                 if let Some(pmd) = pmd_entry_cr3(read_cr3(), VirtAddr(chunk)) {
                     pmd.clear();
                 }
+                let skip_puts = huge_flags.contains(PageTableFlags::MMIO)
+                    || (huge_flags.contains(PageTableFlags::SHARED)
+                        && !huge_flags.contains(PageTableFlags::FILE_CACHE));
                 let base_pfn = base.0 >> 12;
-                for i in 0..HUGE_PAGES {
-                    let pfn = base_pfn + i;
-                    if cow_put_page(pfn) {
-                        to_free.push(PhysAddr(pfn << 12));
+                if !skip_puts {
+                    for i in 0..HUGE_PAGES {
+                        let pfn = base_pfn + i;
+                        if cow_put_page(pfn) {
+                            to_free.push(PhysAddr(pfn << 12));
+                        }
                     }
                 }
                 let mut a = chunk;

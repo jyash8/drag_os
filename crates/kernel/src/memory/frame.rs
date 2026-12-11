@@ -101,7 +101,10 @@ pub struct PageMeta {
     /// is discriminated by which per-CPU list holds the frame
     /// (no second flag; see the PCP section).
     pub in_pcp: core::sync::atomic::AtomicU8,
-    pub _pad: u8,
+    /// Per-frame ownership flags (META_* bits). Currently only
+    /// META_DEVICE_OWNED: set by fork (`space.rs`) on frames whose
+    /// only PTEs are device mappings (see `put_page`).
+    pub flags: core::sync::atomic::AtomicU8,
 }
 
 /// Pins the placement arithmetic in the notes above and in `init`
@@ -113,6 +116,19 @@ const _: () = assert!(core::mem::size_of::<PageMeta>() == 8);
 pub const META_FREE: u8 = 0;
 pub const META_ALLOC: u8 = 1;
 pub const META_RESERVED: u8 = 2;
+
+/// `flags` bit: frame is owned by a device/DRM mapping, not by any
+/// PTE. Device PTEs (DRM dumb/hostmem blobs via `mmap_device`) are
+/// installed WITHOUT taking a PageMeta ref -- the device layer owns
+/// the frame (refcount 1 from its alloc) and frees it itself at
+/// buffer release (`handle_destroy_dumb`/`release_handle` dealloc),
+/// gated on its own `map_count`. A PTE-side put here would drop that
+/// sole owner ref to 0 and free a live device frame into the buddy
+/// while the device still scans it out (exec-destroy over-put; see
+/// `put_page`). Set by `fork_address_space_with_vmas` when it copies
+/// a device leaf verbatim; cleared in `mark_alloc_range` so a reused
+/// frame never inherits a stale mark.
+pub const META_DEVICE_OWNED: u8 = 1;
 
 /// Dynamically placed PageMeta array (see the placement notes on
 /// `PageMeta`): HHDM virtual base of the array and its entry count.
@@ -171,6 +187,24 @@ pub fn page_refcount(frame_pfn: u64) -> u32 {
     }
 }
 
+/// Mark a frame device-owned (see META_DEVICE_OWNED). Idempotent
+/// fetch-or; beyond-coverage frames have no meta and need no mark
+/// (`put_page` already ignores them).
+pub fn mark_device_owned(frame_pfn: u64) {
+    if let Some(m) = meta_of(frame_pfn as usize) {
+        m.flags
+            .fetch_or(META_DEVICE_OWNED, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Mark a contiguous run device-owned (1G PDPT-huge device leaf at
+/// fork). Per-frame meta lookups; beyond-coverage pages skip.
+pub fn mark_device_owned_range(base_pfn: u64, count: u64) {
+    for i in 0..count {
+        mark_device_owned(base_pfn + i);
+    }
+}
+
 /// Add references to a frame (one per new PTE mapping / cache hold).
 pub fn page_ref_add(frame_pfn: u64, delta: u32) {
     if let Some(m) = meta_of(frame_pfn as usize) {
@@ -193,6 +227,19 @@ pub fn put_page(frame_pfn: u64) -> bool {
     // PCP-resident pages carry refcount 0 with no live reference to
     // drop; a stray put_page here would wrap the count to u32::MAX.
     if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        return false;
+    }
+    // Device-owned frames carry NO PTE reference to drop: their sole
+    // refcount is the device owner's, released by the owner's own
+    // dealloc. An unconditional put here (exec teardown walks leaves
+    // with no VMA list to recognise device mappings) drove the count
+    // 1 -> 0 and freed live DRM blob frames under the device
+    // (buddy reuse corruption, Firefox gfxtest-exec PF signature).
+    // `page_ref_sub` deliberately does NOT take this guard: it is the
+    // paired drop for explicit `page_ref_add`s (zero-frame installs,
+    // DSO-cache releases), whose frames are never device-marked
+    // (marks clear at alloc, before any such add).
+    if m.flags.load(core::sync::atomic::Ordering::Relaxed) & META_DEVICE_OWNED != 0 {
         return false;
     }
     ref_dec(m)
@@ -985,6 +1032,9 @@ impl BootInfoFrameAllocator {
                     if in_pcp { 1 } else { 0 },
                     core::sync::atomic::Ordering::Relaxed,
                 );
+                // Fresh ownership: never inherit a stale
+                // DEVICE_OWNED mark from a previous device life.
+                m.flags.store(0, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }
