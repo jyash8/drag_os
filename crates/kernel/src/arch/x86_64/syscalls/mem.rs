@@ -7,6 +7,16 @@ const MAP_FIXED_NOREPLACE_MMAP: u64 = 0x100000;
 static LOW_MMAP_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x4000_0000);
 
 pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
+    // MAP_DEVICE is a DragOS-internal VMA flag (memory/vma.rs), never a
+    // userspace mmap flag: Linux has no such flag. Honouring it here
+    // routed the hint `addr` straight to mmap_device() as a physical
+    // address -- an arbitrary physical RW mapping primitive for any
+    // unprivileged caller. Strip it and proceed as a normal anonymous
+    // mmap (Linux ignores unknown high flag bits rather than failing
+    // the call). Legitimate device mappings (DRM dumb/hostmem, PRIME
+    // dma-buf) call mmap_device() directly from the dispatcher after
+    // validating the fd/offset range; they never come through here.
+    let flags = flags & !MAP_DEVICE;
     if len == 0 {
         return EINVAL;
     }
@@ -16,9 +26,6 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     if flags & MAP_HUGETLB_MMAP != 0 {
         // No hugepages configured: Linux answers ENOMEM.
         return ENOMEM;
-    }
-    if (flags & MAP_DEVICE) != 0 {
-        return mmap_device(addr, len, prot, flags);
     }
     if (flags & MAP_ANONYMOUS) == 0 {
         return EINVAL;
@@ -146,6 +153,10 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     vaddr
 }
 
+/// Internal-only device mapping: `phys` MUST be kernel-validated (a
+/// resolved/clamped DRM dumb/hostmem or PRIME dma-buf range from the
+/// dispatcher). Never call with a userspace-supplied address -- the
+/// userspace sys_mmap path strips MAP_DEVICE and never routes here.
 pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
     let start = align_down(phys, PAGE_SIZE);
     let aligned_len = align_up(len as u64, PAGE_SIZE);

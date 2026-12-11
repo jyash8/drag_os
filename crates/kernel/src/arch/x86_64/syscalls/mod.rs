@@ -798,9 +798,16 @@ pub extern "C" fn syscall_rust_handler(
             // MAP_ANONYMOUS should only create anonymous mappings when no real fd is provided.
             // POSIX: providing a valid fd means file-backed mapping regardless of MAP_ANONYMOUS.
             // glibc passes fd=-1 for anonymous reservations and fd=<real> for file-backed.
-            let is_anonymous_map = (arg4 & MAP_ANONYMOUS) != 0 && (fd == (AT_FDCWD as u32) || (fd as i32) == -1);
-            if is_anonymous_map || (arg4 & MAP_DEVICE) != 0 {
-                sys_mmap(arg1, arg2 as usize, arg3, arg4)
+            // MAP_DEVICE is kernel-internal only (see sys_mmap in
+            // mem.rs): strip it from the userspace flags before any
+            // routing decision so it can neither short-circuit the fd
+            // validation below (DRM/PRIME/file/io_uring) nor leak into
+            // a VMA's flags. The validated device paths below re-add
+            // it themselves when calling mmap_device() directly.
+            let user_flags = arg4 & !MAP_DEVICE;
+            let is_anonymous_map = (user_flags & MAP_ANONYMOUS) != 0 && (fd == (AT_FDCWD as u32) || (fd as i32) == -1);
+            if is_anonymous_map {
+                sys_mmap(arg1, arg2 as usize, arg3, user_flags)
             } else {
                 // Check if fd is a DrmDevice or FbDevice, mapping device memory directly
                 let is_dev_node = {
@@ -827,7 +834,7 @@ pub extern "C" fn syscall_rust_handler(
                         arg1,
                         arg2 as usize,
                         arg3,
-                        arg4,
+                        user_flags,
                         off,
                     );
                 }
@@ -861,7 +868,7 @@ pub extern "C" fn syscall_rust_handler(
                             }
                         }
                     };
-                    let res = mmap_device(phys, len, arg3, arg4 | MAP_DEVICE);
+                    let res = mmap_device(phys, len, arg3, user_flags | MAP_DEVICE);
                     // Track live dumb-buffer mmaps so `handle_destroy_dumb` does not
                     // return backing frames to the allocator while userspace PTEs
                     // still point at them (use-after-free on reuse). `mmap_device`
@@ -916,7 +923,7 @@ pub extern "C" fn syscall_rust_handler(
                         }
                         let avail = (size - off) as usize;
                         let len = if arg2 == 0 { avail } else { (arg2 as usize).min(avail) };
-                        let res = mmap_device(phys + off, len, arg3, arg4 | MAP_DEVICE);
+                        let res = mmap_device(phys + off, len, arg3, user_flags | MAP_DEVICE);
                         if res != ENOMEM {
                             let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
                             if let Some(dev) = drm.as_mut() {
@@ -928,7 +935,7 @@ pub extern "C" fn syscall_rust_handler(
                         if cfg!(feature = "dsp_verbose") { crate::dprintln!("[mmap dma-buf] fd={} phys={:#x} len={:#x} -> ret={:#x}", fd, phys, len, res); }
                         res
                     } else {
-                        crate::memory::filemmap::mmap_file(arg1, arg2 as usize, arg3, arg4, fd, off)
+                        crate::memory::filemmap::mmap_file(arg1, arg2 as usize, arg3, user_flags, fd, off)
                     }
                 }
             }
