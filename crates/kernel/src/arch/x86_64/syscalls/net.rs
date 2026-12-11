@@ -51,6 +51,12 @@ pub struct SockBuf {
     pub tail: usize,
     pub count: usize,
     pub msgs: VecDeque<RingMsg>,
+    /// EPOLLET producer generations for this ring direction (plain
+    /// u64s under this lock): in_gen bumps when the writer enqueues
+    /// into this ring (the reader's edge), out_gen when the reader
+    /// drains it (the writer's space-freed edge).
+    pub in_gen: u64,
+    pub out_gen: u64,
 }
 
 pub struct UnixStream {
@@ -74,6 +80,8 @@ impl UnixStream {
                     tail: 0,
                     count: 0,
                     msgs: VecDeque::new(),
+                    in_gen: 0,
+                    out_gen: 0,
                 }),
                 SpinLock::new(SockBuf {
                     buf: Box::new([0u8; RING_BUF_SIZE]),
@@ -81,6 +89,8 @@ impl UnixStream {
                     tail: 0,
                     count: 0,
                     msgs: VecDeque::new(),
+                    in_gen: 0,
+                    out_gen: 0,
                 }),
             ],
             buffered: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -139,6 +149,11 @@ pub struct SockInner {
     /// Peer address of a connected socket, same encoding as local_addr. None
     /// when the peer is unnamed or unknown.
     pub peer_addr: Option<Vec<u8>>,
+    /// EPOLLET producer generation for listener/netlink arrivals
+    /// (accept enqueue into `pending`, netlink reply queueing),
+    /// bumped under this lock at those sites. Connected-stream
+    /// edges live on the shared UnixStream rings instead.
+    pub edge_gen: u64,
 }
 
 impl Drop for SockInner {
@@ -277,6 +292,17 @@ pub struct InetInner {
     /// former set and the latter clear counts as reset-like EPOLLERR.
     pub ever_active: bool,
     pub saw_graceful_fin: bool,
+    /// EPOLLET producer generations + last probed readiness mask
+    /// (plain fields under this lock). `inet_readiness` bumps
+    /// in_gen/out_gen when the corresponding readiness bits
+    /// transition 0 -> set against `ready_cache`; `inet_read`
+    /// (drain-to-empty), `inet_write` (send buffer filled) and
+    /// accept clear the cached bits so a drain-and-refill between
+    /// epoll scans still produces a bump instead of being lost
+    /// behind an unchanged mask. See `fd_edge_gens` in epoll.rs.
+    pub ready_cache: u32,
+    pub in_gen: u64,
+    pub out_gen: u64,
     pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
@@ -418,6 +444,7 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
             (g.shut_rd, g.rd_drain)
         };
         // Hold SOCKETS lock only briefly per iteration.
+        let mut drained_empty = false;
         let result = {
             let mut guard = crate::net::SOCKETS.lock();
             let set = match guard.as_mut() {
@@ -437,7 +464,12 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
                         buf.len()
                     };
                     match sock.recv_slice(&mut buf[..lim]) {
-                        Ok(n) => Some(Ok(n)),
+                        Ok(n) => {
+                            if n > 0 && !sock.can_recv() {
+                                drained_empty = true;
+                            }
+                            Some(Ok(n))
+                        }
                         Err(smoltcp::socket::tcp::RecvError::Finished) => Some(Ok(0)),
                         Err(e) => {
                             let state = sock.state();
@@ -465,6 +497,14 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
             }
         };
         if let Some(r) = result {
+            if drained_empty {
+                // Drained to empty: clear the cached in-bits so the
+                // next arrival re-bumps in_gen in inet_readiness
+                // (the drain-and-refill edge-generation reset).
+                if let Some(mut g) = inet.try_lock() {
+                    g.ready_cache &= !(EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR);
+                }
+            }
             if shut_rd {
                 if let Ok(n) = r {
                     if n > 0 {
@@ -504,6 +544,7 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
             return Err(super::EPIPE);
         }
         crate::net::poll();
+        let mut filled = false;
         let result = {
             let mut guard = crate::net::SOCKETS.lock();
             let set = match guard.as_mut() {
@@ -519,6 +560,9 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
                         if n == 0 {
                             None
                         } else {
+                            if !sock.can_send() {
+                                filled = true;
+                            }
                             Some(Ok(n))
                         }
                     }
@@ -539,6 +583,14 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
         };
         if let Some(r) = result {
             if r.is_ok() {
+                if filled {
+                    // Send buffer now full: clear the cached EPOLLOUT
+                    // bit so the peer draining it re-bumps out_gen in
+                    // inet_readiness (edge-generation reset).
+                    if let Some(mut g) = inet.try_lock() {
+                        g.ready_cache &= !EPOLLOUT;
+                    }
+                }
                 crate::tasks::wake_pipe_waiters();
             }
             return r;
@@ -693,6 +745,18 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
                 break;
             }
         }
+        // EPOLLET edge generation (listener): bump in_gen on the
+        // not-ready -> ready transition against the cache baseline.
+        // accept clears the cached EPOLLIN bit (and
+        // note_accept_drained clears the reporter's last_reported),
+        // so the next SYN re-bumps even if it arrives before the
+        // acceptor's next wait.
+        if let Some(mut g) = inet.try_lock() {
+            if rev & EPOLLIN != 0 && g.ready_cache & EPOLLIN == 0 {
+                g.in_gen += 1;
+            }
+            g.ready_cache = rev;
+        }
         return rev;
     }
     let handle = pool[0];
@@ -751,6 +815,22 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
         || state == smoltcp::socket::tcp::State::Closed
         || state == smoltcp::socket::tcp::State::TimeWait;
     if writable && !shut_wr { rev |= EPOLLOUT; }
+    // EPOLLET edge generation: bump on 0 -> set transitions against
+    // the cached mask. inet_read/inet_write clear the cached bits
+    // when the consumer drains/fills, so a drain-and-refill between
+    // epoll scans re-bumps here instead of hiding behind an
+    // unchanged mask (the remote producer itself is smoltcp poll,
+    // outside this file).
+    if let Some(mut g) = inet.try_lock() {
+        const IN_BITS: u32 = EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR;
+        if rev & IN_BITS != 0 && g.ready_cache & IN_BITS == 0 {
+            g.in_gen += 1;
+        }
+        if rev & EPOLLOUT != 0 && g.ready_cache & EPOLLOUT == 0 {
+            g.out_gen += 1;
+        }
+        g.ready_cache = rev;
+    }
     rev
 }
 
@@ -795,6 +875,7 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             own_cred: None,
             local_addr: None,
             peer_addr: None,
+            edge_gen: 0,
         };
         match super::epoll::alloc_fd_for_vnode(
             VNode::UnixSocket(Arc::new(SpinLock::new(inner))),
@@ -892,6 +973,9 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             rd_drain: 0,
             ever_active: false,
             saw_graceful_fin: false,
+            ready_cache: 0,
+            in_gen: 0,
+            out_gen: 0,
             netns,
         };
         match super::epoll::alloc_fd_for_vnode(
@@ -1394,6 +1478,7 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
             }
             _ => return ECONNREFUSED,
         }
+        l.edge_gen += 1;
     }
     if let Some(pid) = dbus_log_pid {
         crate::dprintln!("[dbus-connect] pid={} fd={}", pid, fd);
@@ -1516,6 +1601,7 @@ fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     // socket twice. Lock order is SOCKETS -> InetInner.
                     {
                         let mut inner = inet.lock();
+                        inner.ready_cache &= !EPOLLIN;
                         if inner.handle == handle {
                             inner.handle = new_handle;
                         } else if let Some(slot) =
@@ -1573,6 +1659,9 @@ fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     rd_drain: 0,
                     ever_active: false,
                     saw_graceful_fin: false,
+                    ready_cache: 0,
+                    in_gen: 0,
+                    out_gen: 0,
                     netns: match crate::tasks::current_thread() {
                         Some(t) => Arc::clone(&crate::tasks::thread_process(&t).lock().namespaces.netns),
                         None => return super::ESRCH,
@@ -1636,6 +1725,7 @@ fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                         own_cred: listener_own_cred,
                         local_addr: Some(listener_addr),
                         peer_addr: client_addr,
+                        edge_gen: 0,
                     };
                     // Write the peer address if the caller requested it.
                     if addr != 0 && addr_len_ptr != 0 {
@@ -1978,7 +2068,9 @@ fn netlink_route_send(sock: &Arc<SpinLock<SockInner>>, data: &[u8]) {
             }
         }
         for r in replies {
-            sock.lock().netlink_rx.push_back(r);
+            let mut s = sock.lock();
+            s.netlink_rx.push_back(r);
+            s.edge_gen += 1;
         }
         let mut done = alloc::vec![0u8; 20];
         done[0..4].copy_from_slice(&(20u32).to_ne_bytes());
@@ -1986,7 +2078,11 @@ fn netlink_route_send(sock: &Arc<SpinLock<SockInner>>, data: &[u8]) {
         done[8..12].copy_from_slice(&msg_seq.to_ne_bytes());
         done[12..16].copy_from_slice(&reply_pid.to_ne_bytes());
         // done[16..20] = 0: nlmsgerr.error = 0, "no error".
-        sock.lock().netlink_rx.push_back(done);
+        {
+            let mut s = sock.lock();
+            s.netlink_rx.push_back(done);
+            s.edge_gen += 1;
+        }
         crate::tasks::wake_pipe_waiters();
     } else if msg_flags & 0x4 != 0 {
         // NLM_F_ACK: reply with NLMSG_ERROR carrying error 0 and the
@@ -2000,7 +2096,11 @@ fn netlink_route_send(sock: &Arc<SpinLock<SockInner>>, data: &[u8]) {
         // ack[16..20] = 0: nlmsgerr.error = 0 at offset 16.
         let copy = msg_len.min(16).min(data.len());
         ack[20..20 + copy].copy_from_slice(&data[..copy]);
-        sock.lock().netlink_rx.push_back(ack);
+        {
+            let mut s = sock.lock();
+            s.netlink_rx.push_back(ack);
+            s.edge_gen += 1;
+        }
         crate::tasks::wake_pipe_waiters();
     }
 }
@@ -2334,6 +2434,7 @@ fn sock_read_inner(
                         }
                         stream.buffered[my_end]
                             .fetch_sub(n, core::sync::atomic::Ordering::Release);
+                        q.out_gen += 1;
                     }
                     let do_log = crate::tasks::current_thread()
                         .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 3;
@@ -2438,6 +2539,7 @@ fn unix_stream_send_chunk(
                     len: 0,
                     fds: core::mem::take(v),
                 });
+                q.in_gen += 1;
                 stream.buffered[peer]
                     .store(q.count, core::sync::atomic::Ordering::Release);
                 drop(q);
@@ -2468,6 +2570,7 @@ fn unix_stream_send_chunk(
         None => Vec::new(),
     };
     q.msgs.push_back(RingMsg { len: n, fds: chunk_fds });
+    q.in_gen += 1;
     stream.buffered[peer]
         .store(q.count, core::sync::atomic::Ordering::Release);
     drop(q);
@@ -3461,6 +3564,7 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
             own_cred: Some(current_cred),
             local_addr: None,
             peer_addr: None,
+            edge_gen: 0,
         }))
     };
     let r = super::epoll::alloc_fd_for_vnode(VNode::UnixSocket(mk(0)), 0);
