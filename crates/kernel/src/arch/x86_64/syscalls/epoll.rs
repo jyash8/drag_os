@@ -823,6 +823,14 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
     let mut last_scan_gen = u64::MAX;
     let mut has_timerfd = false;
     loop {
+        // Ferrite softirq-on-probe (inet poll discipline): harvest
+        // network/input activity BEFORE the generation check, so
+        // readiness discovered by this very probe is never skipped
+        // by the gen gate (a missed FD_ACTIVITY_GEN bump on any
+        // wake path would otherwise park the waiter forever despite
+        // readable data — Firefox PR_Poll stall class). try_lock
+        // inside net::poll makes this safe if tick is mid-poll.
+        crate::net::poll();
         let activity_gen = crate::tasks::FD_ACTIVITY_GEN.load(core::sync::atomic::Ordering::Relaxed);
         let mut count = 0;
         // Ferrite generation discipline: if no fd activity happened

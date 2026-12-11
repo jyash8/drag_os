@@ -604,7 +604,14 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
 
     let new_frame = {
         let mut alloc = FRAME_ALLOCATOR.lock();
-        alloc.alloc_pages(1, PAGE_SIZE).expect("COW alloc failed")
+        // Ferrite shape: allocation failure fails the fault (guest
+        // SIGSEGV) instead of panicking the kernel — guest memory
+        // pressure must never wedge the host. pt_guard was dropped
+        // above; mm-read drops on return.
+        match alloc.alloc_pages(1, PAGE_SIZE) {
+            Ok(f) => f,
+            Err(_) => return CowOutcome::Failed,
+        }
     };
     let src = (expected_addr + phys_offset).as_ptr::<u8>();
     let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
@@ -657,10 +664,12 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
         // already made through the flipped PTE. Free and report the
         // resident entry's state (writable-private = retry succeeds).
         FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
-        // Our PTE ref to the old frame was overwritten by the winner's
-        // install: drop it (leak otherwise; winner's clear-flush
-        // already removed every TLB translation to the old frame).
-        cow_put_page(expected_addr.0 >> 12);
+        // NO put_page of the old frame here: threads share ONE PTE
+        // per VA per mm, so the single PTE reference to the old
+        // frame was already dropped by the winner's install (or is
+        // still live via the flip-in-place the sibling made).
+        // Putting again underflows the refcount (premature free /
+        // wrapped count) — the loser frees only its speculative copy.
         return if entry.is_present()
             && entry.flags().contains(PageTableFlags::WRITABLE)
             && !entry.flags().contains(PageTableFlags::COW)

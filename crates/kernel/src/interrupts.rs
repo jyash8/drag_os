@@ -619,6 +619,14 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             for (i, v) in vmas_dump.iter().enumerate() {
                 crate::dprintln!("  vma{} {:#x}-{:#x} prot={} kind={:?}", i, v.start, v.end, v.prot, v.kind);
             }
+            // Exec-purged sibling faulting in the dying AS dies
+            // thread-only (its group leader continues as the new
+            // image); a group SIGSEGV here would kill the exec.
+            if crate::tasks::current_thread()
+                .map_or(false, |t| t.lock().purge_killed)
+            {
+                crate::tasks::exit_current_thread(128 + 9);
+            }
             crate::tasks::exit_signal(11);
         }
         crate::println!(
@@ -788,6 +796,13 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             stack_frame.instruction_pointer,
             error_code
         );
+        // Exec-purged sibling in the dying AS: thread-only death
+        // (see the NULL-DEREF site above).
+        if crate::tasks::current_thread()
+            .map_or(false, |t| t.lock().purge_killed)
+        {
+            crate::tasks::exit_current_thread(128 + 9);
+        }
         crate::tasks::exit_signal(11);
     }
 
@@ -1158,6 +1173,12 @@ extern "x86-interrupt" fn gpf_handler(
             pid, stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
             stack_frame.stack_pointer, stack_frame.stack_segment, error_code, code_bytes
         );
+        // Exec-purged sibling: thread-only death (see PF handler).
+        if crate::tasks::current_thread()
+            .map_or(false, |t| t.lock().purge_killed)
+        {
+            crate::tasks::exit_current_thread(128 + 9);
+        }
         crate::tasks::exit_signal(11);
     }
     // ponytail: never current_thread() here — CPUS[cpu] may already be held
