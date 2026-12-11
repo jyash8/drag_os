@@ -2404,6 +2404,99 @@ pub(super) fn sys_renameat(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64) -
     renameat_full(&old_full, &new_full, false)
 }
 
+/// Cross-directory (or ext4 same-directory) file move built from parent
+/// primitives, for filesystems whose node `rename()` is ENOSYS (ext4)
+/// or leaf-only (tmpfs stays in its old parent).
+///
+/// `link` at the destination name then `unlink` at the source name is an
+/// ordinary kernel rename decomposed; not atomic (a failure between the
+/// two steps rolls back best-effort). Files only: a directory must not
+/// take this path -- ext4 `unlink` frees a directory inode outright and
+/// tmpfs `link` refuses directories, so either would corrupt or lose
+/// the tree. Returns `None` when the primitive pair does not apply
+/// (caller keeps its previous ENOSYS); `Some(EXDEV)` when the parents
+/// are provably different filesystems (st_dev is 0 on both tmpfs and
+/// ext4 nodes, so classification is by concrete node type, and ext4
+/// parents must share one Ext4Fs).
+fn rename_via_link_unlink(
+    old_parent: &crate::fs::vfs::VNode,
+    new_parent: &crate::fs::vfs::VNode,
+    old_node: &alloc::sync::Arc<dyn crate::fs::vfs::FileNode>,
+    old_base: &str,
+    new_base: &str,
+    dest: Option<(bool, &alloc::sync::Arc<dyn crate::fs::vfs::FileNode>)>,
+) -> Option<u64> {
+    const EXDEV: u64 = (-18i64) as u64;
+    let (old_pnode, new_pnode) = match (old_parent, new_parent) {
+        (
+            crate::fs::vfs::VNode::FsNode { node: a, .. },
+            crate::fs::vfs::VNode::FsNode { node: b, .. },
+        ) => (a.clone(), b.clone()),
+        _ => return None,
+    };
+    if old_node.is_dir() {
+        return None;
+    }
+    let old_ext4 = old_pnode.as_any().downcast_ref::<crate::fs::ext4::Ext4Node>();
+    let new_ext4 = new_pnode.as_any().downcast_ref::<crate::fs::ext4::Ext4Node>();
+    let old_tmp = old_pnode.as_any().downcast_ref::<crate::fs::tmpfs::TmpFsNode>().is_some();
+    let new_tmp = new_pnode.as_any().downcast_ref::<crate::fs::tmpfs::TmpFsNode>().is_some();
+    // 0 = same fs, 1 = provably different fs, 2 = unclassifiable.
+    let cls = match (old_ext4, new_ext4) {
+        (Some(a), Some(b)) => {
+            if alloc::sync::Arc::ptr_eq(&a.fs, &b.fs) { 0 } else { 1 }
+        }
+        (None, None) if old_tmp && new_tmp => 0,
+        (Some(_), None) if new_tmp => 1,
+        (None, Some(_)) if old_tmp => 1,
+        _ => 2,
+    };
+    match cls {
+        1 => return Some(EXDEV),
+        2 => return None,
+        _ => {}
+    }
+    // An existing destination file is replaced (Linux rename semantics);
+    // a destination directory is not (EISDIR). Directory sources never
+    // reach here (returned None above).
+    if let Some((dest_is_dir, dest_node)) = dest {
+        // Destination aliasing the source (hardlink, or a symlink the
+        // lookup followed onto the source inode): renaming a name onto
+        // itself. Unlinking the destination first would free the shared
+        // inode under the source, so leave both names in place.
+        let same_inode = alloc::sync::Arc::ptr_eq(old_node, dest_node)
+            || match (
+                old_node.as_any().downcast_ref::<crate::fs::ext4::Ext4Node>(),
+                dest_node.as_any().downcast_ref::<crate::fs::ext4::Ext4Node>(),
+            ) {
+                (Some(a), Some(b)) => {
+                    a.ino == b.ino && alloc::sync::Arc::ptr_eq(&a.fs, &b.fs)
+                }
+                _ => false,
+            };
+        if same_inode {
+            return Some(0);
+        }
+        if dest_is_dir {
+            return Some(EISDIR);
+        }
+        if let Err(e) = new_pnode.unlink(new_base) {
+            // tmpfs unlink reports Err(0) for a vanished/non-empty entry.
+            return Some(if e == 0 { ENOENT } else { e });
+        }
+    }
+    if let Err(e) = new_pnode.link(new_base, old_node.clone()) {
+        return Some(e);
+    }
+    match old_pnode.unlink(old_base) {
+        Ok(()) => Some(0),
+        Err(e) => {
+            let _ = new_pnode.unlink(new_base);
+            Some(if e == 0 { ENOENT } else { e })
+        }
+    }
+}
+
 /// Shared core of renameat/renameat2 operating on already-resolved paths.
 /// `noreplace` (RENAME_NOREPLACE) fails EEXIST when the destination
 /// exists, checked against the same lookup the rename itself uses rather
@@ -2481,6 +2574,13 @@ fn renameat_full(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
             return EPERM;
         }
     }
+    // Renaming a path onto itself is a successful no-op on Linux (the
+    // existence checks above already passed); without this the generic
+    // link/unlink fallback would unlink the source as its own
+    // destination.
+    if old_full == new_full {
+        return 0;
+    }
     match &old_vn {
         crate::fs::vfs::VNode::FsNode { node, .. } => {
             if node.vfat_fs_ptr() != 0 {
@@ -2501,22 +2601,54 @@ fn renameat_full(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
                     Err(e) => e,
                 }
             } else {
-                match node.rename(&new_full) {
-                    Ok(_) => 0,
-                    Err(e) if e == ENOSYS => {
-                        let old_base = old_full.rsplit('/').next().unwrap_or(&old_full);
-                        let new_base = new_full.rsplit('/').next().unwrap_or(&new_full);
-                        match &old_parent {
-                            crate::fs::vfs::VNode::FsNode { node: pnode, .. } => {
-                                match pnode.rename_child(old_base, new_base) {
-                                    Ok(_) => 0,
-                                    Err(e2) => e2,
+                let old_base = old_full.rsplit('/').next().unwrap_or(old_full);
+                let new_base = new_full.rsplit('/').next().unwrap_or(new_full);
+                let old_parent_str = {
+                    let clean = old_full.trim_start_matches('/');
+                    match clean.rfind('/') {
+                        Some(idx) => &clean[..idx],
+                        None => "",
+                    }
+                };
+                let new_parent_str = {
+                    let clean = new_full.trim_start_matches('/');
+                    match clean.rfind('/') {
+                        Some(idx) => &clean[..idx],
+                        None => "",
+                    }
+                };
+                let same_parent = old_parent_str == new_parent_str;
+                // Same-directory: the leaf primitives are exact here
+                // (tmpfs rename/rename_child). Cross-directory must NOT
+                // call node.rename(): tmpfs rename() moves only the
+                // basename within the OLD parent and returns success,
+                // silently leaving the file in the wrong directory.
+                if same_parent {
+                    match node.rename(&new_full) {
+                        Ok(_) => return 0,
+                        Err(e) if e != ENOSYS => return e,
+                        Err(_) => {
+                            if let crate::fs::vfs::VNode::FsNode { node: pnode, .. } = &old_parent {
+                                if pnode.rename_child(old_base, new_base).is_ok() {
+                                    return 0;
                                 }
                             }
-                            _ => ENOSYS,
                         }
                     }
-                    Err(e) => e,
+                }
+                // ext4 (rename is unconditional ENOSYS) and cross-parent
+                // tmpfs land here: move the entry via the parents'
+                // link/unlink pair. Files only (see helper); anything
+                // else keeps the honest ENOSYS.
+                let dest = match &new_vn {
+                    Some(crate::fs::vfs::VNode::FsNode { node: dn, .. }) => Some((dn.is_dir(), dn)),
+                    _ => None,
+                };
+                match rename_via_link_unlink(
+                    &old_parent, &new_parent, node, old_base, new_base, dest,
+                ) {
+                    Some(r) => r,
+                    None => ENOSYS,
                 }
             }
         },
@@ -4320,107 +4452,13 @@ pub(super) fn sys_fchown(fd: usize, uid: u32, gid: u32) -> u64 {
 }
 
 pub(super) fn sys_rename(oldpath_ptr: u64, newpath_ptr: u64) -> u64 {
-    let oldpath = match read_user_cstring(oldpath_ptr) {
-        Some(p) => p,
-        None => return EFAULT,
-    };
-    let newpath = match read_user_cstring(newpath_ptr) {
-        Some(p) => p,
-        None => return EFAULT,
-    };
-    let creds = match crate::fs::perm::current_creds() {
-        Some(c) => c,
-        None => return EPERM,
-    };
-    // Resolve both paths; lookup_checked enforces the per-component x rule and
-    // reports EACCES (not ENOENT) for an unsearchable directory.
-    let old_vn = match crate::fs::lookup_checked(&oldpath) {
-        Ok(v) => v,
-        Err(crate::fs::LookupError::Denied) => return EACCES,
-        Err(_) => return ENOENT,
-    };
-    let new_vn = match crate::fs::lookup_checked(&newpath) {
-        Ok(v) => Some(v),
-        Err(crate::fs::LookupError::Denied) => return EACCES,
-        Err(_) => None,
-    };
-    // The parent directory of a path: the directory whose w bit gates adding
-    // or removing the leaf name.
-    let parent_of = |path: &str| -> Option<crate::fs::vfs::VNode> {
-        let clean = path.trim_start_matches('/');
-        match clean.rfind('/') {
-            Some(idx) => {
-                let parent = if idx == 0 { "/" } else { &clean[..idx] };
-                crate::fs::lookup_checked(parent).ok()
-            }
-            None => crate::fs::lookup_checked("/").ok(),
-        }
-    };
-    let old_parent = match parent_of(&oldpath) {
-        Some(p) => p,
-        None => return ENOENT,
-    };
-    let new_parent = match parent_of(&newpath) {
-        Some(p) => p,
-        None => return ENOENT,
-    };
-    // Removing the source entry needs w on the source parent and clears the
-    // sticky-bit rule there.
-    let old_owner = match &old_vn {
-        VNode::FsNode { node, .. } => crate::fs::perm::perms_of(node.as_ref()).uid,
-        _ => return EPERM,
-    };
-    let old_perms = match &old_parent {
-        VNode::FsNode { node, .. } => crate::fs::perm::perms_of(node.as_ref()),
-        _ => return EPERM,
-    };
-    if !crate::fs::perm::check(&old_perms, &creds, crate::fs::perm::Access::Remove).is_allow() {
-        return EACCES;
-    }
-    if !crate::fs::perm::check_sticky(&old_perms, old_owner, &creds).is_allow() {
-        return EPERM;
-    }
-    // Adding the destination entry needs w on the destination parent and,
-    // if it already exists, clears its sticky-bit rule.
-    if let Some(ref nv) = new_vn {
-        let new_owner = match nv {
-            VNode::FsNode { node, .. } => crate::fs::perm::perms_of(node.as_ref()).uid,
-            _ => return EPERM,
-        };
-        let new_perms = match &new_parent {
-            VNode::FsNode { node, .. } => crate::fs::perm::perms_of(node.as_ref()),
-            _ => return EPERM,
-        };
-        if !crate::fs::perm::check(&new_perms, &creds, crate::fs::perm::Access::Create).is_allow() {
-            return EACCES;
-        }
-        if !crate::fs::perm::check_sticky(&new_perms, new_owner, &creds).is_allow() {
-            return EPERM;
-        }
-    }
-    match &old_vn {
-        VNode::FsNode { node, .. } => {
-            if node.vfat_fs_ptr() != 0 {
-                let target_parent = match &new_parent {
-                    VNode::FsNode { node, .. } => node.vfat_dir_cluster(),
-                    _ => None,
-                };
-                let target_fs = match &new_parent {
-                    VNode::FsNode { node, .. } => node.vfat_fs_ptr(),
-                    _ => 0,
-                };
-                let tfs = target_fs;
-                const EXDEV: u64 = (-18i64) as u64; if tfs != 0 && tfs != node.vfat_fs_ptr() { return EXDEV; }
-                match node.rename_with_target_parent(&newpath,target_parent) {
-                    Ok(_) => 0,
-                    Err(e) => e,
-                }
-            } else {
-                match node.rename(&newpath) { Ok(_) => 0, Err(e)=>e }
-            }
-        },
-        _ => EPERM,
-    }
+    // rename(2) is renameat2(AT_FDCWD, ..., AT_FDCWD, ..., 0): share the
+    // renameat core so nr 82 gets the same-parent rename_child fallback
+    // and the link/unlink file move ext4 needs. Ext4Node::rename is
+    // unconditionally ENOSYS, which the old duplicated body here
+    // propagated verbatim -- every ext4 rename returned -ENOSYS (the
+    // Firefox nr=82 trace). Same delegation pattern as sys_mkdir.
+    sys_renameat(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr)
 }
 
 pub(super) fn sys_link(oldpath_ptr: u64, newpath_ptr: u64) -> u64 {
