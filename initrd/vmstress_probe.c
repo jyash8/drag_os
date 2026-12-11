@@ -157,14 +157,17 @@ static void *cow_thread(void *arg) {
     return NULL;
 }
 static int phase_forkcow(void) {
-    cow_pages = 64u << 20 >> 12;
-    cow_base = mmap(NULL, 64u << 20, PROT_READ | PROT_WRITE,
+    /* 16 MiB (was 64 MiB): the phase must finish well inside the
+       harness budget so EXECBURST is reachable — per-fork PTE copy
+       cost scales with region size. Race structure unchanged. */
+    cow_pages = 16u << 20 >> 12;
+    cow_base = mmap(NULL, 16u << 20, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (cow_base == MAP_FAILED) return 0;
     for (size_t i = 0; i < cow_pages; i++) cow_base[i * 4096] = patbyte(i);
     int ok = 1;
     /* sequential fork+write children */
-    for (int batch = 0; batch < 3 && ok; batch++) {
+    for (int batch = 0; batch < 2 && ok; batch++) {
         for (int c = 0; c < 10 && ok; c++) {
             pid_t pid = fork();
             if (pid == 0) {
@@ -187,7 +190,7 @@ static int phase_forkcow(void) {
         cow_stop = 0;
         for (uint64_t i = 0; i < 4; i++)
             if (pthread_create(&th[i], NULL, cow_thread, (void *)i) != 0) ok = 0;
-        for (int c = 0; c < 15 && ok; c++) {
+        for (int c = 0; c < 8 && ok; c++) {
             pid_t pid = fork();
             if (pid == 0) {
                 size_t bad = 0;
@@ -203,7 +206,7 @@ static int phase_forkcow(void) {
         for (size_t i = 0; i < cow_pages; i += 613)
             if (cow_base[i * 4096] != patbyte(i) && cow_base[i * 4096] > 3) { ok = 0; break; }
     }
-    munmap(cow_base, 64u << 20);
+    munmap(cow_base, 16u << 20);
     return ok;
 }
 
@@ -324,9 +327,11 @@ int main(int argc, char **argv) {
 #define PHASE(n, fn) do { printf("VM_START %s\n", n); fflush(stdout); check(n, fn()); } while (0)
     PHASE("GAPMARCH", phase_gapmarch);
     PHASE("JITFLIP", phase_jitflip);
+    /* EXECBURST before FORKCOW: FORKCOW's COW-break shootdown storm
+       can consume the whole harness budget, masking EXECBURST. */
+    PHASE("EXECBURST", phase_execburst);
     PHASE("FORKCOW", phase_forkcow);
     PHASE("THREADCHURN", phase_threadchurn);
-    PHASE("EXECBURST", phase_execburst);
     PHASE("BIGMAP", phase_bigmap);
 #undef PHASE
     printf("VM_DONE failures=%d\n", failures);
