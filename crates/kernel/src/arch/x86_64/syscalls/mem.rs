@@ -215,10 +215,20 @@ fn range_covered(p: &crate::tasks::Process, start: u64, end: u64) -> bool {
 pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     let start = align_down(addr, PAGE_SIZE);
     let end = align_up(addr + len as u64, PAGE_SIZE);
+    // `[cowfail] vma-ro` diagnostic ring key: this address space's
+    // `Mm*`. Captured once (one brief `process.lock()` via
+    // `with_current_process`, before any other lock is held) so EVERY
+    // exit below -- including the early EINVALs and the success exit
+    // after the TLB flush -- records exactly one entry. See
+    // `mprotect_ring_record` in `memory/space.rs` for storage/locking.
+    let mm_key = with_current_process(|p| alloc::sync::Arc::as_ptr(&p.mm) as u64);
+    let tid = crate::tasks::fault_tid();
     if start >= end {
+        crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, EINVAL);
         return EINVAL;
     }
     if prot & !0x7u64 != 0 {
+        crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, EINVAL);
         return EINVAL;
     }
     // mm-write BEFORE the VMA-list mutation (mprotect_range below):
@@ -231,11 +241,15 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
 
     let covered = with_current_process(|p| range_covered(p, start, end));
     if !covered {
+        // mm-write still held: the recorded failure is consistent with
+        // the VMA table a concurrent fault would snapshot.
+        crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, ENOMEM);
         return ENOMEM;
     }
 
     let cr3 = with_current_process(|p| p.mm.vmas.lock().mprotect_range(start, end, prot).then_some(p.cr3));
     let Some(cr3) = cr3 else {
+        crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, ENOMEM);
         return ENOMEM;
     };
 
@@ -286,6 +300,10 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     if let Some(p) = crate::memory::space::current_proc_arc() {
         crate::smp::flush_tlb_all_mm(&p);
     }
+    // Success exit, recorded after the PTE updates + remote TLB flush
+    // and still under mm-write, so a later `cow_write_fault` (mm-read)
+    // observes ring state consistent with the VMA table and PTEs.
+    crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, 0);
     0
 }
 

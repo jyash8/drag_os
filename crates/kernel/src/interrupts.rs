@@ -476,7 +476,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             if sentinel {
                 if is_write {
                     let _pf_cow = crate::prof::span(crate::prof::P::FaultCow);
-                    let outcome = crate::memory::space::cow_write_fault(cr2, HHDM_BASE.0);
+                    let outcome = crate::memory::space::cow_write_fault(cr2, HHDM_BASE.0, stack_frame.instruction_pointer);
                     drop(_pf_cow);
                     if !matches!(outcome, crate::memory::space::CowOutcome::Failed) {
                         match &fault_proc {
@@ -552,7 +552,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
     // Write fault (error bit 1) to a present page? Try COW first.
     if !file_failed && (error_code & (1 << 1)) != 0 {
         let _pf_cow = crate::prof::span(crate::prof::P::FaultCow);
-        let cow_outcome = cow_write_fault(cr2, HHDM_BASE.0);
+        let cow_outcome = cow_write_fault(cr2, HHDM_BASE.0, stack_frame.instruction_pointer);
         drop(_pf_cow);
         let cow_ok = !matches!(cow_outcome, crate::memory::space::CowOutcome::Failed);
         if cow_ok {
