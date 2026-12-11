@@ -274,15 +274,14 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     // held): the update_prot_4k loop below walks 4K leaves and
     // silently skips huge PMDs, which would leave a protection
     // downgrade over a huge chunk unapplied at the PMD.
-    {
-        let mut chunk = start & !(crate::memory::vma::HUGE_PAGE_SIZE - 1);
-        while chunk < end {
-            crate::memory::space::split_huge_at(cr3, chunk, HHDM_BASE.0);
-            match chunk.checked_add(crate::memory::vma::HUGE_PAGE_SIZE) {
-                Some(n) => chunk = n,
-                None => break,
-            }
-        }
+    // Split failure (PT-frame OOM) leaves a huge PMD the update loop
+    // would silently skip, leaving a downgrade unapplied: fail with
+    // ENOMEM instead (VMA prot already updated by mprotect_range;
+    // partial-prot-on-ENOMEM matches the pre-existing covered-check
+    // failure shape above).
+    if !crate::memory::space::split_huge_range(cr3, start, end, HHDM_BASE.0) {
+        crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, ENOMEM);
+        return ENOMEM;
     }
     let mut mapper = mapper_for(cr3);
     for page in (start..end).step_by(PAGE_SIZE as usize) {
@@ -529,16 +528,18 @@ pub(super) fn sys_mremap(
     // and the unmap_4k loop below can actually clear the old range —
     // unmap_4k silently skips huge PMDs, which would strand a stale
     // mapping at old_addr after the move.
-    {
-        let old_end = old_addr + old_aligned_size;
-        let mut chunk = old_addr & !(crate::memory::vma::HUGE_PAGE_SIZE - 1);
-        while chunk < old_end {
-            crate::memory::space::split_huge_at(cr3, chunk, HHDM_BASE.0);
-            match chunk.checked_add(crate::memory::vma::HUGE_PAGE_SIZE) {
-                Some(n) => chunk = n,
-                None => break,
-            }
-        }
+    // Split failure (PT-frame OOM) would strand a stale huge PMD at
+    // old_addr (unmap_4k below cannot clear it) now also mapped at
+    // new_base: fail with ENOMEM instead. The new_base VMA inserted
+    // above leaks as an unmapped hole on this OOM-only path (no
+    // tables were installed there yet; find_range skips it).
+    if !crate::memory::space::split_huge_range(
+        cr3,
+        old_addr,
+        old_addr + old_aligned_size,
+        HHDM_BASE.0,
+    ) {
+        return ENOMEM;
     }
 
     // Move existing populated pages from old_addr to new_base
