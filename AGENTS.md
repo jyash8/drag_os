@@ -288,6 +288,17 @@ SCHEDULER  →  CPUS[k]  →  wait-queues (KEYBOARD/CHILD/PIPE/FUTEX)  →  proc
   callers take mm-write first, then FRAME_ALLOCATOR).
   Established: `tasks/mm_lock.rs`; Epiphany-boot wedge root-cause fix
   2026-12-05 (fork-vs-fault torn PTEs / COW desync).
+- **`PAGE_TABLE_INSTALL_LOCK` (`PT_INSTALL`; `memory/space.rs`)** sits
+  inside the mm lock: order is `mm_lock` → `PAGE_TABLE_INSTALL_LOCK` →
+  `FRAME_ALLOCATOR`. It is no longer taken on the hot demand/file
+  install paths (lock-free CAS there); remaining users are the COW
+  sentinel protocol (`cow_write_fault`) and leaf-absent table creation
+  (the `map_4k` fallback, huge split/promotion — see §16.14). Never
+  take it while holding `FRAME_ALLOCATOR` or `process.lock()` (that
+  inverts PT → FRAME). Detail lives in §16.14 only; do not duplicate it
+  here.
+  Established: `memory/space.rs:PAGE_TABLE_INSTALL_LOCK` (lock-order
+  comment).
 - **Packed `sched_state` word (`Thread.sched_state: AtomicU32`, Ferrite shape):**
   `(State, on_cpu)` in one CAS word (New=0 Runnable=1 Running=2 Sleeping=3
   Dead=5 × OFF=0 ON=1 WAKE_PENDING=2) is the SINGLE truth for enqueue
@@ -1151,8 +1162,24 @@ PAGE_REFS alloc bitmap, and `CachedPage.refs`.
 - Refcount adds for cache lookups happen UNDER the DSO_CACHE lock
   (add-after-unlock opens an eviction window: evictor sees ==1,
   frees, caller installs a reused frame).
-- `put_page` ignores non-ALLOC frames (non-RAM PTE bits); beyond
-  meta coverage (8GiB) refcount ops are no-ops (unguarded, as before).
+- `put_page` ignores non-ALLOC frames (non-RAM PTE bits). Meta coverage
+  is **not** a static 8 GiB array any more: `init` sizes `NPAGES` to
+  actual RAM (highest PFN over all memory regions), capped at what the
+  largest usable sub-range — after the caller's exclusions (initrd,
+  kernel image, BootInfo/memory-map, live CR3 tables) are subtracted —
+  fits for `NPAGES * size_of::<PageMeta>()` bytes. Frames at/above
+  `NPAGES` have no entry and stay unguarded — the same beyond-coverage
+  semantics the old static 8 GiB array had (`meta_of`/`meta_of_mut`
+  return `None`; `page_refcount` reads 0; refcount ops are no-ops).
+  `META`/`NPAGES` are published exactly once, during single-core
+  `init` before any decomposition or AP bring-up (every covered page
+  is marked RESERVED first, so the zeroed FREE/order-0 state can never
+  alias a coalesce probe), and are read lock-free afterwards;
+  pre-init lookups return `None` (null base / `NPAGES` 0).
+  Established: `memory/frame.rs:PageMeta` placement notes,
+  `meta_of`/`meta_of_mut`/`page_refcount`; `BootInfoFrameAllocator::init`
+  (dynamic-placement block: `max_pfn` sizing, largest-region cap,
+  single `META`/`NPAGES` publication, RESERVED marking).
 - `dealloc_pages` requires refcount<=1 per page (1 = sole owner ref
   returned; 0 = already put-to-zero by teardown collect).
 
@@ -1228,6 +1255,106 @@ occupied high reservations (e.g., a 1 GiB JIT reserve) and fails every
 subsequent `mmap` with `ENOMEM` despite free space below it; dropping
 the VMA lock between `find_range` and `insert` races concurrent `mmap`s
 into overlapping `insert` failures.
+
+### 16.14 THP: 2 MiB huge anon PMDs are per-page-accounted and split-on-partial-op; promotion must not widen past the huge-blind mapper audit
+
+`try_huge_anon_install` (in `memory/space.rs`) can satisfy an aligned
+anon write fault with one present HUGE PMD covering a whole 2 MiB
+chunk, backed by one order-9 (512-page) buddy block. It is
+fallback-heavy: every doubt returns `Decline` and the unchanged 4K
+demand path runs.
+
+**Rules:**
+- **Per-page refs on huge blocks.** `alloc_pages` marks every page of
+  the order-9 block `refcount=1` at allocation (§16.10 accounting: one
+  ref per 4K frame the PMD covers). Split needs **no refcount
+  transfer** — each new PTE simply inherits its own page's existing
+  reference. Teardown of a huge PMD puts all 512 pages individually
+  (`cow_put_page`); the buddy coalesces them back to order 9.
+- **Promotion gates (all must hold; any doubt declines to 4K).**
+  Write fault exactly at a 2 MiB-aligned VA on the anon demand path
+  (`fill.is_none()` in `demand_paging_fault_with_source`); the whole
+  chunk lies inside ONE VMA passing `Vma::huge_chunk_eligible`
+  (private `Anonymous`, non-growdown, not shared, `PROT_READ|PROT_WRITE`
+  — never file/cache/device/shm/stack/heap kinds). Empty PMD slot: CAS
+  install (present HUGE = loser frees its block; never overwrite a COW
+  sentinel). PT present: promote **only** if all 512 leaves are still
+  pure demand placeholders — sentinelize under
+  `PAGE_TABLE_INSTALL_LOCK`, then CAS the PMD; any present/foreign
+  leaf aborts and rolls the sentinels back exactly (a read-first-touch
+  of a chunk therefore disables promotion for it). Read faults never
+  install huge. Do not add promotion sites that bypass
+  `demand_paging_fault_with_source` eligibility.
+- **Split hooks.** Any operation that needs 4K leaves over (part of) a
+  chunk must split first: `unmap_user_range` pre-splits overlapping
+  chunks (full-chunk split failure clears the PMD and collects all
+  512 pages; partial cover keeps the PMD and logs — never silently
+  drop the unmap); fork splits the parent PMD in place before the
+  per-page COW copy (the child never sees a huge entry);
+  `cow_write_fault` splits at entry before its 4K walk;
+  `destroy_address_space_with_vmas` puts all 512 pages;
+  `sys_mprotect` and `sys_mremap` (MAYMOVE) run `split_huge_at` over
+  the range before their 4K loops. `split_huge_at` returns whether a
+  PMD was actually split: a caller that cannot tolerate a surviving
+  PMD must check it and fail the operation rather than proceed
+  huge-blind (an unapplied `mprotect` downgrade, or a stale PMD at
+  the old VA after `mremap`). Fault-side 4K fallbacks must re-check
+  `huge_pmd_cr3` under the PT lock before `map_4k`
+  (`demand_paging_fault_with_source` fallback,
+  `demand_paging_fault_ext` zero-page path,
+  `demand_paging_fault_use_frame` fallback): `Mapper::ensure_pt` is
+  huge-blind and walks a huge PMD as a page table.
+- **Promotion widening requires the huge-blind mapper audit.** Keep
+  promotion behind the single entry point `try_huge_anon_install`
+  (if a master gate is added, it lives there, checked first).
+  Before widening promotion past the gates above, or flipping any
+  such gate on,
+  close this audit: every `Mapper::map_range`/`map_4k`/`map_demand_4k`
+  caller that can target a user CR3 already containing huge PMDs must
+  split-or-skip or be proven fresh-range-only — including
+  `map_demand_range` itself; `sys_mprotect`/`sys_mremap` must
+  split-or-fail on a surviving PMD (above); and promotion must decline
+  whenever eligibility resolved via the faulting `mm` can disagree
+  with the tables actually walked (the exec load window: HW CR3
+  already the new pml4 while the `Thread.mm` mirror still names the
+  old `Mm`). Callers to classify first: io_uring registered buffers
+  (`arch/x86_64/syscalls/io_uring.rs`), the ELF loader
+  (`elf/loader.rs`), SysV IPC shm attach (`ipc/sysv.rs`). Re-grep
+  tree-wide before widening and classify the rest too (`sys_mmap`
+  device map and `sys_mremap` new range in `syscalls/mem.rs`, growdown
+  stack `map_range` in `space.rs`, `sys_get_fb_info` in
+  `syscalls/fsio.rs`, kernel-side `mmio`/`vmalloc`/`vdso` maps,
+  `map_demand_range` in `space.rs`).
+- **Orphaned-PT leak accepted.** Promotion over an existing PT
+  sentinelizes its 512 leaves and CASes the PMD; the orphaned PT page
+  (4 KiB per chunk) is leaked, never freed: lock-free demand-CAS
+  spinners may still hold leaf pointers into it and there is no
+  grace-period reclamation, so freeing it would be a UAF.
+- **Lock discipline.** Fault install holds mm READ; unmap/fork paths
+  hold mm WRITE. `PAGE_TABLE_INSTALL_LOCK` is taken inside that
+  (§1 cross-ref; PT → FRAME order) — `split_huge_at` takes it itself,
+  so do not hold it when calling. On split, same translation before
+  and after, so the split itself needs no shootdown; callers that then
+  clear/modify PTEs flush per their existing contracts.
+
+**Established:** `memory/space.rs` huge-section header,
+`try_huge_anon_install`/`split_huge_at`/`split_pmd_huge_entry`/
+`huge_pmd_cr3`; `memory/vma.rs:Vma::huge_chunk_eligible` /
+`HUGE_PAGE_SIZE`; split hooks in `unmap_user_range`, fork
+(`fork_address_space_with_vmas`), `cow_write_fault`,
+`destroy_address_space_with_vmas`, and `sys_mprotect`/`sys_mremap` in
+`arch/x86_64/syscalls/mem.rs`. Install + split hooks: `da7b949`,
+`918255f` (huge-PMD races at the 4K fallback).
+
+**If you break this:** a `map_4k`/`map_range` walk over a huge PMD
+writes PTEs into frame 0 of the user block — once that frame is freed
+and reused as a kernel stack/`Thread`, the write lands in a live
+dispatch frame (the FF exec-PF signature: kernel PF on a static under
+a garbage frame after a `rip=0` GP). Promoting inside the exec window
+sentinelizes loader tables on stale-`Mm` eligibility; skipping a
+split leaves a stale RW PMD after an `mprotect` downgrade or a stale
+mapping at the old VA after `mremap`; freeing the orphaned PT UAFs
+lock-free CAS spinners.
 
 ---
 
