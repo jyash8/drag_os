@@ -786,6 +786,63 @@ fn dump_cowfail_vma_ro(
     }
 }
 
+/// Post-clear TLB flush for the COW sentinel protocol (see
+/// `cow_write_fault`): remote shootdown only when another CPU is
+/// currently running this mm; the local `invlpg` always happens
+/// (inside `flush_tlb_page_mm` on the remote path, explicitly here
+/// on the skip paths).
+///
+/// Batching decision (Ferrite/Linux): a COW break is a single-page
+/// operation, so a per-CPU mmu_gather/GatherFree batch would contain
+/// exactly one address and still have to flush BEFORE the install
+/// (the sentinel protocol below) -- zero amortization for the extra
+/// gather state. Ferrite agrees: `GatherFree` batches only multi-page
+/// zap/mprotect/dontneed, while its single-page COW break calls
+/// `shootdown_others(page, page + 4096)` per break (vm.rs); Linux's
+/// `wp_page_copy` likewise `ptep_clear_flush`es per page (mmu_gather
+/// is for zap/unmap, which `flush_then_free` already batches here via
+/// one `flush_tlb_all_mm`). The simpler win is the mask skip:
+/// `smp::shootdown_others` already skips the IPI when its active-cpu
+/// mask has no remote bits, but still pays two `process.lock()`s, a
+/// `tlb_gen` bump and a pcid-slot refresh; reading the mask once
+/// here (one `process.lock()` -- the same lock `shootdown_others`
+/// takes at this point, with the PT install lock dropped and mm-read
+/// held) lets the no-remote-CPU case skip all of that. When remote
+/// bits are set, behaviour is exactly today's `flush_tlb_page_mm`
+/// (one extra brief lock, dominated by the IPI round-trip).
+///
+/// Safety of skipping the gen bump when the mask is empty: this runs
+/// AFTER the PTE was cleared to the sentinel. A remote CPU that sets
+/// its `active_cpus` bit after the mask read loads CR3 after the
+/// clear, so it can only fault on the sentinel (pre-install) or walk
+/// the new PTE (post-install) -- it cannot cache the old frame's
+/// translation. A remote CPU that previously ran this mm gets a
+/// flushing CR3 load on switch back (`clear_active_mm` zeroes its
+/// `active_mm_cr3`, a switch via another proc changes it, pcid 0
+/// always flushes), and one whose `active_proc` never changed still
+/// has its bit set, so the mask read sees it and we take the full
+/// shootdown path. The old frame is still freed only after this
+/// returns and after the install (see `cow_write_fault`), preserving
+/// clear-flush-install-free order.
+fn cow_tlb_flush_after_clear(cr2: u64) {
+    let Some(proc) = crate::tasks::fault_process() else {
+        invlpg(cr2);
+        return;
+    };
+    let my_bit = 1u64 << crate::smp::current_cpu_id() as usize;
+    // Scoped block: the `process.lock()` guard must not live across
+    // the conditional shootdown below (AGENTS.md 16.12 shape).
+    let remote_mask = {
+        let p = proc.lock();
+        p.active_cpus.load(Ordering::SeqCst) & !my_bit
+    };
+    if remote_mask != 0 {
+        crate::smp::flush_tlb_page_mm(&proc, cr2);
+    } else {
+        invlpg(cr2);
+    }
+}
+
 pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // Serialize against fork's table copy / teardown / mprotect:
     // entry read + COW dec + PTE stores must be atomic w.r.t. them.
@@ -974,7 +1031,11 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // frame; the install loser frees its speculative copy in the
     // recheck below. mm-read stays held across the flush so no
     // unmap/remap interleaves; the install lock is dropped across
-    // it (shootdown ack IPIs need no PT lock).
+    // it (shootdown ack IPIs need no PT lock). The flush itself is
+    // `cow_tlb_flush_after_clear`: local invlpg always, remote
+    // shootdown only if another CPU is running this mm -- a
+    // single-page COW break gets no mmu_gather amortization (see
+    // the helper's doc for the batching decision).
     {
         let pt = PAGE_TABLE_INSTALL_LOCK.lock();
         if let Some(e) = leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
@@ -984,9 +1045,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
         }
         drop(pt);
     }
-    if let Some(proc) = crate::tasks::fault_process() {
-        crate::smp::flush_tlb_page_mm(&proc, cr2);
-    }
+    cow_tlb_flush_after_clear(cr2);
 
     pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
     let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
@@ -1969,6 +2028,7 @@ pub fn demand_paging_fault_use_frame(
             && obs & file_cache != 0
             && obs & addr_mask != want_addr
         {
+            #[cfg(feature = "dsp_verbose")]
             crate::dprintln!(
                 "[filefault] install conflict pid={} cr2={:#x} want={:#x} got={:#x}",
                 crate::tasks::get_current_pid(),
@@ -1977,6 +2037,7 @@ pub fn demand_paging_fault_use_frame(
                 obs & addr_mask
             );
         } else {
+            #[cfg(feature = "dsp_verbose")]
             crate::dprintln!("[filefault] install retry budget exhausted cr2={:#x}", cr2);
         }
         return 0;
@@ -2007,6 +2068,7 @@ pub fn demand_paging_fault_use_frame(
             return 2;
         }
     }
+    #[cfg(feature = "dsp_verbose")]
     crate::dprintln!("[filefault] install alloc failed cr2={:#x}", cr2);
     0
 }
