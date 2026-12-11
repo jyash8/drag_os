@@ -13,7 +13,7 @@ use shared::memory::flags::PageTableFlags;
 use shared::memory::mapper::Mapper;
 use shared::memory::page::{PageTable, PageTableEntry};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::sync::spinlock::{SpinLock, SpinLockGuard};
 use crate::arch::x86_64::cpu::{read_cr3, write_cr3};
 
 use crate::memory::FRAME_ALLOCATOR;
@@ -179,7 +179,7 @@ pub fn fork_address_space_with_vmas(
                     // normal per-page COW marking on both sides and
                     // the child never sees a PMD huge entry. Caller
                     // holds mm WRITE (proc.rs fork/clone sites),
-                    // excluding fault-side installers, so no PT lock
+                    // excluding fault-side installers, so no ptl
                     // is taken here; parent semantics are unchanged
                     // and the caller's post-copy TLB flush (inside
                     // mm WRITE) covers the COW markings on parent.
@@ -543,24 +543,201 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
     crate::tasks::fault_mm_lock()
 }
 
-/// Serializes leaf-PTE check+install between concurrent mm-read fault
-/// handlers whose install cannot be a single-word CAS: the COW break
-/// in `cow_write_fault` (clear-flush-install sentinel protocol), the
-/// anon demand path, and the leaf-missing fallback in
-/// `demand_paging_fault_use_frame`. The FILE demand install itself is
-/// lock-free (bounded CAS loop on the leaf word; see
-/// `demand_paging_fault_use_frame`) and upholds the same invariant by
-/// classifying on every retry and never overwriting the COW sentinel.
-/// Both run under mm READ, so mm_lock does
-/// not exclude them from each other: without this lock, a demand
-/// install that observed a DEMAND leaf can blindly `set_address` over a
-/// private COW frame a sibling thread just installed (and vice versa),
-/// silently losing the COW copy's writes / installing stale content.
-/// Lock order: mm_lock -> PAGE_TABLE_INSTALL_LOCK -> FRAME_ALLOCATOR.
-/// `mark_cow` deliberately does NOT take it (its race
-/// degrades to a benign extra COW copy; its loader caller holds
-/// FRAME_ALLOCATOR, which would invert PT -> FRAME).
+/// Retained ONLY for the `smp.rs` shootdown-timeout diagnostic, which
+/// probes `is_locked()` on it (that file is outside this conversion's
+/// glob; removing the symbol breaks its compile). No installer in this
+/// file takes it anymore: install serialization is the per-table ptl
+/// array below. Delete this once the smp diagnostic probes a ptl slot.
 pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
+
+// ---- Per-PTE-page locks (ptl), replacing the former global PT lock ----
+//
+// Linux keeps a spinlock per page-table page (in `struct page`); we use
+// a hashed array instead of growing `PageMeta`: 256 irqsave
+// `SpinLock<()>` slots keyed by the phys frame of the table page that
+// CONTAINS the entry being written, `slot = (table_phys >> 12) & 255`.
+// Hash collisions between distinct tables only cost contention;
+// correctness is self-evident because every writer that plain-stores
+// an entry takes the slot for that entry's containing page (and
+// CAS-only demand installers uphold the same sentinel invariant
+// lock-free by classifying on every retry, never overwriting a COW
+// sentinel). Cross-page concurrency is safe for the same reason it
+// was under the global lock: two installers touching different pages
+// never share a leaf word, and the sentinel protocol's exclusion is
+// only ever needed between writers of the SAME leaf/table.
+//
+// Walk-then-lock soundness (`ptl_lock_leaf_entry`): the unlock-led
+// walk only computes the lock KEY (leaf PT phys). Tables are stable
+// under mm READ (teardown/remap take mm WRITE) except for the two
+// mm-read writers that can replace/orphan a PT: huge promotion
+// (orphans the PT under ptl(PD)+ptl(PT)) and huge split (publishes a
+// fresh, fully-filled PT under ptl(PD)). The leaf path therefore
+// locks the key slot, RE-WALKS, and uses the entry only if the
+// re-walked PT phys still equals the locked key; on mismatch it drops
+// and retries (bounded). A writer holding the PT slot thus either
+// excludes the promotion (which needs the same slot) or observes the
+// post-promotion huge PMD / post-split PT on the re-walk -- it can
+// never act on a stale entry into an orphaned PT.
+//
+// Table CREATION (`ptl_lock_ancestors`, leaf-absent `map_4k`
+// fallbacks): a missing intermediate entry is created by plain store
+// into its PARENT entry, so the lock key must cover the creation
+// point and every existing ancestor. The chain is every existing
+// table on the path (root cr3 always, then PDPT/PD/PT as present);
+// the deepest existing table is exactly the parent of the first
+// missing entry (cr3 itself when PDPT is missing). Holding the root
+// slot serializes all creators for one mm (their `map_4k` re-walks
+// `ensure_table` under the locks and classifies the resident leaf),
+// and holding the PT slot when the PT already exists excludes COW
+// plain stores to its leaves. A PT created inside `map_4k` is
+// published empty-then-filled, as before; a COW break cannot be
+// dispatched into that window (dispatch routes only !present+COW
+// sentinels and present write faults to `cow_write_fault`), and the
+// fallbacks re-check for a sentinel under the ptls before `map_4k`.
+//
+// Multi-table sections (huge promotion PD+PT, leaf-absent ancestor
+// chains) lock in ascending SLOT order with same-slot dedup, giving a
+// total order over the array: two sections can never deadlock via
+// hash collisions across levels (level order alone would not, since
+// colliding slots collapse distinct levels onto one mutex).
+// Lock order: mm_lock -> ptl(s) -> FRAME_ALLOCATOR, preserved at
+// every site; no site holds FRAME_ALLOCATOR while taking a ptl
+// (frame allocs are outside, or FRAME is taken inside a ptl section
+// exactly as it was inside the global lock). `mark_cow` deliberately
+// takes no ptl (its race degrades to a benign extra COW copy; its
+// loader caller holds FRAME_ALLOCATOR, which would invert ptl ->
+// FRAME).
+const PTL_SLOTS: usize = 256;
+static PT_INSTALL_LOCKS: [SpinLock<()>; PTL_SLOTS] = [const { SpinLock::new(()) }; PTL_SLOTS];
+
+fn ptl_slot_index(table_phys: u64) -> usize {
+    ((table_phys >> 12) as usize) & (PTL_SLOTS - 1)
+}
+
+fn ptl_lock_table(table_phys: u64) -> SpinLockGuard<'static, ()> {
+    PT_INSTALL_LOCKS[ptl_slot_index(table_phys)].lock()
+}
+
+/// Held ptl guards for a multi-table section (slot-ordered, deduped).
+struct PtlChain {
+    _guards: [Option<SpinLockGuard<'static, ()>>; 4],
+}
+
+fn ptl_lock_tables(tables: &[u64]) -> PtlChain {
+    let mut slots = [usize::MAX; 4];
+    let mut n = 0usize;
+    for &t in tables {
+        if n >= slots.len() {
+            break;
+        }
+        let sl = ptl_slot_index(t);
+        if !slots[..n].contains(&sl) {
+            slots[n] = sl;
+            n += 1;
+        }
+    }
+    // Insertion sort ascending: the global acquisition order.
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && slots[j - 1] > slots[j] {
+            slots.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut guards: [Option<SpinLockGuard<'static, ()>>; 4] = [None, None, None, None];
+    for i in 0..n {
+        guards[i] = Some(PT_INSTALL_LOCKS[slots[i]].lock());
+    }
+    PtlChain { _guards: guards }
+}
+
+/// `[cr3, pdpt, pd, pt]` phys frames along `vaddr`'s walk in the
+/// address space rooted at `cr3`: an entry is `Some` iff the entry
+/// ABOVE it is present and non-huge (so `out[3]` is the leaf PT page,
+/// `out[2]` the PD page containing the PMD entry). Read-only walk;
+/// callers use it to compute ptl keys before locking.
+fn pt_chain_phys(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> [Option<PhysAddr>; 4] {
+    let mut out: [Option<PhysAddr>; 4] = [Some(cr3), None, None, None];
+    let idx = VirtAddr(vaddr).indices();
+    let pml4: &PageTable = unsafe { &*(cr3 + phys_offset).as_ptr::<PageTable>() };
+    let pml4e = *pml4.entry(idx.pml4);
+    if !pml4e.is_present() {
+        return out;
+    }
+    out[1] = Some(pml4e.address());
+    let pdpt: &PageTable = unsafe { &*(pml4e.address() + phys_offset).as_ptr::<PageTable>() };
+    let pdpte = *pdpt.entry(idx.pdpt);
+    if !pdpte.is_present() || pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return out;
+    }
+    out[2] = Some(pdpte.address());
+    let pd: &PageTable = unsafe { &*(pdpte.address() + phys_offset).as_ptr::<PageTable>() };
+    let pde = *pd.entry(idx.pd);
+    if !pde.is_present() || pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return out;
+    }
+    out[3] = Some(pde.address());
+    out
+}
+
+fn pd_table_phys(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> Option<PhysAddr> {
+    pt_chain_phys(cr3, vaddr, phys_offset)[2]
+}
+
+/// Lock every existing ancestor table of `vaddr` (root-down creation
+/// serialization for the leaf-absent `map_4k` fallbacks; see header).
+/// Re-walks after locking and retries (bounded) until the chain is
+/// stable under the held slots: a table created between the first
+/// walk and lock acquisition (only possible via a creator holding
+/// the root slot, or split holding the PD slot -- both slots are in
+/// every chain that could race us) must be added to the locked set
+/// before `map_4k`, so a COW breaker on a just-created PT's leaves
+/// is excluded by the PT slot we now hold.
+fn ptl_chain_lock_list(chain: [Option<PhysAddr>; 4]) -> PtlChain {
+    let mut tables = [0u64; 4];
+    let mut n = 0usize;
+    for t in chain.iter() {
+        if let Some(p) = t {
+            tables[n] = p.0;
+            n += 1;
+        }
+    }
+    ptl_lock_tables(&tables[..n])
+}
+
+fn ptl_lock_ancestors(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> PtlChain {
+    for _ in 0..8 {
+        let chain = pt_chain_phys(cr3, vaddr, phys_offset);
+        let guards = ptl_chain_lock_list(chain);
+        if pt_chain_phys(cr3, vaddr, phys_offset) == chain {
+            return guards;
+        }
+        drop(guards);
+    }
+    ptl_chain_lock_list(pt_chain_phys(cr3, vaddr, phys_offset))
+}
+
+/// Walk -> lock ptl(leaf PT) -> re-walk -> verify the PT phys is still
+/// the locked key, returning the guard with the fresh leaf entry.
+/// `None` when the leaf/intermediate is missing (incl. huge PMD) or
+/// the table kept changing under the walk (bounded retries).
+fn ptl_lock_leaf_entry(
+    cr3: PhysAddr,
+    vaddr: u64,
+    phys_offset: u64,
+) -> Option<(SpinLockGuard<'static, ()>, &'static mut PageTableEntry)> {
+    for _ in 0..8 {
+        let pt_phys = pt_chain_phys(cr3, vaddr, phys_offset)[3]?;
+        let guard = ptl_lock_table(pt_phys.0);
+        let pml4: &'static mut PageTable =
+            unsafe { &mut *(cr3 + phys_offset).as_mut_ptr::<PageTable>() };
+        let entry = leaf_entry_mut(pml4, VirtAddr(vaddr), phys_offset)?;
+        if pt_chain_phys(cr3, vaddr, phys_offset)[3] == Some(pt_phys) {
+            return Some((guard, entry));
+        }
+    }
+    None
+}
 
 // ---- 2 MiB huge pages for aligned anonymous demand (first cut) ----
 //
@@ -581,13 +758,13 @@ pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
 //   leaves via `map_demand_range`) -> PROMOTE only if all 512 leaves are
 //   still pure demand placeholders: sentinelize each leaf with a demand
 //   CAS (placeholder word -> COW-sentinel word carrying the global zero
-//   frame address, demand bit cleared) under PAGE_TABLE_INSTALL_LOCK,
-//   then CAS the PMD to the huge entry. Any present/foreign leaf aborts
+//   frame address, demand bit cleared) under ptl(PT) (ptl(PD) also
+//   held for the PMD CAS), then CAS the PMD to the huge entry. Any present/foreign leaf aborts
 //   and rolls the sentinels back to their exact placeholder words
 //   (deterministic inverse; no lost writes are possible: the PMD is
 //   untouched until every leaf is sentinelized, sentinel writers spin
 //   on the demand-CAS loop and retry onto the huge entry, and the only
-//   plain-store writer, `cow_write_fault`, needs the PT lock we hold).
+//   plain-store writer, `cow_write_fault`, needs the leaf ptl we hold).
 //   The orphaned PT page is leaked on promotion (4 KiB per chunk):
 //   lock-free CAS spinners may still hold pointers into it, and there
 //   is no grace-period reclamation — freeing it would be a UAF.
@@ -717,7 +894,7 @@ fn sentinel_spin_slice() {
 /// contiguous frames. Refcounts need no transfer: the order-9 block was
 /// marked refcount=1 per page at allocation, so each new PTE simply
 /// inherits its own page's existing reference. Caller must serialize
-/// the PMD (mm-write held, or PAGE_TABLE_INSTALL_LOCK held); on alloc
+/// the PMD (mm-write held, or ptl(PD page) held); on alloc
 /// failure the entry is untouched and false is returned.
 fn split_pmd_huge_entry(
     pde: &mut PageTableEntry,
@@ -757,14 +934,16 @@ fn split_pmd_huge_entry(
 /// for the split itself; callers that then clear/modify PTEs flush per
 /// their existing contracts. Caller must hold the mm lock (read for
 /// fault paths, write for unmap/fork paths) so teardown cannot race
-/// the walk; PAGE_TABLE_INSTALL_LOCK is taken internally for the
-/// publish. Returns true iff a huge entry was split.
+/// the walk; ptl(PD page) is taken internally for the publish. Returns true iff a huge entry was split.
 pub fn split_huge_at(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> bool {
     match pmd_entry_copy(cr3, vaddr) {
         Some(e) if e.is_present() && e.flags().contains(PageTableFlags::HUGE_PAGE) => {}
         _ => return false,
     }
-    let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+    let Some(pd_phys) = pd_table_phys(cr3, vaddr, phys_offset) else {
+        return false;
+    };
+    let _pt = ptl_lock_table(pd_phys.0);
     let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(vaddr)) else {
         return false;
     };
@@ -831,7 +1010,7 @@ fn sentinelize_demand_pt(pt: &mut PageTable, zero_addr: u64) -> bool {
     for i in 0..512 {
         let entry = pt.entry_mut(i);
         // SAFETY: leaf slot via HHDM walk, repr(transparent) u64; caller
-        // holds mm lock + PAGE_TABLE_INSTALL_LOCK, so the slot outlives
+        // holds mm lock + ptl(PT page), so the slot outlives
         // the loop and plain stores elsewhere (COW breaker) are excluded.
         let slot: &AtomicU64 =
             unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
@@ -966,7 +1145,7 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
     if peek_present {
         // Promotion over an all-placeholder PT (see header). The zero
         // frame address rides in the sentinel words; fetch it before
-        // the PT lock (lock order there is PT -> FRAME).
+        // the ptls (lock order there is ptls -> FRAME).
         let zero_phys = {
             let mut a = FRAME_ALLOCATOR.lock();
             match get_or_init_zero_frame(&mut *a) {
@@ -977,7 +1156,19 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
                 }
             }
         };
-        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        // Lock PD + PT (slot-ordered): the PT slot excludes the COW
+        // breaker's plain stores while we sentinelize its leaves, the
+        // PD slot excludes split/`map_4k` PMD writers during the CAS.
+        let chain = pt_chain_phys(cr3, chunk, phys_offset);
+        let (Some(pd_phys), Some(locked_pt_phys)) = (chain[2], chain[3]) else {
+            free_block(block);
+            return if huge_pmd_cr3(cr3, chunk).is_some() {
+                HugeOutcome::Handled
+            } else {
+                HugeOutcome::Decline
+            };
+        };
+        let _ptl = ptl_lock_tables(&[pd_phys.0, locked_pt_phys.0]);
         let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(chunk)) else {
             free_block(block);
             return HugeOutcome::Decline;
@@ -999,8 +1190,8 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
             return HugeOutcome::Decline;
         }
         // SAFETY: PMD slot via HHDM walk, repr(transparent) u64; mm READ
-        // held by the caller excludes teardown, PT lock held here
-        // excludes every other PMD writer except lock-free demand CAS
+        // held by the caller excludes teardown, ptls held here
+        // exclude every other PMD writer except lock-free demand CAS
         // (classified below, never overwritten blindly).
         let slot: &AtomicU64 =
             unsafe { &*(core::ptr::addr_of_mut!(*pmd) as *const AtomicU64) };
@@ -1015,7 +1206,7 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
             if obs & PageTableFlags::PRESENT.bits() != 0
                 && obs & PageTableFlags::HUGE_PAGE.bits() != 0
             {
-                // Another promoter won (unreachable under the PT lock in
+                // Another promoter won (unreachable under the ptls in
                 // practice): our sentinelized PT is already orphaned.
                 free_block(block);
                 return HugeOutcome::Handled;
@@ -1046,7 +1237,11 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
         free_block(block);
         HugeOutcome::Decline
     } else {
-        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        let Some(pd_phys) = pd_table_phys(cr3, chunk, phys_offset) else {
+            free_block(block);
+            return HugeOutcome::Decline;
+        };
+        let _pt = ptl_lock_table(pd_phys.0);
         let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(chunk)) else {
             free_block(block);
             return HugeOutcome::Decline;
@@ -1072,8 +1267,8 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
             }
             if obs & PageTableFlags::COW.bits() != 0 {
                 // PMD-level sentinel: no writer in this kernel creates
-                // one (COW sentinels are PTE-level, under the PT lock
-                // we hold). Never overwrite; slice + decline to 4K.
+                // one (COW sentinels are PTE-level, under the leaf
+                // ptl). Never overwrite; slice + decline to 4K.
                 sentinel_seen = true;
                 break;
             }
@@ -1287,7 +1482,7 @@ fn cowfail_vma_kind(v: &crate::memory::vma::Vma) -> (u64, u64) {
 /// lock in `cow_write_fault`. Every line goes to BOTH debugcon
 /// (`dprintln!`, survives in `uefi_debug.log`) and COM1 (`println!`,
 /// the only sink the test harness reads; AGENTS.md section 0a). Runs under
-/// mm-read + `PAGE_TABLE_INSTALL_LOCK`, exactly like the pre-existing
+/// mm-read + leaf ptl, exactly like the pre-existing
 /// one-line `[cowfail]` print in that branch; it takes NO new locks
 /// (ring reads are lock-free atomics, the VMA snapshot was collected
 /// under the lock the caller already held, `rip` bytes go through the
@@ -1410,7 +1605,7 @@ fn dump_cowfail_vma_ro(
 /// mask has no remote bits, but still pays two `process.lock()`s, a
 /// `tlb_gen` bump and a pcid-slot refresh; reading the mask once
 /// here (one `process.lock()` -- the same lock `shootdown_others`
-/// takes at this point, with the PT install lock dropped and mm-read
+/// takes at this point, with the leaf ptl dropped and mm-read
 /// held) lets the no-remote-CPU case skip all of that. When remote
 /// bits are set, behaviour is exactly today's `flush_tlb_page_mm`
 /// (one extra brief lock, dominated by the IPI round-trip).
@@ -1455,14 +1650,14 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // Huge PMD covering cr2 (a 2 MiB anon install carries no COW bit
     // to fault on, so this is belt-and-suspenders for any future RO
     // huge source): split to 4K first so the walk below sees a real
-    // leaf. `split_huge_at` takes PAGE_TABLE_INSTALL_LOCK itself; we
+    // leaf. `split_huge_at` takes ptl(PD page) itself; we
     // have not taken it yet, and mm READ above excludes teardown.
     if huge_pmd_cr3(read_cr3(), cr2).is_some() {
         split_huge_at(read_cr3(), cr2, phys_offset);
     }
     // Deliberately NOT CAS-ified, unlike the file demand install
     // (`demand_paging_fault_use_frame`): the clear-flush-install
-    // sentinel protocol below depends on PAGE_TABLE_INSTALL_LOCK
+    // sentinel protocol below depends on the leaf ptl
     // excluding other installers across the recheck. Demand CAS
     // installers classify the sentinel as retry/fail and never
     // overwrite it, which is what makes lock-free demand install
@@ -1470,12 +1665,27 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // Held for classification + the final install; dropped across the
     // speculative copy allocation/memcpy below (mm-read stays held, so
     // the VA cannot be torn down or remapped under us — see phase 2/3).
-    let mut pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
-    let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
-        Some(e) => e,
-        None => {
-            crate::dprintln!("[cowfail] leaf-none cr2={:#x}", cr2);
-            return CowOutcome::Failed;
+    let mut pt_guard: Option<SpinLockGuard<'static, ()>>;
+    let mut pt_attempts = 0u32;
+    let entry = loop {
+        pt_attempts += 1;
+        match ptl_lock_leaf_entry(read_cr3(), cr2, phys_offset) {
+            Some((g, e)) => {
+                pt_guard = Some(g);
+                break e;
+            }
+            None => {
+                // Table changed under walk-then-lock (a sibling huge
+                // promotion orphaned the PT: the re-walk then sees the
+                // huge PMD) -- split and retry, bounded. A genuinely
+                // missing intermediate is the pre-existing leaf-none.
+                if pt_attempts < 8 && huge_pmd_cr3(read_cr3(), cr2).is_some() {
+                    split_huge_at(read_cr3(), cr2, phys_offset);
+                    continue;
+                }
+                crate::dprintln!("[cowfail] leaf-none cr2={:#x}", cr2);
+                return CowOutcome::Failed;
+            }
         }
     };
 
@@ -1603,7 +1813,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     }
 
     // Copy branch (Ferrite stage-2 shape): snapshot the expected frame,
-    // drop the install lock across alloc+memcpy, then re-verify under
+    // drop the leaf ptl across alloc+memcpy, then re-verify under
     // the lock before installing. The mm-read guard stays held across
     // the unlocked window, so the VA cannot be unmapped/remapped and
     // the source frame stays referenced by our (still-installed) PTE.
@@ -1642,32 +1852,32 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // branch (flips are !present-guarded above) and copy the old
     // frame; the install loser frees its speculative copy in the
     // recheck below. mm-read stays held across the flush so no
-    // unmap/remap interleaves; the install lock is dropped across
-    // it (shootdown ack IPIs need no PT lock). The flush itself is
+    // unmap/remap interleaves; the leaf ptl is dropped across
+    // it (shootdown ack IPIs need no ptl). The flush itself is
     // `cow_tlb_flush_after_clear`: local invlpg always, remote
     // shootdown only if another CPU is running this mm -- a
     // single-page COW break gets no mmu_gather amortization (see
     // the helper's doc for the batching decision).
     {
-        let pt = PAGE_TABLE_INSTALL_LOCK.lock();
-        if let Some(e) = leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
+        if let Some((pt, e)) = ptl_lock_leaf_entry(read_cr3(), cr2, phys_offset) {
             if e.address() == expected_addr && e.is_present() {
                 e.clear_flags(PageTableFlags::PRESENT);
             }
+            drop(pt);
         }
-        drop(pt);
     }
     cow_tlb_flush_after_clear(cr2);
 
-    pt_guard = Some(PAGE_TABLE_INSTALL_LOCK.lock());
-    let entry = match leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
-        Some(e) => e,
+    let (install_guard, entry) = match ptl_lock_leaf_entry(read_cr3(), cr2, phys_offset) {
+        Some(pair) => pair,
         None => {
             crate::dprintln!("[cowfail] recheck-none cr2={:#x}", cr2);
             FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
             return CowOutcome::Failed;
         }
     };
+    // Held (unnamed) until the install stores below complete.
+    let _install_pt_guard = install_guard;
     if entry.address() != expected_addr
         || (has_cow && !entry.flags().contains(PageTableFlags::COW)) {
         // Changed under us: sibling COW break / demand reinstall, or a
@@ -2376,10 +2586,10 @@ pub fn demand_paging_fault_with_source(
     // loser frees its speculative frame and retries on the
     // resident one), so two CPUs faulting the same VA cannot
     // diverge. The leaf-absent map_4k fallback still serializes on
-    // PAGE_TABLE_INSTALL_LOCK (table creation cannot CAS), as does
-    // cow_write_fault's sentinel protocol. Lock order where the PT
-    // lock remains: mm_lock -> PAGE_TABLE_INSTALL_LOCK ->
-    // FRAME_ALLOCATOR; frame allocation outside the PT lock.
+    // the ancestor ptls (table creation cannot CAS), as does
+    // cow_write_fault's sentinel protocol (leaf ptl). Lock order
+    // where the ptls remain: mm_lock -> ptls -> FRAME_ALLOCATOR;
+    // frame allocation outside the ptls (or inside, as before).
     let demand_leaf = leaf_entry_current(VirtAddr(cr2), phys_offset)
         .map_or(false, |e| e.flags().contains(PageTableFlags::DEMAND_PAGING));
     if demand_leaf {
@@ -2398,8 +2608,8 @@ pub fn demand_paging_fault_with_source(
         // CAS install (Ferrite shape, mirrors demand_paging_fault_
         // use_frame): the caller holds mm READ, excluding unmap/
         // remap/teardown; concurrent installers race on the slot
-        // word and losers reclassify. No PAGE_TABLE_INSTALL_LOCK on
-        // this path anymore (COW sentinel protocol keeps its lock).
+        // word and losers reclassify. No ptl on
+        // this path (COW sentinel protocol keeps the leaf ptl).
         if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
             // SAFETY: leaf slot via HHDM walk, repr(transparent) u64;
             // mm-read held across dispatch keeps the slot valid.
@@ -2517,18 +2727,29 @@ pub fn demand_paging_fault_with_source(
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
         }
     }
-    // Re-check for a huge PMD under the PT lock before map_4k: a
+    // Re-check for a huge PMD under the ancestor ptls before map_4k: a
     // sibling promotion (aligned fault on this chunk's base page) may
     // have sentinelized the leaves and CAS-installed the PMD between
     // our demand_leaf check (sentinel leaves clear DEMAND, so we took
-    // this fallback) and PT-lock acquisition. mapper.map_4k would walk
+    // this fallback) and ptl acquisition. mapper.map_4k would walk
     // the huge line as a page table and write a PTE into user data —
     // the resident huge block instead satisfies the fault.
     let mut resident_huge = false;
+    let mut resident_sentinel = false;
     let installed = {
-        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        let _ptl = ptl_lock_ancestors(pml4_phys, cr2, phys_offset);
         if huge_pmd_cr3(pml4_phys, cr2).is_some() {
             resident_huge = true;
+            false
+        } else if leaf_entry_current(VirtAddr(cr2), phys_offset).map_or(false, |e| {
+            !e.is_present() && e.flags().contains(PageTableFlags::COW)
+        }) {
+            // A COW breaker is in its clear-flush window on this leaf
+            // (its PT is in the locked ancestor chain): never let
+            // map_4k overwrite the sentinel. Report resident; the
+            // instruction retry re-faults into the breaker
+            // (interrupts.rs sentinel routing).
+            resident_sentinel = true;
             false
         } else {
             let mut mapper = mapper_for(pml4_phys);
@@ -2537,7 +2758,7 @@ pub fn demand_paging_fault_with_source(
             mapper.map_4k(&mut *alloc, VirtAddr(cr2), new_frame, flags).is_ok()
         }
     };
-    if resident_huge {
+    if resident_huge || resident_sentinel {
         FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
         invlpg(cr2);
         return true;
@@ -2568,7 +2789,7 @@ pub fn demand_paging_fault_with_source(
 /// `dispatch_demand_fault`), excluding unmap/remap and page-table
 /// teardown, so the slot stays valid for the loop; concurrent
 /// installers race on the CAS and the loser re-reads and
-/// finish_fault-classifies. `cow_write_fault` keeps the install lock
+/// finish_fault-classifies. `cow_write_fault` keeps the leaf ptl
 /// deliberately (its clear-flush-install sentinel protocol needs to
 /// exclude other installers across its recheck), so this loop must
 /// never overwrite a sentinel (not-present + COW bit): it spins,
@@ -2749,8 +2970,10 @@ pub fn demand_paging_fault_use_frame(
 
     // Leaf slot does not exist yet (intermediate tables missing):
     // table creation cannot CAS on a leaf word, so this rare path
-    // keeps the install lock (order mm -> PT -> FRAME, as before).
-    let _pt_guard = PAGE_TABLE_INSTALL_LOCK.lock();
+    // takes the ancestor ptls (every existing table root-down to the
+    // parent of the first missing entry; mm -> ptls -> FRAME, as
+    // before).
+    let _ptl = ptl_lock_ancestors(read_cr3(), cr2, phys_offset);
     let pml4_phys = read_cr3();
     // A sibling anon promotion may have won the PMD since the leaf
     // check (unreachable for a genuinely file-backed VA under mm
@@ -2758,6 +2981,16 @@ pub fn demand_paging_fault_use_frame(
     // as a page table): resident entry satisfies the fault, caller
     // drops its cache retain per return-2 semantics.
     if huge_pmd_cr3(pml4_phys, cr2).is_some() {
+        invlpg(cr2);
+        return 2;
+    }
+    if leaf_entry_current(VirtAddr(cr2), phys_offset).map_or(false, |e| {
+        !e.is_present() && e.flags().contains(PageTableFlags::COW)
+    }) {
+        // Just-created PT, COW breaker mid clear-flush-install: never
+        // map_4k over its sentinel. Loser-success (2), matching CAS
+        // exhaustion in the loop above; the retry routes to the
+        // breaker.
         invlpg(cr2);
         return 2;
     }
