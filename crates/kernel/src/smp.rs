@@ -667,8 +667,8 @@ pub(crate) fn switch_to_kernel_cr3() {
 /// Dispatch-frame sanity gate for picked threads (garbage-dispatch
 /// audit): `stack_ptr == 0` is the never-dispatched sentinel; anything
 /// whose saved frame cannot be a legitimate resume frame (unaligned,
-/// non-kernel, unknown CS, zero RIP, or a malformed user frame) is
-/// treated exactly like the sentinel at every pick funnel -- requeue +
+/// non-kernel, unknown CS, zero/sub-text-base RIP for kernel CS, or a
+/// malformed user frame) is treated exactly like the sentinel at every pick funnel -- requeue +
 /// idle, never iretq. Shape-only by design: the exec-morph window
 /// legitimately holds a live frame on the pre-morph stack while
 /// `kernel_stack_top` already names the new stack, so an own-stack
@@ -688,7 +688,14 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
             let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
             match ctx.cs {
                 cs if cs == crate::arch::x86_64::gdt::KERNEL_CODE_SELECTOR as u64 => {
-                    ctx.rip != 0
+                    // Kernel-text range gate (ffh_v11b: rip=0x20 with
+                    // CS=8 passed the old !=0 check): every legitimate
+                    // kernel RIP -- handlers, syscall body, tick/yield
+                    // return sites, kernel-thread entries -- lies at or
+                    // above the kernel text base 0xffffffff80000000
+                    // (kernel.ld). BADRIP2 in resume_with_signals remains
+                    // the tighter runtime-end panic backstop.
+                    ctx.rip >= 0xffff_ffff_8000_0000
                 }
                 cs if cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64 => {
                     ctx.rip != 0
