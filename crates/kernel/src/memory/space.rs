@@ -476,8 +476,14 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
 }
 
 /// Serializes leaf-PTE check+install between concurrent mm-read fault
-/// handlers (demand install in `demand_paging_fault_use_frame` vs COW
-/// break in `cow_write_fault`). Both run under mm READ, so mm_lock does
+/// handlers whose install cannot be a single-word CAS: the COW break
+/// in `cow_write_fault` (clear-flush-install sentinel protocol), the
+/// anon demand path, and the leaf-missing fallback in
+/// `demand_paging_fault_use_frame`. The FILE demand install itself is
+/// lock-free (bounded CAS loop on the leaf word; see
+/// `demand_paging_fault_use_frame`) and upholds the same invariant by
+/// classifying on every retry and never overwriting the COW sentinel.
+/// Both run under mm READ, so mm_lock does
 /// not exclude them from each other: without this lock, a demand
 /// install that observed a DEMAND leaf can blindly `set_address` over a
 /// private COW frame a sibling thread just installed (and vice versa),
@@ -501,6 +507,13 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // entry read + COW dec + PTE stores must be atomic w.r.t. them.
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    // Deliberately NOT CAS-ified, unlike the file demand install
+    // (`demand_paging_fault_use_frame`): the clear-flush-install
+    // sentinel protocol below depends on PAGE_TABLE_INSTALL_LOCK
+    // excluding other installers across the recheck. Demand CAS
+    // installers classify the sentinel as retry/fail and never
+    // overwrite it, which is what makes lock-free demand install
+    // safe against this breaker.
     // Held for classification + the final install; dropped across the
     // speculative copy allocation/memcpy below (mm-read stays held, so
     // the VA cannot be torn down or remapped under us — see phase 2/3).
@@ -1385,79 +1398,170 @@ pub fn demand_paging_fault_with_source(
 
 /// Fills the demand-paged PTE at `cr2` with an existing (cached) frame.
 /// The frame is NOT deallocated here; it is owned by the DSO cache.
-/// Returns 1 = installed (or same canonical frame already present),
-/// 2 = already present with a legitimate private/COW frame (caller must
-/// drop its cache ref on `frame`; the resident frame is correct to
-/// execute/read), 0 = failed.
+/// Returns 1 = installed by this call (caller keeps its retain ref),
+/// 2 = a legitimate frame is already resident — the same canonical
+/// cache frame (flags refreshed) or a private/COW frame a sibling
+/// installed; caller must drop its cache ref on `frame`, since the
+/// resident frame is correct to execute/read,
+/// 0 = failed (caller drops its cache ref and fails the fault).
+///
+/// Install is a bounded CAS loop on the leaf word (Ferrite
+/// `install_file_pages_shared` shape) instead of the former
+/// PAGE_TABLE_INSTALL_LOCK serialization, which put a global lock on
+/// every file fault. The caller holds mm READ (see
+/// `dispatch_demand_fault`), excluding unmap/remap and page-table
+/// teardown, so the slot stays valid for the loop; concurrent
+/// installers race on the CAS and the loser re-reads and
+/// finish_fault-classifies. `cow_write_fault` keeps the install lock
+/// deliberately (its clear-flush-install sentinel protocol needs to
+/// exclude other installers across its recheck), so this loop must
+/// never overwrite a sentinel (not-present + COW bit): it spins,
+/// bounded, for the breaker to land, then fails 0.
 pub fn demand_paging_fault_use_frame(
     cr2: u64,
     frame: shared::memory::address::PhysAddr,
     flags: PageTableFlags,
     phys_offset: u64,
 ) -> i32 {
-    let _pt_guard = PAGE_TABLE_INSTALL_LOCK.lock();
-    let pml4_phys = read_cr3();
     if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
-        if entry.flags().contains(PageTableFlags::DEMAND_PAGING) || !entry.is_present() {
-            entry.set_address(frame);
-            // REPLACE, don't accumulate: `set_flags` ORs, so a WRITABLE
-            // demand placeholder (map_demand_range installs placeholders
-            // with the VMA's prot flags) would survive an RO install —
-            // leaving a private cache page writable in place, stores
-            // setting DIRTY on the shared frame, and teardown writing
-            // relocated bytes back to the on-disk library (the
-            // libgkcodecs .init_array poisoning). Caller flags are
-            // authoritative (private installs already have WRITABLE
-            // stripped at the filemmap call sites).
-            entry.clear_flags(PageTableFlags::DEMAND_PAGING | PageTableFlags::WRITABLE | PageTableFlags::COW | PageTableFlags::DIRTY);
-            entry.set_flags(flags | PageTableFlags::PRESENT);
-            invlpg(cr2);
-            return 1;
-        }
-        // Present already: a concurrent fault on another CPU installed
-        // its frame first. If it is the same canonical cache frame, the
-        // page is correctly installed — report success (refresh flags)
-        // instead of falling through to map_4k, which rejects the
-        // already-present entry and spuriously SIGSEGVs this thread.
-        if entry.address() == frame {
-            entry.set_flags(flags | PageTableFlags::PRESENT);
-            // Private refresh (caller flags have WRITABLE stripped) must
-            // not leave a stale WRITABLE from the placeholder/previous
-            // install behind (`set_flags` ORs). COW entries are already
-            // non-writable, so clearing is a no-op for them; the COW bit
-            // itself is preserved for cow_write_fault.
-            if !flags.contains(PageTableFlags::WRITABLE) {
-                entry.clear_flags(PageTableFlags::WRITABLE);
+        // SAFETY: `entry` is the leaf slot in this mm's page tables,
+        // reached via the HHDM walk in `leaf_entry_current` (page-aligned
+        // table, 8-byte slots; PageTableEntry is repr(transparent) u64).
+        // The caller holds mm READ across the fault dispatch, excluding
+        // unmap/remap/table teardown, so the slot outlives this loop;
+        // concurrent demand installers touch it only through this same
+        // AtomicU64. cow_write_fault/mark_cow still do plain aligned
+        // 8-byte stores (cannot tear on x86); the sentinel and
+        // reclassification checks below keep this loop from
+        // CAS-overwriting their in-flight install.
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+        let present = PageTableFlags::PRESENT.bits();
+        let demand = PageTableFlags::DEMAND_PAGING.bits();
+        let cow = PageTableFlags::COW.bits();
+        let file_cache = PageTableFlags::FILE_CACHE.bits();
+        let writable = PageTableFlags::WRITABLE.bits();
+        // REPLACE, don't accumulate: `set_flags` ORs, so a WRITABLE
+        // demand placeholder (map_demand_range installs placeholders
+        // with the VMA's prot flags) would survive an RO install —
+        // leaving a private cache page writable in place, stores
+        // setting DIRTY on the shared frame, and teardown writing
+        // relocated bytes back to the on-disk library (the libgkcodecs
+        // .init_array poisoning). Caller flags are authoritative
+        // (private installs already have WRITABLE stripped at the
+        // filemmap call sites). The masks below replay the old
+        // set_address/clear_flags/set_flags store sequence as one word.
+        let replace_clear = (PageTableFlags::DEMAND_PAGING
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::COW
+            | PageTableFlags::DIRTY)
+            .bits()
+            & PageTableEntry::VALID_HARDWARE_BITS;
+        let set_bits =
+            (flags | PageTableFlags::PRESENT).bits() & PageTableEntry::VALID_HARDWARE_BITS;
+        let addr_mask = PageTableEntry::ADDRESS_MASK;
+        let want_addr = frame.0 & addr_mask;
+        // Bounded: contention on one word is transient (the winner
+        // installs in a single CAS; a COW breaker lands within its
+        // copy+flush window). Exhausting the budget fails this fault
+        // (0) instead of spinning forever under mm READ.
+        const MAX_ATTEMPTS: u32 = 4096;
+        for _ in 0..MAX_ATTEMPTS {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & present == 0 && obs & cow != 0 {
+                // COW clear-window sentinel: a sibling breaker is
+                // between clear-flush and install. Never overwrite
+                // it; spin bounded for the install to land, then
+                // classify the resident entry on the next pass.
+                core::hint::spin_loop();
+                continue;
             }
-            invlpg(cr2);
-            // Loser: a sibling installed this canonical frame first.
-            // Return 2 (drop our retain ref, succeed) — keeping the
-            // ref here leaked +1 per concurrent file-fault race,
-            // pinning the frame in DSO_CACHE forever (eviction
-            // requires refcount==1). The winner already did the
-            // mark_shared/mark_cow post-steps for this VA.
-            return 2;
+            if obs & demand != 0 || obs & present == 0 {
+                let mut new = obs;
+                new &= !(addr_mask | PageTableEntry::RESERVED_BITS);
+                new |= want_addr;
+                new &= !replace_clear;
+                new |= set_bits;
+                if slot
+                    .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    invlpg(cr2);
+                    return 1;
+                }
+                core::hint::spin_loop();
+                continue;
+            }
+            // Present already: finish_fault classification.
+            if obs & addr_mask == want_addr {
+                // Same canonical cache frame: a sibling fault on
+                // another CPU installed it first. Refresh flags via
+                // CAS instead of falling through to map_4k, which
+                // rejects the already-present entry and spuriously
+                // SIGSEGVs this thread. Private refresh (caller flags
+                // have WRITABLE stripped) must not leave a stale
+                // WRITABLE behind (`set_flags` ORs); the COW bit is
+                // preserved for cow_write_fault.
+                let mut new = (obs & !PageTableEntry::RESERVED_BITS) | set_bits;
+                if !flags.contains(PageTableFlags::WRITABLE) {
+                    new &= !writable;
+                }
+                if slot
+                    .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    invlpg(cr2);
+                }
+                // Loser (CAS raced a same-frame flag writer or a COW
+                // install of a private copy — either way the frame
+                // for this VA is resident and correct): return 2,
+                // dropping our retain ref. Keeping the ref here leaked
+                // +1 per concurrent file-fault race, pinning the frame
+                // in DSO_CACHE forever (eviction requires
+                // refcount==1). The winner already did the
+                // mark_shared/mark_cow post-steps for this VA.
+                return 2;
+            }
+            if obs & file_cache == 0 {
+                // Present with a private/COW frame: a sibling thread
+                // already broke COW on this page (PLT lazy binding,
+                // .bss memset, RELRO relocation writes legitimately do
+                // this). Linux finish_fault semantics: already-present
+                // is success — retry the instruction on the resident
+                // frame. Caller drops its cache ref (return code 2).
+                return 2;
+            }
+            // Present FILE_CACHE frame != ours: a genuine install
+            // conflict, or a COW breaker mid-install (its last store
+            // clears FILE_CACHE, after which the pass above classifies
+            // private -> 2). Retry within the budget so the transient
+            // resolves; terminal exhaustion logs + fails 0 below,
+            // exactly as the locked code did.
+            core::hint::spin_loop();
         }
-        if !entry.flags().contains(PageTableFlags::FILE_CACHE) {
-            // Present with a private/COW frame: a sibling thread already
-            // broke COW on this page (PLT lazy binding, .bss memset,
-            // RELRO relocation writes legitimately do this). Linux
-            // finish_fault semantics: already-present is success —
-            // retry the instruction on the resident frame. Caller drops
-            // its cache ref (return code 2).
-            return 2;
+        let obs = slot.load(Ordering::Acquire);
+        if obs & present != 0
+            && obs & file_cache != 0
+            && obs & addr_mask != want_addr
+        {
+            crate::dprintln!(
+                "[filefault] install conflict pid={} cr2={:#x} want={:#x} got={:#x}",
+                crate::tasks::get_current_pid(),
+                cr2,
+                frame.0,
+                obs & addr_mask
+            );
+        } else {
+            crate::dprintln!("[filefault] install retry budget exhausted cr2={:#x}", cr2);
         }
-        crate::dprintln!(
-            "[filefault] install conflict pid={} cr2={:#x} want={:#x} got={:#x}",
-            crate::tasks::get_current_pid(),
-            cr2,
-            frame.0,
-            entry.address().0
-        );
         return 0;
     }
 
-    // If intermediate tables or PTE were not present, install via mapper
+    // Leaf slot does not exist yet (intermediate tables missing):
+    // table creation cannot CAS on a leaf word, so this rare path
+    // keeps the install lock (order mm -> PT -> FRAME, as before).
+    let _pt_guard = PAGE_TABLE_INSTALL_LOCK.lock();
+    let pml4_phys = read_cr3();
     let mut mapper = mapper_for(pml4_phys);
     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
     if mapper.map_4k(&mut *alloc, VirtAddr(cr2), frame, flags | PageTableFlags::PRESENT).is_ok() {
