@@ -3087,6 +3087,13 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
     let frame_ptr = frame.as_mut_ptr() as u64;
     let delivered = {
         let mut g = t.lock();
+        // deliver_pending snapshots uc_fpu from the thread's fpu buffer,
+        // but on this path the buffer still holds dispatch-time state
+        // while the live CPU holds this thread's current (user-modified)
+        // FP state — refresh the buffer from the CPU first. Harmless if
+        // delivery then declines: the buffer matches the live registers
+        // either way.
+        g.fpu_save();
         deliver_pending(&mut g, frame_ptr)
     };
     if let Delivery::Handled = delivered {
@@ -3305,10 +3312,30 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                 mc.oldmask = current.sigmask;
                 sf.uc.uc_sigmask = current.sigmask;
 
-                // Save FPU before the handler clobbers it. Direct asm into the
-                // thread's own buffer — must NOT take CPUS lock here (caller
-                // holds it; with_cpu_state would self-deadlock).
-                fpu_save_to(core::ptr::addr_of!(current.uc_fpu.data) as u64);
+                // Snapshot the interrupted FPU state into uc_fpu BEFORE the
+                // handler clobbers it. Copy from the thread's own fpu buffer,
+                // NOT xsaveopt of the live CPU registers: most dispatch
+                // paths (timer_tick_on_core cross-thread, run_thread_on_core)
+                // call resume_with_signals BEFORE fpu_restore(), so the CPU
+                // still holds the previous thread's FPU state here — the old
+                // xsaveopt saved the WRONG thread's registers into uc_fpu and
+                // rt_sigreturn then restored them into this thread's
+                // interrupted context, corrupting its XMM/YMM/x87 state
+                // across every handled signal delivered at dispatch. The
+                // fpu buffer is authoritative on those paths (refreshed at
+                // tick entry by fpu_save, smp.rs; restored-then-copied on
+                // the exit path, tasks.rs exit resume), and the syscall-exit
+                // sync path refreshes it from the live CPU first
+                // (deliver_self_signal_sync). SAFETY: both are this thread's
+                // own Arc<FpuBuf> ([u8; 1024], 64B-aligned); writing uc_fpu
+                // through the Arc pointer follows the existing discipline
+                // at this site (the old code wrote it via xsaveopt the
+                // same way), under the caller's thread guard.
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::addr_of!(current.fpu.data) as *const u8,
+                    core::ptr::addr_of!(current.uc_fpu.data) as *mut u8,
+                    current.uc_fpu.data.len(),
+                );
 
                 // Deliver to the handler via the same iretq frame.
                 ctx.rdi = sig as u64;       // arg1 = signum

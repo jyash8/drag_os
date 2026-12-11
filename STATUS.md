@@ -22,6 +22,8 @@
 - Fault/exec/sched on main: CAS anon + file demand install,
   `CLONE_VFORK` parent suspension, W1 exec barrier (purge-before-morph,
   sibling exit barrier), RB owner-tag membership, gap `mmap`.
+  Signal delivery snapshots FP from the target's buffer (was live-CPU
+  xsaveopt = wrong thread); altstack delivery/fpstate-in-frame absent.
 - vmstress: GAPMARCH/JITFLIP/FORKCOW/THREADCHURN PASS.
 - Verus: 414 verified, 0 errors across 20 modules (AGENTS §13);
   40/40 DRM ABI pins.
