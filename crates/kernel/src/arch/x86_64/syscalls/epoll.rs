@@ -245,6 +245,7 @@ pub fn sys_eventfd(initval: u32, flags: i32) -> u64 {
         counter: initval as u64,
         semaphore: (flags & EFD_SEMAPHORE) != 0,
         nonblock: (flags & EFD_NONBLOCK) != 0,
+        edge_gen: 0,
     }));
     let (_pid, fd) = match alloc_fd_for_vnode(VNode::EventFd(state), flags as u64) {
         Ok(res) => res,
@@ -262,6 +263,7 @@ pub fn sys_timerfd_create(clockid: i32, flags: i32) -> u64 {
         interval_ns: 0,
         expirations: 0,
         nonblock: (flags & TFD_NONBLOCK) != 0,
+        edge_gen: 0,
     }));
     let (_pid, fd) = match alloc_fd_for_vnode(VNode::TimerFd(state), flags as u64) {
         Ok(res) => res,
@@ -381,7 +383,7 @@ pub fn sys_timerfd_gettime(fd: i32, curr_value: *mut Itimerspec) -> u64 {
     0
 }
 pub fn sys_epoll_create1(flags: i32) -> u64 {
-    let instance = Arc::new(SpinLock::new(EpollInstance { interest: alloc::collections::BTreeMap::new(), last_reported_events: alloc::collections::BTreeMap::new() }));
+    let instance = Arc::new(SpinLock::new(EpollInstance { interest: alloc::collections::BTreeMap::new(), last_reported_events: alloc::collections::BTreeMap::new(), last_reported_gen: alloc::collections::BTreeMap::new() }));
     let (_pid, fd) = match alloc_fd_for_vnode(VNode::Epoll(instance), (flags as u64) & 0x80000) {
         Ok(res) => res,
         Err(e) => return e,
@@ -436,6 +438,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
                 // first ET event on the new file (ready == stale last).
                 // Linux allocates a fresh epitem on ADD; MOD/DEL clear.
                 ep.last_reported_events.remove(&fd);
+                ep.last_reported_gen.remove(&fd);
                 0
             }
         }
@@ -448,6 +451,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
                 let ev = unsafe { core::ptr::read_unaligned(event) };
                 ep.interest.insert(fd, ev);
                 ep.last_reported_events.remove(&fd);
+                ep.last_reported_gen.remove(&fd);
                 0
             }
         }
@@ -457,6 +461,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
                 crate::arch::x86_64::syscalls::ENOENT
             } else {
                 ep.last_reported_events.remove(&fd);
+                ep.last_reported_gen.remove(&fd);
                 0
             }
         }
@@ -488,7 +493,9 @@ pub fn note_accept_drained(listener_fd: i32) {
             .collect()
     };
     for ep in instances {
-        ep.lock().last_reported_events.remove(&listener_fd);
+        let mut g = ep.lock();
+        g.last_reported_events.remove(&listener_fd);
+        g.last_reported_gen.remove(&listener_fd);
     }
 }
 
@@ -706,6 +713,86 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> Option<u32> {
     })
 }
 
+
+/// Producer edge generations for an fd watched by EPOLLET, as
+/// (in_gen, out_gen): in_gen bumps when new read-ready work arrives
+/// (pipe/socket write enqueue, accept enqueue, netlink reply queue,
+/// eventfd write, timerfd expiry transition, inet readiness re-arm),
+/// out_gen when write-ready space is freed (pipe/socket drain, inet
+/// send-buffer drain re-arm). None for fd kinds without a tracked
+/// producer (console, pty/ptmx, nested epoll, DRM, ...): the scan
+/// falls back to readiness-mask transitions only, as before.
+///
+/// Generations are plain u64s under the owning object's existing
+/// lock: producers bump inside the critical sections that enqueue or
+/// drain, and this helper reads under the same locks, one at a time
+/// and never nested, with no other lock held. No new lock-order edge.
+fn fd_edge_gens(fd: i32) -> Option<(u64, u64)> {
+    let thread = crate::tasks::current_thread()?;
+    let vnode_opt = {
+        let proc_tmp = thread.lock().process.clone();
+        let p = proc_tmp.lock();
+        p.fd_table.get(fd.max(0) as usize).cloned().flatten()
+    };
+    let v = vnode_opt?;
+    enum G {
+        Pipe(Arc<SpinLock<crate::fs::vfs::PipeBuffer>>),
+        Unix(Arc<SpinLock<crate::arch::x86_64::syscalls::net::SockInner>>),
+        Inet(Arc<SpinLock<crate::arch::x86_64::syscalls::net::InetInner>>),
+        EventFd(Arc<SpinLock<EventFdState>>),
+        TimerFd(Arc<SpinLock<TimerFdState>>),
+    }
+    // Clone the shared Arc out, then drop the OpenFile guard before
+    // locking the inner object (same discipline as the probe arms).
+    let g = {
+        let vn = v.lock();
+        match &vn.vnode {
+            VNode::Pipe { shared, .. } => G::Pipe(shared.clone()),
+            VNode::UnixSocket(sock) => G::Unix(sock.clone()),
+            VNode::InetSocket(inet) => G::Inet(inet.clone()),
+            VNode::EventFd(e) => G::EventFd(e.clone()),
+            VNode::TimerFd(t) => G::TimerFd(t.clone()),
+            _ => return None,
+        }
+    };
+    match g {
+        G::Pipe(shared) => {
+            let pb = shared.lock();
+            Some((pb.in_gen, pb.out_gen))
+        }
+        G::EventFd(e) => Some((e.lock().edge_gen, 0)),
+        G::TimerFd(t) => Some((t.lock().edge_gen, 0)),
+        G::Inet(inet) => {
+            let g = inet.lock();
+            Some((g.in_gen, g.out_gen))
+        }
+        G::Unix(sock) => {
+            use crate::arch::x86_64::syscalls::net::SockKind;
+            let (conn, edge_gen) = {
+                let s = sock.lock();
+                let conn = match &s.kind {
+                    SockKind::Connected(stream, my_end) => {
+                        Some((stream.clone(), *my_end))
+                    }
+                    _ => None,
+                };
+                (conn, s.edge_gen)
+            };
+            match conn {
+                // bufs[my_end] is what the peer writes for me to read
+                // (in_gen); bufs[my_end ^ 1] is my transmit ring, whose
+                // drain by the peer frees my write space (out_gen).
+                Some((stream, my_end)) => {
+                    let in_gen = stream.bufs[my_end].lock().in_gen;
+                    let out_gen = stream.bufs[my_end ^ 1].lock().out_gen;
+                    Some((in_gen, out_gen))
+                }
+                None => Some((edge_gen, 0)),
+            }
+        }
+    }
+}
+
 /// Earliest tick deadline among armed TimerFds in an epoll set, for
 /// timeout<0 waits that rely on timerfd expiry (calloop/polling pattern:
 /// one timerfd armed per wait + epoll_wait(-1)). None when no timerfd is
@@ -897,6 +984,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         let ep_guard = epoll_arc.lock();
         // Preload the last_reported map (clone to avoid holding lock too long)
         let mut last_reported = ep_guard.last_reported_events.clone();
+        let mut last_reported_gens = ep_guard.last_reported_gen.clone();
         drop(ep_guard); // drop lock before calling check_fd_readiness to avoid inversion
 
         // Take a snapshot of the interest map and DROP the lock before the loop.
@@ -965,24 +1053,42 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             let mut report = false;
 
             if interest_events & EPOLLET != 0 {
-                // Edge-triggered: report only if effective readiness has changed since last report.
-                // Scan-model limitation (documented, no fix here): a
-                // drain-and-refill that happens entirely between scans
-                // (no scan observes not-ready) keeps last == effective
-                // and the new edge is lost; Linux fires from the poll
-                // callback instead. Mitigated only for accept listeners
-                // (note_accept_drained). A general fix needs per-fd
-                // edge generation at the producers, outside this file.
+                // Edge-triggered: report on a readiness transition OR a
+                // producer generation change. The generation half
+                // closes the drain-and-refill-between-scans hole in
+                // the scan model: when a consumer drains and a
+                // producer refills entirely between two scans, the
+                // mask at this scan equals the last reported mask,
+                // but the producer bumped in_gen (data arrival) or
+                // out_gen (space freed) since the report, so the edge
+                // still fires -- the behaviour Linux gets from its
+                // poll callbacks. fd kinds without a tracked producer
+                // (fd_edge_gens None) keep pure mask-transition
+                // semantics. Hangup/error bits are monotone (a close
+                // cannot un-happen), so mask transitions alone cover
+                // them and they need no producer bump.
+                let cur_gens = fd_edge_gens(target_fd);
+                let gen_fires = match (cur_gens, last_reported_gens.get(&target_fd)) {
+                    (Some(c), Some(l)) => {
+                        (c.0 != l.0
+                            && effective_ready
+                                & (EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR)
+                                != 0)
+                            || (c.1 != l.1 && effective_ready & EPOLLOUT != 0)
+                    }
+                    _ => false,
+                };
                 let mut updated = false;
+                let mut gens_updated = false;
                 {
                     if let Some(last) = last_reported.get_mut(&target_fd) {
-                        if effective_ready != 0 && last.events == 0 {
-                            // transition from not-ready to ready
-                            report = true;
-                            updated = true;
-                            last.events = effective_ready;
-                        } else if effective_ready != 0 && last.events != effective_ready {
-                            // readiness changed while still ready
+                        if effective_ready != 0
+                            && (last.events == 0
+                                || last.events != effective_ready
+                                || gen_fires)
+                        {
+                            // not-ready->ready, mask change while ready,
+                            // or producer edge with unchanged mask
                             report = true;
                             updated = true;
                             last.events = effective_ready;
@@ -991,6 +1097,12 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                             updated = true;
                             last.events = 0;
                         }
+                        if updated {
+                            if let Some(c) = cur_gens {
+                                last_reported_gens.insert(target_fd, c);
+                                gens_updated = true;
+                            }
+                        }
                     } else {
                         // first time seeing this fd with EPOLLET
                         if effective_ready != 0 {
@@ -998,6 +1110,10 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                             updated = true;
                         }
                         last_reported.insert(target_fd, EpollEvent { events: effective_ready, data: interest_data });
+                        if let Some(c) = cur_gens {
+                            last_reported_gens.insert(target_fd, c);
+                            gens_updated = true;
+                        }
                     }
                 }
                 // update the shared map if we changed anything
@@ -1007,6 +1123,12 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                         existing.events = last_reported[&target_fd].events;
                     } else {
                         ep.last_reported_events.insert(target_fd, last_reported[&target_fd].clone());
+                    }
+                }
+                if gens_updated {
+                    let mut ep = epoll_arc.lock();
+                    if let Some(c) = last_reported_gens.get(&target_fd) {
+                        ep.last_reported_gen.insert(target_fd, *c);
                     }
                 }
             } else {
@@ -1169,6 +1291,7 @@ pub fn try_write(fd: usize, buf_ptr: *const u8, count: usize) -> Option<u64> {
             return Some(EINVAL);
         }
         st.counter += val;
+        st.edge_gen += 1;
         drop(st);
         wake_pipe_waiters();
         return Some(8);
@@ -1214,6 +1337,7 @@ pub fn sys_signalfd(fd: i32, mask_ptr: u64, flags: i32) -> u64 {
             counter: 0,
             semaphore: (flags & 0x1) != 0,
             nonblock: (flags & 0x800) != 0,
+            edge_gen: 0,
         }));
         let (_pid, new_fd) = match alloc_fd_for_vnode(VNode::EventFd(state), flags as u64) {
             Ok(res) => res,

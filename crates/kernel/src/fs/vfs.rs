@@ -16,6 +16,12 @@ pub struct PipeBuffer {
     pub capacity: usize,
     pub read_token: Arc<()>,  // master; each live read-end VNode holds a clon
     pub write_token: Arc<()>, // master; each live write-end VNode holds a clon
+    /// EPOLLET producer generations (plain u64s under this lock):
+    /// in_gen bumps on every write enqueue (read-ready edge),
+    /// out_gen on every read drain (write-ready edge). See
+    /// `fd_edge_gens` in syscalls/epoll.rs.
+    pub in_gen: u64,
+    pub out_gen: u64,
 }
 
 impl PipeBuffer {
@@ -25,6 +31,8 @@ impl PipeBuffer {
             capacity: 65536, // 64KiB, like Linux
             read_token: Arc::new(()),
             write_token: Arc::new(()),
+            in_gen: 0,
+            out_gen: 0,
         }
     }
 }
@@ -100,12 +108,20 @@ pub struct EpollEvent {
 pub struct EpollInstance {
     pub interest: alloc::collections::BTreeMap<i32, EpollEvent>,
     pub last_reported_events: alloc::collections::BTreeMap<i32, EpollEvent>,
+    /// Per-fd producer generations last reported, as (in_gen, out_gen)
+    /// for EPOLLET (see `fd_edge_gens` in syscalls/epoll.rs). Cleared
+    /// together with `last_reported_events` on ADD/MOD/DEL and by
+    /// `note_accept_drained`.
+    pub last_reported_gen: alloc::collections::BTreeMap<i32, (u64, u64)>,
 }
 
 pub struct EventFdState {
     pub counter: u64,
     pub semaphore: bool,
     pub nonblock: bool,
+    /// EPOLLET producer generation: bumps on every write (under this
+    /// lock), so a write after a drain re-fires ET. See epoll.rs.
+    pub edge_gen: u64,
 }
 
 pub struct TimerFdState {
@@ -113,6 +129,9 @@ pub struct TimerFdState {
     pub interval_ns: u64,
     pub expirations: u64,
     pub nonblock: bool,
+    /// EPOLLET producer generation: bumps in `update_expirations` on
+    /// the expirations 0 -> >0 transition only. See epoll.rs.
+    pub edge_gen: u64,
 }
 
 /// State for an inotify instance.
@@ -129,6 +148,7 @@ pub struct InotifyState {
 
 impl TimerFdState {
     pub fn update_expirations(&mut self, now_ns: u64) {
+        let was_empty = self.expirations == 0;
         if self.deadline_ns != 0 && now_ns >= self.deadline_ns {
             if self.interval_ns == 0 {
                 if self.expirations == 0 {
@@ -140,6 +160,13 @@ impl TimerFdState {
                 self.expirations += count;
                 self.deadline_ns += count * self.interval_ns;
             }
+        }
+        // Producer edge generation: bump only on the 0 -> >0
+        // transition, so a still-expired timerfd does not re-fire
+        // EPOLLET on every probe, while an expiry after a drain
+        // (expirations reset to 0 by the reader) does.
+        if was_empty && self.expirations > 0 {
+            self.edge_gen += 1;
         }
     }
 }
@@ -868,6 +895,9 @@ impl VNode {
                     None => break,
                 }
             }
+            if n > 0 {
+                pipe_buf.out_gen += 1;
+            }
             drop(pipe_buf);
             wake_pipe_waiters();
             return Ok(n);
@@ -903,6 +933,9 @@ impl VNode {
                 }
                 pipe_buf.buffer.push_back(b);
                 n += 1;
+            }
+            if n > 0 {
+                pipe_buf.in_gen += 1;
             }
             drop(pipe_buf);
             wake_pipe_waiters();
