@@ -128,6 +128,28 @@ pub static TLB_SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
 /// Number of cores expected to acknowledge (all cores except the initiator).
 pub static TLB_SHOOTDOWN_EXPECTED: AtomicUsize = AtomicUsize::new(0);
 
+/// Bitmask of CPUs that have actually come online: bit 0 set in
+/// `init_bsp`, AP bits set in `ap_entry` just before `active`.
+/// `CPU_COUNT` counts MADT entries even for an AP that never booted
+/// (`boot_aps` marks it unusable but leaves the count untouched), so
+/// masks built from the count alone target a CPU that can never ack.
+/// `shootdown_common` filters targets by this mask (skipped when 0,
+/// i.e. before `init_bsp`). Bits are never cleared -- there is no
+/// CPU-offline path; a panicked CPU keeps its bit and is handled by
+/// the heartbeat check in the shootdown timeout path instead.
+pub static CPU_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Per-CPU liveness heartbeat: bumped on every `timer_tick_on_core`
+/// entry (before the `no_preempt` early return) and every
+/// `cpu_idle_loop_inner` iteration. A live CPU taking interrupts
+/// advances this at least every tick (~1 ms); a CPU halted in the
+/// panic handler (`cli` + `hlt` loop / ACPI poweroff) or wedged in a
+/// long IF=0 section freezes it. The shootdown timeout path samples
+/// these across a confirmation window to tell "target gone" (proceed
+/// loudly) from "target ticking but never took the IPI" (panic).
+pub static CPU_HEARTBEATS: [AtomicU64; MAX_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// PCID shootdown payload (Ferrite SD_* globals): target phys PML4
 /// (0 = legacy all-CPU flush), pcid/tgen for slot refresh, end addr.
 pub static TLB_SD_PML4: AtomicU64 = AtomicU64::new(0);
@@ -405,6 +427,7 @@ pub fn init_bsp() {
     unsafe {
         crate::arch::x86_64::gdt::load_per_cpu(&cpu.gdt);
     }
+    CPU_ONLINE_MASK.fetch_or(1u64 << 0, Ordering::SeqCst);
 }
 
 /// Builds `CPUS[id]` (GDT/TSS, idle stack) for a non-BSP core. Called by the
@@ -541,6 +564,10 @@ pub extern "C" fn ap_entry(_id: u32) -> ! {
         crate::arch::x86_64::apic::lapic_period_us(),
     );
 
+    // Online bit first: a shootdown racing bring-up may target this
+    // CPU from here on (IDT is already loaded above, so the IPI
+    // handler is live); `boot_aps` only counts us once `active` lands.
+    CPU_ONLINE_MASK.fetch_or(1u64 << (cpu_id as usize), Ordering::SeqCst);
     cpu.active.store(true, Ordering::Release);
     drop(slot);
 
@@ -720,6 +747,10 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
 }
 
 pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
+    // Liveness heartbeat (see CPU_HEARTBEATS): bumped even on the
+    // no_preempt early return below so a CPU spinning in a shootdown
+    // wait still reads as alive to a peer's timeout confirmation.
+    CPU_HEARTBEATS[current_cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
     // Shootdown wait in progress on this CPU: tick accounting already
     // happened in the handler; do not schedule away (nested fault ->
     // nested shootdown -> same-CPU lock reentry). IPIs still land.
@@ -1685,6 +1716,9 @@ extern "C" fn idle_stack_top_for(cpu: u64) -> u64 {
 pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
     clear_active_mm(my_id);
     loop {
+        // Liveness heartbeat (see CPU_HEARTBEATS): an idling CPU loops
+        // at least once per LAPIC tick wake (~1 ms via the hlt below).
+        CPU_HEARTBEATS[my_id].fetch_add(1, Ordering::Relaxed);
         // IRQs off for the whole body: with IF=1 a timer tick nesting inside
         // (e.g. while SCHEDULER/XHCI/WORK locks are held below) self-deadlocks
         // this core on the non-reentrant locks. sti() again before hlt/worker
@@ -1982,9 +2016,17 @@ static TLB_SHOOTDOWN_LOCK: crate::arch::sync::spinlock::RawSpinLock<()> =
 /// acks land within the first resend interval; hitting the backstop
 /// means a target is wedged in an IF=0 section whose holder needs
 /// this lock — proceeding then accepts the stale-TLB risk on that
-/// core rather than hanging the guest forever.
+/// core rather than hanging the guest forever. At the backstop a
+/// confirmation window (heartbeats + continued resends) separates a
+/// halted/panicked target (heartbeat frozen: proceed loudly — a
+/// second panic would only mask the primary) from a ticking target
+/// that never took the IPI (panic, as before).
 const TLB_SHOOTDOWN_MAX_SPINS: u64 = 500_000_000;
 const TLB_SHOOTDOWN_RESEND_SPINS: u64 = 1_000_000;
+/// Extra wait after the main budget expires before deciding: resends
+/// continue and target heartbeats are re-sampled at the end (see the
+/// timeout path in `shootdown_common`).
+const TLB_SHOOTDOWN_CONFIRM_SPINS: u64 = 100_000_000;
 
 fn send_ipi_mask(targets: u64, num_cpus: usize) {
     // Fixed delivery mode (DM=000), physical destination mode (bit 11 = 0),
@@ -2010,6 +2052,15 @@ fn shootdown_common(
     all: bool,
 ) {
     let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+    // Never target a CPU that never came online (see CPU_ONLINE_MASK):
+    // legacy all-cores masks derive from CPU_COUNT, which includes
+    // APs `boot_aps` marked unusable. Filtered-out CPUs run no user
+    // Mm, and a late-coming AP loads fresh tables on first dispatch,
+    // so excluding them cannot leave a stale entry in play.
+    let targets = {
+        let online = CPU_ONLINE_MASK.load(Ordering::SeqCst);
+        if online == 0 { targets } else { targets & online }
+    };
 
     // IRQs on across acquire+wait (see lock comment); IF restored below.
     let saved_flags: u64;
@@ -2043,16 +2094,77 @@ fn shootdown_common(
         since_send += 1;
         if since_send >= TLB_SHOOTDOWN_RESEND_SPINS {
             since_send = 0;
+            // Per-round ack accounting. The handler bumps a bare global
+            // counter per IPI received, so a blind resend double-counts
+            // every target that acked the previous round: with a fast
+            // target and a slow one, the fast target's second ack alone
+            // could satisfy `want` while the slow target never flushed.
+            // Resetting before each resend makes completion require one
+            // ack per target within a single round. Acks landing just
+            // after the reset still count (same addr/gen payload, so
+            // semantically correct); acks wiped by the reset are
+            // re-earned on the resend. Residual: a handler preempted
+            // between its payload load and its fetch_add across this
+            // reset can still miscount by one -- closing that needs a
+            // round stamp in the handler (interrupts.rs, out of scope
+            // here; the window is one short IF=0 handler body).
+            TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
             send_ipi_mask(targets, num_cpus);
         }
         if spins > TLB_SHOOTDOWN_MAX_SPINS {
             TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-            // TEMP-DIAG EXPERIMENT (Rank 1): proceeding on timeout
-            // silently keeps stale writable TLB entries alive on the
-            // unacked CPU -- the prime suspect for FF arena corruption
-            // (writes into freed/reused frames). Panic instead, with
-            // per-CPU current-thread state, to name the IF=0 blocker
-            // in one boot. Revert to warn+proceed once diagnosed.
+            // Confirmation window (ffh_v12b diagnosis): a peer panicked
+            // (cpu2 SleepMutex reentry, cli+hlt/poweroff) while this
+            // shootdown waited for it; the unconditional panic below
+            // then fired as a SECOND panic ~7 s later, masking the
+            // primary. Before deciding, keep resending for a bounded
+            // window and re-sample target heartbeats: a target whose
+            // heartbeat is frozen across the whole window is halted,
+            // panicked, or wedged in IF=0 -- the machine is already
+            // lost on that core, and proceeding (loudly) beats a
+            // masking second panic. A target still ticking yet never
+            // acking despite ~100 resends is a genuine IPI anomaly:
+            // keep the panic (proceeding would keep a stale writable
+            // entry alive on a live CPU -- the FF arena corruption
+            // class this panic was added to name).
+            let mut hb_before = [0u64; MAX_CPUS];
+            for cpu in 0..num_cpus {
+                hb_before[cpu] = CPU_HEARTBEATS[cpu].load(Ordering::Relaxed);
+            }
+            let mut cspins: u64 = 0;
+            let mut csince: u64 = 0;
+            while TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) < want
+                && cspins < TLB_SHOOTDOWN_CONFIRM_SPINS
+            {
+                core::hint::spin_loop();
+                cspins += 1;
+                csince += 1;
+                if csince >= TLB_SHOOTDOWN_RESEND_SPINS {
+                    csince = 0;
+                    TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
+                    send_ipi_mask(targets, num_cpus);
+                }
+            }
+            spins += cspins;
+            if TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) >= want {
+                break;
+            }
+            let mut frozen: u64 = 0;
+            for cpu in 0..num_cpus {
+                if targets & (1u64 << cpu) != 0
+                    && CPU_HEARTBEATS[cpu].load(Ordering::Relaxed) == hb_before[cpu]
+                {
+                    frozen |= 1u64 << cpu;
+                }
+            }
+            if frozen != 0 {
+                crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT-PROCEED acks={}/{} targets={:#x} frozen={:#x}",
+                                 if all { "all-cores" } else { "page" }, addr,
+                                 TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen);
+                crate::println!("[SMP] TLB shootdown TIMEOUT-PROCEED addr={:#x} acks={}/{} targets={:#x} frozen={:#x}",
+                                 addr, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen);
+                break;
+            }
             crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT acks={}/{} targets={:#x}",
                              if all { "all-cores" } else { "page" }, addr,
                              TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets);
