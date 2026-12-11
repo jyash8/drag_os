@@ -2092,4 +2092,12 @@ impl FileNode for Ext4Node {
         // number is unique, so the pair identifies the file.
         (self.fs.fs_id << 32) | self.ino as u64
     }
+
+    /// Downcast hook: the mmap fault path (filemmap::read_vnode_snapshot)
+    /// drops the OpenFile lock across `read_at` only for nodes whose
+    /// concrete type is Ext4Node -- the only FileNode whose unlocked
+    /// read is protected by the mutation-generation recheck above.
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
 }

@@ -321,9 +321,11 @@ fn file_size_of(file: &Arc<SpinLock<OpenFile>>) -> u64 {
 /// under the OpenFile lock (pure memory copy — no sleep, and the `Vec` cannot
 /// be snapshotted out). For BlockFile the fd cursor is never touched (the
 /// read is absolute), so concurrent regular read() calls are not disturbed.
-/// For FsNode/BlockFile the OpenFile lock is dropped across the data read
-/// (see `read_vnode_snapshot`): `buf` is zero-initialised by the caller on
-/// the first attempt and re-zeroed before a retry.
+/// For Ext4Node FsNodes and BlockFiles the OpenFile lock is dropped across
+/// the data read (see `read_vnode_snapshot`): `buf` is zero-initialised by
+/// the caller on the first attempt and re-zeroed before a retry. All other
+/// FsNodes keep the original locked read (see the gate in
+/// `read_vnode_snapshot`).
 ///
 /// Returns `None` when the read *failed*, and `Some(n)` when it succeeded
 /// with `n` bytes read. The difference matters: a short read at the end of
@@ -335,10 +337,11 @@ fn read_vnode_snapshot(
     buf: &mut [u8],
     log_magic: bool,
 ) -> Option<usize> {
-    // What can be carried out from under the OpenFile lock. FsNode carries
-    // the node `Arc` (identity = `Arc::ptr_eq` on recheck); BlockFile
-    // carries its (start_sector, size) pair. Everything else is handled
-    // inline under the lock, exactly as before.
+    // What can be carried out from under the OpenFile lock. An Ext4Node
+    // FsNode carries the node `Arc` (identity = `Arc::ptr_eq` on
+    // recheck); BlockFile carries its (start_sector, size) pair.
+    // Everything else -- including non-Ext4 FsNodes -- is handled inline
+    // under the lock, exactly as before.
     enum Snap {
         Fs(alloc::sync::Arc<dyn crate::fs::vfs::FileNode>),
         Block { start_sector: u64, size: usize },
@@ -349,7 +352,35 @@ fn read_vnode_snapshot(
         let snap = {
             let f = file.lock();
             match &f.vnode {
-                VNode::FsNode { node, .. } => Snap::Fs(node.clone()),
+                VNode::FsNode { node, .. } => {
+                    if node.as_any().downcast_ref::<crate::fs::ext4::Ext4Node>().is_some() {
+                        Snap::Fs(node.clone())
+                    } else {
+                        // Locked read (pre-snapshot semantics): only
+                        // Ext4Node::read_at carries generation-recheck
+                        // protection for an unlocked read. Other nodes
+                        // relied on same-fd OpenFile serialization vs
+                        // ftruncate/write (both hold the OpenFile lock):
+                        // Ext2Node drops its inode lock mid-read and
+                        // re-reads the block mapping per block, and
+                        // VfatFile walks the FAT chain lock-free, so a
+                        // concurrent truncate reallocating blocks under
+                        // an unlocked fault read could install a wrong
+                        // page. Keep the OpenFile lock held across
+                        // read_at for them, exactly as before.
+                        match node.read_at(off, buf) {
+                            Ok(n) => {
+                                let end = off.saturating_add(n);
+                                if n < buf.len() && end < node.size() {
+                                    Snap::Done(None)
+                                } else {
+                                    Snap::Done(Some(n))
+                                }
+                            }
+                            Err(_) => Snap::Done(None),
+                        }
+                    }
+                }
                 VNode::BlockFile { start_sector, size, .. } => Snap::Block {
                     start_sector: *start_sector,
                     size: *size,
