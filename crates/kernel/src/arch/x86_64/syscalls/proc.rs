@@ -1556,8 +1556,17 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     let stack_top = image.stack_top;
     let main_bin_end = image.main_bin_end;
 
-    let (frame, new_kernel_stack_top, new_syscall_stack_top) =
-        build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // The new kernel stack + user iretq frame are built LATE (tail,
+    // after destroy_address_space and any ptrace park, immediately
+    // before the divergent switch -- see the tail comment). The
+    // previous early build left the stamped frame resident on a fresh
+    // allocation across cloexec teardown, the destroy batch
+    // frame-free, release_vfork, and an optional park, while this
+    // thread kept executing on its OLD stack and its
+    // `Thread.stack_ptr` field named the new frame: every one of
+    // those windows could clobber the frame contents or the field
+    // (tick save) before `switch_to_stack_and_iretq` read it
+    // (ffh rip=0/cs=8 signature).
 
     let old_cr3_to_destroy;
     // FDs marked `O_CLOEXEC` do not survive exec (Linux closes them in
@@ -1635,9 +1644,10 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     t.lock().gs_base = 0;
     t.lock().pending = 0;
     t.lock().sigqueue.clear();
-    t.lock().stack_ptr = frame;
-    t.lock().kernel_stack_top = new_kernel_stack_top;
-    t.lock().syscall_stack_top = new_syscall_stack_top;
+    // Stack fields (stack_ptr/kernel_stack_top/syscall_stack_top) are
+    // installed at the tail together with the late frame build, so
+    // for the whole destroy/park window this thread's fields still
+    // coherently name the OLD stack it is actually executing on.
     let exec_proc = t.lock().process.clone();
     // Refresh the thread's Mm mirror: Process.mm was swapped to a fresh
     // table above (line ~1320); a stale mirror would fault the new image
@@ -1694,8 +1704,31 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // New image, same Process/PCID: bump generation + shoot down other
     // CPUs still holding old-image entries, then load the new CR3 with
     // its PCID (flushing load; slot refreshes to the new generation).
+    // Pin this CPU against scheduling-away for the rest of the tail:
+    // timer_tick_on_core_inner returns the live frame unchanged while
+    // `no_preempt > 0` (the same guard shootdown_common uses), so no
+    // tick/yield can save, enqueue, or migrate the morph thread
+    // between the fresh frame build below and the divergent iretq.
+    // The ptrace park above is deliberately OUTSIDE the pin (it parks
+    // via the yield/tick path). Balanced by the decrement immediately
+    // before the switch -- this region has no early returns.
+    crate::smp::with_cpu_state(|state| state.no_preempt += 1);
     crate::smp::flush_tlb_all_mm(&exec_proc);
     crate::smp::switch_to_process(&exec_proc);
+
+    // Build the new kernel stack + user iretq frame HERE: after the
+    // old address space is destroyed, after any ptrace park, under
+    // the pin, immediately before the divergent switch. No writer on
+    // any CPU can intervene between this stamp and the iretq.
+    let (frame, new_kernel_stack_top, new_syscall_stack_top) =
+        build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    {
+        let cur =
+            crate::tasks::current_thread().expect("sys_execve: morph thread lost at tail");
+        cur.lock().stack_ptr = frame;
+        cur.lock().kernel_stack_top = new_kernel_stack_top;
+        cur.lock().syscall_stack_top = new_syscall_stack_top;
+    }
     // Linux starts the new image with FS/GS base 0 (start_thread). The
     // Thread fields were reset above (fs_base/gs_base = 0), but the MSRs
     // still hold the PRE-exec thread's bases -- switch_to_stack_and_iretq
@@ -1708,6 +1741,28 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     }
     with_cpu_tss(|tss| set_rsp0(tss, new_kernel_stack_top));
     crate::smp::with_cpu_state(|state| state.kernel_stack = new_kernel_stack_top);
+    // Shape-check the freshly stamped frame before the divergent
+    // iretq (the switch itself has no gate): a zeroed/garbled frame
+    // here faults in-kernel at rip=0 (the ffh signature). Under the
+    // pin nothing can rewrite it between build and here, so a
+    // mismatch means the allocation itself is unsound -- fail loudly
+    // rather than iretq into garbage.
+    {
+        // SAFETY: `frame` is the just-built CpuContext at the top of
+        // the new kernel stack (build_child_kernel_stack contract);
+        // the pin above excludes any concurrent dispatch writer.
+        let ctx = unsafe { &*(frame as *const CpuContext) };
+        assert!(
+            ctx.rip == entry_point
+                && ctx.cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64
+                && ctx.rsp == stack_top
+                && ctx.ss == crate::arch::x86_64::gdt::USER_DATA_SELECTOR as u64
+                && ctx.rflags == 0x202,
+            "exec morph frame stamp verify failed: rip={:#x} cs={:#x} rsp={:#x} ss={:#x} rflags={:#x}",
+            ctx.rip, ctx.cs, ctx.rsp, ctx.ss, ctx.rflags
+        );
+    }
+    crate::smp::with_cpu_state(|state| state.no_preempt -= 1);
     unsafe { switch_to_stack_and_iretq(frame) }
 }
 
