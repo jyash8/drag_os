@@ -746,7 +746,59 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
     usable
 }
 
-pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
+/// Return-address window for yield-vs-timer discrimination (below).
+/// Measured on the current build (nm/objdump of kernel.elf): the
+/// `call timer_tick_on_core` return address sits at
+/// `yield_rust_handler + 6` (fn size 0x1f) and at
+/// `timer_rust_handler + 0x4d0` (fn size 0x52b). 0x80 leaves >10x
+/// margin on the yield side and >10x on the timer side; if either
+/// handler's code before that call changes materially, re-measure
+/// both offsets and re-check this window (same discipline as the
+/// hand-computed trampoline slot offsets, AGENTS.md 16.1).
+const YIELD_CALL_WINDOW: u64 = 0x80;
+
+/// Entry for both LAPIC timer ticks and voluntary `int 0x81` yields:
+/// the only two callers are `timer_rust_handler` and
+/// `yield_rust_handler` in time.rs, and neither passes a flag. The
+/// naked shim discriminates by return address ([rsp] at entry):
+/// yield iff the return address lies within YIELD_CALL_WINDOW bytes
+/// past `yield_rust_handler`'s start AND not within that window
+/// past `timer_rust_handler`'s start (unsigned compares, so a
+/// handler laid out before the other wraps to a huge diff and can
+/// never alias). SysV: rdi=rsp-in (current_stack_ptr) is preserved,
+/// rsi=from_yield is set, tail-jmp to the inner fn. rax/rcx are
+/// caller-saved scratch here (both rust handlers save what they
+/// need across the call). Naked so the shim itself can never be
+/// inlined into a caller and [rsp] is exactly the caller's return
+/// address.
+#[unsafe(naked)]
+pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
+    core::arch::naked_asm!(
+        "mov rsi, qword ptr [rsp]",
+        "mov rcx, {yield_handler}",
+        "sub rsi, rcx",
+        "cmp rsi, {win}",
+        "jae 1f",
+        "mov rax, qword ptr [rsp]",
+        "mov rcx, {timer_handler}",
+        "sub rax, rcx",
+        "cmp rax, {win}",
+        "jb 1f",
+        "mov esi, 1",
+        "jmp 2f",
+        "1:",
+        "xor esi, esi",
+        "2:",
+        "jmp {inner}",
+        yield_handler = sym crate::time::yield_rust_handler,
+        timer_handler = sym crate::time::timer_rust_handler,
+        inner = sym timer_tick_on_core_inner,
+        win = const YIELD_CALL_WINDOW,
+    )
+}
+
+extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) -> u64 {
+    let from_yield = from_yield != 0;
     // Liveness heartbeat (see CPU_HEARTBEATS): bumped even on the
     // no_preempt early return below so a CPU spinning in a shootdown
     // wait still reads as alive to a peer's timeout confirmation.
@@ -1417,10 +1469,15 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // queued candidate has strictly smaller vruntime than it
                 // had at dispatch (only then is preemption worth the
                 // switch cost). Avoids ping-pong thrash under wake storms.
+                // Voluntary yields bypass the gate: the yielder explicitly
+                // offered the CPU, so a <750us-old dispatch must not veto
+                // the offer (RawSpinLock tail-yields starved the lock
+                // holder this way: the gate re-dispatched the waiter
+                // within 750us of every re-dispatch, ffh_v13).
                 let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
                 // SAFETY: _rdtsc is a bare register read.
                 let ran_tsc = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(schedin_tsc);
-                if schedin_tsc != 0 && ran_tsc < min_run_tsc {
+                if !from_yield && schedin_tsc != 0 && ran_tsc < min_run_tsc {
                     // EEVDF: preempt early only for a strictly earlier
                     // deadline than the runner's dispatch-time deadline
                     // (RUN_TO_PARITY shape); heap fallback compares
@@ -1458,11 +1515,20 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             // (not just stopped ones), which is why boot never reached
             // userspace. Loop here instead: put the stopped thread back and
             // pick the next candidate while the locks are already held.
+            // Yield exclusion state: at most one forced re-pick
+            // excluding `current` per yield tick (see same-thread arm
+            // below). The re-pick's winner rides in `preset_next` so
+            // it takes the same frame check / dispatch path as a
+            // normal pick_next winner.
+            let mut yield_excluded = false;
+            let mut preset_next: Option<crate::tasks::ThreadHandle> = None;
             loop {
                 // Scoped guard (see block-pop site): the None arm
                 // diverges into cpu_idle_loop and must not carry the
                 // RQS lock into it.
-                let mut next = match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
+                let next = match preset_next.take() {
+                    Some(p) => p,
+                    None => match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
                     Some(n) => n,
                     None => {
                         // Nothing runnable. `current` was enqueued above
@@ -1485,6 +1551,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             crate::arch::x86_64::cpu::sti();
                         }
                         cpu_idle_loop(cpu_id as usize);
+                    }
                     }
                 };
                 crate::tasks::check_thread(&next.lock(), "cfs-pop");
@@ -1519,6 +1586,32 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
 
                 // If the scheduler picked the exact same thread, avoid context switch overhead
                 if next.lock().id == curr_id && !is_zombie {
+                    // Voluntary yield, first exclusion attempt: `next`
+                    // IS current, already popped by pick_next above
+                    // (Running, unlinked). One more pick therefore
+                    // excludes it by construction. If another runnable
+                    // thread exists, requeue current (Running->Runnable,
+                    // preempt=true -- the same transition the enqueue
+                    // above did) and dispatch the winner instead; the
+                    // spinlock waiter's vruntime charge then makes the
+                    // holder win within a round or two. If the queue
+                    // held only current (or only stopped threads, which
+                    // pick_next skips), resume current below -- the
+                    // yield-to-self case, no idle spin. `yield_excluded`
+                    // bounds this to one retry: after a STOPPED winner
+                    // is requeued and we loop back here, current may
+                    // legitimately resume.
+                    if from_yield && !yield_excluded {
+                        yield_excluded = true;
+                        match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
+                            Some(other) => {
+                                crate::sched::rq_push(cpu_id as usize, &next, true);
+                                preset_next = Some(other);
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
                     // Deliver pending signals on the current thread's own frame.
                     // `next` IS that thread (it was just popped from the queue we
                     // enqueued `current` into, and `current.lock().stack_ptr` was set to
