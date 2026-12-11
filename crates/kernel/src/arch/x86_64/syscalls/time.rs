@@ -110,8 +110,11 @@ pub(super) fn sys_timer_create(clockid: i32, sevp: *const u8, timer_id: *mut i32
     match notify {
         SIGEV_SIGNAL | SIGEV_THREAD_ID => {
             // SIGKILL/SIGSTOP cannot be caught, so they are not valid sigevent
-            // signals (Linux rejects them too).
-            if signo < 1 || signo > 31 || signo == 9 || signo == 19 {
+            // signals (Linux rejects them too). Real-time signals
+            // (SIGRTMIN..SIGRTMAX = 32..=64) are valid timer signals —
+            // glibc clients commonly arm timers with SIGRTMIN — and the
+            // u64 pending mask indexed by signo-1 covers them.
+            if signo < 1 || signo > 64 || signo == 9 || signo == 19 {
                 return EINVAL;
             }
         }

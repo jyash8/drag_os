@@ -11,8 +11,8 @@ use crate::fs::vfs::{OpenFile, VNode};
 use crate::tasks::{block_current_thread, PendingBlock};
 
 use super::{
-    EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EADDRINUSE, ECONNREFUSED, EDESTADDRREQ, EINPROGRESS,
-    EINVAL, ENOENT, ENOTSOCK, EOPNOTSUPP, EPROTONOSUPPORT,
+    EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EADDRINUSE, ECONNREFUSED, EDESTADDRREQ, EFAULT,
+    EINPROGRESS, EINVAL, ENOENT, ENOTSOCK, EOPNOTSUPP, EPROTONOSUPPORT,
 };
 use super::epoll::{EPOLLRDHUP, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLERR};
 
@@ -3108,6 +3108,60 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             Err(e) => return e,
         }
     }
+}
+
+/// 307 sendmmsg(fd, msgvec, vlen, flags)
+///
+/// Loops `sys_sendmsg` over each `struct mmsghdr` (64 bytes on x86_64:
+/// the 56-byte msghdr plus `msg_len` at offset 56). Returns the number
+/// of messages sent; stops at the first error, returning the count
+/// already sent when at least one message succeeded, otherwise the
+/// error itself — Linux `__sys_sendmmsg` semantics. Per-message results
+/// are stored back: `msg_len` (offset 56) = bytes sent by that message,
+/// `msg_flags` (offset 48) = 0 (our sendmsg never reports MSG_CTRUNC
+/// and similar flags).
+///
+/// Deviations (documented, minimal): the whole msgvec array is validated
+/// readable+writable before any send, so a bad pointer is EFAULT with
+/// nothing sent, where Linux copies each element as it goes and faults
+/// per-element; MSG_WAITFORONE is ignored (treated as 0 — blocking
+/// sends already wait per message inside sys_sendmsg, so the only
+/// difference is for nonblocking sockets where Linux would wait for
+/// the first message to become sendable before attempting the rest).
+///
+/// # Safety
+/// The msgvec range is validated readable and writable below before any
+/// element pointer is dereferenced or written.
+pub fn sys_sendmmsg(fd: u64, msgvec: u64, vlen: u32, flags: u64) -> u64 {
+    const MMSGHDR_SZ: usize = 64;
+    if vlen == 0 {
+        return 0;
+    }
+    let total = (vlen as usize).checked_mul(MMSGHDR_SZ);
+    let total = match total {
+        Some(t) => t,
+        None => return EFAULT,
+    };
+    if msgvec == 0
+        || !crate::memory::space::validate_user_read_range(msgvec, total)
+        || !crate::memory::space::validate_user_write_range(msgvec, total)
+    {
+        return EFAULT;
+    }
+    let mut sent: u64 = 0;
+    for i in 0..vlen as u64 {
+        let elem = msgvec.wrapping_add(i * MMSGHDR_SZ as u64);
+        let r = sys_sendmsg(fd, elem, flags);
+        if (r as i64) < 0 {
+            return if sent > 0 { sent } else { r };
+        }
+        unsafe {
+            (elem.wrapping_add(48) as *mut i32).write_unaligned(0);
+            (elem.wrapping_add(56) as *mut u32).write_unaligned(r.min(u32::MAX as u64) as u32);
+        }
+        sent += 1;
+    }
+    sent
 }
 
 /// 47
