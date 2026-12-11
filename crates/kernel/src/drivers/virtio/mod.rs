@@ -6,7 +6,7 @@ pub mod net;
 
 use core::{
     ptr::{read_volatile, write_volatile},
-    sync::atomic::{fence, Ordering},
+    sync::atomic::{fence, AtomicBool, Ordering},
 };
 
 use shared::{
@@ -56,6 +56,57 @@ const STATUS_FEATURES_OK: u8 = 8;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 2;
 
+/// First PFN at/above 4 GiB: DMA blocks must lie in `[0, DMA32_MAX_PFN)`.
+const DMA32_MAX_PFN: u64 = (1u64 << 32) / PAGE_SIZE;
+
+/// Set once the below-4GiB fast path has missed and logged its fallback.
+static DMA32_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Allocate `pages` physically-contiguous buddy pages for DMA,
+/// preferring a pow2 block wholly below 4 GiB
+/// (`BootInfoFrameAllocator::alloc_in_range`, Ferrite parity).
+///
+/// Below-4GiB matters where a consumer truncates DMA addresses to
+/// 32 bits (e.g. `VirtQueue::new`'s queue-register writes) and for
+/// any future legacy/transitional device with a 32-bit DMA mask;
+/// modern virtio descriptors carry full u64 addresses. At <=4 GiB
+/// of RAM this is inert (every frame qualifies); on larger hosts
+/// it keeps DMA bases representable. Falls back to unconstrained
+/// `alloc_pages` on a range miss (logged once) so exhaustion
+/// below 4 GiB degrades to the previous behaviour instead of
+/// failing allocations that above-4GiB RAM could satisfy.
+///
+/// `alloc_in_range` is order-based (pow2, order <= MAX_ORDER) and
+/// marks the whole pow2 block allocated, where `alloc_pages(count)`
+/// marks only `count` pages; larger requests keep the
+/// `alloc_pages` path (incl. its MAX_ORDER pair assembly).
+/// `DmaBuf` has no free path today, so nothing to re-balance; a
+/// future drop freeing `pages` stays block-symmetric
+/// (`dealloc_pages` frees `ceil_pow2(pages)`), with only the pow2
+/// tail's ALLOC meta and `alloc_count` stats differing.
+fn alloc_dma_pages(pages: usize) -> Option<PhysAddr> {
+    if pages == 0 {
+        return None;
+    }
+    let mut guard = FRAME_ALLOCATOR.lock();
+    if pages <= (1usize << crate::memory::frame::MAX_ORDER) {
+        let mut order = 0usize;
+        while (1usize << order) < pages {
+            order += 1;
+        }
+        if let Ok(phys) = guard.alloc_in_range(order, 0, DMA32_MAX_PFN) {
+            return Some(phys);
+        }
+        if !DMA32_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::dprintln!(
+                "[dma] no below-4GiB block for {} pages; unconstrained fallback",
+                pages
+            );
+        }
+    }
+    guard.alloc_pages(pages, PAGE_SIZE).ok()
+}
+
 /// Physically-contiguous DMA buffer, reached through the HHDM mapping.
 pub struct DmaBuf {
     phys: PhysAddr,
@@ -66,7 +117,7 @@ pub struct DmaBuf {
 impl DmaBuf {
     pub fn new(bytes: usize) -> Option<Self> {
         let pages = bytes.div_ceil(PAGE_SIZE as usize);
-        let phys = FRAME_ALLOCATOR.lock().alloc_pages(pages, PAGE_SIZE).ok()?;
+        let phys = alloc_dma_pages(pages)?;
         let virt = VirtAddr::new(HHDM_BASE.0 + phys.0);
         // SAFETY: frames are freshly allocated DMA memory; zeroing
         // matches the virgin-RAM assumption ring initialization
@@ -84,13 +135,15 @@ impl DmaBuf {
 
     /// DMA buffer aligned to `align` (must be a multiple of PAGE_SIZE).
     /// Over-allocates and rounds the physical base up; head pages are wasted.
+    /// The raw block goes through `alloc_dma_pages`: when the
+    /// below-4GiB path hits, the rounded window still ends below
+    /// 4 GiB (phys < raw + align and the over-allocation covers it);
+    /// `align` larger than the pow2 block merely wastes more head,
+    /// exactly as the unconstrained path did.
     pub fn new_aligned(bytes: usize, align: usize) -> Option<Self> {
         let pages = bytes.div_ceil(PAGE_SIZE as usize);
         let extra = align / PAGE_SIZE as usize;
-        let raw = FRAME_ALLOCATOR
-            .lock()
-            .alloc_pages(pages + extra, PAGE_SIZE)
-            .ok()?;
+        let raw = alloc_dma_pages(pages + extra)?;
         let phys = PhysAddr::new((raw.0 + align as u64 - 1) & !(align as u64 - 1));
         let virt = VirtAddr::new(HHDM_BASE.0 + phys.0);
         // SAFETY: see new() — DMA memory must start zeroed.
