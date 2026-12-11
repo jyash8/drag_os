@@ -648,6 +648,22 @@ fn clear_active_mm(my_id: usize) {
     with_cpu_state(|st| st.active_mm_cr3 = 0);
 }
 
+/// Switch this CPU to the kernel CR3 and clear its active_mm tracking
+/// (the exit half of `switch_to_process` for guard-free callers such
+/// as the io_uring workers). Mirrors the park/idle sites: load the
+/// kernel CR3 first, then clear the active_cpus bit, so the bit is
+/// never cleared while this CPU still runs the old tables.
+pub(crate) fn switch_to_kernel_cr3() {
+    unsafe {
+        // SAFETY: KERNEL_CR3 is the kernel PML4 (kernel half mapped);
+        // the caller runs kernel code, so the load itself is valid.
+        if read_cr3() != crate::arch::x86_64::cpu::KERNEL_CR3 {
+            crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
+        }
+    }
+    clear_active_mm(current_cpu_id() as usize);
+}
+
 pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
     // Shootdown wait in progress on this CPU: tick accounting already
     // happened in the handler; do not schedule away (nested fault ->
