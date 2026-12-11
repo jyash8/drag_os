@@ -536,6 +536,19 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 }
             }
         }
+        // Lazy vmalloc (kernel-only): a not-present fault in the
+        // vmalloc window on a registered range demand-installs a
+        // zeroed frame. Checked before file/anon dispatch: kernel
+        // VAs have no VMA, and the anon path must never install a
+        // USER page over a kernel demand placeholder. Guarded
+        // !from_user — a user-mode touch of the kernel window must
+        // never take this path (it would still fault as protection
+        // on retry, but never claim the page as user-owned work).
+        if !from_user && crate::memory::vmalloc::is_vmalloc(cr2) {
+            if crate::memory::vmalloc::vmalloc_fault(cr2, HHDM_BASE.0) {
+                return;
+            }
+        }
         // Try file-backed demand paging first (mmap of a regular file).
         let _pf_file = crate::prof::span(crate::prof::P::FaultFileRead);
         let dispatch_res = crate::memory::filemmap::dispatch_demand_fault(fault_mm.as_ref(), cr2, is_write);
