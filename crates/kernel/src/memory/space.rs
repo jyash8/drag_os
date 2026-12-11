@@ -25,6 +25,13 @@ pub fn mapper_for(cr3: PhysAddr) -> Mapper<'static> {
     )
 }
 
+/// CONTRACT: caller holds the mm lock WRITE, or exclusively owns
+/// `cr3` (elf loader building a fresh address space before siblings
+/// can fault it). The huge-split below relies on that exclusion —
+/// every mem/filemmap caller holds mm-write across this call — and
+/// deliberately takes NO page-table lock: callers pass a held
+/// FRAME_ALLOCATOR guard, so PT (FRAME->PT) would invert the
+/// documented mm->PT->FRAME order.
 pub fn map_demand_range(
     cr3: PhysAddr,
     start: u64,
@@ -33,7 +40,34 @@ pub fn map_demand_range(
     allocator: &mut impl FrameAllocator,
 ) {
     let mut mapper = mapper_for(cr3);
+    // Mapper::ensure_pt is huge-blind (shared/mapper.rs): a present
+    // 2MiB PMD would be returned as the PT and the placeholder store
+    // below would land in user frame 0 of the huge block (the
+    // map-over-huge corruption shape). Split any huge PMD overlapping
+    // the range first — plain split under the caller's mm-write /
+    // exclusive-CR3 exclusion (fork-split precedent in
+    // fork_address_space_with_vmas), with the caller's allocator;
+    // if the split fails (PT-frame OOM) skip the chunk's pages
+    // instead of corrupting the block: they stay covered by the
+    // huge PMD.
+    let mut cur_chunk = u64::MAX;
+    let mut skip_until = 0u64;
     for page in (start..end).step_by(PAGE_SIZE as usize) {
+        let chunk = page & !(HUGE_SIZE - 1);
+        if chunk != cur_chunk {
+            cur_chunk = chunk;
+            if huge_pmd_cr3(cr3, page).is_some() {
+                if let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(page)) {
+                    split_pmd_huge_entry(pmd, HHDM_BASE.0, allocator);
+                }
+                if huge_pmd_cr3(cr3, page).is_some() {
+                    skip_until = chunk.saturating_add(HUGE_SIZE);
+                }
+            }
+        }
+        if page < skip_until {
+            continue;
+        }
         let _ = mapper.map_demand_4k(allocator, VirtAddr(page), flags);
     }
 }
@@ -574,6 +608,34 @@ pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
 // * Read faults never install huge (zero-page path unchanged, 4K); a
 //   read-first-touch of a chunk therefore disables promotion for it
 //   (a present zero/COW leaf aborts sentinelization) — accepted subset.
+// * ROOT-CAUSE NOTE (FF exec PF on the merged tree, ffh_all): firefox-bin
+//   exec died instantly with a kernel PF on a static (SOCK_WQS) under a
+//   garbage dispatch frame (rip=user-stack-top, cs/rsp=heap object) after
+//   a preceding rip=0 GP. Two code-confirmed hazards fit: (i) the exec
+//   load window — HW CR3 and process.cr3 are the NEW pml4 while the
+//   fault path still resolves eligibility through the Thread.mm mirror
+//   (OLD Mm) until the exec tail refreshes it (`huge_tables_consistent`
+//   below now declines promotion on any such mismatch); (ii) huge-blind
+//   mapper walks (`ensure_pt`): any map_4k/map_demand_4k over a huge PMD
+//   writes PTEs into block frame 0 — if that frame has been freed and
+//   reused as a heap kernel stack/Thread, the write lands in a live
+//   dispatch frame, matching the PF-DIAG signature exactly. The
+//   fault-path sites were re-checked under the PT lock (918255f);
+//   `map_demand_range` now splits-or-skips above. Remaining map_range
+//   callers in io_uring/loader/sysv still walk huge-blind, so
+//   THP_ENABLED stays FALSE (gate in `try_huge_anon_install`): a
+//   disabled-but-correct THP beats an enabled-corrupt one. The
+//   orphaned-PT leak per promotion is retained: lock-free demand-CAS
+//   walkers hold leaf pointers into it with no grace-period
+//   reclamation, so freeing it cannot be proven safe.
+
+/// Master gate for 2MiB huge-anon promotion. FALSE since the FF exec
+/// PF (see ROOT-CAUSE NOTE in the section header above): the remaining
+/// huge-blind `map_range` caller audit (io_uring/loader/sysv in
+/// shared/mapper.rs `ensure_pt` shape) is outstanding, so promotion
+/// stays disabled-but-correct until that closes. Flip to true only
+/// together with that audit.
+const THP_ENABLED: bool = false;
 
 const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
 const HUGE_PAGES: u64 = HUGE_SIZE / PAGE_SIZE;
@@ -714,6 +776,29 @@ pub fn split_huge_at(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> bool {
     ok
 }
 
+/// Split every huge PMD overlapping `[start, end)` in `cr3`.
+/// Returns false iff a huge PMD remains afterwards (PT-frame OOM);
+/// callers that cannot tolerate a surviving PMD (mprotect downgrade,
+/// mremap MAYMOVE) must fail the syscall instead of proceeding
+/// huge-blind. Caller holds the mm lock (read or write).
+pub fn split_huge_range(cr3: PhysAddr, start: u64, end: u64, phys_offset: u64) -> bool {
+    if start >= end {
+        return true;
+    }
+    let mut chunk = start & !(HUGE_SIZE - 1);
+    while chunk < end {
+        split_huge_at(cr3, chunk, phys_offset);
+        if huge_pmd_cr3(cr3, chunk).is_some() {
+            return false;
+        }
+        match chunk.checked_add(HUGE_SIZE) {
+            Some(n) => chunk = n,
+            None => break,
+        }
+    }
+    true
+}
+
 /// Sentinel word for one demand-placeholder leaf: COW sentinel (the
 /// word every installer classifies as "breaker mid-install, never
 /// overwrite") carrying the global zero frame's address so even a
@@ -816,6 +901,25 @@ enum HugeOutcome {
     Decline,
 }
 
+/// True iff the faulting `mm` is still the mm whose tables the CPU is
+/// walking. Promotion walks `read_cr3()` tables but takes eligibility
+/// from `mm`; those disagree during the exec load window (HW CR3 and
+/// process.cr3 already the new pml4, Thread.mm mirror still the old
+/// Mm — see section header) and for foreign-mm kernel-worker faults
+/// (stash mm, KERNEL_CR3 walked). `try_lock` only: a contended
+/// process.lock on the fault path declines promotion (the 4K path
+/// remains, and it tolerates the mismatch the same way it always
+/// has). Any doubt returns false.
+fn huge_tables_consistent(mm: &Arc<crate::memory::vma::Mm>) -> bool {
+    let Some(proc) = crate::tasks::fault_process() else {
+        return false;
+    };
+    let Some(p) = proc.try_lock() else {
+        return false;
+    };
+    Arc::ptr_eq(&p.mm, mm) && p.cr3 == read_cr3()
+}
+
 /// Try to satisfy the aligned anon write fault at `cr2` with one 2 MiB
 /// huge PMD entry. Caller has already proven VMA eligibility
 /// (`Vma::huge_chunk_eligible`) and holds mm READ (via
@@ -824,6 +928,9 @@ enum HugeOutcome {
 /// (alloc failure, PT leaves already faulted in, races) returns
 /// `Decline` and the caller runs the unchanged 4K path.
 fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
+    if !THP_ENABLED {
+        return HugeOutcome::Decline;
+    }
     let chunk = cr2;
     let cr3 = read_cr3();
     let peek = pmd_entry_copy(cr3, chunk);
@@ -2241,7 +2348,8 @@ pub fn demand_paging_fault_with_source(
                     return false;
                 }
                 Some(vma) => {
-                    huge_eligible = vma.huge_chunk_eligible(cr2);
+                    huge_eligible = vma.huge_chunk_eligible(cr2)
+                        && huge_tables_consistent(mm);
                     vma.prot != 0
                 }
                 None => false,
