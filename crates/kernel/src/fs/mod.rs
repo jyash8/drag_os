@@ -62,14 +62,19 @@ pub fn sync_all() {
     // scrutinee-temporary guard alive across the whole body (AGENTS.md
     // §16.12) while the flush parks in blk io -- an irqsave holder parked
     // across the transfer (BLK_DEV precedent).
-    if let Some(fs) = MOUNTED_EXT4.lock().clone() {
+    // Scoped-block clone-out (NOT lock().clone() in the if-let
+    // scrutinee: that temporary guard would still live across the body).
+    let fs4 = { MOUNTED_EXT4.lock().clone() };
+    if let Some(fs) = fs4 {
         let _ = fs.sync_all();
     }
-    if let Some(fs) = MOUNTED_EXT2.lock().clone() {
+    let fs2 = { MOUNTED_EXT2.lock().clone() };
+    if let Some(fs) = fs2 {
         let _ = fs.cache.sync();
         let _ = fs.update_superblock();
     }
-    if let Some(fs) = MOUNTED_VFAT.lock().clone() {
+    let fsv = { MOUNTED_VFAT.lock().clone() };
+    if let Some(fs) = fsv {
         let _ = fs.sync_all();
     }
 }
