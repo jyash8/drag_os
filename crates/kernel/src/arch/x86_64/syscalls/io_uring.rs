@@ -555,10 +555,14 @@ fn map_pages_at_new_vaddr(cr3: u64, phys_list: &[u64]) -> Result<u64, u64> {
     let aligned = align_up(size, PAGE_SIZE);
 
     let uaddr = with_current_process(|p| {
-        let base = p.mmap_base.0;
-        p.mmap_base = VirtAddr(base + aligned);
-
         let mut vg = p.mm.vmas.lock();
+        let base = vg
+            .find_range(p.mmap_base.0, aligned)
+            .unwrap_or(p.mmap_base.0);
+        match base.checked_add(aligned) {
+            Some(nb) => p.mmap_base = VirtAddr(nb),
+            None => return Err(ENOMEM),
+        }
         let mut va = base;
         for &phys in phys_list {
             let vma = Vma {

@@ -17,7 +17,7 @@ use crate::arch::{
         tss::TaskStateSegment,
     },
 };
-use crate::tasks::{Thread, THREAD_FRAME_SIZE, STOPPED};
+use crate::tasks::{Thread, THREAD_FRAME_SIZE, PURGE_KILLED, STOPPED};
 
 /// Maximum number of logical CPUs the kernel supports at compile time.
 ///
@@ -1023,7 +1023,13 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                 // linked it): fall through to dispatch either way.
             }
 
-            if let Some(mut next) = crate::sched::RQS[cpu_id as usize].lock().pick_next() {
+            // Scope the guard: a scrutinee-temporary guard would live
+            // through the whole body below and still be held when the
+            // stack_ptr==0/None arms diverge into cpu_idle_loop —
+            // leaking RQS[k] held into the idle loop (self-deadlock
+            // on its first pick lock).
+            let block_next = { crate::sched::RQS[cpu_id as usize].lock().pick_next() };
+            if let Some(mut next) = block_next {
                 crate::tasks::check_thread(&next.lock(), "block-pop");
                 if next.lock().stack_ptr == 0 {
                     { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
@@ -1099,7 +1105,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                 // breaks to idle with it safely queued.
                                 crate::tasks::fault_stash_clear();
                                 { let h = next_opt.take().unwrap(); crate::sched::rq_push(cpu_id as usize, &h, true); }
-                                match crate::sched::RQS[cpu_id as usize].lock().pick_next() {
+                                match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
                                     Some(mut n) => {
                                         if n.lock().stack_ptr == 0 {
                                             { n.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &n, true); }
@@ -1139,6 +1145,12 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             let t = next_opt.take().unwrap();
                             drop(cpu_slot);
                             crate::tasks::set_current_thread(Some(t));
+                            if code == PURGE_KILLED {
+                                // Exec-purged running sibling died at
+                                // its user boundary: thread-only exit,
+                                // the exec'd leader must survive.
+                                crate::tasks::exit_current_thread(128 + 9);
+                            }
                             crate::tasks::exit_signal(code - 128);
                         }
                     }
@@ -1238,7 +1250,10 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             // userspace. Loop here instead: put the stopped thread back and
             // pick the next candidate while the locks are already held.
             loop {
-                let mut next = match crate::sched::RQS[cpu_id as usize].lock().pick_next() {
+                // Scoped guard (see block-pop site): the None arm
+                // diverges into cpu_idle_loop and must not carry the
+                // RQS lock into it.
+                let mut next = match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
                     Some(n) => n,
                     None => {
                         // Nothing runnable. `current` was enqueued above
@@ -1325,6 +1340,9 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                             let t = next;
                             drop(cpu_slot);
                             crate::tasks::set_current_thread(Some(t));
+                            if code == PURGE_KILLED {
+                                crate::tasks::exit_current_thread(128 + 9);
+                            }
                             crate::tasks::exit_signal(code - 128);
                         }
                     }
@@ -1399,6 +1417,9 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         let t = next;
                         drop(cpu_slot);
                         crate::tasks::set_current_thread(Some(t));
+                        if code == PURGE_KILLED {
+                            crate::tasks::exit_current_thread(128 + 9);
+                        }
                         crate::tasks::exit_signal(code - 128);
                     }
                 };
@@ -1710,6 +1731,9 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
             // exit_current_thread clears it afterwards.
             install_current_atomic(cpu_slot.as_mut().unwrap(), Some(t));
             drop(cpu_slot);
+            if code == PURGE_KILLED {
+                crate::tasks::exit_current_thread(128 + 9);
+            }
             crate::tasks::exit_signal(code - 128);
         }
     };

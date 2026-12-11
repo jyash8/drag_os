@@ -65,6 +65,33 @@ pub fn mark_dead(t: &ThreadHandle) {
     force_state(t, ST_DEAD, OC_OFF);
 }
 
+/// Set WAKE_PENDING on a RUNNING task (the wake side of the packed
+/// word): the owner CPU consumes it at its next tick park/preempt
+/// check and resumes in place instead of sleeping. Used by exec
+/// purge for a running sibling: combined with `purge_killed`, the
+/// tick's WP consumption clears any mid-park pending_block so the
+/// thread reaches its resume boundary (and dies there) instead of
+/// parking into a wait queue nobody will wake again. No-op unless
+/// RUNNING without WP already.
+pub fn set_wake_pending(t: &ThreadHandle) {
+    let cell = sched_state_ref(t);
+    let mut cur = cell.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        if (cur & 0xff) != ST_RUNNING || ((cur >> 8) & 0xff) == OC_WAKE_PENDING {
+            return;
+        }
+        match cell.compare_exchange_weak(
+            cur,
+            pack_state(ST_RUNNING, OC_WAKE_PENDING),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(v) => cur = v,
+        }
+    }
+}
+
 /// Clear a pending wake (WAKE_PENDING -> ON), preserving task state.
 /// Used when a wake lands while the task is running: the park branch
 /// consumes it to skip parking, resume arms clear it on immediate
@@ -211,9 +238,9 @@ impl PerCpuRunQueue {
             }
         }
         if self.tree.contains(node) {
-            // Unreachable under the CAS discipline (linked here would
-            // imply state was Runnable). Belt-and-suspenders: the task
-            // is queued exactly once in this tree, matching Runnable.
+            // Unreachable under the CAS discipline (linked anywhere
+            // would imply state was Runnable). Belt-and-suspenders:
+            // the task is queued exactly once, matching Runnable.
             return;
         }
         {
@@ -236,6 +263,9 @@ impl PerCpuRunQueue {
             // Tree self-reference: the intrusive node must keep the
             // Thread alive while linked (raw NodePtr otherwise).
             g.rq_self = Some(t.clone());
+            // Owning-tree tag (see RbLinks.owner): remove() on other
+            // CPUs' queues must not erase this node from their trees.
+            g.rb.owner = &self.tree as *const _ as u64;
         }
         debug_assert!(
             alloc::sync::Arc::strong_count(t) >= 2,
@@ -363,17 +393,29 @@ impl PerCpuRunQueue {
     /// Erase a specific linked thread and mark it Dead (exec purge /
     /// exit paths). Iterative.
     pub fn remove(&mut self, t: &ThreadHandle) {
-        // Containment check FIRST: erase() keys off the node's global
-        // in_tree flag, so calling it on a tree that does not contain
-        // the node (purge loops all CPUs) splices the node's real tree
-        // links into THIS tree -- corrupting both (link cycles ->
-        // collect_nodes Vec growth -> capacity overflow panic).
+        // Owner check FIRST: erase() keys off the node's GLOBAL
+        // in_tree flag, so calling it on a tree that does not own the
+        // node (purge loops all CPUs) splices the node's real links
+        // into THIS tree and underflows this tree's len -- corrupting
+        // both trees (link cycles, len wrap -> collect_nodes
+        // capacity-overflow panic). contains() cannot express this
+        // (it reads the same global flag); the owner tag set at
+        // enqueue is the membership proof.
         let node = alloc::sync::Arc::as_ptr(t);
-        if self.tree.contains(node) {
+        let mine = {
+            let g = t.lock();
+            g.rb.in_tree && g.rb.owner == (&self.tree as *const _ as u64)
+        };
+        if mine {
             self.tree.erase(node);
+            // Clear the tree self-ref only on the tree that actually
+            // unlinked it (still-linked nodes keep their keepalive).
+            t.lock().rq_self = None;
         }
-        t.lock().rq_self = None;
-        mark_dead(t);
+        // NOTE: no mark_dead here. The caller (exec purge) decides:
+        // a sibling RUNNING on another CPU must not be marked Dead
+        // mid-syscall (tick-time exit would leak its raw locks);
+        // purge gives it boundary death instead.
     }
 
     /// Steal the minimum from this (locked) queue for an idle peer:

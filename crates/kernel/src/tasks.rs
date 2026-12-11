@@ -929,6 +929,13 @@ pub struct Thread {
     /// eliminating the SMP race where another CPU's timer interrupt could steal
     /// a blocking request that belongs to a different core.
     pub pending_block: Option<PendingBlock>,
+    /// Exec-purge boundary death: set by purge_threads_from_queues on
+    /// a sibling that was RUNNING on another CPU at exec time.
+    /// resume_with_signals turns it into PURGE_KILLED at the next
+    /// user-mode boundary, so the thread finishes its current
+    /// syscall (dropping locks) before dying thread-only. Not set
+    /// for non-running siblings (those are marked Dead directly).
+    pub purge_killed: bool,
     /// Last syscall number entered by this thread (0 = none yet).
     /// Written once per syscall entry (write-back with the entry clone);
     /// read by the NMI hang dump to show what parked threads were doing.
@@ -1032,6 +1039,7 @@ impl Clone for Thread {
             nice: self.nice,
             vruntime: self.vruntime,
             pending_block: self.pending_block,
+            purge_killed: self.purge_killed,
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
             sched_state: core::sync::atomic::AtomicU32::new(
@@ -1102,6 +1110,7 @@ impl Thread {
             nice,
             vruntime: 0,
             pending_block: None,
+            purge_killed: false,
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
             sched_state: core::sync::atomic::AtomicU32::new(crate::sched_rq::pack_state(
@@ -3298,6 +3307,12 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
     }
     if !can_deliver(sp) {
         return Ok(sp);
+    }
+    // Exec-purged running sibling: die here, at the user boundary,
+    // thread-only. Kernel frames never reach this (can_deliver
+    // above), so the current syscall always completes first.
+    if t.purge_killed {
+        return Err(PURGE_KILLED);
     }
     match deliver_pending(t, sp) {
         Delivery::None | Delivery::Handled => Ok(sp),

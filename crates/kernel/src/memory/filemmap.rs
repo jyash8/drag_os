@@ -134,24 +134,33 @@ pub fn mmap_file(
         let proc = t.lock().process.clone();
         let mut p = proc.lock();
 
+        // Hold the VMA lock across the whole check/remove/insert
+        // sequence (and the gap search below) so a concurrent fault
+        // snapshot can never observe the half-updated list and a
+        // concurrent mmap cannot steal the chosen gap (order:
+        // mm-write -> process.lock() -> vmas).
+        let mut vg = p.mm.vmas.lock();
+
+        // mmap_base write is deferred until after the vg guard drops
+        // below (guard borrows p.mm; process.lock is held throughout,
+        // so the deferral is atomic w.r.t. other mmaps).
+        let mut pending_bump: Option<u64> = None;
         let vaddr = if (flags & MAP_FIXED) != 0 {
             addr
         } else {
-            let base = p.mmap_base.0;
-            // Overflow-check the mmap bump pointer.
+            // Gap allocation from mmap_base (wrap once), not a blind
+            // bump: the bump marched into occupied reservations and
+            // then failed every mmap with ENOMEM.
+            let base = vg
+                .find_range(p.mmap_base.0, aligned_len)
+                .unwrap_or(p.mmap_base.0);
             let new_base = match base.checked_add(aligned_len) {
                 Some(v) => v,
                 None => return ENOMEM,
             };
-            p.mmap_base = shared::memory::address::VirtAddr(new_base);
+            pending_bump = Some(new_base);
             base
         };
-
-        // Hold the VMA lock across the whole check/remove/insert sequence
-        // so a concurrent fault snapshot can never observe the
-        // half-updated list (order: mm-write -> process.lock() -> vmas).
-        // Taken after the mmap_base bump above (which mutates `p`).
-        let mut vg = p.mm.vmas.lock();
 
         // MAP_FIXED_NOREPLACE with aligned nonzero hint: EEXIST on overlap.
         if (flags & 0x100000) != 0 && (flags & MAP_FIXED) == 0 && addr != 0 && addr % PAGE_SIZE as u64 == 0 {
@@ -184,6 +193,10 @@ pub fn mmap_file(
             Ok(_) => vaddr,
             Err(_) => ENOMEM,
         };
+        drop(vg);
+        if let Some(nb) = pending_bump {
+            p.mmap_base = shared::memory::address::VirtAddr(nb);
+        }
 
         (vaddr, need_unmap, cr3, res)
     };

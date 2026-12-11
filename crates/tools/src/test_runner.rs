@@ -235,6 +235,18 @@ TestCase {
             timeout_secs: 120,
             gl_only: false,
         },
+        // Firefox-shaped VM pressure: VA churn past 2GiB against a
+        // PROT_NONE reservation (bump-march ENOMEM regression),
+        // mprotect JIT flipping, fork/COW storms, thread churn,
+        // fork+exec bursts purging RUNNING siblings (exec-boundary
+        // death regression), 1GiB split/remap. Watchdog in-probe.
+        TestCase {
+            name: "vmstress_probe",
+            command: "/usr/bin/vmstress_probe; echo VM_RC=$?",
+            expected: &["VM_START GAPMARCH", "VM_GAPMARCH PASS", "VM_START JITFLIP", "VM_JITFLIP PASS", "VM_START FORKCOW", "VM_FORKCOW PASS", "VM_START THREADCHURN", "VM_THREADCHURN PASS", "VM_START EXECBURST", "VM_EXECBURST PASS", "VM_START BIGMAP", "VM_BIGMAP PASS", "VM_DONE failures=0", "VM_RC=0"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
         // PTY/TTY Linux parity: locked open, canonical discipline, echo,
         // VMIN/VTIME, ISIG, packet mode, winsize/SIGWINCH, hangup errnos,
         // SIGHUP, TIOCSTI, ENOTTY. Expectations host-Linux-validated.

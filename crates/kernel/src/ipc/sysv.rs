@@ -223,8 +223,13 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
             let _ = vg.remove_range(start, end);
             start
         } else {
-            let base = p.mmap_base.0;
-            p.mmap_base = VirtAddr(base + aligned_len);
+            let base = vg
+                .find_range(p.mmap_base.0, aligned_len)
+                .unwrap_or(p.mmap_base.0);
+            match base.checked_add(aligned_len) {
+                Some(nb) => p.mmap_base = VirtAddr(nb),
+                None => return Err(()),
+            }
             base
         };
 

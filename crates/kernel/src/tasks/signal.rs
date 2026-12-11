@@ -18,6 +18,16 @@ pub enum Delivery {
 /// always positive.
 pub const STOPPED: i32 = -1;
 
+/// The `Err` code `resume_with_signals` returns for an exec-purged
+/// sibling that was RUNNING on another CPU at purge time. Such a
+/// sibling must die at the next user-mode boundary (thread-only,
+/// SIGKILL-shaped) after its current syscall drops its locks —
+/// marking it Dead mid-syscall and exiting it at the next tick
+/// leaked any raw lock it held (FRAME_ALLOCATOR deadlock class).
+/// Dispatch sites map this to `exit_current_thread`, NOT the
+/// group-wide `exit_signal`.
+pub const PURGE_KILLED: i32 = -2;
+
 /// Stop the calling process on behalf of terminal job control (SIGTTIN /
 /// SIGTTOU), applying the stop *immediately* rather than queueing a signal for
 /// later delivery.

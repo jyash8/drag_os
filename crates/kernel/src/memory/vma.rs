@@ -97,6 +97,42 @@ impl VmaList {
         self.vmas.iter().find(|v| v.contains(addr))
     }
 
+    /// First free gap of `len` bytes at or after `start` (VMAs are
+    /// sorted by start), bounded by the user VA top. Linux mmap
+    /// gap-search shape: the old pure bump allocator marched
+    /// mmap_base monotonically into occupied high reservations
+    /// (e.g. SpiderMonkey's 1GiB JIT reserve) and then failed EVERY
+    /// subsequent mmap with ENOMEM (jemalloc abort in Firefox).
+    pub fn find_gap(&self, start: u64, len: u64) -> Option<u64> {
+        const USER_TOP: u64 = 0x0000_8000_0000_0000;
+        let mut cand = start;
+        for v in &self.vmas {
+            if v.end <= cand {
+                continue;
+            }
+            if v.start > cand && v.start - cand >= len {
+                return Some(cand);
+            }
+            cand = v.end;
+            if cand.checked_add(len).map_or(true, |e| e > USER_TOP) {
+                return None;
+            }
+        }
+        if cand.checked_add(len).map_or(true, |e| e > USER_TOP) {
+            None
+        } else {
+            Some(cand)
+        }
+    }
+
+    /// Gap search from `start`, wrapping once to the low range.
+    /// Caller must hold the VMA lock across find+insert so the gap
+    /// cannot be taken by a concurrent mmap.
+    pub fn find_range(&self, start: u64, len: u64) -> Option<u64> {
+        self.find_gap(start, len)
+            .or_else(|| self.find_gap(0x1_0000, len))
+    }
+
     pub fn insert(&mut self, vma: Vma) -> Result<(), ()> {
         if vma.start >= vma.end {
             return Err(());

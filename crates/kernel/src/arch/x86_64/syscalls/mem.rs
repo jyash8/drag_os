@@ -88,8 +88,16 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
             // VMA already inserted by the probe above.
             return Ok((cand, false, p.cr3));
         } else {
-            let base = p.mmap_base.0;
-            p.mmap_base = VirtAddr(base + aligned_len);
+            // Gap allocation (Linux get_unmapped_area shape): search
+            // from mmap_base, wrap once. vg is held across find+insert
+            // below, so the gap cannot be stolen concurrently.
+            let base = vg
+                .find_range(p.mmap_base.0, aligned_len)
+                .unwrap_or(p.mmap_base.0);
+            match base.checked_add(aligned_len) {
+                Some(nb) => p.mmap_base = VirtAddr(nb),
+                None => return Err(()),
+            }
             (base, false)
         };
 
@@ -143,8 +151,14 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
     let aligned_len = align_up(len as u64, PAGE_SIZE);
 
     let (vaddr, cr3) = match with_current_process(|p| {
-        let vaddr = p.mmap_base.0;
-        p.mmap_base = VirtAddr(vaddr + aligned_len);
+        let mut vg = p.mm.vmas.lock();
+        let vaddr = vg
+            .find_range(p.mmap_base.0, aligned_len)
+            .unwrap_or(p.mmap_base.0);
+        match vaddr.checked_add(aligned_len) {
+            Some(nb) => p.mmap_base = VirtAddr(nb),
+            None => return Err(()),
+        }
         let vma = Vma {
             start: vaddr,
             end: vaddr + aligned_len,
@@ -152,7 +166,7 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
             flags,
             kind: VmaKind::Device { phys: start },
         };
-        if p.mm.vmas.lock().insert(vma).is_err() {
+        if vg.insert(vma).is_err() {
             return Err(());
         }
         Ok((vaddr, p.cr3))
@@ -450,9 +464,12 @@ pub(super) fn sys_mremap(
         return ENOMEM;
     }
 
-    // Allocate a new range via mmap_base
+    // Allocate a new range via gap search from mmap_base.
     let new_base = match with_current_process(|p| {
-        let base = p.mmap_base.0;
+        let mut vg = p.mm.vmas.lock();
+        let base = vg
+            .find_range(p.mmap_base.0, new_aligned_size)
+            .unwrap_or(p.mmap_base.0);
         let new_base = match base.checked_add(new_aligned_size) {
             Some(v) => v,
             None => return Err(()),
@@ -466,7 +483,7 @@ pub(super) fn sys_mremap(
             flags: vma_flags,
             kind: vma_kind,
         };
-        if p.mm.vmas.lock().insert(new_vma).is_err() {
+        if vg.insert(new_vma).is_err() {
             return Err(());
         }
         Ok(base)

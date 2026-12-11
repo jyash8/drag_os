@@ -287,8 +287,26 @@ pub(crate) fn purge_threads_from_queues(
                 rq.remove(h);
             }
         }
-        // Handles whose every RQ try_lock lost still need the mark.
-        crate::sched_rq::mark_dead(h);
+        // Handles whose every RQ try_lock lost still need the mark —
+        // unless the sibling is RUNNING on another CPU: marking it
+        // Dead mid-syscall makes its next tick exit it with whatever
+        // raw locks it holds still held (FRAME_ALLOCATOR deadlock
+        // class: holder lost, every waiter spins forever). Running
+        // siblings get boundary death instead: purge_killed makes
+        // resume_with_signals fail the thread thread-only at the
+        // next user-mode boundary (current syscall completes and
+        // drops its locks first); WAKE_PENDING makes its tick skip
+        // any mid-park sleep so it reaches that boundary.
+        if crate::sched_rq::state_of(h) == crate::sched_rq::ST_RUNNING {
+            {
+                let mut g = h.lock();
+                g.purge_killed = true;
+                g.pending_block = None;
+            }
+            crate::sched_rq::set_wake_pending(h);
+        } else {
+            crate::sched_rq::mark_dead(h);
+        }
     }
 }
 

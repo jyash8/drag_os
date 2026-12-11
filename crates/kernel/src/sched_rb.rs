@@ -27,6 +27,14 @@ pub struct RbLinks {
     pub child: [NodePtr; 2], // [left, right]
     pub red: bool,
     pub in_tree: bool,
+    /// Owning tree identity (address of the RbTree) while linked, 0
+    /// when unlinked. `in_tree` alone is GLOBAL across all per-CPU
+    /// trees, so it cannot distinguish membership: purge loops that
+    /// call remove() on every CPU's queue must erase only on the
+    /// owning tree, or erase() splices this node's links into the
+    /// wrong tree and underflows that tree's len (the teardown
+    /// capacity-overflow shape: len wraps to 0xffff...).
+    pub owner: u64,
 }
 
 // SAFETY: raw link pointers are only dereferenced under the owning
@@ -41,6 +49,7 @@ impl RbLinks {
             child: [core::ptr::null_mut(); 2],
             red: false,
             in_tree: false,
+            owner: 0,
         }
     }
 }
@@ -246,6 +255,7 @@ impl RbTree {
             self.erase_inner(node);
             let l = links(node);
             l.in_tree = false;
+            l.owner = 0;
             l.parent = core::ptr::null_mut();
             l.child = [core::ptr::null_mut(); 2];
             l.red = false;
@@ -467,7 +477,9 @@ impl RbTree {
 
     /// TEMP-DIAG: collect all linked nodes (iterative, for thread dump).
     pub fn collect_nodes(&self) -> alloc::vec::Vec<NodePtr> {
-        let mut out = alloc::vec::Vec::with_capacity(self.len);
+        // Cap the preallocation: a corrupt len must not turn a debug
+        // snapshot into a capacity-overflow panic (growth is amortized).
+        let mut out = alloc::vec::Vec::with_capacity(self.len.min(1024));
         if self.root.is_null() {
             return out;
         }
