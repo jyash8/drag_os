@@ -30,6 +30,7 @@ pub mod structs;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::sync::spinlock::{SleepMutex, SpinLock};
 use crate::arch::x86_64::syscalls::{EIO, EISDIR, ENOENT, ENOTDIR, Stat};
@@ -1322,6 +1323,20 @@ pub struct Ext4Node {
     pub fs: Arc<Ext4Fs>,
     pub ino: u32,
     pub inode: SleepMutex<Inode>,
+    /// Runtime mutation generation for this node handle. Bumped (under
+    /// `inode` lock) by every method that changes size, block mapping, or
+    /// data contents: `write_at`, `truncate`, and the directory-block
+    /// mutators `add_entry`/`unlink`. `read_at` snapshots the `Inode` copy
+    /// and this counter under the lock, drops the lock for the data read,
+    /// then rechecks: a changed generation means a mutator ran mid-read
+    /// (its blocks may have been freed/reallocated under the snapshot), so
+    /// the read retries once from a fresh snapshot instead of returning
+    /// another file's data. Coverage is per-`Ext4Node`-Arc (same open
+    /// file): distinct opens create distinct nodes with distinct cached
+    /// `Inode` copies, a pre-existing divergence this counter does not
+    /// attempt to fix. Metadata-only mutators (chmod/chown/set_times)
+    /// leave size/mapping/data untouched and do not bump.
+    pub mutation_gen: AtomicU64,
 }
 
 impl Ext4Node {
@@ -1332,7 +1347,18 @@ impl Ext4Node {
             fs,
             ino,
             inode: SleepMutex::new(inode),
+            mutation_gen: AtomicU64::new(0),
         })
+    }
+
+    /// Advance the mutation generation. Mutators call this while holding
+    /// `inode` lock (the `add_entry`/`unlink` dir-block bumps happen just
+    /// after their guard drops, but after the block write itself, and
+    /// `fetch_add` is atomic regardless), so the bump is ordered w.r.t.
+    /// `read_at` snapshots, which load `mutation_gen` under the same lock.
+    /// Wrapping is fine: a read only compares equality across one attempt.
+    fn bump_gen(&self) {
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn add_entry(&self, name: &str, child_ino: u32, file_type: u8) -> Result<(), u64> {
@@ -1401,6 +1427,7 @@ impl Ext4Node {
             drop(parent);
             self.write_at(parent_size, &new_block)?;
         }
+        self.bump_gen();
         Ok(())
     }
 
@@ -1408,16 +1435,46 @@ impl Ext4Node {
 
 impl FileNode for Ext4Node {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
-        // Hold the inode lock across the data read. The previous
-        // snapshot-then-drop shape raced concurrent truncate/realloc:
-        // blocks freed and reused mid-read returned another file's
-        // data (guest corruption class). SleepMutex sleep-waits, so
-        // holding across device latency is safe, and BlockCache
-        // makes concurrent readers cheap after the first miss.
-        let inode = self.inode.lock();
-        self.fs
-            .read_inode_data(&inode, offset, buf)
-            .map_err(|_| EIO)
+        // Snapshot-drop-recheck (Ferrite shape + generation guard).
+        // Ferrite copies (size, flags, i_block) under a brief spinlock
+        // and reads unlocked; DragOS reverted that shape bare because
+        // a concurrent truncate/realloc could free the snapshot's
+        // blocks mid-read and return another file's data. The
+        // generation counter closes that window without holding the
+        // inode lock across device latency: mutators bump `mutation_gen` under
+        // the lock (see `bump_gen` call sites), so a snapshot taken
+        // before a mutation is detected by the recheck and retried
+        // from a fresh snapshot; a snapshot taken after waits for the
+        // mutator's lock and sees post-mutation state. `mutation_gen` is loaded
+        // while holding the lock, paired with the `Inode` copy, so the
+        // pair is consistent. On a second mismatch the read fails
+        // with EIO rather than returning suspect bytes (the mmap fault
+        // path maps Err to its fault-fail return).
+        for attempt in 0..2 {
+            if attempt > 0 {
+                // A retry may read fewer bytes than the failed attempt
+                // (e.g. the file shrank); stale bytes from attempt 0
+                // must not leak into the caller's buffer.
+                buf.fill(0);
+            }
+            let (snap, gen0) = {
+                let inode = self.inode.lock();
+                (*inode, self.mutation_gen.load(Ordering::Acquire))
+            };
+            match self.fs.read_inode_data(&snap, offset, buf) {
+                Ok(n) => {
+                    let gen1 = {
+                        let _inode = self.inode.lock();
+                        self.mutation_gen.load(Ordering::Acquire)
+                    };
+                    if gen1 == gen0 {
+                        return Ok(n);
+                    }
+                }
+                Err(_) => return Err(EIO),
+            }
+        }
+        Err(EIO)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
@@ -1427,6 +1484,12 @@ impl FileNode for Ext4Node {
         if to_write == 0 {
             return Ok(0);
         }
+        // Entry bump: any snapshot taken before this write is invalidated
+        // even if the write then fails part-way after allocating blocks
+        // or overwriting data in place. The lock is held for the whole
+        // write, so the completion bump below is what closes snapshots
+        // racing the entry bump; both are cheap and monotonic.
+        self.bump_gen();
 
         let new_size = core::cmp::max(inode.size() as usize, offset + to_write);
         
@@ -1442,6 +1505,7 @@ impl FileNode for Ext4Node {
             inode.block = unsafe { core::mem::transmute(root_data) };
             inode.size_lo = new_size as u32;
             self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
+            self.bump_gen();
             return Ok(to_write);
         }
 
@@ -1515,6 +1579,7 @@ impl FileNode for Ext4Node {
         }
         
         self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
+        self.bump_gen();
         Ok(bytes_written)
     }
 
@@ -1682,6 +1747,7 @@ impl FileNode for Ext4Node {
                                     child_inode.ctime = now;
                                     let _ = self.fs.write_inode(child_ino, &child_inode);
                                 }
+                                self.bump_gen();
                                 return Ok(());
                             }
                         }
@@ -1707,6 +1773,13 @@ impl FileNode for Ext4Node {
         if size == cur {
             return Ok(());
         }
+        // Entry bump (under lock, before any block is freed or the lock
+        // is dropped for grow tail-zeroing below): invalidates snapshots
+        // taken before this truncate. The grow path drops the lock
+        // mid-operation, so a snapshot taken during that window records
+        // this generation; the completion bumps on each exit path are
+        // what invalidate those snapshots.
+        self.bump_gen();
         let bs = self.fs.block_size as usize;
         if size > cur {
             // Grow: unmapped blocks read back as zeros, but the tail of the
@@ -1740,6 +1813,7 @@ impl FileNode for Ext4Node {
             inode.size_lo = size as u32;
             inode.size_hi = (size >> 32) as u32;
             self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
+            self.bump_gen();
             return Ok(());
         }
         // Shrink: free every mapped block at logical index >= keep_blocks,
@@ -1859,6 +1933,7 @@ impl FileNode for Ext4Node {
         inode.size_lo = size as u32;
         inode.size_hi = (size >> 32) as u32;
         self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
+        self.bump_gen();
         Ok(())
     }
 
@@ -2016,5 +2091,13 @@ impl FileNode for Ext4Node {
         // Unique across filesystems, and within one filesystem the inode
         // number is unique, so the pair identifies the file.
         (self.fs.fs_id << 32) | self.ino as u64
+    }
+
+    /// Downcast hook: the mmap fault path (filemmap::read_vnode_snapshot)
+    /// drops the OpenFile lock across `read_at` only for nodes whose
+    /// concrete type is Ext4Node -- the only FileNode whose unlocked
+    /// read is protected by the mutation-generation recheck above.
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
     }
 }
