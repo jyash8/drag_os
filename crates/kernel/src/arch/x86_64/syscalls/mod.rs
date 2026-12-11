@@ -1091,6 +1091,10 @@ pub extern "C" fn syscall_rust_handler(
         172 => ENOSYS,
         175 => module::sys_init_module(arg1, arg2 as usize, arg3),
         178 => ENOSYS,
+        // 179 = quotactl. Linux's cond_syscall stub (CONFIG_QUOTA=n) is
+        // -ENOSYS, and quota probes degrade cleanly on it. Not
+        // timer_create (222, dispatched below).
+        179 => ENOSYS,
         125 => misc::sys_capget(arg1 as *const u64, arg2 as *mut u64),
         317 => misc::sys_seccomp(arg1 as i32, arg2 as i32, arg3),
         313 => module::sys_finit_module(arg1 as i32, arg2, arg3 as i32),
