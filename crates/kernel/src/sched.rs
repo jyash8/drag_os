@@ -15,6 +15,15 @@ pub static RQS: [crate::arch::sync::spinlock::SpinLock<crate::sched_rq::PerCpuRu
     crate::smp::MAX_CPUS
 ];
 pub static RQ_NONEMPTY: AtomicU64 = AtomicU64::new(0);
+/// Bitmask of CPUs parked in `smp::cpu_idle_loop_inner` with no
+/// current thread (Ferrite `IDLE_CPUS` shape; set just before its
+/// `hlt` wait, cleared when the wait ends). Hint only: a stale bit
+/// (a timer dispatch diverging out of the idle loop) is tolerated
+/// because wake placement re-probes the candidate's RQ empty under
+/// `try_lock` and claims the bit before spilling, and the
+/// sched_state CAS in `PerCpuRunQueue::enqueue` remains the single
+/// enqueue gate on whichever RQ is chosen.
+pub static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
 pub static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic global vruntime floor (Ferrite MIN_VRUNTIME): raised to
@@ -40,20 +49,93 @@ pub fn slice_vruntime(nice: i32) -> u64 {
     (4 * 1024) / weight(nice).max(1)
 }
 
-pub fn rq_push(cpu: usize, t: &crate::tasks::ThreadHandle, preempt: bool) {
-    let mut rq = RQS[cpu].lock();
+fn enqueue_on_rq(rq: &mut crate::sched_rq::PerCpuRunQueue, cpu: usize, t: &crate::tasks::ThreadHandle, preempt: bool) {
     rq.enqueue(t, preempt);
     if rq.len() == 1 {
         RQ_NONEMPTY.fetch_or(1u64 << cpu, AtomicOrdering::Release);
     }
+}
+
+pub fn rq_push(cpu: usize, t: &crate::tasks::ThreadHandle, preempt: bool) {
+    let mut rq = RQS[cpu].lock();
+    enqueue_on_rq(&mut rq, cpu, t, preempt);
     drop(rq);
     // Idle cores park on RUNNABLE_COUNT (cpu_idle_loop baseline): every
     // placement must bump it or the wakeup is lost until a later signal.
     crate::smp::signal_runnable();
 }
 
+/// Waker-CPU busy test for wake placement (`try_lock` only, never
+/// a blocking peer lock): queued work on the waker's RQ, a
+/// contended RQ lock (holder active), or a runner on this CPU
+/// still inside its MIN_RUN window (sched-in within 750us — the
+/// same window the slice-end arming in `wake_to_local` uses).
+fn waker_cpu_busy(waker: usize, t: &crate::tasks::ThreadHandle) -> bool {
+    let queued = match RQS[waker].try_lock() {
+        Some(rq) => !rq.is_empty(),
+        None => true,
+    };
+    if queued {
+        return true;
+    }
+    let Some(cur) = crate::tasks::current_thread() else { return false };
+    if alloc::sync::Arc::ptr_eq(&cur, t) {
+        return false;
+    }
+    let schedin_tsc = cur.lock().last_sched_in_tsc;
+    if schedin_tsc == 0 {
+        return false;
+    }
+    // SAFETY: _rdtsc is a bare register read.
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
+    now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
+}
+
+/// Wake target CPU: the waker's CPU, unless it is busy and another
+/// CPU carries the idle hint with an empty RQ (`try_lock` probe) —
+/// then that CPU, claimed by clearing its idle bit so racing
+/// wakers spread instead of piling on (Ferrite `pick_target_cpu`
+/// shape, minus affinity/P-core/`last_cpu`, which DragOS lacks).
+/// Rotation after the waker (the `try_steal` precedent) picks
+/// among multiple idle CPUs. Falls back to the waker on any doubt.
+fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
+    let ncpus = crate::smp::CPU_COUNT.load(AtomicOrdering::Relaxed).min(crate::smp::MAX_CPUS);
+    if ncpus <= 1 || !waker_cpu_busy(waker, t) {
+        return waker;
+    }
+    let online_mask = if ncpus >= 64 { u64::MAX } else { (1u64 << ncpus) - 1 };
+    let idle_mask = IDLE_CPUS.load(AtomicOrdering::Acquire) & online_mask & !(1u64 << waker);
+    if idle_mask == 0 {
+        return waker;
+    }
+    for step in 1..ncpus {
+        let cand = (waker + step) % ncpus;
+        if idle_mask & (1u64 << cand) == 0 {
+            continue;
+        }
+        let empty = match RQS[cand].try_lock() {
+            Some(rq) => rq.is_empty(),
+            None => false,
+        };
+        if !empty {
+            continue;
+        }
+        let prev = IDLE_CPUS.fetch_and(!(1u64 << cand), AtomicOrdering::AcqRel);
+        if prev & (1u64 << cand) == 0 {
+            continue;
+        }
+        return cand;
+    }
+    waker
+}
+
 /// Wake placement (Linux wake_up placement, simplified): the woken
-/// thread goes to the WAKER's CPU queue with an interactivity boost.
+/// thread goes to the waker's CPU queue with an interactivity
+/// boost, spilling to an idle CPU only per `pick_wake_cpu` when
+/// the waker's CPU is busy (asymmetric load: a socket thread
+/// waking the main thread must not queue it behind its own
+/// runner while sibling CPUs park idle).
 /// The global SCHEDULER lock must NOT be held by the caller for the
 /// RQ leg — callers that already hold it (the legacy wake helpers)
 /// pass their guard via `wake_to_local_locked` instead.
@@ -75,26 +157,55 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
             g.sched_deadline = g.sched_deadline.saturating_sub(boost);
         }
     }
-    rq_push(cpu, t, false);
-    // Ferrite wakeup slice-end: the woken thread lands on THIS cpu; if
-    // it wants the CPU (vruntime beats the runner's dispatch-time
-    // vruntime -- the MIN_RUN gate's `better` test) but the runner is
-    // still inside MIN_RUN, arm slice_end at MIN_RUN expiry so
-    // preemption lands then instead of at the 4ms slice end.
-    if let Some(cur) = crate::tasks::current_thread() {
-        // SAFETY: _rdtsc is a bare register read.
-        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-        let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
-        let woken_vr = t.lock().vruntime;
-        let (schedin_tsc, schedin_vr) = {
-            let g = cur.lock();
-            (g.last_sched_in_tsc, g.vruntime_at_sched_in)
-        };
-        if schedin_tsc != 0
-            && now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
-            && woken_vr < schedin_vr
-        {
-            crate::smp::with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
+    let target = pick_wake_cpu(cpu, t);
+    let mut placed_on_waker = target == cpu;
+    if placed_on_waker {
+        rq_push(cpu, t, false);
+    } else {
+        match RQS[target].try_lock() {
+            Some(mut rq) => {
+                enqueue_on_rq(&mut rq, target, t, false);
+                drop(rq);
+                // Idle cores park on RUNNABLE_COUNT (rq_push's
+                // contract): every placement bumps it or the
+                // wakeup is lost until a later signal.
+                crate::smp::signal_runnable();
+            }
+            None => {
+                // Peer RQ lock raced the claim: restore the idle
+                // hint (placement probes re-check emptiness under
+                // try_lock, so a stale bit cannot misplace onto a
+                // busy queue) and fall back to the waker CPU.
+                IDLE_CPUS.fetch_or(1u64 << target, AtomicOrdering::AcqRel);
+                placed_on_waker = true;
+                rq_push(cpu, t, false);
+            }
+        }
+    }
+    // Ferrite wakeup slice-end: only when the woken thread landed
+    // on THIS cpu; if it wants the CPU (vruntime beats the runner's
+    // dispatch-time vruntime -- the MIN_RUN gate's `better` test)
+    // but the runner is still inside MIN_RUN, arm slice_end at
+    // MIN_RUN expiry so preemption lands then instead of at the
+    // 4ms slice end. A thread spilled to an idle CPU needs no
+    // arming: that CPU runs it on its next tick (signal_runnable
+    // above already retired its hlt wait).
+    if placed_on_waker {
+        if let Some(cur) = crate::tasks::current_thread() {
+            // SAFETY: _rdtsc is a bare register read.
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
+            let woken_vr = t.lock().vruntime;
+            let (schedin_tsc, schedin_vr) = {
+                let g = cur.lock();
+                (g.last_sched_in_tsc, g.vruntime_at_sched_in)
+            };
+            if schedin_tsc != 0
+                && now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
+                && woken_vr < schedin_vr
+            {
+                crate::smp::with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
+            }
         }
     }
 }
