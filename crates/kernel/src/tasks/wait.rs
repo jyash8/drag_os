@@ -286,15 +286,14 @@ pub(crate) fn purge_threads_from_queues(
     // Erase from per-CPU run queues too (retains above cover only the
     // legacy heap + wait queues): a sibling left linked in an RQ tree
     // would be picked and dispatched into the exec'd image's address
-    // space. remove() also transitions sched_state -> Dead, so the
-    // tick current-check and pick_next dead-skip refuse stragglers
-    // (e.g. an RQ try_lock that lost a race below). try_lock only:
-    // a racing tick pick holding that RQ will dead-skip at pick.
+    // space. Blocking locks one at a time (purge callers hold no locks
+    // here): the exec exited-barrier relies on erasure having actually
+    // happened everywhere before a non-running sibling is marked done
+    // below. remove() itself no longer marks Dead (owner-checked erase
+    // only); classification is just below.
     for h in handles {
         for cpu in 0..crate::smp::MAX_CPUS {
-            if let Some(mut rq) = crate::sched::RQS[cpu].try_lock() {
-                rq.remove(h);
-            }
+            crate::sched::RQS[cpu].lock().remove(h);
         }
         // Handles whose every RQ try_lock lost still need the mark —
         // unless the sibling is RUNNING on another CPU: marking it
@@ -315,6 +314,35 @@ pub(crate) fn purge_threads_from_queues(
             crate::sched_rq::set_wake_pending(h);
         } else {
             crate::sched_rq::mark_dead(h);
+            // Dead class also counts as purged for classification
+            // (PF/GPF thread-only exits, was_purged teardown skip):
+            // a straggler dispatched before marking must never take
+            // group/last-thread paths against the new image.
+            h.lock().purge_killed = true;
+            // Not current anywhere + erased from every RQ + removed
+            // from every wait queue above ⇒ this sibling can never
+            // execute in the old AS again: it is done for the exec
+            // barrier without waiting for an exit that will never run.
+            // A current-on-some-CPU straggler is left false; its tick
+            // Dead-exit sets the flag via exit_thread_internal.
+            let mut is_current = false;
+            for cpu in 0..crate::smp::MAX_CPUS {
+                if let Some(slot) = crate::smp::CPUS[cpu].try_lock() {
+                    if slot
+                        .as_ref()
+                        .and_then(|c| c.current.as_ref())
+                        .map_or(false, |c| alloc::sync::Arc::ptr_eq(c, h))
+                    {
+                        is_current = true;
+                        break;
+                    }
+                }
+            }
+            if !is_current {
+                h.lock()
+                    .purge_done
+                    .store(true, core::sync::atomic::Ordering::Release);
+            }
         }
     }
 }

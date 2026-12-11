@@ -951,6 +951,13 @@ pub struct Thread {
     /// syscall (dropping locks) before dying thread-only. Not set
     /// for non-running siblings (those are marked Dead directly).
     pub purge_killed: bool,
+    /// Exec-purge exited barrier: set when this purged sibling can no
+    /// longer execute in (or write exit-path pointers against) the old
+    /// AS — by purge itself for non-running siblings already erased
+    /// everywhere and not current, else at the tail of
+    /// exit_thread_internal when was_purged. sys_execve_path spins on
+    /// this for all siblings before morphing/destroying (W1 barrier).
+    pub purge_done: core::sync::atomic::AtomicBool,
     /// Last syscall number entered by this thread (0 = none yet).
     /// Written once per syscall entry (write-back with the entry clone);
     /// read by the NMI hang dump to show what parked threads were doing.
@@ -1056,6 +1063,9 @@ impl Clone for Thread {
             pending_block: self.pending_block,
             vfork_wait: self.vfork_wait.clone(),
             purge_killed: self.purge_killed,
+            purge_done: core::sync::atomic::AtomicBool::new(
+                self.purge_done.load(core::sync::atomic::Ordering::Relaxed),
+            ),
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
             sched_state: core::sync::atomic::AtomicU32::new(
@@ -1128,6 +1138,7 @@ impl Thread {
             pending_block: None,
             vfork_wait: None,
             purge_killed: false,
+            purge_done: core::sync::atomic::AtomicBool::new(false),
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
             sched_state: core::sync::atomic::AtomicU32::new(crate::sched_rq::pack_state(
@@ -2470,6 +2481,15 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         }
         None => (None, None),
     };
+
+    // Exec exited-barrier release (last safe point: robust walk +
+    // ctid writes above are this thread's final old-AS touches).
+    if was_purged {
+        old_thread
+            .lock()
+            .purge_done
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
 
     match &next_proc {
         Some(proc) => crate::smp::switch_to_process(proc),

@@ -1348,6 +1348,82 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     let args_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     let envs_ref: Vec<&str> = envp.iter().map(|s| s.as_str()).collect();
 
+    let mut t = crate::tasks::current_thread().expect("sys_exec: no current thread");
+    // Sibling threads must be gone before the old address space is freed.
+    //
+    // Every thread of a process shares `p.cr3`, so `destroy_address_space`
+    // below frees the page tables out from under any sibling that is still
+    // running, or that gets dispatched later onto a queue it was never removed
+    // from. Linux orders this the other way round for the same reason:
+    // `de_thread()` kills every sibling and *waits for them to finish
+    // `exit_mm`* before `begin_new_exec` proceeds. A sibling that is merely
+    // flagged, rather than reaped, is still a sibling.
+    //
+    // Symptom when this is missing, and it is silent: `qemu.rs` passes
+    // `-no-reboot`, so the resulting triple fault resets the machine and QEMU
+    // exits with no message at all (docs/virgl-vs-linux.md 37). It looks like
+    // the guest hung, or like a rendering fault, because no panic ever prints.
+    let (sibling_ids, sibling_handles): (
+        alloc::collections::BTreeSet<u64>,
+        alloc::vec::Vec<crate::tasks::ThreadHandle>,
+    ) = {
+        let proc_tmp = t.lock().process.clone();
+        let mut old_p = proc_tmp.lock();
+        let me = t.lock().id;
+        let ids: alloc::collections::BTreeSet<u64> = old_p
+            .threads
+            .keys()
+            .copied()
+            .filter(|id| *id != me)
+            .collect();
+        // Handles captured before removal: purge needs them to erase
+        // siblings from per-CPU RQ trees + mark sched_state Dead.
+        let handles: alloc::vec::Vec<crate::tasks::ThreadHandle> = ids
+            .iter()
+            .filter_map(|id| old_p.threads.get(id).cloned())
+            .collect();
+        // Remove them from the process's thread list too, so nothing later
+        // treats them as live members of a process whose mm is about to go.
+        for id in &ids {
+            old_p.threads.remove(id);
+        }
+        if !ids.is_empty() {
+            crate::print!("[execve] reaping {} sibling thread(s) first\n", ids.len());
+        }
+        (ids, handles)
+    };
+    if !sibling_ids.is_empty() {
+        crate::tasks::purge_threads_from_queues(&sibling_ids, &sibling_handles);
+    }
+
+    // Exited barrier (exec W1): no sibling may execute in, fault
+    // into, or write exit-path pointers against the old AS once we
+    // morph and destroy it. purge_done is set by purge itself for
+    // non-running erased siblings, else at the exit tail for
+    // boundary deaths. No locks held across the spin; IF stays 1
+    // (sti slices) so same-CPU siblings preempt in via timer and
+    // shootdown acks can land. Bounded: on exhaustion we proceed —
+    // the flush-before-destroy belt below covers the residue.
+    if !sibling_handles.is_empty() {
+        let mut spins: u64 = 0;
+        while sibling_handles.iter().any(|h| {
+            !h.lock()
+                .purge_done
+                .load(core::sync::atomic::Ordering::Acquire)
+        }) {
+            unsafe {
+                core::arch::asm!("sti");
+            }
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 20_000_000 {
+                crate::print!("[execve] sibling barrier timeout, proceeding\n");
+                break;
+            }
+        }
+    }
+
+
     // Reset the VMA list BEFORE mapping, so the new image's mappings (including
     // the interpreter's and the user stack's) are recorded into a clean list
     // rather than appended to the previous image's.
@@ -1437,53 +1513,6 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     let old_cr3_to_destroy;
-    let mut t = crate::tasks::current_thread().expect("sys_exec: no current thread");
-    // Sibling threads must be gone before the old address space is freed.
-    //
-    // Every thread of a process shares `p.cr3`, so `destroy_address_space`
-    // below frees the page tables out from under any sibling that is still
-    // running, or that gets dispatched later onto a queue it was never removed
-    // from. Linux orders this the other way round for the same reason:
-    // `de_thread()` kills every sibling and *waits for them to finish
-    // `exit_mm`* before `begin_new_exec` proceeds. A sibling that is merely
-    // flagged, rather than reaped, is still a sibling.
-    //
-    // Symptom when this is missing, and it is silent: `qemu.rs` passes
-    // `-no-reboot`, so the resulting triple fault resets the machine and QEMU
-    // exits with no message at all (docs/virgl-vs-linux.md 37). It looks like
-    // the guest hung, or like a rendering fault, because no panic ever prints.
-    let (sibling_ids, sibling_handles): (
-        alloc::collections::BTreeSet<u64>,
-        alloc::vec::Vec<crate::tasks::ThreadHandle>,
-    ) = {
-        let proc_tmp = t.lock().process.clone();
-        let mut old_p = proc_tmp.lock();
-        let me = t.lock().id;
-        let ids: alloc::collections::BTreeSet<u64> = old_p
-            .threads
-            .keys()
-            .copied()
-            .filter(|id| *id != me)
-            .collect();
-        // Handles captured before removal: purge needs them to erase
-        // siblings from per-CPU RQ trees + mark sched_state Dead.
-        let handles: alloc::vec::Vec<crate::tasks::ThreadHandle> = ids
-            .iter()
-            .filter_map(|id| old_p.threads.get(id).cloned())
-            .collect();
-        // Remove them from the process's thread list too, so nothing later
-        // treats them as live members of a process whose mm is about to go.
-        for id in &ids {
-            old_p.threads.remove(id);
-        }
-        if !ids.is_empty() {
-            crate::print!("[execve] reaping {} sibling thread(s) first\n", ids.len());
-        }
-        (ids, handles)
-    };
-    if !sibling_ids.is_empty() {
-        crate::tasks::purge_threads_from_queues(&sibling_ids, &sibling_handles);
-    }
     // FDs marked `O_CLOEXEC` do not survive exec (Linux closes them in
     // `begin_new_exec`). Collect their Arcs under the process lock, then tear
     // them down after dropping it: `release_open_file` takes pty/input/mount
@@ -1576,6 +1605,13 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
 
     crate::print!("[execve] destroying old cr3={:?}...\n", old_cr3_to_destroy);
     if old_cr3_to_destroy != shared::memory::address::PhysAddr(0) {
+        // Belt-and-suspenders (exec W1): flush every core's TLB for
+        // the OLD cr3 BEFORE freeing its frames. The barrier above
+        // is the load-bearing guarantee (no sibling can run in the
+        // old AS); this covers any residue (barrier timeout path).
+        // flush_tlb_all_cores is unconditional (legacy pml4==0 path
+        // in the shootdown handler flushes regardless of CR3 match).
+        crate::smp::flush_tlb_all_cores();
         crate::memory::space::destroy_address_space(old_cr3_to_destroy);
     }
     crate::print!("[execve] destroyed old cr3, jumping to user\n");
