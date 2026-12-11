@@ -1817,9 +1817,12 @@ fn exit_robust_list_walk(head_ptr: u64, tid: u64) {
     let handle = |entry: u64, pi: bool, is_pending: bool| {
         let fa = (entry as i64).wrapping_add(off) as u64;
         if fa & 3 != 0 {
-            // Linux handle_futex_death rejects unaligned futex words;
-            // skip this entry (Linux aborts the walk) rather than
-            // reading a torn word.
+            // Linux handle_futex_death rejects unaligned futex words
+            // (and exit_robust_list aborts the walk on that failure).
+            // DragOS instead skips this entry and continues: benign
+            // divergence -- an unaligned word was never a valid futex
+            // the dying thread could own, and later entries may still
+            // need OWNER_DIED.
             return;
         }
         if let Ok(v) = crate::memory::uaccess::read::<u32>(fa) {

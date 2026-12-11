@@ -104,15 +104,14 @@ pub(super) fn sys_get_robust_list(pid: i32, head_ptr_ptr: u64, len_ptr: u64) -> 
             None => return ESRCH,
         }
     };
-    // Linux writes the head size to len_ptr (EFAULT if bad) before head.
-    if len_ptr != 0 {
-        if !validate_user_write_range(len_ptr, 8) {
-            return EFAULT;
-        }
-        // SAFETY: range validated above; syscall context under caller mm.
-        unsafe {
-            (len_ptr as *mut u64).write_volatile(24);
-        }
+    // Linux writes the head size to len_ptr (EFAULT if bad, incl. NULL)
+    // before the head pointer.
+    if !validate_user_write_range(len_ptr, 8) {
+        return EFAULT;
+    }
+    // SAFETY: range validated above; syscall context under caller mm.
+    unsafe {
+        (len_ptr as *mut u64).write_volatile(24);
     }
     // SAFETY: range validated above; write in syscall context under
     // the caller's mm (fixup uaccess write lands with the uaccess task).
@@ -443,14 +442,15 @@ pub(super) fn sys_futex(
                     Err(_) => return EFAULT,
                 }
             };
-            // FUTEX_OP_CMP_*: EQ=0 NE=1 LT=2 GE=3 LE=4 GT=5 (signed).
+            // FUTEX_OP_CMP_*: EQ=0 NE=1 LT=2 LE=3 GT=4 GE=5 (signed;
+            // linux/futex.h -- note LE/GT precede GE numerically).
             let cmp_true = match wake_cmp {
                 0 => oldval == cmparg,
                 1 => oldval != cmparg,
                 2 => oldval < cmparg,
-                3 => oldval >= cmparg,
-                4 => oldval <= cmparg,
-                _ => oldval > cmparg,
+                3 => oldval <= cmparg,
+                4 => oldval > cmparg,
+                _ => oldval >= cmparg,
             };
             let mut woken = crate::tasks::wake_futex_waiters(
                 uaddr as u64,
