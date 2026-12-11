@@ -261,6 +261,70 @@ pub(crate) fn dump_thread_states(reason: &str) {
     dump_q!(IO_WAIT_QUEUE, "IO_WAIT_QUEUE");
 }
 
+/// Whether a parked thread's `pending_block` variant proves it holds
+/// NO constructed lock guard, so exec purge may Dead-erase it (it can
+/// never resume, and nothing is leaked). Exhaustive on purpose: a new
+/// variant is a compile error here until its park sites are audited.
+///
+/// Dead-eligible (every park site drops its guards before parking;
+/// the parked thread's kernel stack sits in `block_current_thread`'s
+/// `sti; int 0x81`, reached via the smp park arms' register-then-
+/// recheck, smp.rs:719-1047):
+/// - Keyboard (syscalls/mod.rs:427,439 — no guard in scope),
+///   Input (fs/vfs.rs:992 transient `input_pop`; fsio/poll.rs:431),
+///   PipeWait (fs/vfs.rs:858,896 `drop(pipe_buf)` first; net.rs and
+///   ipc/sysv.rs sites park after scoped guard blocks),
+///   PipeWaitDeadline (fs/pty.rs:894 — pty guard scoped out at :855),
+///   EpollWait (syscalls/epoll.rs:1092 after the scan loop; :1148
+///   after `drop(st)`), JobControl (wait.rs:937; callers
+///   fs/pty.rs:932, tasks/signal.rs:294,370 park with only transient
+///   pred-closure locks), ChildWait (syscalls/proc.rs:1153,1284 —
+///   transient `.lock().pending` reads), VforkWait (wait.rs:974;
+///   proc.rs:775,989 park after the SCHEDULER push temp drops),
+///   Futex (syscalls/misc.rs:301 `sys_futex` holds no guard into the
+///   park; seccomp USER_NOTIF `drop(p)` syscalls/mod.rs:693 before
+///   :701), Syncobj (drivers/drm/mod.rs:4451,4636 — SYNCOBJS guards
+///   live only inside the `satisfied`/find closures),
+///   VirtgpuFence (drivers/drm/virtgpu.rs:1802 "Park (without the GPU
+///   lock)", park at :1843), SocketWait (fsio/poll.rs:417 — its only
+///   park site; the signal-check guard is scoped out at :384-392).
+///
+/// Boundary-only (a guard CAN be held across the park — erasing such
+/// a thread strands the guard forever):
+/// - Sleep: parked on FUTEX_WAIT_QUEUE (smp.rs:948) but the variant
+///   is shared by guard-free sleeps (nanosleep, poll timeouts) and
+///   guard-HOLDING slices: virtio-blk's unrouted wait parks Sleep at
+///   drivers/virtio/blk.rs:686,870 while the caller holds the raw
+///   `BLK_DEV` guard (blk.rs:41,418,943), and SleepMutex contenders
+///   park Sleep slices (arch/sync/spinlock.rs:823) underneath
+///   whatever outer guards their caller holds (e.g. ext4 inode/
+///   superblock SleepMutex holders doing I/O). Ambiguous variant
+///   => boundary, per "when in doubt, boundary-death is the safe
+///   class".
+/// - IoWait: drivers/virtio/blk.rs:681,860 park IoWait under
+///   `BLK_DEV` (same cites); the guard-free io_uring/poll IoWait
+///   sites share the variant, so it is boundary as a class.
+/// - None: no park in flight to audit => boundary.
+fn purge_dead_eligible(pb: Option<PendingBlock>) -> bool {
+    match pb {
+        Some(
+            PendingBlock::Keyboard
+            | PendingBlock::Input { .. }
+            | PendingBlock::PipeWait
+            | PendingBlock::PipeWaitDeadline { .. }
+            | PendingBlock::EpollWait { .. }
+            | PendingBlock::JobControl
+            | PendingBlock::ChildWait
+            | PendingBlock::VforkWait
+            | PendingBlock::Futex { .. }
+            | PendingBlock::Syncobj { .. }
+            | PendingBlock::VirtgpuFence { .. }
+            | PendingBlock::SocketWait { .. },
+        ) => true,
+        Some(PendingBlock::Sleep { .. } | PendingBlock::IoWait { .. }) | None => false,
+    }
+}
+
 /// Pull a set of threads out of the run queue *and* every wait queue.
 ///
 /// Adding a thread to a new wait queue without also covering it here is how a
@@ -272,6 +336,45 @@ pub(crate) fn dump_thread_states(reason: &str) {
 /// Takes one lock at a time, never two: the global order is
 /// `SCHEDULER -> CPUS[k] -> wait-queues -> process.lock()`, and a wait queue is
 /// always released before the next is taken.
+///
+/// Classification (verifier #11 item 2: the constructed-guard residue
+/// of the FRAME_TO_KEY incident — the cli-before-CAS fix in
+/// arch/sync/spinlock.rs closed only the acquire window, so a sibling
+/// PREEMPTED while holding a constructed guard is Runnable, and one
+/// parked in a blk/SleepMutex slice is Sleeping-on-Sleep/IoWait;
+/// Dead-erasing either strands its guard forever):
+/// - Dead (unreachable + provably guard-free): state ST_SLEEPING with
+///   a `purge_dead_eligible` pending variant, not current anywhere —
+///   full retain-removal (SCHEDULER heap + wait queues + own socket
+///   queue), RQ erase, `mark_dead`, `purge_killed` (straggler
+///   hardening), and `purge_done` when not current. Already-ST_DEAD
+///   handles confirm the same way (idempotent).
+/// - Boundary (everything else: RUNNING, RUNNABLE, NEW, Sleeping on
+///   Sleep/IoWait or with no pending variant, current anywhere):
+///   `purge_killed` + WAKE_PENDING only — NO retain-removal, NO RQ
+///   erase, NO `mark_dead`. The thread must run to its next
+///   user-mode boundary to drop its guards (`resume_with_signals`
+///   fails it thread-only there, tasks.rs:3459; the exit tail sets
+///   `purge_done`). Retain-removing a Sleeping boundary thread would
+///   strand it: its queue entry + deadline/completion wake IS its
+///   resume path back into the syscall that drops the guard (blk
+///   Sleep slices expire via the timer wheel; routed IoWait wakes on
+///   the INTx completion peek; both bounded by blk's 5 s deadline —
+///   blk.rs io_legacy/wait_head). A guard-free sleeper misclassified
+///   here (e.g. nanosleep sharing the Sleep variant) is merely
+///   slower to reap: the exec barrier's bounded spin + flush belt in
+///   sys_execve_path covers the residue.
+///
+/// Race discipline: every wake claim (broadcast drains, timer-wheel
+/// expiry in time.rs `expire_timers`, signal sweeps) clears
+/// `pending_block` under `t.lock()` before enqueueing, and enqueue's
+/// CAS gate refuses ST_DEAD. So: snapshot (state, pending) and set
+/// `purge_killed` under each thread lock; retain-remove provisional
+/// Dead ids; then RE-CONFIRM under the thread lock (state still
+/// Sleeping, pending unchanged) before `mark_dead` — a thread woken
+/// mid-purge fails the re-confirm and downgrades to boundary, and a
+/// thread claimed after the mark finds the CAS gate closed. Inside
+/// the re-confirm lock only atomic stores happen (no nested locks).
 pub(crate) fn purge_threads_from_queues(
     ids: &alloc::collections::BTreeSet<u64>,
     handles: &[ThreadHandle],
@@ -279,75 +382,130 @@ pub(crate) fn purge_threads_from_queues(
     if ids.is_empty() {
         return;
     }
-    SCHEDULER.lock().retain(|t| !ids.contains(&t.lock().id));
-    PIPE_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    INPUT_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    KEYBOARD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    CHILD_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    VFORK_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    FUTEX_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !ids.contains(&t.lock().id));
-    // Erase from per-CPU run queues too (retains above cover only the
-    // legacy heap + wait queues): a sibling left linked in an RQ tree
-    // would be picked and dispatched into the exec'd image's address
-    // space. Blocking locks one at a time (purge callers hold no locks
-    // here): the exec exited-barrier relies on erasure having actually
-    // happened everywhere before a non-running sibling is marked done
-    // below. remove() itself no longer marks Dead (owner-checked erase
-    // only); classification is just below.
-    for h in handles {
-        for cpu in 0..crate::smp::MAX_CPUS {
-            crate::sched::RQS[cpu].lock().remove(h);
-        }
-        // Handles whose every RQ try_lock lost still need the mark —
-        // unless the sibling is RUNNING on another CPU: marking it
-        // Dead mid-syscall makes its next tick exit it with whatever
-        // raw locks it holds still held (FRAME_ALLOCATOR deadlock
-        // class: holder lost, every waiter spins forever). Running
-        // siblings get boundary death instead: purge_killed makes
-        // resume_with_signals fail the thread thread-only at the
-        // next user-mode boundary (current syscall completes and
-        // drops its locks first); WAKE_PENDING makes its tick skip
-        // any mid-park sleep so it reaches that boundary.
-        if crate::sched_rq::state_of(h) == crate::sched_rq::ST_RUNNING {
-            {
-                let mut g = h.lock();
-                g.purge_killed = true;
+
+    // Boundary death: purge_killed at the next user boundary (the
+    // current syscall completes and drops its locks first), plus
+    // WAKE_PENDING so a RUNNING sibling's tick skips any mid-park
+    // sleep and reaches that boundary instead of parking into a wait
+    // queue nobody will wake again. pending_block is cleared ONLY
+    // for RUNNING (its tick consumes WAKE_PENDING and clears it
+    // itself, smp.rs:712); for a Sleeping boundary thread the
+    // pending variant is its resume routing and must stay.
+    let boundary_death = |h: &ThreadHandle| {
+        {
+            let mut g = h.lock();
+            g.purge_killed = true;
+            if crate::sched_rq::state_of(h) == crate::sched_rq::ST_RUNNING {
                 g.pending_block = None;
             }
-            crate::sched_rq::set_wake_pending(h);
-        } else {
-            crate::sched_rq::mark_dead(h);
-            // Dead class also counts as purged for classification
-            // (PF/GPF thread-only exits, was_purged teardown skip):
-            // a straggler dispatched before marking must never take
-            // group/last-thread paths against the new image.
-            h.lock().purge_killed = true;
-            // Not current anywhere + erased from every RQ + removed
-            // from every wait queue above ⇒ this sibling can never
-            // execute in the old AS again: it is done for the exec
-            // barrier without waiting for an exit that will never run.
-            // A current-on-some-CPU straggler is left false; its tick
-            // Dead-exit sets the flag via exit_thread_internal.
-            let mut is_current = false;
-            for cpu in 0..crate::smp::MAX_CPUS {
-                if let Some(slot) = crate::smp::CPUS[cpu].try_lock() {
-                    if slot
-                        .as_ref()
-                        .and_then(|c| c.current.as_ref())
-                        .map_or(false, |c| alloc::sync::Arc::ptr_eq(c, h))
-                    {
-                        is_current = true;
-                        break;
-                    }
+        }
+        crate::sched_rq::set_wake_pending(h);
+    };
+
+    // Belt for the already-DEAD straggler dispatched before marking:
+    // a confirmed-Dead thread (Sleeping at re-confirm, or already
+    // DEAD) cannot be current — dispatch requires a wake claim under
+    // this same thread lock — so a try_lock miss (contended CPUS)
+    // cannot hide a current carrier here. A current straggler is
+    // left purge_done=false; its tick Dead-exit sets it via
+    // exit_thread_internal (was_purged, purge_killed set in phase 1).
+    let is_current_anywhere = |h: &ThreadHandle| -> bool {
+        for cpu in 0..crate::smp::MAX_CPUS {
+            if let Some(slot) = crate::smp::CPUS[cpu].try_lock() {
+                if slot
+                    .as_ref()
+                    .and_then(|c| c.current.as_ref())
+                    .map_or(false, |c| alloc::sync::Arc::ptr_eq(c, h))
+                {
+                    return true;
                 }
             }
-            if !is_current {
+        }
+        false
+    };
+
+    // Phase 1 — classify under each thread lock; purge_killed=true on
+    // BOTH classes (Dead: straggler hardening so a thread dispatched
+    // before marking never takes group/last-thread paths against the
+    // new image; boundary: the death machinery itself).
+    let mut boundary_ids = alloc::collections::BTreeSet::new();
+    let mut dead_candidates: Vec<(ThreadHandle, Option<PendingBlock>)> = Vec::new();
+    let mut boundary: Vec<ThreadHandle> = Vec::new();
+    for h in handles {
+        let (id, state, pb) = {
+            let mut g = h.lock();
+            g.purge_killed = true;
+            (g.id, crate::sched_rq::state_of(h), g.pending_block)
+        };
+        if state == crate::sched_rq::ST_DEAD
+            || (state == crate::sched_rq::ST_SLEEPING && purge_dead_eligible(pb))
+        {
+            dead_candidates.push((h.clone(), pb));
+        } else {
+            boundary_ids.insert(id);
+            boundary.push(h.clone());
+        }
+    }
+
+    // Phase 2 — retain-remove only non-boundary ids (one lock at a
+    // time; boundary threads keep every queue entry and RQ link —
+    // their wake path is how they reach the boundary). Ids with no
+    // handle keep the old retain-out behaviour.
+    let retain_ids: alloc::collections::BTreeSet<u64> =
+        ids.difference(&boundary_ids).copied().collect();
+    if !retain_ids.is_empty() {
+        SCHEDULER.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        PIPE_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        INPUT_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        KEYBOARD_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        CHILD_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        VFORK_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        FUTEX_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        // SocketWait parks on its own per-socket queue, which the
+        // retains above never covered (a Dead-erased waiter lingered
+        // there until a drain discarded it — harmless only because
+        // pending_block stayed Some and the enqueue CAS refused DEAD).
+        for (h, pb) in &dead_candidates {
+            if let Some(PendingBlock::SocketWait { id: sid, .. }) = pb {
+                crate::arch::x86_64::syscalls::net::socket_wq_remove(*sid, h);
+            }
+        }
+    }
+
+    // Phase 3 — confirm Dead under the thread lock, then erase +
+    // mark done. A candidate woken since phase 1 (pending cleared by
+    // its claim, state moved on) fails the re-confirm and downgrades
+    // to boundary death: it is Runnable/Running-bound and must run
+    // its syscall out. RQ erase after the mark covers only the belt
+    // case (a Sleeping thread is not tree-linked; a post-mark wake
+    // cannot link a DEAD thread — the enqueue CAS gate refuses it).
+    for (h, pb) in &dead_candidates {
+        let confirmed = {
+            let g = h.lock();
+            let st = crate::sched_rq::state_of(h);
+            let ok = st == crate::sched_rq::ST_DEAD
+                || (st == crate::sched_rq::ST_SLEEPING && g.pending_block == *pb);
+            if ok {
+                crate::sched_rq::mark_dead(h);
+            }
+            ok
+        };
+        if confirmed {
+            for cpu in 0..crate::smp::MAX_CPUS {
+                crate::sched::RQS[cpu].lock().remove(h);
+            }
+            if !is_current_anywhere(h) {
                 h.lock()
                     .purge_done
                     .store(true, core::sync::atomic::Ordering::Release);
             }
+        } else {
+            boundary_death(h);
         }
+    }
+    for h in &boundary {
+        boundary_death(h);
     }
 }
 
