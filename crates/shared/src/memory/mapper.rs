@@ -40,12 +40,29 @@ impl<'a> Mapper<'a> {
         unsafe { &mut *virt_addr.as_mut_ptr::<PageTable>() }
     }
 
+    /// Return the child table named by `entry`, allocating it when absent.
+    ///
+    /// A present entry carrying `HUGE_PAGE` is a LEAF (1G at the PDPT
+    /// level, 2M at the PD level), never a table: dereferencing its
+    /// frame as a `PageTable` would write PTEs into user/device data
+    /// (the THP exec-window corruption, AGENTS.md section 16.14).
+    /// Refuse with `AlreadyMapped` instead. This is the shared-layer
+    /// defense every 4K walk (`map_4k`/`map_demand_4k`) and every huge
+    /// walk above a 1G leaf (`map_2m`) goes through, so no caller can
+    /// walk a huge PMD blind. Callers must either split the huge entry
+    /// first (kernel side: `space::split_huge_at`) or fail the
+    /// operation cleanly; all in-tree callers were audited to tolerate
+    /// this `Err`. At the PML4 level the PS bit is reserved, so a
+    /// present-huge PML4E is corruption and is refused the same way.
     fn ensure_table<A: FrameAllocator>(
         phys_offset: u64,
         allocator: &mut A,
         entry: &mut PageTableEntry,
     ) -> Result<&'static mut PageTable, AllocError> {
         if entry.is_present() {
+            if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(AllocError::AlreadyMapped);
+            }
             let phys = entry.address();
             return Ok(unsafe { Self::table_from_phys(phys, phys_offset) });
         }
@@ -93,6 +110,10 @@ impl<'a> Mapper<'a> {
         Self::ensure_table(phys_offset, allocator, pd.entry_mut(idx.pd))
     }
 
+    /// Map one 4K page. Returns `Err(AlreadyMapped)` when any
+    /// intermediate entry is a present HUGE leaf (see `ensure_table`):
+    /// the caller must split the huge entry first or fail cleanly --
+    /// never retry in a loop expecting the walk to succeed.
     pub fn map_4k(
         &mut self,
         allocator: &mut impl FrameAllocator,
@@ -181,6 +202,14 @@ impl<'a> Mapper<'a> {
         Ok(())
     }
 
+    /// Map a contiguous range, using 1G/2M entries for aligned spans
+    /// (existing behavior: a >=2M aligned span CREATES huge leaves) and
+    /// 4K entries elsewhere. Propagates `Err(AlreadyMapped)` from
+    /// `ensure_table` when a sub-range walks a pre-existing huge leaf
+    /// at the wrong level, and from `map_2m`/`map_1g` on an existing
+    /// entry with a different frame; already-same-frame huge entries
+    /// are accepted. Callers that need pure 4K mappings must call
+    /// `map_4k` per page (the kernel loader/io_uring paths do).
     pub fn map_range(
         &mut self,
         allocator: &mut impl FrameAllocator,
@@ -279,6 +308,9 @@ impl<'a> Mapper<'a> {
         Some(pte.address() + addr.page_offset() as u64)
     }
 
+    /// Install one demand-placeholder leaf. Returns
+    /// `Err(AlreadyMapped)` on a present huge intermediate (see
+    /// `ensure_table`) or an already-present leaf, as before.
     pub fn map_demand_4k(
         &mut self,
         allocator: &mut impl FrameAllocator,
@@ -538,5 +570,52 @@ mod tests {
         mapper.map_1g(&mut alloc, v1g, PhysAddr(0x40000000), PageTableFlags::PRESENT).unwrap();
         assert_eq!(mapper.translate(v1g), Some(PhysAddr(0x40000000)));
         assert_eq!(mapper.translate(v1g + PAGE_SIZE_1G - 1), Some(PhysAddr(0x40000000) + PAGE_SIZE_1G - 1));
+    }
+
+    #[test]
+    fn map_4k_over_huge_leaf_refused() {
+        // THP audit regression: ensure_pt must never dereference a
+        // present-HUGE PMD (or 1G PDPT entry) as a page table.
+        let (mut mapper, mut alloc) = test_mapper();
+        let v2m = VirtAddr(0x0080_4000_0000); // 2M-aligned, own PDPT slot
+        mapper.map_2m(&mut alloc, v2m, PhysAddr(0x200000), PageTableFlags::PRESENT).unwrap();
+        assert_eq!(
+            mapper.map_4k(&mut alloc, v2m, PhysAddr(0x3000), PageTableFlags::PRESENT),
+            Err(AllocError::AlreadyMapped)
+        );
+        assert_eq!(
+            mapper.map_4k(&mut alloc, v2m + PAGE_SIZE, PhysAddr(0x3000), PageTableFlags::PRESENT),
+            Err(AllocError::AlreadyMapped)
+        );
+        assert_eq!(
+            mapper.map_demand_4k(&mut alloc, v2m + 2 * PAGE_SIZE, PageTableFlags::PRESENT),
+            Err(AllocError::AlreadyMapped)
+        );
+        // The huge leaf is untouched and still translates as huge.
+        assert_eq!(mapper.translate(v2m + PAGE_SIZE), Some(PhysAddr(0x200000) + PAGE_SIZE));
+
+        // Same refusal one level up: a 1G PDPT leaf blocks map_2m/map_4k.
+        let v1g = VirtAddr(0x0040_0000_0000); // 1G-aligned, own PML4 slot
+        mapper.map_1g(&mut alloc, v1g, PhysAddr(0x40000000), PageTableFlags::PRESENT).unwrap();
+        assert_eq!(
+            mapper.map_2m(&mut alloc, v1g, PhysAddr(0x600000), PageTableFlags::PRESENT),
+            Err(AllocError::AlreadyMapped)
+        );
+        assert_eq!(
+            mapper.map_4k(&mut alloc, v1g + PAGE_SIZE, PhysAddr(0x3000), PageTableFlags::PRESENT),
+            Err(AllocError::AlreadyMapped)
+        );
+
+        // Surgical, not blanket: the next 2M chunk in the same PD
+        // (absent PDE) still takes a normal 4K mapping.
+        mapper
+            .map_4k(
+                &mut alloc,
+                v2m + PAGE_SIZE_2M,
+                PhysAddr(0x7000),
+                PageTableFlags::PRESENT,
+            )
+            .unwrap();
+        assert_eq!(mapper.translate(v2m + PAGE_SIZE_2M), Some(PhysAddr(0x7000)));
     }
 }
