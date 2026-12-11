@@ -29,13 +29,18 @@ const SECTOR_SIZE: u64 = 512;
 /// `wake_io_waiters` when its lock-free used-ring peek sees a
 /// completion for any outstanding head (legacy head 0 or a pipelined
 /// allocated head); the wait loops park on
-/// `IoWait { ring_id: BLK_IOWAIT_KEY }` only when the INTx route
-/// verified at boot (see `wait_head` / `io_legacy`).
+/// `IoWait { ring_id: BLK_IOWAIT_KEY }` when its peek sees a
+/// completion. The blk wait loops deliberately do NOT park on this
+/// key any more (see `io_legacy`): IoWait is unbounded (no timer-
+/// wheel deadline), so one lost peek/delivery stranded the BLK_DEV
+/// holder forever. The key/handler/peek remain as advisory plumbing
+/// only; liveness comes from bounded Sleep slices.
 pub const BLK_IOWAIT_KEY: u64 = u64::MAX - 1;
 
 /// INTx plumbing (mirrors virtio-net in net/mod.rs): ISR config base
 /// (reading it acks the device), captured PCI INTx GSI, and the
-/// verified-route flag `io()` consults to pick IoWait vs Sleep parks.
+/// verified-route flag. Advisory only: the wait loops park bounded
+/// Sleep slices regardless of this flag (see `io_legacy`).
 /// The used-ring peek triple (base/size/last_used) is published here
 /// because the INTx handler cannot take `BLK_DEV`: the parked `io()`
 /// thread itself holds `BLK_DEV` across the transfer, so a handler
@@ -117,7 +122,8 @@ pub fn blk_completion_peek() -> bool {
 /// BLK vector. Called from main.rs after init_and_route_legacy()
 /// (IOAPIC live), mirroring net::route_rx_interrupt. On any failure
 /// the entry stays masked, BLK_INTX_ROUTED stays false, and `io()`
-/// keeps the Sleep-slice park path. Shared-GSI caveat: if QEMU ever
+/// keeps the (now unconditional) Sleep-slice park path. Shared-GSI
+/// caveat: if QEMU ever
 /// assigns blk and net the same GSI, the later route wins the single
 /// redirection entry; the losing handler simply never fires and its
 /// existing poll/slice fallback covers it (the blk handler's peek gate
@@ -647,22 +653,23 @@ impl VirtioBlk {
             core::hint::spin_loop();
         }
         if blk_wait_parkable() {
-            // Same park shapes as `io_legacy`: routed IoWait (woken
-            // by the generalized INTx peek on ANY outstanding head,
-            // deadline enforced at wake points) or unrouted timer
-            // Sleep slices (fully deadline-enforced). Spurious wakes
-            // simply re-test the ring above.
-            let routed = BLK_INTX_ROUTED.load(Ordering::Relaxed);
+            // Bounded Sleep slices only -- never the routed IoWait
+            // park. IoWait has no deadline arm (PendingBlock::deadline
+            // is None, so block_current_thread registers no timer-
+            // wheel entry) and its sole wake source is one evaluation
+            // of the INTx handler's lock-free peek, taken AFTER the
+            // handler acked the device by reading ISR. A single lost
+            // peek/delivery (shared-GSI coalescing, ack-before-peek
+            // visibility, route overwrite) therefore strands the
+            // BLK_DEV holder asleep forever -- the ffh_v8/v10b quiesce
+            // (holder parked, BLK_DEV held, all RQs empty). Sleep
+            // slices are register-then-recheck by construction: the
+            // wheel entry is registered before the int 0x81 park and
+            // expiry guarantees a re-test at least every
+            // PARK_SLICE_TICKS, with the batch deadline enforced both
+            // by the slice bound (min below) and the check above.
+            // Spurious wakes simply re-test the ring.
             loop {
-                if routed {
-                    // Lost-wakeup closure: seq baseline BEFORE the
-                    // re-test, exactly as in `io_legacy`.
-                    if let Some(t) = crate::tasks::current_thread() {
-                        t.lock().pipe_seq_baseline =
-                            crate::tasks::IO_WAKE_SEQ.load(Ordering::Relaxed);
-                        crate::tasks::set_current_thread(Some(t));
-                    }
-                }
                 match self.queue.try_wait_for(head) {
                     Some(r) => {
                         publish_blk_last_used(&self.queue);
@@ -677,16 +684,10 @@ impl VirtioBlk {
                     self.queue.release_head(head);
                     return Err("virtio device timeout");
                 }
-                if routed {
-                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait {
-                        ring_id: BLK_IOWAIT_KEY,
-                    });
-                } else {
-                    let wake = now.saturating_add(PARK_SLICE_TICKS).min(*deadline);
-                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
-                        deadline: wake,
-                    });
-                }
+                let wake = now.saturating_add(PARK_SLICE_TICKS).min(*deadline);
+                crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                    deadline: wake,
+                });
             }
         }
         // No parkable thread (early boot): the legacy bounded spin,
@@ -780,21 +781,28 @@ impl VirtioBlk {
         // instead of burning an IF=0 spin, so other threads on this
         // core (and timer-driven wakeups, which need IF=1) run.
         //
-        // Wake source, routed vs unrouted: when route_blk_interrupt()
-        // verified the INTx route at boot, the park is
-        // `IoWait { ring_id: BLK_IOWAIT_KEY }` and the vector-0x61
-        // handler (interrupts.rs) wakes it on its peek seeing a
-        // completion for any outstanding head (here: head 0).
-        // Until/unless routed, Sleep slices park on the futex queue
-        // and are woken by timer-wheel expiry; signal wakes also find
-        // them there and the loop simply re-tests and re-parks, so a
-        // spurious wake is harmless on either path. Known routed-mode
-        // tradeoffs, documented rather than hidden: IoWait has no
-        // deadline arm, so the 5 s budget is enforced at wake points,
-        // and the signal sweep does not visit IO_WAIT_QUEUE, so a
-        // signal arriving mid-transfer lands at the next completion
-        // wake instead of interrupting the park. (Both tradeoffs are
-        // shared with `wait_head`.)
+        // Wake source: bounded Sleep slices in ALL modes (shared
+        // with `wait_head`). The routed IoWait park this replaced
+        // was unbounded -- IoWait::deadline() is None, so no timer-
+        // wheel entry is registered, and its only wake was the
+        // vector-0x61 handler's single lock-free peek evaluated
+        // after the handler acked the device (ISR read,
+        // interrupts.rs). The smp park arm's IO_WAKE_SEQ re-check
+        // closes races against a wake_io_waiters call that actually
+        // runs, but a peek/delivery loss (shared GSI with net --
+        // both devices share line=11 (GSI 11) in ffh logs, so a foreign
+        // assertion can coalesce/ack-order the level line -- or any
+        // delivery failure) never bumps the seq: the holder then
+        // sleeps holding BLK_DEV with all RQs empty, exactly the
+        // ffh_v8/v10b deadlock (waiter panics at block.rs:91). Sleep
+        // slices park on the futex queue with a wheel deadline
+        // registered before the int 0x81 park, so expiry guarantees
+        // a used-ring re-test at least every PARK_SLICE_TICKS and
+        // the 5 s budget is enforced by the slice bound as well as
+        // the check below; signal wakes also find them there and
+        // the loop simply re-tests and re-parks. The INTx peek and
+        // BLK_INTX_ROUTED remain as advisory plumbing only -- no
+        // wait loop depends on them for liveness.
         //
         // Locking notes: callers hold the RAW `BLK_DEV` guard (IF=1
         // spin + yield slices -- see the static's doc). Pipelining
@@ -818,25 +826,18 @@ impl VirtioBlk {
         }
         if !completed && blk_wait_parkable() {
             let deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
-            // IRQ wake source when the INTx route verified at boot:
-            // park on IoWait and let the 0x61 handler wake us when its
-            // peek sees this head's completion. Unrouted (early boot, no IOAPIC, route
-            // verify failed): the blk-async Sleep slices, unchanged.
-            let routed = BLK_INTX_ROUTED.load(Ordering::Relaxed);
+            // Bounded Sleep slices in all modes (see the lost-wakeup
+            // note above): register-then-recheck via the timer wheel.
+            // The wheel entry is registered inside
+            // block_current_thread before the int 0x81 park, expiry
+            // wakes us to re-check the used ring above, and the slice
+            // bound min(now + PARK_SLICE_TICKS, deadline) keeps the
+            // 5 s budget enforced even if every slice wakes spuriously.
+            // `block_current_thread` may also return immediately (e.g.
+            // its pre-park SIGCHLD check) -- then this is just another
+            // poll, still bounded by the tick deadline, never by
+            // iteration count.
             loop {
-                if routed {
-                    // Lost-wakeup closure (poll.rs/io_uring.rs pattern):
-                    // capture the IoWait seq baseline BEFORE re-testing
-                    // the ring. A completion IRQ racing either side is
-                    // then either seen by try_wait below or bumps
-                    // IO_WAKE_SEQ past the baseline so the park branch
-                    // resumes us to re-check instead of sleeping.
-                    if let Some(t) = crate::tasks::current_thread() {
-                        t.lock().pipe_seq_baseline =
-                            crate::tasks::IO_WAKE_SEQ.load(Ordering::Relaxed);
-                        crate::tasks::set_current_thread(Some(t));
-                    }
-                }
                 if let Some(r) = self.queue.try_wait() {
                     publish_blk_last_used(&self.queue);
                     clear_blk_outstanding(0);
@@ -849,28 +850,10 @@ impl VirtioBlk {
                     clear_blk_outstanding(0);
                     return Err("virtio device timeout");
                 }
-                if routed {
-                    // Event-driven park: the handler wakes us when its
-                    // peek sees the completion; spurious wakes land back
-                    // at try_wait above. IoWait has no timer-wheel
-                    // deadline arm, so in routed mode the 5 s deadline
-                    // is enforced at wake points (see the tradeoff note
-                    // above); the unrouted Sleep path keeps the fully
-                    // timer-enforced deadline.
-                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait {
-                        ring_id: BLK_IOWAIT_KEY,
-                    });
-                } else {
-                    // Bounded slice; the timer wheel wakes us at expiry and we
-                    // re-check the used ring above. `block_current_thread` may
-                    // also return immediately (e.g. its pre-park SIGCHLD check)
-                    // -- then this is just another poll, still bounded by the
-                    // tick deadline, never by iteration count.
-                    let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
-                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
-                        deadline: wake,
-                    });
-                }
+                let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
+                crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                    deadline: wake,
+                });
             }
         }
         if !completed {
@@ -934,7 +917,7 @@ mod tests {
 
 
 /// RawSpinLock (IF=1 spin + yield slices), NOT irqsave SpinLock: the
-/// holder parks across transfers (sleep slices / IoWait), and an
+/// holder parks across transfers (bounded Sleep slices), and an
 /// irqsave waiter's 300-round budget always exhausts against a
 /// parked holder → SPIN DEADLOCK panic (vmstress final3). Raw
 /// waiters yield-slice to the holder instead. Residual: a same-
