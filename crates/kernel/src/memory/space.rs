@@ -747,10 +747,29 @@ fn ptl_lock_leaf_entry(
 //   VA whose full chunk lies in ONE VMA passing
 //   `Vma::huge_chunk_eligible` (private Anonymous, non-growdown,
 //   PROT_READ|PROT_WRITE; never file/cache/device/shared/shm/stack/heap).
-// * Backing is one order-9 buddy block (512 pages, 2 MiB-aligned phys)
-//   zeroed wholesale; `alloc_pages` marks every page refcount=1, which
-//   is exactly the per-page PMD-entry accounting the rest of the kernel
-//   expects (one ref per 4K frame; split needs no refcount transfer).
+// * Backing is one order-9 block (512 pages, 2 MiB-aligned phys)
+//   zeroed wholesale, routed through the per-CPU PCP huge cache
+//   (`frame::pcp_alloc_huge`/`pcp_free_huge`): a PCP hit/refill pop
+//   returns the block with state=ALLOC/refcount=1 per page exactly
+//   like the buddy `alloc_pages` path did (refill marks refcount=0/
+//   in_pcp=1 while cached; the pop stores refcount=1 before clearing
+//   in_pcp), which is exactly the per-page PMD-entry accounting the
+//   rest of the kernel expects (one ref per 4K frame; split needs no
+//   refcount transfer). `pcp_free_huge` accepts refcount 0 or 1 (the
+//   sole-owner ref every must-drop path below still holds, since a
+//   declined/loser block was never installed) and panics on >1,
+//   mirroring the buddy dealloc guards. Installed-huge teardown is
+//   deliberately NOT rerouted: split/destroy/unmap put pages
+//   individually (`cow_put_page`, freeing count=1 each under a held
+//   FRAME_ALLOCATOR guard in `destroy_address_space_with_vmas`), and
+//   the buddy coalesces them back to order 9 - PCP-pop'd pages have
+//   in_pcp=0, so the buddy trait path stays correct there; routing
+//   those per-page frees through `pcp_free_huge` would need the
+//   FRAME guard dropped first and a whole-block refcount audit the
+//   per-page put shape does not offer. Lock order: mm READ (caller)
+//   -> ptl(s) -> PCP -> FRAME_ALLOCATOR (PCP sits between ptl and
+//   FRAME per frame.rs; no PCP->ptl/mm path exists, and PCP entry
+//   points must never be called with FRAME_ALLOCATOR held).
 // * PMD slot empty -> CAS install, demand-CAS classification (present
 //   HUGE = already installed, loser frees its block; present PT =
 //   decline to 4K; not-present+COW sentinel = never overwrite).
@@ -1166,16 +1185,23 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
         }
         Some(e) => e.is_present(),
     };
-    // Order-9 buddy block, zeroed before any lock is taken (FRAME only):
-    // second-best case is an immediate free on Decline paths below.
-    let block = match FRAME_ALLOCATOR.lock().alloc_pages(HUGE_PAGES as usize, PAGE_SIZE) {
+    // Order-9 PCP huge block, zeroed before any lock is taken (PCP
+    // only; FRAME_ALLOCATOR must not be held here, and none is: the
+    // caller's mm READ is the outer lock and PCP refills go
+    // PCP -> FRAME). Second-best case is an immediate free on the
+    // Decline paths below. `pcp_alloc_huge` returns refcount=1 per
+    // page like the buddy path it replaces (see header).
+    let block = match crate::memory::frame::pcp_alloc_huge() {
         Ok(f) => f,
         Err(_) => return HugeOutcome::Decline,
     };
     if block.0 & (HUGE_SIZE - 1) != 0 {
-        // Buddy pow2 blocks are naturally aligned; never publish a
-        // misaligned base (PMD huge masking would alias frames).
-        FRAME_ALLOCATOR.lock().dealloc_pages(block, HUGE_PAGES as usize);
+        // Order-9 blocks are naturally 2 MiB-aligned (take_block
+        // order 9; PCP-resident blocks came from the same); never
+        // publish a misaligned base (PMD huge masking would alias
+        // frames). Belt-and-braces guard: `pcp_free_huge` itself
+        // falls back to the buddy dealloc for a misaligned base.
+        crate::memory::frame::pcp_free_huge(block);
         return HugeOutcome::Decline;
     }
     unsafe {
@@ -1185,21 +1211,32 @@ fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
             HUGE_SIZE as usize,
         );
     }
+    // Every Decline/loser path below frees the never-installed block
+    // (still holding its sole owner ref, refcount=1/page) back to the
+    // PCP huge list. Callers hold at most mm READ + ptl(s) at these
+    // sites - never FRAME_ALLOCATOR (see the zero-frame fetch, which
+    // drops its FRAME guard before freeing) - so the order stays
+    // mm -> ptl(s) -> PCP -> FRAME_ALLOCATOR throughout.
     let free_block = |b: PhysAddr| {
-        FRAME_ALLOCATOR.lock().dealloc_pages(b, HUGE_PAGES as usize);
+        crate::memory::frame::pcp_free_huge(b);
     };
     if peek_present {
         // Promotion over an all-placeholder PT (see header). The zero
         // frame address rides in the sentinel words; fetch it before
         // the ptls (lock order there is ptls -> FRAME).
-        let zero_phys = {
+        let zero_phys_opt = {
             let mut a = FRAME_ALLOCATOR.lock();
-            match get_or_init_zero_frame(&mut *a) {
-                Some(f) => f,
-                None => {
-                    free_block(block);
-                    return HugeOutcome::Decline;
-                }
+            get_or_init_zero_frame(&mut *a)
+        };
+        // FRAME guard dropped above: `pcp_free_huge` takes PCP ->
+        // FRAME and must not run with FRAME held. (The previous
+        // shape freed via a fresh FRAME lock inside this guard,
+        // self-deadlocking on that None path.)
+        let zero_phys = match zero_phys_opt {
+            Some(f) => f,
+            None => {
+                free_block(block);
+                return HugeOutcome::Decline;
             }
         };
         // Lock PD + PT (slot-ordered): the PT slot excludes the COW
