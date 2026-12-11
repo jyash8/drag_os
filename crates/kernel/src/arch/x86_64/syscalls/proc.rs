@@ -494,6 +494,9 @@ pub(super) fn sys_clone(
             }
             unsafe {
                 let args = &*(args_ptr as *const [u64; 11]);
+                // Per-clone3 COM1 print (hundreds per Firefox launch):
+                // gated — serial writes were measurably hot on clone paths.
+                #[cfg(feature = "dsp_verbose")]
                 crate::println!("[C3ARGS] flags={:#x} pidfd={:#x} child_tid={:#x} parent_tid={:#x} exitsig={:#x} stack={:#x} stack_sz={:#x} tls={:#x}",
                     args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
                 let clone_flags = args[0];

@@ -112,6 +112,7 @@ pub fn build_child_kernel_stack(
     // Single-stack model: syscalls run on the kernel stack directly
     // (Linux shape); no dedicated syscall stack is allocated.
     let syscall_stack_top = 0u64;
+    #[cfg(feature = "dsp_verbose")]
     crate::dprintln!(
         "[KSTK] build frame base={:#x} ktop={:#x} systop={:#x} rip={:#x}",
         stack_top - THREAD_FRAME_SIZE, stack_top, syscall_stack_top, user_rip
@@ -1511,6 +1512,7 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
 
     let stack_top = alloc_kernel_stack();
     let syscall_stack_top = 0u64; // single-stack model (see build_child_kernel_stack)
+    #[cfg(feature = "dsp_verbose")]
     crate::dprintln!(
         "[KSTK] register_exec ktop={:#x} systop={:#x}",
         stack_top, syscall_stack_top

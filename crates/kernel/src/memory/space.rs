@@ -1626,15 +1626,15 @@ pub fn demand_paging_fault_with_source(
         }
     }
     let pml4_phys = read_cr3();
-    // Installs are serialized by PAGE_TABLE_INSTALL_LOCK with a
-    // recheck (finish_fault semantics): without it, two CPUs
-    // faulting the same VA each allocate+zero their own frame and
-    // the second set_address silently replaces the first — the
-    // winner's TLB keeps pointing at an orphaned frame while the
-    // loser writes the installed one, so threads diverge on the
-    // same VA (Firefox mmap-arena corruption class). Lock order:
-    // mm_lock -> PAGE_TABLE_INSTALL_LOCK -> FRAME_ALLOCATOR; frame
-    // allocation happens OUTSIDE the PT lock (brief FRAME locks).
+    // Installs race finish_fault-style: the demand-leaf path below
+    // is a bounded CAS loop on the slot word (Ferrite shape; the
+    // loser frees its speculative frame and retries on the
+    // resident one), so two CPUs faulting the same VA cannot
+    // diverge. The leaf-absent map_4k fallback still serializes on
+    // PAGE_TABLE_INSTALL_LOCK (table creation cannot CAS), as does
+    // cow_write_fault's sentinel protocol. Lock order where the PT
+    // lock remains: mm_lock -> PAGE_TABLE_INSTALL_LOCK ->
+    // FRAME_ALLOCATOR; frame allocation outside the PT lock.
     let demand_leaf = leaf_entry_current(VirtAddr(cr2), phys_offset)
         .map_or(false, |e| e.flags().contains(PageTableFlags::DEMAND_PAGING));
     if demand_leaf {
@@ -1650,25 +1650,89 @@ pub fn demand_paging_fault_with_source(
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
             }
         }
-        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
-        match leaf_entry_current(VirtAddr(cr2), phys_offset) {
-            Some(entry) if entry.flags().contains(PageTableFlags::DEMAND_PAGING) => {
-                entry.set_address(new_frame);
-                entry.clear_flags(PageTableFlags::DEMAND_PAGING);
-                entry.set_flags(entry.flags() | PageTableFlags::PRESENT | PageTableFlags::USER);
-                invlpg(cr2);
-                return true;
-            }
-            Some(entry) if entry.is_present() => {
-                // Racer installed first: resident frame is correct.
-                FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
-                return true;
-            }
-            _ => {
+        // CAS install (Ferrite shape, mirrors demand_paging_fault_
+        // use_frame): the caller holds mm READ, excluding unmap/
+        // remap/teardown; concurrent installers race on the slot
+        // word and losers reclassify. No PAGE_TABLE_INSTALL_LOCK on
+        // this path anymore (COW sentinel protocol keeps its lock).
+        if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
+            // SAFETY: leaf slot via HHDM walk, repr(transparent) u64;
+            // mm-read held across dispatch keeps the slot valid.
+            let slot: &core::sync::atomic::AtomicU64 =
+                unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const core::sync::atomic::AtomicU64) };
+            let present = PageTableFlags::PRESENT.bits();
+            let demand = PageTableFlags::DEMAND_PAGING.bits();
+            let cow = PageTableFlags::COW.bits();
+            let set_bits = (PageTableFlags::PRESENT | PageTableFlags::USER).bits()
+                & PageTableEntry::VALID_HARDWARE_BITS;
+            let addr_mask = PageTableEntry::ADDRESS_MASK;
+            let want_addr = new_frame.0 & addr_mask;
+            const MAX_ATTEMPTS: u32 = 4096;
+            for _ in 0..MAX_ATTEMPTS {
+                let obs = slot.load(core::sync::atomic::Ordering::Acquire);
+                if obs & present == 0 && obs & cow != 0 {
+                    // COW sentinel: breaker mid clear-flush-install.
+                    // Never overwrite; interrupt-on slices so this
+                    // CPU can ack the breaker's shootdown (idem
+                    // use_frame), then reclassify.
+                    let saved_flags: u64;
+                    unsafe {
+                        core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
+                    }
+                    crate::arch::x86_64::cpu::sti();
+                    for _ in 0..64 {
+                        core::hint::spin_loop();
+                    }
+                    if saved_flags & 0x200 != 0 {
+                        crate::arch::x86_64::cpu::sti();
+                    } else {
+                        crate::arch::x86_64::cpu::cli();
+                    }
+                    continue;
+                }
+                if obs & demand != 0 {
+                    // Old store sequence as one word: set_address,
+                    // clear DEMAND, OR in PRESENT|USER (placeholder
+                    // prot bits — incl. WRITABLE for RW demand — kept).
+                    let mut new = obs;
+                    new &= !(addr_mask | PageTableEntry::RESERVED_BITS);
+                    new |= want_addr;
+                    new &= !demand;
+                    new |= set_bits;
+                    if slot
+                        .compare_exchange(
+                            obs,
+                            new,
+                            core::sync::atomic::Ordering::AcqRel,
+                            core::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        invlpg(cr2);
+                        return true;
+                    }
+                    core::hint::spin_loop();
+                    continue;
+                }
+                if obs & present != 0 {
+                    // Racer installed first: resident frame correct.
+                    FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+                    return true;
+                }
+                // Empty/other: locked predecessor returned false here.
                 FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
                 return false;
             }
+            // Budget exhausted: if still sentinel, report success so
+            // the retry re-faults through the PF pre-check into the
+            // COW breaker (never overwrite the sentinel). Otherwise
+            // fail the fault (frame dropped either way).
+            let obs = slot.load(core::sync::atomic::Ordering::Acquire);
+            FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+            return obs & present == 0 && obs & cow != 0;
         }
+        FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+        return false;
     }
 
     // Only allocate if cr2 is within an existing VMA for this process.
