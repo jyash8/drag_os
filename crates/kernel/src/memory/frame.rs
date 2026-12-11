@@ -180,6 +180,22 @@ fn meta_of_mut(pfn: usize) -> Option<&'static mut PageMeta> {
 }
 
 /// Current refcount for a frame (0 beyond meta coverage: unguarded).
+/// TEMP-DIAG (framegate stack-integrity dump): snapshot one
+/// frame's PageMeta words for the resume_frame_usable rejection
+/// path, to distinguish "kernel stack freed while live"
+/// (state!=ALLOC / rc==0) from a wild write (words healthy).
+/// Delete with the dump call site after the FF audit.
+pub(crate) fn page_meta_diag_words(pfn: usize) -> Option<(u8, u32, u8, u8)> {
+    meta_of(pfn).map(|m| {
+        (
+            m.state.load(core::sync::atomic::Ordering::Relaxed),
+            m.refcount.load(core::sync::atomic::Ordering::Relaxed),
+            m.in_pcp.load(core::sync::atomic::Ordering::Relaxed),
+            m.flags.load(core::sync::atomic::Ordering::Relaxed),
+        )
+    })
+}
+
 pub fn page_refcount(frame_pfn: u64) -> u32 {
     match meta_of(frame_pfn as usize) {
         Some(m) => m.refcount.load(core::sync::atomic::Ordering::Relaxed),
@@ -1326,13 +1342,29 @@ impl FrameAllocator for BootInfoFrameAllocator {
         for i in 0..pages as u64 {
             let pfn = ((addr.as_u64() >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
-                if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-                    // Still cached in a PCP: already-free from the
-                    // buddy's perspective. Freeing it here would
-                    // alias the same frame in buddy + PCP forever.
-                    // (A PCP-popped page has in_pcp=0, so legit
-                    // mixed pairing — wrapper alloc / direct free —
-                    // is unaffected.)
+                // Claim residency FIRST (0 -> 1), single-winner vs a
+                // concurrent pcp_free_one/pcp_free_huge on a peer CPU
+                // (those take only their PCP lock, never FRAME). The
+                // old read-only check raced the PCP-side CAS: a
+                // duplicate free could pass this check, lose/time-win
+                // ambiguously, and alias the frame into BOTH the
+                // buddy freelist and a PCP list (double handout ->
+                // alloc_zeroed over a live kernel stack, ffh_v15).
+                // Loser panics loudly instead. A PCP-popped page has
+                // in_pcp=0, so legit mixed pairing (wrapper alloc /
+                // direct free) is unaffected. Claim released below
+                // (in_pcp=0 store) before free_block_uncounted pushes
+                // the block; a duplicate racing that gap then hits
+                // the state!=ALLOC adopt check and panics.
+                if m.in_pcp
+                    .compare_exchange(
+                        0,
+                        1,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_err()
+                {
                     panic!(
                         "BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}",
                         addr.as_u64(),
@@ -1363,6 +1395,10 @@ impl FrameAllocator for BootInfoFrameAllocator {
                 }
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
+                // Release the claim (see above); state/rc already
+                // final, so a racing duplicate free panics on the
+                // adopt check rather than aliasing.
+                m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
             }
         }
         match order_for_pages(pages) {
@@ -1477,8 +1513,25 @@ pub fn pcp_free_one(addr: PhysAddr) {
     // membership; in_pcp=1 is the double-free witness).
     match meta_of(pfn) {
         Some(m) => {
-            if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-                panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x}", phys);
+            // Claim residency ATOMICALLY (0 -> 1) FIRST, before any
+            // state/rc validation: this path runs under only this
+            // CPU's PCP lock, so validating first raced a peer
+            // dealloc_pages (FRAME lock only) — both could pass
+            // checks and alias the frame in buddy + PCP forever
+            // (double handout, ffh_v15). Claim-first makes
+            // free-vs-free single-winner across BOTH paths; the
+            // loser panics. (Claiming before rc=0 also closes
+            // put_page's window: a peer put_page now sees
+            // in_pcp=1 and ignores.) Panic after a won claim
+            // leaves in_pcp=1 — terminal-panic acceptable.
+            match m.in_pcp.compare_exchange(
+                0,
+                1,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {}
+                Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x}", phys),
             }
             let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
             let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
@@ -1495,22 +1548,6 @@ pub fn pcp_free_one(addr: PhysAddr) {
                     panic!("BUDDY DOUBLE FREE addr={:#x}", phys);
                 }
                 m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
-            }
-            // Claim residency ATOMICALLY (0 -> 1) before the push:
-            // the read-check above is per-CPU (this PCP's lock), so
-            // two CPUs double-freeing the same frame could both
-            // pass it and alias the frame in two PCPs. The CAS
-            // makes free-vs-free single-winner; the loser panics.
-            // (Claiming before rc=0 also closes put_page's window:
-            // a peer put_page now sees in_pcp=1 and ignores.)
-            match m.in_pcp.compare_exchange(
-                0,
-                1,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => {}
-                Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x}", phys),
             }
             m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
         }
@@ -1653,15 +1690,28 @@ pub fn pcp_free_huge(addr: PhysAddr) {
         return;
     }
     let mut p = pcp.unwrap().lock();
-    // Validate all 512 pages BEFORE claiming any, so a panic
-    // leaves no half-claimed block (the claim loop below is the
-    // only mutating pass besides adopt marking).
+    // Single pass per page: CAS-claim residency (0 -> 1) FIRST,
+    // then state/rc validation, then refcount=0. The previous
+    // validate-all-then-claim order raced a peer dealloc_pages
+    // (FRAME lock only): both could pass validation and alias
+    // the block in buddy + huge-PCP (double handout, ffh_v15
+    // class). Claim-first is single-winner across both paths;
+    // a panic may leave a half-claimed block -- terminal-panic
+    // acceptable (no recoverable panic exists in this code).
+    // Claiming before rc=0 also closes put_page's window (a
+    // peer put_page sees in_pcp=1 and ignores).
     for i in 0..PCP_HUGE_PAGES {
         let pfn = base_pfn + i;
         match meta_of(pfn) {
             Some(m) => {
-                if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-                    panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}", phys, i);
+                match m.in_pcp.compare_exchange(
+                    0,
+                    1,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => {}
+                    Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}", phys, i),
                 }
                 let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
                 let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
@@ -1679,29 +1729,6 @@ pub fn pcp_free_huge(addr: PhysAddr) {
                         panic!("BUDDY DOUBLE FREE addr={:#x} page={}", phys, i);
                     }
                     m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            None => unreachable!("coverage checked above"),
-        }
-    }
-    // Claim residency ATOMICALLY (0 -> 1) per page before its
-    // refcount=0 store: the per-CPU read-check above alone would
-    // let two CPUs double-freeing the same block both pass and
-    // alias it in two PCPs; the CAS makes free-vs-free
-    // single-winner per page and closes put_page's window
-    // (a peer put_page now sees in_pcp=1 and ignores).
-    for i in 0..PCP_HUGE_PAGES {
-        let pfn = base_pfn + i;
-        match meta_of(pfn) {
-            Some(m) => {
-                match m.in_pcp.compare_exchange(
-                    0,
-                    1,
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Relaxed,
-                ) {
-                    Ok(_) => {}
-                    Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}", phys, i),
                 }
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
             }

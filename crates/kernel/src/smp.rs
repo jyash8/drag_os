@@ -741,6 +741,42 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
                 "[framegate] reject tid={} sp={:#x} kstop={:#x}",
                 tid, sp, kstop
             );
+            // TEMP-DIAG (stack-integrity audit): dump the rejected
+            // thread's kernel-stack PageMeta words + frame words to
+            // distinguish "stack freed while live" (state!=ALLOC or
+            // rc==0 -> buddy double-handout; state: 0=FREE 1=ALLOC
+            // 2=RESERVED) from a wild write (words healthy). Delete
+            // with page_meta_diag_words after the FF audit.
+            const STACK_BYTES: u64 = 69632; // alloc_kernel_stack size
+            if kstop >= 0xffff_8000_0000_0000 && kstop > STACK_BYTES {
+                let base = kstop - STACK_BYTES;
+                let base_pfn = ((base - 0xffff_8000_0000_0000) >> 12) as usize;
+                crate::dprintln!(
+                    "[framegate-diag] tid={} stackbase={:#x} sp_in_stack={}",
+                    tid, base, sp >= base && sp < kstop
+                );
+                for i in 0..17usize {
+                    match crate::memory::frame::page_meta_diag_words(base_pfn + i) {
+                        Some((st, rc, pcp, fl)) => crate::dprintln!(
+                            "[framegate-diag] pg{} pfn={:#x} state={} rc={} in_pcp={} flags={:#x}",
+                            i, base_pfn + i, st, rc, pcp, fl
+                        ),
+                        None => crate::dprintln!(
+                            "[framegate-diag] pg{} pfn={:#x} <no meta coverage>",
+                            i, base_pfn + i
+                        ),
+                    }
+                }
+                if sp >= base && sp < kstop && sp & 7 == 0 {
+                    // SAFETY: sp in the thread's own kernel-stack
+                    // allocation (bounds checked above), HHDM-mapped.
+                    let w = unsafe { core::ptr::read_volatile(sp as *const [u64; 4]) };
+                    crate::dprintln!(
+                        "[framegate-diag] frame words rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x}",
+                        w[0], w[1], w[2], w[3]
+                    );
+                }
+            }
         }
     }
     usable
