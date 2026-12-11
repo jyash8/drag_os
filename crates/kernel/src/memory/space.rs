@@ -2112,6 +2112,15 @@ pub fn demand_paging_fault_ext(
                 }
             }
 
+            // A sibling write fault may have installed a huge PMD
+            // since the leaf check above (leaf_entry_current is None
+            // over a huge PMD): the zeroed block is resident and the
+            // read succeeds on it. Never reach map_4k over a huge PMD
+            // — its walk would dereference user data as a page table.
+            if huge_pmd_cr3(pml4_phys, cr2).is_some() {
+                invlpg(cr2);
+                return true;
+            }
             let mut mapper = mapper_for(pml4_phys);
             let flags = PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW;
             crate::memory::frame::page_ref_add(zero_frame.0 >> 12, 1);
@@ -2341,13 +2350,31 @@ pub fn demand_paging_fault_with_source(
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
         }
     }
+    // Re-check for a huge PMD under the PT lock before map_4k: a
+    // sibling promotion (aligned fault on this chunk's base page) may
+    // have sentinelized the leaves and CAS-installed the PMD between
+    // our demand_leaf check (sentinel leaves clear DEMAND, so we took
+    // this fallback) and PT-lock acquisition. mapper.map_4k would walk
+    // the huge line as a page table and write a PTE into user data —
+    // the resident huge block instead satisfies the fault.
+    let mut resident_huge = false;
     let installed = {
         let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
-        let mut mapper = mapper_for(pml4_phys);
-        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        mapper.map_4k(&mut *alloc, VirtAddr(cr2), new_frame, flags).is_ok()
+        if huge_pmd_cr3(pml4_phys, cr2).is_some() {
+            resident_huge = true;
+            false
+        } else {
+            let mut mapper = mapper_for(pml4_phys);
+            let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
+            let mut alloc = FRAME_ALLOCATOR.lock();
+            mapper.map_4k(&mut *alloc, VirtAddr(cr2), new_frame, flags).is_ok()
+        }
     };
+    if resident_huge {
+        FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
+        invlpg(cr2);
+        return true;
+    }
     if installed {
         invlpg(cr2);
         return true;
@@ -2556,6 +2583,15 @@ pub fn demand_paging_fault_use_frame(
     // keeps the install lock (order mm -> PT -> FRAME, as before).
     let _pt_guard = PAGE_TABLE_INSTALL_LOCK.lock();
     let pml4_phys = read_cr3();
+    // A sibling anon promotion may have won the PMD since the leaf
+    // check (unreachable for a genuinely file-backed VA under mm
+    // READ, but map_4k over a huge PMD would dereference user data
+    // as a page table): resident entry satisfies the fault, caller
+    // drops its cache retain per return-2 semantics.
+    if huge_pmd_cr3(pml4_phys, cr2).is_some() {
+        invlpg(cr2);
+        return 2;
+    }
     let mut mapper = mapper_for(pml4_phys);
     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
     if mapper.map_4k(&mut *alloc, VirtAddr(cr2), frame, flags | PageTableFlags::PRESENT).is_ok() {
@@ -2650,6 +2686,47 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
     let mut page = start;
     while page < end {
         if crate::vdso::is_vdso_range(page) {
+            page += PAGE_SIZE;
+            continue;
+        }
+        if let Some((base, _)) = huge_pmd_cr3(read_cr3(), page) {
+            let chunk = page & !(HUGE_SIZE - 1);
+            let chunk_end = chunk.checked_add(HUGE_SIZE).unwrap_or(u64::MAX);
+            if chunk >= start && chunk_end <= end {
+                // Full-chunk cover: the pre-split above failed only on
+                // PT-alloc OOM, and a full-range unmap needs no PT —
+                // clear the PMD and collect every page (freed by the
+                // caller after its remote flush, as for 4K leaves).
+                if let Some(pmd) = pmd_entry_cr3(read_cr3(), VirtAddr(chunk)) {
+                    pmd.clear();
+                }
+                let base_pfn = base.0 >> 12;
+                for i in 0..HUGE_PAGES {
+                    let pfn = base_pfn + i;
+                    if cow_put_page(pfn) {
+                        to_free.push(PhysAddr(pfn << 12));
+                    }
+                }
+                let mut a = chunk;
+                while a < chunk_end {
+                    invlpg(a);
+                    a += PAGE_SIZE;
+                }
+                page = chunk_end;
+                continue;
+            }
+            // Partial cover with the pre-split failed (PT-alloc OOM):
+            // keep the PMD so surviving pages stay mapped, and log —
+            // never silently drop the unmap on the floor.
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::dprintln!(
+                    "[unmap] huge split failed (OOM?) chunk={:#x} range={:#x}..{:#x} PMD kept",
+                    chunk,
+                    start,
+                    end
+                );
+            }
             page += PAGE_SIZE;
             continue;
         }
