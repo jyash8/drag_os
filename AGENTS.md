@@ -117,6 +117,22 @@ itself) in `userspace/draginit/src/main.rs: exec_shell`.
 - Do not reintroduce a `print!` into the `TtyDevice` write arm. That duplication
   was deliberately undone: it made full-screen VT dumps unreadable by mixing
   program bytes into the kernel's `[kms]`/`[input]` lines (`vfs.rs`, write arm).
+- **Kernel `panic!` powers off via ACPI in test mode (`BOOT_TEST_MODE`):**
+  after `cli()`, `force_unlock_serial()`, `force_unlock_kernel_locks()`,
+  and printing the panic message, location, and `panic_rsp` stack words,
+  the `#[cfg(not(test))]` panic handler checks
+  `BOOT_TEST_MODE.load(Ordering::Relaxed)`. When true (set by the
+  bootloader only for harness boots), it mirrors the panic line to
+  debugcon (`dprintln!`, so `uefi_debug.log` survives even if the serial
+  FIFO drops tail bytes) and serial (`println!`), then calls
+  `arch::x86_64::acpi::poweroff()` instead of entering `loop { hlt(); }`.
+  Interactive boots (`BOOT_TEST_MODE == false`) keep the halt-and-inspect
+  loop.
+  Established: `panic.rs:panic`.
+  **If you break this:** a panicking test guest hangs in `hlt()` and
+  burns the harness's full timeout (300–1200s) after panic output is
+  already printed, or interactive boots power off before the panic can be
+  inspected.
 
 **Symptom when broken:** every test fails identically with "Timed out waiting
 for shell prompt" — including tests that pass in isolation. That uniformity is
@@ -285,6 +301,36 @@ SCHEDULER  →  CPUS[k]  →  wait-queues (KEYBOARD/CHILD/PIPE/FUTEX)  →  proc
   is payload hygiene only, not the gate). Dead is purge-only (exec
   siblings); voluntary exit never marks Dead. Established:
   `sched_rq.rs` (pack_state/try_sleep), `smp.rs` park fallthrough.
+- **RB owner-tag membership (`RbLinks.owner`):** `RbLinks.in_tree` is a
+  node-local flag visible across all per-CPU run queues, so `in_tree`
+  (and `RbTree::contains`) only proves the node is in *some* tree, not
+  *this* tree. `RunQueue::enqueue` stamps `g.rb.owner = &self.tree as *const _ as u64`
+  (and `RbTree::erase` clears it to `0`). Any cross-CPU removal loop
+  (such as `purge_threads_from_queues` calling `rq.remove(h)`) must
+  verify `g.rb.in_tree && g.rb.owner == (&self.tree as *const _ as u64)`
+  before calling `self.tree.erase(node)` and clearing `rq_self`.
+  Established: `sched_rb.rs:RbLinks` / `RbTree::erase`;
+  `sched_rq.rs:RunQueue::enqueue` / `RunQueue::remove`.
+  **If you break this:** `erase()` on a non-owning tree splices the
+  node's real links into the wrong tree and underflows that tree's `len`
+  (wrapping `len` to `0xffff...`, producing link cycles and
+  `collect_nodes` capacity-overflow panics during teardown).
+- **COM1 deferred-wake discipline (`COM1_WAKE_DIRTY`):**
+  `com1_interrupt_handler` (IRQ context) must **only** drain the UART
+  FIFO (`0x3F8`) into `tty::input_byte(1, byte)`, queue any non-`None`
+  `tty::Action` into `COM1_ACTIONS`, and set
+  `COM1_WAKE_DIRTY.store(true, Release)` before EOI. It must **never**
+  acquire `SCHEDULER`, drain wait queues, or dispatch TTY signals
+  (`sys_kill_pgrp` → `PROCESS_TABLE`/`SCHEDULER`) in IRQ context. The
+  idle-service half (`service_com1_wakeups`, called from `cpu_idle_loop`
+  in process context with no locks held) swaps `COM1_WAKE_DIRTY`, runs
+  `wake_keyboard_waiters()` and `wake_pipe_waiters()`, and dispatches
+  `COM1_ACTIONS` via `tty::dispatch(a, 1)`.
+  Established: `interrupts.rs:com1_interrupt_handler` /
+  `service_com1_wakeups`; `smp.rs:cpu_idle_loop`.
+  **If you break this:** taking `SCHEDULER` or `PROCESS_TABLE` inside
+  `com1_interrupt_handler` while an interrupted context or peer core
+  holds locks causes `SPIN DEADLOCK` panics.
 
 **Exception:** `exit_current_thread` takes `PROCESS_TABLE` briefly,
 drops it, then takes `process.lock()`, drops it, then takes `SCHEDULER`.
@@ -506,6 +552,30 @@ Signals are delivered only when the saved interrupt frame has
   must propagate `code`, not hardcode `128 + 2`.
   Established: `tasks.rs:717-719` (bug at `smp.rs:448, 493, 519` —
   hardcodes `128+2` instead of propagating `code`).
+- **Exec boundary death for running siblings (`purge_killed`):** in
+  `sys_execve_path`, the exec'ing thread removes sibling threads from
+  `p.threads` and calls `purge_threads_from_queues`. Non-running
+  siblings are removed from run/wait queues and marked `ST_DEAD` via
+  `sched_rq::mark_dead`. Siblings with `state_of(h) == ST_RUNNING` must
+  **not** be marked `ST_DEAD` mid-syscall — a tick-time exit would drop
+  them while raw locks (e.g. `FRAME_ALLOCATOR`) are still held. Instead,
+  `purge_threads_from_queues` sets `purge_killed = true`, clears
+  `pending_block`, and sets `WAKE_PENDING` (`set_wake_pending(h)`). At
+  the next user-mode boundary (`can_deliver(sp)` true in
+  `resume_with_signals`), `t.purge_killed` returns `Err(PURGE_KILLED)` so
+  `timer_tick_on_core` / `exit_thread_internal` exits the sibling
+  **thread-only** (`was_purged` suppresses last-thread teardown, because
+  the exec'ing thread owns all old-image mm/fd teardown and morphs the
+  same `Process`).
+  Established: `arch/x86_64/syscalls/proc.rs:sys_execve_path`;
+  `tasks/wait.rs:purge_threads_from_queues`;
+  `tasks.rs:resume_with_signals` / `exit_thread_internal`;
+  `smp.rs:timer_tick_on_core`.
+  **If you break this:** marking a running sibling `ST_DEAD` mid-syscall
+  deadlocks other cores on leaked spinlocks (`FRAME_ALLOCATOR`), while
+  letting a `purge_killed` sibling take the last-thread exit branch
+  marks the newly exec'd `Process` `Zombie`, steals its fd table, and
+  destroys its address space under the exec'ing thread.
 
 **Formal verification (Verus, AGENTS.md §13):**
 - `can_deliver_never_kernel()` — `can_deliver` returns false for `CS == 0x8`.
@@ -1113,6 +1183,51 @@ the slack's bottom, i.e. the last word before the heap neighbour.
 
 **If you break this:** marginal stack overflows silently corrupt heap
 neighbours and surface far from the cause as unrelated assertions.
+
+### 16.12 Scrutinee-temporary `SpinLockGuard`s outlive `if let` / `match` bodies
+
+In Rust, a temporary `SpinLockGuard` created inside the scrutinee of an
+`if let`, `match`, or `while let` expression is not dropped until the
+**entire** `if let` / `match` statement finishes. When the body diverges
+(e.g., `cpu_idle_loop`) or calls a helper that acquires the same or a
+conflicting lock (e.g., `wake_futex_waiters` scanning threads), the guard
+remains held across that call.
+
+**Rules:**
+- Never lock a `SpinLock` directly in an `if let` / `match` scrutinee
+  when the body can diverge, call into the scheduler/waiters, or take
+  another lock.
+- Bind the value in a scoped block first (`let block_next = { RQS[cpu_id as usize].lock().pick_next() };`)
+  or copy out the needed field (`let ctid_opt = t.lock().clear_child_tid;`)
+  before branching on it.
+  Established: `smp.rs:timer_tick_on_core`; `tasks.rs:exit_thread_internal`.
+
+**If you break this:** `timer_tick_on_core` leaks `RQS[k]` into
+`cpu_idle_loop` and self-deadlocks on the idle loop's first pick, and
+`exit_thread_internal` holds a `Thread` lock across `wake_futex_waiters`
+and triggers a same-CPU reentry panic.
+
+### 16.13 `mmap` uses sorted-VMA gap search under the VMA lock, not a bump pointer
+
+Unhinted `mmap` (`sys_mmap`, `mmap_device`, and `sys_mremap` relocation)
+allocates virtual ranges via `VmaList::find_range(p.mmap_base.0, aligned_len)`,
+which searches sorted VMAs for the first free gap at or after `mmap_base`
+(`find_gap`) bounded by `USER_TOP = 0x0000_8000_0000_0000`, with a single
+wrap-around fallback to `0x1_0000`.
+
+**Rules:**
+- Never replace gap search with a monotonic bump allocator on `mmap_base`.
+- Hold `p.mm.vmas.lock()` (`vg`) continuously across `find_range` and
+  `vg.insert(vma)` so a concurrent `mmap` cannot steal the discovered gap
+  before insertion.
+  Established: `memory/vma.rs:VmaList::find_gap` / `VmaList::find_range`;
+  `arch/x86_64/syscalls/mem.rs:sys_mmap` / `mmap_device`.
+
+**If you break this:** a pure bump allocator marches `mmap_base` into
+occupied high reservations (e.g., a 1 GiB JIT reserve) and fails every
+subsequent `mmap` with `ENOMEM` despite free space below it; dropping
+the VMA lock between `find_range` and `insert` races concurrent `mmap`s
+into overlapping `insert` failures.
 
 ---
 
