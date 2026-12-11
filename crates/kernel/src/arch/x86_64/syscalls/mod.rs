@@ -1,4 +1,8 @@
-use core::{arch::naked_asm, ptr::addr_of};
+use core::{
+    arch::naked_asm,
+    ptr::addr_of,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -113,6 +117,30 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 
 pub const AT_FDCWD: i32 = -100;
+
+// TEMP-DIAG (ENOSYS audit): log each syscall number that returns -ENOSYS
+// exactly once per boot, so a Firefox run shows which unimplemented
+// numbers it actually probes instead of speculating from the full
+// ~122-number unknown list. Delete this block and its two call sites in
+// `syscall_rust_handler` after the FF audit run; not a permanent
+// feature. Precedent: RAWSPIN-DIAG in `arch/sync/spinlock.rs`.
+// Numbers >= 512 are not tracked (in-use x86-64 numbers end well below
+// that, apart from the dispatched pty 622+ range).
+static ENOSYS_SEEN: [AtomicBool; 512] = [const { AtomicBool::new(false) }; 512];
+
+fn enosys_trace(nr: u64) {
+    // Claim-then-print: only the first caller for a given nr logs.
+    // `fault_tid()` is the lock-free tid accessor (per-CPU stash, else
+    // the immutable id off the atomic current pointer) -- no SCHEDULER,
+    // PROCESS_TABLE, or Thread lock is taken here, and it runs only on
+    // the winning first hit. Steady-state cost after that is one array
+    // load + compare.
+    if (nr as usize) < ENOSYS_SEEN.len()
+        && !ENOSYS_SEEN[nr as usize].swap(true, Ordering::Relaxed)
+    {
+        crate::dprintln!("[enosys] nr={} tid={}", nr, crate::tasks::fault_tid());
+    }
+}
 
 #[repr(align(16))]
 
@@ -1308,9 +1336,19 @@ pub extern "C" fn syscall_rust_handler(
         310 => misc::sys_process_vm_readv(arg1 as i64, arg2, arg3 as i32, arg4, arg5 as i32, arg6 as u32),
         311 => misc::sys_process_vm_writev(arg1 as i64, arg2, arg3 as i32, arg4, arg5 as i32, arg6 as u32),
         _ => {
+            // TEMP-DIAG: unmatched numbers land here; see `enosys_trace`.
+            enosys_trace(sys_no);
             ENOSYS
         }
     };
+
+    // TEMP-DIAG: also covers the explicit `=> ENOSYS` arms above and
+    // handlers that themselves return -ENOSYS; the shared seen-flag in
+    // `enosys_trace` keeps this to one line per nr per boot. No
+    // behaviour change (the same -ENOSYS result is still returned).
+    if result == ENOSYS {
+        enosys_trace(sys_no);
+    }
 
     if result == 0x100000000 {
     }
