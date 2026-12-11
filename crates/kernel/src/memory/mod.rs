@@ -26,13 +26,28 @@ pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFra
 ///
 /// Correctness note: the enclosing load must not already hold `FRAME_ALLOCATOR`
 /// when it calls through this wrapper (the spinlock is non-reentrant).
+///
+/// PCP intercept: single-page alloc/free are routed to the per-CPU
+/// page cache BEFORE taking `FRAME_ALLOCATOR` (lock order
+/// PCP → FRAME_ALLOCATOR; frame.rs `pcp_alloc_one`/`pcp_free_one`),
+/// because the buddy trait impls run with FRAME_ALLOCATOR held and
+/// must never lock a PCP. The wrapper must likewise not be called
+/// with a PCP held (no caller holds one across calls). Everything
+/// else takes FRAME_ALLOCATOR per call as before.
 pub struct LockedFrameAllocator;
 
 impl shared::memory::allocator::FrameAllocator for LockedFrameAllocator {
     fn alloc_pages(&mut self, pages: usize, alignment: u64) -> Result<shared::memory::address::PhysAddr, shared::memory::error::AllocError> {
+        if pages == 1 {
+            return frame::pcp_alloc_one();
+        }
         FRAME_ALLOCATOR.lock().alloc_pages(pages, alignment)
     }
     fn dealloc_pages(&mut self, addr: shared::memory::address::PhysAddr, pages: usize) {
+        if pages == 1 {
+            frame::pcp_free_one(addr);
+            return;
+        }
         FRAME_ALLOCATOR.lock().dealloc_pages(addr, pages);
     }
 }

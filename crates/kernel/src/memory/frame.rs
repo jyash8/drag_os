@@ -12,8 +12,19 @@
 //!
 //! Free blocks are chained intrusively: the first 8 bytes of a free
 //! frame hold the next pointer (HHDM-mapped RAM, valid from init).
-//! Largest block is 2^16 pages = 256 MiB (the kernel heap carve is
-//! one contiguous 256 MiB allocation).
+//! Largest single buddy block is 2^15 pages = 128 MiB (Ferrite
+//! MAX_ORDER parity); the 256 MiB kernel-heap carve is assembled
+//! from one aligned pair of max-order buddies (`take_pair`).
+//!
+//! Single pages additionally cache in a per-CPU page cache (PCP,
+//! Ferrite shape; see the PCP section below). Lock order is
+//! **PCP → FRAME_ALLOCATOR** everywhere: a PCP pop/push happens
+//! before the buddy lock is ever taken, refill/drain take
+//! FRAME_ALLOCATOR while holding PCP, and PCP is *never* locked
+//! while FRAME_ALLOCATOR is held — the `LockedFrameAllocator`
+//! wrapper intercepts single-page alloc/free before taking
+//! FRAME_ALLOCATOR. Direct FRAME_ALLOCATOR callers keep the
+//! buddy-only path (correct, just uncached).
 
 use shared::{
     boot::{MemoryRegion, MemoryRegionKind},
@@ -24,15 +35,21 @@ use shared::{
     },
 };
 
-pub const MAX_ORDER: usize = 16;
+/// Highest buddy order (inclusive in DragOS sizing: orders
+/// 0..=MAX_ORDER, so the largest block is 2^15 pages = 128 MiB;
+/// Ferrite's MAX_ORDER=15 names the same 128 MiB ceiling).
+pub const MAX_ORDER: usize = 15;
 const NONE: u64 = u64::MAX;
 
 /// Per-page metadata (Ferrite `PageMeta` / Linux `struct page` shape):
 /// one small record per frame in a static array, indexed by pfn.
 /// `state`/`order` are buddy-internal (only touched under the
 /// FRAME_ALLOCATOR lock); `refcount` counts references (buddy owner +
-/// PTE mappings + DSO-cache residency — wired up in the refcount
-/// unification step; alloc sets 1, free requires 1 today).
+/// PTE mappings + DSO-cache residency — AGENTS §16.10). `in_pcp`
+/// marks PCP residency (state stays ALLOC with refcount 0 while
+/// cached) so put_page/dealloc can tell a cached free page from a
+/// live allocation without scanning any PCP list; it is an atomic
+/// because PCP paths touch it under the PCP lock, not FRAME.
 ///
 /// BSS-zero-initialized: META_FREE=0 is the zero state, and `init`
 /// marks every covered page RESERVED before decomposition so stale
@@ -47,7 +64,10 @@ pub struct PageMeta {
     /// reads it outside the FRAME lock (teardown paths); buddy ops
     /// still only mutate it under the lock.
     pub state: core::sync::atomic::AtomicU8,
-    pub _pad: [u8; 2],
+    /// 1 while this frame sits in a per-CPU page cache (free but
+    /// not buddy-free). Cleared on PCP pop and on drain-to-buddy.
+    pub in_pcp: core::sync::atomic::AtomicU8,
+    pub _pad: u8,
 }
 
 pub const META_FREE: u8 = 0;
@@ -58,7 +78,8 @@ const META_ZERO: PageMeta = PageMeta {
     refcount: core::sync::atomic::AtomicU32::new(0),
     order: 0,
     state: core::sync::atomic::AtomicU8::new(META_FREE),
-    _pad: [0; 2],
+    in_pcp: core::sync::atomic::AtomicU8::new(0),
+    _pad: 0,
 };
 static mut PAGE_META: [PageMeta; META_PAGES] = [const { META_ZERO }; META_PAGES];
 
@@ -77,7 +98,9 @@ fn meta_of_mut(pfn: usize) -> Option<&'static mut PageMeta> {
         return None;
     }
     // SAFETY: as meta_of; callers hold FRAME_ALLOCATOR (all buddy ops
-    // serialized), so no concurrent &mut exists.
+    // serialized), so no concurrent &mut exists. PCP paths never use
+    // this: they touch only the atomic fields via meta_of's shared
+    // reference under the PCP lock.
     Some(unsafe { &mut *(core::ptr::addr_of_mut!(PAGE_META) as *mut PageMeta).add(pfn) })
 }
 
@@ -108,6 +131,11 @@ pub fn put_page(frame_pfn: u64) -> bool {
     if m.state.load(core::sync::atomic::Ordering::Relaxed) != META_ALLOC {
         return false;
     }
+    // PCP-resident pages carry refcount 0 with no live reference to
+    // drop; a stray put_page here would wrap the count to u32::MAX.
+    if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        return false;
+    }
     m.refcount
         .fetch_sub(1, core::sync::atomic::Ordering::AcqRel)
         == 1
@@ -122,6 +150,70 @@ pub fn page_ref_sub(frame_pfn: u64) -> bool {
                 == 1
         }
         None => false,
+    }
+}
+
+// ---- Per-CPU page cache (PCP; Ferrite mm/frame.rs shape) ----
+//
+// Order-0 pages only, one list per CPU: hot single-page alloc/free
+// (page-table frames, fault installs, vmalloc pages) hit only the
+// local list with no global buddy contention. PCP-resident frames
+// keep state=ALLOC with refcount=0 and in_pcp=1; a PCP alloc sets
+// refcount=1 (and clears in_pcp), a PCP free stores refcount=0 and
+// pushes instead of buddy-freeing. Refill/drain move PCP_BATCH
+// pages at a time under the buddy lock.
+//
+// LOCK ORDER (critical): PCP → FRAME_ALLOCATOR. pcp_alloc_one pops
+// first and only takes FRAME_ALLOCATOR on a miss (refill);
+// pcp_free_one pushes first and only takes FRAME_ALLOCATOR when
+// full (drain). Neither path — nor any other code — may lock a PCP
+// while FRAME_ALLOCATOR is held; the LockedFrameAllocator wrapper
+// (memory/mod.rs) routes single-page traffic here *before* taking
+// FRAME_ALLOCATOR, and the buddy trait impls below never touch PCP.
+
+use core::sync::atomic::AtomicU64;
+
+pub const PCP_HIGH: usize = 512;
+pub const PCP_BATCH: usize = 128;
+/// Pages drained to the buddy when a full PCP takes one more free
+/// (Ferrite drains PCP_BATCH pages, refilling headroom in bulk).
+const PCP_DRAIN: usize = PCP_BATCH;
+
+struct Pcp {
+    n: usize,
+    /// Physical addresses of cached order-0 frames.
+    pfns: [u64; PCP_HIGH],
+}
+
+static PCPS: [crate::arch::sync::spinlock::SpinLock<Pcp>; crate::smp::MAX_CPUS] = [
+    const {
+        crate::arch::sync::spinlock::SpinLock::new(Pcp {
+            n: 0,
+            pfns: [0; PCP_HIGH],
+        })
+    };
+    crate::smp::MAX_CPUS
+];
+
+/// Total PCP-resident pages across CPUs (atomic mirror so
+/// free_frames can report them without locking any PCP while
+/// FRAME_ALLOCATOR is held).
+static PCP_CACHED_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Initrd adopt range, mirrored as atomics at init so pcp_free_one
+/// can honor the adopt-on-first-free exception without taking
+/// FRAME_ALLOCATOR before the PCP lock. Immutable after init;
+/// (0,0) = no adopt range (an empty range never matches).
+static ADOPT_LO: AtomicU64 = AtomicU64::new(0);
+static ADOPT_HI: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn my_pcp() -> Option<&'static crate::arch::sync::spinlock::SpinLock<Pcp>> {
+    let cpu = crate::smp::current_cpu_id() as usize;
+    if cpu < crate::smp::MAX_CPUS {
+        Some(&PCPS[cpu])
+    } else {
+        None
     }
 }
 
@@ -189,6 +281,10 @@ impl BootInfoFrameAllocator {
     pub unsafe fn init(&mut self, memory_map: &'static [MemoryRegion], exclude: &[(u64, u64)], adopt: Option<(u64, u64)>) {
         self.memory_map = memory_map;
         self.adopt = adopt;
+        // Mirror for pcp_free_one (see ADOPT_LO); immutable after init.
+        let (alo, ahi) = adopt.unwrap_or((0, 0));
+        ADOPT_LO.store(alo, core::sync::atomic::Ordering::Relaxed);
+        ADOPT_HI.store(ahi, core::sync::atomic::Ordering::Relaxed);
         // Mark every covered page RESERVED before decomposition so
         // free-block interiors never alias a FREE+order0 coalesce
         // probe (BSS zero state is FREE=0/order=0).
@@ -229,6 +325,15 @@ impl BootInfoFrameAllocator {
             }
             self.decompose_range(seg_start, seg_end, exclude);
             decomposed += (seg_end - seg_start) >> 12;
+        }
+        // Seed one <=64MiB chunk into the freelists (Ferrite init
+        // parity) so early allocations hit hot lists even when the
+        // eager 512MiB decompose above deferred everything. Goes
+        // through carve_in_range → decompose_range(self.exclude),
+        // so initrd/kernel/BootInfo/live-CR3 exclusions hold exactly
+        // as in the eager path.
+        if self.ndeferred > 0 {
+            let _ = self.carve_in_range(0, u64::MAX >> 12);
         }
     }
 
@@ -288,6 +393,48 @@ impl BootInfoFrameAllocator {
         true
     }
 
+    /// Carve up to `CARVE_CHUNK_PAGES` (64MiB) from the first deferred
+    /// segment overlapping `[min_pfn, max_pfn)` into the freelists
+    /// (Ferrite `carve_in_range`, adapted to byte ranges + stored
+    /// exclusions). The carved segment is replaced by its leftover
+    /// pieces below/above the taken window; leftovers re-defer when
+    /// a slot is free, else decompose eagerly (never lost, never
+    /// counted deferred). Returns false when nothing overlaps.
+    fn carve_in_range(&mut self, min_pfn: u64, max_pfn: u64) -> bool {
+        let min_b = min_pfn.saturating_mul(PAGE_SIZE);
+        let max_b = max_pfn.saturating_mul(PAGE_SIZE);
+        for i in 0..self.ndeferred {
+            let (s, e) = self.deferred[i];
+            let lo = s.max(min_b);
+            let hi = e.min(max_b);
+            if lo >= hi {
+                continue;
+            }
+            let take_hi = hi.min(lo + CARVE_CHUNK_PAGES * PAGE_SIZE);
+            // Swap-remove entry i; account its pages out, then
+            // re-add whichever leftover pieces re-defer.
+            self.ndeferred -= 1;
+            self.deferred[i] = self.deferred[self.ndeferred];
+            self.deferred_pages -= (e - s) >> 12;
+            let exclude = self.exclude;
+            for &(ls, le) in &[(s, lo), (take_hi, e)] {
+                if ls >= le {
+                    continue;
+                }
+                if self.ndeferred < self.deferred.len() {
+                    self.deferred[self.ndeferred] = (ls, le);
+                    self.ndeferred += 1;
+                    self.deferred_pages += (le - ls) >> 12;
+                } else {
+                    self.decompose_range(ls, le, exclude);
+                }
+            }
+            self.decompose_range(lo, take_hi, exclude);
+            return true;
+        }
+        false
+    }
+
     /// Returns a reference to the memory map (for diagnostics).
     pub fn memory_map(&self) -> &'static [MemoryRegion] {
         self.memory_map
@@ -308,6 +455,10 @@ impl BootInfoFrameAllocator {
         for o in 0..=MAX_ORDER {
             total += self.counts[o] << o;
         }
+        // PCP-resident pages are free-but-cached: already removed
+        // from the buddy counts above, so add the atomic mirror
+        // (locking a PCP here would invert PCP → FRAME_ALLOCATOR).
+        total += PCP_CACHED_PAGES.load(core::sync::atomic::Ordering::Relaxed);
         total
     }
 
@@ -408,6 +559,301 @@ impl BootInfoFrameAllocator {
         self.free_blocks -= 1;
         true
     }
+
+    /// Read-only coalesce probe: is `target` a free block head at
+    /// exactly `order`? (Same meta test remove_block applies.)
+    fn block_is_free(&self, target: u64, order: usize) -> bool {
+        match meta_of((target >> 12) as usize) {
+            Some(m) => {
+                m.state.load(core::sync::atomic::Ordering::Relaxed) == META_FREE
+                    && m.order == order as u8
+            }
+            None => false,
+        }
+    }
+
+    /// Take one free block of `target` order (search + deferred
+    /// carve + split, parking buddies). Marks nothing and counts
+    /// nothing: callers mark via mark_alloc_range and account
+    /// alloc_count themselves. Caller holds FRAME_ALLOCATOR.
+    fn take_block(&mut self, target: usize) -> Option<u64> {
+        debug_assert!(target <= MAX_ORDER);
+        let mut order = target;
+        loop {
+            while order <= MAX_ORDER && self.counts[order] == 0 {
+                order += 1;
+            }
+            if order <= MAX_ORDER {
+                break;
+            }
+            // Deferred carving (Ferrite): refill freelists from
+            // deferred RAM and retry the search.
+            if !self.carve_one_chunk() {
+                return None;
+            }
+            order = target;
+        }
+        let addr = self.pop_block(order);
+        // Split down to the target order, parking buddies on their lists.
+        while order > target {
+            order -= 1;
+            let buddy = addr + ((PAGE_SIZE as u64) << order);
+            self.push_block(buddy, order);
+        }
+        Some(addr)
+    }
+
+    /// Assemble a 2^(MAX_ORDER+1)-page run from one aligned pair of
+    /// free max-order buddies (the 256MiB heap carve under
+    /// MAX_ORDER=15). Both blocks are removed only after both pass
+    /// the free probe; retries after deferred carving. Caller
+    /// holds FRAME_ALLOCATOR.
+    fn take_pair(&mut self) -> Option<u64> {
+        let chunk = (PAGE_SIZE as u64) << MAX_ORDER;
+        loop {
+            let mut cur = self.heads[MAX_ORDER];
+            while cur != NONE {
+                let next = self.get_word(cur, 0);
+                let buddy = cur ^ chunk;
+                if buddy != NONE
+                    && self.block_is_free(buddy, MAX_ORDER)
+                    && self.block_is_free(cur, MAX_ORDER)
+                {
+                    let ok_a = self.remove_block(cur, MAX_ORDER);
+                    let ok_b = ok_a && self.remove_block(buddy, MAX_ORDER);
+                    debug_assert!(ok_a && ok_b, "take_pair: probed block vanished");
+                    return Some(cur.min(buddy));
+                }
+                cur = next;
+            }
+            if !self.carve_one_chunk() {
+                return None;
+            }
+        }
+    }
+
+    /// Mark `count` pages at `addr` ALLOC with `refcount`/`in_pcp`,
+    /// panicking on an already-ALLOC page (DOUBLE ALLOC guard: a
+    /// live buddy block or a PCP-resident frame can never be handed
+    /// out twice). Caller holds FRAME_ALLOCATOR.
+    fn mark_alloc_range(&mut self, addr: u64, count: u64, refcount: u32, in_pcp: bool) {
+        for i in 0..count {
+            let pfn = ((addr >> 12) + i) as usize;
+            if let Some(m) = meta_of_mut(pfn) {
+                if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
+                    panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
+                }
+                m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
+                m.refcount
+                    .store(refcount, core::sync::atomic::Ordering::Relaxed);
+                m.in_pcp.store(
+                    if in_pcp { 1 } else { 0 },
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    /// Coalesce `addr` (a block at `order` whose pages are already
+    /// marked non-ALLOC) with free buddies and push it. Caller
+    /// holds FRAME_ALLOCATOR.
+    fn free_block_uncounted(&mut self, addr: u64, order: usize) {
+        let mut addr = addr;
+        let mut order = order;
+        // Coalesce with buddies while the buddy block is free.
+        while order < MAX_ORDER {
+            let buddy = addr ^ ((PAGE_SIZE as u64) << order);
+            if !self.remove_block(buddy, order) {
+                break;
+            }
+            addr = addr.min(buddy);
+            order += 1;
+        }
+        self.push_block(addr, order);
+    }
+
+    /// Return the aligned run `[start, end)` to the buddy as
+    /// maximal aligned blocks (tail of alloc_contig_individual).
+    /// Pages must already be non-ALLOC (RESERVED interiors from the
+    /// split that produced the run, or an unmarked tail).
+    fn free_run_uncounted(&mut self, start: u64, end: u64) {
+        let mut p = start;
+        while p < end {
+            let remaining = end - p;
+            let by_align = if p == 0 {
+                u64::MAX
+            } else {
+                p & p.wrapping_neg()
+            };
+            let by_size = largest_pow2_le(remaining);
+            let max_block = (PAGE_SIZE << MAX_ORDER) as u64;
+            let size = by_align.min(by_size).min(max_block);
+            let order = (size.trailing_zeros() - 12) as usize;
+            self.free_block_uncounted(p, order);
+            p += size;
+        }
+    }
+
+    /// Buddy alloc of `count` pages with refcount 1 (trait core):
+    /// pow2 buddy block up to 2^MAX_ORDER pages, plus one aligned
+    /// max-order pair above that (preserves the pre-MAX_ORDER=15
+    /// 65536-page ceiling: heap carve). Caller holds FRAME_ALLOCATOR.
+    fn alloc_buddy_count(&mut self, count: usize) -> Result<PhysAddr, AllocError> {
+        if count == 0 {
+            return Err(AllocError::OutOfMemory);
+        }
+        if let Some(order) = order_for_pages(count) {
+            let addr = self.take_block(order).ok_or(AllocError::OutOfMemory)?;
+            self.alloc_count += count as u64;
+            self.mark_alloc_range(addr, count as u64, 1, false);
+            return Ok(PhysAddr(addr));
+        }
+        if count > (1usize << (MAX_ORDER + 1)) {
+            return Err(AllocError::OutOfMemory);
+        }
+        let addr = self.take_pair().ok_or(AllocError::OutOfMemory)?;
+        self.alloc_count += count as u64;
+        self.mark_alloc_range(addr, count as u64, 1, false);
+        Ok(PhysAddr(addr))
+    }
+
+    /// Raw in-range search: find a free block of order >= `order`
+    /// holding an aligned `order` sub-block inside
+    /// `[min_pfn, max_pfn)`, split it down to that sub-block
+    /// (parking the rest), and return its physical address.
+    /// Caller holds FRAME_ALLOCATOR.
+    fn alloc_in_range_raw(
+        &mut self,
+        order: usize,
+        min_pfn: u64,
+        max_pfn: u64,
+    ) -> Option<u64> {
+        if order > MAX_ORDER {
+            return None;
+        }
+        let want = 1u64 << order;
+        if min_pfn.checked_add(want).is_none_or(|e| e > max_pfn) {
+            return None;
+        }
+        for o in order..=MAX_ORDER {
+            let block_pages = 1u64 << o;
+            let mut cur = self.heads[o];
+            while cur != NONE {
+                let next = self.get_word(cur, 0);
+                let cur_pfn = cur >> 12;
+                let lo = cur_pfn.max(min_pfn.div_ceil(want) * want);
+                let hi = (cur_pfn + block_pages).min(max_pfn);
+                if lo + want <= hi {
+                    if !self.remove_block(cur, o) {
+                        cur = next;
+                        continue;
+                    }
+                    // Split down to the sub-block starting at lo,
+                    // parking every sibling half (Ferrite descent).
+                    let mut b_pfn = cur_pfn;
+                    let mut b_ord = o;
+                    while b_ord > order {
+                        b_ord -= 1;
+                        let half = 1u64 << b_ord;
+                        if lo >= b_pfn + half {
+                            self.push_block(b_pfn << 12, b_ord);
+                            b_pfn += half;
+                        } else {
+                            self.push_block((b_pfn + half) << 12, b_ord);
+                        }
+                    }
+                    debug_assert_eq!(b_pfn, lo);
+                    return Some(lo << 12);
+                }
+                cur = next;
+            }
+        }
+        None
+    }
+
+    /// Allocate 2^`order` contiguous pages (refcount 1 each) with
+    /// the whole block inside `[min_pfn, max_pfn)` (Ferrite
+    /// `alloc_pages_in_range`): carves deferred RAM inside the
+    /// range on a miss. Caller holds FRAME_ALLOCATOR (inherent API;
+    /// never takes a PCP lock).
+    pub fn alloc_in_range(
+        &mut self,
+        order: usize,
+        min_pfn: u64,
+        max_pfn: u64,
+    ) -> Result<PhysAddr, AllocError> {
+        loop {
+            if let Some(addr) = self.alloc_in_range_raw(order, min_pfn, max_pfn) {
+                self.alloc_count += 1u64 << order;
+                self.mark_alloc_range(addr, 1u64 << order, 1, false);
+                return Ok(PhysAddr(addr));
+            }
+            if !self.carve_in_range(min_pfn, max_pfn) {
+                return Err(AllocError::OutOfMemory);
+            }
+        }
+    }
+
+    /// Allocate one zeroed page (refcount 1). Caller holds
+    /// FRAME_ALLOCATOR (inherent API; never takes a PCP lock).
+    pub fn alloc_zeroed(&mut self) -> Result<PhysAddr, AllocError> {
+        let addr = self.take_block(0).ok_or(AllocError::OutOfMemory)?;
+        self.alloc_count += 1;
+        self.mark_alloc_range(addr, 1, 1, false);
+        // SAFETY: HHDM maps all RAM (AGENTS §16.5); a freshly
+        // buddy-allocated frame is unshared and ours to zero.
+        unsafe {
+            core::ptr::write_bytes(
+                (addr + shared::boot::boot_info::HHDM_BASE.0) as *mut u8,
+                0,
+                PAGE_SIZE as usize,
+            );
+        }
+        Ok(PhysAddr(addr))
+    }
+
+    /// Allocate `count` physically contiguous pages, each with its
+    /// own refcount 1 (Ferrite `alloc_contig_individual`): rounds
+    /// up to a pow2 buddy block (or a max-order pair above
+    /// 2^MAX_ORDER), marks only the first `count` pages, and
+    /// returns the tail to the buddy immediately. Caller holds
+    /// FRAME_ALLOCATOR (inherent API; never takes a PCP lock).
+    pub fn alloc_contig_individual(
+        &mut self,
+        count: usize,
+    ) -> Result<PhysAddr, AllocError> {
+        if count == 0 || count > (1usize << (MAX_ORDER + 1)) {
+            return Err(AllocError::OutOfMemory);
+        }
+        let order = count.next_power_of_two().trailing_zeros() as usize;
+        let total = 1usize << order;
+        let addr = if order <= MAX_ORDER {
+            self.take_block(order).ok_or(AllocError::OutOfMemory)?
+        } else {
+            self.take_pair().ok_or(AllocError::OutOfMemory)?
+        };
+        self.alloc_count += count as u64;
+        self.mark_alloc_range(addr, count as u64, 1, false);
+        if count < total {
+            let tail_start = addr + (count as u64) * (PAGE_SIZE as u64);
+            let tail_end = addr + (total as u64) * (PAGE_SIZE as u64);
+            self.free_run_uncounted(tail_start, tail_end);
+        }
+        Ok(PhysAddr(addr))
+    }
+
+    /// Return one PCP-drained page to the buddy: clear residency
+    /// and mark RESERVED/refcount 0, then coalesce+push. The PCP
+    /// caller already validated the page under the PCP lock; this
+    /// runs under FRAME_ALLOCATOR (PCP → FRAME order preserved).
+    fn buddy_drain_one(&mut self, addr: u64) {
+        if let Some(m) = meta_of_mut((addr >> 12) as usize) {
+            m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
+            m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
+            m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.free_block_uncounted(addr, 0);
+    }
 }
 
 fn largest_pow2_le(mut n: u64) -> u64 {
@@ -436,44 +882,15 @@ fn order_for_pages(pages: usize) -> Option<usize> {
 }
 
 impl FrameAllocator for BootInfoFrameAllocator {
+    // NOTE: trait calls arrive with FRAME_ALLOCATOR already held
+    // (LockedFrameAllocator or a direct FRAME_ALLOCATOR guard), so
+    // these stay buddy-only and NEVER touch a PCP lock — single-page
+    // PCP traffic is intercepted in LockedFrameAllocator before it
+    // takes FRAME_ALLOCATOR (see pcp_alloc_one/pcp_free_one).
     fn alloc_pages(&mut self, count: usize, _align: u64) -> Result<PhysAddr, AllocError> {
         // _align ignored (as before): buddy blocks are naturally
         // aligned to their size, which covers page alignment.
-        let target = order_for_pages(count).ok_or(AllocError::OutOfMemory)?;
-        let mut order = target;
-        loop {
-            while order <= MAX_ORDER && self.counts[order] == 0 {
-                order += 1;
-            }
-            if order <= MAX_ORDER {
-                break;
-            }
-            // Deferred carving (Ferrite): refill freelists from
-            // deferred RAM and retry the search.
-            if !self.carve_one_chunk() {
-                return Err(AllocError::OutOfMemory);
-            }
-            order = target;
-        }
-        let mut addr = self.pop_block(order);
-        // Split down to the target order, parking buddies on their lists.
-        while order > target {
-            order -= 1;
-            let buddy = addr + ((PAGE_SIZE as u64) << order);
-            self.push_block(buddy, order);
-        }
-        self.alloc_count += count as u64;
-        for i in 0..count as u64 {
-            let pfn = ((addr >> 12) + i) as usize;
-            if let Some(m) = meta_of_mut(pfn) {
-                if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
-                    panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
-                }
-                m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
-                m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        Ok(PhysAddr(addr))
+        self.alloc_buddy_count(count)
     }
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
@@ -481,6 +898,19 @@ impl FrameAllocator for BootInfoFrameAllocator {
         for i in 0..pages as u64 {
             let pfn = ((addr.as_u64() >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
+                if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                    // Still cached in a PCP: already-free from the
+                    // buddy's perspective. Freeing it here would
+                    // alias the same frame in buddy + PCP forever.
+                    // (A PCP-popped page has in_pcp=0, so legit
+                    // mixed pairing — wrapper alloc / direct free —
+                    // is unaffected.)
+                    panic!(
+                        "BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}",
+                        addr.as_u64(),
+                        i
+                    );
+                }
                 if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
                     let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
                     if rc > 1 {
@@ -507,19 +937,147 @@ impl FrameAllocator for BootInfoFrameAllocator {
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
             }
         }
-        let Some(mut order) = order_for_pages(pages) else {
-            return;
-        };
-        let mut addr = addr.as_u64();
-        // Coalesce with buddies while the buddy block is free.
-        while order < MAX_ORDER {
-            let buddy = addr ^ ((PAGE_SIZE as u64) << order);
-            if !self.remove_block(buddy, order) {
-                break;
+        match order_for_pages(pages) {
+            Some(order) => self.free_block_uncounted(addr.as_u64(), order),
+            None if pages > (1usize << MAX_ORDER) && pages <= (1usize << (MAX_ORDER + 1)) => {
+                // Max-order pair assembly (alloc_buddy_count):
+                // return both chunks; capping at MAX_ORDER keeps
+                // them as two max blocks on the lists.
+                let chunk = (PAGE_SIZE as u64) << MAX_ORDER;
+                self.free_block_uncounted(addr.as_u64(), MAX_ORDER);
+                self.free_block_uncounted(addr.as_u64() + chunk, MAX_ORDER);
             }
-            addr = addr.min(buddy);
-            order += 1;
+            None => {}
         }
-        self.push_block(addr, order);
+    }
+}
+
+// ---- PCP entry points (called WITHOUT FRAME_ALLOCATOR held) ----
+//
+// Contract mirrors dealloc_pages/alloc_pages for one page:
+// alloc returns a frame with state=ALLOC/refcount=1; free accepts
+// refcount 0 (already put_page'd to zero by teardown) or 1 (sole
+// owner ref returned), panics on refcount > 1, on a PCP-resident
+// frame (double free), or on a non-ALLOC frame outside the initrd
+// adopt range. Beyond PageMeta coverage (8GiB) frames fall back to
+// the buddy trait path, unguarded exactly as before.
+
+/// Allocate one page via this CPU's PCP (Ferrite fast path):
+/// pop on hit; on miss refill up to PCP_BATCH order-0 pages from
+/// the buddy under FRAME_ALLOCATOR while holding the PCP lock
+/// (PCP → FRAME_ALLOCATOR), then pop. Must NOT be called with
+/// FRAME_ALLOCATOR held.
+pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
+    let Some(pcp) = my_pcp() else {
+        return crate::memory::FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE);
+    };
+    let mut p = pcp.lock();
+    if p.n == 0 {
+        // Refill (PCP held → FRAME_ALLOCATOR; never the reverse).
+        // Scoped so the buddy guard drops before the pop below.
+        let mut refilled: u64 = 0;
+        {
+            let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+            while p.n < PCP_BATCH {
+                match b.take_block(0) {
+                    Some(a) => {
+                        b.mark_alloc_range(a, 1, 0, true);
+                        let idx = p.n;
+                        p.pfns[idx] = a;
+                        p.n += 1;
+                        refilled += 1;
+                    }
+                    None => break,
+                }
+            }
+            // Counter semantics: buddy→PCP transfers count here,
+            // PCP pops/pushes on the hit path do not (see below).
+            b.alloc_count += refilled;
+        }
+        PCP_CACHED_PAGES.fetch_add(refilled, core::sync::atomic::Ordering::Relaxed);
+    }
+    if p.n == 0 {
+        return Err(AllocError::OutOfMemory);
+    }
+    p.n -= 1;
+    let addr = p.pfns[p.n];
+    PCP_CACHED_PAGES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = meta_of((addr >> 12) as usize) {
+        // State stays ALLOC; hand out the sole owner reference.
+        m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
+        m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(PhysAddr(addr))
+}
+
+/// Free one page into this CPU's PCP (Ferrite fast path): store
+/// refcount 0, mark in_pcp, push; on a full cache drain PCP_DRAIN
+/// pages to the buddy under FRAME_ALLOCATOR while holding the PCP
+/// lock (PCP → FRAME_ALLOCATOR). Must NOT be called with
+/// FRAME_ALLOCATOR held.
+pub fn pcp_free_one(addr: PhysAddr) {
+    let phys = addr.as_u64();
+    let pfn = (phys >> 12) as usize;
+    // Routing only (authoritative guards re-run under the PCP lock):
+    // frames beyond meta coverage or on an unknown CPU take the
+    // buddy trait path, which needs FRAME_ALLOCATOR first — taking
+    // it here would invert the order, so that path is bypassed by
+    // the wrapper already holding no locks.
+    let in_coverage = meta_of(pfn).is_some();
+    let pcp = my_pcp();
+    if !in_coverage || pcp.is_none() {
+        crate::memory::FRAME_ALLOCATOR.lock().dealloc_pages(addr, 1);
+        return;
+    }
+    let mut p = pcp.unwrap().lock();
+    // Validate + transition under the PCP lock (serializes PCP
+    // membership; in_pcp=1 is the double-free witness).
+    match meta_of(pfn) {
+        Some(m) => {
+            if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x}", phys);
+            }
+            let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
+            let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
+            if st == META_ALLOC {
+                if rc > 1 {
+                    panic!("BUDDY DEALLOC WITH REFS addr={:#x} refs={}", phys, rc);
+                }
+            } else {
+                // Adopt-on-first-free (initrd reclaim), mirroring
+                // dealloc_pages via the atomic range mirror.
+                let lo = ADOPT_LO.load(core::sync::atomic::Ordering::Relaxed);
+                let hi = ADOPT_HI.load(core::sync::atomic::Ordering::Relaxed);
+                if !(phys >= lo && phys < hi) {
+                    panic!("BUDDY DOUBLE FREE addr={:#x}", phys);
+                }
+                m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
+            }
+            m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        None => unreachable!("coverage checked above"),
+    }
+    if p.n == PCP_HIGH {
+        // Drain (PCP held → FRAME_ALLOCATOR; never the reverse).
+        let mut drained: u64 = 0;
+        {
+            let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+            for _ in 0..PCP_DRAIN {
+                p.n -= 1;
+                let a = p.pfns[p.n];
+                b.buddy_drain_one(a);
+                drained += 1;
+            }
+            b.dealloc_count += drained;
+        }
+        PCP_CACHED_PAGES.fetch_sub(drained, core::sync::atomic::Ordering::Relaxed);
+    }
+    let idx = p.n;
+    p.pfns[idx] = phys;
+    p.n += 1;
+    PCP_CACHED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = meta_of(pfn) {
+        // State stays ALLOC with refcount 0 while cached.
+        m.in_pcp.store(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
