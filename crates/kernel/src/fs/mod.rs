@@ -57,14 +57,19 @@ pub static MOUNTED_VFAT: SpinLock<Option<Arc<vfat::VfatFs>>> = SpinLock::new(Non
 
 /// Flush all dirty filesystem blocks and superblocks to disk.
 pub fn sync_all() {
-    if let Some(fs) = MOUNTED_EXT4.lock().as_ref() {
+    // Sleeping-lock audit: clone the Arc out under a brief guard first.
+    // The old `if let Some(fs) = MOUNTED_*.lock().as_ref()` form kept the
+    // scrutinee-temporary guard alive across the whole body (AGENTS.md
+    // §16.12) while the flush parks in blk io -- an irqsave holder parked
+    // across the transfer (BLK_DEV precedent).
+    if let Some(fs) = MOUNTED_EXT4.lock().clone() {
         let _ = fs.sync_all();
     }
-    if let Some(fs) = MOUNTED_EXT2.lock().as_ref() {
+    if let Some(fs) = MOUNTED_EXT2.lock().clone() {
         let _ = fs.cache.sync();
         let _ = fs.update_superblock();
     }
-    if let Some(fs) = MOUNTED_VFAT.lock().as_ref() {
+    if let Some(fs) = MOUNTED_VFAT.lock().clone() {
         let _ = fs.sync_all();
     }
 }

@@ -1024,6 +1024,32 @@ impl OpenFile {
         self.vnode.write(buf)
     }
 
+    // Cursor accessors for the unlocked fallback dispatch in
+    // read_file/write_file below.
+    fn vnode_cursor(v: &VNode) -> Option<usize> {
+        match v {
+            VNode::FsNode { cursor, .. }
+            | VNode::BlockFile { cursor, .. }
+            | VNode::InitrdFile { cursor, .. }
+            | VNode::UsbBlockDevice { cursor, .. }
+            | VNode::Directory { cursor, .. }
+            | VNode::FbDevice { cursor } => Some(*cursor),
+            _ => None,
+        }
+    }
+
+    fn set_vnode_cursor(v: &mut VNode, c: usize) {
+        match v {
+            VNode::FsNode { cursor, .. }
+            | VNode::BlockFile { cursor, .. }
+            | VNode::InitrdFile { cursor, .. }
+            | VNode::UsbBlockDevice { cursor, .. }
+            | VNode::Directory { cursor, .. }
+            | VNode::FbDevice { cursor } => *cursor = c,
+            _ => {}
+        }
+    }
+
     pub fn read_file(file: &Arc<SpinLock<OpenFile>>, buf: &mut [u8]) -> Result<usize, u64> {
         let (vnode_clone, flags) = {
             let f = file.lock();
@@ -1088,8 +1114,24 @@ impl OpenFile {
                 if flags & O_ACCMODE == 1 /* O_WRONLY */ {
                     return Err(crate::arch::x86_64::syscalls::EBADF);
                 }
-                let mut f = file.lock();
-                f.vnode.read(buf)
+                // Sleeping-lock audit: never hold the OpenFile guard across
+                // vnode.read() -- FsNode read_at parks (ext4 SleepMutex/blk,
+                // ext2 blk) and BlockFile parks in BLK_DEV io(); an irqsave
+                // waiter on this guard then hits the same-CPU reentry panic /
+                // 300-round budget (BLK_DEV precedent). Run the read on the
+                // already-cloned vnode unlocked, write the cursor back under
+                // a brief guard. Tradeoff: concurrent fallback reads on the
+                // same fd may interleave the cursor (previously serialized);
+                // single-threaded position semantics are unchanged.
+                let mut vc = vnode_clone;
+                let r = vc.read(buf);
+                if r.is_ok() {
+                    if let Some(c) = Self::vnode_cursor(&vc) {
+                        let mut f = file.lock();
+                        Self::set_vnode_cursor(&mut f.vnode, c);
+                    }
+                }
+                r
             }
         }
     }
@@ -1137,8 +1179,21 @@ impl OpenFile {
                 if flags & O_ACCMODE == 0 /* O_RDONLY */ {
                     return Err(crate::arch::x86_64::syscalls::EBADF);
                 }
-                let mut f = file.lock();
-                f.write(buf)
+                // Sleeping-lock audit: same unlocked-clone dispatch as
+                // read_file (write_at parks likewise). O_APPEND applies
+                // inside OpenFile::write on the clone; cursor written back.
+                let mut oc = {
+                    let f = file.lock();
+                    OpenFile { vnode: f.vnode.clone(), flags: f.flags, path: f.path.clone() }
+                };
+                let r = oc.write(buf);
+                if r.is_ok() {
+                    if let Some(c) = Self::vnode_cursor(&oc.vnode) {
+                        let mut f = file.lock();
+                        Self::set_vnode_cursor(&mut f.vnode, c);
+                    }
+                }
+                r
             }
         }
     }

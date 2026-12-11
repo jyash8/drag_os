@@ -1,7 +1,7 @@
 pub mod cache;
 pub mod structs;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::sync::spinlock::RawSpinLock;
 use crate::arch::x86_64::syscalls::{EIO, ENOENT, ENOTDIR, Stat};
 use crate::fs::reader::SectorReader;
 use crate::fs::vfs::FileNode;
@@ -12,7 +12,12 @@ use core::mem::size_of;
 use structs::*;
 
 pub struct Ext2Fs {
-    pub superblock: SpinLock<Superblock>,
+    // RawSpinLock (IF=1 spin + yield slices), NOT irqsave SpinLock: alloc_*
+    // hold this guard across cache read_block/write_block, which parks in
+    // virtio-blk io() (the BLK_DEV precedent). No IRQ/timer handler takes
+    // ext2 locks (process-context fs ops only), so IF=1 waiting is safe;
+    // mutual exclusion is unchanged.
+    pub superblock: RawSpinLock<Superblock>,
     pub block_size: u32,
     pub cache: Arc<BlockCache>,
     /// An id that is unique among the mounted filesystems, so that the DSO
@@ -60,7 +65,7 @@ impl Ext2Fs {
         // ------------------------------
 
         Some(Arc::new(Self {
-            superblock: SpinLock::new(superblock),
+            superblock: RawSpinLock::new(superblock),
             block_size,
             cache,
             fs_id: crate::fs::vfs::next_dso_id(),
@@ -298,7 +303,9 @@ impl Ext2Fs {
 pub struct Ext2Node {
     pub fs: Arc<Ext2Fs>,
     pub inode_num: u32,
-    pub inode: SpinLock<Inode>,
+    // RawSpinLock for the same reason as Ext2Fs::superblock: read_at /
+    // write_at / create hold this guard across blk transfers that park.
+    pub inode: RawSpinLock<Inode>,
 }
 
 impl Ext2Node {
@@ -307,7 +314,7 @@ impl Ext2Node {
         Ok(Self {
             fs,
             inode_num,
-            inode: SpinLock::new(inode),
+            inode: RawSpinLock::new(inode),
         })
     }
 

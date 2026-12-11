@@ -50,6 +50,18 @@ pub trait BlockDevice: Send {
 }
 
 /// Global system block device used by Ext2 and VFS.
+///
+/// Sleeping-lock audit verdict: intentionally irqsave `SpinLock`, NOT
+/// `RawSpinLock`. The only drivers ever installed here are AHCI and NVMe
+/// (pci.rs probe); both spin-poll MMIO with bounded loops (AHCI
+/// `issue_command` 2M iterations, NVMe `submit_and_wait` 2M) and never
+/// park -- no `block_current_thread`, yield, or `SleepMutex` anywhere in
+/// their io paths. virtio-blk rides `BLK_DEV` (Raw) and is checked first
+/// in the helpers below, never reaching this lock. No IRQ handler takes
+/// it. If a parking driver is ever installed here, convert to
+/// `RawSpinLock` first: an irqsave waiter against a parked holder
+/// exhausts the 300-round budget / same-CPU reentry panic (the
+/// `BLK_DEV` precedent that forced its conversion).
 pub static BLOCK_DEVICE: SpinLock<Option<Box<dyn BlockDevice>>> = SpinLock::new(None);
 
 /// Read a single sector using whichever block device is active (VirtIO-blk, AHCI, NVMe).
