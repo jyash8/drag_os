@@ -554,7 +554,43 @@ impl<T> RawSpinLock<T> {
                 // block_current_thread uses (sti; int 0x81). Never
                 // yields with IRQs masked (IRQ-context holders stay
                 // bounded-spin as before).
+                // A bare yield is NOT enough (ffh_v12 FRAME_ALLOCATOR
+                // wedge): the tick path re-dispatches the spinning
+                // waiter forever. The MIN_RUN gate ignores yields
+                // <750us after dispatch, and once it opens, CFS
+                // re-picks the waiter because enqueue's lag-floor
+                // clamp equalizes vruntimes and the (vruntime, tid)
+                // tree order then favors the waiter (tid6 < holder
+                // tid80, alone in RQ2). So charge the waiter
+                // vruntime BEFORE yielding (spin-waiting burned
+                // that CPU): 4096 units (one 4ms nice-0 slice)
+                // doubling per round to a 256ms cap puts its
+                // vruntime above the descheduled holder's within a
+                // few rounds; the enqueue clamp only ever raises
+                // vruntime, so the charge survives requeue. Parking
+                // the waiter in Sleep slices (SleepMutex-style) was
+                // rejected here: RawSpinLock waiters legitimately
+                // hold OUTER locks the holder may need (mm READ in
+                // the fault path, process.lock in syscalls), while
+                // a yield is one preemption-equivalent slice.
+                //
+                // Safety: CAS-failure path only — no guard held, IF
+                // already restored above. The charge takes ONLY the
+                // current thread's own lock via try_lock (never
+                // blocking, AGENTS §1 innermost); if an outer context
+                // or a peer holds it, the charge is skipped that
+                // round and the plain yield still runs. Must NOT use
+                // sched_account: it also takes process.lock(), which
+                // a with_current_process caller may already hold on
+                // this CPU (same-CPU reentry deadlock).
                 if spins % 1_000_000 == 0 && interrupts_enabled() {
+                    if let Some(me) = crate::tasks::current_thread() {
+                        if let Some(mut g) = me.try_lock() {
+                            let round = (spins / 1_000_000).min(6);
+                            g.vruntime =
+                                g.vruntime.saturating_add(4096u64 << round);
+                        }
+                    }
                     unsafe {
                         core::arch::asm!("sti", "int 0x81");
                     }
