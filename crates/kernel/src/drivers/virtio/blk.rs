@@ -14,6 +14,50 @@ use super::{
 
 const SECTOR_SIZE: u64 = 512;
 
+/// Reserved `PendingBlock::IoWait` ring key for virtio-blk completion.
+///
+/// Collision-free by construction: io_uring's IoWait keys are SQ-ring
+/// *physical* frame addresses (`ring_id() = sq_ring_phys`, also used by
+/// the poll-park path). Physical frame addresses are bounded by the top
+/// of RAM (far below 2^48 on any supported machine) and are never
+/// `u64::MAX - 1`, so this key can never alias a ring key. It is the key
+/// a future virtio-blk INTx handler would pass to
+/// `wake_io_waiters(BLK_IOWAIT_KEY)`; see `io()` for why the INTx wake
+/// path is not wired up yet (no IDT vector / IOAPIC route exists for blk).
+pub const BLK_IOWAIT_KEY: u64 = u64::MAX - 1;
+
+/// Fast-path polls before parking. Normal QEMU/host completions retire
+/// within a few hundred polls; this budget only decides when we stop
+/// spinning and sleep, it is not the timeout.
+const FAST_SPINS: u32 = 100_000;
+
+/// Park slice between completion re-checks (timer ticks, 1 tick = 1 ms).
+const PARK_SLICE_TICKS: u64 = 2;
+
+/// Total completion budget in ticks (5 s). This replaces the old
+/// 100M-`spin_loop` budget in `VirtQueue::wait`: 100M pauses are
+/// roughly 10^10 cycles worst-case (~5 s at 3 GHz, well under 1 s
+/// under TCG), so 5 s of tick deadlines is at least as generous as the
+/// spin budget ever was, and a wedged device still fails with the same
+/// "virtio device timeout" error instead of hanging a caller forever.
+const IO_TIMEOUT_TICKS: u64 = 5_000;
+
+/// True only in process context where parking is meaningful: a current
+/// thread exists to park, and the scheduler/tick machinery is live.
+/// `THREADS_ACTIVE` is set at `register_exec_thread`, so pre-exec boot
+/// reads (`mount_root` before the timer starts) and any context with no
+/// current thread (early boot) return false and keep the spin fallback.
+/// IRQ/tick contexts that reach blk without a parkable thread likewise
+/// stay on the spin path — they must never park.
+fn blk_wait_parkable() -> bool {
+    crate::tasks::THREADS_ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
+        && crate::tasks::current_thread().is_some()
+}
+
+fn blk_now_ticks() -> u64 {
+    crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
+}
+
 const BLK_T_IN: u32 = 0;
 const BLK_T_OUT: u32 = 1;
 
@@ -196,7 +240,88 @@ impl VirtioBlk {
             (self.header_dma.phys().0 + 16, 1, VIRTQ_DESC_F_WRITE),
         ];
         self.queue.push(&parts)?;
-        self.queue.wait()?;
+
+        // Completion wait: short spin, then (process context only) bounded
+        // Sleep-slice parks with the used ring re-checked after every wake.
+        //
+        // What deliberately does NOT change: this stays synchronous and
+        // single-flight. Every caller holds `BLK_DEV` across the whole
+        // multi-chunk transfer, this device has one shared header buffer
+        // and one bounce buffer, and the chain is fixed head-0 — there is
+        // no per-request state a completion could be published against,
+        // and `&mut self` borrowed from the caller's guard means the lock
+        // cannot be dropped from in here anyway. Pipelining / parallel IO
+        // would need that state plus a caller-side sleeping lock
+        // (block-layer callers — out of scope for this change). The win
+        // here is narrower: while the *host* works, this CPU sleeps in
+        // 2-tick slices instead of burning an IF=0 spin, so other threads
+        // on this core (and timer-driven wakeups, which need IF=1) run.
+        //
+        // Why Sleep slices and not an `IoWait { ring_id: BLK_IOWAIT_KEY }`
+        // park (the Ferrite IRQ shape): virtio-blk has no interrupt
+        // routing today — `interrupts.rs` installs no blk vector and no
+        // IOAPIC route names this device (the 0x60 vector is virtio-net
+        // only), and `IoWait` has no deadline arm (`PendingBlock::deadline`
+        // is `None`, so neither the timer wheel nor `wake_expired_waiters`
+        // ever wakes it). Parking on IoWait now would sleep until a wake
+        // nobody can send. `Sleep { deadline }` parks on the futex queue
+        // and is woken by timer-wheel expiry, which is exactly the
+        // re-check cadence this loop needs; signal wakes also find it
+        // there (`wake_blocked_for_pid` sweeps that queue), and the loop
+        // simply re-tests the ring and re-parks, so a spurious wake is
+        // harmless. Wiring INTx (ISR ack + `wake_io_waiters(BLK_IOWAIT_KEY)`
+        // in a handler, plus an IOAPIC route) is the follow-up that would
+        // let this park event-driven instead of slice-driven.
+        //
+        // Locking notes: entry IF is 0 structurally (callers hold the
+        // irqsave `BLK_DEV` guard); `block_current_thread` `sti`s before
+        // its `int 0x81`, which is what makes the slice itself run with
+        // IF=1. `BLK_DEV` is a leaf lock — no path takes it under
+        // `SCHEDULER` — so the park branch's SCHEDULER -> CPUS ->
+        // FUTEX_WAIT_QUEUE order cannot cycle against it. Residual
+        // hazard, documented rather than hidden: while this thread is
+        // parked holding `BLK_DEV`, a *same-CPU* thread dispatched in the
+        // slice that tries to take `BLK_DEV` hits SpinLock's same-CPU
+        // reentry panic (the holder_cpu is this CPU). The fast spin below
+        // keeps parking off the normal completion path; the full cure is
+        // the sleeping-lock + per-request-state redesign named above.
+        let mut completed = false;
+        for _ in 0..FAST_SPINS {
+            if let Some(r) = self.queue.try_wait() {
+                r?;
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !completed && blk_wait_parkable() {
+            let deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
+            loop {
+                if let Some(r) = self.queue.try_wait() {
+                    r?;
+                    completed = true;
+                    break;
+                }
+                let now = blk_now_ticks();
+                if now >= deadline {
+                    return Err("virtio device timeout");
+                }
+                // Bounded slice; the timer wheel wakes us at expiry and we
+                // re-check the used ring above. `block_current_thread` may
+                // also return immediately (e.g. its pre-park SIGCHLD check)
+                // — then this is just another poll, still bounded by the
+                // tick deadline, never by iteration count.
+                let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
+                crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                    deadline: wake,
+                });
+            }
+        }
+        if !completed {
+            // No parkable thread (early boot / no current thread): the
+            // original bounded spin, unchanged budget and error string.
+            self.queue.wait()?;
+        }
         let status = unsafe { read_volatile((self.header_dma.as_mut_ptr().add(16)) as *const u8) };
         if status != 0 {
             return Err("virtio-blk device status != OK");
