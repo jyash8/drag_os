@@ -286,6 +286,15 @@ pub(crate) fn install_current_atomic(
     h: Option<crate::tasks::ThreadHandle>,
 ) {
     let cpu = current_cpu_id() as usize;
+    // Single dispatch funnel: this is the only writer of
+    // `slot.current` (smp.rs) and every dispatch / write-back
+    // install routes through here, so record the thread's
+    // cache-warm last_cpu for wake placement here and nowhere
+    // else. Lock-free atomic store (sched.rs `note_last_cpu`) —
+    // never Thread.lock() at install sites.
+    if let Some(th) = &h {
+        crate::sched::note_last_cpu(th, cpu);
+    }
     let raw = h
         .as_ref()
         .map(|x| alloc::sync::Arc::as_ptr(x) as *mut _)

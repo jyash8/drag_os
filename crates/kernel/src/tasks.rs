@@ -1031,6 +1031,16 @@ pub struct Thread {
     /// running thread had its minimum slice; see smp.rs CFS gate).
     pub last_sched_in_tsc: u64,
     pub vruntime_at_sched_in: u64,
+    /// Kernel CPU index this thread last dispatched-in on (Ferrite
+    /// `last_cpu` shape), for cache-warm wake placement in
+    /// `sched::pick_wake_cpu`. `u32::MAX` = never dispatched / unknown.
+    /// Atomic (not plain u64) so the single dispatch funnel
+    /// (`smp::install_current_atomic`) and lock-free readers in
+    /// `sched.rs` can touch it via `data_ptr` — the sched_state
+    /// pattern — without taking Thread.lock() at install sites
+    /// where other locks are already held; a plain field would
+    /// also be lost on Thread value clones (AGENTS §5).
+    pub last_cpu: core::sync::atomic::AtomicU32,
     /// EEVDF virtual deadline (vruntime units): granted slice end,
     /// (re)computed at enqueue when expired. RB key is (deadline,
     /// vruntime, tid) — earliest-deadline-first dispatch.
@@ -1089,6 +1099,9 @@ impl Clone for Thread {
             syscall_info_sp: self.syscall_info_sp,
             last_sched_in_tsc: self.last_sched_in_tsc,
             vruntime_at_sched_in: self.vruntime_at_sched_in,
+            last_cpu: core::sync::atomic::AtomicU32::new(
+                self.last_cpu.load(core::sync::atomic::Ordering::Relaxed),
+            ),
             sched_deadline: self.sched_deadline,
             last_account_tsc: self.last_account_tsc,
         }
@@ -1163,6 +1176,7 @@ impl Thread {
             syscall_info_sp: 0,
             last_sched_in_tsc: 0,
             vruntime_at_sched_in: 0,
+            last_cpu: core::sync::atomic::AtomicU32::new(u32::MAX),
             sched_deadline: 0,
             last_account_tsc: 0,
         }
