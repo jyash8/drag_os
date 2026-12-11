@@ -502,6 +502,24 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
         // the sentinel); reads retry until the install lands
         // (bounded: the breaker holds mm-read across the window, so
         // teardown cannot strand the sentinel).
+        // Copy-form sentinel (globdat-loss residual): a breaker that
+        // entered via the FILE_CACHE copy branch clears only
+        // PRESENT, keeping the cache addr + FILE_CACHE bit and no
+        // COW bit (space.rs cow_write_fault clear(PRESENT) phase).
+        // The predicate below mirrors space.rs's demand-installer
+        // sentinel classification (!present && (COW || (addr!=0 &&
+        // !DEMAND_PAGING))), narrowed with FILE_CACHE on the
+        // copy-form arm: cow_write_fault itself rejects !present
+        // entries carrying neither COW nor FILE_CACHE, so those
+        // are not breaker sentinels and fall through to demand
+        // dispatch. Bits are the PageTableFlags constants
+        // (COW=1<<9, DEMAND_PAGING=1<<10, FILE_CACHE=1<<11 in
+        // shared::memory::flags), never literals. Writes route to
+        // the breaker exactly like the COW form; reads do NOT
+        // break COW (private-before-write reads see the cache
+        // frame contents, the correct pre-write data) and take
+        // the same retry-return as COW-form reads below -- the
+        // instruction re-faults until the breaker installs.
         {
             use shared::memory::flags::PageTableFlags;
             let sentinel = crate::memory::space::leaf_entry_current(
@@ -509,7 +527,11 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 HHDM_BASE.0,
             )
             .map_or(false, |e| {
-                !e.is_present() && e.flags().contains(PageTableFlags::COW)
+                !e.is_present()
+                    && (e.flags().contains(PageTableFlags::COW)
+                        || (e.address().as_u64() != 0
+                            && e.flags().contains(PageTableFlags::FILE_CACHE)
+                            && !e.flags().contains(PageTableFlags::DEMAND_PAGING)))
             });
             if sentinel {
                 if is_write {
