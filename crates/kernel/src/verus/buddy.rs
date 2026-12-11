@@ -2,7 +2,7 @@
 //!
 //! Standalone abstract model (audit C1 style) of the buddy allocator
 //! in `crates/kernel/src/memory/frame.rs` (`BootInfoFrameAllocator`,
-//! MAX_ORDER=16): usable RAM is decomposed into aligned power-of-two
+//! MAX_ORDER=15): usable RAM is decomposed into aligned power-of-two
 //! blocks; alloc pops a free block of order >= target and splits it
 //! down (parked buddies return to their order lists); free coalesces
 //! with the buddy while it is free. Per-page refcount guards make
@@ -21,8 +21,13 @@
 //! Not modelled: intrusive freelist pointer storage, refcount
 //! bitmap mechanics, cross-region decomposition at init beyond the
 //! aligned-block invariant, locks (all transitions atomic under
-//! the FRAME_ALLOCATOR lock). Orders are mathematical ints in the
-//! model (kernel orders are u64 <= 16); addresses are u64 page
+//! the FRAME_ALLOCATOR lock), and the per-CPU order-0 page cache
+//! (PCP moves order-0 blocks between buddy lists under
+//! PCP → FRAME_ALLOCATOR locking; the disjointness/conservation
+//! invariants below are stated over buddy lists + allocations, so
+//! a PCP pop/push is a pure transfer between them). Orders are
+//! mathematical ints in the
+//! model (kernel orders are u64 <= 15); addresses are u64 page
 //! numbers, assumed < 2^62 where cast facts are needed.
 
 use vstd::prelude::*;
@@ -32,7 +37,7 @@ use vstd::seq_lib::*;
 verus! {
 
 pub open spec fn max_order() -> int {
-    16
+    15
 }
 
 /// Block size in pages (recursive 2^o over int).
@@ -170,7 +175,7 @@ pub proof fn blk_size_pos(o: int)
 
 pub proof fn blk_size_mono(o1: int, o2: int)
     requires
-        0 <= o1 <= o2 <= 16,
+        0 <= o1 <= o2 <= 15,
     ensures
         blk_size(o1) <= blk_size(o2),
     decreases o2 - o1,
@@ -210,10 +215,10 @@ pub proof fn split_halves_disjoint(b: Blk)
     assert(split_lo(b).addr == b.addr);
     assert(split_hi(b).addr == ((b.addr as int) + blk_size(b.order - 1)) as u64);
     blk_size_pos(b.order - 1);
-    blk_size_mono(b.order - 1, 16);
+    blk_size_mono(b.order - 1, 15);
     assert(((1u64 << 62) as int) == 4611686018427387904) by (compute);
-    assert(blk_size(16) == 65536) by (compute);
-    assert(blk_size(b.order - 1) <= 65536);
+    assert(blk_size(15) == 32768) by (compute);
+    assert(blk_size(b.order - 1) <= 32768);
     assert((b.addr as int) < 4611686018427387904);
     assert((split_hi(b).addr as int) == (b.addr as int) + blk_size(b.order - 1));
     assert(split_lo(b).order == b.order - 1);
@@ -251,8 +256,8 @@ pub proof fn cons_facts(a: Blk, rest: Seq<Blk>)
 
 pub proof fn total_pages_cons(a: Blk, rest: Seq<Blk>)
     requires
-        a.order <= 16,
-        forall|i: int| 0 <= i < rest.len() ==> rest[i].order <= 16,
+        a.order <= 15,
+        forall|i: int| 0 <= i < rest.len() ==> rest[i].order <= 15,
     ensures
         total_pages(cons(a, rest)) == blk_size(a.order) + total_pages(rest),
 {
@@ -280,7 +285,7 @@ pub proof fn mem_blk_tail(s: Seq<Blk>, b: Blk)
 pub proof fn total_pages_tail(s: Seq<Blk>)
     requires
         s.len() > 0,
-        forall|i: int| 0 <= i < s.len() ==> s[i].order <= 16,
+        forall|i: int| 0 <= i < s.len() ==> s[i].order <= 15,
     ensures
         total_pages(s) == blk_size(s[0].order) + total_pages(tail(s)),
 {
@@ -289,8 +294,8 @@ pub proof fn total_pages_tail(s: Seq<Blk>)
 
 pub proof fn total_pages_without_mem(s: Seq<Blk>, b: Blk)
     requires
-        b.order <= 16,
-        forall|i: int| 0 <= i < s.len() ==> s[i].order <= 16,
+        b.order <= 15,
+        forall|i: int| 0 <= i < s.len() ==> s[i].order <= 15,
         mem_blk(s, b),
     ensures
         total_pages(without(s, b)) + blk_size(b.order) == total_pages(s),
@@ -305,7 +310,7 @@ pub proof fn total_pages_without_mem(s: Seq<Blk>, b: Blk)
     } else {
         assert(without(s, b) == cons(s[0], without(tail(s), b)));
         assert forall|i: int| 0 <= i < without(tail(s), b).len()
-            implies without(tail(s), b)[i].order <= 16 by {
+            implies without(tail(s), b)[i].order <= 15 by {
             mem_blk_at(without(tail(s), b), i);
             mem_without(tail(s), b, without(tail(s), b)[i]);
             mem_blk_tail(s, without(tail(s), b)[i]);
@@ -467,7 +472,7 @@ pub proof fn disjoint_without(s: Seq<Blk>, b: Blk)
 
 pub proof fn alloc_one_split_conserves(free: Seq<Blk>, alloc: Seq<Blk>, f: Blk)
     requires
-        forall|i: int| 0 <= i < free.len() ==> free[i].order <= 16,
+        forall|i: int| 0 <= i < free.len() ==> free[i].order <= 15,
         mem_blk(free, f),
         f.order >= 1,
         f.order <= max_order(),
@@ -486,13 +491,13 @@ pub proof fn alloc_one_split_conserves(free: Seq<Blk>, alloc: Seq<Blk>, f: Blk)
 
 pub proof fn alloc_fresh(free: Seq<Blk>, f: Blk, t: Blk)
     requires
-        f.order <= 16,
-        t.order <= 16,
+        f.order <= 15,
+        t.order <= 15,
         mem_blk(free, f),
         t.addr == f.addr,
         blk_size(t.order) <= blk_size(f.order),
         disjoint_list(free),
-        forall|i: int| 0 <= i < without(free, f).len() ==> without(free, f)[i].order <= 16,
+        forall|i: int| 0 <= i < without(free, f).len() ==> without(free, f)[i].order <= 15,
         forall|i: int| 0 <= i < without(free, f).len() ==> disjoint2(without(free, f)[i], f),
     ensures
         forall|i: int| 0 <= i < without(free, f).len() ==> disjoint2(without(free, f)[i], t),
