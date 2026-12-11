@@ -784,6 +784,14 @@ impl<'a, T> Drop for RawSpinLockGuard<'a, T> {
 pub struct SleepMutex<T> {
     is_locked: AtomicBool,
     holder_cpu: AtomicU8,
+    // Holder identity for the reentry check. CPU alone is NOT identity:
+    // SleepMutex holds are preemptible and routinely park in I/O slices
+    // with IF=1, so a *different* thread on the same CPU legitimately
+    // contends (journal holder at ext4 sync_all line 341 parked in jbd2
+    // commit while a second fsync thread on cpu2 hit the old cpu-keyed
+    // check and panicked). 0 = unknown (no current thread at acquire,
+    // e.g. early boot); real tids start at 1 (tasks::next_tid).
+    holder_tid: AtomicU64,
     holder_line: AtomicU32,
     name: [u8; 32],
     data: UnsafeCell<T>,
@@ -797,6 +805,7 @@ impl<T> SleepMutex<T> {
         Self {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
+            holder_tid: AtomicU64::new(0),
             holder_line: AtomicU32::new(0),
             name: Self::make_name("unnamed"),
             data: UnsafeCell::new(data),
@@ -807,6 +816,7 @@ impl<T> SleepMutex<T> {
         Self {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
+            holder_tid: AtomicU64::new(0),
             holder_line: AtomicU32::new(0),
             name: Self::make_name(name),
             data: UnsafeCell::new(data),
@@ -835,6 +845,10 @@ impl<T> SleepMutex<T> {
         {
             self.holder_cpu
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+            // fault_tid: lock-free immutable id (stash, else current's
+            // id; 0 if none). Safe under the cli held here: its fallback
+            // is try_lock-only, never a blocking CPUS lock.
+            self.holder_tid.store(crate::tasks::fault_tid(), Ordering::Relaxed);
             self.holder_line.store(caller_line, Ordering::Relaxed);
             if was_enabled {
                 enable_interrupts();
@@ -854,19 +868,29 @@ impl<T> SleepMutex<T> {
         if self.try_acquire(caller_line) {
             return SleepMutexGuard { lock: self };
         }
-        // Reentry check (same-CPU holder == us is always a bug).
-        let me = crate::smp::current_cpu_id() as u8;
-        if self.holder_cpu.load(Ordering::Relaxed) == me {
+        // Reentry check keyed on holder TID, never on CPU: holders are
+        // preemptible/parkable across I/O, so holder_cpu == my_cpu usually
+        // means "different thread, same CPU" (legitimate contention the
+        // park loop below exists for). Same-thread reentry is still caught
+        // exactly: my acquire stored my tid before the guard was handed
+        // out, so a nested lock() by this thread reads holder_tid == me.
+        // Unknown-tid holders (0) skip the panic rather than false-fire.
+        let me_tid = crate::tasks::fault_tid();
+        let holder_tid = self.holder_tid.load(Ordering::Relaxed);
+        if me_tid != 0 && holder_tid == me_tid {
             let mut end = 0;
             while end < self.name.len() && self.name[end] != 0 {
                 end += 1;
             }
             let name_str = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
             panic!(
-                "SLEEPMUTEX REENTRY on {:#x} ({}) my_cpu={} holder_line={}",
+                "SLEEPMUTEX REENTRY on {:#x} ({}) my_cpu={} my_tid={} holder_tid={} holder_cpu={} holder_line={}",
                 self as *const _ as usize,
                 name_str,
-                me,
+                crate::smp::current_cpu_id(),
+                me_tid,
+                holder_tid,
+                self.holder_cpu.load(Ordering::Relaxed),
                 self.holder_line.load(Ordering::Relaxed),
             );
         }
@@ -927,6 +951,7 @@ impl<'a, T> DerefMut for SleepMutexGuard<'a, T> {
 impl<'a, T> Drop for SleepMutexGuard<'a, T> {
     fn drop(&mut self) {
         self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        self.lock.holder_tid.store(0, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
         self.lock.is_locked.store(false, Ordering::Release);
     }
