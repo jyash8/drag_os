@@ -3,6 +3,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Orde
 
 use shared::memory::address::VirtAddr;
 
+use crate::arch::sync::spinlock::RawSpinLock;
 use crate::arch::x86_64::pci::find_device;
 
 use super::{
@@ -388,17 +389,21 @@ impl VirtioBlk {
         // a signal arriving mid-transfer lands at the next completion
         // wake instead of interrupting the park.
         //
-        // Locking notes: entry IF is 0 structurally (callers hold the
-        // irqsave `BLK_DEV` guard); `block_current_thread` `sti`s before
-        // its `int 0x81`, which is what makes the park itself run with
+        // Locking notes: callers hold the RAW `BLK_DEV` guard (IF=1
+        // spin + yield slices — see the static's doc: an irqsave
+        // waiter's 300-round budget always exhausts against the
+        // parked holder). `block_current_thread` `sti`s before its
+        // `int 0x81`, which is what makes the park itself run with
         // IF=1. `BLK_DEV` is a leaf lock -- no path takes it under
         // `SCHEDULER` -- so the park branch's SCHEDULER -> CPUS ->
         // wait-queue order cannot cycle against it. Residual hazard,
         // documented rather than hidden: while this thread is parked
-        // holding `BLK_DEV`, a *same-CPU* thread dispatched in the slice
-        // that tries to take `BLK_DEV` hits SpinLock's same-CPU reentry
-        // panic (the holder_cpu is this CPU). The fast spin below keeps
-        // parking off the normal completion path; the full cure is the
+        // holding `BLK_DEV`, a *same-CPU* thread dispatched in the
+        // slice that tries to take `BLK_DEV` yield-spins to the Raw
+        // budget (2B spins with slices) instead of the old irqsave
+        // same-CPU reentry panic; cross-CPU waiters likewise yield
+        // and let this holder run. The fast spin below keeps parking
+        // off the normal completion path; the full cure is the
         // sleeping-lock + per-request-state redesign named above.
         let mut completed = false;
         for _ in 0..FAST_SPINS {
@@ -523,6 +528,12 @@ mod tests {
     }
 }
 
-use crate::arch::sync::spinlock::SpinLock;
 
-pub static BLK_DEV: SpinLock<Option<VirtioBlk>> = SpinLock::new(None);
+/// RawSpinLock (IF=1 spin + yield slices), NOT irqsave SpinLock: the
+/// holder parks across transfers (sleep slices / IoWait), and an
+/// irqsave waiter's 300-round budget always exhausts against a
+/// parked holder → SPIN DEADLOCK panic (vmstress final3). Raw
+/// waiters yield-slice to the holder instead. Residual: a same-
+/// THREAD re-entry still deadlocks to the Raw budget (holder ==
+/// waiter) — callers must not re-enter blk I/O under BLK_DEV.
+pub static BLK_DEV: RawSpinLock<Option<VirtioBlk>> = RawSpinLock::new(None);
