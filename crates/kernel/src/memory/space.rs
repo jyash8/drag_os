@@ -836,27 +836,6 @@ const THP_ENABLED: bool = false;
 const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
 const HUGE_PAGES: u64 = HUGE_SIZE / PAGE_SIZE;
 
-/// Master gate for 2 MiB anon promotion (`try_huge_anon_install`).
-/// Re-enabled after the caller audit: every `map_4k`/`map_range`/
-/// `map_demand_4k` caller that can reach a VA whose PMD may be a
-/// huge leaf either pre-splits (`unmap_user_range`, mprotect/mremap
-/// via `split_huge_at`), pre-checks `huge_pmd_cr3` (the demand
-/// fallbacks in this file), walks fresh/gap-searched VAs that no
-/// eligible VMA covers (loader segments on fresh tables, io_uring
-/// `find_range` rings, SysV shmat), or now fails cleanly on the
-/// shared `ensure_table` `Err` instead of corrupting (io_uring
-/// MAP_FIXED rings, `mmap_device`, vmalloc, vDSO). Setting this
-/// false declines every promotion to the unchanged 4K path.
-///
-/// Backing allocation is the order-9 buddy block in
-/// `try_huge_anon_install` (`FRAME_ALLOCATOR.alloc_pages` /
-/// `dealloc_pages`): this base has no PCP huge allocator
-/// (`pcp_alloc_huge`/`pcp_free_huge` do not exist in `frame.rs`;
-/// only the single-page `pcp_alloc_one`/`pcp_free_one`), so the
-/// buddy path remains until that lands. That is a performance
-/// note, not a correctness gate: `alloc_pages` marks each of the
-/// 512 pages refcount=1, which is the accounting a huge PMD needs.
-pub const THP_ENABLED: bool = true;
 
 /// Copy of the PMD entry covering `vaddr` in `cr3` (None when an
 /// intermediate entry is missing or a 1G PDPT huge entry is in the way).
