@@ -60,6 +60,10 @@ pub const XHCI_INTERRUPT_ID: u8 = 0x40;
 pub const YIELD_INTERRUPT_ID: u8 = 0x81;
 pub const TLB_SHOOTDOWN_IPI_ID: u8 = 0xFE;
 pub const NET_RX_INTERRUPT_ID: u8 = 0x60;
+/// Virtio-blk INTx (IOAPIC-routed, mirrors virtio-net): free vector --
+/// 0x40 xhci, 0x50..=0x57 linuxkpi pool, 0x60 net, 0x81 yield,
+/// 0xFE shootdown, PIC 0x20..=0x2F are taken; 0x61 was unused.
+pub const BLK_INTERRUPT_ID: u8 = 0x61;
 
 pub static IDT: Lazy<Idt> = Lazy::new(|| {
     let mut idt = Idt::new();
@@ -101,6 +105,8 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
         .set_handler(tlb_shootdown_handler as *const () as u64, cs);
     idt.entries[NET_RX_INTERRUPT_ID as usize]
         .set_handler(virtio_net_rx_handler as *const () as u64, cs);
+    idt.entries[BLK_INTERRUPT_ID as usize]
+        .set_handler(virtio_blk_handler as *const () as u64, cs);
 
     // LinuxKPI device vectors (pool 0x50..=0x57): generic
     // request_irq trampolines (linuxkpi/irq.rs; anchor in
@@ -354,6 +360,37 @@ extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame
         let _isr = unsafe { core::ptr::read_volatile(isr_base as *const u8) };
     }
     crate::net::NET_RX_DIRTY.store(true, core::sync::atomic::Ordering::Relaxed);
+    crate::arch::x86_64::apic::lapic_eoi();
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+}
+
+/// Virtio-blk INTx completion (level-triggered via IOAPIC, vector
+/// 0x61): reading the ISR config byte acks the device. The parked
+/// `io()` thread holds `BLK_DEV` while sleeping, so the completion
+/// check is the lock-free atomic peek in blk.rs (never `BLK_DEV`),
+/// and only a peeked head-0 completion calls wake_io_waiters -- a
+/// shared-GSI interrupt from another device falls through silently.
+/// Direct wake in IRQ context follows the keyboard-handler precedent
+/// (SCHEDULER-taking wakes there); the COM1 deferred-wake discipline
+/// would need an idle-service hook outside this change's files.
+/// No PIC notify: this vector is IOAPIC-delivered only, mirroring
+/// virtio_net_rx_handler above.
+extern "x86-interrupt" fn virtio_blk_handler(stack_frame: InterruptStackFrame) {
+    let from_user = (stack_frame.code_segment & 3) == 3;
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+    let isr_base = crate::drivers::virtio::blk::BLK_ISR_BASE.load(core::sync::atomic::Ordering::Relaxed);
+    if isr_base != 0 {
+        // SAFETY: isr_base is the device's ISR config BAR mapping set at
+        // probe time; reading it clears the device interrupt.
+        let _isr = unsafe { core::ptr::read_volatile(isr_base as *const u8) };
+    }
+    if crate::drivers::virtio::blk::blk_completion_peek() {
+        crate::tasks::wake_io_waiters(crate::drivers::virtio::blk::BLK_IOWAIT_KEY);
+    }
     crate::arch::x86_64::apic::lapic_eoi();
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };

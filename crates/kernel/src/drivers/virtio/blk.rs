@@ -1,11 +1,12 @@
 use core::ptr::{copy_nonoverlapping, read_volatile};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use shared::memory::address::VirtAddr;
 
 use crate::arch::x86_64::pci::find_device;
 
 use super::{
-    find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_NOTIFY_CFG, REG_DEVICE_FEATURE,
+    find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_ISR_CFG, CAP_NOTIFY_CFG, REG_DEVICE_FEATURE,
     REG_DEVICE_FEATURE_SELECT, REG_DEVICE_STATUS, REG_DRIVER_FEATURE, REG_DRIVER_FEATURE_SELECT,
     REG_QUEUE_ENABLE, REG_QUEUE_SELECT, REG_QUEUE_SIZE, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
     STATUS_FEATURES_OK, VIRTQ_DESC_F_WRITE, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_BLOCK_LEGACY,
@@ -20,11 +21,104 @@ const SECTOR_SIZE: u64 = 512;
 /// *physical* frame addresses (`ring_id() = sq_ring_phys`, also used by
 /// the poll-park path). Physical frame addresses are bounded by the top
 /// of RAM (far below 2^48 on any supported machine) and are never
-/// `u64::MAX - 1`, so this key can never alias a ring key. It is the key
-/// a future virtio-blk INTx handler would pass to
-/// `wake_io_waiters(BLK_IOWAIT_KEY)`; see `io()` for why the INTx wake
-/// path is not wired up yet (no IDT vector / IOAPIC route exists for blk).
+/// `u64::MAX - 1`, so this key can never alias a ring key. The blk INTx
+/// handler (interrupts.rs, vector 0x61) passes this key to
+/// `wake_io_waiters` when its lock-free used-ring peek sees the head-0
+/// completion; `io()` parks on `IoWait { ring_id: BLK_IOWAIT_KEY }`
+/// only when the INTx route verified at boot (see `io()`).
 pub const BLK_IOWAIT_KEY: u64 = u64::MAX - 1;
+
+/// INTx plumbing (mirrors virtio-net in net/mod.rs): ISR config base
+/// (reading it acks the device), captured PCI INTx GSI, and the
+/// verified-route flag `io()` consults to pick IoWait vs Sleep parks.
+/// The used-ring peek triple (base/size/last_used) is published here
+/// because the INTx handler cannot take `BLK_DEV`: the parked `io()`
+/// thread itself holds `BLK_DEV` across the transfer, so a handler
+/// `try_lock` would fail in exactly the case that needs the wake.
+/// `BLK_LAST_USED` lags the real index only between a consumption in
+/// `io()` and its publish store, which can at worst produce a spurious
+/// wake (the woken loop re-checks under `BLK_DEV` and re-parks).
+pub static BLK_ISR_BASE: AtomicU64 = AtomicU64::new(0);
+pub static BLK_IRQ_GSI: AtomicU8 = AtomicU8::new(0xFF);
+pub static BLK_INTX_ROUTED: AtomicBool = AtomicBool::new(false);
+static BLK_USED_BASE: AtomicU64 = AtomicU64::new(0);
+static BLK_QUEUE_SIZE: AtomicU32 = AtomicU32::new(0);
+static BLK_LAST_USED: AtomicU32 = AtomicU32::new(0);
+
+/// Publish the queue's consumed-used index for the handler peek.
+/// Called from `io()` after every consumption (try_wait/wait).
+fn publish_blk_last_used(queue: &VirtQueue) {
+    BLK_LAST_USED.store(u32::from(queue.last_used), Ordering::Relaxed);
+}
+
+/// Lock-free head-0 completion peek for the INTx handler: true when the
+/// device-written used index has moved past the last consumed entry and
+/// that entry's id is head 0 (mirrors `VirtQueue::try_wait`'s reads,
+/// minus consumption). Race is benign by construction: a false positive
+/// wakes `io()` to a re-check that re-parks; a false negative cannot
+/// stick because a completion landing after the peek re-asserts the
+/// level-triggered INTx line and fires the handler again. The used
+/// ring is device-written DMA reached via the HHDM mapping published
+/// at init; volatile reads only, no consumption, no locks.
+pub fn blk_completion_peek() -> bool {
+    let base = BLK_USED_BASE.load(Ordering::Relaxed);
+    let size = BLK_QUEUE_SIZE.load(Ordering::Relaxed);
+    if base == 0 || size == 0 {
+        return false;
+    }
+    let expected = BLK_LAST_USED.load(Ordering::Relaxed);
+    // SAFETY: base/size are the used-ring DMA virt addr and the
+    // validated power-of-two queue size published by VirtioBlk::init
+    // before the route is armed; reads are volatile, nothing consumed.
+    let used_idx = u32::from(unsafe { core::ptr::read_volatile((base + 2) as *const u16) });
+    if used_idx == expected {
+        return false;
+    }
+    fence(Ordering::Acquire);
+    let slot = (expected & (size - 1)) as usize;
+    let id = unsafe { core::ptr::read_volatile((base + 4 + (slot as u64) * 8) as *const u32) };
+    id as u16 == 0
+}
+
+/// Route the virtio-blk INTx line through the IOAPIC to the BSP at the
+/// BLK vector. Called from main.rs after init_and_route_legacy()
+/// (IOAPIC live), mirroring net::route_rx_interrupt. On any failure
+/// the entry stays masked, BLK_INTX_ROUTED stays false, and `io()`
+/// keeps the Sleep-slice park path. Shared-GSI caveat: if QEMU ever
+/// assigns blk and net the same GSI, the later route wins the single
+/// redirection entry; the losing handler simply never fires and its
+/// existing poll/slice fallback covers it (the blk handler's peek gate
+/// also keeps a foreign device's interrupt from false-waking `io()`).
+pub fn route_blk_interrupt() {
+    let gsi = BLK_IRQ_GSI.load(Ordering::Relaxed);
+    if gsi == 0xFF {
+        return;
+    }
+    let maxr = crate::arch::x86_64::ioapic::ioapic_max_redirection_entries();
+    if u32::from(gsi) >= maxr {
+        crate::dprintln!("[virtio-blk] intx gsi={} out of range (maxr={}); sleep-slice poll only", gsi, maxr);
+        return;
+    }
+    let dest = crate::arch::x86_64::apic::lapic_id() as u8;
+    let entry = crate::arch::x86_64::ioapic::RedirectionEntry {
+        vector: crate::interrupts::BLK_INTERRUPT_ID,
+        delivery_mode: crate::arch::x86_64::ioapic::DeliveryMode::Fixed,
+        dest_mode: crate::arch::x86_64::ioapic::DestinationMode::Physical,
+        polarity: crate::arch::x86_64::ioapic::Polarity::ActiveLow,
+        trigger_mode: crate::arch::x86_64::ioapic::TriggerMode::Level,
+        masked: false,
+        destination: dest,
+    };
+    crate::arch::x86_64::ioapic::ioapic_set_redirection(gsi, entry);
+    let back = crate::arch::x86_64::ioapic::ioapic_get_redirection(gsi);
+    if back.vector == crate::interrupts::BLK_INTERRUPT_ID && !back.masked {
+        BLK_INTX_ROUTED.store(true, Ordering::Relaxed);
+        crate::dprintln!("[virtio-blk] intx routed gsi={} vec={:#x}", gsi, back.vector);
+    } else {
+        crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi);
+        crate::dprintln!("[virtio-blk] intx route verify failed gsi={} (got {:?}); sleep-slice poll only", gsi, back);
+    }
+}
 
 /// Fast-path polls before parking. Normal QEMU/host completions retire
 /// within a few hundred polls; this budget only decides when we stop
@@ -146,6 +240,26 @@ impl VirtioBlk {
             );
         }
 
+        // Interrupt plumbing (mirrors virtio-net INTx): capture the ISR
+        // config base (reading it in the handler acks the device), the
+        // PCI INTx pin/line, and the used-ring peek triple. Routing
+        // happens in route_blk_interrupt after IOAPIC init (main.rs);
+        // until then io() uses the Sleep-slice/spin fallbacks.
+        if let Some(isr_cap) = find_cap(&addr, CAP_ISR_CFG) {
+            if let Some(bar) = get_bar(isr_cap.bar) {
+                BLK_ISR_BASE.store(bar.0 + u64::from(isr_cap.offset), Ordering::Relaxed);
+            }
+        }
+        let pin_line = unsafe { addr.read_config_u32(0x3C) };
+        let (irq_line, irq_pin) = ((pin_line & 0xFF) as u8, ((pin_line >> 8) & 0xFF) as u8);
+        if irq_pin != 0 && irq_line != 0 && irq_line != 0xFF {
+            BLK_IRQ_GSI.store(irq_line, Ordering::Relaxed);
+        }
+        BLK_USED_BASE.store(queue.used.virt_addr().0, Ordering::Relaxed);
+        BLK_QUEUE_SIZE.store(u32::from(queue.size), Ordering::Relaxed);
+        publish_blk_last_used(&queue);
+        crate::dprintln!("[virtio-blk] intx pin={} line={}", irq_pin, irq_line);
+
         let header_dma = DmaBuf::new(4096)?;
         let data_dma = DmaBuf::new(65536)?;
 
@@ -241,53 +355,55 @@ impl VirtioBlk {
         ];
         self.queue.push(&parts)?;
 
-        // Completion wait: short spin, then (process context only) bounded
-        // Sleep-slice parks with the used ring re-checked after every wake.
+        // Completion wait: short spin, then (process context only) a
+        // park loop with the used ring re-checked after every wake.
         //
         // What deliberately does NOT change: this stays synchronous and
         // single-flight. Every caller holds `BLK_DEV` across the whole
         // multi-chunk transfer, this device has one shared header buffer
-        // and one bounce buffer, and the chain is fixed head-0 — there is
+        // and one bounce buffer, and the chain is fixed head-0 -- there is
         // no per-request state a completion could be published against,
         // and `&mut self` borrowed from the caller's guard means the lock
         // cannot be dropped from in here anyway. Pipelining / parallel IO
         // would need that state plus a caller-side sleeping lock
-        // (block-layer callers — out of scope for this change). The win
-        // here is narrower: while the *host* works, this CPU sleeps in
-        // 2-tick slices instead of burning an IF=0 spin, so other threads
-        // on this core (and timer-driven wakeups, which need IF=1) run.
+        // (block-layer callers -- out of scope for this change). The win
+        // here is narrower: while the *host* works, this CPU sleeps
+        // instead of burning an IF=0 spin, so other threads on this core
+        // (and timer-driven wakeups, which need IF=1) run.
         //
-        // Why Sleep slices and not an `IoWait { ring_id: BLK_IOWAIT_KEY }`
-        // park (the Ferrite IRQ shape): virtio-blk has no interrupt
-        // routing today — `interrupts.rs` installs no blk vector and no
-        // IOAPIC route names this device (the 0x60 vector is virtio-net
-        // only), and `IoWait` has no deadline arm (`PendingBlock::deadline`
-        // is `None`, so neither the timer wheel nor `wake_expired_waiters`
-        // ever wakes it). Parking on IoWait now would sleep until a wake
-        // nobody can send. `Sleep { deadline }` parks on the futex queue
-        // and is woken by timer-wheel expiry, which is exactly the
-        // re-check cadence this loop needs; signal wakes also find it
-        // there (`wake_blocked_for_pid` sweeps that queue), and the loop
-        // simply re-tests the ring and re-parks, so a spurious wake is
-        // harmless. Wiring INTx (ISR ack + `wake_io_waiters(BLK_IOWAIT_KEY)`
-        // in a handler, plus an IOAPIC route) is the follow-up that would
-        // let this park event-driven instead of slice-driven.
+        // Wake source, routed vs unrouted: when route_blk_interrupt()
+        // verified the INTx route at boot, the park is
+        // `IoWait { ring_id: BLK_IOWAIT_KEY }` and the vector-0x61
+        // handler (interrupts.rs) wakes it on the head-0 completion.
+        // Until/unless routed (early boot reads before IOAPIC init, no
+        // IOAPIC, route verify failed), the blk-async Sleep slices park
+        // on the futex queue and are woken by timer-wheel expiry; signal
+        // wakes also find them there (`wake_blocked_for_pid` sweeps that
+        // queue) and the loop simply re-tests the ring and re-parks, so
+        // a spurious wake is harmless on either path. Known routed-mode
+        // tradeoffs, documented rather than hidden: IoWait has no
+        // deadline arm (`PendingBlock::deadline` is `None`), so the 5 s
+        // budget is enforced at wake points instead of by the timer
+        // wheel, and the signal sweep does not visit IO_WAIT_QUEUE, so
+        // a signal arriving mid-transfer lands at the next completion
+        // wake instead of interrupting the park.
         //
         // Locking notes: entry IF is 0 structurally (callers hold the
         // irqsave `BLK_DEV` guard); `block_current_thread` `sti`s before
-        // its `int 0x81`, which is what makes the slice itself run with
-        // IF=1. `BLK_DEV` is a leaf lock — no path takes it under
-        // `SCHEDULER` — so the park branch's SCHEDULER -> CPUS ->
-        // FUTEX_WAIT_QUEUE order cannot cycle against it. Residual
-        // hazard, documented rather than hidden: while this thread is
-        // parked holding `BLK_DEV`, a *same-CPU* thread dispatched in the
-        // slice that tries to take `BLK_DEV` hits SpinLock's same-CPU
-        // reentry panic (the holder_cpu is this CPU). The fast spin below
-        // keeps parking off the normal completion path; the full cure is
-        // the sleeping-lock + per-request-state redesign named above.
+        // its `int 0x81`, which is what makes the park itself run with
+        // IF=1. `BLK_DEV` is a leaf lock -- no path takes it under
+        // `SCHEDULER` -- so the park branch's SCHEDULER -> CPUS ->
+        // wait-queue order cannot cycle against it. Residual hazard,
+        // documented rather than hidden: while this thread is parked
+        // holding `BLK_DEV`, a *same-CPU* thread dispatched in the slice
+        // that tries to take `BLK_DEV` hits SpinLock's same-CPU reentry
+        // panic (the holder_cpu is this CPU). The fast spin below keeps
+        // parking off the normal completion path; the full cure is the
+        // sleeping-lock + per-request-state redesign named above.
         let mut completed = false;
         for _ in 0..FAST_SPINS {
             if let Some(r) = self.queue.try_wait() {
+                publish_blk_last_used(&self.queue);
                 r?;
                 completed = true;
                 break;
@@ -296,8 +412,27 @@ impl VirtioBlk {
         }
         if !completed && blk_wait_parkable() {
             let deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
+            // IRQ wake source when the INTx route verified at boot:
+            // park on IoWait and let the 0x61 handler wake us on the
+            // head-0 completion. Unrouted (early boot, no IOAPIC, route
+            // verify failed): the blk-async Sleep slices, unchanged.
+            let routed = BLK_INTX_ROUTED.load(Ordering::Relaxed);
             loop {
+                if routed {
+                    // Lost-wakeup closure (poll.rs/io_uring.rs pattern):
+                    // capture the IoWait seq baseline BEFORE re-testing
+                    // the ring. A completion IRQ racing either side is
+                    // then either seen by try_wait below or bumps
+                    // IO_WAKE_SEQ past the baseline so the park branch
+                    // resumes us to re-check instead of sleeping.
+                    if let Some(t) = crate::tasks::current_thread() {
+                        t.lock().pipe_seq_baseline =
+                            crate::tasks::IO_WAKE_SEQ.load(Ordering::Relaxed);
+                        crate::tasks::set_current_thread(Some(t));
+                    }
+                }
                 if let Some(r) = self.queue.try_wait() {
+                    publish_blk_last_used(&self.queue);
                     r?;
                     completed = true;
                     break;
@@ -306,21 +441,36 @@ impl VirtioBlk {
                 if now >= deadline {
                     return Err("virtio device timeout");
                 }
-                // Bounded slice; the timer wheel wakes us at expiry and we
-                // re-check the used ring above. `block_current_thread` may
-                // also return immediately (e.g. its pre-park SIGCHLD check)
-                // — then this is just another poll, still bounded by the
-                // tick deadline, never by iteration count.
-                let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
-                crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
-                    deadline: wake,
-                });
+                if routed {
+                    // Event-driven park: the handler wakes us when its
+                    // peek sees the completion; spurious wakes land back
+                    // at try_wait above. IoWait has no timer-wheel
+                    // deadline arm, so in routed mode the 5 s deadline
+                    // is enforced at wake points (see the tradeoff note
+                    // above); the unrouted Sleep path keeps the fully
+                    // timer-enforced deadline.
+                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait {
+                        ring_id: BLK_IOWAIT_KEY,
+                    });
+                } else {
+                    // Bounded slice; the timer wheel wakes us at expiry and we
+                    // re-check the used ring above. `block_current_thread` may
+                    // also return immediately (e.g. its pre-park SIGCHLD check)
+                    // -- then this is just another poll, still bounded by the
+                    // tick deadline, never by iteration count.
+                    let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
+                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                        deadline: wake,
+                    });
+                }
             }
         }
         if !completed {
             // No parkable thread (early boot / no current thread): the
             // original bounded spin, unchanged budget and error string.
-            self.queue.wait()?;
+            let res = self.queue.wait();
+            publish_blk_last_used(&self.queue);
+            res?;
         }
         let status = unsafe { read_volatile((self.header_dma.as_mut_ptr().add(16)) as *const u8) };
         if status != 0 {
