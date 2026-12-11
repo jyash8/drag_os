@@ -664,6 +664,54 @@ pub(crate) fn switch_to_kernel_cr3() {
     clear_active_mm(current_cpu_id() as usize);
 }
 
+/// Dispatch-frame sanity gate for picked threads (garbage-dispatch
+/// audit): `stack_ptr == 0` is the never-dispatched sentinel; anything
+/// whose saved frame cannot be a legitimate resume frame (unaligned,
+/// non-kernel, unknown CS, zero RIP, or a malformed user frame) is
+/// treated exactly like the sentinel at every pick funnel -- requeue +
+/// idle, never iretq. Shape-only by design: the exec-morph window
+/// legitimately holds a live frame on the pre-morph stack while
+/// `kernel_stack_top` already names the new stack, so an own-stack
+/// range check would strand a traced exec; BADRIP2 in
+/// `resume_with_signals` remains the kernel-RIP-range backstop.
+fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
+    let (usable, tid, sp, kstop) = {
+        let g = t.lock();
+        let sp = g.stack_ptr;
+        let usable = if sp == 0 || sp & 7 != 0 || sp < 0xffff_8000_0000_0000 {
+            false
+        } else {
+            // SAFETY: sp passed the kernel_ptr_ok + alignment
+            // preconditions (same gate as check_thread / BADRIP2);
+            // exposure is identical to the BADRIP2 read in
+            // resume_with_signals that follows every dispatch.
+            let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+            match ctx.cs {
+                cs if cs == crate::arch::x86_64::gdt::KERNEL_CODE_SELECTOR as u64 => {
+                    ctx.rip != 0
+                }
+                cs if cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64 => {
+                    ctx.rip != 0
+                        && ctx.rsp < 0x0000_8000_0000_0000
+                        && ctx.ss == crate::arch::x86_64::gdt::USER_DATA_SELECTOR as u64
+                }
+                _ => false,
+            }
+        };
+        (usable, g.id, sp, g.kernel_stack_top)
+    };
+    if !usable {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::dprintln!(
+                "[framegate] reject tid={} sp={:#x} kstop={:#x}",
+                tid, sp, kstop
+            );
+        }
+    }
+    usable
+}
+
 pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
     // Shootdown wait in progress on this CPU: tick accounting already
     // happened in the handler; do not schedule away (nested fault ->
@@ -767,12 +815,27 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     let has_data = (1..=crate::graphics::vt::MAX_VTS as u16)
                         .any(|n| crate::tty::has_input(n));
                     if has_data {
-                        let resumed = wq.pop_back().unwrap();
-                        drop(wq);
-                        resumed.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&resumed);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
-                        return current_stack_ptr;
+                        // Identity-checked pop (SocketWait-arm precedent):
+                        // a peer CPU parking after us would otherwise hand
+                        // us ITS handle while we resume on our own live
+                        // frame -- installed-current/live-frame swap across
+                        // CPUs (garbage-dispatch class). A waker-drained
+                        // queue (back is gone) likewise falls through to
+                        // the park outcome below.
+                        let still_ours = wq.back().map_or(false, |t| {
+                            alloc::sync::Arc::ptr_eq(
+                                t,
+                                parked_handle.as_ref().unwrap(),
+                            )
+                        });
+                        if still_ours {
+                            let resumed = wq.pop_back().unwrap();
+                            drop(wq);
+                            resumed.lock().pending_block = None;
+                            crate::sched_rq::clear_wake_pending(&resumed);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
+                            return current_stack_ptr;
+                        }
                     }
                     drop(wq);
                 }
@@ -933,12 +996,27 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         }
                     };
                     if changed {
-                        let resumed = wq.pop_back().unwrap();
-                        drop(wq);
-                        resumed.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&resumed);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
-                        return current_stack_ptr;
+                        // Identity-checked pop (SocketWait-arm precedent):
+                        // a peer CPU parking after us would otherwise hand
+                        // us ITS handle while we resume on our own live
+                        // frame -- installed-current/live-frame swap across
+                        // CPUs (garbage-dispatch class). A waker-drained
+                        // queue (back is gone) likewise falls through to
+                        // the park outcome below.
+                        let still_ours = wq.back().map_or(false, |t| {
+                            alloc::sync::Arc::ptr_eq(
+                                t,
+                                parked_handle.as_ref().unwrap(),
+                            )
+                        });
+                        if still_ours {
+                            let resumed = wq.pop_back().unwrap();
+                            drop(wq);
+                            resumed.lock().pending_block = None;
+                            crate::sched_rq::clear_wake_pending(&resumed);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
+                            return current_stack_ptr;
+                        }
                     }
                 }
                 crate::tasks::PendingBlock::Input { reader, dev } => {
@@ -949,12 +1027,27 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     let has_event = crate::drivers::keyboard::input_pending_try(reader, dev)
                         .unwrap_or(false);
                     if has_event {
-                        let resumed = wq.pop_back().unwrap();
-                        drop(wq);
-                        resumed.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&resumed);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
-                        return current_stack_ptr;
+                        // Identity-checked pop (SocketWait-arm precedent):
+                        // a peer CPU parking after us would otherwise hand
+                        // us ITS handle while we resume on our own live
+                        // frame -- installed-current/live-frame swap across
+                        // CPUs (garbage-dispatch class). A waker-drained
+                        // queue (back is gone) likewise falls through to
+                        // the park outcome below.
+                        let still_ours = wq.back().map_or(false, |t| {
+                            alloc::sync::Arc::ptr_eq(
+                                t,
+                                parked_handle.as_ref().unwrap(),
+                            )
+                        });
+                        if still_ours {
+                            let resumed = wq.pop_back().unwrap();
+                            drop(wq);
+                            resumed.lock().pending_block = None;
+                            crate::sched_rq::clear_wake_pending(&resumed);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
+                            return current_stack_ptr;
+                        }
                     }
                     drop(wq);
                 }
@@ -985,12 +1078,27 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                         .map(|m| m.get(&handle).map(|s| s.lock().is_signaled()).unwrap_or(true))
                         .unwrap_or(false);
                     if signaled {
-                        let resumed = wq.pop_back().unwrap();
-                        drop(wq);
-                        resumed.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&resumed);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
-                        return current_stack_ptr;
+                        // Identity-checked pop (SocketWait-arm precedent):
+                        // a peer CPU parking after us would otherwise hand
+                        // us ITS handle while we resume on our own live
+                        // frame -- installed-current/live-frame swap across
+                        // CPUs (garbage-dispatch class). A waker-drained
+                        // queue (back is gone) likewise falls through to
+                        // the park outcome below.
+                        let still_ours = wq.back().map_or(false, |t| {
+                            alloc::sync::Arc::ptr_eq(
+                                t,
+                                parked_handle.as_ref().unwrap(),
+                            )
+                        });
+                        if still_ours {
+                            let resumed = wq.pop_back().unwrap();
+                            drop(wq);
+                            resumed.lock().pending_block = None;
+                            crate::sched_rq::clear_wake_pending(&resumed);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
+                            return current_stack_ptr;
+                        }
                     }
                     drop(wq);
                 }
@@ -1002,12 +1110,27 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     let resolved =
                         crate::drivers::drm::virtgpu::fence_resolved_try(fence_id);
                     if resolved {
-                        let resumed = wq.pop_back().unwrap();
-                        drop(wq);
-                        resumed.lock().pending_block = None;
-                        crate::sched_rq::clear_wake_pending(&resumed);
-                        install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
-                        return current_stack_ptr;
+                        // Identity-checked pop (SocketWait-arm precedent):
+                        // a peer CPU parking after us would otherwise hand
+                        // us ITS handle while we resume on our own live
+                        // frame -- installed-current/live-frame swap across
+                        // CPUs (garbage-dispatch class). A waker-drained
+                        // queue (back is gone) likewise falls through to
+                        // the park outcome below.
+                        let still_ours = wq.back().map_or(false, |t| {
+                            alloc::sync::Arc::ptr_eq(
+                                t,
+                                parked_handle.as_ref().unwrap(),
+                            )
+                        });
+                        if still_ours {
+                            let resumed = wq.pop_back().unwrap();
+                            drop(wq);
+                            resumed.lock().pending_block = None;
+                            crate::sched_rq::clear_wake_pending(&resumed);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
+                            return current_stack_ptr;
+                        }
                     }
                     drop(wq);
                 }
@@ -1079,7 +1202,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
             let block_next = { crate::sched::RQS[cpu_id as usize].lock().pick_next() };
             if let Some(mut next) = block_next {
                 crate::tasks::check_thread(&next.lock(), "block-pop");
-                if next.lock().stack_ptr == 0 {
+                if !resume_frame_usable(&next) {
                     { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
                     install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                     drop(cpu_slot);
@@ -1155,7 +1278,7 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                                 { let h = next_opt.take().unwrap(); crate::sched::rq_push(cpu_id as usize, &h, true); }
                                 match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
                                     Some(mut n) => {
-                                        if n.lock().stack_ptr == 0 {
+                                        if !resume_frame_usable(&n) {
                                             { n.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &n, true); }
                                             break None; // will idle
                                         }
@@ -1327,8 +1450,8 @@ pub fn timer_tick_on_core(mut current_stack_ptr: u64) -> u64 {
                     }
                 };
                 crate::tasks::check_thread(&next.lock(), "cfs-pop");
-                if next.lock().stack_ptr == 0 {
-                    if next.lock().id == curr_id {
+                if !resume_frame_usable(&next) {
+                    if alloc::sync::Arc::ptr_eq(&next, &current) {
                         // No persistent resume frame exists yet, so the live
                         // frame on this kernel stack IS this thread's resume
                         // point. Keep it `current` and return; it must NOT stay
@@ -1576,7 +1699,7 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
                     None => break RUNNABLE_COUNT.load(Ordering::Acquire),
                 },
             };
-            if t.lock().stack_ptr == 0 {
+            if !resume_frame_usable(&t) {
                 crate::tasks::SCHEDULER.lock().push_front(t);
                 break RUNNABLE_COUNT.load(Ordering::Acquire);
             }
