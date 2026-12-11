@@ -502,7 +502,291 @@ pub enum CowOutcome {
     Failed,
 }
 
-pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
+// ── `[cowfail] vma-ro` diagnostic: per-address-space mprotect history ring ──
+//
+// Why a global ring keyed by `Mm*` (in this file) rather than a field on
+// `Process` or `Mm`:
+// * `Process` lives behind `process.lock()`, which the fault path must
+//   NEVER take (AGENTS.md section 1 mm-lock corollary: a fault inside
+//   `with_current_process` re-enters it on the same CPU). A plain
+//   (non-atomic) field there would be unreadable here; an atomic field
+//   would need `tasks.rs` constructor churn in `Process::new` +
+//   `fork_from` and would survive `exec` morphs.
+// * `Mm` (`memory/vma.rs`) would be the architecturally cleanest home
+//   (its `Arc` is already stashed for fault paths via `fault_mm_arc()`),
+//   but this diagnostic is scoped to `space.rs` + `sys_mprotect`.
+// * This table keeps both callers lock-free: writers (sys_mprotect,
+//   holding mm-write) and the fault-path reader only touch `AtomicU64`s.
+//   Keying by `Mm*` (not pid) means the reader needs no `Process`
+//   pointer at all -- `fault_mm_arc()` already hands it the `Arc<Mm>` --
+//   all `CLONE_VM` threads share one ring (one Mm), and `exec` (fresh
+//   Mm) naturally starts a fresh history. Caveat diagnostic-only: a
+//   freed Mm slot can be recycled by a new Mm at the same address,
+//   inheriting stale entries; seqs are per-slot monotonic so a dump
+//   consumer can see the seam. 64 slots; when full of other keys,
+//   recording is dropped (never blocks, never evicts a live ring).
+const MPROTECT_RING_SLOTS: usize = 64;
+const MPROTECT_RING_LEN: usize = 16;
+// Flattened entry fields, index = slot_index * MR_FIELDS + field.
+const MR_FIELDS: usize = 7;
+const MR_SEQ: usize = 0;
+const MR_TICK: usize = 1;
+const MR_TID: usize = 2;
+const MR_START: usize = 3;
+const MR_END: usize = 4;
+const MR_PROT: usize = 5;
+const MR_RET: usize = 6;
+
+struct MprotectRingSlot {
+    /// Owning `Mm*` (`Arc::as_ptr` cast to u64); 0 = unclaimed.
+    key: AtomicU64,
+    /// Next seq to write (monotonic per slot).
+    head: AtomicU64,
+    fields: [AtomicU64; MPROTECT_RING_LEN * MR_FIELDS],
+}
+
+impl MprotectRingSlot {
+    const fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            head: AtomicU64::new(0),
+            fields: [const { AtomicU64::new(0) }; MPROTECT_RING_LEN * MR_FIELDS],
+        }
+    }
+}
+
+static MPROTECT_RINGS: [MprotectRingSlot; MPROTECT_RING_SLOTS] =
+    [const { MprotectRingSlot::new() }; MPROTECT_RING_SLOTS];
+
+/// Rate limit for the full `[cowfail-dump]` blocks (first 4 only); the
+/// one-line `[cowfail] vma-ro` debugcon line stays unthrottled, as before.
+static COWFAIL_VMA_RO_DUMPS: AtomicU64 = AtomicU64::new(0);
+
+fn mprotect_ring_find(key: u64) -> Option<&'static MprotectRingSlot> {
+    MPROTECT_RINGS
+        .iter()
+        .find(|s| key != 0 && s.key.load(Ordering::Relaxed) == key)
+}
+
+/// Find (claiming an empty slot on first use) the ring for `key`.
+fn mprotect_ring_slot(key: u64) -> Option<&'static MprotectRingSlot> {
+    if key == 0 {
+        return None;
+    }
+    for _ in 0..2 {
+        if let Some(s) = mprotect_ring_find(key) {
+            return Some(s);
+        }
+        // Claim the first empty slot; a CAS loss means a peer claimed it
+        // (possibly for this same key) -- re-scan above on the next pass.
+        for s in &MPROTECT_RINGS {
+            if s.key
+                .compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(s);
+            }
+        }
+    }
+    // Include the winner of a same-key claim race.
+    mprotect_ring_find(key)
+}
+
+/// Record one `sys_mprotect` exit (success or failure) in the ring for
+/// the address space identified by `mm_key` (`Arc::as_ptr(&Process.mm)`).
+/// Lock-free, fixed-cost: one `fetch_add` + 7 atomic stores. Called from
+/// `sys_mprotect` on EVERY exit path; never blocks.
+pub fn mprotect_ring_record(mm_key: u64, tid: u64, start: u64, end: u64, prot: u64, ret: u64) {
+    let Some(slot) = mprotect_ring_slot(mm_key) else {
+        return;
+    };
+    let seq = slot.head.fetch_add(1, Ordering::Relaxed);
+    let base = (seq % MPROTECT_RING_LEN as u64) as usize * MR_FIELDS;
+    let tick = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+    // Payload first, seq last: a reader that sees a fresh seq may still
+    // race a peer writer's payload on the same slot (torn reads are
+    // tolerated -- this is a diagnostic, not synchronization).
+    slot.fields[base + MR_TICK].store(tick, Ordering::Relaxed);
+    slot.fields[base + MR_TID].store(tid, Ordering::Relaxed);
+    slot.fields[base + MR_START].store(start, Ordering::Relaxed);
+    slot.fields[base + MR_END].store(end, Ordering::Relaxed);
+    slot.fields[base + MR_PROT].store(prot, Ordering::Relaxed);
+    slot.fields[base + MR_RET].store(ret, Ordering::Relaxed);
+    slot.fields[base + MR_SEQ].store(seq, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Default)]
+struct MprotectSnap {
+    seq: u64,
+    tick: u64,
+    tid: u64,
+    start: u64,
+    end: u64,
+    prot: u64,
+    ret: u64,
+}
+
+/// Snapshot the ring for `mm_key` (lock-free; torn entries tolerated).
+/// Returns the newest `MPROTECT_RING_LEN` entries in slot order plus the
+/// slot's total write count (`head`).
+fn mprotect_ring_snapshot(mm_key: u64) -> ([MprotectSnap; MPROTECT_RING_LEN], u64) {
+    let mut out = [MprotectSnap::default(); MPROTECT_RING_LEN];
+    let Some(slot) = mprotect_ring_find(mm_key) else {
+        return (out, 0);
+    };
+    for i in 0..MPROTECT_RING_LEN {
+        let b = i * MR_FIELDS;
+        let load = |f: usize| slot.fields[b + f].load(Ordering::Relaxed);
+        out[i] = MprotectSnap {
+            seq: load(MR_SEQ),
+            tick: load(MR_TICK),
+            tid: load(MR_TID),
+            start: load(MR_START),
+            end: load(MR_END),
+            prot: load(MR_PROT),
+            ret: load(MR_RET),
+        };
+    }
+    (out, slot.head.load(Ordering::Relaxed))
+}
+
+/// One collected VMA overlapping the `[cowfail] vma-ro` dump window.
+#[derive(Clone, Copy, Default)]
+struct CowfailVmaSnap {
+    start: u64,
+    end: u64,
+    prot: u64,
+    flags: u64,
+    /// `VmaKind` discriminant (Anonymous=0 Heap=1 Stack=2 Device=3 Shm=4
+    /// File=5 MappedFile=6).
+    kind_disc: u64,
+    /// Device phys / Shm shmid / File(+MappedFile) offset, else 0.
+    kind_aux: u64,
+}
+
+fn cowfail_vma_kind(v: &crate::memory::vma::Vma) -> (u64, u64) {
+    use crate::memory::vma::VmaKind;
+    match &v.kind {
+        VmaKind::Anonymous => (0, 0),
+        VmaKind::Heap => (1, 0),
+        VmaKind::Stack => (2, 0),
+        VmaKind::Device { phys } => (3, *phys),
+        VmaKind::Shm { shmid } => (4, *shmid as u64),
+        VmaKind::File { offset, .. } => (5, *offset),
+        VmaKind::MappedFile { offset, .. } => (6, *offset),
+    }
+}
+
+/// `[cowfail] vma-ro` evidence dump (rate-limited to the first 4):
+/// header + guarded `rip` bytes, overlapping mprotect history, and the
+/// VMAs overlapping `[cr2-4096, cr2+8192)` snapshotted under the vmas
+/// lock in `cow_write_fault`. Every line goes to BOTH debugcon
+/// (`dprintln!`, survives in `uefi_debug.log`) and COM1 (`println!`,
+/// the only sink the test harness reads; AGENTS.md section 0a). Runs under
+/// mm-read + `PAGE_TABLE_INSTALL_LOCK`, exactly like the pre-existing
+/// one-line `[cowfail]` print in that branch; it takes NO new locks
+/// (ring reads are lock-free atomics, the VMA snapshot was collected
+/// under the lock the caller already held, `rip` bytes go through the
+/// HHDM page-table walk in `read_user_mem_cr3`, never a raw deref).
+#[allow(clippy::too_many_arguments)]
+fn dump_cowfail_vma_ro(
+    cr2: u64,
+    pte_flags: u64,
+    rip: u64,
+    mm_key: u64,
+    vmas: &[CowfailVmaSnap],
+    vma_overflow: u64,
+) {
+    if COWFAIL_VMA_RO_DUMPS.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    macro_rules! both {
+        ($($t:tt)*) => {{
+            crate::dprintln!($($t)*);
+            crate::println!($($t)*);
+        }};
+    }
+    let tick = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+    both!(
+        "[cowfail-dump] cr2={:#x} rip={:#x} pte_flags={:#x} tid={} tick={} mm={:#x}",
+        cr2, rip, pte_flags, crate::tasks::fault_tid(), tick, mm_key
+    );
+    // 16 instruction bytes at `rip`, guarded: user-range check inside
+    // `read_user_mem_cr3` plus a present+USER leaf probe per page;
+    // anything else (kernel rip, rip=0 from the validate path,
+    // unmapped) prints `unmapped` instead of touching the bytes.
+    let mut bytes = [0u8; 16];
+    if rip != 0 && read_user_mem_cr3(read_cr3(), rip, &mut bytes) {
+        both!(
+            "[cowfail-dump] ripbytes={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        );
+    } else {
+        both!("[cowfail-dump] ripbytes=unmapped rip={:#x}", rip);
+    }
+    // Mprotect history: entries overlapping the +/-64KiB window around
+    // cr2 (newest 8), else the last 4 entries overall. Chronological
+    // (seq) order; an entry whose seq was overwritten mid-snapshot is
+    // skipped via the seq check.
+    let (snap, total) = mprotect_ring_snapshot(mm_key);
+    let lo = cr2.saturating_sub(0x1_0000);
+    let hi = cr2.saturating_add(0x1_0000);
+    let newest = total.min(MPROTECT_RING_LEN as u64);
+    let first_seq = total.saturating_sub(newest);
+    both!("[cowfail-dump] mprotect-ring total={} window=[{:#x},{:#x})", total, lo, hi);
+    let mut shown = 0u32;
+    for seq in first_seq..total {
+        let e = &snap[(seq % MPROTECT_RING_LEN as u64) as usize];
+        if e.seq != seq {
+            continue;
+        }
+        if e.start < hi && e.end > lo && shown < 8 {
+            both!(
+                "[cowfail-dump] ring seq={} tick={} tid={} start={:#x} end={:#x} prot={:#x} ret={:#x}",
+                e.seq, e.tick, e.tid, e.start, e.end, e.prot, e.ret
+            );
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        both!("[cowfail-dump] ring: no entries overlap window; last entries:");
+        let mut recent = 0u32;
+        for seq in first_seq..total {
+            let e = &snap[(seq % MPROTECT_RING_LEN as u64) as usize];
+            if e.seq != seq {
+                continue;
+            }
+            if seq >= total.saturating_sub(4) && recent < 4 {
+                both!(
+                    "[cowfail-dump] ring seq={} tick={} tid={} start={:#x} end={:#x} prot={:#x} ret={:#x}",
+                    e.seq, e.tick, e.tid, e.start, e.end, e.prot, e.ret
+                );
+                recent += 1;
+            }
+        }
+        if recent == 0 {
+            both!("[cowfail-dump] ring: empty");
+        }
+    }
+    // VMAs overlapping [cr2-4096, cr2+8192), collected under the vmas
+    // lock in the caller (catches overlaps, inverted ranges, and
+    // off-by-one splits around cr2).
+    let vlo = cr2.saturating_sub(PAGE_SIZE);
+    let vhi = cr2.saturating_add(2 * PAGE_SIZE);
+    both!(
+        "[cowfail-dump] vmas window=[{:#x},{:#x}) count={} overflow={}",
+        vlo, vhi, vmas.len(), vma_overflow
+    );
+    for (i, v) in vmas.iter().enumerate() {
+        both!(
+            "[cowfail-dump] vma[{}] start={:#x} end={:#x} prot={:#x} flags={:#x} kind_disc={} kind_aux={:#x} inverted={}",
+            i, v.start, v.end, v.prot, v.flags, v.kind_disc, v.kind_aux, v.end <= v.start
+        );
+    }
+}
+
+pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // Serialize against fork's table copy / teardown / mprotect:
     // entry read + COW dec + PTE stores must be atomic w.r.t. them.
     let mm_arc = fault_mm_lock_arc();
@@ -530,18 +814,49 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     let is_file_cache = entry.flags().contains(PageTableFlags::FILE_CACHE);
 
     // VMA lookup under mm-read (held above) + Mm.vmas lock — no
-    // process.lock() on the fault path (Ferrite shape).
-    let is_writable_vma = match crate::tasks::fault_mm_arc() {
-        Some(mm) => match mm.vmas.lock().find(cr2) {
-            Some(vma) => (
-                (vma.prot & crate::memory::vma::PROT_WRITE) != 0,
-                (vma.flags & crate::memory::vma::MAP_SHARED) != 0,
-            ),
-            None => (true, false),
-        },
+    // process.lock() on the fault path (Ferrite shape). The SAME lock
+    // acquisition also snapshots every VMA overlapping
+    // `[cr2-4096, cr2+8192)` into a small stack array for the
+    // `[cowfail-dump]` evidence block below (collected unconditionally;
+    // the scan replaces `find()`'s early exit -- bounded by the VMA
+    // count, and only the dump formatting is rate-limited).
+    let fault_mm = crate::tasks::fault_mm_arc();
+    let mut cowfail_vmas: [CowfailVmaSnap; 16] = [CowfailVmaSnap::default(); 16];
+    let mut cowfail_vma_len: usize = 0;
+    let mut cowfail_vma_overflow: u64 = 0;
+    let (is_writable_vma, is_map_shared) = match fault_mm.as_ref() {
+        Some(mm) => {
+            let vg = mm.vmas.lock();
+            let mut writable = true;
+            let mut shared = false;
+            let vlo = cr2.saturating_sub(PAGE_SIZE);
+            let vhi = cr2.saturating_add(2 * PAGE_SIZE);
+            for v in &vg.vmas {
+                if v.contains(cr2) {
+                    writable = (v.prot & crate::memory::vma::PROT_WRITE) != 0;
+                    shared = (v.flags & crate::memory::vma::MAP_SHARED) != 0;
+                }
+                if v.start < vhi && v.end > vlo {
+                    if cowfail_vma_len < cowfail_vmas.len() {
+                        let (kind_disc, kind_aux) = cowfail_vma_kind(v);
+                        cowfail_vmas[cowfail_vma_len] = CowfailVmaSnap {
+                            start: v.start,
+                            end: v.end,
+                            prot: v.prot,
+                            flags: v.flags,
+                            kind_disc,
+                            kind_aux,
+                        };
+                        cowfail_vma_len += 1;
+                    } else {
+                        cowfail_vma_overflow += 1;
+                    }
+                }
+            }
+            (writable, shared)
+        }
         None => (true, false),
     };
-    let (is_writable_vma, is_map_shared) = is_writable_vma;
     // A write to a page whose covering VMA is not writable (e.g. after
     // `mprotect(PROT_READ)`) must SIGSEGV, not be COW-split into a writable
     // copy. Dropping this guard let a mprotect'd read-only page be flipped
@@ -549,6 +864,20 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64) -> CowOutcome {
     // (initrd/mprotect_fault_test.c).
     if !is_writable_vma {
         crate::dprintln!("[cowfail] vma-ro cr2={:#x} flags={:#x}", cr2, entry.flags().bits());
+        // Full evidence dump (rate-limited): mprotect history + nearby
+        // VMAs + guarded rip bytes. Ring key is the faulting Mm*, the
+        // same key `sys_mprotect` records under (see ring comment).
+        let mm_key = fault_mm
+            .as_ref()
+            .map_or(0, |mm| alloc::sync::Arc::as_ptr(mm) as u64);
+        dump_cowfail_vma_ro(
+            cr2,
+            entry.flags().bits(),
+            rip,
+            mm_key,
+            &cowfail_vmas[..cowfail_vma_len],
+            cowfail_vma_overflow,
+        );
         return CowOutcome::Failed;
     }
     if !has_cow {
@@ -925,7 +1254,7 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
         }
 
         if write && flags.contains(PageTableFlags::COW) {
-            match cow_write_fault(page, HHDM_BASE.0) {
+            match cow_write_fault(page, HHDM_BASE.0, 0) {
                 CowOutcome::Failed => return false,
                 CowOutcome::Handled => {}
             }
