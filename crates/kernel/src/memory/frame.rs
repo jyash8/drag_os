@@ -42,8 +42,8 @@ pub const MAX_ORDER: usize = 15;
 const NONE: u64 = u64::MAX;
 
 /// Per-page metadata (Ferrite `PageMeta` / Linux `struct page` shape):
-/// one small record per frame in a static array, indexed by pfn.
-/// `state`/`order` are buddy-internal (only touched under the
+/// one small record per frame in a dynamically placed array, indexed
+/// by pfn. `state`/`order` are buddy-internal (only touched under the
 /// FRAME_ALLOCATOR lock); `refcount` counts references (buddy owner +
 /// PTE mappings + DSO-cache residency — AGENTS §16.10). `in_pcp`
 /// marks PCP residency (state stays ALLOC with refcount 0 while
@@ -51,11 +51,19 @@ const NONE: u64 = u64::MAX;
 /// live allocation without scanning any PCP list; it is an atomic
 /// because PCP paths touch it under the PCP lock, not FRAME.
 ///
-/// BSS-zero-initialized: META_FREE=0 is the zero state, and `init`
-/// marks every covered page RESERVED before decomposition so stale
-/// FREE+order0 interiors can never alias a coalesce probe. Coverage
-/// is the first 8 GiB (1<<21 pages, same as the old bitmap); pages
-/// beyond are unguarded (documented limit).
+/// Placement is dynamic (Ferrite `mm/frame.rs` shape): `init`
+/// reserves `NPAGES * size_of::<PageMeta>()` bytes at the start of
+/// the largest usable sub-range (after the caller's exclusions are
+/// subtracted), zeroes it through the HHDM direct map, and publishes
+/// `META`/`NPAGES` before any decomposition. `NPAGES` is sized to
+/// actual RAM (the highest page frame over all regions); if one
+/// region cannot hold the full array, `NPAGES` is capped at what
+/// the largest region fits and frames at/above `NPAGES` are
+/// unguarded — the same beyond-coverage semantics the old static
+/// 8 GiB array had (`meta_of` returns `None`). `init` marks every
+/// covered page RESERVED before decomposition so stale
+/// FREE+order0 interiors can never alias a coalesce probe
+/// (META_FREE=0 is the zero state the memset installs).
 #[repr(C)]
 pub struct PageMeta {
     pub refcount: core::sync::atomic::AtomicU32,
@@ -73,35 +81,54 @@ pub struct PageMeta {
 pub const META_FREE: u8 = 0;
 pub const META_ALLOC: u8 = 1;
 pub const META_RESERVED: u8 = 2;
-const META_PAGES: usize = 1 << 21;
-const META_ZERO: PageMeta = PageMeta {
-    refcount: core::sync::atomic::AtomicU32::new(0),
-    order: 0,
-    state: core::sync::atomic::AtomicU8::new(META_FREE),
-    in_pcp: core::sync::atomic::AtomicU8::new(0),
-    _pad: 0,
-};
-static mut PAGE_META: [PageMeta; META_PAGES] = [const { META_ZERO }; META_PAGES];
+
+/// Dynamically placed PageMeta array (see the placement notes on
+/// `PageMeta`): HHDM virtual base of the array and its entry count.
+/// Published once by `BootInfoFrameAllocator::init` before the buddy
+/// decomposes any range; read lock-free afterwards (`meta_of`).
+/// `META` is null and `NPAGES` is 0 until that single publication,
+/// so every lookup before init returns `None`.
+static mut META: *mut PageMeta = core::ptr::null_mut();
+static mut NPAGES: usize = 0;
 
 fn meta_of(pfn: usize) -> Option<&'static PageMeta> {
-    if pfn >= META_PAGES {
+    // SAFETY: META/NPAGES are written exactly once, during init on
+    // the boot CPU before APs start or any concurrent lookup can
+    // run, and the array they describe is never moved or freed.
+    // The bounds check against the published NPAGES keeps the
+    // derived reference inside the zeroed allocation. addr_of!
+    // reads avoid creating a reference to the statics.
+    let (meta, npages) = unsafe {
+        (
+            core::ptr::addr_of!(META).read(),
+            core::ptr::addr_of!(NPAGES).read(),
+        )
+    };
+    if meta.is_null() || pfn >= npages {
         return None;
     }
-    // SAFETY: static array, never moves; pfn bounds-checked above.
-    // Shared ref used only for buddy-lock-serialized reads of
-    // order/state and atomic refcount access.
-    Some(unsafe { &*(core::ptr::addr_of!(PAGE_META) as *const PageMeta).add(pfn) })
+    // SAFETY: as above; pfn bounds-checked against NPAGES. Shared
+    // ref used only for buddy-lock-serialized reads of order/state
+    // and atomic refcount access.
+    Some(unsafe { &*meta.add(pfn) })
 }
 
 fn meta_of_mut(pfn: usize) -> Option<&'static mut PageMeta> {
-    if pfn >= META_PAGES {
+    // SAFETY: as meta_of (single init-time publication, bounds check
+    // against the published NPAGES). Callers hold FRAME_ALLOCATOR
+    // (all buddy ops serialized), so no concurrent &mut exists.
+    // PCP paths never use this: they touch only the atomic fields
+    // via meta_of's shared reference under the PCP lock.
+    let (meta, npages) = unsafe {
+        (
+            core::ptr::addr_of!(META).read(),
+            core::ptr::addr_of!(NPAGES).read(),
+        )
+    };
+    if meta.is_null() || pfn >= npages {
         return None;
     }
-    // SAFETY: as meta_of; callers hold FRAME_ALLOCATOR (all buddy ops
-    // serialized), so no concurrent &mut exists. PCP paths never use
-    // this: they touch only the atomic fields via meta_of's shared
-    // reference under the PCP lock.
-    Some(unsafe { &mut *(core::ptr::addr_of_mut!(PAGE_META) as *mut PageMeta).add(pfn) })
+    Some(unsafe { &mut *meta.add(pfn) })
 }
 
 /// Current refcount for a frame (0 beyond meta coverage: unguarded).
@@ -246,6 +273,12 @@ pub struct BootInfoFrameAllocator {
     deferred: [(u64, u64); 128],
     ndeferred: usize,
     deferred_pages: u64,
+    /// Placed PageMeta array range [start,end) in bytes: excluded
+    /// from every decomposition path (eager and deferred carve)
+    /// alongside the caller exclusions, retained for the
+    /// allocator's lifetime (the array is never relocated).
+    /// (0,0) until `init` places the array.
+    meta_range: (u64, u64),
 }
 
 /// Usable RAM decomposed eagerly at init up to this many pages
@@ -269,6 +302,7 @@ impl BootInfoFrameAllocator {
             deferred: [(0, 0); 128],
             ndeferred: 0,
             deferred_pages: 0,
+            meta_range: (0, 0),
         }
     }
 
@@ -285,15 +319,111 @@ impl BootInfoFrameAllocator {
         let (alo, ahi) = adopt.unwrap_or((0, 0));
         ADOPT_LO.store(alo, core::sync::atomic::Ordering::Relaxed);
         ADOPT_HI.store(ahi, core::sync::atomic::Ordering::Relaxed);
-        // Mark every covered page RESERVED before decomposition so
-        // free-block interiors never alias a FREE+order0 coalesce
-        // probe (BSS zero state is FREE=0/order=0).
+        // ---- Dynamic PageMeta placement (Ferrite mm/frame.rs shape) ----
+        // Must precede the RESERVED marking and every decomposition
+        // below: both go through meta_of/meta_of_mut, which are
+        // inert (None) until META/NPAGES are published here.
         let max_pfn = memory_map
             .iter()
             .map(|r| (r.start.as_u64() + r.length as u64) >> 12)
             .max()
             .unwrap_or(0) as usize;
-        for pfn in 0..max_pfn.min(META_PAGES) {
+        // Largest usable sub-range once the caller's exclusions
+        // (initrd, kernel image, BootInfo/memory-map, live CR3
+        // tables) are subtracted. Exclusion bounds are page-aligned
+        // by the caller (lib.rs push_excl); align defensively so a
+        // stray unaligned bound can never shrink the carve below a
+        // page. The cursor scan tolerates overlapping/unsorted
+        // exclusions without allocating (no heap exists yet).
+        let mut best: (u64, u64) = (0, 0);
+        for region in memory_map.iter() {
+            if region.kind != MemoryRegionKind::Usable {
+                continue;
+            }
+            let rstart = region.start.as_u64();
+            let seg_start = rstart.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            let seg_end = rstart.saturating_add(region.length as u64) & !(PAGE_SIZE - 1);
+            let mut cur = seg_start;
+            while cur < seg_end {
+                let mut next = seg_end;
+                let mut jump: u64 = 0;
+                for &(es, ee) in exclude {
+                    // Floor the start / ceil the end: the page-
+                    // covering form, so an unaligned bound can only
+                    // widen the exclusion. Empty ranges are skipped.
+                    let es = es & !(PAGE_SIZE - 1);
+                    let ee = ee.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+                    if ee <= es {
+                        continue;
+                    }
+                    if cur >= es && cur < ee {
+                        jump = jump.max(ee);
+                    } else if es > cur && es < next {
+                        next = es;
+                    }
+                }
+                if jump > 0 {
+                    cur = jump;
+                    continue;
+                }
+                if next - cur > best.1 - best.0 {
+                    best = (cur, next);
+                }
+                cur = next;
+            }
+        }
+        let meta_size = core::mem::size_of::<PageMeta>() as u64;
+        let largest = best.1 - best.0;
+        // Size to actual RAM; cap at what the largest region fits
+        // (frames >= NPAGES stay unguarded, exactly as frames
+        // beyond the old static 8 GiB array did).
+        let want_pfn = max_pfn as u64;
+        let npages = want_pfn.min(largest / meta_size);
+        if npages == 0 {
+            panic!(
+                "frame: no usable region fits the PageMeta array (needed {} bytes for {} pages, largest usable region {} bytes)",
+                want_pfn.saturating_mul(meta_size),
+                want_pfn,
+                largest
+            );
+        }
+        let meta_bytes = npages * meta_size;
+        let meta_span = meta_bytes.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let meta_start = best.0;
+        let meta_end = meta_start + meta_span;
+        // SAFETY: meta_start..meta_end lies inside a page-aligned
+        // Usable region (best has page-multiple length >= meta_span
+        // by the cap above) and overlaps no exclusion (best is a
+        // post-subtraction sub-range). The bootloader HHDM maps all
+        // RAM before entry (AGENTS §16.5), so the HHDM alias is
+        // writable now; init runs single-core before AP bring-up,
+        // so no other agent can observe the array until
+        // META/NPAGES publish below. Zero bytes install the
+        // META_FREE=0/refcount-0 zero state.
+        unsafe {
+            core::ptr::write_bytes(
+                (meta_start + shared::boot::boot_info::HHDM_BASE.0) as *mut u8,
+                0,
+                meta_bytes as usize,
+            );
+        }
+        self.meta_range = (meta_start, meta_end);
+        // SAFETY: single publication during single-core init (see
+        // above); META is written before NPAGES so a concurrent
+        // reader (none can exist yet) never sees a stale base with
+        // a fresh count. addr_of_mut! avoids creating a reference
+        // to the statics.
+        unsafe {
+            core::ptr::addr_of_mut!(META)
+                .write((meta_start + shared::boot::boot_info::HHDM_BASE.0) as *mut PageMeta);
+            core::ptr::addr_of_mut!(NPAGES).write(npages as usize);
+        }
+        // Mark every covered page RESERVED before decomposition so
+        // free-block interiors never alias a FREE+order0 coalesce
+        // probe (the memset above installed FREE=0/order=0). Pages
+        // at/above NPAGES (capped placement) have no entry and are
+        // skipped by meta_of_mut, as beyond the old 8 GiB array.
+        for pfn in 0..max_pfn.min(npages as usize) {
             if let Some(m) = meta_of_mut(pfn) {
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
             }
@@ -338,12 +468,26 @@ impl BootInfoFrameAllocator {
     }
 
     /// Decompose [start, end) into aligned buddy blocks honoring
-    /// exclusion ranges (jump over, cap at their start).
+    /// exclusion ranges (jump over, cap at their start) plus the
+    /// dynamically placed PageMeta array range (`meta_range`, set by
+    /// `init` before any decomposition; (0,0) = not placed yet).
+    /// All decomposition paths (eager init, carve_one_chunk,
+    /// carve_in_range) funnel through here, so the meta range can
+    /// never enter the freelists.
     fn decompose_range(&mut self, start: u64, end: u64, exclude: &[(u64, u64)]) {
         let mut addr = start;
         while addr < end {
             let mut limit = end;
             let mut jumped = false;
+            let (ms, me) = self.meta_range;
+            if me > ms {
+                if addr >= ms && addr < me {
+                    addr = me.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+                    jumped = true;
+                } else if ms > addr && ms < limit {
+                    limit = ms;
+                }
+            }
             for &(es, ee) in exclude {
                 if addr >= es && addr < ee {
                     addr = ee.div_ceil(PAGE_SIZE) * PAGE_SIZE;
