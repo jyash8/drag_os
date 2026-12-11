@@ -1,6 +1,10 @@
 /* firefox_headless: drop to uid 1000 and run Firefox headless
- * --dump-dom against https://example.com (proves XPCOM + NSS TLS +
- * network). Output to /dev/ttyS0 (harness reads COM1). */
+ * --screenshot against https://example.com (proves XPCOM + NSS TLS +
+ * network + a completed load/render: FF exits only after capturing).
+ * --dump-dom is NOT a current Firefox flag (removed upstream; the
+ * staged FF159 binary/libxul/omni.ja contain no such string — it is
+ * silently ignored, so FF never self-terminates). Output to
+ * /dev/ttyS0 (harness reads COM1). */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -243,7 +247,8 @@ int main(void) {
     }
     if (pid == 0) {
         execl("/usr/lib/firefox/firefox-bin", "firefox-bin",
-              "--headless", "--dump-dom", "https://example.com",
+              "--headless", "--screenshot=/tmp/ffshot.png",
+              "--window-size=1280,800", "https://example.com",
               (char *)NULL);
         _exit(127);
     }
@@ -313,6 +318,31 @@ int main(void) {
                 }
             }
             close(lf);
+        }
+        fflush(stdout);
+    }
+    /* Screenshot is the success oracle (replaces the removed
+     * --dump-dom): FF only exits after load+render+capture, so a
+     * valid PNG of nontrivial size proves the full path. */
+    {
+        int shot_ok = 0;
+        int sf = open("/tmp/ffshot.png", O_RDONLY);
+        if (sf >= 0) {
+            unsigned char magic[8] = {0};
+            ssize_t rn = read(sf, magic, 8);
+            struct stat sst;
+            int sz_ok = fstat(sf, &sst) == 0 && sst.st_size > 1000;
+            static const unsigned char PNG[8] =
+                {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+            shot_ok = rn == 8 && memcmp(magic, PNG, 8) == 0 && sz_ok;
+            if (shot_ok)
+                printf("FFH_SCREENSHOT_OK size=%lld\n", (long long)sst.st_size);
+            close(sf);
+        }
+        if (!shot_ok) {
+            printf("FFH_RC=125\n");
+            fflush(stdout);
+            return 1;
         }
         fflush(stdout);
     }

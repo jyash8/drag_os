@@ -883,13 +883,15 @@ TestCase {
             gl_only: false,
         },
         // Firefox headless page load: proves XPCOM + NSS TLS + network
-        // end-to-end without a compositor. Local page (about:blank with
-        // title via --dump-dom on data URL is not supported; use
-        // example.com over HTTPS to prove TLS).
+        // end-to-end without a compositor. Oracle is --screenshot
+        // (--dump-dom was removed upstream and is silently ignored by
+        // FF159: binary/libxul/omni.ja contain no such string, so FF
+        // never self-terminated and no DOM text ever appeared): the
+        // wrapper verifies a valid PNG and prints FFH_SCREENSHOT_OK.
         TestCase {
             name: "firefox_headless",
             command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
-            expected: &["Example Domain", "FFH_RC=0"],
+            expected: &["FFH_SCREENSHOT_OK", "FFH_RC=0"],
             timeout_secs: 1200,
             gl_only: true,
         },
