@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use crate::arch::sync::spinlock::SpinLock;
@@ -14,7 +14,7 @@ use super::{
     EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EADDRINUSE, ECONNREFUSED, EDESTADDRREQ, EINPROGRESS,
     EINVAL, ENOENT, ENOTSOCK, EOPNOTSUPP, EPROTONOSUPPORT,
 };
-use super::epoll::{EPOLLRDHUP, EPOLLHUP, EPOLLIN, EPOLLOUT};
+use super::epoll::{EPOLLRDHUP, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLERR};
 
 const MSG_NOSIGNAL: i32 = 0x4000;
 
@@ -93,6 +93,14 @@ impl UnixStream {
         self.opened[my_end ^ 1]
             .load(core::sync::atomic::Ordering::Acquire)
             > 0
+    }
+
+    /// Peer closed its write side (drop or SHUT_WR): our readers see EOF
+    /// after draining queued data. Writes toward the peer are governed
+    /// separately (EPIPE only on peer drop or peer SHUT_RD).
+    fn peer_write_closed(&self, my_end: usize) -> bool {
+        !self.peer_open(my_end)
+            || self.shutdown[my_end ^ 1].load(core::sync::atomic::Ordering::Acquire) & 2 != 0
     }
 }
 
@@ -252,6 +260,23 @@ pub struct InetInner {
     /// previous (possibly still-lingering) socket holds. Without this, a
     /// server restart (dropbear/SSH/web) can fail with EADDRINUSE.
     pub reuse_addr: bool,
+    /// Half-close state (Ferrite `St.shut_rd/shut_wr` shape): smoltcp 0.11
+    /// has no receive-half close API, so SHUT_RD EOF-after-drain is
+    /// enforced here — `rd_drain` snapshots the bytes buffered at
+    /// SHUT_RD time that readers may still consume; once spent, reads
+    /// return EOF and later arrivals stay undelivered in the smoltcp
+    /// buffer (its window then closes, stalling the peer sender).
+    pub shut_rd: bool,
+    pub shut_wr: bool,
+    pub rd_drain: u32,
+    /// EPOLLERR transition tracking: smoltcp 0.11 exposes no reset/error
+    /// flag (an RST and a completed graceful close both land in
+    /// State::Closed). `ever_active` records an observed Established /
+    /// SynReceived state, `saw_graceful_fin` an observed
+    /// CloseWait/LastAck/FinWait*/Closing/TimeWait; only Closed with the
+    /// former set and the latter clear counts as reset-like EPOLLERR.
+    pub ever_active: bool,
+    pub saw_graceful_fin: bool,
     pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
@@ -291,6 +316,9 @@ pub struct UdpInner {
     pub handle: SocketHandle,
     pub nonblock: bool,
     pub peer: SpinLock<Option<(Ipv4Address, u16)>>,
+    /// shutdown() half-close flags (see InetInner::shut_rd).
+    pub shut_rd: bool,
+    pub shut_wr: bool,
     pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
@@ -330,7 +358,10 @@ pub fn udp_fionread(udp: &Arc<SpinLock<UdpInner>>) -> i32 {
 }
 
 pub fn udp_readiness(udp: &Arc<SpinLock<UdpInner>>) -> (bool, bool) {
-    let handle = udp.lock().handle;
+    let (handle, shut_rd, shut_wr) = {
+        let u = udp.lock();
+        (u.handle, u.shut_rd, u.shut_wr)
+    };
     let readable = crate::net::SOCKETS
         .try_lock()
         .and_then(|mut guard| {
@@ -340,7 +371,8 @@ pub fn udp_readiness(udp: &Arc<SpinLock<UdpInner>>) -> (bool, bool) {
             })
         })
         .unwrap_or(false);
-    (readable, true)
+    // SHUT_RD: EOF-readable; queued datagrams still deliver first.
+    (readable || shut_rd, !shut_wr)
 }
 
 static NEXT_EPHEMERAL: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(49152);
@@ -381,6 +413,10 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
     let nonblock = inet.lock().nonblock || nonblock_flag;
     loop {
         crate::net::poll();
+        let (shut_rd, rd_drain) = {
+            let g = inet.lock();
+            (g.shut_rd, g.rd_drain)
+        };
         // Hold SOCKETS lock only briefly per iteration.
         let result = {
             let mut guard = crate::net::SOCKETS.lock();
@@ -390,18 +426,29 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
             };
             let sock = set.get_mut::<TcpSocket>(handle);
             if sock.can_recv() {
-                match sock.recv_slice(buf) {
-                    Ok(n) => Some(Ok(n)),
-                    Err(smoltcp::socket::tcp::RecvError::Finished) => Some(Ok(0)),
-                    Err(e) => {
-                        let state = sock.state();
-                        drop(guard);
-                        crate::dprintln!("[inet-read] RECV_ERR state={:?}", state);
-                        let _ = e;
-                        Some(Err(EINVAL))
+                if shut_rd && rd_drain == 0 {
+                    // SHUT_RD drain budget spent: EOF. Bytes arriving
+                    // after the shutdown stay in the smoltcp buffer.
+                    Some(Ok(0))
+                } else {
+                    let lim = if shut_rd {
+                        (rd_drain as usize).min(buf.len())
+                    } else {
+                        buf.len()
+                    };
+                    match sock.recv_slice(&mut buf[..lim]) {
+                        Ok(n) => Some(Ok(n)),
+                        Err(smoltcp::socket::tcp::RecvError::Finished) => Some(Ok(0)),
+                        Err(e) => {
+                            let state = sock.state();
+                            drop(guard);
+                            crate::dprintln!("[inet-read] RECV_ERR state={:?}", state);
+                            let _ = e;
+                            Some(Err(EINVAL))
+                        }
                     }
                 }
-            } else if !sock.is_open()
+            } else if shut_rd || !sock.is_open()
                 || matches!(
                     sock.state(),
                     smoltcp::socket::tcp::State::CloseWait
@@ -418,6 +465,14 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
             }
         };
         if let Some(r) = result {
+            if shut_rd {
+                if let Ok(n) = r {
+                    if n > 0 {
+                        let mut g = inet.lock();
+                        g.rd_drain = g.rd_drain.saturating_sub(n as u32);
+                    }
+                }
+            }
             return r;
         }
         if nonblock {
@@ -445,6 +500,9 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
     let handle = inet.lock().handle;
     let nonblock = inet.lock().nonblock || nonblock_flag;
     loop {
+        if inet.lock().shut_wr {
+            return Err(super::EPIPE);
+        }
         crate::net::poll();
         let result = {
             let mut guard = crate::net::SOCKETS.lock();
@@ -493,9 +551,9 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
 }
 
 pub fn udp_read(udp: &Arc<SpinLock<UdpInner>>, buf: &mut [u8], nonblock_flag: bool) -> Result<usize, u64> {
-    let (handle, nonblock) = {
+    let (handle, nonblock, shut_rd) = {
         let u = udp.lock();
-        (u.handle, u.nonblock || nonblock_flag)
+        (u.handle, u.nonblock || nonblock_flag, u.shut_rd)
     };
     loop {
         crate::net::poll();
@@ -515,6 +573,9 @@ pub fn udp_read(udp: &Arc<SpinLock<UdpInner>>, buf: &mut [u8], nonblock_flag: bo
                     }
                     Err(_) => None,
                 }
+            } else if shut_rd {
+                // No queued datagram and read side shut down: EOF.
+                Some(Ok(0))
             } else {
                 None
             }
@@ -532,6 +593,9 @@ pub fn udp_read(udp: &Arc<SpinLock<UdpInner>>, buf: &mut [u8], nonblock_flag: bo
 pub fn udp_write(udp: &Arc<SpinLock<UdpInner>>, buf: &[u8], nonblock_flag: bool) -> Result<usize, u64> {
     if buf.len() > 65535 {
         return Err(EINVAL);
+    }
+    if udp.lock().shut_wr {
+        return Err(super::EPIPE);
     }
     let (handle, nonblock, peer) = {
         let u = udp.lock();
@@ -577,8 +641,8 @@ pub fn udp_write(udp: &Arc<SpinLock<UdpInner>>, buf: &[u8], nonblock_flag: bool)
 /// Bytes available for `ioctl(FIONREAD)` on a TCP socket: the smoltcp
 /// receive-queue length. Listeners report 0 (no readable byte stream).
 pub fn inet_fionread(inet: &Arc<SpinLock<InetInner>>) -> i32 {
-    let (handle, is_listener) = match inet.try_lock() {
-        Some(g) => (g.handle, g.is_listener),
+    let (handle, is_listener, shut_rd, rd_drain) = match inet.try_lock() {
+        Some(g) => (g.handle, g.is_listener, g.shut_rd, g.rd_drain),
         None => return 0,
     };
     if is_listener {
@@ -586,7 +650,9 @@ pub fn inet_fionread(inet: &Arc<SpinLock<InetInner>>) -> i32 {
     }
     let Some(mut guard) = crate::net::SOCKETS.try_lock() else { return 0; };
     let Some(set) = guard.as_mut() else { return 0; };
-    set.get::<TcpSocket>(handle).recv_queue() as i32
+    let q = set.get::<TcpSocket>(handle).recv_queue() as u32;
+    // After SHUT_RD only the pre-shutdown drain budget is readable.
+    if shut_rd { rd_drain.min(q) as i32 } else { q as i32 }
 }
 
 pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
@@ -594,7 +660,7 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
     // lock then calls readiness). Lock order is SOCKETS -> InetInner, so the
     // listener pool is copied out first (fixed array, no allocation) and the
     // inner lock released before SOCKETS is taken.
-    let (mut pool, pool_len, is_listener) = {
+    let (mut pool, pool_len, is_listener, shut_rd, shut_wr, rd_drain) = {
         match inet.try_lock() {
             Some(g) => {
                 // 1 primary + up to 16 spares, matching sys_listen.
@@ -607,7 +673,7 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
                     pool[n] = h;
                     n += 1;
                 }
-                (pool, n, g.is_listener)
+                (pool, n, g.is_listener, g.shut_rd, g.shut_wr, g.rd_drain)
             }
             None => return 0,
         }
@@ -632,8 +698,37 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
     let handle = pool[0];
     let sock = set.get_mut::<TcpSocket>(handle);
     let state = sock.state();
+    // EPOLLERR transition tracking (see InetInner fields): smoltcp 0.11
+    // has no reset/error flag — RST and graceful close both end in
+    // Closed — so ERR is reported only for Closed reached with no
+    // observed graceful-FIN state after an observed Established.
+    // try_lock only: readiness runs under try_lock discipline.
+    let reset_like = if let Some(mut g) = inet.try_lock() {
+        if matches!(
+            state,
+            smoltcp::socket::tcp::State::Established
+                | smoltcp::socket::tcp::State::SynReceived
+        ) {
+            g.ever_active = true;
+        }
+        if matches!(
+            state,
+            smoltcp::socket::tcp::State::CloseWait
+                | smoltcp::socket::tcp::State::LastAck
+                | smoltcp::socket::tcp::State::FinWait1
+                | smoltcp::socket::tcp::State::FinWait2
+                | smoltcp::socket::tcp::State::Closing
+                | smoltcp::socket::tcp::State::TimeWait
+        ) {
+            g.saw_graceful_fin = true;
+        }
+        state == smoltcp::socket::tcp::State::Closed && g.ever_active && !g.saw_graceful_fin
+    } else {
+        false
+    };
     let mut rev = 0;
-    let readable = sock.can_recv() || !sock.is_open();
+    // SHUT_RD makes the socket EOF-readable (after buffered drain bytes).
+    let readable = sock.can_recv() || !sock.is_open() || shut_rd;
     if readable { rev |= EPOLLIN; }
     // Peer close (RDHUP/HUP): CloseWait/LastAck/Closing mean the remote FIN
     // arrived; !is_open means the socket is fully closed.
@@ -645,12 +740,17 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
     ) || !sock.is_open()
     {
         rev |= EPOLLHUP | EPOLLRDHUP;
+    } else if shut_rd && rd_drain == 0 {
+        rev |= EPOLLRDHUP;
+    }
+    if reset_like {
+        rev |= EPOLLERR;
     }
     let writable = sock.can_send()
         || state == smoltcp::socket::tcp::State::Established
         || state == smoltcp::socket::tcp::State::Closed
         || state == smoltcp::socket::tcp::State::TimeWait;
-    if writable { rev |= EPOLLOUT; }
+    if writable && !shut_wr { rev |= EPOLLOUT; }
     rev
 }
 
@@ -745,6 +845,8 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
                 handle,
                 nonblock: sock_type & SOCK_NONBLOCK != 0,
                 peer: SpinLock::new(None),
+                shut_rd: false,
+                shut_wr: false,
                 netns,
             };
             match super::epoll::alloc_fd_for_vnode(
@@ -785,6 +887,11 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             is_listener: false,
             backlog: 16,
             reuse_addr: false,
+            shut_rd: false,
+            shut_wr: false,
+            rd_drain: 0,
+            ever_active: false,
+            saw_graceful_fin: false,
             netns,
         };
         match super::epoll::alloc_fd_for_vnode(
@@ -1461,6 +1568,11 @@ fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     is_listener: false,
                     backlog: 0,
                     reuse_addr: false,
+                    shut_rd: false,
+                    shut_wr: false,
+                    rd_drain: 0,
+                    ever_active: false,
+                    saw_graceful_fin: false,
                     netns: match crate::tasks::current_thread() {
                         Some(t) => Arc::clone(&crate::tasks::thread_process(&t).lock().namespaces.netns),
                         None => return super::ESRCH,
@@ -2192,10 +2304,6 @@ fn sock_read_inner(
                 SockKind::Connected(st, e) => (st.clone(), *e),
                 _ => return Err(ENOTSOCK),
             };
-            // Read side shut down: return EOF immediately.
-            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0 {
-                return Ok(0);
-            }
             let mut q = stream.bufs[my_end].lock();
             if let Some(front) = q.msgs.front() {
                 if front.len > 0 {
@@ -2240,7 +2348,11 @@ fn sock_read_inner(
                     return Ok(n);
                 }
             }
-            if !stream.peer_open(my_end) {
+            // EOF once drained: peer gone or peer SHUT_WR, or our own
+            // SHUT_RD (queued data above stays readable first).
+            if stream.peer_write_closed(my_end)
+                || stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
+            {
                 return Ok(0);
             }
         }
@@ -2286,11 +2398,12 @@ fn sock_write_inner(
                 _ => return Err(ENOTSOCK),
             };
             let peer = my_end ^ 1;
-            // Write side shut down: SIGPIPE-equivalent -> EPIPE.
-            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0 {
-                return Err(super::EPIPE);
-            }
-            if !stream.peer_open(my_end) {
+            // EPIPE: own SHUT_WR, peer fully closed, or peer SHUT_RD
+            // (its readers are gone — Linux unix send gives EPIPE).
+            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0
+                || !stream.peer_open(my_end)
+                || stream.shutdown[peer].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
+            {
                 return Err(super::EPIPE);
             }
             let mut q = stream.bufs[peer].lock();
@@ -2356,7 +2469,8 @@ pub fn sock_queue_depths(sock: &Arc<SpinLock<SockInner>>) -> (usize, usize, usiz
 /// queued byte count in this end's receive ring (`bufs[my_end]`, the same
 /// queue `sock_read_inner` drains and `sock_readiness` reports); for a
 /// listener the pending-accept count; for netlink the size of the next
-/// queued message. Read-shut-down ends report 0.
+/// queued message. After SHUT_RD the queued count is still reported:
+/// data buffered before the shutdown remains drainable, then EOF.
 pub fn sock_fionread(sock: &Arc<SpinLock<SockInner>>) -> i32 {
     let s = sock.lock();
     if s.is_netlink {
@@ -2367,11 +2481,7 @@ pub fn sock_fionread(sock: &Arc<SpinLock<SockInner>>) -> i32 {
     }
     match &s.kind {
         SockKind::Connected(stream, my_end) => {
-            if stream.shutdown[*my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0 {
-                0
-            } else {
-                stream.bufs[*my_end].lock().count as i32
-            }
+            stream.bufs[*my_end].lock().count as i32
         }
         SockKind::Listening { pending, .. } => pending.len() as i32,
         _ => 0,
@@ -2384,14 +2494,24 @@ pub fn sock_fionread(sock: &Arc<SpinLock<SockInner>>) -> i32 {
 // Each polled socket owns a wait queue; net::poll activity wakes only
 // queues whose socket became ready (targeted, vs the legacy global
 // PIPE_WAIT_QUEUE broad wake). Entries are created lazily on first
-// park and kept for the guest lifetime (bounded by distinct sockets
-// ever polled; the entry Arc keeps the socket alive so its id stays
-// valid). v1 covers inet/udp; unix sockets keep the broad queue.
+// park and hold only a Weak ref to the socket: a strong Arc here
+// retained InetInner/SockInner past close(), suppressing their Drop
+// (no FIN, no unix EOF) for every ever-polled socket. The fd table
+// keeps the socket alive while it is open; dead entries are pruned
+// in wake_ready_sockets and replaced in socket_wq_for on id recycle.
 
 pub enum PollSockKind {
-    Inet(Arc<SpinLock<InetInner>>),
-    Udp(Arc<SpinLock<UdpInner>>),
-    Unix(Arc<SpinLock<SockInner>>),
+    Inet(Weak<SpinLock<InetInner>>),
+    Udp(Weak<SpinLock<UdpInner>>),
+    Unix(Weak<SpinLock<SockInner>>),
+}
+
+fn poll_sock_kind_alive(kind: &PollSockKind) -> bool {
+    match kind {
+        PollSockKind::Inet(w) => w.upgrade().is_some(),
+        PollSockKind::Udp(w) => w.upgrade().is_some(),
+        PollSockKind::Unix(w) => w.upgrade().is_some(),
+    }
 }
 
 /// Wake-key for a connected unix stream end the receiver parks on:
@@ -2411,9 +2531,36 @@ pub static SOCK_WQS: SpinLock<alloc::collections::BTreeMap<u64, Arc<SockWqEntry>
     SpinLock::named("SOCK_WQS", alloc::collections::BTreeMap::new());
 
 pub fn socket_wq_for(id: u64, kind: PollSockKind) -> Arc<SockWqEntry> {
+    let dead = {
+        let g = SOCK_WQS.lock();
+        match g.get(&id) {
+            Some(e) if poll_sock_kind_alive(&e.kind) => return e.clone(),
+            Some(e) => Some(e.clone()),
+            None => None,
+        }
+    };
+    if let Some(old) = dead {
+        // Id recycled from a dead socket: wake stranded waiters of
+        // the old entry (its own queue, not a map lookup), then drop
+        // it from the map iff still mapped, and insert a fresh entry.
+        {
+            let _sched_guard = crate::tasks::SCHEDULER.lock();
+            wake_sock_entry(&old);
+        }
+        let mut g = SOCK_WQS.lock();
+        match g.get(&id) {
+            Some(e) if poll_sock_kind_alive(&e.kind) => return e.clone(),
+            Some(e) if Arc::ptr_eq(e, &old) => {
+                g.remove(&id);
+            }
+            _ => {}
+        }
+    }
     let mut g = SOCK_WQS.lock();
     if let Some(e) = g.get(&id) {
-        return e.clone();
+        if poll_sock_kind_alive(&e.kind) {
+            return e.clone();
+        }
     }
     let e = Arc::new(SockWqEntry {
         kind,
@@ -2439,12 +2586,14 @@ pub fn socket_wq_snapshot() -> alloc::vec::Vec<(u64, Arc<SockWqEntry>)> {
 
 pub fn sock_entry_ready(e: &SockWqEntry) -> bool {
     match &e.kind {
-        PollSockKind::Inet(inet) => inet_readiness(inet) != 0,
-        PollSockKind::Udp(udp) => {
-            let (r, w) = udp_readiness(udp);
-            r || w
-        }
-        PollSockKind::Unix(sock) => sock_readiness(sock) != 0,
+        // Dead socket (Weak upgrade miss): never ready; the entry is
+        // pruned by wake_ready_sockets.
+        PollSockKind::Inet(w) => w.upgrade().map_or(false, |inet| inet_readiness(&inet) != 0),
+        PollSockKind::Udp(w) => w.upgrade().map_or(false, |udp| {
+            let (r, wr) = udp_readiness(&udp);
+            r || wr
+        }),
+        PollSockKind::Unix(w) => w.upgrade().map_or(false, |sock| sock_readiness(&sock) != 0),
     }
 }
 
@@ -2458,14 +2607,9 @@ pub fn socket_wq_remove(id: u64, cur: &crate::tasks::ThreadHandle) {
     }
 }
 
-pub fn wake_socket_id(id: u64) {
+/// Drain + claim-wake `entry` waiters. Caller must hold SCHEDULER.
+fn wake_sock_entry(entry: &SockWqEntry) {
     crate::tasks::FD_ACTIVITY_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // Serialize with the tick park arms under SCHEDULER (like
-    // wake_pipe_waiters): without it a targeted wake can drain the
-    // queue between a parking thread's push_back and its readiness
-    // recheck pop_back (unwrap panic + lost wakeup).
-    let _sched_guard = crate::tasks::SCHEDULER.lock();
-    let Some(entry) = socket_wq_lookup(id) else { return };
     entry.gen_ctr.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let waiters: alloc::vec::Vec<crate::tasks::ThreadHandle> = {
         let mut q = entry.q.lock();
@@ -2494,9 +2638,34 @@ pub fn wake_socket_id(id: u64) {
     }
 }
 
-/// After net activity: wake queues whose socket became ready.
+pub fn wake_socket_id(id: u64) {
+    // Serialize with the tick park arms under SCHEDULER (like
+    // wake_pipe_waiters): without it a targeted wake can drain the
+    // queue between a parking thread's push_back and its readiness
+    // recheck pop_back (unwrap panic + lost wakeup).
+    let _sched_guard = crate::tasks::SCHEDULER.lock();
+    let Some(entry) = socket_wq_lookup(id) else { return };
+    wake_sock_entry(&entry);
+}
+
+/// After net activity: wake queues whose socket became ready, and
+/// prune entries whose socket died (Weak no longer upgrades).
 pub fn wake_ready_sockets() {
     for (id, e) in socket_wq_snapshot() {
+        if !poll_sock_kind_alive(&e.kind) {
+            // Wake stranded parkers (fd closed under a parked poll;
+            // they rescan to POLLNVAL/EOF) and remove the entry iff
+            // still mapped to it (id-recycle guard). SCHEDULER is
+            // held across wake+remove (park-arm serialisation);
+            // SOCK_WQS is taken inside it (established order).
+            let _sched_guard = crate::tasks::SCHEDULER.lock();
+            wake_sock_entry(&e);
+            let mut g = SOCK_WQS.lock();
+            if g.get(&id).map_or(false, |cur| Arc::ptr_eq(cur, &e)) {
+                g.remove(&id);
+            }
+            continue;
+        }
         if sock_entry_ready(&e) {
             wake_socket_id(id);
         }
@@ -2527,11 +2696,18 @@ pub fn sock_readiness(sock: &Arc<SpinLock<SockInner>>) -> u32 {
             // A queued fd-only message (zero payload bytes) is also readable:
             // readiness keys on the message queue, not just the byte count.
             let has_fd_msg = q.msgs.front().map(|m| !m.fds.is_empty()).unwrap_or(false);
-            if (q.count > 0 || has_fd_msg) && my_shutdown & 1 == 0 {
+            // Drain semantics: data queued before SHUT_RD stays readable;
+            // with the queue empty, own SHUT_RD is itself EOF-readable.
+            if q.count > 0 || has_fd_msg {
                 rev |= EPOLLIN;
+            } else if my_shutdown & 1 != 0 {
+                rev |= EPOLLIN | EPOLLRDHUP;
             }
             if !peer_open {
                 rev |= EPOLLIN | EPOLLHUP | EPOLLRDHUP;
+            } else if stream.shutdown[*my_end ^ 1].load(core::sync::atomic::Ordering::Acquire) & 2 != 0 {
+                // Peer SHUT_WR: EOF + RDHUP (HUP is for full close).
+                rev |= EPOLLIN | EPOLLRDHUP;
             }
             // Writable if peer open, not write-shut down, and tx buffer has space.
             let peer = *my_end ^ 1;
@@ -2703,6 +2879,12 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                 _ => return super::EPIPE,
             };
             let peer = my_end ^ 1;
+            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0
+                || !stream.peer_open(my_end)
+                || stream.shutdown[peer].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
+            {
+                return super::EPIPE;
+            }
             let mut q = stream.bufs[peer].lock();
             if q.count + payload.len() > RING_BUF_SIZE {
                 let nonblock =
@@ -3026,7 +3208,11 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                     written = 0;
                     eof = false;
                 }
-            } else if !stream.peer_open(my_end) {
+            } else if stream.peer_write_closed(my_end)
+                || stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
+            {
+                // EOF once drained (queued data is handled above):
+                // peer gone / peer SHUT_WR / own SHUT_RD.
                 fds = Vec::new();
                 written = 0;
                 eof = true;
@@ -3385,44 +3571,94 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
     0
 }
 
-/// 48: `shutdown(fd, how)`
+/// 48: `shutdown(fd, how)` — how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR.
 pub fn sys_shutdown(fd: u64, how: u64) -> u64 {
     if let Some(inet) = get_inet(fd as i32) {
+        if how > 2 {
+            return super::EINVAL;
+        }
         let handle = inet.lock().handle;
+        // Half-close flags first (InetInner lock dropped before the
+        // SOCKETS lock is taken, matching inet_read/inet_write).
+        let mut first_rd = false;
+        {
+            let mut g = inet.lock();
+            if how != 1 {
+                first_rd = !g.shut_rd;
+                g.shut_rd = true;
+            }
+            if how != 0 {
+                g.shut_wr = true;
+            }
+        }
+        let mut rd_drain = 0u32;
         if let Some(mut guard) = crate::net::SOCKETS.try_lock() {
             if let Some(set) = guard.as_mut() {
                 let sock = set.get_mut::<TcpSocket>(handle);
-                // how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR
-                // smoltcp has no partial-shutdown API; SHUT_WR/SHUT_RDWR
-                // close the socket (send FIN). SHUT_RD is a no-op here.
-                if how == 1 || how == 2 {
+                // Snapshot of pre-shutdown buffered bytes readers may
+                // still drain before EOF (see InetInner::rd_drain).
+                rd_drain = sock.recv_queue() as u32;
+                if how != 0 {
+                    // SHUT_WR: smoltcp close() sends FIN once tx drains.
                     sock.close();
-                } else if how != 0 {
-                    return super::EINVAL;
                 }
             }
         }
+        if first_rd {
+            inet.lock().rd_drain = rd_drain;
+        }
         crate::net::poll();
+        // Targeted poll parkers + broad PipeWait readers (inet_read
+        // parks there) must observe EOF/EPIPE now, not next tick.
+        wake_socket_id(Arc::as_ptr(&inet) as u64);
+        crate::tasks::wake_pipe_waiters();
+        return 0;
+    }
+    if let Some(udp) = get_udp(fd as i32) {
+        if how > 2 {
+            return super::EINVAL;
+        }
+        {
+            let mut u = udp.lock();
+            if how != 1 {
+                u.shut_rd = true;
+            }
+            if how != 0 {
+                u.shut_wr = true;
+            }
+        }
+        wake_socket_id(Arc::as_ptr(&udp) as u64);
+        crate::tasks::wake_pipe_waiters();
         return 0;
     }
     if let Some((sock, _)) = get_sock_and_file(fd as i32) {
-        let mut s = sock.lock();
-        match &mut s.kind {
-            SockKind::Connected(stream, my_end) => {
-                match how {
-                    0 => { // SHUT_RD
-                        stream.shutdown[*my_end].fetch_or(1, core::sync::atomic::Ordering::Release);
+        let ends = {
+            let mut s = sock.lock();
+            match &mut s.kind {
+                SockKind::Connected(stream, my_end) => {
+                    match how {
+                        0 => {
+                            stream.shutdown[*my_end].fetch_or(1, core::sync::atomic::Ordering::Release);
+                        }
+                        1 => {
+                            stream.shutdown[*my_end].fetch_or(2, core::sync::atomic::Ordering::Release);
+                        }
+                        2 => {
+                            stream.shutdown[*my_end].fetch_or(3, core::sync::atomic::Ordering::Release);
+                        }
+                        _ => return super::EINVAL,
                     }
-                    1 => { // SHUT_WR
-                        stream.shutdown[*my_end].fetch_or(2, core::sync::atomic::Ordering::Release);
-                    }
-                    2 => { // SHUT_RDWR
-                        stream.shutdown[*my_end].fetch_or(3, core::sync::atomic::Ordering::Release);
-                    }
-                    _ => return super::EINVAL,
+                    Some((stream.clone(), *my_end))
                 }
+                _ => return super::ENOTCONN,
             }
-            _ => return super::ENOTCONN,
+        };
+        if let Some((stream, my_end)) = ends {
+            // Both ends: our pollers see EOF-ready (SHUT_RD) and the
+            // peer sees EOF (SHUT_WR); peer writers get EPIPE on
+            // their next write (peer-SHUT_RD check).
+            wake_socket_id(unix_wake_id(&stream, my_end));
+            wake_socket_id(unix_wake_id(&stream, my_end ^ 1));
         }
         crate::tasks::wake_pipe_waiters();
         return 0;
