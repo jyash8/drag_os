@@ -563,6 +563,30 @@ impl<T> RawSpinLock<T> {
                     // TEMP-DIAG: dump holder + currents so a stuck holder
                     // is identifiable (parked? running elsewhere? dead?)
                     // instead of guessing from holder_cpu alone.
+                    // TEMP-DIAG: static pending_block tag (no Debug/alloc).
+                    fn pb_tag(pb: Option<crate::tasks::PendingBlock>) -> &'static str {
+                        match pb {
+                            None => "None",
+                            Some(crate::tasks::PendingBlock::Keyboard) => "Keyboard",
+                            Some(crate::tasks::PendingBlock::ChildWait) => "ChildWait",
+                            Some(crate::tasks::PendingBlock::PipeWait) => "PipeWait",
+                            Some(crate::tasks::PendingBlock::Futex { .. }) => "Futex",
+                            Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait",
+                            Some(crate::tasks::PendingBlock::PipeWaitDeadline { .. }) => {
+                                "PipeWaitDeadline"
+                            }
+                            Some(crate::tasks::PendingBlock::SocketWait { .. }) => "SocketWait",
+                            Some(crate::tasks::PendingBlock::Input { .. }) => "Input",
+                            Some(crate::tasks::PendingBlock::JobControl) => "JobControl",
+                            Some(crate::tasks::PendingBlock::Sleep { .. }) => "Sleep",
+                            Some(crate::tasks::PendingBlock::Syncobj { .. }) => "Syncobj",
+                            Some(crate::tasks::PendingBlock::VirtgpuFence { .. }) => {
+                                "VirtgpuFence"
+                            }
+                            Some(crate::tasks::PendingBlock::IoWait { .. }) => "IoWait",
+                            Some(crate::tasks::PendingBlock::VforkWait) => "VforkWait",
+                        }
+                    }
                     crate::dprintln!(
                         "RAWSPIN-DIAG lock={:#x} waiter_cpu={} holder_cpu={} holder_rsp={:#x} holder_line={}",
                         self as *const _ as usize,
@@ -576,8 +600,10 @@ impl<T> RawSpinLock<T> {
                             match sg.as_ref().and_then(|c| c.current.as_ref()) {
                                 Some(h) => {
                                     if let Some(g) = h.try_lock() {
+                                        // TEMP-DIAG: static pending tag.
+                                        let pending_tag = pb_tag(g.pending_block);
                                         crate::dprintln!(
-                                            "  RAWSPIN-DIAG cpu{} tid={} pid={} sp={:#x} kstop={:#x} systop={:#x} sched_state={:#x} pending={:?}",
+                                            "  RAWSPIN-DIAG cpu{} tid={} pid={} sp={:#x} kstop={:#x} systop={:#x} sched_state={:#x} pending={}",
                                             k,
                                             g.id,
                                             g.process.try_lock().map(|p| p.pid).unwrap_or(9999),
@@ -585,7 +611,7 @@ impl<T> RawSpinLock<T> {
                                             g.kernel_stack_top,
                                             g.syscall_stack_top,
                                             g.sched_state.load(Ordering::Relaxed),
-                                            g.pending_block,
+                                            pending_tag,
                                         );
                                     } else {
                                         crate::dprintln!("  RAWSPIN-DIAG cpu{} <thread lock contended>", k);
@@ -593,7 +619,41 @@ impl<T> RawSpinLock<T> {
                                 }
                                 None => crate::dprintln!("  RAWSPIN-DIAG cpu{} idle", k),
                             }
+                        } else {
+                            // TEMP-DIAG: CPUS slot contended.
+                            crate::dprintln!("  RAWSPIN-DIAG cpu{} <CPUS contended>", k);
                         }
+                    }
+                    // TEMP-DIAG: IO_WAIT_QUEUE len + tids. Clone handles
+                    // under try_lock, drop queue guard (map consumes it),
+                    // then try_lock each thread one at a time.
+                    match crate::tasks::IO_WAIT_QUEUE.try_lock().map(|q| {
+                        q.iter()
+                            .cloned()
+                            .collect::<alloc::vec::Vec<crate::tasks::ThreadHandle>>()
+                    }) {
+                        Some(io_handles) => {
+                            // TEMP-DIAG: IO_WQ length.
+                            crate::dprintln!("  RAWSPIN-DIAG IO_WQ n={}", io_handles.len());
+                            for h in &io_handles {
+                                if let Some(g) = h.try_lock() {
+                                    // TEMP-DIAG: waiter tid/state/pending.
+                                    crate::dprintln!(
+                                        "  RAWSPIN-DIAG IO_WQ tid={} sched_state={:#x} pending={}",
+                                        g.id,
+                                        g.sched_state.load(Ordering::Relaxed),
+                                        pb_tag(g.pending_block),
+                                    );
+                                } else {
+                                    // TEMP-DIAG: waiter thread lock contended.
+                                    crate::dprintln!(
+                                        "  RAWSPIN-DIAG IO_WQ <thread lock contended>"
+                                    );
+                                }
+                            }
+                        }
+                        // TEMP-DIAG: IO_WAIT_QUEUE locked elsewhere.
+                        None => crate::dprintln!("  RAWSPIN-DIAG IO_WQ <locked>"),
                     }
                 }
                 if spins > 2_000_000_000 {
