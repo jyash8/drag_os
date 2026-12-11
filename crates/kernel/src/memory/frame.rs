@@ -69,6 +69,18 @@ const NONE: u64 = u64::MAX;
 /// covered page RESERVED before decomposition so stale
 /// FREE+order0 interiors can never alias a coalesce probe
 /// (META_FREE=0 is the zero state the memset installs).
+///
+/// Explicit coverage bound (Ferrite-style two-phase relocation
+/// rejected — analysis at `init`): coverage is exactly
+/// `min(max_pfn, largest_post_exclusion_subrange /
+/// size_of::<PageMeta>())`.
+/// Full coverage holds iff some post-exclusion sub-range can hold
+/// `max_pfn * size_of::<PageMeta>()` bytes (RAM/512 at 8 B/meta);
+/// the capped case is precisely "no such sub-range exists".
+/// Beyond-coverage frames are still decomposed and handed out,
+/// but refcount ops on them are no-ops (`page_refcount` reads 0,
+/// so e.g. the COW flip-in-place fast path in `cow_write_fault`
+/// never fires for them — safe degradation, never corruption).
 #[repr(C)]
 pub struct PageMeta {
     pub refcount: core::sync::atomic::AtomicU32,
@@ -86,6 +98,12 @@ pub struct PageMeta {
     pub in_pcp: core::sync::atomic::AtomicU8,
     pub _pad: u8,
 }
+
+/// Pins the placement arithmetic in the notes above and in `init`
+/// (`meta_bytes = npages * size_of::<PageMeta>()`, full-coverage
+/// bound = RAM/512): if a field is ever added to `PageMeta`, this
+/// fails at compile time instead of silently changing the bound.
+const _: () = assert!(core::mem::size_of::<PageMeta>() == 8);
 
 pub const META_FREE: u8 = 0;
 pub const META_ALLOC: u8 = 1;
@@ -523,6 +541,25 @@ impl BootInfoFrameAllocator {
         // Size to actual RAM; cap at what the largest region fits
         // (frames >= NPAGES stay unguarded, exactly as frames
         // beyond the old static 8 GiB array did).
+        //
+        // Why no Ferrite-style phase 2 (`init_high` relocation):
+        // Ferrite needs it because its boot page tables map only
+        // RAM < 4 GiB (`LOW_LIMIT_PFN` in its mm/frame.rs), so its
+        // phase-1 search space is low-only while a fitting high
+        // region exists but is not yet mapped. DragOS has no such
+        // mapping limit — the bootloader HHDM maps ALL RAM before
+        // entry (AGENTS section 16.5) — so this single-phase
+        // largest-sub-range search already finds any placement
+        // that exists at all. And in the capped case (above) a
+        // relocation destination provably cannot exist: capped
+        // means largest < want_pfn * meta_size = full meta bytes,
+        // while any destination (contiguous, post-exclusion, HHDM
+        // writable) would need a sub-range of at least full meta
+        // bytes — larger than the largest there is. The only
+        // escapes are segmented meta (rejected: `meta_of` would
+        // need a segment lookup on every refcount op) or shrinking
+        // `PageMeta` (the 8-byte pin above is the contract).
+        // Simplicity wins: the cap above IS the explicit bound.
         let want_pfn = max_pfn as u64;
         let npages = want_pfn.min(largest / meta_size);
         if npages == 0 {
