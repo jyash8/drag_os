@@ -5,34 +5,51 @@
 //! magazines over a global depot; depot free lists + fallback Heap
 //! carve chunks). One size class is modelled (ids are ints); the
 //! kernel repeats the same magazine/depot discipline per class.
-//! Batch refill/drain are modelled as iterated single moves
-//! (the kernel moves MAG_BATCH=16 blocks per batch under the
-//! magazine lock; the induction is over batch steps).
+//!
+//! State abstraction (whole-sheaf exchange): the ghost `mag`
+//! sequence is the UNION of the kernel's two per-class sheaves
+//! (`main` ++ `spare`); the ghost `depot` sequence is the union
+//! of the kernel's per-class barn sheaves and its overflow free
+//! list. Sheaf order inside a sequence is ghost-only (the proved
+//! invariants are order-insensitive). The `main <-> spare` swap
+//! is therefore the identity on the ghost state and needs no
+//! transition. Whole-sheaf exchanges are modelled as iterated
+//! single moves under the magazine+depot locks (the induction is
+//! over move steps): `take_sheaf` = refill_many with k up to
+//! MAG_CAP=32, `put_sheaf` = drain_many of the full `main` sheaf.
 //!
 //! Modelled kernel behaviour:
-//! - Alloc fast path: pop the local magazine; on miss, refill a
-//!   batch from the depot (`pop_block`/`carve_chunk`), then pop.
-//!   Carve slices a fresh chunk: first block returned, rest pushed
-//!   to the depot free list — modelled as fresh ids consed onto
-//!   the depot from the frontier.
+//! - Alloc fast path: pop `main`; if empty, swap in `spare` and
+//!   pop (identity here); if both empty, whole-sheaf exchange —
+//!   `take_sheaf` from the depot (barn sheaf, else overflow-list
+//!   sheaf, else a carve-seeded sheaf), then pop. Carve slices a
+//!   fresh chunk: first block returned, rest pushed to the depot
+//!   free list — modelled as fresh ids consed onto the depot from
+//!   the frontier.
 //! - Free: guarded by the FREE_MAGIC double-free check; guarded
 //!   dealloc requires the block live-allocated exactly once
 //!   (the `GlobalAlloc` contract). Modelled `dealloc_mag` rejects
 //!   (no-ops) any ptr not in `allocd` — the kernel panics instead,
 //!   which is stronger; the no-op model proves the state-side
 //!   consequence (no duplicate free entry ever appears).
-//! - Drain: a full magazine moves MAG_BATCH blocks back to the
-//!   depot on free.
+//! - Exchange on free: when BOTH sheaves are full, the FULL
+//!   `main` sheaf goes back to the depot (`put_sheaf`: barn, or
+//!   spilled onto the overflow list when the barn is full) and
+//!   an empty sheaf is taken back; the freed block then pushes
+//!   into the fresh `main` (`dealloc_mag` after `put_sheaf`).
 //!
 //! Proved: pairwise disjointness (mag/depot/allocd), nodup, and
 //! the frontier bound are preserved by every transition; block
-//! conservation holds across alloc/refill/dealloc/drain (carve
-//! is the only total-increasing step, by exactly the chunk);
-//! alloc freshness (handed-out block in no free set afterwards);
-//! double-free is a no-op in the model (kernel: panic).
+//! conservation holds across alloc/take_sheaf/put_sheaf/dealloc
+//! (carve is the only total-increasing step, by exactly the
+//! chunk); alloc freshness (handed-out block in no free set
+//! afterwards); double-free is a no-op in the model (kernel:
+//! panic).
 //! Not modelled: cross-class sharing, fallback Heap internals,
 //! lock discipline (per-CPU magazine locks + depot lock make each
-//! single move atomic), HEAP_USED accounting, try_alloc.
+//! single move atomic; magazine -> depot order is by kernel
+//! construction), HEAP_USED accounting, try_alloc (magazine pop
+//! only — a sub-case of the alloc fast path).
 
 use vstd::prelude::*;
 use vstd::seq::*;
@@ -137,7 +154,8 @@ pub open spec fn refill_one(s: Slab) -> Slab {
     }
 }
 
-/// Batch refill (kernel: up to MAG_BATCH single moves).
+/// Iterated refill (the single-move steps a whole-sheaf take is
+/// built from; kernel takes up to MAG_CAP=32 at once).
 pub open spec fn refill_many(s: Slab, k: int) -> Slab
     decreases k,
 {
@@ -177,7 +195,7 @@ pub open spec fn drain_one(s: Slab) -> Slab {
     }
 }
 
-/// Batch drain.
+/// Iterated drain (the single-move steps of a whole-sheaf put).
 pub open spec fn drain_many(s: Slab, k: int) -> Slab
     decreases k,
 {
@@ -899,6 +917,134 @@ pub proof fn drain_many_preserves(s: Slab, k: int)
         drain_one_preserves(s);
         drain_many_preserves(drain_one(s), k - 1);
     }
+}
+
+/// Whole-sheaf exchange, depot -> magazine (kernel:
+/// `Depot::take_sheaf`): move up to k blocks (k <= MAG_CAP=32 in
+/// the kernel) from the depot union into the magazine union, as
+/// one locked batch of single moves.
+pub open spec fn take_sheaf(s: Slab, k: int) -> Slab {
+    refill_many(s, k)
+}
+
+/// Whole-sheaf exchange, magazine -> depot (kernel: full `main`
+/// sheaf via `Depot::put_sheaf`): move k blocks (k = the full
+/// sheaf's length in the kernel) from the magazine union back
+/// onto the depot union, as one locked batch of single moves.
+pub open spec fn put_sheaf(s: Slab, k: int) -> Slab {
+    drain_many(s, k)
+}
+
+pub proof fn take_sheaf_preserves(s: Slab, k: int)
+    requires
+        inv(s),
+        k >= 0,
+    ensures
+        inv(take_sheaf(s, k)) && total(take_sheaf(s, k)) == total(s),
+{
+    refill_many_preserves(s, k);
+    assert(take_sheaf(s, k) == refill_many(s, k));
+}
+
+pub proof fn put_sheaf_preserves(s: Slab, k: int)
+    requires
+        inv(s),
+        k >= 0,
+    ensures
+        inv(put_sheaf(s, k)) && total(put_sheaf(s, k)) == total(s),
+{
+    drain_many_preserves(s, k);
+    assert(put_sheaf(s, k) == drain_many(s, k));
+}
+
+/// Drain steps touch neither `allocd` nor the frontier.
+pub proof fn drain_many_allocd_frontier(s: Slab, k: int)
+    ensures
+        drain_many(s, k).allocd == s.allocd && drain_many(s, k).frontier == s.frontier,
+    decreases k,
+{
+    if k <= 0 {
+        assert(drain_many(s, k) == s);
+    } else {
+        if s.mag.len() == 0 {
+            assert(drain_one(s) == s);
+        } else {
+            assert(drain_one(s).allocd == s.allocd);
+            assert(drain_one(s).frontier == s.frontier);
+        }
+        drain_many_allocd_frontier(drain_one(s), k - 1);
+        assert(drain_many(s, k) == drain_many(drain_one(s), k - 1));
+    }
+}
+
+/// A take of >= 1 block from a state holding a free block leaves
+/// the magazine non-empty (the kernel pops right after taking).
+pub proof fn refill_many_mag_nonempty(s: Slab, k: int)
+    requires
+        k >= 1,
+        s.mag.len() > 0 || s.depot.len() > 0,
+    ensures
+        refill_many(s, k).mag.len() > 0,
+    decreases k,
+{
+    if k == 1 {
+        assert(k - 1 <= 0);
+        assert(refill_many(s, k) == refill_many(refill_one(s), k - 1));
+        assert(refill_many(refill_one(s), k - 1) == refill_one(s));
+        if s.depot.len() == 0 {
+            assert(refill_one(s) == s);
+        } else {
+            assert(refill_one(s).mag == cons_i(s.depot[0], s.mag));
+            cons_facts_t(s.depot[0], s.mag);
+        }
+    } else {
+        if s.depot.len() == 0 {
+            assert(refill_one(s) == s);
+            refill_many_mag_nonempty(s, k - 1);
+            assert(refill_many(s, k) == refill_many(refill_one(s), k - 1));
+        } else {
+            assert(refill_one(s).mag == cons_i(s.depot[0], s.mag));
+            cons_facts_t(s.depot[0], s.mag);
+            refill_many_mag_nonempty(refill_one(s), k - 1);
+            assert(refill_many(s, k) == refill_many(refill_one(s), k - 1));
+        }
+    }
+}
+
+/// Exchange-on-alloc composition: whole-sheaf take, then pop the
+/// magazine into `allocd` — invariants and conservation hold.
+pub proof fn alloc_exchange_preserves(s: Slab, k: int)
+    requires
+        inv(s),
+        k >= 1,
+        s.mag.len() > 0 || s.depot.len() > 0,
+    ensures
+        inv(alloc_mag(take_sheaf(s, k))) && total(alloc_mag(take_sheaf(s, k))) == total(s),
+{
+    take_sheaf_preserves(s, k);
+    assert(take_sheaf(s, k) == refill_many(s, k));
+    refill_many_mag_nonempty(s, k);
+    assert(take_sheaf(s, k).mag.len() > 0);
+    alloc_mag_preserves(take_sheaf(s, k));
+}
+
+/// Exchange-on-free composition: whole-sheaf put of the full
+/// magazine, then the guarded free pushes the block into the
+/// fresh sheaf — invariants and conservation hold.
+pub proof fn free_exchange_preserves(s: Slab, k: int, ptr: int)
+    requires
+        inv(s),
+        mem_i(s.allocd, ptr),
+        k >= 0,
+    ensures
+        inv(dealloc_mag(put_sheaf(s, k), ptr))
+            && total(dealloc_mag(put_sheaf(s, k), ptr)) == total(s),
+{
+    put_sheaf_preserves(s, k);
+    assert(put_sheaf(s, k) == drain_many(s, k));
+    drain_many_allocd_frontier(s, k);
+    assert(mem_i(put_sheaf(s, k).allocd, ptr));
+    dealloc_mag_preserves(put_sheaf(s, k), ptr);
 }
 
 pub proof fn mem_push_range(base: Seq<int>, lo: int, hi: int, x: int)
