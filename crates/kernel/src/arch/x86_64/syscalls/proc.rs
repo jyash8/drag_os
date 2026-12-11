@@ -1696,6 +1696,16 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // its PCID (flushing load; slot refreshes to the new generation).
     crate::smp::flush_tlb_all_mm(&exec_proc);
     crate::smp::switch_to_process(&exec_proc);
+    // Linux starts the new image with FS/GS base 0 (start_thread). The
+    // Thread fields were reset above (fs_base/gs_base = 0), but the MSRs
+    // still hold the PRE-exec thread's bases -- switch_to_stack_and_iretq
+    // does not wrmsr FS and only swapgs's GS -- so without this the new
+    // image's first %fs/%gs access (e.g. ld.so's canary/TLS setup before
+    // its arch_prctl) would use a dangling TP into the destroyed old AS.
+    unsafe {
+        wrmsr(IA32_FS_BASE, 0);
+        wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE, 0);
+    }
     with_cpu_tss(|tss| set_rsp0(tss, new_kernel_stack_top));
     crate::smp::with_cpu_state(|state| state.kernel_stack = new_kernel_stack_top);
     unsafe { switch_to_stack_and_iretq(frame) }
@@ -2164,19 +2174,24 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
             } else {
                 crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE
             };
-            unsafe {
-                wrmsr(msr, addr);
-            }
+            // Store into the Thread FIRST, wrmsr second. Syscall bodies run
+            // with IF=1, so a timer preemption between wrmsr and the store
+            // would let the dispatch path (smp.rs wrmsr from Thread.fs_base)
+            // clobber the MSR with the stale value on resume, and the store
+            // would then land with no MSR write behind it -- the new image
+            // runs with the old FS base. Store-first is self-healing: a
+            // preemption in either window is repaired by the dispatch wrmsr
+            // from the stored value.
             if let Some(mut t) = crate::tasks::current_thread() {
-                let base = if code == ARCH_SET_FS {
+                if code == ARCH_SET_FS {
                     t.lock().fs_base = addr;
-                    addr
                 } else {
                     t.lock().gs_base = addr;
-                    addr
-                };
-                let _ = base;
+                }
                 crate::tasks::set_current_thread(Some(t));
+            }
+            unsafe {
+                wrmsr(msr, addr);
             }
             0
         }
