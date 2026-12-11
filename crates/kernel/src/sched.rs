@@ -93,18 +93,32 @@ fn decayed_cpu_load(cpu: usize, now_tsc: u64) -> u64 {
     decay_load(stored, now_tsc.wrapping_sub(last), half_life_tsc)
 }
 
-/// Instantaneous load probe for wake placement: decayed EWMA plus
-/// the RQ length sampled under `try_lock` (never a blocking peer
-/// lock — placement must stay deadlock-free against the tick path).
+/// Effective load for placement comparison: the decayed EWMA
+/// floored by the instantaneous runnable count — never a sum, so
+/// queued work is not double-counted (the EWMA already samples
+/// 1+queued). The floor is what makes a fresh runner count before
+/// its first `sched_account` EWMA sample lands (the MIN_RUN-window
+/// wakeup: EWMA ~0, queued 0, but a runner is present). Pure.
+fn effective_load(decayed_ewma: u64, queued: u64, runner: bool) -> u64 {
+    let instantaneous = (queued + u64::from(runner)) * LOAD_SCALE;
+    decayed_ewma.max(instantaneous)
+}
+
+/// Load probe for wake placement: `effective_load` over the decayed
+/// EWMA and the RQ length sampled under `try_lock` (never a
+/// blocking peer lock — placement must stay deadlock-free against
+/// the tick path). `runner` marks a thread currently running on
+/// `cpu` (true for the waker CPU, whose caller is executing the
+/// wakeup; false for idle-bit candidates, parked by construction).
 /// Returns `(queued_len, load)`; `None` means the RQ lock was
 /// contended (holder mid-operation), so callers treat the CPU as
 /// busy/ineligible rather than guessing a length.
-fn probe_cpu_load(cpu: usize, now_tsc: u64) -> Option<(u64, u64)> {
+fn probe_cpu_load(cpu: usize, now_tsc: u64, runner: bool) -> Option<(u64, u64)> {
     let queued = {
         let rq = RQS[cpu].try_lock()?;
         rq.len() as u64
     };
-    Some((queued, decayed_cpu_load(cpu, now_tsc) + queued * LOAD_SCALE))
+    Some((queued, effective_load(decayed_cpu_load(cpu, now_tsc), queued, runner)))
 }
 
 pub static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
@@ -186,8 +200,10 @@ fn waker_cpu_busy(waker: usize, t: &crate::tasks::ThreadHandle) -> bool {
 /// RQ under probe — eligibility unchanged): lowest decayed-EWMA
 /// load wins, ties keep rotation-after-waker order (the
 /// `try_steal` precedent) so equal-load wakers still spread. If
-/// the best candidate's load is >= the waker CPU's own probed load
-/// (EWMA + queued), stay local: migrating to an equally loaded CPU
+/// the best candidate's load is >= the waker CPU's own effective
+/// load (decayed EWMA floored by instantaneous 1+queued — the
+/// runner counts even inside its first MIN_RUN window, before any
+/// EWMA sample), stay local: migrating to an equally loaded CPU
 /// only buys ping-pong. The claim-bit race is handled as before —
 /// a lost claim drops that candidate and retries the next-best.
 fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
@@ -202,11 +218,14 @@ fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
     }
     // SAFETY: _rdtsc is a bare register read.
     let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let waker_load = match probe_cpu_load(waker, now_tsc) {
+    // Waker side counts its runner (the caller executing this
+    // wakeup) via the instantaneous floor in `effective_load`.
+    let waker_load = match probe_cpu_load(waker, now_tsc, true) {
         Some((_, load)) => load,
-        // Contended waker RQ: the holder is active — count it as
-        // one queued runner so a plainly idle candidate still wins.
-        None => decayed_cpu_load(waker, now_tsc) + LOAD_SCALE,
+        // Contended waker RQ: runner + active lock holder are both
+        // runnable-equivalent — floor at 2 so a plainly idle
+        // candidate still wins, without guessing a queued length.
+        None => effective_load(decayed_cpu_load(waker, now_tsc), 1, true),
     };
     // Probe every idle-bit candidate once (`try_lock` only), in
     // rotation order, so load ties resolve deterministically.
@@ -217,7 +236,7 @@ fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
         if idle_mask & (1u64 << cand) == 0 {
             continue;
         }
-        match probe_cpu_load(cand, now_tsc) {
+        match probe_cpu_load(cand, now_tsc, false) {
             Some((0, load)) => {
                 cands[ncands] = (cand, load);
                 ncands += 1;
@@ -733,6 +752,22 @@ mod tests {
         assert_eq!(ewma_step(2 * LOAD_SCALE, 2), 2 * LOAD_SCALE);
         // An idle sample decays geometrically toward 0.
         assert_eq!(ewma_step(LOAD_SCALE, 0), LOAD_SCALE * 7 / 8);
+    }
+
+    #[test_case]
+    fn test_effective_load_floors_at_instantaneous() {
+        // Fresh runner in its MIN_RUN window: no EWMA sample yet,
+        // but the runner must count — otherwise any candidate with
+        // load 0 would tie-win and the spill path would be dead.
+        assert_eq!(effective_load(0, 0, true), LOAD_SCALE);
+        // Steady state: EWMA already reflects 1+queued — floor, not
+        // sum (no double-counting).
+        assert_eq!(effective_load(3 * LOAD_SCALE, 2, true), 3 * LOAD_SCALE);
+        // Backlog spike above the EWMA: instantaneous wins.
+        assert_eq!(effective_load(LOAD_SCALE, 4, true), 5 * LOAD_SCALE);
+        // Idle candidate: history (decayed EWMA) only, no runner.
+        assert_eq!(effective_load(2 * LOAD_SCALE, 0, false), 2 * LOAD_SCALE);
+        assert_eq!(effective_load(0, 0, false), 0);
     }
 
     #[test_case]
