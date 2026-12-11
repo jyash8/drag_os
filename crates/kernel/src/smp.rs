@@ -1631,10 +1631,12 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // Enable interrupts so that hlt can retire, then park.
         // The LAPIC timer fires every ~1 ms, guaranteeing we re-check the
         // queue even if no other wakeup IPI is delivered.
+        crate::sched::IDLE_CPUS.fetch_or(1u64 << my_id, Ordering::SeqCst);
         crate::arch::x86_64::cpu::sti();
         while RUNNABLE_COUNT.load(Ordering::Acquire) == baseline {
             unsafe { core::arch::asm!("hlt"); }
         }
+        crate::sched::IDLE_CPUS.fetch_and(!(1u64 << my_id), Ordering::AcqRel);
         // An interrupt changed RUNNABLE_COUNT; loop to re-check the queue.
     }
 }
