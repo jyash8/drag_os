@@ -1427,6 +1427,22 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     }
 
 
+    // Capture the pre-exec Mm Arc for the failure path (below): the swap
+    // to a fresh table happens BEFORE `load_image`, so a failed load must
+    // restore it alongside the CR3 restore — otherwise the process returns
+    // to the old image with the old tables but an EMPTY VMA list, and
+    // syscall mm readers (`mmap`/`munmap`/`mprotect` via `Process.mm`)
+    // disagree with fault-path readers (the thread mirror still names the
+    // old Mm until the success tail refreshes it). Matters for the vfork
+    // retry shape: a posix_spawn child whose first execve fails and which
+    // retries (or faults) in the old image must see one consistent mm.
+    // The old Arc stays pristine across the window: siblings are already
+    // purged above, the parent's threads use the parent's own Mm (fork_from
+    // cloned the table value, `tasks.rs` `Mm::from_table`), and load_image
+    // records into the fresh table only.
+    let pre_exec_mm = crate::tasks::current_thread()
+        .map(|t| crate::tasks::thread_process(&t).lock().mm.clone());
+
     // Reset the VMA list BEFORE mapping, so the new image's mappings (including
     // the interpreter's and the user stack's) are recorded into a clean list
     // rather than appended to the previous image's.
@@ -1472,9 +1488,22 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     ) {
         Ok(v) => v,
         Err((err, _)) => {
-            // `load_image` restored the old CR3 itself.
+            // `load_image` restored the old CR3 itself. Restore the
+            // pre-exec Mm Arc too (swapped to a fresh empty table before
+            // the load, above): the process returns to the OLD image, so
+            // `Process.mm` must name the old table again — the thread
+            // mirror was never swapped on this path, so this re-aligns
+            // syscall mm readers with fault-path readers. `vfork_done`
+            // is deliberately NOT touched: exec failure must leave a
+            // vfork parent parked (release is take-once on the success
+            // tail / last-thread exit only).
             if let Some(t) = crate::tasks::current_thread() {
-                crate::tasks::thread_process(&t).lock().cr3 = pre_exec_cr3;
+                let proc_tmp = t.lock().process.clone();
+                let mut p = proc_tmp.lock();
+                p.cr3 = pre_exec_cr3;
+                if let Some(mm) = &pre_exec_mm {
+                    p.mm = mm.clone();
+                }
             }
             crate::print!("[execve] load_image failed: {}\n", err.describe());
             return err.errno();
