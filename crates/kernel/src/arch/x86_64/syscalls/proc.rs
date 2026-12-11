@@ -1443,6 +1443,21 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     let pre_exec_mm = crate::tasks::current_thread()
         .map(|t| crate::tasks::thread_process(&t).lock().mm.clone());
 
+    // Pre-exec VMA snapshot for the success-path destroy (below):
+    // cloned BEFORE the fresh-table swap so the old table VMAs
+    // survive even though Process.mm (and, at the tail, the thread
+    // mirror) move to the new image. destroy_address_space_with_vmas
+    // consults it via is_device_vaddr to skip device-owned leaves
+    // (mmap_device frames carry no PTE ref; putting them frees live
+    // device memory). The exit path snapshots the same way
+    // (Process::drop, tasks.rs); without it a direct
+    // mmap_device -> execve (no fork in between) handed destroy
+    // None and put device frames. Reuses pre_exec_mm pristine
+    // old table (siblings purged above); the clone makes the
+    // snapshot immune to mutation through the still-old thread
+    // mirror during load_image.
+    let pre_exec_vmas = pre_exec_mm.as_ref().map(|mm| mm.vmas.lock().clone());
+
     // Reset the VMA list BEFORE mapping, so the new image's mappings (including
     // the interpreter's and the user stack's) are recorded into a clean list
     // rather than appended to the previous image's.
@@ -1644,7 +1659,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         // flush_tlb_all_cores is unconditional (legacy pml4==0 path
         // in the shootdown handler flushes regardless of CR3 match).
         crate::smp::flush_tlb_all_cores();
-        crate::memory::space::destroy_address_space(old_cr3_to_destroy);
+        crate::memory::space::destroy_address_space_with_vmas(old_cr3_to_destroy, pre_exec_vmas.as_ref());
     }
     crate::print!("[execve] destroyed old cr3, jumping to user\n");
 

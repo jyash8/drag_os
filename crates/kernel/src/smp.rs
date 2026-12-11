@@ -674,7 +674,7 @@ pub(crate) fn switch_to_kernel_cr3() {
 /// `kernel_stack_top` already names the new stack, so an own-stack
 /// range check would strand a traced exec; BADRIP2 in
 /// `resume_with_signals` remains the kernel-RIP-range backstop.
-fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
+pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
     let (usable, tid, sp, kstop) = {
         let g = t.lock();
         let sp = g.stack_ptr;
