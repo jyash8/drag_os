@@ -1085,54 +1085,59 @@ extern "x86-interrupt" fn xhci_interrupt_handler(stack_frame: InterruptStackFram
     }
 }
 
+/// Deferred COM1 wake/dispatch (keyboard idle-service pattern):
+/// the IRQ handler only drains the UART FIFO into the line
+/// discipline and flags this; `service_com1_wakeups` (idle loop,
+/// process context, no locks held) runs the SCHEDULER-acquiring
+/// wakes and signal dispatches. Holding SCHEDULER in the handler
+/// across prints/drain loops caused the SPIN DEADLOCK class
+/// (handler holder vs idle-loop/wake-path SCHEDULER waiters).
+pub static COM1_WAKE_DIRTY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static COM1_ACTIONS: SpinLock<VecDeque<crate::tty::Action>> =
+    SpinLock::new(VecDeque::new());
+
+/// Idle-service half of the COM1 IRQ (see COM1_WAKE_DIRTY).
+pub fn service_com1_wakeups() {
+    if !COM1_WAKE_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    crate::tasks::wake_keyboard_waiters();
+    crate::tasks::wake_pipe_waiters();
+    let actions: VecDeque<crate::tty::Action> =
+        core::mem::take(&mut *COM1_ACTIONS.lock());
+    for a in actions {
+        crate::tty::dispatch(a, 1);
+    }
+}
+
 extern "x86-interrupt" fn com1_interrupt_handler(stack_frame: InterruptStackFrame) {
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
 
-    // Signals the discipline asked for, dispatched after every lock is dropped.
-    let mut com1_actions: alloc::vec::Vec<crate::tty::Action> = alloc::vec::Vec::new();
-
-    // Drain the UART FIFO
+    // Drain the UART FIFO into the line discipline only. No
+    // SCHEDULER, no wake drains, no signal dispatch in IRQ context
+    // (see COM1_WAKE_DIRTY): input_byte returns the requested
+    // Action instead of performing it precisely so the signalling
+    // (PROCESS_TABLE+SCHEDULER via sys_kill_pgrp) can defer to the
+    // idle service above.
     while (unsafe { inb(0x3F8 + 5) } & 1) != 0 {
         let mut byte: u8 = unsafe { inb(0x3F8) };
         if byte == b'\r' {
             byte = b'\n';
         }
-        crate::dprint!("[com1] byte={:x}\n", byte);
 
         // Through the line discipline like the keyboard, so serial input
         // behaves identically (echo, canonical editing, ^C). COM1 is VT 1 on
         // this configuration -- the serial console is the first virtual
         // terminal, matching the kernel console's own numbering.
-        com1_actions.push(crate::tty::input_byte(1, byte));
-    }
-
-    let mut sched = crate::tasks::SCHEDULER.lock();
-    let mut wait_queue = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
-    crate::dprint!("[com1] wq={}\n", wait_queue.len());
-    while let Some(t) = wait_queue.pop_front() {
-        // Claim-gated wake (see above): skip threads already claimed
-        // by another path and lingering here until self-removal.
-        let claimed = {
-            let mut g = t.lock();
-            let c = g.pending_block.is_some();
-            if c {
-                g.pending_block = None;
-            }
-            c
-        };
-        if claimed {
-            crate::dprint!("[com1] waking {}\n", t.lock().id);
-            sched.enqueue_with_boost(t, 4);
+        let action = crate::tty::input_byte(1, byte);
+        if action != crate::tty::Action::None {
+            COM1_ACTIONS.lock().push_back(action);
         }
-    }
-    drop(wait_queue);
-    drop(sched);
-    crate::tasks::wake_pipe_waiters();
-    for a in com1_actions {
-        crate::tty::dispatch(a, 1);
+        COM1_WAKE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
     }
 
     unsafe {

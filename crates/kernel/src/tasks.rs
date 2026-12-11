@@ -1790,6 +1790,15 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     let old_proc = old_thread.lock().process.clone();
     let old_tid = old_thread.lock().id;
     let old_ctid = old_thread.lock().clear_child_tid;
+    // Exec-purged sibling: the exec'ing thread owns ALL process/mm
+    // teardown for the old image (and morphs this same Process into
+    // the new one). This thread must exit as a plain non-last thread
+    // even though purge already removed it from the thread list and
+    // the morph may have reset threads_count — otherwise it takes
+    // the last-thread branch, marks the NEW image Zombie, steals
+    // its fd table, and destroys its AS under the execer
+    // (BUDDY DOUBLE ALLOC cascade, vmstress EXECBURST).
+    let was_purged = old_thread.lock().purge_killed;
 
     // PTRACE_O_TRACEEXIT: stop before any teardown so the tracer can
     // inspect the dying process (eventmsg = exit status). Only when the
@@ -1872,8 +1881,10 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             is_last_thread = true;
             ppid = p.ppid;
             old_fds = core::mem::take(&mut p.fd_table);
-        } else if p.threads_count > 1 {
-            p.threads_count -= 1;
+        } else if p.threads_count > 1 || was_purged {
+            // Purge-killed sibling: never last-thread teardown (see
+            // was_purged above), even if the morph reset the count.
+            p.threads_count = p.threads_count.saturating_sub(1);
             is_last_thread = false;
             ppid = 0;
         } else {

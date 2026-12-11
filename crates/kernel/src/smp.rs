@@ -1563,6 +1563,10 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // run here, outside XHCI, so AGENTS.md §1 lock order is preserved and
         // USB/PS2 input cannot deadlock the kernel cross-core.
         crate::drivers::keyboard::service_keyboard_wakeups();
+        // COM1 wakes deferred the same way: the IRQ handler only
+        // drains the FIFO and flags COM1_WAKE_DIRTY; the
+        // SCHEDULER-acquiring drains + signal dispatch run here.
+        crate::interrupts::service_com1_wakeups();
         #[cfg(feature = "prof")]
         {
             static LAST_PROF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

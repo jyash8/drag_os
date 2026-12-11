@@ -81,6 +81,23 @@ fn panic(info: &PanicInfo) -> ! {
     crate::tprintln!("==================================================");
     crate::tprintln!("System halted.");
 
+    // Test boots power off instead of halting: a halted guest burns
+    // the harness's full timeout (300-1200s) after the panic output
+    // is already captured above. BOOT_TEST_MODE is set by the
+    // bootloader only when the harness booted us (boot_info.reserved
+    // bit 0); interactive boots keep halt-and-inspect behavior.
+    // poweroff() diverges (ACPI _S5 + port fallbacks + halt loop).
+    if crate::BOOT_TEST_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+        // Mirror to debugcon as well (uefi_debug.log survives the
+        // poweroff even if the serial FIFO drops tail bytes).
+        crate::dprintln!("KERNEL PANIC (test mode): powering off");
+        if let Some(location) = info.location() {
+            crate::dprintln!("PANIC@ {}:{}", location.file(), location.line());
+        }
+        crate::println!("KERNEL PANIC (test mode): powering off");
+        crate::arch::x86_64::acpi::poweroff();
+    }
+
     #[cfg(test)]
     crate::test_runner::exit_qemu(crate::test_runner::QemuExitCode::Failed);
 
