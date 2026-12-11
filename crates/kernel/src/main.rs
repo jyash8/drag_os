@@ -186,6 +186,7 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let ioapic_ok = kernel::arch::x86_64::ioapic::init_and_route_legacy();
     if ioapic_ok {
         kernel::net::route_rx_interrupt();
+        kernel::drivers::virtio::blk::route_blk_interrupt();
     }
     kernel::arch::x86_64::apic::lapic_timer_start(
         kernel::interrupts::TIMER_INTERRUPT_ID,
