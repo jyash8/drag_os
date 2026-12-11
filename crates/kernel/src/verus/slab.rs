@@ -15,8 +15,9 @@
 //!   `layout.size().max(layout.align())` — not the size alone — and the
 //!   chosen class is the *first* (smallest) class whose capacity is
 //!   `>=` that requirement. If no class fits (requirement > 2048),
-//!   `list_index` returns `None` and allocation routes to the fallback
-//!   (`:110`).
+//!   `list_index` returns `None` and allocation takes the
+//!   large-layout path (`large_route` below: buddy, or the
+//!   fallback Heap when align > PAGE_SIZE).
 //! - Slab alloc, free-list hit (:68-73): pop the head `ListNode` of the
 //!   class free list and return its block. Modelled as
 //!   `slab_alloc_pop` (head at index 0 of the ghost sequence; kernel
@@ -32,15 +33,30 @@
 //!   `[slab_next, slab_next + num_blocks)`, returned block first.
 //!   A failed chunk allocation returns null with the free list untouched
 //!   (`:82-84`); model parameter `chunk_ok` selects that arm.
-//! - Fallback alloc/free (:110, :135, :32-44): requests with no fitting
-//!   class go to `Heap::allocate_first_fit` / `deallocate`. Modelled as a
-//!   bump frontier (`bump` .. `fb_limit()`): allocation issues the fresh
-//!   id `bump` and advances it; a guarded free moves the id from
-//!   `fb_allocated` to `fb_freed` and does *not* rewind `bump`. This is a
-//!   deliberate strengthening/abstraction — the real `LinkedListAllocator`
-//!   may reuse freed fallback storage — stated here so the "never-issued"
-//!   conclusion is clearly a property of the model, while the kernel
-//!   property it shadows (a fallback allocation is never handed to two
+//! - Large-layout routing (kernel: `buddy_alloc`/`buddy_dealloc`
+//!   in `memory/slab.rs`): a request with no fitting class
+//!   (`list_index == None`) and `align <= PAGE_SIZE` goes straight
+//!   to the buddy frame allocator — `alloc_pages` by page count
+//!   `ceil(max(size, align) / PAGE_SIZE)` (at least 1), the
+//!   identical count recomputed from the same Layout on free;
+//!   only `align > PAGE_SIZE` still reaches the fallback `Heap`
+//!   (buddy allocation cannot honor that alignment), alongside
+//!   the Heap's other retained role as the slab chunk-carve
+//!   source. Modelled as `large_route` (0 = slab class, 1 = buddy,
+//!   2 = fallback Heap) with the page-count coverage/pairing
+//!   theorem `buddy_pages_cover_and_pair`; the buddy mechanism
+//!   itself is modelled in `buddy.rs`, and the composition
+//!   (frames -> HHDM pointers) is not modelled here.
+//! - Fallback alloc/free (kernel `fallback_alloc`/
+//!   `fallback_dealloc`, retained Heap arms): modelled as a bump
+//!   frontier (`bump` .. `fb_limit()`): allocation issues the
+//!   fresh id `bump` and advances it; a guarded free moves the id
+//!   from `fb_allocated` to `fb_freed` and does *not* rewind
+//!   `bump`. This is a deliberate strengthening/abstraction —
+//!   the real `LinkedListAllocator` may reuse freed fallback
+//!   storage — stated here so the "never-issued" conclusion is
+//!   clearly a property of the model, while the kernel property
+//!   it shadows (a fallback allocation is never handed to two
 //!   live owners) is the one the bump discipline enforces.
 //! - Slab free (:118-137): compute the class *from the layout argument*
 //!   (`:121`), write a `ListNode` whose `next` is the old head into the
@@ -273,16 +289,103 @@ pub proof fn chosen_class_capacity_ge_required(size: int, align: int)
     }
 }
 
-/// INVARIANT 4b: a requirement over the largest class (2048) routes to
-/// the fallback (`list_index == None`, slab.rs:110) — never to a slab
-/// class that is too small.
-pub proof fn over_largest_routes_to_fallback(size: int, align: int)
+/// INVARIANT 4b: a requirement over the largest class (2048)
+/// never routes to a slab class that is too small
+/// (`list_index == None`); it takes the large-layout path below.
+pub proof fn over_largest_has_no_slab_class(size: int, align: int)
     requires
         required(size, align) > 2048,
     ensures
         list_index(size, align) == -1,
 {
     assert(list_index(size, align) == -1);
+}
+
+/// Large-layout routing (kernel `alloc`/`dealloc` None arm):
+/// 0 = slab class, 1 = direct buddy (`align <= PAGE_SIZE` =
+/// 4096), 2 = fallback Heap (`align > PAGE_SIZE` only).
+pub open spec fn large_route(size: int, align: int) -> int {
+    if list_index(size, align) >= 0 {
+        0
+    } else if align <= 4096 {
+        1
+    } else {
+        2
+    }
+}
+
+/// INVARIANT 4d: routing is exact — a fitting requirement takes
+/// its slab class; an over-largest requirement goes to buddy iff
+/// `align <= 4096`, else to the fallback Heap.
+pub proof fn large_routing_exact(size: int, align: int)
+    ensures
+        (required(size, align) <= 2048 ==> large_route(size, align) == 0) &&
+        (required(size, align) > 2048 && align <= 4096 ==>
+            large_route(size, align) == 1) &&
+        (required(size, align) > 2048 && align > 4096 ==>
+            large_route(size, align) == 2) &&
+        (large_route(size, align) == 2 ==> align > 4096) &&
+        (large_route(size, align) == 1 ==>
+            list_index(size, align) == -1 && align <= 4096),
+{
+    if required(size, align) <= 2048 {
+        assert(list_index(size, align) >= 0);
+        assert(large_route(size, align) == 0);
+    } else {
+        assert(list_index(size, align) == -1);
+        if align <= 4096 {
+            assert(large_route(size, align) == 1);
+        } else {
+            assert(large_route(size, align) == 2);
+        }
+    }
+}
+
+/// Page count for `req` bytes at 4096 B/page, at least 1
+/// (kernel `large_pages`: `div_ceil(PAGE_SIZE).max(1)`).
+pub open spec fn pages_for(req: int) -> int
+    decreases req,
+{
+    if req <= 4096 {
+        1
+    } else {
+        1 + pages_for(req - 4096)
+    }
+}
+
+pub proof fn pages_for_covers(req: int)
+    ensures
+        pages_for(req) >= 1 && req <= 4096 * pages_for(req),
+    decreases req,
+{
+    if req <= 4096 {
+        assert(pages_for(req) == 1);
+    } else {
+        pages_for_covers(req - 4096);
+        assert(pages_for(req) == 1 + pages_for(req - 4096));
+    }
+}
+
+/// Buddy page count for a layout: `ceil(max(size, align)/4096)`,
+/// at least 1 — the ONE count both `buddy_alloc` and
+/// `buddy_dealloc` compute from the Layout, so the free pairs
+/// the alloc exactly.
+pub open spec fn large_pages(size: int, align: int) -> int {
+    pages_for(required(size, align))
+}
+
+/// INVARIANT 4e: the buddy count covers the request
+/// (`required <= 4096 * pages`, at least one page), and pairing
+/// is exact — alloc and dealloc compute the identical count
+/// from the same (size, align).
+pub proof fn buddy_pages_cover_and_pair(size: int, align: int)
+    ensures
+        large_pages(size, align) >= 1 &&
+        required(size, align) <= 4096 * large_pages(size, align) &&
+        large_pages(size, align) == pages_for(required(size, align)),
+{
+    pages_for_covers(required(size, align));
+    assert(large_pages(size, align) == pages_for(required(size, align)));
 }
 
 /// INVARIANT 4c: alignment alone can force a larger class or the
@@ -1097,7 +1200,9 @@ pub proof fn conservation_preserved_by_slab_transitions(
 }
 
 // -----------------------------------------------------------------------------
-// Fallback bump region: direct >2048 path (slab.rs:32-44, :110, :135)
+// Fallback bump region: retained Heap arm — over-aligned large
+// layouts only (align > PAGE_SIZE; see large_route), plus the
+// chunk-carve source abstracted into slab_next above.
 // -----------------------------------------------------------------------------
 
 /// Fallback conservation: allocated + freed + never-issued
@@ -1110,8 +1215,9 @@ pub open spec fn fb_conserved(s: Slab) -> bool {
         == fb_limit() - fb_base()
 }
 
-/// Fallback bump allocation (models `fallback_alloc`, :32-37, on the
-/// direct path :110): issue `bump` if below the limit, else fail.
+/// Fallback bump allocation (models `fallback_alloc` on the
+/// retained align > PAGE_SIZE arm): issue `bump` if below the
+/// limit, else fail.
 pub open spec fn fallback_alloc(s: Slab) -> (Slab, int) {
     if s.bump >= fb_limit() {
         (s, -1)
