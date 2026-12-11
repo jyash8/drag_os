@@ -1,6 +1,8 @@
 use core::ptr::{copy_nonoverlapping, read_volatile};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use alloc::vec::Vec;
+
 use shared::memory::address::VirtAddr;
 
 use crate::arch::sync::spinlock::RawSpinLock;
@@ -9,7 +11,7 @@ use crate::arch::x86_64::pci::find_device;
 use super::{
     find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_ISR_CFG, CAP_NOTIFY_CFG, REG_DEVICE_FEATURE,
     REG_DEVICE_FEATURE_SELECT, REG_DEVICE_STATUS, REG_DRIVER_FEATURE, REG_DRIVER_FEATURE_SELECT,
-    REG_QUEUE_ENABLE, REG_QUEUE_SELECT, REG_QUEUE_SIZE, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    MAX_INFLIGHT, REG_QUEUE_ENABLE, REG_QUEUE_SELECT, REG_QUEUE_SIZE, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
     STATUS_FEATURES_OK, VIRTQ_DESC_F_WRITE, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_BLOCK_LEGACY,
     VIRTIO_VENDOR_ID,
 };
@@ -24,9 +26,11 @@ const SECTOR_SIZE: u64 = 512;
 /// of RAM (far below 2^48 on any supported machine) and are never
 /// `u64::MAX - 1`, so this key can never alias a ring key. The blk INTx
 /// handler (interrupts.rs, vector 0x61) passes this key to
-/// `wake_io_waiters` when its lock-free used-ring peek sees the head-0
-/// completion; `io()` parks on `IoWait { ring_id: BLK_IOWAIT_KEY }`
-/// only when the INTx route verified at boot (see `io()`).
+/// `wake_io_waiters` when its lock-free used-ring peek sees a
+/// completion for any outstanding head (legacy head 0 or a pipelined
+/// allocated head); the wait loops park on
+/// `IoWait { ring_id: BLK_IOWAIT_KEY }` only when the INTx route
+/// verified at boot (see `wait_head` / `io_legacy`).
 pub const BLK_IOWAIT_KEY: u64 = u64::MAX - 1;
 
 /// INTx plumbing (mirrors virtio-net in net/mod.rs): ISR config base
@@ -45,18 +49,41 @@ pub static BLK_INTX_ROUTED: AtomicBool = AtomicBool::new(false);
 static BLK_USED_BASE: AtomicU64 = AtomicU64::new(0);
 static BLK_QUEUE_SIZE: AtomicU32 = AtomicU32::new(0);
 static BLK_LAST_USED: AtomicU32 = AtomicU32::new(0);
+/// Bitmask of descriptor heads submitted but not yet harvested
+/// (bit `h` = head `h` outstanding; heads are 0 legacy or an
+/// `alloc_head` id < `MAX_INFLIGHT`). Written only by the thread
+/// holding `BLK_DEV` (submit/harvest), read lock-free by the INTx
+/// peek. The peek is advisory: a stale bit yields a spurious wake
+/// (the waiter re-checks under `BLK_DEV` and re-parks), and a raced
+/// clear can only suppress a wake for an entry already harvested,
+/// whose completion the waiter has therefore already observed.
+static BLK_OUTSTANDING_HEADS: AtomicU32 = AtomicU32::new(0);
+
+fn mark_blk_outstanding(head: u16) {
+    if head < 32 {
+        BLK_OUTSTANDING_HEADS.fetch_or(1u32 << head, Ordering::Relaxed);
+    }
+}
+
+fn clear_blk_outstanding(head: u16) {
+    if head < 32 {
+        BLK_OUTSTANDING_HEADS.fetch_and(!(1u32 << head), Ordering::Relaxed);
+    }
+}
 
 /// Publish the queue's consumed-used index for the handler peek.
-/// Called from `io()` after every consumption (try_wait/wait).
+/// Called from `io_legacy`/`wait_head` after every consumption.
 fn publish_blk_last_used(queue: &VirtQueue) {
     BLK_LAST_USED.store(u32::from(queue.last_used), Ordering::Relaxed);
 }
 
-/// Lock-free head-0 completion peek for the INTx handler: true when the
+/// Lock-free completion peek for the INTx handler: true when the
 /// device-written used index has moved past the last consumed entry and
-/// that entry's id is head 0 (mirrors `VirtQueue::try_wait`'s reads,
+/// that entry's id is any outstanding head (legacy head 0, or an
+/// allocated pipelined head still recorded in `BLK_OUTSTANDING_HEADS`)
+/// (mirrors the used-ring reads in `VirtQueue::try_wait_for`,
 /// minus consumption). Race is benign by construction: a false positive
-/// wakes `io()` to a re-check that re-parks; a false negative cannot
+/// wakes the waiter to a re-check that re-parks; a false negative cannot
 /// stick because a completion landing after the peek re-asserts the
 /// level-triggered INTx line and fires the handler again. The used
 /// ring is device-written DMA reached via the HHDM mapping published
@@ -78,7 +105,12 @@ pub fn blk_completion_peek() -> bool {
     fence(Ordering::Acquire);
     let slot = (expected & (size - 1)) as usize;
     let id = unsafe { core::ptr::read_volatile((base + 4 + (slot as u64) * 8) as *const u32) };
-    id as u16 == 0
+    let id = id as u16;
+    if id >= 32 {
+        return false;
+    }
+    let mask = BLK_OUTSTANDING_HEADS.load(Ordering::Relaxed);
+    (mask >> id) & 1 == 1
 }
 
 /// Route the virtio-blk INTx line through the IOAPIC to the BSP at the
@@ -163,10 +195,55 @@ struct BlkReqHeader {
     sector: u64,
 }
 
+/// Maximum pipelined chunks per batch (see the design note on
+/// `transfer`). Each chunk is a 3-descriptor chain, so depth 4 needs
+/// 12 descriptor slots -- within `MAX_INFLIGHT` (16) and any queue
+/// sized >= 12; shallower queues get a smaller effective depth.
+pub const BLK_PIPELINE_DEPTH: usize = 4;
+
+/// Master gate for intra-transfer pipelining. `false` restores the
+/// exact legacy single-flight path (`io_legacy`, head 0, slot 0) for
+/// every chunk -- the A/B switch if the pipelined path ever misbehaves.
+pub const BLK_PIPELINE_ENABLED: bool = true;
+
+/// One pipelining slot: its own request header (status byte at +16)
+/// and its own 64 KiB data bounce buffer. Per-slot DMA is what makes
+/// the pipelining sound: the device may be writing slot A's data
+/// while the CPU harvests slot B, and no completion can be published
+/// against the wrong buffer.
+struct BlkSlot {
+    header_dma: DmaBuf,
+    data_dma: DmaBuf,
+}
+
+impl BlkSlot {
+    fn new() -> Option<Self> {
+        Some(Self {
+            header_dma: DmaBuf::new(4096)?,
+            data_dma: DmaBuf::new(65536)?,
+        })
+    }
+}
+
+/// A submitted chunk awaiting harvest (plain data, `Copy` so a batch
+/// fits in a stack array; the authoritative per-chunk state is the
+/// slot's DMA buffers plus this head id).
+#[derive(Clone, Copy)]
+struct InFlight {
+    slot: usize,
+    head: u16,
+    buf_offset: usize,
+    chunk_len: usize,
+}
+
 pub struct VirtioBlk {
     queue: VirtQueue,
-    header_dma: DmaBuf, // request header at +0, status byte at +16
-    data_dma: DmaBuf,   // 4096-byte bounce buffer
+    /// `slots[0]` doubles as the legacy single-flight buffers;
+    /// `slots[1..]` exist only for pipelining. Fewer than
+    /// `BLK_PIPELINE_DEPTH` slots is fine (DMA allocation is
+    /// best-effort past the first): depth degrades gracefully and
+    /// a single slot is exactly the pre-pipelining device.
+    slots: Vec<BlkSlot>,
     capacity: u64,
 }
 
@@ -261,8 +338,21 @@ impl VirtioBlk {
         publish_blk_last_used(&queue);
         crate::dprintln!("[virtio-blk] intx pin={} line={}", irq_pin, irq_line);
 
-        let header_dma = DmaBuf::new(4096)?;
-        let data_dma = DmaBuf::new(65536)?;
+        // Per-slot buffers, allocated best-effort past the first so a
+        // fragmented early-boot buddy heap degrades depth instead of
+        // failing the device probe. (DmaBuf has no Drop/free, so a
+        // slot that fails part-way leaks its first buffer -- the same
+        // leak-on-probe-failure shape the old two-buffer init had.)
+        let mut slots: Vec<BlkSlot> = Vec::new();
+        for _ in 0..BLK_PIPELINE_DEPTH {
+            match BlkSlot::new() {
+                Some(slot) => slots.push(slot),
+                None => break,
+            }
+        }
+        if slots.is_empty() {
+            return None;
+        }
 
         // Capacity lives at device-config +0; read as two u32s to stay aligned.
         let cap_lo = unsafe { read_volatile(device_cfg.0 as *const u32) };
@@ -271,8 +361,7 @@ impl VirtioBlk {
 
         Some(Self {
             queue,
-            header_dma,
-            data_dma,
+            slots,
             capacity,
         })
     }
@@ -289,7 +378,7 @@ impl VirtioBlk {
         self.write_sectors(sector, data)
     }
 
-    pub fn read_sectors(&mut self, mut sector: u64, mut out: &mut [u8]) -> Result<(), &'static str> {
+    pub fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), &'static str> {
         let sec_sz = SECTOR_SIZE as usize;
         if out.len() % sec_sz != 0 {
             return Err("buffer size not a multiple of sector size");
@@ -298,28 +387,13 @@ impl VirtioBlk {
         if sector + total_sectors > self.capacity {
             return Err("sector out of range");
         }
-        let max_chunk = self.data_dma.len();
-        while !out.is_empty() {
-            let chunk_len = out.len().min(max_chunk);
-            let chunk_sectors = (chunk_len / sec_sz) as u64;
-            let header = BlkReqHeader {
-                kind: BLK_T_IN,
-                reserved: 0,
-                sector,
-            };
-            unsafe { (self.header_dma.as_mut_ptr() as *mut BlkReqHeader).write(header) };
-            self.io((self.data_dma.phys().0, chunk_len as u32), true)?;
-            unsafe {
-                copy_nonoverlapping(self.data_dma.as_mut_ptr(), out.as_mut_ptr(), chunk_len);
-            }
-            sector += chunk_sectors;
-            let (_, rest) = core::mem::take(&mut out).split_at_mut(chunk_len);
-            out = rest;
-        }
-        Ok(())
+        // SAFETY: `out` is valid for `out.len()` bytes for the whole
+        // call; the read path writes through the pointer, the write
+        // path never does (see `transfer`).
+        self.transfer(true, sector, out.as_mut_ptr(), out.len())
     }
 
-    pub fn write_sectors(&mut self, mut sector: u64, mut data: &[u8]) -> Result<(), &'static str> {
+    pub fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
         let sec_sz = SECTOR_SIZE as usize;
         if data.len() % sec_sz != 0 {
             return Err("data size not a multiple of sector size");
@@ -328,87 +402,409 @@ impl VirtioBlk {
         if sector + total_sectors > self.capacity {
             return Err("sector out of range");
         }
-        let max_chunk = self.data_dma.len();
-        while !data.is_empty() {
-            let chunk_len = data.len().min(max_chunk);
-            let chunk_sectors = (chunk_len / sec_sz) as u64;
-            unsafe {
-                copy_nonoverlapping(data.as_ptr(), self.data_dma.as_mut_ptr(), chunk_len);
+        // SAFETY: `data` is valid for `data.len()` bytes for the
+        // whole call; the write path only reads through the pointer.
+        self.transfer(false, sector, data.as_ptr().cast_mut(), data.len())
+    }
+
+    /// Pipelined transfer core (read and write share one engine).
+    ///
+    /// Design (option A -- intra-transfer only): the caller still
+    /// holds `BLK_DEV` across the whole multi-chunk transfer
+    /// (block.rs, untouched), so `&mut self` exclusivity already
+    /// proves no other thread can touch the queue, a slot, or a
+    /// head. Pipelining therefore needs no lock restructuring and
+    /// no caller changes: it only overlaps device work *within*
+    /// this one call.
+    ///
+    /// Batching: submit up to `depth` chunks back-to-back (one
+    /// doorbell kick per `push_at`), then harvest them in submit
+    /// order. Each chunk owns a slot (header + bounce buffer, see
+    /// `BlkSlot`) and a descriptor head from `alloc_head`; harvest
+    /// polls that head specifically (`try_wait_for`), so completions
+    /// arriving out of order are parked in the queue's retired FIFO
+    /// and picked up when their turn comes -- never matched against
+    /// the wrong buffer. Refilling a harvested slot immediately
+    /// (sliding window instead of batches) would remove the
+    /// between-batch doorbell bubble; batches keep one obvious
+    /// invariant instead -- a slot/head is only touched between its
+    /// submit and its harvest, and a batch is fully harvested
+    /// (retired FIFO empty) before any legacy head-0 chunk runs.
+    ///
+    /// Fallback: `BLK_PIPELINE_ENABLED == false`, effective depth
+    /// < 2 (few slots / small queue), or descriptor allocation
+    /// failing with nothing outstanding all run the legacy
+    /// single-flight loop (`io_legacy_chunk` -> head 0 + slot 0),
+    /// the pre-pipelining behaviour unchanged.
+    ///
+    /// Errors/timeout: the batch deadline is `IO_TIMEOUT_TICKS`
+    /// from the last successful harvest (progress extends it, so a
+    /// live device never false-times-out where the old per-chunk
+    /// budget passed; a wedged device fails 5 s after last progress
+    /// with the same "virtio device timeout"). On error no new
+    /// chunks are submitted; already-submitted chunks are drained
+    /// (harvested, or on timeout head-released -- mirroring
+    /// `wait_for_budget`'s timeout release, with the residual
+    /// hazard the legacy path always had: a device that later
+    /// completes a timed-out head still DMAs into its slot) and
+    /// the first error is returned. Reads copy out only after the
+    /// slot's status byte checks OK, exactly as before.
+    ///
+    /// SAFETY (`buf`): valid for `total_len` bytes for the call
+    /// (wrappers pass their slice's pointer/len); reads write
+    /// through it, writes only read through it.
+    fn transfer(
+        &mut self,
+        read: bool,
+        start_sector: u64,
+        buf: *mut u8,
+        total_len: usize,
+    ) -> Result<(), &'static str> {
+        if total_len == 0 {
+            return Ok(());
+        }
+        let sec_sz = SECTOR_SIZE as usize;
+        let max_chunk = self.slots[0].data_dma.len();
+        // Effective depth: each chain takes 3 descriptors from the
+        // in-flight bitmap (`MAX_INFLIGHT`), whose allocatable indices
+        // are 1..min(queue_size, MAX_INFLIGHT) (head 0 is the legacy
+        // chain, never allocated). Depth < 2 is not worth pipelining.
+        let queue_depth = (self.queue.queue_size() as usize)
+            .min(MAX_INFLIGHT)
+            .saturating_sub(1)
+            / 3;
+        let depth = BLK_PIPELINE_DEPTH.min(self.slots.len()).min(queue_depth);
+        let mut pipeline = BLK_PIPELINE_ENABLED && depth >= 2;
+        let mut next_off = 0usize;
+        while next_off < total_len {
+            if !pipeline {
+                let chunk_len = max_chunk.min(total_len - next_off);
+                let sector = start_sector + (next_off / sec_sz) as u64;
+                self.io_legacy_chunk(read, sector, buf, next_off, chunk_len)?;
+                next_off += chunk_len;
+                continue;
             }
-            let header = BlkReqHeader {
-                kind: BLK_T_OUT,
-                reserved: 0,
-                sector,
-            };
-            unsafe { (self.header_dma.as_mut_ptr() as *mut BlkReqHeader).write(header) };
-            self.io((self.data_dma.phys().0, chunk_len as u32), false)?;
-            sector += chunk_sectors;
-            data = &data[chunk_len..];
+            // Submit phase: fill one batch, back-to-back kicks.
+            let mut batch = [None; BLK_PIPELINE_DEPTH];
+            let mut batch_len = 0usize;
+            while batch_len < depth && next_off < total_len {
+                let chunk_len = max_chunk.min(total_len - next_off);
+                let sector = start_sector + (next_off / sec_sz) as u64;
+                match self.submit_chunk(batch_len, read, sector, buf, next_off, chunk_len) {
+                    Ok(head) => {
+                        batch[batch_len] = Some(InFlight {
+                            slot: batch_len,
+                            head,
+                            buf_offset: next_off,
+                            chunk_len,
+                        });
+                        batch_len += 1;
+                        next_off += chunk_len;
+                    }
+                    // Stop submitting; the error is either recovered
+                    // by harvesting this batch and retrying, or --
+                    // with nothing outstanding -- converted to the
+                    // legacy path below, whose own error (if any) is
+                    // the one returned. Never spun on.
+                    Err(_) => break,
+                }
+            }
+            if batch_len == 0 {
+                pipeline = false;
+                continue;
+            }
+            // Harvest phase, in submit order.
+            let mut deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
+            let mut first_err: Option<&'static str> = None;
+            for i in 0..batch_len {
+                let inf = batch[i].take().expect("batch slot filled");
+                if first_err.is_some() {
+                    // Drain so the head/slot are released before the
+                    // caller regains `BLK_DEV`; keep the first error.
+                    let _ = self.wait_head(inf.head, &mut deadline);
+                    continue;
+                }
+                match self.wait_head(inf.head, &mut deadline) {
+                    Ok(()) => {
+                        let status = unsafe {
+                            read_volatile(
+                                (self.slots[inf.slot].header_dma.as_mut_ptr().add(16))
+                                    as *const u8,
+                            )
+                        };
+                        if status != 0 {
+                            first_err = Some("virtio-blk device status != OK");
+                            continue;
+                        }
+                        if read {
+                            // SAFETY: `buf` valid for total_len (see
+                            // above); inf.buf_offset + chunk_len <=
+                            // total_len by construction.
+                            unsafe {
+                                copy_nonoverlapping(
+                                    self.slots[inf.slot].data_dma.as_mut_ptr(),
+                                    buf.add(inf.buf_offset),
+                                    inf.chunk_len,
+                                );
+                            }
+                        }
+                        deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
         }
         Ok(())
     }
 
-    fn io(&mut self, data: (u64, u32), read: bool) -> Result<(), &'static str> {
+    /// Submit one chunk into `slots[slot_idx]` under a fresh
+    /// descriptor head, without waiting. On error the head (if any)
+    /// is released and the outstanding bit cleared, so a failed
+    /// submit consumes no queue depth.
+    fn submit_chunk(
+        &mut self,
+        slot_idx: usize,
+        read: bool,
+        sector: u64,
+        buf: *mut u8,
+        off: usize,
+        chunk_len: usize,
+    ) -> Result<u16, &'static str> {
+        let (header_ptr, header_phys, data_ptr, data_phys) = {
+            let slot = &self.slots[slot_idx];
+            (
+                slot.header_dma.as_mut_ptr(),
+                slot.header_dma.phys().0,
+                slot.data_dma.as_mut_ptr(),
+                slot.data_dma.phys().0,
+            )
+        };
+        if !read {
+            // SAFETY: write direction only reads `buf` (valid for
+            // the transfer, see `transfer`); `data_ptr` is the
+            // slot's `chunk_len`-sized bounce buffer.
+            unsafe {
+                copy_nonoverlapping(buf.add(off), data_ptr, chunk_len);
+            }
+        }
+        let header = BlkReqHeader {
+            kind: if read { BLK_T_IN } else { BLK_T_OUT },
+            reserved: 0,
+            sector,
+        };
+        unsafe {
+            (header_ptr as *mut BlkReqHeader).write(header);
+            // Pre-clear the status byte: the device rewrites it per
+            // request, but a zeroed slot can never be misread as a
+            // stale OK if a completion is somehow missed.
+            core::ptr::write_volatile(header_ptr.add(16), 0u8);
+        }
+        let head = self.queue.alloc_head().ok_or("no free descriptor")?;
+        mark_blk_outstanding(head);
         let parts = [
-            (self.header_dma.phys().0, 16, 0u16),
-            (data.0, data.1, if read { VIRTQ_DESC_F_WRITE } else { 0 }),
-            (self.header_dma.phys().0 + 16, 1, VIRTQ_DESC_F_WRITE),
+            (header_phys, 16, 0u16),
+            (
+                data_phys,
+                chunk_len as u32,
+                if read { VIRTQ_DESC_F_WRITE } else { 0 },
+            ),
+            (header_phys + 16, 1, VIRTQ_DESC_F_WRITE),
         ];
-        self.queue.push(&parts)?;
+        match self.queue.push_at(head, &parts) {
+            Ok(()) => Ok(head),
+            Err(e) => {
+                self.queue.release_head(head);
+                clear_blk_outstanding(head);
+                Err(e)
+            }
+        }
+    }
+
+    /// Wait for one pipelined `head` (fast spin, then the same parks
+    /// as `io_legacy`). Owns the head's lifecycle: on completion and
+    /// on timeout the descriptors are released and the outstanding
+    /// bit cleared before returning, so callers never double-release.
+    fn wait_head(&mut self, head: u16, deadline: &mut u64) -> Result<(), &'static str> {
+        for _ in 0..FAST_SPINS {
+            match self.queue.try_wait_for(head) {
+                Some(r) => {
+                    publish_blk_last_used(&self.queue);
+                    clear_blk_outstanding(head);
+                    return r.map(|_| ());
+                }
+                None => publish_blk_last_used(&self.queue),
+            }
+            core::hint::spin_loop();
+        }
+        if blk_wait_parkable() {
+            // Same park shapes as `io_legacy`: routed IoWait (woken
+            // by the generalized INTx peek on ANY outstanding head,
+            // deadline enforced at wake points) or unrouted timer
+            // Sleep slices (fully deadline-enforced). Spurious wakes
+            // simply re-test the ring above.
+            let routed = BLK_INTX_ROUTED.load(Ordering::Relaxed);
+            loop {
+                if routed {
+                    // Lost-wakeup closure: seq baseline BEFORE the
+                    // re-test, exactly as in `io_legacy`.
+                    if let Some(t) = crate::tasks::current_thread() {
+                        t.lock().pipe_seq_baseline =
+                            crate::tasks::IO_WAKE_SEQ.load(Ordering::Relaxed);
+                        crate::tasks::set_current_thread(Some(t));
+                    }
+                }
+                match self.queue.try_wait_for(head) {
+                    Some(r) => {
+                        publish_blk_last_used(&self.queue);
+                        clear_blk_outstanding(head);
+                        return r.map(|_| ());
+                    }
+                    None => publish_blk_last_used(&self.queue),
+                }
+                let now = blk_now_ticks();
+                if now >= *deadline {
+                    clear_blk_outstanding(head);
+                    self.queue.release_head(head);
+                    return Err("virtio device timeout");
+                }
+                if routed {
+                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait {
+                        ring_id: BLK_IOWAIT_KEY,
+                    });
+                } else {
+                    let wake = now.saturating_add(PARK_SLICE_TICKS).min(*deadline);
+                    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                        deadline: wake,
+                    });
+                }
+            }
+        }
+        // No parkable thread (early boot): the legacy bounded spin,
+        // same 100M budget `VirtQueue::wait` always used.
+        for _ in 0..100_000_000 {
+            match self.queue.try_wait_for(head) {
+                Some(r) => {
+                    publish_blk_last_used(&self.queue);
+                    clear_blk_outstanding(head);
+                    return r.map(|_| ());
+                }
+                None => publish_blk_last_used(&self.queue),
+            }
+            core::hint::spin_loop();
+        }
+        clear_blk_outstanding(head);
+        self.queue.release_head(head);
+        Err("virtio device timeout")
+    }
+
+    /// One legacy single-flight chunk on slot 0 / head 0 (the
+    /// pre-pipelining per-chunk sequence, copy order included).
+    fn io_legacy_chunk(
+        &mut self,
+        read: bool,
+        sector: u64,
+        buf: *mut u8,
+        off: usize,
+        chunk_len: usize,
+    ) -> Result<(), &'static str> {
+        let (header_ptr, data_ptr, data_phys) = {
+            let slot = &self.slots[0];
+            (
+                slot.header_dma.as_mut_ptr(),
+                slot.data_dma.as_mut_ptr(),
+                slot.data_dma.phys().0,
+            )
+        };
+        if !read {
+            // SAFETY: see `submit_chunk`.
+            unsafe {
+                copy_nonoverlapping(buf.add(off), data_ptr, chunk_len);
+            }
+        }
+        let header = BlkReqHeader {
+            kind: if read { BLK_T_IN } else { BLK_T_OUT },
+            reserved: 0,
+            sector,
+        };
+        unsafe {
+            (header_ptr as *mut BlkReqHeader).write(header);
+        }
+        self.io_legacy((data_phys, chunk_len as u32), read)?;
+        if read {
+            // SAFETY: see `transfer`.
+            unsafe {
+                copy_nonoverlapping(data_ptr, buf.add(off), chunk_len);
+            }
+        }
+        Ok(())
+    }
+
+    /// Legacy single-flight completion wait (slot 0, head 0): the
+    /// pre-pipelining path, retained verbatim as the fallback for
+    /// `BLK_PIPELINE_ENABLED == false`, depth < 2, and descriptor
+    /// allocation failure. Only additions vs. the original: the
+    /// head-0 outstanding bit for the generalized INTx peek, and
+    /// slot-0 buffer references.
+    fn io_legacy(&mut self, data: (u64, u32), read: bool) -> Result<(), &'static str> {
+        let (header_ptr, header_phys) = {
+            let slot = &self.slots[0];
+            (slot.header_dma.as_mut_ptr(), slot.header_dma.phys().0)
+        };
+        mark_blk_outstanding(0);
+        let parts = [
+            (header_phys, 16, 0u16),
+            (data.0, data.1, if read { VIRTQ_DESC_F_WRITE } else { 0 }),
+            (header_phys + 16, 1, VIRTQ_DESC_F_WRITE),
+        ];
+        let push_res = self.queue.push(&parts);
+        if push_res.is_err() {
+            clear_blk_outstanding(0);
+        }
+        push_res?;
 
         // Completion wait: short spin, then (process context only) a
         // park loop with the used ring re-checked after every wake.
-        //
-        // What deliberately does NOT change: this stays synchronous and
-        // single-flight. Every caller holds `BLK_DEV` across the whole
-        // multi-chunk transfer, this device has one shared header buffer
-        // and one bounce buffer, and the chain is fixed head-0 -- there is
-        // no per-request state a completion could be published against,
-        // and `&mut self` borrowed from the caller's guard means the lock
-        // cannot be dropped from in here anyway. Pipelining / parallel IO
-        // would need that state plus a caller-side sleeping lock
-        // (block-layer callers -- out of scope for this change). The win
-        // here is narrower: while the *host* works, this CPU sleeps
-        // instead of burning an IF=0 spin, so other threads on this core
-        // (and timer-driven wakeups, which need IF=1) run.
+        // This path stays synchronous and single-flight by design --
+        // it is the fallback; pipelining lives in `transfer` /
+        // `wait_head` above. While the *host* works this CPU sleeps
+        // instead of burning an IF=0 spin, so other threads on this
+        // core (and timer-driven wakeups, which need IF=1) run.
         //
         // Wake source, routed vs unrouted: when route_blk_interrupt()
         // verified the INTx route at boot, the park is
         // `IoWait { ring_id: BLK_IOWAIT_KEY }` and the vector-0x61
-        // handler (interrupts.rs) wakes it on the head-0 completion.
-        // Until/unless routed (early boot reads before IOAPIC init, no
-        // IOAPIC, route verify failed), the blk-async Sleep slices park
-        // on the futex queue and are woken by timer-wheel expiry; signal
-        // wakes also find them there (`wake_blocked_for_pid` sweeps that
-        // queue) and the loop simply re-tests the ring and re-parks, so
-        // a spurious wake is harmless on either path. Known routed-mode
+        // handler (interrupts.rs) wakes it on its peek seeing a
+        // completion for any outstanding head (here: head 0).
+        // Until/unless routed, Sleep slices park on the futex queue
+        // and are woken by timer-wheel expiry; signal wakes also find
+        // them there and the loop simply re-tests and re-parks, so a
+        // spurious wake is harmless on either path. Known routed-mode
         // tradeoffs, documented rather than hidden: IoWait has no
-        // deadline arm (`PendingBlock::deadline` is `None`), so the 5 s
-        // budget is enforced at wake points instead of by the timer
-        // wheel, and the signal sweep does not visit IO_WAIT_QUEUE, so
-        // a signal arriving mid-transfer lands at the next completion
-        // wake instead of interrupting the park.
+        // deadline arm, so the 5 s budget is enforced at wake points,
+        // and the signal sweep does not visit IO_WAIT_QUEUE, so a
+        // signal arriving mid-transfer lands at the next completion
+        // wake instead of interrupting the park. (Both tradeoffs are
+        // shared with `wait_head`.)
         //
         // Locking notes: callers hold the RAW `BLK_DEV` guard (IF=1
-        // spin + yield slices — see the static's doc: an irqsave
-        // waiter's 300-round budget always exhausts against the
-        // parked holder). `block_current_thread` `sti`s before its
-        // `int 0x81`, which is what makes the park itself run with
-        // IF=1. `BLK_DEV` is a leaf lock -- no path takes it under
-        // `SCHEDULER` -- so the park branch's SCHEDULER -> CPUS ->
-        // wait-queue order cannot cycle against it. Residual hazard,
-        // documented rather than hidden: while this thread is parked
-        // holding `BLK_DEV`, a *same-CPU* thread dispatched in the
-        // slice that tries to take `BLK_DEV` yield-spins to the Raw
-        // budget (2B spins with slices) instead of the old irqsave
-        // same-CPU reentry panic; cross-CPU waiters likewise yield
-        // and let this holder run. The fast spin below keeps parking
-        // off the normal completion path; the full cure is the
-        // sleeping-lock + per-request-state redesign named above.
+        // spin + yield slices -- see the static's doc). Pipelining
+        // deliberately keeps that whole-transfer serialization: a
+        // multi-caller depth would need per-request state published
+        // outside `&mut self` plus a sleeping lock in block.rs,
+        // which is out of scope here. Residual hazard, unchanged:
+        // a same-CPU thread dispatched in a park slice that tries
+        // `BLK_DEV` yield-spins to the Raw budget against the
+        // parked holder instead of parking on the device.
         let mut completed = false;
         for _ in 0..FAST_SPINS {
             if let Some(r) = self.queue.try_wait() {
                 publish_blk_last_used(&self.queue);
+                clear_blk_outstanding(0);
                 r?;
                 completed = true;
                 break;
@@ -418,8 +814,8 @@ impl VirtioBlk {
         if !completed && blk_wait_parkable() {
             let deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
             // IRQ wake source when the INTx route verified at boot:
-            // park on IoWait and let the 0x61 handler wake us on the
-            // head-0 completion. Unrouted (early boot, no IOAPIC, route
+            // park on IoWait and let the 0x61 handler wake us when its
+            // peek sees this head's completion. Unrouted (early boot, no IOAPIC, route
             // verify failed): the blk-async Sleep slices, unchanged.
             let routed = BLK_INTX_ROUTED.load(Ordering::Relaxed);
             loop {
@@ -438,12 +834,14 @@ impl VirtioBlk {
                 }
                 if let Some(r) = self.queue.try_wait() {
                     publish_blk_last_used(&self.queue);
+                    clear_blk_outstanding(0);
                     r?;
                     completed = true;
                     break;
                 }
                 let now = blk_now_ticks();
                 if now >= deadline {
+                    clear_blk_outstanding(0);
                     return Err("virtio device timeout");
                 }
                 if routed {
@@ -475,9 +873,10 @@ impl VirtioBlk {
             // original bounded spin, unchanged budget and error string.
             let res = self.queue.wait();
             publish_blk_last_used(&self.queue);
+            clear_blk_outstanding(0);
             res?;
         }
-        let status = unsafe { read_volatile((self.header_dma.as_mut_ptr().add(16)) as *const u8) };
+        let status = unsafe { read_volatile((header_ptr.add(16)) as *const u8) };
         if status != 0 {
             return Err("virtio-blk device status != OK");
         }
