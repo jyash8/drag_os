@@ -1280,6 +1280,7 @@ pub extern "C" fn syscall_rust_handler(
         295 => fsio::sys_preadv(arg1 as usize, arg2 as *const [u64; 2], arg3, arg4 as i64),
         296 => fsio::sys_pwritev(arg1 as usize, arg2 as *const [u64; 2], arg3, arg4 as i64),
         299 => ENOSYS, // 299 = recvmmsg (unimplemented); setns is 308
+        307 => net::sys_sendmmsg(arg1, arg2, arg3 as u32, arg4),
         254 => epoll::sys_inotify_add_watch(arg1 as i32, arg2, arg3 as u32),
         255 => epoll::sys_inotify_rm_watch(arg1 as i32, arg2 as i32),
         308 => misc::sys_setns(arg1 as i32, arg2 as i32),

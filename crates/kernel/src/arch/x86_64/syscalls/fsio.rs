@@ -2401,6 +2401,15 @@ pub(super) fn sys_renameat(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64) -
         Some(p) => p,
         None => return EBADF,
     };
+    renameat_full(&old_full, &new_full, false)
+}
+
+/// Shared core of renameat/renameat2 operating on already-resolved paths.
+/// `noreplace` (RENAME_NOREPLACE) fails EEXIST when the destination
+/// exists, checked against the same lookup the rename itself uses rather
+/// than a separate pre-check that could race a create between check and
+/// rename.
+fn renameat_full(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
     let creds = match crate::fs::perm::current_creds() {
         Some(c) => c,
         None => return EPERM,
@@ -2415,6 +2424,9 @@ pub(super) fn sys_renameat(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64) -
         Err(crate::fs::LookupError::Denied) => return EACCES,
         Err(_) => None,
     };
+    if noreplace && new_vn.is_some() {
+        return EEXIST;
+    }
     // The parent directory of a path: the directory whose w bit gates adding
     // or removing the leaf name.
     let parent_of = |path: &str| -> Option<crate::fs::vfs::VNode> {
@@ -2516,30 +2528,160 @@ pub(super) fn sys_renameat2(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64, 
     const RENAME_NOREPLACE: u32 = 1;
     const RENAME_EXCHANGE: u32 = 2;
     const RENAME_WHITEOUT: u32 = 4;
+    const RENAME_NOWHITEOUT: u32 = 8;
 
-    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT | RENAME_NOWHITEOUT) != 0 {
         return EINVAL;
     }
-    // Exchange and whiteout need filesystem support this VFS does not have;
-    // Linux answers EINVAL for a filesystem that cannot honour the flag
-    // rather than performing a plain rename and dropping it.
-    if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+    // This VFS has no whiteout support. Linux fails filesystems that
+    // cannot honour RENAME_WHITEOUT rather than dropping the flag and
+    // performing a plain rename; RENAME_NOWHITEOUT gets the same EINVAL
+    // here (documented deviation: on a whiteout-capable fs Linux would
+    // accept NOWHITEOUT with a plain rename).
+    if flags & (RENAME_WHITEOUT | RENAME_NOWHITEOUT) != 0 {
         return EINVAL;
     }
-    if flags & RENAME_NOREPLACE != 0 {
-        let path = match read_user_cstring(newpath) {
-            Some(p) => p,
-            None => return EFAULT,
-        };
-        let full_path = match resolve_dirfd_path(newfd, &path) {
-            Some(p) => p,
-            None => return EBADF,
-        };
-        if crate::fs::lookup(&full_path).is_some() {
-            return EEXIST;
+    if flags & RENAME_EXCHANGE != 0 {
+        // Linux: RENAME_EXCHANGE|RENAME_NOREPLACE is an invalid combo.
+        if flags & RENAME_NOREPLACE != 0 {
+            return EINVAL;
+        }
+        return rename_exchange(oldfd, oldpath, newfd, newpath);
+    }
+    let noreplace = flags & RENAME_NOREPLACE != 0;
+    let old_path = match read_user_cstring(oldpath) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    let new_path = match read_user_cstring(newpath) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    if old_path.is_empty() || new_path.is_empty() {
+        return ENOENT;
+    }
+    let old_full = match resolve_dirfd_path(oldfd, &old_path) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    let new_full = match resolve_dirfd_path(newfd, &new_path) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    renameat_full(&old_full, &new_full, noreplace)
+}
+
+/// RENAME_EXCHANGE: swap two existing paths.
+///
+/// The VFS rename primitive is same-directory only (tmpfs `rename` moves
+/// the leaf within its own parent; ext4 `rename` is ENOSYS and falls back
+/// to same-parent `rename_child`), so exchange is restricted to a single
+/// parent directory and fails EINVAL across parents rather than silently
+/// swapping leaf names in the wrong directories. Within one parent it is
+/// three chained `renameat_full` steps via a unique temp leaf: correct,
+/// but not atomic like Linux's single exchange; a failure mid-sequence
+/// rolls back best-effort (temp leaf back to the old path).
+fn rename_exchange(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64) -> u64 {
+    let old_path = match read_user_cstring(oldpath) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    let new_path = match read_user_cstring(newpath) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    if old_path.is_empty() || new_path.is_empty() {
+        return ENOENT;
+    }
+    let old_full = match resolve_dirfd_path(oldfd, &old_path) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    let new_full = match resolve_dirfd_path(newfd, &new_path) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    let lookup_one = |p: &str| -> Result<crate::fs::vfs::VNode, u64> {
+        match crate::fs::lookup_checked(p) {
+            Ok(v) => Ok(v),
+            Err(crate::fs::LookupError::Denied) => Err(EACCES),
+            Err(_) => Err(ENOENT),
+        }
+    };
+    let old_vn = match lookup_one(&old_full) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let new_vn = match lookup_one(&new_full) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if old_full == new_full {
+        return 0;
+    }
+    // Parent directory strings, mirroring renameat_full's parent_of.
+    let old_parent = {
+        let clean = old_full.trim_start_matches('/');
+        match clean.rfind('/') {
+            Some(idx) => &clean[..idx],
+            None => "",
+        }
+    };
+    let new_parent = {
+        let clean = new_full.trim_start_matches('/');
+        match clean.rfind('/') {
+            Some(idx) => &clean[..idx],
+            None => "",
+        }
+    };
+    if old_parent != new_parent {
+        return EINVAL;
+    }
+    let (old_is_dir, new_is_dir) = match (&old_vn, &new_vn) {
+        (
+            crate::fs::vfs::VNode::FsNode { node: a, .. },
+            crate::fs::vfs::VNode::FsNode { node: b, .. },
+        ) => (a.is_dir(), b.is_dir()),
+        _ => return EPERM,
+    };
+    if old_is_dir != new_is_dir {
+        return EINVAL;
+    }
+    // Unique temp leaf in the shared parent. The lookup just above makes
+    // a collision with either operand impossible; the loop only guards
+    // against leftovers from a previously interrupted exchange.
+    static XCHG_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let parent_prefix = match old_full.rfind('/') {
+        Some(0) | None => "",
+        Some(idx) => &old_full[..idx],
+    };
+    let mut tmp_full = alloc::string::String::new();
+    for _ in 0..16 {
+        let seq = XCHG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        tmp_full = alloc::format!("{}/.dragos-xchg-{}", parent_prefix, seq);
+        if crate::fs::lookup(&tmp_full).is_none() {
+            break;
         }
     }
-    sys_renameat(oldfd, oldpath, newfd, newpath)
+    if crate::fs::lookup(&tmp_full).is_some() {
+        return EEXIST;
+    }
+    let r1 = renameat_full(&old_full, &tmp_full, false);
+    if r1 != 0 {
+        return r1;
+    }
+    let r2 = renameat_full(&new_full, &old_full, false);
+    if r2 != 0 {
+        let _ = renameat_full(&tmp_full, &old_full, false);
+        return r2;
+    }
+    let r3 = renameat_full(&tmp_full, &new_full, false);
+    if r3 != 0 {
+        let _ = renameat_full(&old_full, &new_full, false);
+        let _ = renameat_full(&tmp_full, &old_full, false);
+        return r3;
+    }
+    0
 }
 
 struct FbInfoSys {

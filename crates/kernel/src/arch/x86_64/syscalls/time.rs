@@ -110,7 +110,15 @@ pub(super) fn sys_timer_create(clockid: i32, sevp: *const u8, timer_id: *mut i32
     match notify {
         SIGEV_SIGNAL | SIGEV_THREAD_ID => {
             // SIGKILL/SIGSTOP cannot be caught, so they are not valid sigevent
-            // signals (Linux rejects them too).
+            // signals (Linux rejects them too). The 1..=31 bound is a hard
+            // kernel limit, not just a pending-mask limit: delivery indexes
+            // `Process.sigactions` ([SigAction; 32], tasks.rs) by signo-1 at
+            // several sites, and sys_rt_sigaction caps at 31 — accepting an
+            // RT signo (32..=64) here would panic OOB on first expiry.
+            // Widening needs a coordinated sigactions-ring widening in
+            // tasks.rs/sig.rs/signal.rs; until then EINVAL is the clean
+            // failure (documented deviation from Linux, which accepts
+            // SIGRTMIN..SIGRTMAX timer signals).
             if signo < 1 || signo > 31 || signo == 9 || signo == 19 {
                 return EINVAL;
             }
