@@ -598,6 +598,36 @@ impl VirtQueue {
         Err("virtio device timeout")
     }
 
+    /// Number of descriptors the device advertises for this queue.
+    pub fn queue_size(&self) -> u16 {
+        self.size
+    }
+
+    /// Non-blocking completion check for a specific allocated `head`.
+    ///
+    /// `None` = the device has not retired `head` yet (any entries for
+    /// other heads examined on the way are preserved in the retired
+    /// FIFO, never discarded). `Some(Ok(len))` = retired, `len` is the
+    /// device-written used length, and `head`'s descriptors have been
+    /// released -- the caller must have finished reading the head's
+    /// response slot by the time it polls again, which per-slot DMA
+    /// buffers (virtio-blk pipelining) guarantee by construction.
+    /// Head 0 delegates to `try_wait` (legacy synchronous chains).
+    /// Caveat: completions for head 0 are dropped by `record_retired`,
+    /// so head-0 requests must not be in flight while a `head > 0`
+    /// poll runs (blk's batch exclusivity guarantees this).
+    pub fn try_wait_for(&mut self, head: u16) -> Option<Result<u32, &'static str>> {
+        if head == 0 {
+            return self.try_wait();
+        }
+        if let Some(len) = self.take_retired(head) {
+            return Some(Ok(len));
+        }
+        let len = self.consume_used_until(head)?;
+        self.release_head(head);
+        Some(Ok(len))
+    }
+
     /// Post a single buffer to a specific descriptor slot and add to available ring.
     pub fn post_buffer(&mut self, desc_idx: u16, addr: u64, len: u32, flags: u16) {
         let desc = self.desc.as_mut_ptr() as *mut VirtqDesc;
