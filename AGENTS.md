@@ -394,6 +394,8 @@ Every timer interrupt handler must re-arm the timer.
   Established: `time.rs:204-206`.
 - `yield_rust_handler` does **NOT** call `lapic_eoi()` or rearm — it
   handles `int 0x81` (software interrupt, no LAPIC involvement).
+  Yield-vs-timer discrimination at tick entry is return-address-based
+  (see §16.15).
   Established: `time.rs:192-196`.
 - EOI order: `lapic_eoi()` → `lapic_timer_rearm()` →
   `timer_tick_on_core()`. This is the SDM-recommended sequence.
@@ -509,8 +511,13 @@ uninterruptible until the first `iretq` to user mode.
 - `register_exec_thread` creates the initial thread with `stack_ptr=0`.
   The first timer tick sets it to the real value. The thread is never
   enqueued with `stack_ptr=0` — it's installed as `current` directly.
-  The guard at `smp.rs:412, 474` is belt-and-suspenders.
-  Established: `tasks.rs:431`.
+  Every pick funnel additionally gates on `resume_frame_usable`
+  (smp.rs: zero/unaligned/non-kernel sp rejected; kernel-CS rip must
+  be at/above the kernel text base; user-CS rip!=0 with canonical
+  rsp/ss), the exit funnel checks before its iretq, and the exec
+  morph tail shape-checks its stamped frame -- belt-and-suspenders
+  over BADRIP2 in `resume_with_signals`.
+  Established: `tasks.rs:431`; `smp.rs:resume_frame_usable`.
 
 **If you break this:** the user binary runs with an unpopulated GOT
 (all function pointers are null), causing an infinite loop or fault
@@ -565,13 +572,21 @@ Signals are delivered only when the saved interrupt frame has
   hardcodes `128+2` instead of propagating `code`).
 - **Exec boundary death for running siblings (`purge_killed`):** in
   `sys_execve_path`, the exec'ing thread removes sibling threads from
-  `p.threads` and calls `purge_threads_from_queues`. Non-running
-  siblings are removed from run/wait queues and marked `ST_DEAD` via
-  `sched_rq::mark_dead`. Siblings with `state_of(h) == ST_RUNNING` must
-  **not** be marked `ST_DEAD` mid-syscall — a tick-time exit would drop
-  them while raw locks (e.g. `FRAME_ALLOCATOR`) are still held. Instead,
-  `purge_threads_from_queues` sets `purge_killed = true`, clears
-  `pending_block`, and sets `WAKE_PENDING` (`set_wake_pending(h)`). At
+  `p.threads` and calls `purge_threads_from_queues`. Classification is
+  by guard-holding risk, not just `ST_RUNNING` (Batch II purge-class,
+  2026-12-11): **Dead-class** -- removed from run/wait queues, marked
+  `ST_DEAD` via `sched_rq::mark_dead`, `purge_done` set when not
+  current -- only for siblings provably guard-free: `ST_SLEEPING` on
+  `purge_dead_eligible` park variants (Keyboard/Input/Pipe/Child/Vfork/
+  Futex/Syncobj/Epoll/JobControl/VirtgpuFence/SocketWait -- every park
+  site drops its guards before parking), already-`ST_DEAD`, and not
+  current on any CPU. **Boundary-class** (everything else: `ST_RUNNING`,
+  `ST_RUNNABLE`, `ST_NEW`, `ST_SLEEPING` on `Sleep`/`IoWait`/`None`):
+  `purge_killed = true` + `WAKE_PENDING` only -- no retains, no RQ erase,
+  no `mark_dead` -- because the sibling must reach its user boundary to
+  drop constructed guards; a Dead-erased guard-holder leaks the lock
+  forever (the `FRAME_TO_KEY`/`BLK_DEV` wedge class). `pending_block` is
+  cleared only for `ST_RUNNING`.
   the next user-mode boundary (`can_deliver(sp)` true in
   `resume_with_signals`), `t.purge_killed` returns `Err(PURGE_KILLED)` so
   `timer_tick_on_core` / `exit_thread_internal` exits the sibling
@@ -1182,6 +1197,18 @@ PAGE_REFS alloc bitmap, and `CachedPage.refs`.
   single `META`/`NPAGES` publication, RESERVED marking).
 - `dealloc_pages` requires refcount<=1 per page (1 = sole owner ref
   returned; 0 = already put-to-zero by teardown collect).
+- Free-path residency is **claimed, not read**: `dealloc_pages`,
+  `pcp_free_one` and `pcp_free_huge` CAS-claim `in_pcp` 0->1 BEFORE
+  state/refcount validation (the loser panics `BUDDY DOUBLE FREE`).
+  The buddy path takes only `FRAME_ALLOCATOR`, the PCP paths only
+  their per-CPU PCP lock -- validating before claiming let a
+  duplicate free racing both paths alias one frame into the buddy
+  freelist AND a PCP list (double handout -> `alloc_zeroed` over a
+  live kernel stack). `dealloc_pages` releases the claim (`in_pcp=0`)
+  after finalizing state/refcount; a duplicate racing that gap then
+  hits the non-ALLOC adopt check and panics.
+  Established: `memory/frame.rs:dealloc_pages` / `pcp_free_one` /
+  `pcp_free_huge` claim blocks (2026-12-11).
 
 **If you break this:** a missed/extra ref either leaks frames until
 OOM or frees a live frame into a second VA — the aliasing corruption
@@ -1357,6 +1384,43 @@ mapping at the old VA after `mremap`; freeing the orphaned PT UAFs
 lock-free CAS spinners.
 
 ---
+
+**Audit outcome (2026-12-11, `docs/thp-maprange-audit.md`):** all 33
+`map_range`/`map_4k` caller rows classified. Since `f7124a7` the shared
+`ensure_table` refuses present-HUGE intermediates (`Err(AlreadyMapped)`),
+so no corruption-reachable site remains; the flip is blocked only on
+three semantic must-fixes (shmat fixed-address attach, io_uring_mmap
+MAP_FIXED replace, `sys_get_fb_info` error propagation -- sketches in
+the audit doc). `THP_ENABLED` stays `false` until those land AND a
+clean FF exec verdict on the merged tree.
+
+### 16.15 Voluntary-yield vs timer-tick discrimination is a hand-maintained return-address window
+
+`timer_tick_on_core` is entered from both `timer_rust_handler`
+(LAPIC) and `yield_rust_handler` (`int 0x81`) with no flag argument.
+The naked shim in `smp.rs` discriminates by return address (`[rsp]`
+at entry): yield iff the return address is within `YIELD_CALL_WINDOW`
+(0x80) bytes past `yield_rust_handler` start AND not within that
+window past `timer_rust_handler` start (unsigned compares, so a
+layout reorder wraps huge and can never alias). Measured on the
+2026-12-11 build: yield ret at +6 (fn 0x1f), timer ret at +0x4d0
+(fn 0x52b) -- >9x margin both sides. Yield-origin ticks bypass the
+MIN_RUN same-thread gate and force one pick excluding current, which
+is what lets a preempted RawSpinLock holder win the CPU back from
+spinning waiters (the `ffh_v13` FRAME_ALLOCATOR starvation class;
+the spinlock-side vruntime charge alone was insufficient).
+
+**Rules:**
+- If either handler's code before its `call timer_tick_on_core`
+  changes materially, re-measure both offsets (`nm`/`objdump` the
+  built `kernel.elf`) and re-check the 0x80 window in the same
+  change -- same discipline as §16.1.
+- The shim must stay naked (never inlined into a caller) so `[rsp]`
+  is exactly the caller's return address.
+
+**If you break this:** RawSpinLock tail-yields starve preempted
+holders again (2B-spin panic under FF-class thread churn), or timer
+ticks take the yield path and preemption selection degrades silently.
 
 ## Known Bugs (as of this writing)
 

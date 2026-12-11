@@ -118,6 +118,14 @@ kernel-detected fault, because the kernel kills the thread itself
 signal first would let the process print its own backtrace; that is
 still open.
 
+**2026-12-11 update:** the same exec-adjacent corruption signature
+(rip=0 saved kernel frames at sibling execve, victim rotating) is now
+the top Firefox blocker ("framezero", see Done block below). Suspect
+this 1-in-5 compositor death is the same family (both land immediately
+after another process's execve) — unproven; the frame-funnel
+instrumentation now in tree (framegate/tick checks/PCP pop diag) will
+catch it in the act on a compositor boot too.
+
 ## Fixed: an intermittent fault killed the compositor at startup
 
 **Symptom:** in roughly one boot in five the compositor dies before it
@@ -230,6 +238,62 @@ Summary of what was actually wrong (none of it was a compositor redraw bug):
 - Async submit: attempted, reverted (caused regressions); sync path with mitigations retained
 
 ---
+
+## Done 2026-12-11 — Firefox blocker batches I–VI + claim-first
+
+Six verifier-passed batches (details in git log merges + audit docs):
+
+- **Exec/frame lifetime**: cli-before-CAS RawSpinLock/SleepMutex
+  acquires; purge classification — Dead-class only for provably
+  guard-free sleepers, boundary death otherwise (closed the
+  FRAME_TO_KEY/BLK_DEV guard-holder wedges); park-arm identity pops;
+  `resume_frame_usable` framegate at all pick funnels + exit funnel +
+  morph-tail shape check; late exec frame build + no_preempt pin;
+  exec device-frame ownership (PageMeta DEVICE bit) + pre-exec VMA
+  snapshot destroy; failed-exec mm restore. Audits:
+  `docs/stack-zero-audit.md`, `docs/stackptr-writers-audit.md` (no
+  provable lifetime hole in owned globs).
+- **COW/fault**: CAS-classified ext zero-page + stack installs;
+  phys-0 copy guard; CAS mark_cow; copy-form FILE_CACHE sentinel
+  classified resident everywhere + PF pre-check routing (closed the
+  ld.so GLOB_DAT write-loss behind FF's memset IFUNC crash);
+  MADV_DONTNEED device-frame skip.
+- **IO/net**: blk bounded Sleep-slice parks (lost-INTx IoWait class
+  closed; pipelining still gated OFF pending retest); epoll
+  ONESHOT + producer edge generations (ET drain-refill closed for
+  pipes/unix/inet/eventfd/timerfd); AF_UNIX partial writes +
+  EPIPE/SIGPIPE; io_uring CR3 via switch_mm helpers.
+- **ABI/security**: MAP_DEVICE stripped from userspace mmap (was an
+  arbitrary-phys RW primitive; fbtest.c relied on it — needs a
+  /dev/fb0 route); futex WAKE_OP/bitset/robust-PI-bit masking, PI
+  ops honest ENOSYS (full pi_state plan:
+  `docs/futex-pi-audit-addendum.md`); sendmmsg + renameat2 flags +
+  ext4 rename via link/unlink; ENOSYS-hit trace (TEMP-DIAG) — FF
+  hits only rseq=334 ENOSYS in steady state (correct-by-design).
+- **Sched/locks**: SleepMutex tid-keyed reentry (was cpu-keyed
+  false panic); RawSpinLock waiter vruntime charge + voluntary-yield
+  forced pick (return-address shim, AGENTS §16.15); shootdown
+  per-round acks + ONLINE mask + frozen-heartbeat proceed;
+  FRAME->vmas lock inversion dropped.
+- **Allocator**: claim-first `in_pcp` CAS in all free paths
+  (duplicate-free cross-path alias now panics instead of
+  double-handing a frame, AGENTS §16.10); exec FS/GS zero +
+  arch_prctl store-then-wrmsr; FP snapshot from target buffer.
+- **vmstress**: FULL PASS incl EXECBURST+FORKCOW (~8s; was 600s
+  timeout), phases reordered EXECBURST-first.
+- **THP audit** (`docs/thp-maprange-audit.md`): all 33 map_range
+  callers classified; `ensure_table` refuses HUGE since f7124a7 so
+  no corruption-reachable site remains. Flip blocked on 3 semantic
+  must-fixes (shmat fixed-addr, io_uring_mmap MAP_FIXED, fb_info
+  Err propagation). Gate stays OFF.
+
+**Remaining FF blocker — "framezero":** a saved kernel frame arrives
+at iretq with rip=0/cs=8, victim rotating (shell/wrapper/FF-main —
+whoever is parked at a sibling execve). Fully instrumented 2026-12-11
+(framegate, tick checked-return, tick save-side, PCP pop, PageMeta
+meta dump): no funnel fires, i.e. the frame is valid at every check.
+Suspect same family as the compositor 1-in-5 signatures above
+(exec-adjacent corruption; unproven). Next: pin the writer.
 
 ## Tracked follow-up sub-projects (committed 2026-12-05)
 
@@ -356,26 +420,39 @@ tick off only when implemented and verified.
   interface dumps. Remaining: local-pid enumeration/lookup in
   child pidns, `/proc/<pid>/status` etc. Decided 2026-12-05 as a
   standalone sub-project after io_uring.
-- [ ] **Syscall compliance sweep + LTP-subset measurement** — 241/386
+- [ ] **Syscall compliance sweep + LTP-subset measurement** — ~264/386
   syscall numbers dispatched, many partial-semantics.
-  `docs/linux-vs-dragos-syscalls.md` tiers the missing 145 by impact.
+  `docs/linux-vs-dragos-syscalls.md` tiers the missing by impact.
   Sweep: audit every partial handler against Linux 6.12, fix by
   impact; stage a small LTP subset (like bwrap staging) and record
   pass/skip/fail per category here. No measured LTP % exists yet.
+  Method note (2026-12-11): the TEMP-DIAG `[enosys]` dispatch trace
+  (mod.rs) measures what real workloads actually hit — Firefox in
+  steady state hits only rseq(334) ENOSYS, which is correct-by-design
+  (glibc falls back). Prefer trace-driven targets over the static list.
 - [ ] **Browser graphics/content debug (Firefox now; Epiphany removed
   2026-12-06, 9c461b8)** — Epiphany/WebKit had `VK_ERROR_TOO_MANY_OBJECTS`
   + WebProcess crash loops; root causes found in
   `docs/epiphany-swapchain-investigation.md` (H4 frame-allocator
   free-list exhaustion was primary — fixed via sorted full coalescing;
   H1 deferred GEM_CLOSE ruled out by counters, H5/cleanup/counters
-  landed 96427d6). Firefox (official tarball) now staged instead:
-  launches clean (wrapper → firefox-bin, no panic/crash in 110 s
-  boots), page content not yet verified — guest has no TLS backend
-  ("TLS support is not available" in logs killed HTTPS loads; stage
-  glib-networking + TLS provider next), and startup still shows
-  occasional `VK_ERROR_TOO_MANY_OBJECTS` during GDK/Vulkan probe.
+  landed 96427d6). Firefox (official tarball) staged in /usr/lib/firefox;
+  verified 2026-12-11: reaches real HTTP/2 navigation activity
+  (socket transport, PR_Write, ReadSegments) in good runs under the
+  150s `--screenshot` oracle (FF159 removed `--dump-dom`; wrapper
+  verifies PNG magic/size, host-side exit 0 + valid 1280x800 PNG with
+  MOZ_WEBRENDER_SOFTWARE=1). TLS backend now staged (glib-networking
+  disk-sync fixed in build-fs.sh). Remaining blockers, in order:
+  (1) **framezero** — saved kernel frame rip=0 at exec churn, writer
+  unpinned despite full funnel instrumentation (see Done block above);
+  (2) FF-side first-data null-deref class (`OnDataAvailable`),
+  root unpinned, masked until (1) clears; (3) occasional
+  `VK_ERROR_TOO_MANY_OBJECTS` during GDK/Vulkan probe.
   Env matrix if needed: `GSK_RENDERER=cairo|gl`,
   `WEBKIT_DISABLE_DMABUF_RENDERER=1`, `LIBGL_ALWAYS_SOFTWARE=1`.
+  Zen Browser inherits the same Gecko flags in principle; stock FF
+  remains the target. After first clean load: niri pixel proof
+  (host/QMP screendump), then THP flip (3 must-fixes above).
 - [x] **io_uring completion (2026-12-06)** — Linux 6.12 opcode surface
   done: Hybrid C execution (inline NOP/restriction fast path in
   `consume_sq`, per-ring kernel workers with owner-mm pinning,

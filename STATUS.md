@@ -1,44 +1,49 @@
 # STATUS — DragOS (living snapshot, ≤50 lines; detail in docs/TODO.md)
 
 ## Current Focus
-- Firefox: now reaches real HTTP/2 navigation activity (socket
-  transport, PR_Write) reliably; dies under thread load on lock
-  holder-preemption/reentry class (Batch IV swarm running):
-  FRAME_ALLOCATOR holder starvation (rawspin-yield), SleepMutex
-  reentry, shootdown ack timeout cascade.
-- FF ENOSYS trace live: hits nr=179 timer_create, 307 sendmmsg,
-  82 renameat2 (quick-win unit), 334 rseq (correctly ENOSYS).
+- Firefox: reaches real HTTP/2 activity in good runs; still dies
+  early on ONE unpinned signature — a saved kernel frame arrives
+  at iretq with rip=0 (cs=8), victim = parent parked at a sibling
+  `execve`. Instrumented at every funnel (framegate, tick
+  checked-return, tick save-side, PCP pop, meta dump): none fire.
+  ffh_v19 (save-side diag) pending analysis.
+- Chain per merge: build → demand → correctness → vmstress → FF
+  (150s, --screenshot oracle + [enosys] trace) → niri pixels.
 
-## Working / Verified (main @ v12 merges)
-- Boot → SMP → draginit → shell; demand PASS (intermittent
-  first-run hang ~1/3, rerun always passes — unpinned flake).
-- vmstress FULL PASS ~8s incl EXECBURST/FORKCOW (twice on v10/v11).
-- Landed: cli-before-CAS acquires, purge classification, park-arm
-  identity pops, framegate (kernel-rip range), exec device-frame
-  ownership + VMA-snapshot destroy, CAS COW installs, blk bounded
-  Sleep-slice parks (lost-INTx class closed), MAP_DEVICE userspace
-  hole closed, exec FS/GS zero + arch_prctl store-then-wrmsr,
-  MADV_DONTNEED device skip, epoll producer edge gens, unix-stream
-  partial writes, TLS staging sync, FP target-buffer snapshot.
-- Verus 414/0; stackptr-writers + stack-zero audits: no provable
-  lifetime hole in owned globs (residual: GLOB_DAT slot loss =
-  runtime-mm reloc-write persistence, unpinned).
+## Working / Verified (main)
+- Boot → SMP → draginit → shell; ~264/386 syscalls dispatched.
+- vmstress FULL PASS ~8s incl EXECBURST/FORKCOW (repeated);
+  demand PASS (intermittent first-run hang ~1/3, rerun passes).
+- Landed 2026-12-11 (Batches I–VI + claim-first): cli-before-CAS
+  acquires; purge classification (guard-free sleepers only Dead);
+  park-arm identity pops; resume_frame_usable framegate + exit/
+  morph shape checks; exec device-frame ownership + pre-exec VMA
+  snapshot destroy; CAS COW installs incl copy-form FILE_CACHE
+  sentinel (GLOB_DAT write-loss closed); blk bounded Sleep-slice
+  parks (lost-INTx closed); MAP_DEVICE userspace hole closed;
+  exec FS/GS zero + arch_prctl store-then-wrmsr; MADV_DONTNEED
+  device skip; epoll ONESHOT + producer edge gens; unix-stream
+  partial writes + EPIPE/SIGPIPE; TLS disk staging; FP snapshot
+  from target buffer; SleepMutex tid-keyed reentry; RawSpinLock
+  vruntime charge + yield-pick forced pick (§16.15 shim);
+  shootdown per-round acks + ONLINE mask; sendmmsg + renameat2
+  flags + ext4 rename; claim-first in_pcp CAS in all free paths.
+- Verus: 414 verified, 0 errors / 20 modules; DRM pins 40/40.
 
 ## Broken / Blockers
-- FF lock-class deaths: FRAME_ALLOCATOR starvation, SleepMutex
-  reentry (Batch IV). FF memset IFUNC GLOB_DAT=0 crash (runtime-mm
-  write loss; loader/TLS/auxv proven sound).
-- THP flip NOT READY: 3 must-fix sketches in
-  docs/thp-maprange-audit.md (shmat fixed, io_uring_mmap, fb_info).
-- blk pipelining still gated OFF (wedge root-cause via blk-wake
-  slice changes may allow retest). PI futexes ENOSYS (glibc fake-
-  success on contended lock — full pi_state is the only safe path,
-  plan in docs/futex-pi-audit-addendum.md; FF trace: no PI hits yet).
-- ALSA capture hangs; mywima --no-gl loops; ~119 syscalls missing;
-  no overlayfs/eBPF/veth/iptables. fbtest.c relied on MAP_DEVICE
-  hole (now fails; needs /dev/fb0 route rework).
+- **framezero** (above): mechanism unpinned despite full funnel
+  instrumentation. Audits: docs/stack-zero-audit.md,
+  docs/stackptr-writers-audit.md (writers/lifetime sound).
+- FF downstream (masked): OnDataAvailable null-deref class.
+- THP flip NOT READY: 3 must-fixes in docs/thp-maprange-audit.md
+  (shmat fixed-addr, io_uring_mmap MAP_FIXED, fb_info Err).
+- blk pipelining gate OFF (wedge; retest after blk-wake rewrite).
+  PI futexes ENOSYS (plan: docs/futex-pi-audit-addendum.md; FF
+  trace shows no PI hits). fbtest.c broke with MAP_DEVICE fix.
+- ALSA capture hangs; mywima --no-gl loops; ~119 syscalls ENOSYS
+  (FF hits only rseq=334, correct-by-design); no overlayfs/eBPF.
 
 ## Next Step
-1. Batch IV merges → gated chain: build → demand → vmstress → FF.
-2. On clean FF exec+load: THP must-fixes (3 sketches) → flip gate.
-3. Screenshot PNG pixel proof → niri session/domain proof.
+1. Pin framezero writer (ffh_v19 diag), then FF to navigation.
+2. THP 3 must-fixes -> flip THP_ENABLED -> FF rerun.
+3. Screenshot PNG pixel proof -> niri session/domain proof.
