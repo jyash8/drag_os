@@ -1416,7 +1416,9 @@ pub fn demand_paging_fault_with_source(
 /// deliberately (its clear-flush-install sentinel protocol needs to
 /// exclude other installers across its recheck), so this loop must
 /// never overwrite a sentinel (not-present + COW bit): it spins,
-/// bounded, for the breaker to land, then fails 0.
+/// bounded (with interrupt-on slices so this CPU can ack the
+/// breaker's shootdown), then returns 2 so the retry routes
+/// through the PF handler's sentinel path instead of failing.
 pub fn demand_paging_fault_use_frame(
     cr2: u64,
     frame: shared::memory::address::PhysAddr,
@@ -1472,8 +1474,27 @@ pub fn demand_paging_fault_use_frame(
                 // COW clear-window sentinel: a sibling breaker is
                 // between clear-flush and install. Never overwrite
                 // it; spin bounded for the install to land, then
-                // classify the resident entry on the next pass.
-                core::hint::spin_loop();
+                // classify the resident entry on the next pass. The
+                // slice runs with interrupts ON (entry IF restored
+                // after): the breaker is in `flush_tlb_page_mm`
+                // waiting for this CPU's shootdown ack, and spinning
+                // at IF=0 (PF gate entry state) would mask that IPI
+                // forever — the window could never land. Same reason
+                // shootdown waits sti across the ack wait
+                // (`smp.rs` shootdown_common).
+                let saved_flags: u64;
+                unsafe {
+                    core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
+                }
+                crate::arch::x86_64::cpu::sti();
+                for _ in 0..64 {
+                    core::hint::spin_loop();
+                }
+                if saved_flags & 0x200 != 0 {
+                    crate::arch::x86_64::cpu::sti();
+                } else {
+                    crate::arch::x86_64::cpu::cli();
+                }
                 continue;
             }
             if obs & demand != 0 || obs & present == 0 {
@@ -1540,6 +1561,17 @@ pub fn demand_paging_fault_use_frame(
             core::hint::spin_loop();
         }
         let obs = slot.load(Ordering::Acquire);
+        if obs & present == 0 && obs & cow != 0 {
+            // Still sentinel after the full budget (breaker delayed
+            // beyond the interrupt-slice window): report loser
+            // success (2) rather than failing the fault. The caller
+            // drops its ref and retries the instruction, and the PF
+            // pre-check routes the sentinel correctly (write -> COW
+            // breaker, read -> retry until the install lands). The
+            // breaker always lands — it cannot die mid-handler, and
+            // we never overwrote its sentinel.
+            return 2;
+        }
         if obs & present != 0
             && obs & file_cache != 0
             && obs & addr_mask != want_addr
