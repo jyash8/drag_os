@@ -317,63 +317,127 @@ fn file_size_of(file: &Arc<SpinLock<OpenFile>>) -> u64 {
 /// cursor-free. Returns the number of bytes actually read.
 ///
 /// `buf` is zero-initialised; bytes not filled by the read remain zero, giving
-/// partial-last-page and beyond-EOF semantics. For InitrdFile and BlockFile the
-/// fd cursor is saved/restored so concurrent regular read() calls are not
-/// disturbed.
-/// Reads one page of a file into `buf`.
+/// partial-last-page and beyond-EOF semantics. For InitrdFile the memcpy runs
+/// under the OpenFile lock (pure memory copy — no sleep, and the `Vec` cannot
+/// be snapshotted out). For BlockFile the fd cursor is never touched (the
+/// read is absolute), so concurrent regular read() calls are not disturbed.
+/// For FsNode/BlockFile the OpenFile lock is dropped across the data read
+/// (see `read_vnode_snapshot`): `buf` is zero-initialised by the caller on
+/// the first attempt and re-zeroed before a retry.
 ///
 /// Returns `None` when the read *failed*, and `Some(n)` when it succeeded
 /// with `n` bytes read. The difference matters: a short read at the end of
 /// the file is normal (the rest of the page is zeros), but a failed read
 /// must not be turned into a page of zeros -- see the callers.
+fn read_vnode_snapshot(
+    file: &alloc::sync::Arc<SpinLock<OpenFile>>,
+    off: usize,
+    buf: &mut [u8],
+    log_magic: bool,
+) -> Option<usize> {
+    // What can be carried out from under the OpenFile lock. FsNode carries
+    // the node `Arc` (identity = `Arc::ptr_eq` on recheck); BlockFile
+    // carries its (start_sector, size) pair. Everything else is handled
+    // inline under the lock, exactly as before.
+    enum Snap {
+        Fs(alloc::sync::Arc<dyn crate::fs::vfs::FileNode>),
+        Block { start_sector: u64, size: usize },
+        Done(Option<usize>),
+    }
+
+    for attempt in 0..2 {
+        let snap = {
+            let f = file.lock();
+            match &f.vnode {
+                VNode::FsNode { node, .. } => Snap::Fs(node.clone()),
+                VNode::BlockFile { start_sector, size, .. } => Snap::Block {
+                    start_sector: *start_sector,
+                    size: *size,
+                },
+                // Cursor untouched: the copy is absolute-offset, and the
+                // old save/restore never modified it on this path.
+                VNode::InitrdFile { data, .. } => {
+                    if log_magic && off < 4096 {
+                        let magic = if data.len() >= 4 { alloc::format!("{:02x}{:02x}{:02x}{:02x}", data[0], data[1], data[2], data[3]) } else { alloc::format!("short") };
+                        crate::println!("[filemmap] InitrdFile read off={:#x} size={} magic={}", off, data.len(), magic);
+                    }
+                    let start = off.min(data.len());
+                    let remaining = data.len() - start;
+                    let to_copy = remaining.min(buf.len());
+                    if to_copy > 0 {
+                        buf[..to_copy].copy_from_slice(&data[start..start + to_copy]);
+                    }
+                    Snap::Done(Some(to_copy))
+                }
+                _ => Snap::Done(Some(0)),
+            }
+        };
+
+        match snap {
+            Snap::Done(r) => return r,
+            Snap::Block { start_sector, size } => {
+                if attempt > 0 {
+                    buf.fill(0);
+                }
+                let n = block_read_at(start_sector, size, off, buf);
+                // Identity recheck: the vnode must still be the same
+                // block file we snapshotted. On mismatch retry once
+                // from a fresh snapshot; a second mismatch fails the
+                // fault (existing fault-fail path) instead of mapping
+                // suspect bytes.
+                let same = {
+                    let f = file.lock();
+                    matches!(&f.vnode, VNode::BlockFile { start_sector: s2, size: z2, .. } if *s2 == start_sector && *z2 == size)
+                };
+                if same {
+                    return Some(n);
+                }
+            }
+            Snap::Fs(node) => {
+                if attempt > 0 {
+                    buf.fill(0);
+                }
+                // No OpenFile lock held across read_at: the node's own
+                // locking applies (ext4 snapshots under its inode lock,
+                // drops it for the data read, and rechecks its mutation
+                // generation — see Ext4Node::read_at).
+                let res = node.read_at(off, buf);
+                let same = {
+                    let f = file.lock();
+                    matches!(&f.vnode, VNode::FsNode { node: n2, .. } if alloc::sync::Arc::ptr_eq(n2, &node))
+                };
+                match res {
+                    Err(_) => return None,
+                    Ok(n) => {
+                        if !same {
+                            continue;
+                        }
+                        // A read that stops in the *middle* of the page is not a
+                        // page: the rest of the buffer stays zeroed and would be
+                        // mapped as if it were file content, and the program would
+                        // parse the zeros. Only a short read at the end of the file
+                        // is legitimate (the tail of the last page is zeros).
+                        let end = off.saturating_add(n);
+                        if n < buf.len() && end < node.size() {
+                            return None;
+                        }
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads one page of a file into `buf`. See `read_vnode_snapshot` for the
+/// snapshot-drop-recheck discipline and the `None` vs `Some(0)` semantics.
 fn read_file_page(
     file: &alloc::sync::Arc<SpinLock<OpenFile>>,
     off: usize,
     buf: &mut [u8; 4096],
 ) -> Option<usize> {
-    let mut f = file.lock();
-    match &mut f.vnode {
-        VNode::InitrdFile { data, cursor } => {
-            if off < 4096 {
-                let magic = if data.len() >= 4 { alloc::format!("{:02x}{:02x}{:02x}{:02x}", data[0], data[1], data[2], data[3]) } else { alloc::format!("short") };
-                crate::println!("[filemmap] InitrdFile read off={:#x} size={} magic={}", off, data.len(), magic);
-            }
-            let save = *cursor;
-            let start = off.min(data.len());
-            let remaining = data.len() - start;
-            let to_copy = remaining.min(buf.len());
-            if to_copy > 0 {
-                buf[..to_copy].copy_from_slice(&data[start..start + to_copy]);
-            }
-            *cursor = save;
-            Some(to_copy)
-        }
-        VNode::BlockFile { start_sector, size, cursor, .. } => {
-            let save = *cursor;
-            *cursor = off.min(*size);
-            let n = block_read_at(*start_sector, *size, *cursor, buf);
-            *cursor = save;
-            Some(n)
-        }
-        VNode::FsNode { node, .. } => match node.read_at(off, buf) {
-            Ok(n) => {
-                // A read that stops in the *middle* of the page is not a
-                // page: the rest of the buffer stays zeroed and would be
-                // mapped as if it were file content, and the program would
-                // parse the zeros. Only a short read at the end of the file
-                // is legitimate (the tail of the last page is zeros).
-                let end = off.saturating_add(n);
-                if n < buf.len() && end < node.size() {
-                    return None;
-                }
-                Some(n)
-            }
-            // A failed read is *not* a short read: the caller must not
-            // present the zeros as file content.
-            Err(_) => None,
-        },
-        _ => Some(0),
-    }
+    read_vnode_snapshot(file, off, buf, true)
 }
 
 /// Ranged read for fault-around prefetch: same semantics as
@@ -383,38 +447,7 @@ fn read_file_range(
     off: usize,
     buf: &mut [u8],
 ) -> Option<usize> {
-    let mut f = file.lock();
-    match &mut f.vnode {
-        VNode::InitrdFile { data, cursor } => {
-            let save = *cursor;
-            let start = off.min(data.len());
-            let remaining = data.len() - start;
-            let to_copy = remaining.min(buf.len());
-            if to_copy > 0 {
-                buf[..to_copy].copy_from_slice(&data[start..start + to_copy]);
-            }
-            *cursor = save;
-            Some(to_copy)
-        }
-        VNode::BlockFile { start_sector, size, cursor, .. } => {
-            let save = *cursor;
-            *cursor = off.min(*size);
-            let n = block_read_at(*start_sector, *size, *cursor, buf);
-            *cursor = save;
-            Some(n)
-        }
-        VNode::FsNode { node, .. } => match node.read_at(off, buf) {
-            Ok(n) => {
-                let end = off.saturating_add(n);
-                if n < buf.len() && end < node.size() {
-                    return None;
-                }
-                Some(n)
-            }
-            Err(_) => None,
-        },
-        _ => Some(0),
-    }
+    read_vnode_snapshot(file, off, buf, false)
 }
 
 /// Fault-around bulk prefetch (Ferrite/Linux filemap_fault shape): one
