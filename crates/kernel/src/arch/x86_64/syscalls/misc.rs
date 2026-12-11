@@ -212,6 +212,42 @@ const FUTEX_CMD_MASK: i32 = !(FUTEX_PRIVATE_FLAG
     | FUTEX_ROBUST_LIST32_FLAG);
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
+// TEMP-DIAG (ENOSYS audit): once-per-boot log line per unimplemented PI
+// futex op, paired with the generic `[enosys] nr=202` line from
+// `syscalls/mod.rs`. Delete with that block after the FF audit run.
+// Op numbers verified against host <linux/futex.h> (and matching the
+// constants above): LOCK_PI=6, UNLOCK_PI=7, TRYLOCK_PI=8,
+// WAIT_REQUEUE_PI=11, CMP_REQUEUE_PI=12, LOCK_PI2=13. In the log line
+// `op=` is the flag-stripped cmd and `sub=` is the raw futex_op argument
+// (FUTEX_PRIVATE_FLAG / FUTEX_CLOCK_REALTIME bits intact).
+static ENOSYS_FUTEX_LOCK_PI_SEEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static ENOSYS_FUTEX_UNLOCK_PI_SEEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static ENOSYS_FUTEX_TRYLOCK_PI_SEEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static ENOSYS_FUTEX_WAIT_REQUEUE_PI_SEEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static ENOSYS_FUTEX_CMP_REQUEUE_PI_SEEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static ENOSYS_FUTEX_LOCK_PI2_SEEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn enosys_futex_pi_trace(cmd: i32, futex_op: i32) {
+    let seen = match cmd {
+        FUTEX_LOCK_PI => &ENOSYS_FUTEX_LOCK_PI_SEEN,
+        FUTEX_UNLOCK_PI => &ENOSYS_FUTEX_UNLOCK_PI_SEEN,
+        FUTEX_TRYLOCK_PI => &ENOSYS_FUTEX_TRYLOCK_PI_SEEN,
+        FUTEX_WAIT_REQUEUE_PI => &ENOSYS_FUTEX_WAIT_REQUEUE_PI_SEEN,
+        FUTEX_CMP_REQUEUE_PI => &ENOSYS_FUTEX_CMP_REQUEUE_PI_SEEN,
+        FUTEX_LOCK_PI2 => &ENOSYS_FUTEX_LOCK_PI2_SEEN,
+        _ => return,
+    };
+    if !seen.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        crate::dprintln!("[enosys] futex op={} sub={}", cmd, futex_op);
+    }
+}
+
 pub(super) fn sys_futex(
     uaddr: *mut u32,
     futex_op: i32,
@@ -243,6 +279,9 @@ pub(super) fn sys_futex(
     if (futex_op & FUTEX_CLOCK_REALTIME) != 0
         && !matches!(cmd, FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI | FUTEX_LOCK_PI2)
     {
+        // TEMP-DIAG: PI ops carrying CLOCK_REALTIME return here, before
+        // the match below; log them too (no-op for non-PI cmds).
+        enosys_futex_pi_trace(cmd, futex_op);
         return ENOSYS;
     }
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("[FUTEX] op={:#x} cmd={} uaddr={:p} val={} to_ptr={:#x} pid={}", futex_op, cmd, uaddr, val, _timeout_ptr, caller_pid); }
@@ -472,6 +511,13 @@ pub(super) fn sys_futex(
         // Linux returns -ENOSYS. The old `_ => 0` stub reported success
         // for all of them -- including contended FUTEX_LOCK_PI, which
         // told the waiter it owned a lock another thread still held.
+        // TEMP-DIAG: log PI hits once per op (see helper above); still
+        // -ENOSYS, no behaviour change.
+        FUTEX_LOCK_PI | FUTEX_UNLOCK_PI | FUTEX_TRYLOCK_PI
+        | FUTEX_WAIT_REQUEUE_PI | FUTEX_CMP_REQUEUE_PI | FUTEX_LOCK_PI2 => {
+            enosys_futex_pi_trace(cmd, futex_op);
+            ENOSYS
+        }
         _ => ENOSYS,
     }
 }
