@@ -70,13 +70,17 @@ pub(super) fn sys_sysinfo(info_ptr: *mut u8) -> u64 {
 }
 
 pub(super) fn sys_set_robust_list(head_ptr: u64, _len: usize) -> u64 {
+    // Linux: exactly sizeof(struct robust_list_head) == 24, else EINVAL.
+    if _len != 24 {
+        return EINVAL;
+    }
     if let Some(t) = crate::tasks::current_thread() {
         t.lock().robust_list_head = head_ptr;
     }
     0
 }
 
-pub(super) fn sys_get_robust_list(pid: i32, head_ptr_ptr: u64, _len_ptr: u64) -> u64 {
+pub(super) fn sys_get_robust_list(pid: i32, head_ptr_ptr: u64, len_ptr: u64) -> u64 {
     if !validate_user_write_range(head_ptr_ptr, 8) {
         return EFAULT;
     }
@@ -100,6 +104,16 @@ pub(super) fn sys_get_robust_list(pid: i32, head_ptr_ptr: u64, _len_ptr: u64) ->
             None => return ESRCH,
         }
     };
+    // Linux writes the head size to len_ptr (EFAULT if bad) before head.
+    if len_ptr != 0 {
+        if !validate_user_write_range(len_ptr, 8) {
+            return EFAULT;
+        }
+        // SAFETY: range validated above; syscall context under caller mm.
+        unsafe {
+            (len_ptr as *mut u64).write_volatile(24);
+        }
+    }
     // SAFETY: range validated above; write in syscall context under
     // the caller's mm (fixup uaccess write lands with the uaccess task).
     unsafe {
@@ -169,10 +183,35 @@ const FUTEX_WAIT: i32 = 0;
 const FUTEX_WAKE: i32 = 1;
 const FUTEX_REQUEUE: i32 = 3;
 const FUTEX_CMP_REQUEUE: i32 = 4;
+const FUTEX_WAKE_OP: i32 = 5;
+// PI ops (6 LOCK_PI, 7 UNLOCK_PI, 8 TRYLOCK_PI, 11 WAIT_REQUEUE_PI,
+// 12 CMP_REQUEUE_PI, 13 LOCK_PI2) are intentionally NOT implemented:
+// DragOS has no rtmutex/pi_state/boost machinery. They fall to the
+// ENOSYS catch-all below -- never fake success, which told contended
+// PI waiters they owned a lock still held by another thread.
+#[allow(dead_code)]
+const FUTEX_LOCK_PI: i32 = 6;
+#[allow(dead_code)]
+const FUTEX_UNLOCK_PI: i32 = 7;
+#[allow(dead_code)]
+const FUTEX_TRYLOCK_PI: i32 = 8;
 const FUTEX_WAIT_BITSET: i32 = 9;
 const FUTEX_WAKE_BITSET: i32 = 10;
+const FUTEX_WAIT_REQUEUE_PI: i32 = 11;
+#[allow(dead_code)]
+const FUTEX_CMP_REQUEUE_PI: i32 = 12;
+const FUTEX_LOCK_PI2: i32 = 13;
 const FUTEX_PRIVATE_FLAG: i32 = 128;
 const FUTEX_CLOCK_REALTIME: i32 = 256;
+const FUTEX_ROBUST_UNLOCK_FLAG: i32 = 512;
+const FUTEX_ROBUST_LIST32_FLAG: i32 = 1024;
+// Linux FUTEX_CMD_MASK: strip every flag bit, not just PRIVATE/CLOCKRT,
+// so e.g. FUTEX_WAKE|FUTEX_ROBUST_UNLOCK still decodes as WAKE.
+const FUTEX_CMD_MASK: i32 = !(FUTEX_PRIVATE_FLAG
+    | FUTEX_CLOCK_REALTIME
+    | FUTEX_ROBUST_UNLOCK_FLAG
+    | FUTEX_ROBUST_LIST32_FLAG);
+const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
 pub(super) fn sys_futex(
     uaddr: *mut u32,
@@ -182,18 +221,31 @@ pub(super) fn sys_futex(
     _uaddr2: *mut u32,
     val3: u32,
 ) -> u64 {
+    // Linux get_futex_key: natural (4-byte) alignment is EINVAL,
+    // checked before the address is accessed.
+    if (uaddr as u64) & 3 != 0 {
+        return EINVAL;
+    }
     if !validate_user_read_range(uaddr as u64, 4) {
         return EFAULT;
     }
     let caller_pid = crate::tasks::current_thread()
         .map(|t| crate::tasks::thread_process(&t).lock().pid)
         .unwrap_or(0);
-    let cmd = futex_op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    let cmd = futex_op & FUTEX_CMD_MASK;
     // A shared futex (no FUTEX_PRIVATE_FLAG) is backed by MAP_SHARED memory and
     // can be woken by any process; a private futex is per-process. This flag is
     // threaded into the waiter record and the wake/requeue matchers so cross-process
     // wakes match regardless of pid.
     let private = (futex_op & FUTEX_PRIVATE_FLAG) != 0;
+    // Linux do_futex: CLOCK_REALTIME outside WAIT_BITSET /
+    // WAIT_REQUEUE_PI / LOCK_PI2 is ENOSYS (LOCK_PI forces CLOCKRT
+    // internally for its absolute timeout; unimplemented here anyway).
+    if (futex_op & FUTEX_CLOCK_REALTIME) != 0
+        && !matches!(cmd, FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI | FUTEX_LOCK_PI2)
+    {
+        return ENOSYS;
+    }
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("[FUTEX] op={:#x} cmd={} uaddr={:p} val={} to_ptr={:#x} pid={}", futex_op, cmd, uaddr, val, _timeout_ptr, caller_pid); }
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
@@ -213,7 +265,11 @@ pub(super) fn sys_futex(
             // Mesa/llvmpipe's timed waits — never spin in a syscall again.
             // Deadline unit is timer ticks (~1ms); sub-ms timeouts expire on
             // the next tick (~1ms late), which condvar users tolerate.
-            let deadline = if _timeout_ptr != 0 && validate_user_read_range(_timeout_ptr, 16) {
+            if _timeout_ptr != 0 && !validate_user_read_range(_timeout_ptr, 16) {
+                // Linux get_timespec64 failure is EFAULT, not an endless wait.
+                return EFAULT;
+            }
+            let deadline = if _timeout_ptr != 0 {
                 let mut tsb = [0u8; 16];
                 if crate::memory::uaccess::copy_from_user(&mut tsb, _timeout_ptr).is_err() {
                     return EFAULT;
@@ -249,6 +305,7 @@ pub(super) fn sys_futex(
                 deadline,
                 pid: caller_pid,
                 private,
+                bitset: if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY },
             });
             // Woken: value changed (WAKE or racing store) -> success; past
             // deadline with value unchanged -> the tick sweep expired us.
@@ -272,10 +329,19 @@ pub(super) fn sys_futex(
                 return EINVAL;
             }
             let count = val as usize;
-            let woken = crate::tasks::wake_futex_waiters(uaddr as u64, count, caller_pid, private);
+            // Linux: plain WAKE forces MATCH_ANY; WAKE_BITSET uses val3.
+            let wake_bitset = if cmd == FUTEX_WAKE_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
+            let woken = crate::tasks::wake_futex_waiters_bitset(uaddr as u64, count, caller_pid, private, wake_bitset);
             woken as u64
         }
         FUTEX_CMP_REQUEUE => {
+            // Linux futex_requeue: nr_wake/nr_requeue are signed ints.
+            if (val as i32) < 0 || (_timeout_ptr as u32 as i32) < 0 {
+                return EINVAL;
+            }
+            if (_uaddr2 as u64) & 3 != 0 {
+                return EINVAL;
+            }
             if _uaddr2.is_null() || !validate_user_read_range(_uaddr2 as u64, 4) {
                 return EFAULT;
             }
@@ -299,6 +365,12 @@ pub(super) fn sys_futex(
             (woken + requeued) as u64
         }
         FUTEX_REQUEUE => {
+            if (val as i32) < 0 || (_timeout_ptr as u32 as i32) < 0 {
+                return EINVAL;
+            }
+            if (_uaddr2 as u64) & 3 != 0 {
+                return EINVAL;
+            }
             if _uaddr2.is_null() || !validate_user_read_range(_uaddr2 as u64, 4) {
                 return EFAULT;
             }
@@ -314,7 +386,93 @@ pub(super) fn sys_futex(
             );
             (woken + requeued) as u64
         }
-        _ => 0,
+        FUTEX_WAKE_OP => {
+            // Linux futex_wake_op(uaddr, nr_wake=val, uaddr2,
+            // nr_wake2=val2 [the timeout-arg slot], encoded op in val3):
+            // atomically RMW *uaddr2, always wake up to `val` waiters on
+            // uaddr, and up to nr_wake2 more on uaddr2 iff the OLD value
+            // satisfied CMP vs cmparg. Returns the total woken.
+            if (_uaddr2 as u64) & 3 != 0 {
+                return EINVAL;
+            }
+            if _uaddr2.is_null() || !validate_user_read_range(_uaddr2 as u64, 4) {
+                return EFAULT;
+            }
+            // Encoding (linux/futex.h FUTEX_OP): op=bits28-30 (bit31 is
+            // FUTEX_OP_OPARG_SHIFT), cmp=bits24-27, oparg=bits12-23 and
+            // cmparg=bits0-11, the latter two sign-extended 12-bit.
+            let wake_op = (val3 >> 28) & 0x7;
+            let wake_cmp = (val3 >> 24) & 0xf;
+            let mut oparg = (val3 >> 12) & 0xfff;
+            if oparg & 0x800 != 0 {
+                oparg -= 0x1000;
+            }
+            let mut oparg = oparg as i32;
+            let mut cmparg = val3 & 0xfff;
+            if cmparg & 0x800 != 0 {
+                cmparg -= 0x1000;
+            }
+            let cmparg = cmparg as i32;
+            if val3 & 0x8000_0000 != 0 {
+                // OPARG_SHIFT: Linux masks an out-of-range shift to
+                // 5 bits (with a ratelimited warning) instead of failing.
+                oparg = 1i32 << (oparg & 31);
+            }
+            if wake_op > 4 || wake_cmp > 5 {
+                // Linux: bad op is -ENOSYS from the arch atomic (no RMW
+                // performed); bad cmp is -ENOSYS after the RMW. Checking
+                // both up front differs only for already-broken callers.
+                return ENOSYS;
+            }
+            let addr2 = _uaddr2 as u64;
+            let oldval = loop {
+                let cur = match crate::memory::uaccess::read::<u32>(addr2) {
+                    Ok(v) => v,
+                    Err(_) => return EFAULT,
+                };
+                let new = match wake_op {
+                    0 => oparg as u32,
+                    1 => cur.wrapping_add(oparg as u32),
+                    2 => cur | oparg as u32,
+                    3 => cur & !(oparg as u32),
+                    _ => cur ^ (oparg as u32),
+                };
+                match crate::memory::uaccess::cmpxchg32(addr2, cur, new) {
+                    Ok(prev) if prev == cur => break cur as i32,
+                    Ok(_) => continue,
+                    Err(_) => return EFAULT,
+                }
+            };
+            // FUTEX_OP_CMP_*: EQ=0 NE=1 LT=2 GE=3 LE=4 GT=5 (signed).
+            let cmp_true = match wake_cmp {
+                0 => oldval == cmparg,
+                1 => oldval != cmparg,
+                2 => oldval < cmparg,
+                3 => oldval >= cmparg,
+                4 => oldval <= cmparg,
+                _ => oldval > cmparg,
+            };
+            let mut woken = crate::tasks::wake_futex_waiters(
+                uaddr as u64,
+                val as usize,
+                caller_pid,
+                private,
+            );
+            if cmp_true {
+                woken += crate::tasks::wake_futex_waiters(
+                    addr2,
+                    _timeout_ptr as u32 as usize,
+                    caller_pid,
+                    private,
+                );
+            }
+            woken as u64
+        }
+        // Valid-but-unimplemented PI ops, FUTEX_FD, and invalid ops:
+        // Linux returns -ENOSYS. The old `_ => 0` stub reported success
+        // for all of them -- including contended FUTEX_LOCK_PI, which
+        // told the waiter it owned a lock another thread still held.
+        _ => ENOSYS,
     }
 }
 

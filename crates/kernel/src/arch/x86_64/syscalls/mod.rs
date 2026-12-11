@@ -704,6 +704,7 @@ pub extern "C" fn syscall_rust_handler(
                         deadline: u64::MAX,
                         pid: my_pid,
                         private: false,
+                        bitset: u32::MAX,
                     });
                 }
                 let e = entry.error.load(core::sync::atomic::Ordering::Acquire);

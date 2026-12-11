@@ -35,6 +35,9 @@
   `map_demand_range`) — promotion must not widen until it closes (§16.14).
 - ALSA capture open hangs; mywima crash-loops under `--no-gl`;
   ~122 syscalls unimplemented; no overlayfs/eBPF/veth/iptables.
+- PI futexes unimplemented (ENOSYS, was fake-success 0): no rtmutex/
+  boost/pi_state — audit+design in /tmp/opencode/audit-futex-pi.md.
+  WAKE_OP, bitset matching, robust-list PI-bit masking landed.
 
 ## Next Step
 1. Merge batch IV branches (`thp-reenable`, `ptl`, `smt-place`).
