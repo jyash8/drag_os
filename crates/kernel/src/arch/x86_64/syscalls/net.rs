@@ -2099,6 +2099,11 @@ pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_
         let nb = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
         match sock_write(&sock, slice, nb) {
             Ok(n) => return n as u64,
+            // Linux send(): EPIPE raises SIGPIPE unless MSG_NOSIGNAL
+            // (matching sys_write's handle_sigpipe on the write path).
+            Err(e) if e == super::EPIPE && flags as i32 & MSG_NOSIGNAL == 0 => {
+                return super::handle_sigpipe();
+            }
             Err(e) => return e,
         }
     }
@@ -2385,64 +2390,142 @@ pub fn sock_write(
     sock_write_inner(sock, buf, nonblock)
 }
 
-fn sock_write_inner(
-    sock: &Arc<SpinLock<SockInner>>,
+/// Peer-closed predicate for stream sends (Linux `unix_stream_sendmsg`
+/// EPIPE conditions): our own write side shut down, peer fully closed
+/// (last SockInner dropped), or peer read side shut down (SHUT_RD --
+/// its readers are gone, so queued bytes would never be consumed;
+/// data already in the ring stays readable by the peer).
+fn unix_send_peer_closed(stream: &UnixStream, my_end: usize) -> bool {
+    let peer = my_end ^ 1;
+    stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0
+        || !stream.peer_open(my_end)
+        || stream.shutdown[peer].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
+}
+
+/// One chunk transfer into the peer direction's ring buffer -- the
+/// inner step of Linux `unix_stream_sendmsg` for SOCK_STREAM: copy
+/// `min(buf.len(), free space)` bytes (wrap-aware) and queue them as
+/// one RingMsg, so a stream write larger than the ring transfers in
+/// ring-sized chunks instead of never fitting at all. SCM_RIGHTS fds
+/// (`fds`, when Some) move into this chunk's RingMsg only when n > 0
+/// bytes were actually copied -- a would-block or EPIPE attempt
+/// consumes none, so a blocking retry still carries them on its
+/// first chunk. An fd-only sendmsg (empty buf, non-empty fds) queues
+/// a zero-length RingMsg carrying the fds (existing behaviour); an
+/// empty buf with no fds queues nothing and returns Ok(0) (a 0-byte
+/// write previously queued a no-fd zero-length message that
+/// `sock_read_inner` could never consume -- a permanent wedge).
+///
+/// Returns Ok(n) with n > 0 copied, Ok(0) for the empty cases above,
+/// Err(EAGAIN) when the ring is full (nothing copied; the caller
+/// parks if blocking), or Err(EPIPE) when the peer is closed for
+/// writing. No locks are held on return.
+fn unix_stream_send_chunk(
+    stream: &Arc<UnixStream>,
+    my_end: usize,
     buf: &[u8],
-    nonblock: bool,
+    fds: &mut Option<Vec<Arc<SpinLock<OpenFile>>>>,
 ) -> Result<usize, u64> {
-    loop {
-        {
-            let s = sock.lock();
-            let (stream, my_end) = match &s.kind {
-                SockKind::Connected(st, e) => (st.clone(), *e),
-                _ => return Err(ENOTSOCK),
-            };
-            let peer = my_end ^ 1;
-            // EPIPE: own SHUT_WR, peer fully closed, or peer SHUT_RD
-            // (its readers are gone — Linux unix send gives EPIPE).
-            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0
-                || !stream.peer_open(my_end)
-                || stream.shutdown[peer].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
-            {
-                return Err(super::EPIPE);
-            }
-            let mut q = stream.bufs[peer].lock();
-            if buf.len() <= RING_BUF_SIZE - q.count {
-                // Copy into ring at tail, wrap-aware. Zero heap allocation on hot path.
-                let mut written = 0;
-                let mut tail = q.tail;
-                while written < buf.len() {
-                    let chunk = (RING_BUF_SIZE - tail).min(buf.len() - written);
-                    q.buf[tail..tail + chunk].copy_from_slice(&buf[written..written + chunk]);
-                    tail = (tail + chunk) % RING_BUF_SIZE;
-                    written += chunk;
-                }
-                q.tail = tail;
-                q.count += buf.len();
+    if unix_send_peer_closed(stream, my_end) {
+        return Err(super::EPIPE);
+    }
+    let peer = my_end ^ 1;
+    let mut q = stream.bufs[peer].lock();
+    if buf.is_empty() {
+        if let Some(v) = fds {
+            if !v.is_empty() {
                 q.msgs.push_back(RingMsg {
-                    len: buf.len(),
-                    fds: Vec::new(),
+                    len: 0,
+                    fds: core::mem::take(v),
                 });
                 stream.buffered[peer]
                     .store(q.count, core::sync::atomic::Ordering::Release);
                 drop(q);
                 crate::tasks::wake_pipe_waiters();
-                wake_socket_id(unix_wake_id(&stream, peer));
-                let do_log = crate::tasks::current_thread()
-                    .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 10;
-                let len = buf.len();
-                drop(s);
-                if do_log {
-                    crate::dprintln!("[epiphany-write] len={} preview={:?}", len, &buf[..len.min(32)]);
-                }
-                return Ok(len);
+                wake_socket_id(unix_wake_id(stream, peer));
             }
         }
-        if nonblock {
-            return Err(EAGAIN);
-        }
-        block_current_thread(PendingBlock::PipeWait);
+        return Ok(0);
     }
+    let space = RING_BUF_SIZE - q.count;
+    if space == 0 {
+        return Err(EAGAIN);
+    }
+    let n = buf.len().min(space);
+    // Copy into ring at tail, wrap-aware. Zero heap allocation on hot path.
+    let mut written = 0;
+    let mut tail = q.tail;
+    while written < n {
+        let chunk = (RING_BUF_SIZE - tail).min(n - written);
+        q.buf[tail..tail + chunk].copy_from_slice(&buf[written..written + chunk]);
+        tail = (tail + chunk) % RING_BUF_SIZE;
+        written += chunk;
+    }
+    q.tail = tail;
+    q.count += n;
+    let chunk_fds = match fds {
+        Some(v) => core::mem::take(v),
+        None => Vec::new(),
+    };
+    q.msgs.push_back(RingMsg { len: n, fds: chunk_fds });
+    stream.buffered[peer]
+        .store(q.count, core::sync::atomic::Ordering::Release);
+    drop(q);
+    crate::tasks::wake_pipe_waiters();
+    wake_socket_id(unix_wake_id(stream, peer));
+    Ok(n)
+}
+
+fn sock_write_inner(
+    sock: &Arc<SpinLock<SockInner>>,
+    buf: &[u8],
+    nonblock: bool,
+) -> Result<usize, u64> {
+    let (stream, my_end) = {
+        let s = sock.lock();
+        match &s.kind {
+            SockKind::Connected(st, e) => (st.clone(), *e),
+            _ => return Err(ENOTSOCK),
+        }
+    };
+    // Linux stream semantics: transfer as much as fits, park on
+    // PipeWait while the ring is full (reader drains wake via
+    // wake_pipe_waiters), and only return short when nonblocking
+    // with no space or when the peer closes after partial progress.
+    // Never park forever on a write larger than the ring, and never
+    // report EAGAIN after bytes already copied (the caller would
+    // re-send them, duplicating the stream). No fds ride a plain
+    // write; the Option stays None.
+    let mut no_fds: Option<Vec<Arc<SpinLock<OpenFile>>>> = None;
+    let mut done = 0usize;
+    let result = loop {
+        match unix_stream_send_chunk(&stream, my_end, &buf[done..], &mut no_fds) {
+            Ok(n) => {
+                done += n;
+                if done == buf.len() || n == 0 {
+                    break Ok(done);
+                }
+            }
+            Err(e) if e == super::EPIPE && done > 0 => break Ok(done),
+            Err(e) if e == EAGAIN && !nonblock => {
+                block_current_thread(PendingBlock::PipeWait);
+            }
+            Err(e) => {
+                if e == EAGAIN && done > 0 {
+                    break Ok(done);
+                }
+                break Err(e);
+            }
+        }
+    };
+    if let Ok(n) = result {
+        let do_log = crate::tasks::current_thread()
+            .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 10;
+        if do_log {
+            crate::dprintln!("[epiphany-write] len={} preview={:?}", n, &buf[..n.min(32)]);
+        }
+    }
+    result
 }
 
 /// Readiness bits for poll/epoll: EPOLLIN | EPOLLOUT.
@@ -2871,52 +2954,55 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         return payload.len() as u64;
     }
 
+    // Connected-stream extraction. The pre-existing non-Connected arm
+    // returned EPIPE (preserved); netlink was handled above.
+    let (stream, my_end) = {
+        let s = sock.lock();
+        match &s.kind {
+            SockKind::Connected(st, e) => (st.clone(), *e),
+            _ => return super::EPIPE,
+        }
+    };
+    // Linux SOCK_STREAM sendmsg: chunked partial writes. Blocking
+    // sends loop until the whole payload is queued (parking on
+    // PipeWait while the ring is full -- reader drains wake us),
+    // nonblocking sends return the short count, or EAGAIN when
+    // nothing fits. SCM_RIGHTS fds ride the first chunk that
+    // actually copies bytes (an fd-only zero-length message queues
+    // as one unit, as before). Peer-closed before any byte: EPIPE +
+    // SIGPIPE unless MSG_NOSIGNAL (matching sys_write's
+    // handle_sigpipe); peer-closed after partial progress: short
+    // count, no signal.
+    let mut fds_opt = Some(fds);
+    let mut done = 0usize;
     loop {
-        {
-            let s = sock.lock();
-            let (stream, my_end) = match &s.kind {
-                SockKind::Connected(st, e) => (st.clone(), *e),
-                _ => return super::EPIPE,
-            };
-            let peer = my_end ^ 1;
-            if stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 2 != 0
-                || !stream.peer_open(my_end)
-                || stream.shutdown[peer].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
-            {
+        match unix_stream_send_chunk(&stream, my_end, &payload[done..], &mut fds_opt) {
+            Ok(n) => {
+                done += n;
+                if done == payload.len() || n == 0 {
+                    return done as u64;
+                }
+            }
+            Err(e) if e == super::EPIPE => {
+                if done > 0 {
+                    return done as u64;
+                }
+                if flags as i32 & MSG_NOSIGNAL == 0 {
+                    return super::handle_sigpipe();
+                }
                 return super::EPIPE;
             }
-            let mut q = stream.bufs[peer].lock();
-            if q.count + payload.len() > RING_BUF_SIZE {
-                let nonblock =
-                    s.nonblock || (flags as i32 & MSG_DONTWAIT != 0);
-                drop(q);
-                drop(s);
+            Err(e) if e == EAGAIN => {
+                let nonblock = sock.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
                 if nonblock {
+                    if done > 0 {
+                        return done as u64;
+                    }
                     return EAGAIN;
                 }
                 block_current_thread(PendingBlock::PipeWait);
-                continue;
             }
-            let plen = payload.len();
-            // Copy payload into ring at tail, wrap-aware. Zero heap allocation on hot path.
-            let mut written = 0;
-            let mut tail = q.tail;
-            while written < plen {
-                let chunk = (RING_BUF_SIZE - tail).min(plen - written);
-                q.buf[tail..tail + chunk]
-                    .copy_from_slice(&payload[written..written + chunk]);
-                tail = (tail + chunk) % RING_BUF_SIZE;
-                written += chunk;
-            }
-            q.tail = tail;
-            q.count += plen;
-            q.msgs.push_back(RingMsg { len: plen, fds });
-            stream.buffered[peer]
-                .store(q.count, core::sync::atomic::Ordering::Release);
-            drop(q);
-            crate::tasks::wake_pipe_waiters();
-            wake_socket_id(unix_wake_id(&stream, peer));
-            return plen as u64;
+            Err(e) => return e,
         }
     }
 }
