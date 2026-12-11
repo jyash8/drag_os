@@ -189,23 +189,82 @@ fn waker_cpu_busy(waker: usize, t: &crate::tasks::ThreadHandle) -> bool {
     now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
 }
 
+/// Record `t`'s dispatch CPU for cache-warm wake placement.
+/// Single writer: `smp::install_current_atomic` (the only funnel
+/// that installs a thread as a CPU's current). Lock-free atomic
+/// store via `data_ptr` — the `sched_state` pattern in
+/// `sched_rq.rs` — so install sites never take Thread.lock()
+/// (locks are already held there; see AGENTS.md §16.12).
+pub fn note_last_cpu(t: &crate::tasks::ThreadHandle, cpu: usize) {
+    // SAFETY: caller holds a ThreadHandle (Arc) for the whole
+    // access, so the Thread inside the SpinLock is alive;
+    // `last_cpu` is only ever touched atomically, so there is no
+    // data race on the word itself.
+    let cell = unsafe { &(*t.data_ptr()).last_cpu };
+    cell.store(cpu as u32, AtomicOrdering::Relaxed);
+}
+
+/// Last dispatch CPU of `t`, or `None` if never dispatched
+/// (`u32::MAX` sentinel from `Thread::new`). Out-of-range values
+/// are harmless: callers only compare against actual candidate
+/// CPUs (< ncpus).
+fn thread_last_cpu(t: &crate::tasks::ThreadHandle) -> Option<usize> {
+    // SAFETY: as `note_last_cpu`.
+    let v = unsafe { &(*t.data_ptr()).last_cpu }.load(AtomicOrdering::Relaxed);
+    if v == u32::MAX { None } else { Some(v as usize) }
+}
+
+/// Wake-placement ranking key for one eligible candidate (idle bit
+/// + empty RQ under probe): lower wins.
+/// - group 0: the thread's `last_cpu` (cache-warm — Ferrite
+///   `pick_target_cpu` order) AND idle-ish under the load gate
+///   (`load < waker_load`);
+/// - group 1: any other candidate passing the gate, ordered by
+///   lowest decayed-EWMA load;
+/// - group 2: fails the gate (`load >= waker_load`) — never
+///   migrated to, warmth does not bypass the gate.
+/// Ties (same group + load) keep rotation-after-waker order via
+/// the stable scan in `pick_wake_cpu`. Pure.
+fn wake_rank(cpu: usize, load: u64, last_cpu: Option<usize>, waker_load: u64) -> (u8, u64) {
+    if load >= waker_load {
+        (2, load)
+    } else if Some(cpu) == last_cpu {
+        (0, load)
+    } else {
+        (1, load)
+    }
+}
+
 /// Wake target CPU: the waker's CPU, unless it is busy and another
 /// CPU carries the idle hint with an empty RQ (`try_lock` probe) —
 /// then that CPU, claimed by clearing its idle bit so racing
 /// wakers spread instead of piling on (Ferrite `pick_target_cpu`
-/// shape, minus affinity/P-core/`last_cpu`, which DragOS lacks).
+/// shape, minus affinity/P-core, which DragOS lacks).
 /// Falls back to the waker on any doubt.
 ///
-/// Load-aware ranking among eligible candidates (idle bit + empty
-/// RQ under probe — eligibility unchanged): lowest decayed-EWMA
-/// load wins, ties keep rotation-after-waker order (the
-/// `try_steal` precedent) so equal-load wakers still spread. If
-/// the best candidate's load is >= the waker CPU's own effective
-/// load (decayed EWMA floored by instantaneous 1+queued — the
-/// runner counts even inside its first MIN_RUN window, before any
-/// EWMA sample), stay local: migrating to an equally loaded CPU
-/// only buys ping-pong. The claim-bit race is handled as before —
-/// a lost claim drops that candidate and retries the next-best.
+/// Ranking among eligible candidates (idle bit + empty RQ under
+/// probe — eligibility unchanged): the thread's `last_cpu` first
+/// when it is idle-ish (passes the load gate below — cache
+/// warmth), then lowest decayed-EWMA load, ties keep
+/// rotation-after-waker order (the `try_steal` precedent) so
+/// equal-load wakers still spread. If the best candidate's load
+/// is >= the waker CPU's own effective load (decayed EWMA floored
+/// by instantaneous 1+queued — the runner counts even inside its
+/// first MIN_RUN window, before any EWMA sample), stay local:
+/// migrating to an equally loaded CPU only buys ping-pong. The
+/// claim-bit race is handled as before — a lost claim drops that
+/// candidate and retries the next-best.
+///
+/// SMT-sibling preference is deferred: there is no topology
+/// source to consume — `smp::detect_cpu_count` records only MADT
+/// LocalApic `apic_id`+flags (no x2APIC entries), and CPUID use is
+/// leaf 1 / brand string only (no 0xB/0x1F/0x8000001E topology
+/// leaves), so SMT sibling pairs cannot be identified without
+/// new ACPI/CPUID parsing. When that lands, a sibling of the
+/// waker / `last_cpu` should join group 0 here (Linux
+/// `select_idle_cpu` shape); until then idle+empty candidates
+/// are treated as uniform. The simpler correct subset is the
+/// ranking above.
 fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
     let ncpus = crate::smp::CPU_COUNT.load(AtomicOrdering::Relaxed).min(crate::smp::MAX_CPUS);
     if ncpus <= 1 || !waker_cpu_busy(waker, t) {
@@ -244,17 +303,23 @@ fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
             _ => continue,
         }
     }
-    // Lowest load first; claim in ascending order until one claim
-    // succeeds (a lost claim means a racing waker took that idle
-    // bit — drop the candidate and retry the next-best).
+    // Rank by `wake_rank` (last_cpu-warmth group, then lowest
+    // load); claim in ascending order until one claim succeeds (a
+    // lost claim means a racing waker took that idle bit — drop
+    // the candidate and retry the next-best). `last_cpu == waker`
+    // cannot match: candidates exclude the waker by construction.
+    let last_cpu = thread_last_cpu(t);
     loop {
         if ncands == 0 {
             return waker;
         }
         let mut best = 0usize;
+        let mut best_key = wake_rank(cands[0].0, cands[0].1, last_cpu, waker_load);
         for i in 1..ncands {
-            if cands[i].1 < cands[best].1 {
+            let key = wake_rank(cands[i].0, cands[i].1, last_cpu, waker_load);
+            if key < best_key {
                 best = i;
+                best_key = key;
             }
         }
         let (cand, load) = cands[best];
@@ -782,6 +847,48 @@ mod tests {
         // Un-calibrated clock (half-life 0): never zero a live load.
         assert_eq!(decay_load(800, u64::MAX, 0), 800);
         assert_eq!(decay_load(0, u64::MAX, hl), 0);
+    }
+
+    #[test_case]
+    fn test_wake_rank_last_cpu_warmth_first() {
+        // Cache-warm last_cpu beats a colder but emptier candidate
+        // as long as it passes the load gate (Ferrite order).
+        assert_eq!(wake_rank(2, 200, Some(2), LOAD_SCALE * 2), (0, 200));
+        assert!(wake_rank(2, 200, Some(2), LOAD_SCALE * 2)
+            < wake_rank(1, 0, Some(2), LOAD_SCALE * 2));
+        // No recorded last_cpu (never dispatched): plain load order.
+        assert_eq!(wake_rank(2, 200, None, LOAD_SCALE * 2), (1, 200));
+        // Cold candidates: lowest load wins; equal loads tie and
+        // rotation order decides in the stable scan.
+        assert!(wake_rank(1, 10, Some(2), LOAD_SCALE * 2)
+            < wake_rank(3, 20, Some(2), LOAD_SCALE * 2));
+        assert_eq!(wake_rank(1, 10, Some(2), LOAD_SCALE * 2).1,
+                   wake_rank(3, 10, Some(2), LOAD_SCALE * 2).1);
+    }
+
+    #[test_case]
+    fn test_wake_rank_gate_not_bypassed_by_warmth() {
+        // load == waker_load fails the gate (>= stay-local), even
+        // for last_cpu: warmth never migrates to an equally
+        // loaded CPU. A passing cold candidate outranks it.
+        assert_eq!(wake_rank(2, LOAD_SCALE, Some(2), LOAD_SCALE), (2, LOAD_SCALE));
+        assert!(wake_rank(1, 0, Some(2), LOAD_SCALE)
+            < wake_rank(2, LOAD_SCALE, Some(2), LOAD_SCALE));
+        // last_cpu == waker cannot be a candidate (excluded by
+        // construction in pick_wake_cpu); if it were ranked it
+        // would merely be an ordinary passing candidate.
+        assert_eq!(wake_rank(0, 0, Some(0), LOAD_SCALE), (0, 0));
+    }
+
+    #[test_case]
+    fn test_last_cpu_note_and_sentinel() {
+        let h = crate::tasks::thread_handle(mk_thread(1, 0, 0));
+        // Fresh thread: u32::MAX sentinel reads as absent.
+        assert_eq!(thread_last_cpu(&h), None);
+        note_last_cpu(&h, 2);
+        assert_eq!(thread_last_cpu(&h), Some(2));
+        // Lock-free read agrees through the Thread lock too.
+        assert_eq!(h.lock().last_cpu.load(core::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test_case]
