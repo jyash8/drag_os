@@ -139,7 +139,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     } else if let Some((stream, end)) = &unix_end {
                                         push_watch(&mut socket_watches, (
                                             crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
-                                            crate::arch::x86_64::syscalls::net::PollSockKind::Unix(sock.clone()),
+                                            crate::arch::x86_64::syscalls::net::PollSockKind::Unix(Arc::downgrade(sock)),
                                         ));
                                     } else {
                                         watch_pipe = true;
@@ -151,7 +151,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     } else if let Some((stream, end)) = &unix_end {
                                         push_watch(&mut socket_watches, (
                                             crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
-                                            crate::arch::x86_64::syscalls::net::PollSockKind::Unix(sock.clone()),
+                                            crate::arch::x86_64::syscalls::net::PollSockKind::Unix(Arc::downgrade(sock)),
                                         ));
                                     } else {
                                         watch_pipe = true;
@@ -172,14 +172,14 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else {
-                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(Arc::downgrade(inet))));
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
                                     if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
                                     } else {
-                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(Arc::downgrade(inet))));
                                     }
                                 }
                                 // HUP/ERR always reported (Linux poll
@@ -199,14 +199,14 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if r {
                                         revents |= POLLIN;
                                     } else {
-                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(Arc::downgrade(udp))));
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
                                     if w {
                                         revents |= POLLOUT;
                                     } else {
-                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(Arc::downgrade(udp))));
                                     }
                                 }
                             }
