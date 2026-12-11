@@ -266,15 +266,21 @@ pub fn poll() {
     //
     // RX-arrival probe without a driver has_rx(): NET_RX_DIRTY is set
     // by the virtio-net INTx handler on every RX interrupt. Clear it
-    // once the locks are held (the early try_lock returns above leave
-    // it set for the idle loop), then swap-probe it between passes: an
+    // once the locks are held, then swap-probe it between passes: an
     // IRQ landing during a pass forces one more pass even if that pass
-    // quiesced before the frame arrived. Swapping (not loading)
+    // quiesced before the frame arrived. (The early try_lock returns
+    // above preserve the flag for tick/syscall entries; the idle-loop
+    // caller has already consumed it via its own swap in smp.rs
+    // before calling poll(), so on idle entry a failed try_lock does
+    // lose the edge here - bounded by the next unconditional tick
+    // poll, which re-probes the virtqueue.) Swapping (not loading)
     // consumes the edge, so a frame already drained by the pass that
     // raced the IRQ costs at most one extra no-op pass, not the whole
-    // budget. On budget exhaustion the flag is left as-is: if an IRQ
-    // landed during the final pass it stays set and the idle loop
-    // re-enters poll() immediately (Ferrite's PENDING re-arm);
+    // budget. On budget exhaustion with a pending edge the flag is
+    // restored set (rx_pending below): if the final pass was
+    // productive it was never swapped, and if it was quiescent the
+    // swap that observed the edge hands it back - either way the idle
+    // loop re-enters poll() immediately (Ferrite's PENDING re-arm);
     // otherwise the unconditional tick poll resumes next tick. The cap
     // is what stops TX/RX flood activity from holding the tick (or a
     // syscall) in poll() indefinitely: at most NET_POLL_BUDGET passes,
@@ -283,16 +289,27 @@ pub fn poll() {
     let now = Instant::from_millis(crate::time::TICKS.load(Ordering::Relaxed) as i64);
     NET_RX_DIRTY.swap(false, Ordering::Relaxed);
     let mut activity = false;
-    for _ in 0..NET_POLL_BUDGET {
+    let mut rx_pending = false;
+    for i in 0..NET_POLL_BUDGET {
         let did_something = iface.poll(now, &mut device, sockets);
         activity |= did_something;
         if did_something {
             continue;
         }
         if NET_RX_DIRTY.swap(false, Ordering::Relaxed) {
-            continue;
+            if i + 1 == NET_POLL_BUDGET {
+                // Budget exhausted on a quiescent pass that consumed
+                // a fresh RX edge: hand it back so the idle loop
+                // re-enters poll() instead of waiting for the tick.
+                rx_pending = true;
+            } else {
+                continue;
+            }
         }
         break;
+    }
+    if rx_pending {
+        NET_RX_DIRTY.store(true, Ordering::Relaxed);
     }
     if activity {
         crate::tasks::wake_pipe_waiters();
