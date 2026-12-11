@@ -2051,10 +2051,7 @@ fn ring_worker(ring_id: u64) -> ! {
         let item = ctx.inner.lock().work_queue.pop_front();
         match item {
             Some((sqe, resolved_file)) => {
-                let owner_cr3 = ctx.owner.lock().cr3;
-                unsafe {
-                    crate::arch::x86_64::cpu::write_cr3(owner_cr3);
-                }
+                crate::smp::switch_to_process(&ctx.owner);
                 crate::tasks::fault_stash_set_process(&ctx.owner);
                 // Run the op as the owner thread: syscall internals
                 // (open/close/statx/creds/dirfd resolution) key off
@@ -2079,13 +2076,13 @@ fn ring_worker(ring_id: u64) -> ! {
                     && ((sqe.ioprio & 1) != 0 || (sqe.rw_flags & 1) != 0);
                 let ud_copy = sqe.user_data;
                 if sqe.opcode == IORING_OP_TIMEOUT || sqe.opcode == IORING_OP_LINK_TIMEOUT {
-                    handle_timeout(&ctx, &sqe, owner_cr3);
+                    handle_timeout(&ctx, &sqe);
                 } else if sqe.opcode == IORING_OP_POLL_ADD {
-                    handle_poll(&ctx, &sqe, owner_cr3);
+                    handle_poll(&ctx, &sqe);
                 } else if sqe.opcode == IORING_OP_READ_MULTISHOT {
-                    handle_multishot_read(&ctx, &sqe, owner_cr3, resolved_file.as_ref());
+                    handle_multishot_read(&ctx, &sqe, resolved_file.as_ref());
                 } else if sqe.opcode == IORING_OP_RECV && (sqe.ioprio & IORING_RECV_MULTISHOT) != 0 {
-                    handle_multishot_recv(&ctx, &sqe, owner_cr3);
+                    handle_multishot_recv(&ctx, &sqe);
                 } else if sqe.opcode == IORING_OP_RECV && (sqe.flags & IOSQE_BUFFER_SELECT) != 0 {
                     handle_buffered_recv(&ctx, &sqe);
                 } else if multishot_accept {
@@ -2109,9 +2106,7 @@ fn ring_worker(ring_id: u64) -> ! {
                                 crate::tasks::set_current_thread(Some(t));
                             }
                             crate::tasks::block_current_thread(crate::tasks::PendingBlock::PipeWait);
-                            unsafe {
-                                crate::arch::x86_64::cpu::write_cr3(owner_cr3);
-                            }
+                            crate::smp::switch_to_process(&ctx.owner);
                             crate::tasks::fault_stash_set_process(&ctx.owner);
                             continue;
                         }
@@ -2128,9 +2123,7 @@ fn ring_worker(ring_id: u64) -> ! {
                     crate::tasks::set_current_thread(Some(t));
                 }
                 crate::tasks::fault_stash_clear();
-                unsafe {
-                    crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
-                }
+                crate::smp::switch_to_kernel_cr3();
             }
             None => {
                 if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
@@ -2151,10 +2144,8 @@ fn now_ticks() -> u64 {
     crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
 }
 
-fn repin_owner(ctx: &RingContext, owner_cr3: PhysAddr) {
-    unsafe {
-        crate::arch::x86_64::cpu::write_cr3(owner_cr3);
-    }
+fn repin_owner(ctx: &RingContext) {
+    crate::smp::switch_to_process(&ctx.owner);
     crate::tasks::fault_stash_set_process(&ctx.owner);
 }
 
@@ -2162,10 +2153,10 @@ fn repin_owner(ctx: &RingContext, owner_cr3: PhysAddr) {
 /// wakes it), then re-pin the owner mm. Used by the self-paced
 /// multishot/poll/timeout loops, which re-check their condition
 /// (data, cancellation, expiry) after every wake.
-fn park_sleep(ctx: &RingContext, owner_cr3: PhysAddr, ms: u64) {
+fn park_sleep(ctx: &RingContext, ms: u64) {
     let deadline = now_ticks().saturating_add(ms);
     crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
-    repin_owner(ctx, owner_cr3);
+    repin_owner(ctx);
 }
 
 fn is_cancelled(ctx: &RingContext, ud: u64) -> bool {
@@ -2198,7 +2189,7 @@ fn push_buffer_front(ctx: &RingContext, bgid: u16, e: (u32, u64, u32)) {
 /// LINK_TIMEOUT chain semantics are approximated: it behaves as a
 /// plain timeout on this ring (the linked predecessor has usually
 /// already completed by execution time in this dispatch design).
-fn handle_timeout(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
+fn handle_timeout(ctx: &RingContext, sqe: &IoUringSqe) {
     let ud = sqe.user_data;
     let flags = sqe.rw_flags;
     let abs = flags & IORING_TIMEOUT_ABS != 0;
@@ -2240,14 +2231,14 @@ fn handle_timeout(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
             deadline: now.saturating_add(slice),
         });
-        repin_owner(ctx, owner_cr3);
+        repin_owner(ctx);
     }
 }
 
 /// POLL_ADD (worker-intercepted): readiness sampled via the epoll
 /// probe in 2ms slices until the mask hits, cancelled, or (multishot,
 /// sqe->len bit0) the fd goes unready again. CQE res = revents.
-fn handle_poll(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
+fn handle_poll(ctx: &RingContext, sqe: &IoUringSqe) {
     let ud = sqe.user_data;
     let mask = sqe.rw_flags;
     let multi = sqe.len & IORING_POLL_ADD_MULTI != 0;
@@ -2277,11 +2268,11 @@ fn handle_poll(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
                 if super::epoll::check_fd_readiness(0, fd) & mask == 0 {
                     break;
                 }
-                park_sleep(ctx, owner_cr3, 2);
+                park_sleep(ctx, 2);
             }
             continue;
         }
-        park_sleep(ctx, owner_cr3, 2);
+        park_sleep(ctx, 2);
     }
     ctx.inner.lock().poll_active.remove(&ud);
 }
@@ -2293,7 +2284,6 @@ fn handle_poll(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
 fn handle_multishot_read(
     ctx: &RingContext,
     sqe: &IoUringSqe,
-    _owner_cr3: PhysAddr,
     resolved: Option<&Arc<SpinLock<OpenFile>>>,
 ) {
     let ud = sqe.user_data;
@@ -2345,7 +2335,7 @@ fn handle_multishot_read(
 /// non-blocking recvs into provided buffers (same completion/terminal
 /// rules as READ_MULTISHOT). EAGAIN parks briefly and retries, which
 /// is also what makes cancellation prompt.
-fn handle_multishot_recv(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAddr) {
+fn handle_multishot_recv(ctx: &RingContext, sqe: &IoUringSqe) {
     const MSG_DONTWAIT_F: u64 = 0x40;
     let ud = sqe.user_data;
     let bgid = sqe.buf_index;
@@ -2378,7 +2368,7 @@ fn handle_multishot_recv(ctx: &RingContext, sqe: &IoUringSqe, owner_cr3: PhysAdd
         ) as i64;
         if res == EAGAIN_NEG {
             push_buffer_front(ctx, bgid, (bid, baddr, blen));
-            park_sleep(ctx, owner_cr3, 2);
+            park_sleep(ctx, 2);
             continue;
         }
         if res < 0 {
@@ -2518,12 +2508,9 @@ fn post_cqe_retry(ctx: &RingContext, user_data: u64, res: i64, flags: u32) {
         if ctx.released.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let owner_cr3 = ctx.owner.lock().cr3;
         let deadline = now_ticks().saturating_add(1);
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
-        unsafe {
-            crate::arch::x86_64::cpu::write_cr3(owner_cr3);
-        }
+        crate::smp::switch_to_process(&ctx.owner);
         crate::tasks::fault_stash_set_process(&ctx.owner);
     }
 }
@@ -2667,12 +2654,9 @@ fn sqpoll_thread(ring_id: u64) -> ! {
             (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr)
         };
         if sq_u != 0 && cq_u != 0 && sqe_u != 0 {
-            let owner_cr3 = ctx.owner.lock().cr3;
-            repin_owner(&ctx, owner_cr3);
+            repin_owner(&ctx);
             let _ = consume_sq(&ctx, sq_u, sqe_u, u32::MAX);
-            unsafe {
-                crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
-            }
+            crate::smp::switch_to_kernel_cr3();
         }
         let deadline = now_ticks().saturating_add(1);
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
