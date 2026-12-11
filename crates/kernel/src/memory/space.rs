@@ -139,6 +139,21 @@ pub fn fork_address_space_with_vmas(
                 if !pde.is_present() {
                     continue;
                 }
+                if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    // Split the parent's huge PMD in place (identical
+                    // frames, 512 PTEs) so the copy below runs the
+                    // normal per-page COW marking on both sides and
+                    // the child never sees a PMD huge entry. Caller
+                    // holds mm WRITE (proc.rs fork/clone sites),
+                    // excluding fault-side installers, so no PT lock
+                    // is taken here; parent semantics are unchanged
+                    // and the caller's post-copy TLB flush (inside
+                    // mm WRITE) covers the COW markings on parent.
+                    if !split_pmd_huge_entry(pd.entry_mut(pdi), phys_offset, &mut allocator) {
+                        return Err(AllocError::OutOfMemory);
+                    }
+                }
+                let pde = *pd.entry(pdi);
                 let pt = unsafe { &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>() };
                 let child_pt_p = allocator.alloc_pages(1, PAGE_SIZE)?;
                 let child_pt =
@@ -356,7 +371,17 @@ pub fn destroy_address_space_with_vmas(
                         continue;
                     }
                     if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
-                        free_leaf(pde, &mut to_free);
+                        // 2MiB huge PMD (order-9 block, one ref per
+                        // page): put every page; last-ref pages are
+                        // collected below and freed count=1 each, and
+                        // the buddy coalesces them back to order 9.
+                        let base_pfn = (pde.address().as_u64() & !(HUGE_SIZE - 1)) >> 12;
+                        for i in 0..HUGE_PAGES {
+                            let pfn = base_pfn + i;
+                            if cow_put_page(pfn) {
+                                to_free.push(PhysAddr(pfn << 12));
+                            }
+                        }
                         continue;
                     }
                     let pt = &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -452,6 +477,15 @@ pub fn leaf_entry_current(vaddr: VirtAddr, phys_offset: u64) -> Option<&'static 
 /// different fixes. Reading the leaf is the only way to tell them apart, so
 /// this exists instead of callers re-deriving the walk inline.
 pub fn probe_leaf_pte(cr3: PhysAddr, vaddr: u64) -> Option<(u64, u64)> {
+    // Huge PMD: report the PMD's flags and the exact physical address
+    // of `vaddr` (base + in-chunk offset), so fault dispatch, mincore
+    // residency, mprotect COW probes and mremap's page copy all see a
+    // present leaf. NOTE: `sys_mremap`'s MAYMOVE branch still cannot
+    // *clear* a PMD via `mapper.unmap_4k` (mem.rs, outside this
+    // change's globs) — see the huge section header.
+    if let Some((base, flags)) = huge_pmd_cr3(cr3, vaddr) {
+        return Some((flags.bits(), base.0 + (vaddr & (HUGE_SIZE - 1))));
+    }
     let pml4: &'static mut PageTable =
         unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
     let pte = leaf_entry_mut(pml4, VirtAddr(vaddr), HHDM_BASE.0)?;
@@ -493,6 +527,469 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
 /// degrades to a benign extra COW copy; its loader caller holds
 /// FRAME_ALLOCATOR, which would invert PT -> FRAME).
 pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
+
+// ---- 2 MiB huge pages for aligned anonymous demand (first cut) ----
+//
+// Subset (simplicity criterion — deliberately narrow, fallback-heavy):
+// * Install only from `demand_paging_fault_with_source`'s anon path
+//   (fill.is_none()), only for a write fault exactly at a 2 MiB-aligned
+//   VA whose full chunk lies in ONE VMA passing
+//   `Vma::huge_chunk_eligible` (private Anonymous, non-growdown,
+//   PROT_READ|PROT_WRITE; never file/cache/device/shared/shm/stack/heap).
+// * Backing is one order-9 buddy block (512 pages, 2 MiB-aligned phys)
+//   zeroed wholesale; `alloc_pages` marks every page refcount=1, which
+//   is exactly the per-page PMD-entry accounting the rest of the kernel
+//   expects (one ref per 4K frame; split needs no refcount transfer).
+// * PMD slot empty -> CAS install, demand-CAS classification (present
+//   HUGE = already installed, loser frees its block; present PT =
+//   decline to 4K; not-present+COW sentinel = never overwrite).
+//   PMD slot holds a PT (the common case: `sys_mmap` pre-maps demand
+//   leaves via `map_demand_range`) -> PROMOTE only if all 512 leaves are
+//   still pure demand placeholders: sentinelize each leaf with a demand
+//   CAS (placeholder word -> COW-sentinel word carrying the global zero
+//   frame address, demand bit cleared) under PAGE_TABLE_INSTALL_LOCK,
+//   then CAS the PMD to the huge entry. Any present/foreign leaf aborts
+//   and rolls the sentinels back to their exact placeholder words
+//   (deterministic inverse; no lost writes are possible: the PMD is
+//   untouched until every leaf is sentinelized, sentinel writers spin
+//   on the demand-CAS loop and retry onto the huge entry, and the only
+//   plain-store writer, `cow_write_fault`, needs the PT lock we hold).
+//   The orphaned PT page is leaked on promotion (4 KiB per chunk):
+//   lock-free CAS spinners may still hold pointers into it, and there
+//   is no grace-period reclamation — freeing it would be a UAF.
+// * Split (below) is hooked at every partial-op site owned by this
+//   file: `unmap_user_range` pre-splits overlapping chunks, fork splits
+//   the parent PMD in place before the per-page COW copy, COW entry
+//   splits before the 4K walk, and teardown frees huge PMDs per-page.
+//   KNOWN EXCLUSION: `sys_mprotect`'s PTE loop lives in
+//   `arch/x86_64/syscalls/mem.rs` (outside this change's globs);
+//   `mapper.update_prot_4k` silently skips huge PMDs, so a protection
+//   downgrade over a huge chunk is not applied to the PMD (VMA prot
+//   still updates — stages that re-check VMA prot stay safe, raw
+//   stores through the stale RW PMD are not). `split_huge_at` is
+//   exported so that loop can split first with a one-line hook.
+//   `sys_mremap`'s MAYMOVE relocation copy likewise reads exact phys
+//   via the huge-aware `probe_leaf_pte`, but its `unmap_4k` loop cannot
+//   clear a PMD (pre-existing huge-blindness there, documented).
+// * Read faults never install huge (zero-page path unchanged, 4K); a
+//   read-first-touch of a chunk therefore disables promotion for it
+//   (a present zero/COW leaf aborts sentinelization) — accepted subset.
+
+const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
+const HUGE_PAGES: u64 = HUGE_SIZE / PAGE_SIZE;
+
+/// Copy of the PMD entry covering `vaddr` in `cr3` (None when an
+/// intermediate entry is missing or a 1G PDPT huge entry is in the way).
+fn pmd_entry_copy(cr3: PhysAddr, vaddr: u64) -> Option<PageTableEntry> {
+    let pml4: &PageTable = unsafe { &*(cr3 + HHDM_BASE.0).as_ptr::<PageTable>() };
+    let idx = VirtAddr(vaddr).indices();
+    let pml4e = *pml4.entry(idx.pml4);
+    if !pml4e.is_present() {
+        return None;
+    }
+    let pdpt: &PageTable =
+        unsafe { &*(pml4e.address() + HHDM_BASE.0).as_ptr::<PageTable>() };
+    let pdpte = *pdpt.entry(idx.pdpt);
+    if !pdpte.is_present() || pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return None;
+    }
+    let pd: &PageTable =
+        unsafe { &*(pdpte.address() + HHDM_BASE.0).as_ptr::<PageTable>() };
+    Some(*pd.entry(idx.pd))
+}
+
+/// Mutable PMD entry for `vaddr` in `cr3` (`'static` like
+/// `leaf_entry_cr3`: derived from a raw HHDM walk, transient use only).
+fn pmd_entry_cr3(cr3: PhysAddr, vaddr: VirtAddr) -> Option<&'static mut PageTableEntry> {
+    let pml4: &'static mut PageTable =
+        unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let idx = vaddr.indices();
+    let pml4e = *pml4.entry(idx.pml4);
+    if !pml4e.is_present() {
+        return None;
+    }
+    let pdpt = unsafe { &mut *(pml4e.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let pdpte = *pdpt.entry(idx.pdpt);
+    if !pdpte.is_present() || pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return None;
+    }
+    let pd = unsafe { &mut *(pdpte.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    Some(pd.entry_mut(idx.pd))
+}
+
+/// `(2MiB-aligned phys base, flags)` when `addr` is covered by a present
+/// 2 MiB PMD huge entry in `cr3`. Read-only probe shared by the
+/// huge-aware leaf queries below.
+fn huge_pmd_cr3(cr3: PhysAddr, addr: u64) -> Option<(PhysAddr, PageTableFlags)> {
+    let e = pmd_entry_copy(cr3, addr)?;
+    if e.is_present() && e.flags().contains(PageTableFlags::HUGE_PAGE) {
+        Some((
+            PhysAddr(e.address().as_u64() & !(HUGE_SIZE - 1)),
+            e.flags(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Interrupt-on spin slice for sentinel waits (demand-CAS shape): a
+/// waiter that spins at IF=0 would mask the shootdown IPI a sibling
+/// COW breaker is waiting on, so slices run with interrupts on.
+fn sentinel_spin_slice() {
+    let saved_flags: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
+    }
+    crate::arch::x86_64::cpu::sti();
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+    if saved_flags & 0x200 != 0 {
+        crate::arch::x86_64::cpu::sti();
+    } else {
+        crate::arch::x86_64::cpu::cli();
+    }
+}
+
+/// Split one huge PMD entry into a fresh PT of 512 PTEs over the same
+/// contiguous frames. Refcounts need no transfer: the order-9 block was
+/// marked refcount=1 per page at allocation, so each new PTE simply
+/// inherits its own page's existing reference. Caller must serialize
+/// the PMD (mm-write held, or PAGE_TABLE_INSTALL_LOCK held); on alloc
+/// failure the entry is untouched and false is returned.
+fn split_pmd_huge_entry(
+    pde: &mut PageTableEntry,
+    phys_offset: u64,
+    allocator: &mut impl FrameAllocator,
+) -> bool {
+    if !pde.is_present() || !pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return false;
+    }
+    let base = pde.address().as_u64() & !(HUGE_SIZE - 1);
+    let pt_phys = match allocator.alloc_pages(1, PAGE_SIZE) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    // Buddy frames are recycled, not zeroed: clear before publishing.
+    // (Every slot is rewritten below regardless; the clear also keeps
+    // any set_address/set_flags residue impossible.)
+    unsafe {
+        write_bytes((pt_phys + phys_offset).as_mut_ptr::<u8>(), 0, PAGE_SIZE as usize);
+    }
+    let pt = unsafe { &mut *(pt_phys + phys_offset).as_mut_ptr::<PageTable>() };
+    let flags = pde.flags() & !PageTableFlags::HUGE_PAGE;
+    for i in 0..512 {
+        let e = pt.entry_mut(i);
+        e.clear();
+        e.set_address(PhysAddr(base + (i as u64) * PAGE_SIZE));
+        e.set_flags(flags);
+    }
+    pde.set_address(pt_phys);
+    pde.clear_flags(PageTableFlags::HUGE_PAGE);
+    pde.set_flags(PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER);
+    true
+}
+
+/// Split the 2 MiB huge PMD covering `vaddr` in `cr3` (if any) into 512
+/// 4K PTEs. Same translation before/after, so no shootdown is needed
+/// for the split itself; callers that then clear/modify PTEs flush per
+/// their existing contracts. Caller must hold the mm lock (read for
+/// fault paths, write for unmap/fork paths) so teardown cannot race
+/// the walk; PAGE_TABLE_INSTALL_LOCK is taken internally for the
+/// publish. Returns true iff a huge entry was split.
+pub fn split_huge_at(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> bool {
+    match pmd_entry_copy(cr3, vaddr) {
+        Some(e) if e.is_present() && e.flags().contains(PageTableFlags::HUGE_PAGE) => {}
+        _ => return false,
+    }
+    let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+    let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(vaddr)) else {
+        return false;
+    };
+    let mut alloc = FRAME_ALLOCATOR.lock();
+    let ok = split_pmd_huge_entry(pmd, phys_offset, &mut *alloc);
+    if ok {
+        invlpg(vaddr);
+    }
+    ok
+}
+
+/// Sentinel word for one demand-placeholder leaf: COW sentinel (the
+/// word every installer classifies as "breaker mid-install, never
+/// overwrite") carrying the global zero frame's address so even a
+/// stray COW copy-out would copy zeros, demand bit cleared.
+fn huge_sentinel_word(obs: u64, zero_addr: u64) -> u64 {
+    (obs & !(PageTableEntry::ADDRESS_MASK | PageTableFlags::DEMAND_PAGING.bits()))
+        | (zero_addr & PageTableEntry::ADDRESS_MASK)
+        | PageTableFlags::COW.bits()
+}
+
+fn is_pure_demand_leaf(obs: u64) -> bool {
+    obs & PageTableFlags::PRESENT.bits() == 0
+        && obs & PageTableFlags::DEMAND_PAGING.bits() != 0
+        && obs & PageTableEntry::ADDRESS_MASK == 0
+        && obs & PageTableFlags::COW.bits() == 0
+}
+
+fn is_demand_sentinel(obs: u64, zero_addr: u64) -> bool {
+    obs & PageTableFlags::PRESENT.bits() == 0
+        && obs & PageTableFlags::COW.bits() != 0
+        && obs & PageTableFlags::DEMAND_PAGING.bits() == 0
+        && obs & PageTableEntry::ADDRESS_MASK == (zero_addr & PageTableEntry::ADDRESS_MASK)
+}
+
+/// CAS every leaf of `pt` from pure demand placeholder to the
+/// promotion sentinel. False on the first present/foreign leaf (a
+/// sibling already faulted that page in) or CAS-budget exhaustion;
+/// caller rolls back via `rollback_demand_pt`.
+fn sentinelize_demand_pt(pt: &mut PageTable, zero_addr: u64) -> bool {
+    for i in 0..512 {
+        let entry = pt.entry_mut(i);
+        // SAFETY: leaf slot via HHDM walk, repr(transparent) u64; caller
+        // holds mm lock + PAGE_TABLE_INSTALL_LOCK, so the slot outlives
+        // the loop and plain stores elsewhere (COW breaker) are excluded.
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+        let mut ok = false;
+        for _ in 0..64 {
+            let obs = slot.load(Ordering::Acquire);
+            if is_demand_sentinel(obs, zero_addr) {
+                ok = true;
+                break;
+            }
+            if !is_pure_demand_leaf(obs) {
+                return false;
+            }
+            if slot
+                .compare_exchange(
+                    obs,
+                    huge_sentinel_word(obs, zero_addr),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                ok = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Undo `sentinelize_demand_pt`: sentinel word -> exact original
+/// placeholder word (sentinelization preserved every non-address,
+/// non-demand flag bit, so this inverse is lossless).
+fn rollback_demand_pt(pt: &mut PageTable, zero_addr: u64) {
+    for i in 0..512 {
+        let entry = pt.entry_mut(i);
+        // SAFETY: as in `sentinelize_demand_pt`.
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+        for _ in 0..64 {
+            let obs = slot.load(Ordering::Acquire);
+            if !is_demand_sentinel(obs, zero_addr) {
+                break;
+            }
+            let want = (obs
+                & !(PageTableEntry::ADDRESS_MASK | PageTableFlags::COW.bits()))
+                | PageTableFlags::DEMAND_PAGING.bits();
+            if slot
+                .compare_exchange(obs, want, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+enum HugeOutcome {
+    /// Huge entry installed (or already present): fault handled.
+    Handled,
+    /// Caller must fall through to the existing 4K demand path.
+    Decline,
+}
+
+/// Try to satisfy the aligned anon write fault at `cr2` with one 2 MiB
+/// huge PMD entry. Caller has already proven VMA eligibility
+/// (`Vma::huge_chunk_eligible`) and holds mm READ (via
+/// `demand_paging_fault_ext`), excluding teardown/remap; concurrent
+/// installers are classified per the header comment. On ANY doubt
+/// (alloc failure, PT leaves already faulted in, races) returns
+/// `Decline` and the caller runs the unchanged 4K path.
+fn try_huge_anon_install(cr2: u64, phys_offset: u64) -> HugeOutcome {
+    let chunk = cr2;
+    let cr3 = read_cr3();
+    let peek = pmd_entry_copy(cr3, chunk);
+    let peek_present = match peek {
+        None => return HugeOutcome::Decline,
+        Some(e) if e.is_present() && e.flags().contains(PageTableFlags::HUGE_PAGE) => {
+            return HugeOutcome::Handled;
+        }
+        Some(e) => e.is_present(),
+    };
+    // Order-9 buddy block, zeroed before any lock is taken (FRAME only):
+    // second-best case is an immediate free on Decline paths below.
+    let block = match FRAME_ALLOCATOR.lock().alloc_pages(HUGE_PAGES as usize, PAGE_SIZE) {
+        Ok(f) => f,
+        Err(_) => return HugeOutcome::Decline,
+    };
+    if block.0 & (HUGE_SIZE - 1) != 0 {
+        // Buddy pow2 blocks are naturally aligned; never publish a
+        // misaligned base (PMD huge masking would alias frames).
+        FRAME_ALLOCATOR.lock().dealloc_pages(block, HUGE_PAGES as usize);
+        return HugeOutcome::Decline;
+    }
+    unsafe {
+        write_bytes(
+            (block + phys_offset).as_mut_ptr::<u8>(),
+            0,
+            HUGE_SIZE as usize,
+        );
+    }
+    let free_block = |b: PhysAddr| {
+        FRAME_ALLOCATOR.lock().dealloc_pages(b, HUGE_PAGES as usize);
+    };
+    if peek_present {
+        // Promotion over an all-placeholder PT (see header). The zero
+        // frame address rides in the sentinel words; fetch it before
+        // the PT lock (lock order there is PT -> FRAME).
+        let zero_phys = {
+            let mut a = FRAME_ALLOCATOR.lock();
+            match get_or_init_zero_frame(&mut *a) {
+                Some(f) => f,
+                None => {
+                    free_block(block);
+                    return HugeOutcome::Decline;
+                }
+            }
+        };
+        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(chunk)) else {
+            free_block(block);
+            return HugeOutcome::Decline;
+        };
+        if !pmd.is_present() {
+            free_block(block);
+            return HugeOutcome::Decline;
+        }
+        if pmd.flags().contains(PageTableFlags::HUGE_PAGE) {
+            free_block(block);
+            return HugeOutcome::Handled;
+        }
+        let pt_phys = pmd.address();
+        let pt: &'static mut PageTable =
+            unsafe { &mut *(pt_phys + phys_offset).as_mut_ptr::<PageTable>() };
+        if !sentinelize_demand_pt(&mut *pt, zero_phys.0) {
+            rollback_demand_pt(&mut *pt, zero_phys.0);
+            free_block(block);
+            return HugeOutcome::Decline;
+        }
+        // SAFETY: PMD slot via HHDM walk, repr(transparent) u64; mm READ
+        // held by the caller excludes teardown, PT lock held here
+        // excludes every other PMD writer except lock-free demand CAS
+        // (classified below, never overwritten blindly).
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*pmd) as *const AtomicU64) };
+        let set_bits = (PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER
+            | PageTableFlags::HUGE_PAGE)
+            .bits()
+            & PageTableEntry::VALID_HARDWARE_BITS;
+        for _ in 0..128 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & PageTableFlags::PRESENT.bits() != 0
+                && obs & PageTableFlags::HUGE_PAGE.bits() != 0
+            {
+                // Another promoter won (unreachable under the PT lock in
+                // practice): our sentinelized PT is already orphaned.
+                free_block(block);
+                return HugeOutcome::Handled;
+            }
+            if obs & PageTableFlags::PRESENT.bits() == 0
+                || obs & PageTableEntry::ADDRESS_MASK
+                    != (pt_phys.0 & PageTableEntry::ADDRESS_MASK)
+            {
+                rollback_demand_pt(&mut *pt, zero_phys.0);
+                free_block(block);
+                return HugeOutcome::Decline;
+            }
+            let mut new = obs;
+            new &= !(PageTableEntry::ADDRESS_MASK | PageTableEntry::RESERVED_BITS);
+            new |= (block.0 & PageTableEntry::ADDRESS_MASK) | set_bits;
+            if slot
+                .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // PT page intentionally leaked (see header): lock-free
+                // demand CAS spinners may still dereference its slots.
+                invlpg(chunk);
+                return HugeOutcome::Handled;
+            }
+            core::hint::spin_loop();
+        }
+        rollback_demand_pt(&mut *pt, zero_phys.0);
+        free_block(block);
+        HugeOutcome::Decline
+    } else {
+        let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
+        let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(chunk)) else {
+            free_block(block);
+            return HugeOutcome::Decline;
+        };
+        // SAFETY: as in the promotion path above.
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*pmd) as *const AtomicU64) };
+        let set_bits = (PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER
+            | PageTableFlags::HUGE_PAGE)
+            .bits()
+            & PageTableEntry::VALID_HARDWARE_BITS;
+        let mut sentinel_seen = false;
+        let mut outcome = HugeOutcome::Decline;
+        for _ in 0..128 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & PageTableFlags::PRESENT.bits() != 0 {
+                if obs & PageTableFlags::HUGE_PAGE.bits() != 0 {
+                    outcome = HugeOutcome::Handled;
+                }
+                break;
+            }
+            if obs & PageTableFlags::COW.bits() != 0 {
+                // PMD-level sentinel: no writer in this kernel creates
+                // one (COW sentinels are PTE-level, under the PT lock
+                // we hold). Never overwrite; slice + decline to 4K.
+                sentinel_seen = true;
+                break;
+            }
+            let mut new = obs;
+            new &= !(PageTableEntry::ADDRESS_MASK | PageTableEntry::RESERVED_BITS);
+            new |= (block.0 & PageTableEntry::ADDRESS_MASK) | set_bits;
+            if slot
+                .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                invlpg(chunk);
+                return HugeOutcome::Handled;
+            }
+            core::hint::spin_loop();
+        }
+        drop(_pt);
+        if sentinel_seen {
+            sentinel_spin_slice();
+        }
+        free_block(block);
+        outcome
+    }
+}
 
 /// COW fault outcome. The source frame's PTE ref is dropped inside
 /// cow_write_fault after the clear-flush-install sequence (no TLB
@@ -791,6 +1288,14 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     // entry read + COW dec + PTE stores must be atomic w.r.t. them.
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    // Huge PMD covering cr2 (a 2 MiB anon install carries no COW bit
+    // to fault on, so this is belt-and-suspenders for any future RO
+    // huge source): split to 4K first so the walk below sees a real
+    // leaf. `split_huge_at` takes PAGE_TABLE_INSTALL_LOCK itself; we
+    // have not taken it yet, and mm READ above excludes teardown.
+    if huge_pmd_cr3(read_cr3(), cr2).is_some() {
+        split_huge_at(read_cr3(), cr2, phys_offset);
+    }
     // Deliberately NOT CAS-ified, unlike the file demand install
     // (`demand_paging_fault_use_frame`): the clear-flush-install
     // sentinel protocol below depends on PAGE_TABLE_INSTALL_LOCK
@@ -1079,6 +1584,9 @@ pub fn is_user_range(ptr: u64, len: usize) -> bool {
 }
 
 pub fn user_page_flags_cr3(cr3: PhysAddr, addr: u64) -> Option<PageTableFlags> {
+    if let Some((_, flags)) = huge_pmd_cr3(cr3, addr) {
+        return if flags.bits() != 0 { Some(flags) } else { None };
+    }
     leaf_entry_cr3(cr3, VirtAddr(addr))
         .map(|e| e.flags())
         .filter(|f| f.bits() != 0)
@@ -1095,6 +1603,24 @@ pub fn read_user_mem_cr3(cr3: PhysAddr, ptr: u64, buf: &mut [u8]) -> bool {
     let mut off = 0usize;
     while off < buf.len() {
         let addr = ptr + off as u64;
+        if let Some((base, flags)) = huge_pmd_cr3(cr3, addr) {
+            if !flags.contains(PageTableFlags::PRESENT)
+                || !flags.contains(PageTableFlags::USER)
+            {
+                return false;
+            }
+            let in_huge = (addr & (HUGE_SIZE - 1)) as usize;
+            let chunk = core::cmp::min(HUGE_SIZE as usize - in_huge, buf.len() - off);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (base.0 + HHDM_BASE.0 + in_huge as u64) as *const u8,
+                    buf.as_mut_ptr().add(off),
+                    chunk,
+                );
+            }
+            off += chunk;
+            continue;
+        }
         let entry = match leaf_entry_cr3(cr3, VirtAddr(addr)) {
             Some(e) => e,
             None => return false,
@@ -1129,6 +1655,27 @@ pub fn write_user_mem_cr3(cr3: PhysAddr, ptr: u64, buf: &[u8]) -> bool {
     let mut off = 0usize;
     while off < buf.len() {
         let addr = ptr + off as u64;
+        if let Some((base, flags)) = huge_pmd_cr3(cr3, addr) {
+            // Huge entries are never COW in the current subset: a
+            // writable PMD is written in place, anything else fails.
+            if !flags.contains(PageTableFlags::PRESENT)
+                || !flags.contains(PageTableFlags::USER)
+                || !flags.contains(PageTableFlags::WRITABLE)
+            {
+                return false;
+            }
+            let in_huge = (addr & (HUGE_SIZE - 1)) as usize;
+            let chunk = core::cmp::min(HUGE_SIZE as usize - in_huge, buf.len() - off);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(off),
+                    (base.0 + HHDM_BASE.0 + in_huge as u64) as *mut u8,
+                    chunk,
+                );
+            }
+            off += chunk;
+            continue;
+        }
         let entry = match leaf_entry_cr3(cr3, VirtAddr(addr)) {
             Some(e) => e,
             None => return false,
@@ -1600,6 +2147,7 @@ pub fn demand_paging_fault_with_source(
     // mm-read — demand_paging_fault_ext acquires it before calling).
     // fill=Some means the filemmap caller already snapshot-verified
     // the VMA before reading the page, so it is trusted here.
+    let mut huge_eligible = false;
     if fill.is_none() {
         let owned;
         let mm: &Arc<crate::memory::vma::Mm> = match mm_opt {
@@ -1614,16 +2162,37 @@ pub fn demand_paging_fault_with_source(
         };
         let backed = {
             let g = mm.vmas.lock();
-            match g.find(cr2).map(|v| &v.kind) {
-                Some(crate::memory::vma::VmaKind::File { .. })
-                | Some(crate::memory::vma::VmaKind::MappedFile { .. }) => return false,
-                Some(vma) => g.find(cr2).map(|v| v.prot).unwrap_or(0) != 0,
+            match g.find(cr2) {
+                Some(vma)
+                    if matches!(
+                        &vma.kind,
+                        crate::memory::vma::VmaKind::File { .. }
+                            | crate::memory::vma::VmaKind::MappedFile { .. }
+                    ) =>
+                {
+                    return false;
+                }
+                Some(vma) => {
+                    huge_eligible = vma.huge_chunk_eligible(cr2);
+                    vma.prot != 0
+                }
                 None => false,
             }
         };
         if !backed {
             return false;
         }
+    }
+    // 2 MiB huge attempt (anon write faults only; see the huge section
+    // header for the subset). Decline on any doubt -> the unchanged 4K
+    // demand install below runs.
+    if huge_eligible
+        && matches!(
+            try_huge_anon_install(cr2, phys_offset),
+            HugeOutcome::Handled
+        )
+    {
+        return true;
     }
     let pml4_phys = read_cr3();
     // Installs race finish_fault-style: the demand-leaf path below
@@ -2014,6 +2583,9 @@ pub fn demand_paging_fault_use_frame(
 /// Returns the physical frame number (>>12) of the present leaf page at `addr`,
 /// or None if not present / not mappable.
 pub fn frame_at(addr: u64) -> Option<u64> {
+    if let Some((base, _)) = huge_pmd_cr3(read_cr3(), addr) {
+        return Some((base.0 >> 12) + ((addr & (HUGE_SIZE - 1)) >> 12));
+    }
     leaf_entry_cr3(read_cr3(), VirtAddr(addr))
         .filter(|e| e.is_present())
         .map(|e| e.address().as_u64() >> 12)
@@ -2022,6 +2594,12 @@ pub fn frame_at(addr: u64) -> Option<u64> {
 /// Returns whether the present leaf page at `addr` has the hardware DIRTY bit
 /// set (written since the page was faulted in).
 pub fn pte_is_dirty(addr: u64) -> bool {
+    // PMD DIRTY is chunk-wide (hardware sets it on any write in the
+    // 2MiB span): correct as a per-page answer only in the "some page
+    // was written" sense, which is all current callers need.
+    if let Some((_, flags)) = huge_pmd_cr3(read_cr3(), addr) {
+        return flags.contains(PageTableFlags::DIRTY);
+    }
     leaf_entry_cr3(read_cr3(), VirtAddr(addr))
         .map(|e| e.flags().contains(PageTableFlags::DIRTY))
         .unwrap_or(false)
@@ -2031,6 +2609,9 @@ pub fn pte_is_dirty(addr: u64) -> bool {
 /// (a private, copy-on-write page — its frame must never be written
 /// back to the backing file; see release_file_page gating).
 pub fn pte_is_cow(addr: u64) -> bool {
+    if let Some((_, flags)) = huge_pmd_cr3(read_cr3(), addr) {
+        return flags.contains(PageTableFlags::COW);
+    }
     leaf_entry_cr3(read_cr3(), VirtAddr(addr))
         .map(|e| e.flags().contains(PageTableFlags::COW))
         .unwrap_or(false)
@@ -2052,6 +2633,19 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
     // into a frame already reused by someone else (the Firefox
     // wild-write corruption class: freed JIT/arena frames reused
     // while sibling threads kept writable stale entries).
+    // Split any 2MiB huge PMDs overlapping the range (full and
+    // partial unmaps alike) so the per-page loop below sees real
+    // leaves; a partial unmap keeps the surviving pages resident as
+    // 4K PTEs. Caller holds mm WRITE (contract above), which is the
+    // lock discipline `split_huge_at` requires.
+    let mut chunk = start & !(HUGE_SIZE - 1);
+    while chunk < end {
+        split_huge_at(read_cr3(), chunk, phys_offset);
+        match chunk.checked_add(HUGE_SIZE) {
+            Some(n) => chunk = n,
+            None => break,
+        }
+    }
     let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
     let mut page = start;
     while page < end {
