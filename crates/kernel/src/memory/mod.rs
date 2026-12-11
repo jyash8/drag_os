@@ -31,9 +31,13 @@ pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFra
 /// page cache BEFORE taking `FRAME_ALLOCATOR` (lock order
 /// PCP → FRAME_ALLOCATOR; frame.rs `pcp_alloc_one`/`pcp_free_one`),
 /// because the buddy trait impls run with FRAME_ALLOCATOR held and
-/// must never lock a PCP. The wrapper must likewise not be called
-/// with a PCP held (no caller holds one across calls). Everything
-/// else takes FRAME_ALLOCATOR per call as before.
+/// must never lock a PCP. Order-9 block alloc/free
+/// (`frame::PCP_HUGE_PAGES`) route to the huge list on the same
+/// per-CPU PCP (`pcp_alloc_huge`/`pcp_free_huge`, alloc only when
+/// the requested alignment is satisfiable by a 2 MiB block). The
+/// wrapper must likewise not be called with a PCP held (no caller
+/// holds one across calls). Everything else takes
+/// FRAME_ALLOCATOR per call as before.
 pub struct LockedFrameAllocator;
 
 impl shared::memory::allocator::FrameAllocator for LockedFrameAllocator {
@@ -41,11 +45,18 @@ impl shared::memory::allocator::FrameAllocator for LockedFrameAllocator {
         if pages == 1 {
             return frame::pcp_alloc_one();
         }
+        if pages == frame::PCP_HUGE_PAGES && alignment <= frame::PCP_HUGE_BYTES {
+            return frame::pcp_alloc_huge();
+        }
         FRAME_ALLOCATOR.lock().alloc_pages(pages, alignment)
     }
     fn dealloc_pages(&mut self, addr: shared::memory::address::PhysAddr, pages: usize) {
         if pages == 1 {
             frame::pcp_free_one(addr);
+            return;
+        }
+        if pages == frame::PCP_HUGE_PAGES {
+            frame::pcp_free_huge(addr);
             return;
         }
         FRAME_ALLOCATOR.lock().dealloc_pages(addr, pages);
