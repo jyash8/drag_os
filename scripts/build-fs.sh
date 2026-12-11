@@ -1877,12 +1877,29 @@ if [ -f /tmp/opencode/firefox_extract/firefox-bin ]; then
     done
     # GLib TLS backend + CA bundle (HTTPS clients; Epiphany's filter
     # downloads already proved the guest otherwise has no TLS).
-    if [ -f /usr/lib/gio/modules/libgiognutls.so ]; then
+    # GIO dlopens TLS backends from libgio's compiled-in module dir
+    # (/usr/lib/gio/modules for the host libgio staged flat into the
+    # guest), so the module must land at that exact guest path; a flat
+    # /usr/lib copy is never scanned. Host location differs by distro
+    # (Arch: /usr/lib/gio/modules, Debian/Ubuntu multiarch:
+    # /usr/lib/x86_64-linux-gnu/gio/modules). Fail-soft: a host without
+    # glib-networking skips with a warning naming the package instead
+    # of silently shipping a guest with no TLS backend (the disk.img
+    # sync for this dir is next to the gbm/dri syncs below).
+    GIO_GNUTLS=""
+    for _cand in /usr/lib/gio/modules/libgiognutls.so \
+                 /usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so; do
+        if [ -f "$_cand" ]; then GIO_GNUTLS="$_cand"; break; fi
+    done
+    if [ -n "$GIO_GNUTLS" ]; then
         mkdir -p "$STAGING/usr/lib/gio/modules"
-        cp -p /usr/lib/gio/modules/libgiognutls.so "$STAGING/usr/lib/gio/modules/"
-        for lib in $(ldd /usr/lib/gio/modules/libgiognutls.so 2>/dev/null | grep -o '/[^ ]*'); do
+        cp -p "$GIO_GNUTLS" "$STAGING/usr/lib/gio/modules/"
+        for lib in $(ldd "$GIO_GNUTLS" 2>/dev/null | grep -o '/[^ ]*'); do
             if [ -f "$lib" ]; then cp -L "$lib" "$STAGING/usr/lib/$(basename "$lib")" 2>/dev/null || true; fi
         done
+        echo "[build-fs] GLib TLS backend staged: $GIO_GNUTLS -> /usr/lib/gio/modules/libgiognutls.so (+ ldd closure in /usr/lib)"
+    else
+        echo "[build-fs] WARNING: libgiognutls.so not found on host - guest will have no GIO TLS backend (\"TLS support is not available\"). Install glib-networking (Arch: pacman -S glib-networking; Debian/Ubuntu: apt install glib-networking)." >&2
     fi
     if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
         rm -rf "$STAGING/etc/ssl/certs"
@@ -2004,6 +2021,17 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       debugfs -w -R "rm /usr/lib/dri/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
       debugfs -w -R "write $STAGING/usr/lib/dri/$f /usr/lib/dri/$f" "$ROOT/disk.img" >/dev/null 2>&1
     done
+  fi
+  # GLib TLS GIO module (staged into $STAGING/usr/lib/gio/modules in the
+  # firefox block above). The flat $STAGING/usr/lib/* BATCH loops skip
+  # directories, so without this dedicated sync (mirroring gbm/dri) the
+  # module reaches staging/initrd.tar but never disk.img, and the guest
+  # GIO TLS backend lookup finds nothing ("TLS support is not available").
+  debugfs -w -R "mkdir /usr/lib/gio" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "mkdir /usr/lib/gio/modules" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -f "$STAGING/usr/lib/gio/modules/libgiognutls.so" ]; then
+    debugfs -w -R "rm /usr/lib/gio/modules/libgiognutls.so" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/lib/gio/modules/libgiognutls.so /usr/lib/gio/modules/libgiognutls.so" "$ROOT/disk.img" >/dev/null 2>&1 || true
   fi
   # Batch sync runtime libraries, system config, SSL certs, and networking/SSH binaries
   BATCH="/tmp/dragos-lib-etc-sync-$$.cmd"
@@ -2618,6 +2646,17 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       debugfs -w -R "rm /usr/lib/dri/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
       debugfs -w -R "write $STAGING/usr/lib/dri/$f /usr/lib/dri/$f" "$ROOT/disk.img" >/dev/null 2>&1
     done
+  fi
+  # GLib TLS GIO module (staged into $STAGING/usr/lib/gio/modules in the
+  # firefox block above). The flat $STAGING/usr/lib/* BATCH loops skip
+  # directories, so without this dedicated sync (mirroring gbm/dri) the
+  # module reaches staging/initrd.tar but never disk.img, and the guest
+  # GIO TLS backend lookup finds nothing ("TLS support is not available").
+  debugfs -w -R "mkdir /usr/lib/gio" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "mkdir /usr/lib/gio/modules" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -f "$STAGING/usr/lib/gio/modules/libgiognutls.so" ]; then
+    debugfs -w -R "rm /usr/lib/gio/modules/libgiognutls.so" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/lib/gio/modules/libgiognutls.so /usr/lib/gio/modules/libgiognutls.so" "$ROOT/disk.img" >/dev/null 2>&1 || true
   fi
   # Batch sync runtime libraries, system config, SSL certs, and networking/SSH binaries
   BATCH="/tmp/dragos-lib-etc-sync-$$.cmd"
