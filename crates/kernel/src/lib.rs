@@ -102,10 +102,25 @@ pub fn init(boot_info: *const BootInfo) {
             adopt = Some((ir.base.0, ir.base.0 + ir.size as u64));
         }
         const KTEXT_BASE: u64 = 0xffffffff80000000;
+        // The loader-supplied kernel_end is a virtual bound whose
+        // basis (last PT_LOAD filesz end vs memsz end) is the
+        // loader's choice; a filesz-based end leaves the .bss tail
+        // (past .data filesz) outside this exclusion. Extend to the
+        // linker-measured image end (__kernel_end = .bss memsz end)
+        // so the kernel's own bound wins whichever basis the loader
+        // used. Exclusions only shrink the buddy pool, so the max
+        // is the safe direction.
+        unsafe extern "C" {
+            static __kernel_end: u8;
+        }
+        let kernel_end = boot_info
+            .kernel_end
+            .0
+            .max(core::ptr::addr_of!(__kernel_end) as u64);
         push_excl(
             (
                 boot_info.kernel_start.0.wrapping_sub(KTEXT_BASE),
-                boot_info.kernel_end.0.wrapping_sub(KTEXT_BASE),
+                kernel_end.wrapping_sub(KTEXT_BASE),
             ),
             exclude,
             &mut n,
