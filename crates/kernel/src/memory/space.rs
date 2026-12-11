@@ -2291,6 +2291,20 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
         return CowOutcome::Handled;
     }
 
+    // A !present entry with neither COW nor FILE_CACHE is not a COW
+    // breaker sentinel (sentinels keep the old address and, except for
+    // the FILE_CACHE copy form, the COW bit; demand placeholders keep
+    // addr 0). Copying "the frame" would copy phys page 0 (low memory)
+    // and install it writable -- reachable when this caller is the PF
+    // handler's present-write fallback after demand dispatch already
+    // declined the placeholder (e.g. alloc failure, or a hole VA under
+    // a writable-default no-VMA scan). Fail the fault instead: SIGSEGV
+    // is the correct answer for an unmapped placeholder.
+    if !entry.is_present() && !has_cow && !is_file_cache {
+        crate::dprintln!("[cowfail] non-sentinel-not-present cr2={:#x} flags={:#x}", cr2, entry.flags().bits());
+        return CowOutcome::Failed;
+    }
+
     // Copy branch (Ferrite stage-2 shape): snapshot the expected frame,
     // drop the leaf ptl across alloc+memcpy, then re-verify under
     // the lock before installing. The mm-read guard stays held across
@@ -2422,9 +2436,45 @@ pub fn invlpg(addr: u64) {
 /// teardown.
 pub fn mark_cow(cr2: u64, phys_offset: u64) {
     if let Some(entry) = leaf_entry_current(VirtAddr::new(cr2), phys_offset) {
-        entry.clear_flags(PageTableFlags::WRITABLE);
-        entry.set_flags(PageTableFlags::COW);
-        invlpg(cr2);
+        // SAFETY: leaf slot via HHDM walk, repr(transparent) u64; callers
+        // hold mm READ (file fault dispatch) or own the fresh AS (loader),
+        // so the slot outlives the loop.
+        //
+        // CAS rather than the former plain clear/set stores: plain RMWs
+        // race a sibling COW breaker's phase-3 plain stores -- a mark_cow
+        // load taken before the breaker install and stored after it
+        // resurrects the old (cache) frame over the installed private
+        // copy, after the breaker already put_page'd the old frame
+        // (dangling PTE ref -> teardown underflow frees a live cache
+        // frame). Classifying on every retry makes each interleaving
+        // benign: pre-install landing sets COW on the shared frame the
+        // breaker then copies; post-install landing re-marks the private
+        // copy RO|COW (next write flips it back in place, refcount==1);
+        // a breaker store between our load and CAS fails the CAS, never
+        // the reverse resurrection. !present (breaker sentinel) needs no
+        // marking: the installer owns the final flags.
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+        let clear_bits = PageTableFlags::WRITABLE.bits();
+        let set_bits = PageTableFlags::COW.bits();
+        for _ in 0..4096 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & PageTableFlags::PRESENT.bits() == 0 {
+                return;
+            }
+            let new = (obs & !clear_bits) | set_bits;
+            if new == obs {
+                return;
+            }
+            if slot
+                .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                invlpg(cr2);
+                return;
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -2835,18 +2885,81 @@ pub fn stack_demand_fault(
         write_bytes(dst, 0, PAGE_SIZE as usize);
     }
 
-    let mut mapper = mapper_for(read_cr3());
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
-    if mapper
-        .map_range(
-            &mut *allocator,
-            VirtAddr(page_vaddr),
-            new_frame,
-            PAGE_SIZE as usize,
-            flags,
-        )
-        .is_ok()
-    {
+    // Sentinel-aware install. The former plain `map_range` overwrote a
+    // COW-breaker sentinel wholesale (`map_4k` replaces any !present
+    // entry): reachable directly when the PF handler's sentinel write
+    // routing falls through to demand dispatch after `cow_write_fault`
+    // returns Failed (loser/alloc-fail) with the sibling breaker still
+    // mid clear-flush window, and via the PF-check -> install TOCTOU.
+    // The VA's inherited stack contents were replaced by a zero page
+    // and the breaker then lost its install race. When the leaf exists,
+    // classify-and-CAS it (present/sentinel = resident, retry re-faults
+    // into the breaker on the next pass, mirroring the
+    // `demand_paging_fault_with_source` fallback); the leaf-absent
+    // `map_range` path below cannot see a sentinel (no PT, no leaf).
+    let mut installed = false;
+    let mut resident = false;
+    if let Some(entry) = leaf_entry_current(VirtAddr(page_vaddr), phys_offset) {
+        // SAFETY: as in `demand_paging_fault_use_frame` (HHDM-walked
+        // slot; mm READ held above keeps the slot valid).
+        let slot: &AtomicU64 =
+            unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+        let present_bit = PageTableFlags::PRESENT.bits();
+        let demand_bit = PageTableFlags::DEMAND_PAGING.bits();
+        let cow_bit = PageTableFlags::COW.bits();
+        let addr_mask = PageTableEntry::ADDRESS_MASK;
+        let set_bits = (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER)
+            .bits()
+            & PageTableEntry::VALID_HARDWARE_BITS;
+        for _ in 0..4096 {
+            let obs = slot.load(Ordering::Acquire);
+            if obs & present_bit != 0 {
+                resident = true;
+                break;
+            }
+            if obs & cow_bit != 0 || (obs & addr_mask != 0 && obs & demand_bit == 0) {
+                // Breaker sentinel (COW form, or the no-COW copy form
+                // keeping its frame address): never overwrite.
+                resident = true;
+                break;
+            }
+            let new = (obs & !(addr_mask | PageTableEntry::RESERVED_BITS | demand_bit))
+                | (new_frame.0 & addr_mask)
+                | set_bits;
+            if slot
+                .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                installed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !installed && !resident {
+            // Budget exhausted on CAS contention: report resident so
+            // the instruction retry reclassifies, never force a store.
+            resident = true;
+        }
+    } else {
+        let mut mapper = mapper_for(read_cr3());
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
+        installed = mapper
+            .map_range(
+                &mut *allocator,
+                VirtAddr(page_vaddr),
+                new_frame,
+                PAGE_SIZE as usize,
+                flags,
+            )
+            .is_ok();
+    }
+    if installed || resident {
+        if installed {
+            invlpg(cr2);
+        } else {
+            allocator.dealloc_pages(new_frame, 1);
+            invlpg(cr2);
+        }
         invlpg(cr2);
         if let Some(old_start) = growdown_old_start {
             // Best-effort VMA-start lowering only: the page is already
@@ -2947,23 +3060,89 @@ pub fn demand_paging_fault_ext(
         if let Some(zero_frame) = get_or_init_zero_frame(allocator) {
             let pml4_phys = read_cr3();
             if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
-                if entry.flags().contains(PageTableFlags::DEMAND_PAGING) || !entry.is_present() {
-                    crate::memory::frame::page_ref_add(zero_frame.0 >> 12, 1);
-                    entry.set_address(zero_frame);
-                    entry.clear_flags(PageTableFlags::DEMAND_PAGING | PageTableFlags::WRITABLE);
-                    entry.set_flags(entry.flags() | PageTableFlags::PRESENT | PageTableFlags::USER | PageTableFlags::COW);
-                    invlpg(cr2);
-                    return true;
-                } else if entry.is_present() {
-                    // A sibling fault already installed a real frame
-                    // (finish_fault already-present semantics): the
-                    // read succeeds on the resident frame. Falling
-                    // through to map_4k(zero_frame) below CLOBBERED
-                    // the live frame with the zero page -- divergent
-                    // VAs across CPUs, lost sibling writes, pages
-                    // reverting to zeros under running code.
-                    invlpg(cr2);
-                    return true;
+                // CAS install, classified on every retry (mirrors
+                // `demand_paging_fault_with_source`). The former plain
+                // stores under FRAME_ALLOCATOR raced two lock-free
+                // writers: a sibling demand-CAS installer (this store
+                // landing after its CAS overwrote the real frame with
+                // the zero page -- sibling writes through the installed
+                // frame were silently lost) and a sibling COW breaker
+                // (a !present sentinel satisfies `!entry.is_present()`
+                // and was zero-clobbered -- the reader then saw zeros
+                // instead of the fork-inherited frame contents, and the
+                // breaker lost its install race). FRAME_ALLOCATOR does
+                // not exclude either writer: both hold it only to
+                // allocate, never across their leaf stores.
+                // SAFETY: as in `demand_paging_fault_use_frame`
+                // (mm READ held across this dispatch).
+                let slot: &AtomicU64 =
+                    unsafe { &*(core::ptr::addr_of_mut!(*entry) as *const AtomicU64) };
+                let present_bit = PageTableFlags::PRESENT.bits();
+                let demand_bit = PageTableFlags::DEMAND_PAGING.bits();
+                let cow_bit = PageTableFlags::COW.bits();
+                let writable_bit = PageTableFlags::WRITABLE.bits();
+                let addr_mask = PageTableEntry::ADDRESS_MASK;
+                let zero_addr = zero_frame.0 & addr_mask;
+                let mut sentinel_tries = 0u32;
+                let mut total_tries = 0u32;
+                loop {
+                    total_tries += 1;
+                    if total_tries > 16384 {
+                        // CAS-contention bound (mirrors the 4096 budgets
+                        // in the sibling installers): classify the fresh
+                        // word and stop -- resident/sentinel reports
+                        // success for a retry, a still-placeholder word
+                        // fails so the caller's next pass reclassifies.
+                        // Never fall through to the map_4k fallback on
+                        // an unclassified leaf.
+                        let obs = slot.load(Ordering::Acquire);
+                        invlpg(cr2);
+                        return obs & present_bit != 0
+                            || obs & cow_bit != 0
+                            || (obs & addr_mask != 0 && obs & demand_bit == 0);
+                    }
+                    let obs = slot.load(Ordering::Acquire);
+                    if obs & present_bit != 0 {
+                        // A sibling fault already installed a real frame
+                        // (finish_fault already-present semantics): the
+                        // read succeeds on the resident frame.
+                        invlpg(cr2);
+                        return true;
+                    }
+                    if obs & cow_bit != 0 || (obs & addr_mask != 0 && obs & demand_bit == 0) {
+                        // COW-breaker sentinel (COW form or no-COW copy
+                        // form keeping its frame): never overwrite.
+                        // Spin interrupt-on slices bounded, then report
+                        // resident so the retry re-faults through the
+                        // PF sentinel routing into the breaker.
+                        sentinel_tries += 1;
+                        if sentinel_tries > 4096 {
+                            invlpg(cr2);
+                            return true;
+                        }
+                        sentinel_spin_slice();
+                        continue;
+                    }
+                    // Genuine demand placeholder / empty leaf.
+                    let new = (obs
+                        & !(addr_mask
+                            | PageTableEntry::RESERVED_BITS
+                            | demand_bit
+                            | writable_bit))
+                        | zero_addr
+                        | (PageTableFlags::PRESENT
+                            | PageTableFlags::USER
+                            | PageTableFlags::COW)
+                            .bits();
+                    if slot
+                        .compare_exchange(obs, new, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        crate::memory::frame::page_ref_add(zero_frame.0 >> 12, 1);
+                        invlpg(cr2);
+                        return true;
+                    }
+                    core::hint::spin_loop();
                 }
             }
 
