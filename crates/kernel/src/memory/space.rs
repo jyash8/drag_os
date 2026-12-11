@@ -25,6 +25,13 @@ pub fn mapper_for(cr3: PhysAddr) -> Mapper<'static> {
     )
 }
 
+/// CONTRACT: caller holds the mm lock WRITE, or exclusively owns
+/// `cr3` (elf loader building a fresh address space before siblings
+/// can fault it). The huge-split below relies on that exclusion —
+/// every mem/filemmap caller holds mm-write across this call — and
+/// deliberately takes NO page-table lock: callers pass a held
+/// FRAME_ALLOCATOR guard, so PT (FRAME->PT) would invert the
+/// documented mm->PT->FRAME order.
 pub fn map_demand_range(
     cr3: PhysAddr,
     start: u64,
@@ -37,11 +44,12 @@ pub fn map_demand_range(
     // 2MiB PMD would be returned as the PT and the placeholder store
     // below would land in user frame 0 of the huge block (the
     // map-over-huge corruption shape). Split any huge PMD overlapping
-    // the range first, under the PT lock with the caller's allocator
-    // (every caller holds FRAME_ALLOCATOR or locks per call, so
-    // PT -> FRAME order holds); if the split fails (PT-frame OOM)
-    // skip the chunk's pages instead of corrupting the block: they
-    // stay covered by the huge PMD.
+    // the range first — plain split under the caller's mm-write /
+    // exclusive-CR3 exclusion (fork-split precedent in
+    // fork_address_space_with_vmas), with the caller's allocator;
+    // if the split fails (PT-frame OOM) skip the chunk's pages
+    // instead of corrupting the block: they stay covered by the
+    // huge PMD.
     let mut cur_chunk = u64::MAX;
     let mut skip_until = 0u64;
     for page in (start..end).step_by(PAGE_SIZE as usize) {
@@ -49,7 +57,6 @@ pub fn map_demand_range(
         if chunk != cur_chunk {
             cur_chunk = chunk;
             if huge_pmd_cr3(cr3, page).is_some() {
-                let _pt = PAGE_TABLE_INSTALL_LOCK.lock();
                 if let Some(pmd) = pmd_entry_cr3(cr3, VirtAddr(page)) {
                     split_pmd_huge_entry(pmd, HHDM_BASE.0, allocator);
                 }

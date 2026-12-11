@@ -495,6 +495,22 @@ pub(super) fn sys_mremap(
         return ENOMEM;
     }
 
+    // Split any 2MiB huge PMDs in the old range BEFORE allocating the
+    // new range (mm-write held; needs only cr3 + old range): probe_
+    // leaf_pte then reports real 4K leaves for the copy loop, and the
+    // unmap_4k loop below can actually clear the old range. Split
+    // failure (PT-frame OOM) would strand a stale huge PMD at
+    // old_addr now also mapped at new_base — fail ENOMEM here,
+    // before the new_base VMA insert, so no fault-visible hole leaks.
+    if !crate::memory::space::split_huge_range(
+        cr3,
+        old_addr,
+        old_addr + old_aligned_size,
+        HHDM_BASE.0,
+    ) {
+        return ENOMEM;
+    }
+
     // Allocate a new range via gap search from mmap_base.
     let new_base = match with_current_process(|p| {
         let mut vg = p.mm.vmas.lock();
@@ -522,25 +538,6 @@ pub(super) fn sys_mremap(
         Ok(x) => x,
         Err(_) => return ENOMEM,
     };
-
-    // Split any 2MiB huge PMDs in the old range first (mm-write held):
-    // probe_leaf_pte then reports real 4K leaves for the copy loop,
-    // and the unmap_4k loop below can actually clear the old range —
-    // unmap_4k silently skips huge PMDs, which would strand a stale
-    // mapping at old_addr after the move.
-    // Split failure (PT-frame OOM) would strand a stale huge PMD at
-    // old_addr (unmap_4k below cannot clear it) now also mapped at
-    // new_base: fail with ENOMEM instead. The new_base VMA inserted
-    // above leaks as an unmapped hole on this OOM-only path (no
-    // tables were installed there yet; find_range skips it).
-    if !crate::memory::space::split_huge_range(
-        cr3,
-        old_addr,
-        old_addr + old_aligned_size,
-        HHDM_BASE.0,
-    ) {
-        return ENOMEM;
-    }
 
     // Move existing populated pages from old_addr to new_base
     for page_idx in 0..(old_aligned_size / PAGE_SIZE) {
