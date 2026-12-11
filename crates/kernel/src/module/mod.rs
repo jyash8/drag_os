@@ -151,7 +151,9 @@ pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
     };
     _ = pid;
 
-    // Drain the file into a contiguous buffer.
+    // Drain the file into a contiguous buffer. Via read_file (sleeping-lock
+    // audit): the old `open_file.lock().read(...)` held the OpenFile
+    // scrutinee-temporary guard across the parking regular-file read.
     const MAX_MODULE_LEN: usize = 32 * 1024 * 1024;
     let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     let mut chunk = [0u8; 8192];
@@ -159,7 +161,7 @@ pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
         if data.len() >= MAX_MODULE_LEN {
             return ENOMEM;
         }
-        let n = match open_file.lock().read(&mut chunk, 0) {
+        let n = match crate::fs::vfs::OpenFile::read_file(&open_file, &mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
             Err(_) => return EACCES,

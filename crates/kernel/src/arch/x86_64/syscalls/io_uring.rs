@@ -2819,16 +2819,11 @@ fn do_read(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<us
         return Err(EFAULT);
     }
     let mut buf = vec![0u8; len as usize];
-    // Regular files go through the cursor read under the guard;
-    // everything else (pipes, sockets, ptys) must go through
-    // read_file — OpenFile::read stubs those vnodes to Ok(0).
-    let is_fs = matches!(open_arc.lock().vnode, crate::fs::vfs::VNode::FsNode { .. });
-    let n = if is_fs {
-        let mut open = open_arc.lock();
-        open.read(&mut buf, 0)?
-    } else {
-        OpenFile::read_file(open_arc, &mut buf)?
-    };
+    // Sleeping-lock audit: route everything through read_file, whose
+    // dispatch never holds the OpenFile guard across a parking read
+    // (the old FsNode open.read() under the guard parked in blk io /
+    // ext4 SleepMutex with the irqsave guard held).
+    let n = OpenFile::read_file(open_arc, &mut buf)?;
     if n > 0 {
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), addr as *mut u8, n);
@@ -2841,7 +2836,6 @@ fn do_read(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<us
 /// OpenFile. Copies to a kernel buffer first: workers may park mid-op
 /// with the owner mm pinned, and the copy keeps the source stable.
 fn do_write(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<usize, u64> {
-    let mut open = open_arc.lock();
     if addr == 0 || len == 0 {
         return Ok(0);
     }
@@ -2849,7 +2843,10 @@ fn do_write(open_arc: &Arc<SpinLock<OpenFile>>, addr: u64, len: u32) -> Result<u
         return Err(EFAULT);
     }
     let buf = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) }.to_vec();
-    let r = open.write(&buf);
+    // Sleeping-lock audit: write_file dispatches without holding the
+    // OpenFile guard across parking writes (the old open.write() under
+    // the guard parked on socket/pty/fs writes alike).
+    let r = OpenFile::write_file(open_arc, &buf);
     r
 }
 
@@ -2905,13 +2902,22 @@ fn do_write_at(
     }
     let buf_owned = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) }.to_vec();
     let buf: &[u8] = &buf_owned;
-    let mut open = open_arc.lock();
-    match &mut open.vnode {
-        crate::fs::vfs::VNode::FsNode { node, .. } => match node.write_at(offset as usize, buf) {
+    // Sleeping-lock audit: mirror do_read_at -- brief guard to clone the
+    // fs node, IO unlocked (write_at parks in blk io / ext4); non-FsNode
+    // goes through write_file's unlocked cursor dispatch.
+    let fs_node = {
+        let open = open_arc.lock();
+        match &open.vnode {
+            crate::fs::vfs::VNode::FsNode { node, .. } => Some(node.clone()),
+            _ => None,
+        }
+    };
+    match fs_node {
+        Some(node) => match node.write_at(offset as usize, buf) {
             Ok(n) => Ok(n),
             Err(e) => Err(e),
         },
-        _ => open.write(buf),
+        None => OpenFile::write_file(open_arc, buf),
     }
 }
 
