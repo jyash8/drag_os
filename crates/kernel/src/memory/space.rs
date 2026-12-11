@@ -3417,8 +3417,10 @@ pub fn demand_paging_fault_with_source(
             const MAX_ATTEMPTS: u32 = 4096;
             for _ in 0..MAX_ATTEMPTS {
                 let obs = slot.load(core::sync::atomic::Ordering::Acquire);
-                if obs & present == 0 && obs & cow != 0 {
-                    // COW sentinel: breaker mid clear-flush-install.
+                if obs & present == 0 && (obs & cow != 0 || (obs & addr_mask != 0 && obs & demand == 0)) {
+                    // Breaker sentinel, either form (COW bit kept, or
+                    // the FILE_CACHE copy form keeping its cache addr
+                    // with no COW bit): breaker mid clear-flush-install.
                     // Never overwrite; interrupt-on slices so this
                     // CPU can ack the breaker's shootdown (idem
                     // use_frame), then reclassify.
@@ -3476,7 +3478,7 @@ pub fn demand_paging_fault_with_source(
             // fail the fault (frame dropped either way).
             let obs = slot.load(core::sync::atomic::Ordering::Acquire);
             FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
-            return obs & present == 0 && obs & cow != 0;
+            return obs & present == 0 && (obs & cow != 0 || (obs & addr_mask != 0 && obs & demand == 0));
         }
         FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
         return false;
@@ -3534,9 +3536,16 @@ pub fn demand_paging_fault_with_source(
             resident_huge = true;
             false
         } else if leaf_entry_current(VirtAddr(cr2), phys_offset).map_or(false, |e| {
-            !e.is_present() && e.flags().contains(PageTableFlags::COW)
+            !e.is_present()
+                && (e.flags().contains(PageTableFlags::COW)
+                    || (e.address().as_u64() != 0
+                        && !e.flags().contains(PageTableFlags::DEMAND_PAGING)))
         }) {
             // A COW breaker is in its clear-flush window on this leaf
+            // (either sentinel form: COW-bit, or the FILE_CACHE copy
+            // form with addr kept and no COW bit -- map_4k over the
+            // copy form installed a fresh zero frame, discarding the
+            // cache contents the breaker was copying).
             // (its PT is in the locked ancestor chain): never let
             // map_4k overwrite the sentinel. Report resident; the
             // instruction retry re-faults into the breaker
@@ -3584,7 +3593,8 @@ pub fn demand_paging_fault_with_source(
 /// finish_fault-classifies. `cow_write_fault` keeps the leaf ptl
 /// deliberately (its clear-flush-install sentinel protocol needs to
 /// exclude other installers across its recheck), so this loop must
-/// never overwrite a sentinel (not-present + COW bit): it spins,
+/// never overwrite a sentinel (not-present + COW bit, or the FILE_CACHE
+/// copy form keeping its cache addr with no COW bit): it spins,
 /// bounded (with interrupt-on slices so this CPU can ack the
 /// breaker's shootdown), then returns 2 so the retry routes
 /// through the PF handler's sentinel path instead of failing.
@@ -3639,8 +3649,10 @@ pub fn demand_paging_fault_use_frame(
         const MAX_ATTEMPTS: u32 = 4096;
         for _ in 0..MAX_ATTEMPTS {
             let obs = slot.load(Ordering::Acquire);
-            if obs & present == 0 && obs & cow != 0 {
-                // COW clear-window sentinel: a sibling breaker is
+            if obs & present == 0 && (obs & cow != 0 || (obs & addr_mask != 0 && obs & demand == 0)) {
+                // Breaker clear-window sentinel (COW form, or the
+                // FILE_CACHE copy form: cache addr kept, no COW bit):
+                // a sibling breaker is
                 // between clear-flush and install. Never overwrite
                 // it; spin bounded for the install to land, then
                 // classify the resident entry on the next pass. The
@@ -3730,8 +3742,8 @@ pub fn demand_paging_fault_use_frame(
             core::hint::spin_loop();
         }
         let obs = slot.load(Ordering::Acquire);
-        if obs & present == 0 && obs & cow != 0 {
-            // Still sentinel after the full budget (breaker delayed
+        if obs & present == 0 && (obs & cow != 0 || (obs & addr_mask != 0 && obs & demand == 0)) {
+            // Still sentinel (either form) after the full budget (breaker delayed
             // beyond the interrupt-slice window): report loser
             // success (2) rather than failing the fault. The caller
             // drops its ref and retries the instruction, and the PF
@@ -3777,9 +3789,13 @@ pub fn demand_paging_fault_use_frame(
         return 2;
     }
     if leaf_entry_current(VirtAddr(cr2), phys_offset).map_or(false, |e| {
-        !e.is_present() && e.flags().contains(PageTableFlags::COW)
+        !e.is_present()
+            && (e.flags().contains(PageTableFlags::COW)
+                || (e.address().as_u64() != 0
+                    && !e.flags().contains(PageTableFlags::DEMAND_PAGING)))
     }) {
-        // Just-created PT, COW breaker mid clear-flush-install: never
+        // Just-created PT, COW breaker mid clear-flush-install (either
+        // sentinel form, cf. the CAS loop above): never
         // map_4k over its sentinel. Loser-success (2), matching CAS
         // exhaustion in the loop above; the retry routes to the
         // breaker.
