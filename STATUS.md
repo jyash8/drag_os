@@ -15,7 +15,8 @@
 - Allocator parity stack on main: PCP (per-CPU page cache,
   guards/counters/hysteresis); dynamic `PageMeta` sized to RAM
   (`NPAGES` runtime bound, capped at the largest fitting region — no
-  static 8 GiB array); slab whole-sheaf exchange + buddy large path;
+  static 8 GiB array; two-phase `init_high` rejected as impossible
+  here, explicit bound documented in frame.rs); slab exchange + buddy large path;
   2 MiB THP install + split hooks (widening gated on the
   huge-blind `map_range` audit — AGENTS §16.14).
 - Fault/exec/sched on main: CAS anon + file demand install,
