@@ -74,13 +74,18 @@ const NONE: u64 = u64::MAX;
 /// rejected — analysis at `init`): coverage is exactly
 /// `min(max_pfn, largest_post_exclusion_subrange /
 /// size_of::<PageMeta>())`.
-/// Full coverage holds iff some post-exclusion sub-range can hold
-/// `max_pfn * size_of::<PageMeta>()` bytes (RAM/512 at 8 B/meta);
-/// the capped case is precisely "no such sub-range exists".
+/// Full coverage holds iff some sub-range of one usable region
+/// (post-exclusion; adjacent regions are not merged by the scan)
+/// can hold `max_pfn * size_of::<PageMeta>()` bytes (RAM/512 at
+/// 8 B/meta); the capped case is precisely "no such sub-range
+/// exists".
 /// Beyond-coverage frames are still decomposed and handed out,
-/// but refcount ops on them are no-ops (`page_refcount` reads 0,
-/// so e.g. the COW flip-in-place fast path in `cow_write_fault`
-/// never fires for them — safe degradation, never corruption).
+/// but refcount ops on them are no-ops (`page_refcount` reads 0).
+/// Degradation is safe, never corruption: the refcount==1-gated
+/// COW flip-in-place in `cow_write_fault` never fires for them
+/// (counts read 0, copy branch taken instead), while the ungated
+/// private-present flip (`!has_cow`) is unaffected — it keys on
+/// PTE ownership, not on the count.
 #[repr(C)]
 pub struct PageMeta {
     pub refcount: core::sync::atomic::AtomicU32,
@@ -550,7 +555,10 @@ impl BootInfoFrameAllocator {
         // mapping limit — the bootloader HHDM maps ALL RAM before
         // entry (AGENTS section 16.5) — so this single-phase
         // largest-sub-range search already finds any placement
-        // that exists at all. And in the capped case (above) a
+        // inside one usable region's post-exclusion sub-ranges
+        // (adjacent usable regions are not merged by the scan; a
+        // phase 2 built on the same scan would not fix that
+        // either). And in the capped case (above) a
         // relocation destination provably cannot exist: capped
         // means largest < want_pfn * meta_size = full meta bytes,
         // while any destination (contiguous, post-exclusion, HHDM
