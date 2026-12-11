@@ -3871,6 +3871,38 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
             None => break,
         }
     }
+    // Device-range snapshot (destroy-fix pattern, 81229bf):
+    // device PTEs carry NO PageMeta ref (`mmap_device` installs
+    // without a `page_ref_add`; the device layer owns the frames),
+    // so putting them here would free live device memory.
+    // `destroy_address_space_inner` classifies via its caller's
+    // VMA snapshot; this fn has no snapshot param, so take the
+    // current mm's Device ranges once (`fault_mm_arc`: lock-free
+    // current + thread mirror, no `process.lock()`). The caller
+    // holds mm WRITE (contract above), so VMA mutations -- which
+    // take mm WRITE -- cannot interleave with the walk. Limits,
+    // both caller-side and NOT covered here: a MAP_FIXED caller
+    // that already removed the Device VMA before calling (its
+    // removed list is caller-local), and a Device VMA removed by
+    // an earlier `munmap` whose PTEs a later destroy then walks
+    // (destroy classifies via its own snapshot). No current mm
+    // (vmalloc/interrupt contexts): empty snapshot = historical
+    // behaviour. Kernel-half VAs (vmalloc) never fall inside a
+    // user Device range, so they are unaffected.
+    let device_ranges: alloc::vec::Vec<(u64, u64)> = match crate::tasks::fault_mm_arc() {
+        Some(mm) => {
+            let vg = mm.vmas.lock();
+            vg.vmas
+                .iter()
+                .filter(|v| {
+                    matches!(v.kind, crate::memory::vma::VmaKind::Device { .. })
+                })
+                .map(|v| (v.start, v.end))
+                .collect()
+        }
+        None => alloc::vec::Vec::new(),
+    };
+    let is_device_va = |va: u64| device_ranges.iter().any(|&(s, e)| s <= va && va < e);
     let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
     let mut page = start;
     while page < end {
@@ -3887,15 +3919,19 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                 // clear the PMD and collect every page (freed by the
                 // caller after its remote flush, as for 4K leaves).
                 // Exception, mirroring `free_leaf` on the 4K path: a
-                // SHARED (non-FILE_CACHE) or MMIO PMD is owned by the
-                // SysV segment / a device, never by this PTE range --
-                // clear the PMD (detach) but do not put its frames.
+                // SHARED (non-FILE_CACHE), MMIO, or device-VMA PMD is
+                // owned by the SysV segment / a device, never by this
+                // PTE range -- clear the PMD (detach) but do not put
+                // its frames. Device PMDs carry no MMIO/SHARED bit
+                // (`mmap_device` flags), so the snapshot above is the
+                // only classification signal here.
                 if let Some(pmd) = pmd_entry_cr3(read_cr3(), VirtAddr(chunk)) {
                     pmd.clear();
                 }
                 let skip_puts = huge_flags.contains(PageTableFlags::MMIO)
                     || (huge_flags.contains(PageTableFlags::SHARED)
-                        && !huge_flags.contains(PageTableFlags::FILE_CACHE));
+                        && !huge_flags.contains(PageTableFlags::FILE_CACHE))
+                    || is_device_va(chunk);
                 let base_pfn = base.0 >> 12;
                 if !skip_puts {
                     for i in 0..HUGE_PAGES {
@@ -3931,7 +3967,10 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
         let entry_copy = leaf_entry_current(VirtAddr(page), phys_offset).cloned();
         let should_unmap = entry_copy.is_some();
         if let Some(e) = entry_copy {
-            if e.is_present() && !e.flags().contains(PageTableFlags::MMIO) {
+            if e.is_present()
+                && !e.flags().contains(PageTableFlags::MMIO)
+                && !is_device_va(page)
+            {
                 if e.flags().contains(PageTableFlags::FILE_CACHE) {
                     let fpfn = e.address().as_u64() >> 12;
                     let dirty = e.flags().contains(PageTableFlags::DIRTY)
