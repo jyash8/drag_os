@@ -27,6 +27,12 @@ static TIMER_WHEEL: SpinLock<TimerWheel> = SpinLock::named(
 pub static GLOBAL_NEXT_TICKS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// TSC of the last rate-limited CPU0 wake IPI (see register_wait_deadline).
+/// 0 = none sent yet. CAS-claimed by the single sender that wins each
+/// >=1ms window, so AP park storms emit at most one wake IPI per ms.
+static LAST_CPU0_WAKE_TSC: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
     if deadline == u64::MAX {
         return;
@@ -38,17 +44,88 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
     let next = w.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX);
     let prev = GLOBAL_NEXT_TICKS.swap(next, core::sync::atomic::Ordering::AcqRel);
     drop(w);
-    // Ferrite update_global_next: wake CPU0 so it arms its LAPIC for
-    // this earlier deadline instead of waiting out the <=4ms clamp.
-    // DISABLED pending GPF investigation (post-IPI boot panics at
-    // clone bursts; <=4ms clamp bounds latency meanwhile).
-    if false && next < prev && crate::smp::current_cpu_id() != 0 {
-        let apic0 = crate::smp::CPU_APIC_IDS[0].load(core::sync::atomic::Ordering::Relaxed);
-        crate::arch::x86_64::apic::lapic_send_ipi(
-            apic0,
-            (crate::interrupts::TIMER_INTERRUPT_ID as u32) | (1 << 14),
-        );
+    // Ferrite update_global_next (ferrite-ref time.rs:107-118): an
+    // earlier wheel minimum wakes CPU0 to arm its LAPIC for the new
+    // deadline instead of waiting out the <=4ms rearm clamp.
+    if next >= prev {
+        return;
     }
+    if crate::smp::current_cpu_id() == 0 {
+        // Ferrite reprogram_local arm, no IPI/handler entry: program
+        // this CPU's LAPIC earlier directly. lapic_timer_rearm's
+        // TSC-deadline guard skips the MSR write when an earlier
+        // deadline is already armed; cap by the slice end (same math
+        // as the tick rearm below) so the count-register path can
+        // never stretch a nearer preemption slice.
+        let now_ticks = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        let delta_us = next
+            .saturating_sub(now_ticks)
+            .saturating_mul(1000)
+            .clamp(50, 4000);
+        let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
+        // SAFETY: _rdtsc is a bare register read.
+        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let period_us = if slice_end > now_tsc {
+            let khz = crate::prof::tsc_khz().max(1);
+            let rem_us = ((slice_end - now_tsc) * 1000 / khz).clamp(50, 4000);
+            delta_us.min(rem_us)
+        } else {
+            delta_us
+        };
+        crate::arch::x86_64::apic::lapic_timer_rearm(period_us as u32);
+        return;
+    }
+    // AP sender: rate-limited IPI to CPU0. Re-enabled (was disabled in
+    // a29c431 after a GPF, selector 0x5820 cpu0 pid0, right after
+    // clone3 bursts) with the storm bounded:
+    //
+    // The timer vector IS the LAPIC tick vector (interrupts.rs:55,
+    // :88-89), so delivery to CPU0 is hardware-identical to a LAPIC
+    // timer tick: same IDT gate, same IF masking, same naked
+    // handler -> timer_rust_handler. CPU0 already takes that handler
+    // at LAPIC cadence (>=1ms; 50us floor near slice ends) from
+    // arbitrary IF=1 points in passing IPI-off runs, and
+    // expire_timers is try_lock (never blocks on the wheel holder),
+    // pre-EOI work stays try_lock-only, and the AGENTS section 3
+    // EOI -> rearm -> schedule order is untouched. The ICR encoding
+    // matches the production TLB-shootdown IPI (smp.rs send_ipi_mask)
+    // and CPU_APIC_IDS[0] is populated by detect_cpu_count before APs
+    // park threads, ruling out encoding/stale-id as the GPF cause.
+    // What the unbounded version added was frequency: one full tick
+    // (vdso + expire + net poll + timer_tick_on_core stack switch)
+    // per earlier-minimum insert, back-to-back at clone-burst park
+    // rates, correlated with the very park/switch windows on CPU0.
+    // The CAS claim below caps wake IPIs at one per 1ms system-wide
+    // (the LAPIC's own baseline cadence), so worst-case entry rate
+    // is ~2x the tick rate CPU0 already survives. Residual risk,
+    // stated plainly: this bounds frequency, it does not prove a
+    // hypothetical single-entry unsafe window impossible; if the
+    // a29c431 GPF recurs at this cadence, fall back to flag-only
+    // (dirty bit checked in the tick/idle paths) and keep the <=4ms
+    // clamp as the latency bound.
+    // SAFETY: _rdtsc is a bare register read.
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let per_ms = crate::prof::tsc_khz().max(1) as u64;
+    let mut last = LAST_CPU0_WAKE_TSC.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        if last != 0 && now_tsc.wrapping_sub(last) < per_ms {
+            return;
+        }
+        match LAST_CPU0_WAKE_TSC.compare_exchange_weak(
+            last,
+            now_tsc,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(v) => last = v,
+        }
+    }
+    let apic0 = crate::smp::CPU_APIC_IDS[0].load(core::sync::atomic::Ordering::Relaxed);
+    crate::arch::x86_64::apic::lapic_send_ipi(
+        apic0,
+        (crate::interrupts::TIMER_INTERRUPT_ID as u32) | (1 << 14),
+    );
 }
 
 /// CPU0 tick: pop all due wheel entries (one short lock), then wake
