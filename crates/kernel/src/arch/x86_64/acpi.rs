@@ -140,11 +140,13 @@ pub fn poweroff() -> ! {
         }
     }
 
-    // Fallbacks for virtualized environments & standard ACPI ports
+    // Fallbacks for virtualized environments & standard ACPI ports.
+    // SLP_TYP=7 (S5) | SLP_EN: typ=0 is S0/sleep on QEMU q35/piix4
+    // and does NOT power off (guest then halts until harness timeout).
     unsafe {
         // QEMU / Bochs standard ACPI PM1a port
-        Port::<u16>::new(0x604).write(0x2000);
-        Port::<u16>::new(0xB004).write(0x2000);
+        Port::<u16>::new(0x604).write(0x3c00);
+        Port::<u16>::new(0xB004).write(0x3c00);
         // VirtualBox poweroff port
         Port::<u16>::new(0x4004).write(0x3400);
         // QEMU debug exit

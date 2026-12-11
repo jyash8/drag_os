@@ -262,18 +262,27 @@ pub(super) fn sys_rt_sigtimedwait(
         if let Some(t) = crate::tasks::current_thread() {
             let proc_tmp = t.lock().process.clone();
             let mut p = proc_tmp.lock();
-            if let Some(pos) = t.lock()
-                .sigqueue
-                .iter()
-                .position(|s| s.signo >= 1 && s.signo <= 64 && (set >> (s.signo - 1)) & 1 == 1)
+            // Bind the thread guard first: a scrutinee-temporary
+            // t.lock() would live across the body and self-deadlock
+            // on the remove re-lock (audit-scrutinee T1).
             {
-                found = Some(t.lock().sigqueue.remove(pos).unwrap());
-            } else if let Some(pos) = p
-                .sigqueue
-                .iter()
-                .position(|s| s.signo >= 1 && s.signo <= 64 && (set >> (s.signo - 1)) & 1 == 1)
-            {
-                found = Some(p.sigqueue.remove(pos).unwrap());
+                let mut tg = t.lock();
+                if let Some(pos) = tg
+                    .sigqueue
+                    .iter()
+                    .position(|s| s.signo >= 1 && s.signo <= 64 && (set >> (s.signo - 1)) & 1 == 1)
+                {
+                    found = Some(tg.sigqueue.remove(pos).unwrap());
+                }
+            }
+            if found.is_none() {
+                if let Some(pos) = p
+                    .sigqueue
+                    .iter()
+                    .position(|s| s.signo >= 1 && s.signo <= 64 && (set >> (s.signo - 1)) & 1 == 1)
+                {
+                    found = Some(p.sigqueue.remove(pos).unwrap());
+                }
             }
             match &found {
                 Some(f) => {

@@ -678,11 +678,18 @@ impl RbTree {
         let mut count = 0usize;
         let mut min_ptr: NodePtr = core::ptr::null();
         // Stack of (node, lo_key, hi_key, parent) with key bounds as
-        // (vruntime, id) pairs; iterative DFS.
-        let mut stack: [Option<(NodePtr, (u64, u64), (u64, u64), NodePtr)>; 128] =
+        // (deadline, vruntime, id) triples — the tree's actual key
+        // (key_less); validating against (vruntime, id) alone falsely
+        // rejects valid trees once deadlines vary (EEVDF).
+        let mut stack: [Option<(NodePtr, (u64, u64, u64), (u64, u64, u64), NodePtr)>; 128] =
             [None; 128];
         let mut sp = 0usize;
-        stack[sp] = Some((self.root, (0, 0), (u64::MAX, u64::MAX), core::ptr::null_mut()));
+        stack[sp] = Some((
+            self.root,
+            (0, 0, 0),
+            (u64::MAX, u64::MAX, u64::MAX),
+            core::ptr::null_mut(),
+        ));
         sp += 1;
         while sp > 0 {
             sp -= 1;
@@ -699,14 +706,14 @@ impl RbTree {
             }
             let key = {
                 let t = unsafe { thread_of(n) };
-                (t.vruntime, t.id)
+                (t.sched_deadline, t.vruntime, t.id)
             };
             if key <= lo || key >= hi {
                 return false;
             }
             if min_ptr.is_null() || key < {
                 let t = unsafe { thread_of(min_ptr) };
-                (t.vruntime, t.id)
+                (t.sched_deadline, t.vruntime, t.id)
             } {
                 min_ptr = n;
             }
@@ -734,8 +741,10 @@ impl RbTree {
     }
 }
 
+// Second test module (deadline-ordered keys): was a duplicate
+// `mod tests`, which broke host `cargo test` compilation outright.
 #[cfg(test)]
-mod tests {
+mod tests_deadline {
     use super::*;
     use alloc::sync::Arc;
     fn handle(id: u64, vruntime: u64) -> ThreadHandle {

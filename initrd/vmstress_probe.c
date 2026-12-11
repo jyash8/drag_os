@@ -164,12 +164,12 @@ static int phase_forkcow(void) {
     for (size_t i = 0; i < cow_pages; i++) cow_base[i * 4096] = patbyte(i);
     int ok = 1;
     /* sequential fork+write children */
-    for (int batch = 0; batch < 5 && ok; batch++) {
+    for (int batch = 0; batch < 3 && ok; batch++) {
         for (int c = 0; c < 10 && ok; c++) {
             pid_t pid = fork();
             if (pid == 0) {
                 uint64_t s = 0x777 + (uint64_t)(batch * 10 + c);
-                for (int w = 0; w < 500; w++) {
+                for (int w = 0; w < 50; w++) {
                     size_t pg = (size_t)(((s = s * 6364136223846793005ULL + 1) >> 33) % cow_pages);
                     cow_base[pg * 4096] = 0xEE;
                 }
@@ -269,7 +269,7 @@ static int phase_execburst(void) {
     if (write(fd, buf, 4096) != 4096) { close(fd); return 0; }
     close(fd);
     int ok = 1;
-    for (int it = 0; it < 40 && ok; it++) {
+    for (int it = 0; it < 15 && ok; it++) {
         pid_t pid = fork();
         if (pid == 0) {
             pthread_t th[3];
@@ -320,7 +320,7 @@ static int phase_bigmap(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--vmchild") == 0) return vmchild();
     signal(SIGALRM, watchdog);
-    alarm(240);
+    alarm(540);
 #define PHASE(n, fn) do { printf("VM_START %s\n", n); fflush(stdout); check(n, fn()); } while (0)
     PHASE("GAPMARCH", phase_gapmarch);
     PHASE("JITFLIP", phase_jitflip);

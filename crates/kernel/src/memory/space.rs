@@ -1430,7 +1430,13 @@ pub fn demand_paging_fault_use_frame(
                 entry.clear_flags(PageTableFlags::WRITABLE);
             }
             invlpg(cr2);
-            return 1;
+            // Loser: a sibling installed this canonical frame first.
+            // Return 2 (drop our retain ref, succeed) — keeping the
+            // ref here leaked +1 per concurrent file-fault race,
+            // pinning the frame in DSO_CACHE forever (eviction
+            // requires refcount==1). The winner already did the
+            // mark_shared/mark_cow post-steps for this VA.
+            return 2;
         }
         if !entry.flags().contains(PageTableFlags::FILE_CACHE) {
             // Present with a private/COW frame: a sibling thread already
@@ -1464,7 +1470,9 @@ pub fn demand_paging_fault_use_frame(
     if let Some(entry) = leaf_entry_current(VirtAddr(cr2), phys_offset) {
         if entry.is_present() && entry.address() == frame {
             invlpg(cr2);
-            return 1;
+            // Racer installed it (map_4k failed for us): same loser
+            // semantics as above — drop our retain ref, succeed.
+            return 2;
         }
         if entry.is_present() && !entry.flags().contains(PageTableFlags::FILE_CACHE) {
             return 2;

@@ -4478,7 +4478,10 @@ fn handle_syncoff_signal(argp: u64) -> u64 {
     };
     let pid = crate::tasks::get_current_pid();
     for &h in &handles {
-        if let Some(s) = syncobj::SYNCOBJS.lock().get(&h) {
+        // Clone the Arc first: a scrutinee guard would hold the
+        // SYNCOBJS map lock across signal + SCHEDULER wake.
+        let s = syncobj::SYNCOBJS.lock().get(&h).cloned();
+        if let Some(s) = s {
             s.lock().signal();
             crate::tasks::wake_syncoff_waiters(h, pid);
         }

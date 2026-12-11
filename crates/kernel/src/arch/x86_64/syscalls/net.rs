@@ -3251,7 +3251,10 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
                 return super::EFAULT;
             }
             let (peer_pid, peer_uid, peer_gid) = if let Some(sock) = get_sock(fd as i32) {
-                if let Some(cred) = sock.lock().peer_cred {
+                // Bind first: scrutinee guard would hold the socket
+                // lock across current_thread()/process.lock() below.
+                let peer_cred = sock.lock().peer_cred;
+                if let Some(cred) = peer_cred {
                     cred
                 } else {
                     let thread = match crate::tasks::current_thread() {

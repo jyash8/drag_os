@@ -696,7 +696,10 @@ impl CgroupFileNode {
                     return Err(crate::arch::x86_64::syscalls::EINVAL);
                 }
                 for pid in cg.subtree_pids() {
-                    if let Some(p) = PROCESS_TABLE.lock().get(&pid).cloned() {
+                    // Clone first: scrutinee guard would hold
+                    // PROCESS_TABLE across the per-process lock.
+                    let p = PROCESS_TABLE.lock().get(&pid).cloned();
+                    if let Some(p) = p {
                         p.lock().pending |= 1u64 << 8; // SIGKILL
                     }
                     crate::tasks::wake_blocked_for_pid(pid);

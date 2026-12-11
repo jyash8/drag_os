@@ -204,12 +204,23 @@ impl NetDevice {
         }
         let parts = [(self.tx_buf.phys().0, (buf.len() + VIRTIO_NET_HDR) as u32, 0u16)];
         if self.tx_queue.push(&parts).is_err() {
+            // Silent drops force TCP RTO stalls (~60s gaps); count
+            // and log the first few (audit-ffstall Rank 4).
+            let n = TX_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::dprintln!("[virtio-net] TX DROP push err len={} total_drop={}", buf.len(), n + 1);
+            }
             return false;
         }
         // ponytail: blocking wait, single-flight; smoltcp calls from timer so bounded
         let ok = self.tx_queue.wait().is_ok();
         if ok {
             TX_OK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            let n = TX_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::dprintln!("[virtio-net] TX DROP wait timeout len={} total_drop={}", buf.len(), n + 1);
+            }
         }
         ok
     }
@@ -220,6 +231,7 @@ pub(crate) static NET_DEVICE: SpinLock<Option<NetDevice>> = SpinLock::new(None);
 // ponytail: net activity counters, printed in the 8s timer stats line.
 pub static TX_ATTEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static TX_OK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static TX_DROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static RX_HIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn init() {
@@ -258,7 +270,13 @@ pub fn poll() -> Option<&'static [u8]> {
 pub fn send(buf: &[u8]) -> bool {
     let mut g = match NET_DEVICE.try_lock() {
         Some(g) => g,
-        None => return false,
+        None => {
+            let n = TX_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::dprintln!("[virtio-net] TX DROP device locked len={} total_drop={}", buf.len(), n + 1);
+            }
+            return false;
+        }
     };
     let Some(dev) = g.as_mut() else { return false };
     dev.send_bytes(buf)

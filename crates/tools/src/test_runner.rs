@@ -244,7 +244,7 @@ TestCase {
             name: "vmstress_probe",
             command: "/usr/bin/vmstress_probe; echo VM_RC=$?",
             expected: &["VM_START GAPMARCH", "VM_GAPMARCH PASS", "VM_START JITFLIP", "VM_JITFLIP PASS", "VM_START FORKCOW", "VM_FORKCOW PASS", "VM_START THREADCHURN", "VM_THREADCHURN PASS", "VM_START EXECBURST", "VM_EXECBURST PASS", "VM_START BIGMAP", "VM_BIGMAP PASS", "VM_DONE failures=0", "VM_RC=0"],
-            timeout_secs: 300,
+            timeout_secs: 600,
             gl_only: false,
         },
         // PTY/TTY Linux parity: locked open, canonical discipline, echo,

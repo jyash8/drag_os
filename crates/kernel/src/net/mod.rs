@@ -250,6 +250,11 @@ pub fn poll() {
     let activity = iface.poll(now, &mut device, sockets);
     if activity {
         crate::tasks::wake_pipe_waiters();
-        crate::arch::x86_64::syscalls::net::wake_ready_sockets();
     }
+    // Unconditional (audit-ffstall Rank 2): readiness probes
+    // try_lock SOCKETS/InetInner and can miss under contention;
+    // gating this on `activity` made a single miss drop the wake
+    // until the next network event (~60s stall shape). Retrying
+    // every tick bounds the loss to one tick (~1ms).
+    crate::arch::x86_64::syscalls::net::wake_ready_sockets();
 }

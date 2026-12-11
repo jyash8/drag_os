@@ -39,6 +39,10 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
     };
 
     loop {
+        // Softirq-on-probe (Ferrite inet poll discipline): harvest
+        // RX / drive TCP before scanning, so readiness discovered by
+        // this probe is never missed waiting for the next tick.
+        crate::net::poll();
         let mut ready = 0usize;
         let mut watch_stdin = false;
         let mut watch_pipe = false;
@@ -48,7 +52,16 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         // wins if several event fds are polled (same as Linux: one waiter per
         // fd, we park once — levels stay correct, we re-poll on wakeup).
         let mut watch_input_reader: Option<(usize, usize)> = None;
-        let mut socket_watch: Option<(u64, crate::arch::x86_64::syscalls::net::PollSockKind)> = None;
+        // ALL unready sockets watched (deduped by id): a single
+        // Option overwrote earlier watches, parking only on the LAST
+        // socket — activity on any other watched socket never woke
+        // the thread (Firefox PR_Poll stall, audit-ffstall Rank 1).
+        let mut socket_watches: alloc::vec::Vec<(u64, crate::arch::x86_64::syscalls::net::PollSockKind)> = alloc::vec::Vec::new();
+        let mut push_watch = |watches: &mut alloc::vec::Vec<(u64, crate::arch::x86_64::syscalls::net::PollSockKind)>, w: (u64, crate::arch::x86_64::syscalls::net::PollSockKind)| {
+            if !watches.iter().any(|(id, _)| *id == w.0) {
+                watches.push(w);
+            }
+        };
         for entry in fds.iter_mut() {
             let mut revents = 0i16;
             let efd = entry.fd;
@@ -124,7 +137,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else if let Some((stream, end)) = &unix_end {
-                                        socket_watch = Some((
+                                        push_watch(&mut socket_watches, (
                                             crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
                                             crate::arch::x86_64::syscalls::net::PollSockKind::Unix(sock.clone()),
                                         ));
@@ -136,7 +149,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
                                     } else if let Some((stream, end)) = &unix_end {
-                                        socket_watch = Some((
+                                        push_watch(&mut socket_watches, (
                                             crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
                                             crate::arch::x86_64::syscalls::net::PollSockKind::Unix(sock.clone()),
                                         ));
@@ -159,15 +172,25 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else {
-                                        socket_watch = Some((alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
                                     if rev & EPOLLOUT != 0 {
                                         revents |= POLLOUT;
                                     } else {
-                                        socket_watch = Some((alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(inet) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Inet(inet.clone())));
                                     }
+                                }
+                                // HUP/ERR always reported (Linux poll
+                                // parity; Unix arm above does the same).
+                                // inet_readiness sets EPOLLHUP|EPOLLRDHUP
+                                // on peer-close states.
+                                if rev & EPOLLHUP != 0 {
+                                    revents |= POLLHUP;
+                                }
+                                if rev & EPOLLERR != 0 {
+                                    revents |= POLLERR;
                                 }
                             }
                             VNode::UdpSocket(udp) => {
@@ -176,14 +199,14 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     if r {
                                         revents |= POLLIN;
                                     } else {
-                                        socket_watch = Some((alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
                                     }
                                 }
                                 if entry.events & POLLOUT != 0 {
                                     if w {
                                         revents |= POLLOUT;
                                     } else {
-                                        socket_watch = Some((alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
+                                        push_watch(&mut socket_watches, (alloc::sync::Arc::as_ptr(udp) as u64, crate::arch::x86_64::syscalls::net::PollSockKind::Udp(udp.clone())));
                                     }
                                 }
                             }
@@ -387,13 +410,17 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                 }
                 block_current_thread(PendingBlock::IoWait { ring_id: rid });
             }
-        } else if let Some((sid, kind)) = socket_watch {
-            if watch_pipe || watch_stdin || watch_input {
-                block_current_thread(PendingBlock::EpollWait { deadline });
-            } else {
-                crate::arch::x86_64::syscalls::net::socket_wq_for(sid, kind);
-                block_current_thread(PendingBlock::SocketWait { id: sid, deadline });
-            }
+        } else if socket_watches.len() == 1 && !watch_pipe && !watch_stdin && !watch_input {
+            // Single watched socket, nothing else: targeted wake.
+            let (sid, kind) = socket_watches.into_iter().next().unwrap();
+            crate::arch::x86_64::syscalls::net::socket_wq_for(sid, kind);
+            block_current_thread(PendingBlock::SocketWait { id: sid, deadline });
+        } else if !socket_watches.is_empty() || watch_pipe || watch_stdin {
+            // 2+ watched sockets (or mixed waits): broad park. A
+            // single-socket SocketWait would miss activity on every
+            // other watched socket; EpollWait rides PIPE_WAKE_SEQ,
+            // bumped by net::poll activity via wake_pipe_waiters.
+            block_current_thread(PendingBlock::EpollWait { deadline });
         } else if watch_pipe || watch_stdin {
             block_current_thread(PendingBlock::EpollWait { deadline });
         } else if watch_input {

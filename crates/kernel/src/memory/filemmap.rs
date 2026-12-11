@@ -761,7 +761,11 @@ fn file_demand_paging_fault(
                                     alloc2.free_frames(),
                                     alloc2.memory_map().len()
                                 );
-                                panic!("file demand paging alloc failed after DSO cache eviction");
+                                // Graceful (Ferrite shape): fail the
+                                // fault -> SIGSEGV to the guest thread
+                                // instead of panicking the kernel on
+                                // guest memory pressure.
+                                return false;
                             }
                         }
                     }
