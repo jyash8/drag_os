@@ -1090,8 +1090,14 @@ impl Clone for Thread {
             ),
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
+            // Fresh thread: NEVER copy the parent's sched_state. The
+            // parent is Running+ON at clone time; copying it makes
+            // the child's initial enqueue (wake-style, preempt=false)
+            // hit the Running->WAKE_PENDING arm and never link into
+            // any run tree -- the child then never dispatches (the
+            // silent fork-child hang). New threads start ST_NEW.
             sched_state: core::sync::atomic::AtomicU32::new(
-                self.sched_state.load(core::sync::atomic::Ordering::Relaxed),
+                crate::sched_rq::pack_state(crate::sched_rq::ST_NEW, crate::sched_rq::OC_OFF),
             ),
             clear_child_tid: self.clear_child_tid,
             robust_list_head: self.robust_list_head,
@@ -3372,6 +3378,24 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             }
             clear_signal_bit(current, p);
             drop(p);
+            // TEMP-DIAG (wrong-mm write guard): the sigframe (+FP
+            // area) writes below must land in THIS thread's mm.
+            // A stale fault stash / mismatched CR3 here would write
+            // the frame into another process's stack (same VAs).
+            if crate::arch::x86_64::cpu::read_cr3().0 & !0xfff != p_cr3.0 & !0xfff
+            {
+                static NCR3: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if NCR3.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::dprintln!(
+                        "[deliver-cr3] tid={} hw_cr3={:#x} thread_cr3={:#x} frame={:#x}",
+                        current.id,
+                        crate::arch::x86_64::cpu::read_cr3().0,
+                        p_cr3.0,
+                        frame_addr
+                    );
+                }
+            }
             let sigframe = frame_addr as *mut RtSigFrame;
 
             // capture queued info before p is dropped
