@@ -933,7 +933,19 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
     let diag_t = match crate::smp::CPUS[cpu as usize].try_lock() {
         Some(slot) => match slot.as_ref() {
             Some(c) => match c.current.as_ref() {
-                Some(t) => { let g = t.lock(); let proc = g.process.clone(); Some((g.id, proc.lock().pid, g.stack_ptr)) }
+                // try_lock: a fault taken while this CPU holds the
+                // thread lock (tick save path) must not reentry-panic
+                // here and mask the fault being diagnosed.
+                Some(t) => match t.try_lock() {
+                    Some(g) => {
+                        let proc = g.process.clone();
+                        match proc.try_lock() {
+                            Some(pg) => Some((g.id, pg.pid, g.stack_ptr)),
+                            None => Some((g.id, u64::MAX, g.stack_ptr)),
+                        }
+                    }
+                    None => Some((u64::MAX, u64::MAX, u64::MAX)),
+                },
                 None => None,
             },
             None => None,
