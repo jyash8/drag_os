@@ -1097,8 +1097,36 @@ impl Clone for Thread {
             robust_list_head: self.robust_list_head,
             rq_self: None,
             stacks_owned: false,
-            fpu: self.fpu.clone(),
-            uc_fpu: self.uc_fpu.clone(),
+            // Deep copy (NOT Arc-share): parent/child sharing one
+            // FpuBuf lets concurrent XSAVE/XRSTOR cross-contaminate
+            // XMM state -- vectorized copies then move garbage
+            // pointers in user land (the FF tid-corruption class).
+            // Linux fork semantics: child inherits a snapshot.
+            fpu: {
+                let b = FpuBuf::init();
+                // SAFETY: both buffers are this thread's own 1024B
+                // [u8;1024] FpuBuf allocations (init/Arc<FpuBuf>).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(self.fpu.data) as *const u8,
+                        core::ptr::addr_of!(b.data) as *mut u8,
+                        1024,
+                    );
+                }
+                b
+            },
+            uc_fpu: {
+                let b = FpuBuf::init();
+                // SAFETY: as above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(self.uc_fpu.data) as *const u8,
+                        core::ptr::addr_of!(b.data) as *mut u8,
+                        1024,
+                    );
+                }
+                b
+            },
             alt_stack: self.alt_stack,
             syscall_user_regs: self.syscall_user_regs,
             rb: crate::sched_rb::RbLinks::new(),
