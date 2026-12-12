@@ -154,6 +154,12 @@ pub struct SockInner {
     /// bumped under this lock at those sites. Connected-stream
     /// edges live on the shared UnixStream rings instead.
     pub edge_gen: u64,
+    /// SO_RCVTIMEO/SO_SNDTIMEO in microseconds (0 = infinite), the
+    /// Ferrite Socket shape. Unix sockets honor them too (FF sets
+    /// timeouts on IPC sockets via PR_SockOpt and relies on EAGAIN
+    /// expiry instead of parking forever).
+    pub rcvtimeo_us: u64,
+    pub sndtimeo_us: u64,
 }
 
 impl Drop for SockInner {
@@ -303,6 +309,9 @@ pub struct InetInner {
     pub ready_cache: u32,
     pub in_gen: u64,
     pub out_gen: u64,
+    /// SO_RCVTIMEO/SO_SNDTIMEO in microseconds (0 = infinite).
+    pub rcvtimeo_us: u64,
+    pub sndtimeo_us: u64,
     pub netns: Arc<crate::fs::ns::NetNamespace>,
 }
 
@@ -434,9 +443,31 @@ fn parse_sockaddr_in(addr: u64, len: u64) -> Option<(Ipv4Address, u16)> {
     }
 }
 
+/// SO_RCVTIMEO/SNDTIMEO is in microseconds (0 = infinite, Linux).
+/// Deadlines are in TICKS (ms) for the tick-sweep parks.
+fn sock_deadline_us(us: u64) -> u64 {
+    if us == 0 {
+        u64::MAX
+    } else {
+        crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
+            + (us / 1000).max(1)
+    }
+}
+
+fn sock_timeout_expired(deadline: u64) -> bool {
+    deadline != u64::MAX
+        && crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64 >= deadline
+}
+
+/// timeval (sec, usec) copy-out for SO_RCVTIMEO/SNDTIMEO getsockopt.
+fn timeo_to_user(us: u64) -> (i64, i64) {
+    ((us / 1_000_000) as i64, (us % 1_000_000) as i64)
+}
+
 pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag: bool) -> Result<usize, u64> {
     let handle = inet.lock().handle;
     let nonblock = inet.lock().nonblock || nonblock_flag;
+    let deadline = sock_deadline_us(inet.lock().rcvtimeo_us);
     loop {
         crate::net::poll();
         let (shut_rd, rd_drain) = {
@@ -471,12 +502,17 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
                             Some(Ok(n))
                         }
                         Err(smoltcp::socket::tcp::RecvError::Finished) => Some(Ok(0)),
-                        Err(e) => {
-                            let state = sock.state();
-                            drop(guard);
-                            crate::dprintln!("[inet-read] RECV_ERR state={:?}", state);
-                            let _ = e;
-                            Some(Err(EINVAL))
+                        Err(smoltcp::socket::tcp::RecvError::InvalidState) => {
+                            // Not recv-capable yet (connecting) or
+                            // already closed: Linux blocks/EAGAINs
+                            // while connecting and EOFs after close;
+                            // EINVAL here made FF's socket thread
+                            // treat every early read as fatal.
+                            match sock.state() {
+                                smoltcp::socket::tcp::State::Closed
+                                | smoltcp::socket::tcp::State::TimeWait => Some(Ok(0)),
+                                _ => None,
+                            }
                         }
                     }
                 }
@@ -515,21 +551,14 @@ pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag:
             }
             return r;
         }
-        if nonblock {
+        if nonblock || sock_timeout_expired(deadline) {
             return Err(EAGAIN);
         }
-        {
-            let pid = crate::tasks::current_thread()
-                .map(|t| crate::tasks::thread_process(&t).lock().pid)
-                .unwrap_or(0);
-            let st = crate::net::SOCKETS
-                .lock()
-                .as_mut()
-                .map(|s| alloc::format!("{:?}", s.get_mut::<TcpSocket>(handle).state()))
-                .unwrap_or_default();
-            crate::dprintln!("[INET-BLOCK] pid={} state={}", pid, st);
+        if deadline == u64::MAX {
+            block_current_thread(PendingBlock::PipeWait);
+        } else {
+            block_current_thread(PendingBlock::PipeWaitDeadline { deadline });
         }
-        block_current_thread(PendingBlock::PipeWait);
     }
 }
 
@@ -539,6 +568,7 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
     }
     let handle = inet.lock().handle;
     let nonblock = inet.lock().nonblock || nonblock_flag;
+    let deadline = sock_deadline_us(inet.lock().sndtimeo_us);
     loop {
         if inet.lock().shut_wr {
             return Err(super::EPIPE);
@@ -595,10 +625,14 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
             }
             return r;
         }
-        if nonblock {
+        if nonblock || sock_timeout_expired(deadline) {
             return Err(EAGAIN);
         }
-        block_current_thread(PendingBlock::PipeWait);
+        if deadline == u64::MAX {
+            block_current_thread(PendingBlock::PipeWait);
+        } else {
+            block_current_thread(PendingBlock::PipeWaitDeadline { deadline });
+        }
     }
 }
 
@@ -876,6 +910,8 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             local_addr: None,
             peer_addr: None,
             edge_gen: 0,
+            rcvtimeo_us: 0,
+            sndtimeo_us: 0,
         };
         match super::epoll::alloc_fd_for_vnode(
             VNode::UnixSocket(Arc::new(SpinLock::new(inner))),
@@ -976,6 +1012,8 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
             ready_cache: 0,
             in_gen: 0,
             out_gen: 0,
+            rcvtimeo_us: 0,
+            sndtimeo_us: 0,
             netns,
         };
         match super::epoll::alloc_fd_for_vnode(
@@ -1662,6 +1700,8 @@ fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                     ready_cache: 0,
                     in_gen: 0,
                     out_gen: 0,
+                    rcvtimeo_us: 0,
+                    sndtimeo_us: 0,
                     netns: match crate::tasks::current_thread() {
                         Some(t) => Arc::clone(&crate::tasks::thread_process(&t).lock().namespaces.netns),
                         None => return super::ESRCH,
@@ -1726,6 +1766,8 @@ fn sys_accept4_inner(fd: u64, addr: u64, addr_len_ptr: u64, flags: u64) -> u64 {
                         local_addr: Some(listener_addr),
                         peer_addr: client_addr,
                         edge_gen: 0,
+                        rcvtimeo_us: 0,
+                        sndtimeo_us: 0,
                     };
                     // Write the peer address if the caller requested it.
                     if addr != 0 && addr_len_ptr != 0 {
@@ -2402,6 +2444,7 @@ fn sock_read_inner(
     nonblock: bool,
     peek: bool,
 ) -> Result<usize, u64> {
+    let deadline = sock_deadline_us(sock.lock().rcvtimeo_us);
     loop {
         {
             let s = sock.lock();
@@ -2410,8 +2453,36 @@ fn sock_read_inner(
                 _ => return Err(ENOTSOCK),
             };
             let mut q = stream.bufs[my_end].lock();
-            if let Some(front) = q.msgs.front() {
+            // Zero-length front messages (fd-only SCM_RIGHTS sends) are
+            // invisible to the byte stream: a consuming plain read()
+            // discards them (fds dropped/closed, Linux semantics for
+            // unextracted rights) and reads the next data message;
+            // peek looks through them without consuming. Skipping
+            // this wedged plain reads behind fd-only messages and
+            // reported premature EOF when data sat behind one --
+            // Chromium IPC sends fd-only messages routinely, and the
+            // content process died on exactly this (channel error at
+            // IPC setup). recvmsg already handled it; read() didn't.
+            if !peek {
+                while q.msgs.front().map_or(false, |m| m.len == 0) {
+                    q.msgs.pop_front();
+                }
+            }
+            let front_off = if peek {
+                q.msgs.iter().position(|m| m.len > 0)
+            } else {
+                None
+            };
+            let data_front = if peek {
+                front_off.and_then(|i| q.msgs.get(i))
+            } else {
+                q.msgs.front()
+            };
+            if let Some(front) = data_front {
                 if front.len > 0 {
+                    // For peek spanning zero-len fronts, the bytes of
+                    // the first data message start at q.head (zero-len
+                    // fronts consumed no ring bytes), same as front.
                     let n = front.len.min(buf.len());
                     // Copy n bytes from head, wrap-aware.
                     let mut read = 0;
@@ -2462,10 +2533,14 @@ fn sock_read_inner(
                 return Ok(0);
             }
         }
-        if nonblock {
+        if nonblock || sock_timeout_expired(deadline) {
             return Err(EAGAIN);
         }
-        block_current_thread(PendingBlock::PipeWait);
+        if deadline == u64::MAX {
+            block_current_thread(PendingBlock::PipeWait);
+        } else {
+            block_current_thread(PendingBlock::PipeWaitDeadline { deadline });
+        }
     }
 }
 
@@ -2599,6 +2674,7 @@ fn sock_write_inner(
     // report EAGAIN after bytes already copied (the caller would
     // re-send them, duplicating the stream). No fds ride a plain
     // write; the Option stays None.
+    let deadline = sock_deadline_us(sock.lock().sndtimeo_us);
     let mut no_fds: Option<Vec<Arc<SpinLock<OpenFile>>>> = None;
     let mut done = 0usize;
     let result = loop {
@@ -2611,7 +2687,14 @@ fn sock_write_inner(
             }
             Err(e) if e == super::EPIPE && done > 0 => break Ok(done),
             Err(e) if e == EAGAIN && !nonblock => {
-                block_current_thread(PendingBlock::PipeWait);
+                if done == 0 && sock_timeout_expired(deadline) {
+                    break Err(e);
+                }
+                if deadline == u64::MAX {
+                    block_current_thread(PendingBlock::PipeWait);
+                } else {
+                    block_current_thread(PendingBlock::PipeWaitDeadline { deadline });
+                }
             }
             Err(e) => {
                 if e == EAGAIN && done > 0 {
@@ -3203,10 +3286,31 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         if total_len == 0 { return 0; }
         let mut tmp = alloc::vec![0u8; total_len.min(65536)];
         let nonblock = inet.lock().nonblock || (flags as i32 & MSG_DONTWAIT != 0);
-        let n = match inet_read(&inet, &mut tmp, nonblock) {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
+        // MSG_WAITALL (Ferrite inet.rs shape): keep reading until the
+        // full iov total arrives; EOF short-counts, error after
+        // progress returns the partial count, timeout (EAGAIN from
+        // SO_RCVTIMEO) likewise. Bounded by the 64K temp cap.
+        const MSG_WAITALL: u64 = 0x100;
+        let want_all = flags & MSG_WAITALL != 0 && !nonblock;
+        let target = tmp.len();
+        let mut n = 0usize;
+        loop {
+            match inet_read(&inet, &mut tmp[n..], nonblock) {
+                Ok(0) => break,
+                Ok(m) => {
+                    n += m;
+                    if !want_all || n >= target {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if n > 0 {
+                        break;
+                    }
+                    return e;
+                }
+            }
+        }
         // copy out to iovecs
         let mut remaining = &tmp[..n];
         let mut written = 0usize;
@@ -3340,6 +3444,7 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         }
     }
 
+    let sock_timeout_deadline = sock_deadline_us(sock.lock().rcvtimeo_us);
     loop {
         let (mut written, mut fds, mut eof) = (0, Vec::new(), false);
         let mut consumed_zero = false;
@@ -3583,11 +3688,18 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
         if nonblock {
             return EAGAIN;
         }
-        // TEMP-DIAG (ffspin): log the park; REMOVE after diagnosis.
-        if crate::tasks::get_current_pid() == 8 {
-            crate::dprintln!("[ffpark] recvmsg parking fd={} written={} eof={}", fd, written, eof);
+        // SO_RCVTIMEO deadline for the park (Ferrite shape): expiry
+        // with no data returns EAGAIN at the top-of-loop recheck via
+        // the tick sweep wake; track the deadline across iterations.
+        let deadline = sock_timeout_deadline;
+        if deadline != u64::MAX && sock_timeout_expired(deadline) {
+            return EAGAIN;
         }
-        block_current_thread(PendingBlock::PipeWait);
+        if deadline == u64::MAX {
+            block_current_thread(PendingBlock::PipeWait);
+        } else {
+            block_current_thread(PendingBlock::PipeWaitDeadline { deadline });
+        }
     }
 }
 
@@ -3619,6 +3731,8 @@ pub fn sys_socketpair(dom: u64, typ: u64, _proto: u64, sv: u64) -> u64 {
             local_addr: None,
             peer_addr: None,
             edge_gen: 0,
+            rcvtimeo_us: 0,
+            sndtimeo_us: 0,
         }))
     };
     let r = super::epoll::alloc_fd_for_vnode(VNode::UnixSocket(mk(0)), 0);
@@ -3735,6 +3849,30 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
                 }
             }
             return 0;
+        } else if optname == 20 || optname == 21 {
+            // SO_RCVTIMEO / SO_SNDTIMEO: report the stored timeval.
+            if current_len < 16 {
+                return super::EINVAL;
+            }
+            if !crate::memory::space::validate_user_write_range(optval, 16) {
+                return super::EFAULT;
+            }
+            let us = if let Some(inet) = get_inet(fd as i32) {
+                let g = inet.lock();
+                if optname == 20 { g.rcvtimeo_us } else { g.sndtimeo_us }
+            } else if let Some(sock) = get_sock(fd as i32) {
+                let g = sock.lock();
+                if optname == 20 { g.rcvtimeo_us } else { g.sndtimeo_us }
+            } else {
+                return super::ENOTSOCK;
+            };
+            let (sec, usec) = timeo_to_user(us);
+            unsafe {
+                *(optval as *mut i64) = sec;
+                *(optval.wrapping_add(8) as *mut i64) = usec;
+                *(optlen as *mut u32) = 16;
+            }
+            return 0;
         } else if optname == SO_TYPE {
             if current_len >= 4 {
                 if !crate::memory::space::validate_user_write_range(optval, 4) {
@@ -3783,6 +3921,42 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
     const SOL_SOCKET_U64: u64 = 1;
     const SO_REUSEADDR: u64 = 2;
     const SO_REUSEPORT: u64 = 15;
+    const SO_RCVTIMEO: u64 = 20;
+    const SO_SNDTIMEO_OLD: u64 = 21;
+
+    // SO_RCVTIMEO/SO_SNDTIMEO (timeval): record per-socket deadlines.
+    // Linux: negative components or optlen < sizeof(timeval) -> EINVAL.
+    if level == SOL_SOCKET_U64 && (optname == SO_RCVTIMEO || optname == SO_SNDTIMEO_OLD) {
+        if optlen < 16 || optval == 0 {
+            return super::EINVAL;
+        }
+        if !crate::memory::space::validate_user_read_range(optval, 16) {
+            return super::EFAULT;
+        }
+        let (sec, usec) = unsafe {
+            (
+                *(optval as *const i64),
+                *(optval.wrapping_add(8) as *const i64),
+            )
+        };
+        if sec < 0 || usec < 0 || usec >= 1_000_000 {
+            return super::EINVAL;
+        }
+        let us = (sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(usec as u64);
+        if let Some(inet) = get_inet(fd as i32) {
+            let mut g = inet.lock();
+            if optname == SO_RCVTIMEO { g.rcvtimeo_us = us; } else { g.sndtimeo_us = us; }
+            return 0;
+        }
+        if let Some(sock) = get_sock(fd as i32) {
+            let mut g = sock.lock();
+            if optname == SO_RCVTIMEO { g.rcvtimeo_us = us; } else { g.sndtimeo_us = us; }
+            return 0;
+        }
+        return super::ENOTSOCK;
+    }
 
     if optval != 0 && optlen >= 4 {
         if !crate::memory::space::validate_user_read_range(optval, 4) {

@@ -445,6 +445,12 @@ extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame
 
     crate::arch::x86_64::apic::lapic_eoi();
     crate::smp::TLB_SHOOTDOWN_ACKS.fetch_add(1, core::sync::atomic::Ordering::Release);
+    // Sticky per-CPU ack bit (see TLB_SHOOTDOWN_ACK_BITS): completion
+    // is counted from bits, so resends never wipe a slow target's ack.
+    crate::smp::TLB_SHOOTDOWN_ACK_BITS.fetch_or(
+        1u64 << (crate::smp::current_cpu_id() as usize),
+        core::sync::atomic::Ordering::Release,
+    );
 
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -452,7 +458,17 @@ extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame
 }
 
 // Note: Page faults push an extra 'error_code' to the stack.
+static PF_IDX: [core::sync::atomic::AtomicUsize; 8] = [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+static PF_REC: [[[core::sync::atomic::AtomicU64; 4]; 4]; 8] =
+    [const { [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; 4] }; 8];
+
 extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFrame, error_code: u64) {
+    // DF=0 kernel invariant (see FMASK note in syscalls/mod.rs): a
+    // fault taken inside compiler-rt memcpy's std window reaches
+    // this Rust handler with DF=1; string ops below must not run
+    // backward. The interrupted context's DF is preserved in its
+    // saved rflags slot and restored by iretq on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     // ponytail: x86-interrupt ABI doesn't swapgs; we must do it ourselves on
     // user-mode entry/exit, else KERNEL_GS_BASE gets clobbered on the next syscall.
     let from_user = (stack_frame.code_segment & 3) == 3;
@@ -466,8 +482,28 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
+    let pf_cpu = (crate::smp::current_cpu_id() as usize).min(7);
+    let pf_slot = PF_IDX[pf_cpu].fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 3;
+    PF_REC[pf_cpu][pf_slot][0].store(cr2, core::sync::atomic::Ordering::Relaxed);
+    PF_REC[pf_cpu][pf_slot][1].store(stack_frame.instruction_pointer, core::sync::atomic::Ordering::Relaxed);
+    PF_REC[pf_cpu][pf_slot][2].store(error_code, core::sync::atomic::Ordering::Relaxed);
+    PF_REC[pf_cpu][pf_slot][3].store(stack_frame.stack_pointer, core::sync::atomic::Ordering::Relaxed);
     // ponytail: no per-fault trace (22K+ debugcon writes/boot); unresolvable faults dump below.
 
+    // TEMP-DIAG (framealloc reentry witness): a *kernel* fault while
+    // this CPU holds FRAME_ALLOCATOR is the same-CPU reentry class
+    // (demand dispatch below re-acquires it and spins forever,
+    // presenting as a peer CPU's RAW SPIN DEADLOCK with a Running
+    // holder). Log loudly once per boot so a recurrence names it.
+    if !from_user && crate::memory::FRAME_ALLOCATOR.is_locked_by_current_cpu() {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::dprintln!(
+                "[pf-frame-reentry] cpu={} cr2={:#x} rip={:#x} err={:#x}",
+                pf_cpu, cr2, stack_frame.instruction_pointer, error_code
+            );
+        }
+    }
     // Capture the faulting process ONCE for the whole handling
     // (Ferrite Mm::fault shape): helpers re-resolving it via the
     // per-CPU stash can observe a different process if this handler
@@ -920,6 +956,49 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
         stack_frame.instruction_pointer, stack_frame.code_segment,
         stack_frame.stack_pointer, fault_gsact, fault_gskgs, expect_state
     );
+    // TEMP-DIAG (framezero hunt): when the fault is a kernel-mode
+    // iretq to rip=0 (forged/zeroed saved frame), dump the full
+    // 20-word frame at rsp-0xA0 plus the victim stack's PageMeta
+    // words. Discriminates tick-saved (real GPRs) vs manufactured
+    // (zeros/parent regs) frames and freed-while-live stacks.
+    // Read-only, panic path only.
+    if stack_frame.code_segment == 8
+        && stack_frame.instruction_pointer == 0
+        && stack_frame.stack_pointer >= 0xffff_8000_0000_0000 + 0xA0
+    {
+        // Dump 32 words from rsp-0xC0: covers BOTH alignments --
+        // 20-word user frame (base rsp-0xA0, rip@+0x78) and the
+        // tick-handler pop sequence (iretq lands rip at rsp-0x78
+        // relative to the PF frame's stack_pointer... base is
+        // rsp-0x90+0x18; the triplet pattern in the dump names it).
+        let fb = stack_frame.stack_pointer - 0xC0;
+        for i in 0..32u64 {
+            let v = unsafe { ((fb + i * 8) as *const u64).read_volatile() };
+            crate::dprintln!("  PF-FRAME [{:#x}] = {:#x}", fb + i * 8, v);
+        }
+        let fb = stack_frame.stack_pointer - 0xA0;
+        if let Some((tid, _pid, _sp)) = diag_t {
+            if tid != u64::MAX {
+                if let Some(slot) = crate::smp::CPUS[cpu as usize].try_lock() {
+                    // diag thread already locked above; skip re-lock
+                    let _ = slot;
+                }
+                // Victim stack top from the fault thread handle is
+                // not reachable without its lock (diag_t cloned only
+                // ids); dump meta for the frame's own pages instead.
+                let base_pfn = ((fb - 0xffff_8000_0000_0000) >> 12) as usize;
+                for d in 0..4usize {
+                    match crate::memory::frame::page_meta_diag_words(base_pfn + d) {
+                        Some((st, rc, pcp, fl)) => crate::dprintln!(
+                            "  PF-FRAME meta pg{} state={} rc={} in_pcp={} flags={:#x}",
+                            d, st, rc, pcp, fl
+                        ),
+                        None => crate::dprintln!("  PF-FRAME meta pg{} <no meta>", d),
+                    }
+                }
+            }
+        }
+    }
     // TEMP-DIAG call-chain dump (iret-to-garbage hunt): 16 words below the
     // pre-fault RSP hold the return-address chain naming the faulting caller.
     // Read-only, panic path only.
@@ -1034,6 +1113,32 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
         } else {
             crate::dprintln!("  DJ: <busy>");
         }
+    }
+    if cr2 == 0 && !from_user && stack_frame.instruction_pointer == 0 {
+        let stack_phys = stack_frame.stack_pointer.saturating_sub(0xffff800000000000);
+        let stack_pfn = (stack_phys >> 12) as usize;
+        if let Some(m) = crate::memory::frame::meta_of(stack_pfn) {
+            crate::println!(
+                "  [FRAMEZERO-META] pfn={:#x} state={} ref={} in_pcp={} flags={:#x}",
+                stack_pfn,
+                m.state.load(core::sync::atomic::Ordering::Relaxed),
+                m.refcount.load(core::sync::atomic::Ordering::Relaxed),
+                m.in_pcp.load(core::sync::atomic::Ordering::Relaxed),
+                m.flags.load(core::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    }
+    for s in 0..4 {
+        let idx = (pf_slot.wrapping_sub(s)) & 3;
+        crate::println!(
+            "  [PF-REC cpu={} slot={}] cr2={:#x} rip={:#x} err={:#x} rsp={:#x}",
+            pf_cpu,
+            idx,
+            PF_REC[pf_cpu][idx][0].load(core::sync::atomic::Ordering::Relaxed),
+            PF_REC[pf_cpu][idx][1].load(core::sync::atomic::Ordering::Relaxed),
+            PF_REC[pf_cpu][idx][2].load(core::sync::atomic::Ordering::Relaxed),
+            PF_REC[pf_cpu][idx][3].load(core::sync::atomic::Ordering::Relaxed),
+        );
     }
     panic!(
         "EXCEPTION: PAGE FAULT\nAccessed Address: {:#x}\nError Code: {:b}\n{:#?}",

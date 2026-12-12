@@ -125,6 +125,18 @@ pub static TLB_SHOOTDOWN_ALL: AtomicBool = AtomicBool::new(false);
 /// The initiating core waits until this equals `TLB_SHOOTDOWN_EXPECTED`.
 pub static TLB_SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
 
+/// Sticky per-CPU ack bits for the current shootdown round: bit k set
+/// once CPU k's handler has acked. Completion = (bits & targets) ==
+/// targets. Bits are cleared only when a NEW shootdown starts
+/// (under TLB_SHOOTDOWN_LOCK), never by resends: the previous
+/// counter-reset-on-resend scheme required ALL targets to ack
+/// within one 1M-spin window, which livelocks under full CPU
+/// saturation (slow target's ack wiped by the next reset, forever
+/// -- the ffh_v32/v33 TLB_SHOOTDOWN_LOCK waiter panics). Sticky
+/// bits keep the anti-double-count property (a CPU acking twice
+/// still contributes one bit) without the window requirement.
+pub static TLB_SHOOTDOWN_ACK_BITS: AtomicU64 = AtomicU64::new(0);
+
 /// Number of cores expected to acknowledge (all cores except the initiator).
 pub static TLB_SHOOTDOWN_EXPECTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -828,9 +840,163 @@ pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
         "jmp {inner}",
         yield_handler = sym crate::time::yield_rust_handler,
         timer_handler = sym crate::time::timer_rust_handler,
-        inner = sym timer_tick_on_core_inner,
+        inner = sym timer_tick_on_core_checked,
         win = const YIELD_CALL_WINDOW,
     )
+}
+
+/// TEMP-DIAG (framezero hunt): validate the frame tick/yield is
+/// about to iretq into. Pick funnels are gated by resume_frame_usable
+/// + BADRIP2, but park-arm/live same-thread returns bypass both --
+/// and FF dies with rip=0 frames (ffh_v15/v16) that no funnel
+/// rejects. Dump-only (still returns sp; the iretq fault that
+/// follows is survivable evidence-wise because this prints first to
+/// debugcon). Meta words discriminate "stack freed while live"
+/// (state!=ALLOC/rc==0) from wild write (ALLOC/rc>=1). Delete with
+/// the framegate diag after the FF audit.
+// TEMP-DIAG (framezero timeline): ring of (sp, csum) recorded at
+// every tick save; verified at checked return. A mismatch for a
+// recently-saved entry (within the last 32 pairs) means the frame
+// was mutated between save and return. Delete after FF audit.
+static FRAME_CSUM_SP: [core::sync::atomic::AtomicU64; 256] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+static FRAME_CSUM: [core::sync::atomic::AtomicU64; 256] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+static FRAME_CSUM_IDX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn frame_csum(sp: u64) -> u64 {
+    // SAFETY: caller gates sp to HHDM kernel territory, aligned.
+    let w = unsafe { core::ptr::read_volatile(sp as *const [u64; 20]) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < 20 {
+        h ^= w[i];
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h ^ sp
+}
+
+extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64) -> u64 {
+    let sp = timer_tick_on_core_inner(current_stack_ptr, from_yield);
+    // TEMP-DIAG (framezero-range): a PICKED return (sp != the live
+    // frame of this tick) must land inside the picked thread's own
+    // kernel stack. Live returns are exempt (morph windows run on
+    // the old stack). Identity pairing is what rip/cs checks cannot
+    // see. Delete after FF audit.
+    if sp != current_stack_ptr && sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
+        let cpu = current_cpu_id() as usize;
+        let picked = crate::smp::CPUS[cpu].try_lock().and_then(|slot| {
+            slot.as_ref().and_then(|c| c.current.clone())
+        });
+        if let Some(th) = picked {
+            let g = th.lock();
+            let ktop = g.kernel_stack_top;
+            if ktop > 69632 && !(sp >= ktop - 69632 && sp < ktop) {
+                static NR: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if NR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::dprintln!(
+                        "[framezero-range] tid={} sp={:#x} ktop={:#x} own_stack_ptr={:#x}",
+                        g.id, sp, ktop, g.stack_ptr
+                    );
+                }
+            }
+        }
+    }
+    // TEMP-DIAG (framezero timeline): verify returned frame
+    // checksum against the save-time ring (last 32 pairs).
+    if sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
+        let now = FRAME_CSUM_IDX.load(core::sync::atomic::Ordering::Relaxed) as usize;
+        let mut k = 1usize;
+        while k <= 256 && k <= now {
+            let idx = (now - k) & 255;
+            if FRAME_CSUM_SP[idx].load(core::sync::atomic::Ordering::Relaxed) == sp {
+                let want = FRAME_CSUM[idx].load(core::sync::atomic::Ordering::Relaxed);
+                if want != 0 && want != frame_csum(sp) {
+                    static NM: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if NM.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        crate::dprintln!(
+                            "[framezero-mut] sp={:#x} saved_csum={:#x} now_csum={:#x} age={}",
+                            sp, want, frame_csum(sp), k
+                        );
+                    }
+                }
+                break;
+            }
+            k += 1;
+        }
+    }
+    // TEMP-DIAG (framezero trace): log every return into the
+    // deterministic FF-main stack range (top 0xffff8000781f1000 in
+    // all ffh_v15+ runs) so the faulting return is in the log with
+    // live/picked + from_yield context. Delete after FF audit.
+    if sp >= 0xffff_8000_0781_0000u64.wrapping_sub(69632)
+        && sp < 0xffff_8000_0781_0000u64
+        && sp & 7 == 0
+    {
+        // SAFETY: sp in HHDM kernel-stack territory (gate above).
+        let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+        static NT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
+            crate::dprintln!(
+                "[fzret] sp={:#x} rip={:#x} cs={:#x} live={} from_yield={}",
+                sp, ctx.rip, ctx.cs, sp == current_stack_ptr, from_yield
+            );
+        }
+    }
+    if sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
+        // SAFETY: sp is HHDM kernel-stack territory by the gate
+        // above (same exposure as resume_frame_usable reads).
+        let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+        let bad = (ctx.cs == 8 && ctx.rip < 0xffff_ffff_8000_0000)
+            || (ctx.cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64 && ctx.rip == 0)
+            || (ctx.cs != 8
+                && ctx.cs != crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64);
+        // TEMP-DIAG containment (framezero bisect): refuse to return
+        // a bad frame to the naked handler -- park this CPU instead.
+        // If FF still panics rip=0, the return bypasses tick/yield;
+        // if it proceeds, the bad return IS here (and we contained
+        // it). Live-frame returns (sp == current_stack_ptr) are
+        // exempt: parking here on a live frame strands the CPU
+        // mid-handler; those returns are the handler's own pushes
+        // and cannot be born-bad (framesave-bad covers them).
+        if bad && sp != current_stack_ptr {
+            static NB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NB.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::dprintln!(
+                    "[framezero-block] refusing bad return sp={:#x} rip={:#x} cs={:#x} live={:#x}",
+                    sp, ctx.rip, ctx.cs, current_stack_ptr
+                );
+            }
+            cpu_idle_loop(current_cpu_id() as usize);
+        }
+        if bad {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::dprintln!(
+                    "[framezero] sp={:#x} rip={:#x} cs={:#x} rsp={:#x} ss={:#x} from_yield={}",
+                    sp, ctx.rip, ctx.cs, ctx.rsp, ctx.ss, from_yield
+                );
+                let page = sp & !0xfffu64;
+                for d in [-1i64, 0, 1] {
+                    let pg = (page as i64 + d * 4096) as u64;
+                    if pg >= 0xffff_8000_0000_0000 {
+                        let pfn = ((pg - 0xffff_8000_0000_0000) >> 12) as usize;
+                        match crate::memory::frame::page_meta_diag_words(pfn) {
+                            Some((st, rc, pcp, fl)) => crate::dprintln!(
+                                "[framezero] pg {:#x} state={} rc={} in_pcp={} flags={:#x}",
+                                pg, st, rc, pcp, fl
+                            ),
+                            None => crate::dprintln!("[framezero] pg {:#x} <no meta>", pg),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sp
 }
 
 extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) -> u64 {
@@ -865,6 +1031,52 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
         // blocks before the first timer tick (e.g. sh on stdin) would otherwise
         // keep the consumed exec frame and double-fault on re-dispatch.
         current.lock().stack_ptr = current_stack_ptr;
+        // TEMP-DIAG (framezero timeline): record (sp, csum).
+        if current_stack_ptr >= 0xffff_8000_0000_0000 && current_stack_ptr & 7 == 0 {
+            let idx = FRAME_CSUM_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as usize & 255;
+            FRAME_CSUM_SP[idx].store(current_stack_ptr, core::sync::atomic::Ordering::Relaxed);
+            FRAME_CSUM[idx].store(frame_csum(current_stack_ptr), core::sync::atomic::Ordering::Relaxed);
+        }
+        // TEMP-DIAG (framesave-bad): validate the just-saved frame.
+        // A tick-saved frame is born of the handler push above, so
+        // rip/cs must be sane NOW; if bad, the interrupted thread
+        // was already running on a forged/corrupt frame (birth
+        // defect upstream) -- distinguishing that from post-save
+        // corruption of a parked frame. Delete after FF audit.
+        {
+            let sp = current_stack_ptr;
+            if sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
+                // SAFETY: sp is the handler-pushed frame on the
+                // interrupted thread's own kernel stack (HHDM).
+                let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+                // Range identity: the saved sp must lie inside THIS
+                // thread's own kernel-stack allocation. A valid-shaped
+                // frame at a foreign stack (gs:[0] stale / cross-paired
+                // save) passes rip/cs checks but fails this.
+                let ktop = current.lock().kernel_stack_top;
+                // tid1 (init) legitimately runs on the bootstrap stack
+                // outside its kernel_stack_top range -- exempt it from
+                // the range arm only (rip/cs arms still apply).
+                let in_own = current.lock().id == 1
+                    || (ktop > 69632 && sp >= ktop - 69632 && sp < ktop);
+                let bad = (ctx.cs == 8 && ctx.rip < 0xffff_ffff_8000_0000)
+                    || (ctx.cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64
+                        && ctx.rip == 0)
+                    || (ctx.cs != 8
+                        && ctx.cs != crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64)
+                    || !in_own;
+                if bad {
+                    static N: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+                        crate::dprintln!(
+                            "[framesave-bad] tid={} sp={:#x} rip={:#x} cs={:#x} rsp={:#x} ktop={:#x} in_own={}",
+                            current.lock().id, sp, ctx.rip, ctx.cs, ctx.rsp, ktop, in_own
+                        );
+                    }
+                }
+            }
+        }
         current.lock().fpu_save();
 
         // Account CPU time used by the current thread, by TSC delta
@@ -2171,6 +2383,11 @@ fn send_ipi_mask(targets: u64, num_cpus: usize) {
     }
 }
 
+/// Acks collected this round: sticky bits restricted to targets.
+fn shootdown_acks(want_mask: u64) -> usize {
+    (TLB_SHOOTDOWN_ACK_BITS.load(Ordering::Acquire) & want_mask).count_ones() as usize
+}
+
 fn shootdown_common(
     targets: u64,
     pml4: u64,
@@ -2207,6 +2424,7 @@ fn shootdown_common(
     TLB_SD_PCID.store(pcid, Ordering::Relaxed);
     TLB_SD_GEN.store(tgen, Ordering::Relaxed);
     TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
+    TLB_SHOOTDOWN_ACK_BITS.store(0, Ordering::Release);
     TLB_SHOOTDOWN_EXPECTED.store(targets.count_ones() as usize, Ordering::Relaxed);
 
     TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2217,7 +2435,7 @@ fn shootdown_common(
     let want = targets.count_ones() as usize;
     let mut spins: u64 = 0;
     let mut since_send: u64 = 0;
-    while TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) < want {
+    while shootdown_acks(targets) < want {
         core::hint::spin_loop();
         spins += 1;
         since_send += 1;
@@ -2237,7 +2455,8 @@ fn shootdown_common(
             // reset can still miscount by one -- closing that needs a
             // round stamp in the handler (interrupts.rs, out of scope
             // here; the window is one short IF=0 handler body).
-            TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
+            // No ack-counter reset: sticky per-CPU bits accumulate
+            // across resends (see TLB_SHOOTDOWN_ACK_BITS).
             send_ipi_mask(targets, num_cpus);
         }
         if spins > TLB_SHOOTDOWN_MAX_SPINS {
@@ -2262,7 +2481,7 @@ fn shootdown_common(
             }
             let mut cspins: u64 = 0;
             let mut csince: u64 = 0;
-            while TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) < want
+            while shootdown_acks(targets) < want
                 && cspins < TLB_SHOOTDOWN_CONFIRM_SPINS
             {
                 core::hint::spin_loop();
@@ -2270,12 +2489,11 @@ fn shootdown_common(
                 csince += 1;
                 if csince >= TLB_SHOOTDOWN_RESEND_SPINS {
                     csince = 0;
-                    TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
                     send_ipi_mask(targets, num_cpus);
                 }
             }
             spins += cspins;
-            if TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) >= want {
+            if shootdown_acks(targets) >= want {
                 break;
             }
             let mut frozen: u64 = 0;
@@ -2290,8 +2508,8 @@ fn shootdown_common(
                 crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT-PROCEED acks={}/{} targets={:#x} frozen={:#x}",
                                  if all { "all-cores" } else { "page" }, addr,
                                  TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen);
-                crate::println!("[SMP] TLB shootdown TIMEOUT-PROCEED addr={:#x} acks={}/{} targets={:#x} frozen={:#x}",
-                                 addr, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen);
+                crate::println!("[SMP] TLB shootdown TIMEOUT-PROCEED init_cpu={} addr={:#x} acks={}/{} targets={:#x} frozen={:#x} sched_locked={}",
+                                 current_cpu_id(), addr, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen, crate::tasks::SCHEDULER.is_locked());
                 break;
             }
             crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT acks={}/{} targets={:#x}",

@@ -631,6 +631,32 @@ impl<T> RawSpinLock<T> {
                         self.holder_rsp.load(Ordering::Relaxed),
                         self.holder_line.load(Ordering::Relaxed),
                     );
+                    // TEMP-DIAG: holder return-address scan (first 6
+                    // kernel-text words above holder_rsp) to name the
+                    // holder's call chain when "Running" but stuck.
+                    {
+                        let hrsp = self.holder_rsp.load(Ordering::Relaxed);
+                        if hrsp >= 0xffff_8000_0000_0000 {
+                            let mut shown = 0;
+                            for i in 0..48u64 {
+                                let w = unsafe {
+                                    ((hrsp + i * 8) as *const u64).read_volatile()
+                                };
+                                if w >= 0xffff_ffff_8000_0000
+                                    && w < 0xffff_ffff_8020_0000
+                                {
+                                    crate::dprintln!(
+                                        "  RAWSPIN-DIAG holder-ret[{}] {:#x}",
+                                        i, w
+                                    );
+                                    shown += 1;
+                                    if shown >= 6 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for (k, slot) in crate::smp::CPUS.iter().enumerate() {
                         if let Some(sg) = slot.try_lock() {
                             match sg.as_ref().and_then(|c| c.current.as_ref()) {
@@ -690,6 +716,49 @@ impl<T> RawSpinLock<T> {
                         }
                         // TEMP-DIAG: IO_WAIT_QUEUE locked elsewhere.
                         None => crate::dprintln!("  RAWSPIN-DIAG IO_WQ <locked>"),
+                    }
+                    for cpu in 0..crate::smp::MAX_CPUS {
+                        if let Some(rq) = crate::sched::RQS[cpu].try_lock() {
+                            let snap = rq.snapshot_handles();
+                            let mut listing = alloc::string::String::new();
+                            for h in &snap {
+                                if let Some(g) = h.try_lock() {
+                                    listing.push_str(
+                                        alloc::format!(
+                                            " {}:{:#x}",
+                                            g.id,
+                                            g.sched_state.load(Ordering::Relaxed)
+                                        )
+                                        .as_str(),
+                                    );
+                                } else {
+                                    listing.push_str(" ?:contended");
+                                }
+                            }
+                            crate::dprintln!(
+                                "  RAWSPIN-DIAG RQ{} n={} tids:{}",
+                                cpu,
+                                snap.len(),
+                                listing
+                            );
+                        } else {
+                            crate::dprintln!("  RAWSPIN-DIAG RQ{} <locked>", cpu);
+                        }
+                    }
+                    {
+                        use crate::tasks::{
+                            CHILD_WAIT_QUEUE, FUTEX_WAIT_QUEUE, INPUT_WAIT_QUEUE,
+                            KEYBOARD_WAIT_QUEUE, PIPE_WAIT_QUEUE,
+                        };
+                        let fl = FUTEX_WAIT_QUEUE.try_lock().map(|q| q.len()).unwrap_or(9999);
+                        let pl = PIPE_WAIT_QUEUE.try_lock().map(|q| q.len()).unwrap_or(9999);
+                        let kl = KEYBOARD_WAIT_QUEUE.try_lock().map(|q| q.len()).unwrap_or(9999);
+                        let cl = CHILD_WAIT_QUEUE.try_lock().map(|q| q.len()).unwrap_or(9999);
+                        let il = INPUT_WAIT_QUEUE.try_lock().map(|q| q.len()).unwrap_or(9999);
+                        crate::dprintln!(
+                            "  RAWSPIN-DIAG WQ futex={} pipe={} kbd={} child={} input={}",
+                            fl, pl, kl, cl, il
+                        );
                     }
                 }
                 if spins > 2_000_000_000 {
@@ -769,6 +838,10 @@ impl<T> RawSpinLock<T> {
 
     pub fn is_locked(&self) -> bool {
         self.is_locked.load(Ordering::Relaxed)
+    }
+    pub fn is_locked_by_current_cpu(&self) -> bool {
+        let cpu_id = crate::smp::current_cpu_id() as u8;
+        self.is_locked.load(Ordering::Acquire) && self.holder_cpu.load(Ordering::Relaxed) == cpu_id
     }
 
     /// Forcibly unlocks (panic path only, mirrors SpinLock::force_unlock).
