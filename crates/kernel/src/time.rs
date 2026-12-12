@@ -510,6 +510,7 @@ pub fn expire_posix_timers(now: u64) {
 #[unsafe(naked)]
 pub extern "C" fn timer_interrupt_handler() {
     naked_asm!(
+        "cld", // DF=0 kernel invariant (see SFMASK note)
         // On entry, stack looks like:
         // RSP+0: RIP
         // RSP+8: CS
@@ -564,6 +565,7 @@ pub extern "C" fn timer_interrupt_handler() {
 #[unsafe(naked)]
 pub extern "C" fn yield_interrupt_handler() {
     naked_asm!(
+        "cld", // DF=0 kernel invariant (see SFMASK note)
         "test qword ptr [rsp + 8], 3",
         "jz 1f",
         "swapgs",

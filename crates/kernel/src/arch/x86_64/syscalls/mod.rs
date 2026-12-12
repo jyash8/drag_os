@@ -194,8 +194,15 @@ pub fn init_syscalls() {
 
         // Configure SFMASK (Flags to clear upon syscall)
         // We mask out bit 9 (Interrupt Enable) so hardware interrupts
-        // don't fire while we are in the middle of our syscall logic!
-        wrmsr(IA32_FMASK, 0x200);
+        // don't fire while we are in the middle of our syscall logic,
+        // and bit 10 (DF): the kernel ABI is DF=0 (compiler-rt
+        // memcpy uses std/cld for its backward path; a tick landing
+        // in that window saves DF=1 into the thread frame, and every
+        // later resume re-enters forward string ops with DF=1,
+        // writing DOWNWARD over the saved frame below -- the
+        // framezero rip=0 corruption, ffh_v28/v30b). sysret restores
+        // the user DF from R11, so userspace is unaffected.
+        wrmsr(IA32_FMASK, 0x600);
 
         // Boot-time default syscall stack. This is NOT shared per-core: it is
         // only valid until the first thread is dispatched, at which point every
