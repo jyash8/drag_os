@@ -9,9 +9,8 @@
   (150s, --screenshot oracle + [enosys] trace) → niri pixels.
 
 ## Working / Verified (main)
-- Boot → SMP → draginit → shell; ~264/386 syscalls dispatched.
-- vmstress FULL PASS ~8-12s incl EXECBURST/FORKCOW (repeated);
-  demand/correctness PASS (demand has ~1/3 first-run hang flake).
+- Boot → SMP → draginit → shell; ~264/386 syscalls.
+- vmstress FULL PASS incl EXECBURST (repeated); demand PASS (flake).
 - Landed 2026-12-11/12: cli-before-CAS acquires; purge classification;
   park-arm identity pops; framegate + exit/morph shape checks; exec
   device-frame ownership + VMA-snapshot destroy; CAS COW installs incl
