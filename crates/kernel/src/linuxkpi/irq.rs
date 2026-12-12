@@ -338,6 +338,8 @@ macro_rules! kpi_irq_entry {
         /// interrupt — a delivered LAPIC interrupt must always be
         /// acknowledged.
         extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame) {
+            // DF=0 kernel invariant (see interrupts.rs handlers).
+            unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
             let from_user = (stack_frame.code_segment & 3) == 3;
             if from_user {
                 // SAFETY: x86-interrupt ABI does not swapgs

@@ -130,7 +130,19 @@ int main(void) {
         int u = open("/tmp/ffhome/.mozilla/firefox/abcd1234.default-release/user.js",
                      O_CREAT | O_WRONLY | O_TRUNC, 0644);
         if (u >= 0) {
-            const char *js = "user_pref(\"network.trr.mode\", 5);\n";
+            const char *js =
+                "user_pref(\"network.trr.mode\", 5);\n"
+                /* Telemetry/Normandy off: their retry loops starve the
+                 * document load's socket thread under emulation
+                 * (RecoverFromError cycles on every telemetry host). */
+                "user_pref(\"toolkit.telemetry.enabled\", false);\n"
+                "user_pref(\"toolkit.telemetry.unified\", false);\n"
+                "user_pref(\"datareporting.healthreport.uploadEnabled\", false);\n"
+                "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n"
+                "user_pref(\"app.normandy.enabled\", false);\n"
+                "user_pref(\"experiments.enabled\", false);\n"
+                "user_pref(\"browser.newtabpage.activity-stream.feeds.telemetry\", false);\n"
+                "user_pref(\"toolkit.telemetry.archive.enabled\", false);\n";
             ssize_t w = write(u, js, strlen(js));
             (void)w;
             close(u);

@@ -125,6 +125,10 @@ pub fn init() {
 }
 
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         // x86-interrupt ABI doesn't swapgs; balance it on user-mode entry.
@@ -146,6 +150,10 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn divide_by_zero_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     if (stack_frame.code_segment & 3) == 3 {
         unsafe { core::arch::asm!("swapgs", options(nomem, nostack)); }
         crate::println!("USER DIVIDE BY ZERO (#DE): rip={:#x}", stack_frame.instruction_pointer);
@@ -293,6 +301,10 @@ fn nmi_threads<'a>(
 }
 
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     use core::sync::atomic::Ordering;
     if IN_NMI_DUMP.swap(true, Ordering::SeqCst) {
         return; // nested NMI: never re-enter the dump
@@ -349,6 +361,10 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
 /// the ISR config byte acks the device; the actual RX harvest happens
 /// in the idle-loop service (net::poll), never in IRQ context.
 extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -378,6 +394,10 @@ extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame
 /// No PIC notify: this vector is IOAPIC-delivered only, mirroring
 /// virtio_net_rx_handler above.
 extern "x86-interrupt" fn virtio_blk_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -402,6 +422,10 @@ extern "x86-interrupt" fn virtio_blk_handler(stack_frame: InterruptStackFrame) {
 // `flush_tlb_all_cores` in smp.rs. Can fire from user mode, so swapgs must
 // be balanced on entry/exit (AGENTS.md §4b).
 extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -1161,6 +1185,10 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
 extern "x86-interrupt" fn machine_check_handler(
     stack_frame: InterruptStackFrame,
 ) -> ! {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     panic!(
         "EXCEPTION: MACHINE CHECK\n{:#?}",
         stack_frame
@@ -1171,6 +1199,10 @@ extern "x86-interrupt" fn double_fault_handler(
     stack_frame: crate::arch::x86_64::idt::InterruptStackFrame,
     _error_code: u64,
 ) -> ! {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let cr2: u64;
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
@@ -1182,6 +1214,10 @@ extern "x86-interrupt" fn double_fault_handler(
 }
 
 extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -1243,6 +1279,10 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
 }
 
 extern "x86-interrupt" fn mouse_interrupt_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -1261,6 +1301,10 @@ extern "x86-interrupt" fn mouse_interrupt_handler(stack_frame: InterruptStackFra
 }
 
 extern "x86-interrupt" fn xhci_interrupt_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -1302,6 +1346,10 @@ pub fn service_com1_wakeups() {
 }
 
 extern "x86-interrupt" fn com1_interrupt_handler(stack_frame: InterruptStackFrame) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -1344,6 +1392,10 @@ extern "x86-interrupt" fn gpf_handler(
     stack_frame: crate::arch::x86_64::idt::InterruptStackFrame,
     error_code: u64,
 ) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
@@ -1404,6 +1456,10 @@ extern "x86-interrupt" fn gpf_handler(
 extern "x86-interrupt" fn invalid_opcode_handler(
     stack_frame: crate::arch::x86_64::idt::InterruptStackFrame,
 ) {
+    // DF=0 kernel invariant: handler Rust may run string ops; the
+    // interrupted context may carry DF=1 from compiler-rt memcpy's
+    // std window. cld here; iretq restores the frame DF on return.
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
