@@ -2219,11 +2219,19 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
     // idle arrival is (0,K) and must be swapped once to (K,0) first — but a
     // post-park (K,0) arrival (kgs transiently 0) must NOT be swapped again,
     // or the thread's first syscall dies at `mov gs:[8]` (cr2=0x8).
-    // Rule: swap iff active == 0 (user leftover). Established: smp.rs
-    // run_thread_on_core (the `active != kgs` form misfires on (K,0)).
+    // Rule: swap iff GS_BASE != this CPU's CpuState ptr. The old
+    // `active == 0` form missed the nonzero-user-GS leftover: a
+    // previous thread with arch_prctl SET_GS leaves GS_BASE=user_gs
+    // (!=0) in the idle loop; no swap -> wrmsr(KGS, t_gs) + helper
+    // swapgs lands KGS=user_gs_prev instead of CpuState -> the
+    // NEXT syscall swaps garbage/0 into GS and faults at gs:[8]
+    // (ffh_v35_2/v42_2/v54 demand: cr2=8, gskgs=0). The (K,0)
+    // post-park arrival (GS=CpuState, KGS=0) is untouched by this
+    // rule (GS already correct; KGS overwritten by wrmsr below).
     unsafe {
         let active = crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_GS_BASE);
-        if active == 0 {
+        let expect = with_cpu_state(|st| st as *mut _ as u64);
+        if active != expect {
             core::arch::asm!("swapgs", options(nostack, preserves_flags));
         }
     }

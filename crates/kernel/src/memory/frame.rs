@@ -139,7 +139,19 @@ pub const META_DEVICE_OWNED: u8 = 1;
 static mut META: *mut PageMeta = core::ptr::null_mut();
 static mut NPAGES: usize = 0;
 
-fn meta_of(pfn: usize) -> Option<&'static PageMeta> {
+/// TEMP-DIAG (dealloc phase): last dealloc_pages phase+index per
+/// CPU, dumped by RAWSPIN-DIAG to distinguish stuck-in-loop vs
+/// guard-leaked-after-return. Phases: 1=claim, 2=validate,
+/// 3=finalize-page, 4=coalesce/push, 5=returned. Delete with the
+/// framezero diag set after the FF audit.
+pub static DEALLOC_PHASE: [core::sync::atomic::AtomicU32; 8] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+pub static DEALLOC_IDX: [core::sync::atomic::AtomicU32; 8] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+pub static DEALLOC_PAGES: [core::sync::atomic::AtomicU32; 8] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+
+pub fn meta_of(pfn: usize) -> Option<&'static PageMeta> {
     // SAFETY: META/NPAGES are written exactly once, during init on
     // the boot CPU before APs start or any concurrent lookup can
     // run, and the array they describe is never moved or freed.
@@ -679,6 +691,7 @@ impl BootInfoFrameAllocator {
         // skipped by meta_of_mut, as beyond the old 8 GiB array.
         for pfn in 0..max_pfn.min(npages as usize) {
             if let Some(m) = meta_of_mut(pfn) {
+                m.flags.fetch_or(0x80, core::sync::atomic::Ordering::Relaxed);
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -1038,6 +1051,7 @@ impl BootInfoFrameAllocator {
         for i in 0..count {
             let pfn = ((addr >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
+                m.flags.fetch_or(0x80, core::sync::atomic::Ordering::Relaxed);
                 if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
                     panic!("BUDDY DOUBLE ALLOC addr={:#x} page={}", addr, i);
                 }
@@ -1050,7 +1064,7 @@ impl BootInfoFrameAllocator {
                 );
                 // Fresh ownership: never inherit a stale
                 // DEVICE_OWNED mark from a previous device life.
-                m.flags.store(0, core::sync::atomic::Ordering::Relaxed);
+                m.flags.fetch_and(0x80, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -1325,6 +1339,28 @@ fn order_for_pages(pages: usize) -> Option<usize> {
     Some(o)
 }
 
+/// Non-preemptible section for buddy alloc/free: the tick returns
+/// the live frame unchanged while `no_preempt > 0`, so a holder
+/// cannot be scheduled out mid-section. This kills the
+/// holder-starvation class (preemptible RawSpinLock holder
+/// preempted inside a short section, then starved behind fresh
+/// EEVDF-eligible threads while waiters burn their budget --
+/// ffh_v38/53 FRAME deadlocks) without tier-1 cli semantics
+/// (which wedge on PF reentry inside sections). Sections must
+/// never park or fault-demand; audited: HHDM meta touches only.
+struct FrameNoPreempt;
+impl FrameNoPreempt {
+    fn new() -> Self {
+        crate::smp::with_cpu_state(|st| st.no_preempt += 1);
+        FrameNoPreempt
+    }
+}
+impl Drop for FrameNoPreempt {
+    fn drop(&mut self) {
+        crate::smp::with_cpu_state(|st| st.no_preempt -= 1);
+    }
+}
+
 impl FrameAllocator for BootInfoFrameAllocator {
     // NOTE: trait calls arrive with FRAME_ALLOCATOR already held
     // (LockedFrameAllocator or a direct FRAME_ALLOCATOR guard), so
@@ -1332,16 +1368,25 @@ impl FrameAllocator for BootInfoFrameAllocator {
     // PCP traffic is intercepted in LockedFrameAllocator before it
     // takes FRAME_ALLOCATOR (see pcp_alloc_one/pcp_free_one).
     fn alloc_pages(&mut self, count: usize, _align: u64) -> Result<PhysAddr, AllocError> {
+        let _np = FrameNoPreempt::new();
         // _align ignored (as before): buddy blocks are naturally
         // aligned to their size, which covers page alignment.
         self.alloc_buddy_count(count)
     }
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
+        let _np = FrameNoPreempt::new();
+        // TEMP-DIAG (dealloc phase): see DEALLOC_PHASE decl.
+        let dph = (crate::smp::current_cpu_id() as usize).min(7);
+        DEALLOC_PHASE[dph].store(1, core::sync::atomic::Ordering::Relaxed);
+        DEALLOC_IDX[dph].store(0, core::sync::atomic::Ordering::Relaxed);
+        DEALLOC_PAGES[dph].store(pages as u32, core::sync::atomic::Ordering::Relaxed);
         self.dealloc_count += pages as u64;
         for i in 0..pages as u64 {
+            DEALLOC_IDX[dph].store(i as u32, core::sync::atomic::Ordering::Relaxed);
             let pfn = ((addr.as_u64() >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
+                m.flags.fetch_or(0x80, core::sync::atomic::Ordering::Relaxed);
                 // Claim residency FIRST (0 -> 1), single-winner vs a
                 // concurrent pcp_free_one/pcp_free_huge on a peer CPU
                 // (those take only their PCP lock, never FRAME). The
@@ -1371,6 +1416,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                         i
                     );
                 }
+                DEALLOC_PHASE[dph].store(2, core::sync::atomic::Ordering::Relaxed);
                 if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
                     let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
                     if rc > 1 {
@@ -1393,6 +1439,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                         _ => panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i),
                     }
                 }
+                DEALLOC_PHASE[dph].store(3, core::sync::atomic::Ordering::Relaxed);
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
                 // Release the claim (see above); state/rc already
@@ -1401,6 +1448,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                 m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
             }
         }
+        DEALLOC_PHASE[dph].store(4, core::sync::atomic::Ordering::Relaxed);
         match order_for_pages(pages) {
             Some(order) => self.free_block_uncounted(addr.as_u64(), order),
             None if pages > (1usize << MAX_ORDER) && pages <= (1usize << (MAX_ORDER + 1)) => {
@@ -1413,6 +1461,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
             }
             None => {}
         }
+        DEALLOC_PHASE[dph].store(5, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1476,6 +1525,26 @@ pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
     let addr = p.pfns[p.n];
     PCP_CACHED_PAGES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     if let Some(m) = meta_of((addr >> 12) as usize) {
+        // TEMP-DIAG (pcp-pop-bad): a healthy PCP entry is ALLOC /
+        // rc=0 / in_pcp=1. Anything else means the list is corrupt
+        // (duplicate entry handed out twice, or frame freed via
+        // buddy while listed) -- the pop path bypasses
+        // mark_alloc_range's DOUBLE ALLOC panic, so check here.
+        // Delete after the FF stack-zeroing audit.
+        {
+            let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
+            let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
+            let pc = m.in_pcp.load(core::sync::atomic::Ordering::Relaxed);
+            if st != META_ALLOC || rc != 0 || pc != 1 {
+                static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::dprintln!(
+                        "[pcp-pop-bad] addr={:#x} state={} rc={} in_pcp={}",
+                        addr, st, rc, pc
+                    );
+                }
+            }
+        }
         // State stays ALLOC; hand out the sole owner reference.
         // The pop runs under THIS CPU's PCP lock, which serialize
         // it against free-to-this-PCP; a free of the handed-out
