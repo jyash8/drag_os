@@ -73,6 +73,17 @@ pub fn alloc_kernel_stack() -> u64 {
     let ptr = unsafe { alloc_zeroed(layout) } as u64;
     assert_ne!(ptr, 0, "Kernel heap exhausted");
     unsafe { (ptr as *mut u64).write_volatile(STACK_CANARY) };
+    // TEMP-DIAG (stack lifetime): correlate alloc/free pairs for the
+    // framezero victim stack. Delete after FF audit.
+    {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 512 {
+            crate::dprintln!(
+                "[stkalloc] top={:#x}",
+                ptr + (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64
+            );
+        }
+    }
     ptr + (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64
 }
 
@@ -1610,6 +1621,17 @@ impl Drop for Thread {
                         16,
                     )
                     .unwrap();
+                    // TEMP-DIAG (stack lifetime): see alloc site.
+                    {
+                        static N: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 512 {
+                            crate::dprintln!(
+                                "[stkfree] tid={} base={:#x} top={:#x}",
+                                self.id, base, self.kernel_stack_top
+                            );
+                        }
+                    }
                     alloc::alloc::dealloc(base as *mut u8, layout);
                 }
             }
@@ -2547,6 +2569,20 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         },
     }
 
+    // TEMP-DIAG (guard leak hunt): this funnel diverges via
+    // switch_to_stack_and_iretq, abandoning the dying thread's
+    // stack frames WITHOUT unwinding. Any FRAME_ALLOCATOR guard
+    // live in those frames leaks forever (phase=5-but-held
+    // signature, ffh_v38). Assert before the abandonment; the
+    // panic names the acquisition site via holder_line.
+    if crate::memory::FRAME_ALLOCATOR.is_locked_by_current_cpu() {
+        panic!(
+            "exit funnel with FRAME_ALLOCATOR held: holder_line={} holder_tid={} (guard would leak across stack switch)",
+            crate::memory::FRAME_ALLOCATOR.holder_line(),
+            crate::memory::FRAME_ALLOCATOR.holder_tid()
+        );
+    }
+
     match next_stack_ptr {
         Some(_ptr) => {
             let next_thread = next.unwrap();
@@ -3262,8 +3298,28 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             // Guard against integer underflow: if user_rsp < RT_SIGFRAME_SIZE
             // the subtraction would wrap around into kernel address space.
             let aligned_rsp = user_rsp & !0xF;
-            let frame_addr = match aligned_rsp.checked_sub(RT_SIGFRAME_SIZE) {
-                Some(addr) => addr,
+            // Ferrite shape: FP area (XSAVE image + MAGIC2 trailer)
+            // below the redzone, sigframe below that. The FP image
+            // in the USER frame (not a kernel buffer) is what makes
+            // nested signals safe: each delivery level owns its own
+            // copy, so sigreturn of an inner handler cannot clobber
+            // the outer context's XMM state (the old single uc_fpu
+            // buffer lost it -- corrupted pointers in FF threads
+            // taking signals mid-vector-op).
+            const FP_IMG: u64 = 1024;
+            const FP_TRAILER: u64 = 4;
+            let fp_addr = match aligned_rsp
+                .checked_sub(FP_IMG + FP_TRAILER)
+                .map(|a| a & !63u64)
+            {
+                Some(a) => a,
+                None => return Delivery::None,
+            };
+            let frame_addr = match fp_addr
+                .checked_sub(RT_SIGFRAME_SIZE)
+                .map(|a| (a & !15u64).wrapping_sub(8))
+            {
+                Some(a) => a,
                 None => return Delivery::None,
             };
             // If user_rsp is a kernel address, frame_addr lands in kernel memory.
@@ -3273,6 +3329,7 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             // The signal stays pending and is retried at the next user boundary.
             if frame_addr >= 0xffff_8000_0000_0000
                 || !crate::memory::space::user_pages_mapped_cr3(p_cr3, frame_addr, RT_SIGFRAME_SIZE as usize, true)
+                || !crate::memory::space::user_pages_mapped_cr3(p_cr3, fp_addr, (FP_IMG + FP_TRAILER) as usize, true)
             {
                 return Delivery::None;
             }
@@ -3357,8 +3414,27 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                     core::ptr::addr_of!(current.uc_fpu.data) as *mut u8,
                     current.uc_fpu.data.len(),
                 );
+                // Ferrite shape: also write the XSAVE image into the
+                // user stack FP area below the sigframe and point
+                // mc.fpstate at it (with MAGIC2 trailer), so nested
+                // deliveries each own their FP snapshot. uc_flags
+                // advertises it (UC_FP_XSTATE|UC_SIGCONTEXT_SS|
+                // UC_STRICT_RESTORE_SS = 7, Linux values).
+                sf.uc.uc_flags = 1 | 2 | 4;
+                mc.fpstate = fp_addr;
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::addr_of!(current.fpu.data) as *const u8,
+                    fp_addr as *mut u8,
+                    FP_IMG as usize,
+                );
+                (fp_addr as *mut u32).add(FP_IMG as usize / 4).write_unaligned(0x46505853u32); // FP_XSTATE_MAGIC2 trailer
+                // Handler entry flags: TF/DF/AC clear (Ferrite shape);
+                // the interrupted context's flags stay in mc.eflags
+                // for sigreturn to restore verbatim.
+                mc.eflags = ctx.rflags;
 
                 // Deliver to the handler via the same iretq frame.
+                ctx.rflags &= !0x40500u64; // TF(0x100) | DF(0x400) | AC(0x40000)
                 ctx.rdi = sig as u64;       // arg1 = signum
                 ctx.rsi = frame_addr + 312; // arg2 = &siginfo
                 ctx.rdx = frame_addr + 8;   // arg3 = &ucontext

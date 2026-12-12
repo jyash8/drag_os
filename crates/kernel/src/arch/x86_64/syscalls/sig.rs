@@ -73,10 +73,27 @@ pub(super) fn sys_rt_sigreturn() -> ! {
 
 
 
-    // Restore the pre-handler FPU state saved at delivery time (per-thread
-    // buffer — no CPUS lock involved).
+    // Restore the pre-handler FPU state saved at delivery time.
+    // Ferrite shape: prefer the sigframe's own FP area (mc.fpstate)
+    // when set -- each nesting level owns its image. Fall back to
+    // the per-thread uc_fpu buffer for frames crafted by older
+    // deliveries (fpstate==0).
     {
         let t = crate::tasks::current_thread().expect("rt_sigreturn: no thread");
+        if mc.fpstate != 0
+            && validate_user_read_range(mc.fpstate, 1024)
+        {
+            let mut g = t.lock();
+            // SAFETY: fpstate validated readable above; uc_fpu is
+            // this thread's own Arc<FpuBuf> (1024B, 64B-aligned).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    mc.fpstate as *const u8,
+                    core::ptr::addr_of!(g.uc_fpu.data) as *mut u8,
+                    1024,
+                );
+            }
+        }
         crate::tasks::fpu_restore_from(core::ptr::addr_of!(t.lock().uc_fpu.data) as u64);
     }
 

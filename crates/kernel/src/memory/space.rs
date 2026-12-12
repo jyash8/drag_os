@@ -569,9 +569,13 @@ fn destroy_address_space_inner(
         }
     }
     to_free.push(pml4_phys);
-    {
+    // Chunked batch-free: bounding each FRAME hold to 256 frees
+    // keeps a preemptible holder's starvation window tiny (the
+    // ffh_v38 phase=5 samples were single holds spanning this
+    // whole loop for large address spaces).
+    for chunk in to_free.chunks(256) {
         let mut allocator = FRAME_ALLOCATOR.lock();
-        for f in &to_free {
+        for f in chunk {
             allocator.dealloc_pages(*f, 1);
         }
     }

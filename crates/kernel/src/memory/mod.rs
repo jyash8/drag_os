@@ -11,6 +11,16 @@ pub mod filemmap;
 pub mod vmalloc;
 pub mod uaccess;
 
+/// Tier-1 (irqsave, non-preemptible) buddy lock. Converted from
+/// RawSpinLock after the ffh_v38/1cpu_2 guard-leak class: a
+/// preemptible holder preempted mid-section (e.g. inside clone's
+/// stack allocation) could starve indefinitely behind fresh
+/// higher-priority work while every other CPU spun on it, and
+/// guards abandoned across exec-morph/exit stack switches leaked
+/// forever (dealloc phase=5 with lock still held). Non-preemptible
+/// sections are short and fault-free by audit (HHDM meta touches
+/// only, no allocation, no parking); a fault inside one now
+/// reentry-panics loudly instead of leaking silently.
 pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFrameAllocator> =
     crate::arch::sync::spinlock::RawSpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
 

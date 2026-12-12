@@ -21,6 +21,7 @@ pub struct SpinLock<T> {
     is_locked: AtomicBool,
     release_seq: AtomicU32,
     holder_cpu: AtomicU8,
+    holder_tid: AtomicU64,
     holder_rip: AtomicU64,
     holder_file: AtomicU64,
     holder_file_len: AtomicU32,
@@ -38,6 +39,7 @@ impl<T> SpinLock<T> {
             is_locked: AtomicBool::new(false),
             release_seq: AtomicU32::new(0),
             holder_cpu: AtomicU8::new(u8::MAX),
+            holder_tid: AtomicU64::new(0),
             holder_rip: AtomicU64::new(0),
             holder_file: AtomicU64::new(0),
             holder_file_len: AtomicU32::new(0),
@@ -63,6 +65,7 @@ impl<T> SpinLock<T> {
             is_locked: AtomicBool::new(false),
             release_seq: AtomicU32::new(0),
             holder_cpu: AtomicU8::new(u8::MAX),
+            holder_tid: AtomicU64::new(0),
             holder_rip: AtomicU64::new(0),
             holder_file: AtomicU64::new(0),
             holder_file_len: AtomicU32::new(0),
@@ -284,6 +287,8 @@ impl<T> SpinLock<T> {
         }
         self.holder_cpu
             .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+        self.holder_tid
+            .store(crate::tasks::fault_tid(), Ordering::Relaxed);
         self.holder_rip.store(caller_rip, Ordering::Relaxed);
         self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
         self.holder_file
@@ -317,6 +322,10 @@ impl<T> SpinLock<T> {
     pub fn is_locked_by_current_cpu(&self) -> bool {
         let cpu_id = crate::smp::current_cpu_id() as u8;
         self.is_locked.load(Ordering::Acquire) && self.holder_cpu.load(Ordering::Relaxed) == cpu_id
+    }
+
+    pub fn holder_tid(&self) -> u64 {
+        self.holder_tid.load(Ordering::Relaxed)
     }
 
     pub fn holder_cpu(&self) -> u8 {
@@ -408,6 +417,7 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
         // Clear holder metadata before releasing the lock so that any check by
         // this CPU (or any other CPU once unlocked) sees holder as MAX.
         self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        self.lock.holder_tid.store(0, Ordering::Relaxed);
         self.lock.holder_rip.store(0, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
         self.lock.holder_file.store(0, Ordering::Relaxed);
@@ -435,6 +445,8 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
 pub struct RawSpinLock<T> {
     is_locked: AtomicBool,
     holder_cpu: AtomicU8,
+    /// TEMP-DIAG (guard leak hunt): holder tid tagged at acquire.
+    holder_tid: AtomicU64,
     holder_line: AtomicU32,
     holder_rsp: AtomicU64,
     holder_file: AtomicU64,
@@ -451,6 +463,7 @@ impl<T> RawSpinLock<T> {
         Self {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
+            holder_tid: AtomicU64::new(0),
             holder_line: AtomicU32::new(0),
             holder_rsp: AtomicU64::new(0),
             holder_file: AtomicU64::new(0),
@@ -464,6 +477,7 @@ impl<T> RawSpinLock<T> {
         Self {
             is_locked: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
+            holder_tid: AtomicU64::new(0),
             holder_line: AtomicU32::new(0),
             holder_rsp: AtomicU64::new(0),
             holder_file: AtomicU64::new(0),
@@ -524,6 +538,9 @@ impl<T> RawSpinLock<T> {
             {
                 self.holder_cpu
                     .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+                // TEMP-DIAG (guard leak hunt): tag holder tid.
+                self.holder_tid
+                    .store(crate::tasks::fault_tid(), Ordering::Relaxed);
                 self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
                 {
                     let rsp: u64;
@@ -584,6 +601,27 @@ impl<T> RawSpinLock<T> {
                 // a with_current_process caller may already hold on
                 // this CPU (same-CPU reentry deadlock).
                 if spins % 1_000_000 == 0 && interrupts_enabled() {
+                    // Same-thread reentry detector (SleepMutex shape):
+                    // holder_tid == my tid means THIS thread already
+                    // holds the lock further up its stack -- spinning
+                    // can never succeed. Name both sites and panic
+                    // instead of burning the 2B budget (ffh_v37/v38
+                    // self-spin samples: waiter_cpu==holder_cpu).
+                    {
+                        let me_tid = crate::tasks::fault_tid();
+                        let ht = self.holder_tid.load(Ordering::Relaxed);
+                        if me_tid != 0 && ht == me_tid {
+                            panic!(
+                                "RAWSPIN REENTRY on {:#x} ({}): my_tid={} holder_line={} caller={}:{}",
+                                self as *const _ as usize,
+                                core::str::from_utf8(&self.name[..self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len())]).unwrap_or("?"),
+                                me_tid,
+                                self.holder_line.load(Ordering::Relaxed),
+                                caller_loc.file(),
+                                caller_loc.line()
+                            );
+                        }
+                    }
                     if let Some(me) = crate::tasks::current_thread() {
                         if let Some(mut g) = me.try_lock() {
                             let round = (spins / 1_000_000).min(6);
@@ -624,13 +662,33 @@ impl<T> RawSpinLock<T> {
                         }
                     }
                     crate::dprintln!(
-                        "RAWSPIN-DIAG lock={:#x} waiter_cpu={} holder_cpu={} holder_rsp={:#x} holder_line={}",
+                        "RAWSPIN-DIAG lock={:#x} waiter_cpu={} holder_cpu={} holder_tid={} holder_rsp={:#x} holder_line={}",
                         self as *const _ as usize,
                         crate::smp::current_cpu_id(),
                         self.holder_cpu.load(Ordering::Relaxed),
+                        self.holder_tid.load(Ordering::Relaxed),
                         self.holder_rsp.load(Ordering::Relaxed),
                         self.holder_line.load(Ordering::Relaxed),
                     );
+                    // TEMP-DIAG (dealloc phase): holder CPU's last
+                    // dealloc_pages phase/index distinguishes
+                    // stuck-in-loop (phase<5) from guard-leaked-after-
+                    // return (phase==5 but lock still held).
+                    {
+                        let hc = self.holder_cpu.load(Ordering::Relaxed) as usize;
+                        if hc < 8 {
+                            crate::dprintln!(
+                                "  RAWSPIN-DIAG dealloc-phase cpu{} phase={} idx={} pages={}",
+                                hc,
+                                crate::memory::frame::DEALLOC_PHASE[hc]
+                                    .load(Ordering::Relaxed),
+                                crate::memory::frame::DEALLOC_IDX[hc]
+                                    .load(Ordering::Relaxed),
+                                crate::memory::frame::DEALLOC_PAGES[hc]
+                                    .load(Ordering::Relaxed),
+                            );
+                        }
+                    }
                     // TEMP-DIAG: holder return-address scan (first 6
                     // kernel-text words above holder_rsp) to name the
                     // holder's call chain when "Running" but stuck.
@@ -807,6 +865,8 @@ impl<T> RawSpinLock<T> {
         {
             self.holder_cpu
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
+            self.holder_tid
+                .store(crate::tasks::fault_tid(), Ordering::Relaxed);
             self.holder_line
                 .store(core::panic::Location::caller().line(), Ordering::Relaxed);
             {
@@ -838,6 +898,14 @@ impl<T> RawSpinLock<T> {
 
     pub fn is_locked(&self) -> bool {
         self.is_locked.load(Ordering::Relaxed)
+    }
+    /// TEMP-DIAG (guard leak hunt): holder tid tagged at acquire.
+    pub fn holder_tid(&self) -> u64 {
+        self.holder_tid.load(Ordering::Relaxed)
+    }
+    /// TEMP-DIAG (guard leak hunt): acquisition line of current hold.
+    pub fn holder_line(&self) -> u32 {
+        self.holder_line.load(Ordering::Relaxed)
     }
     pub fn is_locked_by_current_cpu(&self) -> bool {
         let cpu_id = crate::smp::current_cpu_id() as u8;
@@ -876,6 +944,7 @@ impl<'a, T> DerefMut for RawSpinLockGuard<'a, T> {
 impl<'a, T> Drop for RawSpinLockGuard<'a, T> {
     fn drop(&mut self) {
         self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        self.lock.holder_tid.store(0, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
         self.lock.holder_rsp.store(0, Ordering::Relaxed);
         self.lock.is_locked.store(false, Ordering::Release);
