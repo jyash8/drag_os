@@ -921,6 +921,14 @@ extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64
                             "[framezero-mut] sp={:#x} saved_csum={:#x} now_csum={:#x} age={}",
                             sp, want, frame_csum(sp), k
                         );
+                        // TEMP-DIAG: dump current words -- the anomalous
+                        // slot (zeroed/shifted) localizes the writer.
+                        // SAFETY: sp passed HHDM+align gate above.
+                        let w = unsafe { core::ptr::read_volatile(sp as *const [u64; 20]) };
+                        crate::dprintln!(
+                            "[framezero-mut] w0={:#x} w3={:#x} w11={:#x} w14={:#x} w15rip={:#x} w16cs={:#x} w17fl={:#x}",
+                            w[0], w[3], w[11], w[14], w[15], w[16], w[17]
+                        );
                     }
                 }
                 break;
