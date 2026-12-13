@@ -136,10 +136,11 @@ impl<T> SpinLock<T> {
                             );
                         }
                         panic!(
-                            "SAME-CPU REENTRY on {:#x} ({}) my_cpu={} caller={}:{} holder_line={} holder_rip={:#x} stk={:#x?}",
+                            "SAME-CPU REENTRY on {:#x} ({}) my_cpu={} holder_tid={} caller={}:{} holder_line={} holder_rip={:#x} stk={:#x?}",
                             self as *const _ as usize,
                             name_str,
                             my_cpu,
+                            self.holder_tid.load(Ordering::Relaxed),
                             caller_loc.file(),
                             caller_loc.line(),
                             h_line,
