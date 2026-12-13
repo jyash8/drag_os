@@ -20,6 +20,7 @@ pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> u64 {
 /// user memory (validated by the caller) or a kernel Vec. Never blocks with
 /// locks held; parks on Keyboard/PipeWait/Input like the old inline loop.
 fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
+    let _span = crate::prof::span(crate::prof::P::Poll);
     const POLLIN: i16 = 0x001;
     const POLLOUT: i16 = 0x004;
     const POLLERR: i16 = 0x008;

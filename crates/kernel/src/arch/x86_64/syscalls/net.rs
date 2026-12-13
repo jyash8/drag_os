@@ -465,6 +465,7 @@ fn timeo_to_user(us: u64) -> (i64, i64) {
 }
 
 pub fn inet_read(inet: &Arc<SpinLock<InetInner>>, buf: &mut [u8], nonblock_flag: bool) -> Result<usize, u64> {
+    let _span = crate::prof::span(crate::prof::P::Recv);
     let handle = inet.lock().handle;
     let nonblock = inet.lock().nonblock || nonblock_flag;
     let deadline = sock_deadline_us(inet.lock().rcvtimeo_us);
@@ -566,6 +567,7 @@ pub fn inet_write(inet: &Arc<SpinLock<InetInner>>, buf: &[u8], nonblock_flag: bo
     if buf.is_empty() {
         return Ok(0);
     }
+    let _span = crate::prof::span(crate::prof::P::Send);
     let handle = inet.lock().handle;
     let nonblock = inet.lock().nonblock || nonblock_flag;
     let deadline = sock_deadline_us(inet.lock().sndtimeo_us);
@@ -2444,6 +2446,7 @@ fn sock_read_inner(
     nonblock: bool,
     peek: bool,
 ) -> Result<usize, u64> {
+    let _span = crate::prof::span(crate::prof::P::UnixRecv);
     let deadline = sock_deadline_us(sock.lock().rcvtimeo_us);
     loop {
         {
@@ -2659,6 +2662,7 @@ fn sock_write_inner(
     buf: &[u8],
     nonblock: bool,
 ) -> Result<usize, u64> {
+    let _span = crate::prof::span(crate::prof::P::UnixSend);
     let (stream, my_end) = {
         let s = sock.lock();
         match &s.kind {

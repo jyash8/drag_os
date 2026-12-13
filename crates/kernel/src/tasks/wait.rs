@@ -1370,6 +1370,25 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
             crate::time::register_wait_deadline(&h, d);
         }
     }
+    // Park-reason histogram: span covers the int 0x81 yield below;
+    // on wake the same call stack resumes here and the guard drops
+    // at fn exit, so span time == blocked time per PendingBlock kind.
+    let _park_span = crate::prof::span(match &target {
+        PendingBlock::Keyboard => crate::prof::P::ParkKeyboard,
+        PendingBlock::ChildWait => crate::prof::P::ParkChild,
+        PendingBlock::PipeWait => crate::prof::P::ParkPipe,
+        PendingBlock::PipeWaitDeadline { .. } => crate::prof::P::ParkPipeDeadline,
+        PendingBlock::Futex { .. } => crate::prof::P::ParkFutex,
+        PendingBlock::EpollWait { .. } => crate::prof::P::ParkEpoll,
+        PendingBlock::SocketWait { .. } => crate::prof::P::ParkSocket,
+        PendingBlock::Input { .. } => crate::prof::P::ParkInput,
+        PendingBlock::JobControl => crate::prof::P::ParkJobControl,
+        PendingBlock::Sleep { .. } => crate::prof::P::ParkSleep,
+        PendingBlock::Syncobj { .. } => crate::prof::P::ParkSyncobj,
+        PendingBlock::VirtgpuFence { .. } => crate::prof::P::ParkVirtgpuFence,
+        PendingBlock::IoWait { .. } => crate::prof::P::ParkIoWait,
+        PendingBlock::VforkWait => crate::prof::P::ParkVforkWait,
+    });
     unsafe {
         // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).
         // Without sti, keyboard interrupts can never fire and STDIN stays empty forever.

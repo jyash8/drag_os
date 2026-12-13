@@ -471,6 +471,7 @@ pub(super) fn sys_clone(
     arg6: u64,
     regs: SyscallRegs,
 ) -> u64 {
+    let _span = crate::prof::span(crate::prof::P::Fork);
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
@@ -845,6 +846,7 @@ pub(super) fn sys_clone(
 }
 
 pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
+    let _span = crate::prof::span(crate::prof::P::Fork);
     // is_vfork (syscall 58): additionally arm the child's vfork_done
     // and park the parent until the child execs/exits (audit B3) —
     // the least invasive shape vs. re-dispatching through sys_clone.
@@ -1330,6 +1332,7 @@ pub(super) fn sys_execveat(dirfd: i32, path_ptr: u64, argv_ptr: u64, envp_ptr: u
 }
 
 fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
+    let _span = crate::prof::span(crate::prof::P::Execve);
     crate::print!("[execve] starting path={}\n", path);
     let argv = if arg2 == 0 {
         Vec::new()
@@ -1668,8 +1671,14 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         // old AS); this covers any residue (barrier timeout path).
         // flush_tlb_all_cores is unconditional (legacy pml4==0 path
         // in the shootdown handler flushes regardless of CR3 match).
-        crate::smp::flush_tlb_all_cores();
-        crate::memory::space::destroy_address_space_with_vmas(old_cr3_to_destroy, pre_exec_vmas.as_ref());
+        let cr3_shared = {
+            let table = crate::tasks::PROCESS_TABLE.lock();
+            table.values().any(|p| p.lock().cr3 == old_cr3_to_destroy)
+        };
+        if !cr3_shared {
+            crate::smp::flush_tlb_all_cores();
+            crate::memory::space::destroy_address_space_with_vmas(old_cr3_to_destroy, pre_exec_vmas.as_ref());
+        }
     }
     crate::print!("[execve] destroyed old cr3, jumping to user\n");
 
@@ -1715,6 +1724,21 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     crate::smp::with_cpu_state(|state| state.no_preempt += 1);
     crate::smp::flush_tlb_all_mm(&exec_proc);
     crate::smp::switch_to_process(&exec_proc);
+
+    // TEMP-DIAG (guard leak hunt): the stack switch below abandons
+    // the old kernel stack. Any RawSpinLock guard still live in a
+    // frame on it (FRAME_ALLOCATOR especially) will never drop --
+    // the ffh_v38 phase=5 leak (dealloc returned, lock still held,
+    // holder_rsp outside the thread's current stack). Assert the
+    // morphing CPU does not hold FRAME_ALLOCATOR across the switch;
+    // the panic names the acquisition site via holder_line.
+    if crate::memory::FRAME_ALLOCATOR.is_locked_by_current_cpu() {
+        panic!(
+            "exec morph with FRAME_ALLOCATOR held: holder_line={} holder_tid={} (guard would leak across stack switch)",
+            crate::memory::FRAME_ALLOCATOR.holder_line(),
+            crate::memory::FRAME_ALLOCATOR.holder_tid()
+        );
+    }
 
     // Build the new kernel stack + user iretq frame HERE: after the
     // old address space is destroyed, after any ptrace park, under

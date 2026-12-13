@@ -287,6 +287,7 @@ pub(super) fn sys_futex(
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("[FUTEX] op={:#x} cmd={} uaddr={:p} val={} to_ptr={:#x} pid={}", futex_op, cmd, uaddr, val, _timeout_ptr, caller_pid); }
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let _span = crate::prof::span(crate::prof::P::FutexWait);
             if cmd == FUTEX_WAIT_BITSET && val3 == 0 {
                 return EINVAL;
             }
@@ -363,6 +364,7 @@ pub(super) fn sys_futex(
             0
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let _span = crate::prof::span(crate::prof::P::FutexWake);
             if cmd == FUTEX_WAKE_BITSET && val3 == 0 {
                 return EINVAL;
             }

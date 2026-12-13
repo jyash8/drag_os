@@ -2424,6 +2424,7 @@ fn shootdown_common(
     with_cpu_state(|st| st.no_preempt += 1);
     crate::arch::x86_64::cpu::sti();
     let _sd_guard = TLB_SHOOTDOWN_LOCK.lock();
+    let _sd_span = crate::prof::span(crate::prof::P::TlbShootdown);
 
     TLB_SHOOTDOWN_ADDR.store(addr, Ordering::Relaxed);
     TLB_SHOOTDOWN_ALL.store(all, Ordering::Relaxed);

@@ -235,6 +235,7 @@ pub fn route_rx_interrupt() {
 }
 
 pub fn poll() {
+    let _span = crate::prof::span(crate::prof::P::Softirq);
     // Oracle stage-1 poll transport: harvest RX / reap TX at timer
     // cadence, before taking NET/SOCKETS (also runs when try_lock
     // below would bail out).

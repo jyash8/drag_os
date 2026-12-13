@@ -7,6 +7,7 @@ const MAP_FIXED_NOREPLACE_MMAP: u64 = 0x100000;
 static LOW_MMAP_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x4000_0000);
 
 pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
+    let _span = crate::prof::span(crate::prof::P::Mmap);
     // MAP_DEVICE is a DragOS-internal VMA flag (memory/vma.rs), never a
     // userspace mmap flag: Linux has no such flag. Honouring it here
     // routed the hint `addr` straight to mmap_device() as a physical
@@ -332,6 +333,7 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
 }
 
 pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
+    let _span = crate::prof::span(crate::prof::P::Munmap);
     if len == 0 {
         return EINVAL;
     }

@@ -24,8 +24,16 @@ pub enum P {
     VfsResolve, Fork, Execve, MmDrop, Mmap, Munmap,
     SeccompFast, SeccompSlow, FaultAround,
     FaultFileRead, FaultAnon, FaultCow,
+    // Park-reason histogram (block_current_thread spans by variant;
+    // the park call includes the int 0x81 yield, so span time is
+    // blocked time). Answers "where do FF threads spend their life".
+    ParkKeyboard, ParkChild, ParkPipe, ParkFutex, ParkEpoll, ParkPipeDeadline,
+    ParkSocket, ParkInput, ParkJobControl, ParkSleep, ParkSyncobj, ParkVirtgpuFence,
+    ParkIoWait, ParkVforkWait,
+    // Unix stream I/O + futex syscalls (FF IPC hot paths)
+    UnixRecv, UnixSend, FutexWait, FutexWake,
 }
-const COUNT: usize = 52;
+const COUNT: usize = 52 + 14 + 4;
 const NAMES: [&str; COUNT] = [
     "inet send", "inet recv", "  blocked in recv/send", "poll", "  iface.poll", "  wake sockets", "softirq poll",
     "schedule before switch", "schedule after switch", "sched::wake", "udp recv copy", "tcp recv copy", "tcp send copy",
@@ -38,6 +46,10 @@ const NAMES: [&str; COUNT] = [
     "vfs resolve", "proc clone/fork", "proc execve", "mm drop", "mm mmap", "mm munmap",
     "seccomp bitmap hit", "seccomp bpf slow", "mm fault_around (pages)",
     "fault file_read", "fault anon", "fault cow",
+    "park keyboard", "park childwait", "park pipe", "park futex", "park epoll",
+    "park pipe-deadline", "park socket", "park input", "park jobcontrol",
+    "park sleep", "park syncobj", "park virtgpu-fence", "park iowait", "park vfork",
+    "unix recv", "unix send", "futex wait", "futex wake",
 ];
 static CYC: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CNT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
