@@ -24,7 +24,11 @@
   framezero class); unix fd-only plain-read wedge fix;
   SO_RCVTIMEO/SNDTIMEO + MSG_WAITALL; FpuBuf deep-copy on clone (was
   Arc-shared parent<->child: cross-thread XMM corruption); sigframe FP
-  image written to user stack (restore bisect-off).
+  image written to user stack (restore bisect-off); clone child
+  ST_NEW sched_state (was parent's Running copy: never linked);
+  GS_BASE normalize by CpuState identity; FrameNoPreempt buddy
+  sections; holder_tid tags + reentry detector; prof spans wired
+  (park histogram, inet/unix/futex/fork/exec/mmap/shootdown).
 - Verus: 414 verified, 0 errors / 20 modules; DRM pins 40/40.
 
 ## Broken / Blockers
@@ -33,11 +37,12 @@ held; holder_rsp outside holder stack; morph/exit asserts + holder_tid
 tags armed, not yet fired. Tier-1 lock conversion REVERTED (wedges
 demand: PF reentry in sections). Chunked batch-free (256/FRAME hold) in
 place.
-- **Fork-child silent hang**: occasionally a fresh fork child never runs
-a single syscall (debugcon ends at "[fork] done").
+- **Fork-child silent hang** (mostly fixed by ST_NEW clone;
+  occasional silent stalls remain under study).
 - **FF user-pointer corruption**: tid6/tid35 GPF/NULL-DEREF on garbage
 pointers mid-load; sigframe-FP bisect inconclusive.
-- Intermittent early PFs (GS=0 syscall_entry, cs=0 frames).
+- Intermittent early PFs (cs=0 frames, rip=0 cascades on FF-main
+  stack; GS=0 syscall_entry fixed by GS normalize).
 - THP flip NOT READY: 3 must-fixes in docs/thp-maprange-audit.md.
 - blk pipelining gate OFF; PI futexes ENOSYS (plan in
 docs/futex-pi-audit-addendum.md); fbtest.c broke (MAP_DEVICE).
@@ -45,7 +50,7 @@ docs/futex-pi-audit-addendum.md); fbtest.c broke (MAP_DEVICE).
 only rseq=334); no overlayfs/eBPF.
 
 ## Next Step
-1. Catch guard-leak assert fire (morph/exit) -> fix abandoning site.
-2. DJ-at-hang dump for fork-child silence.
+1. Watchpoint (QEMU gdb DR) on victim frame rip slot -> name writer.
+2. Catch guard-leak assert fire -> fix abandoning site.
 3. 600s FF run (slow-vs-stuck) -> load completion -> screenshot.
 4. THP 3 must-fixes -> flip gate. Niri pixel proof last.
