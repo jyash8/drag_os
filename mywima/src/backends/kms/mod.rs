@@ -37,7 +37,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
-        drm::control::{connector, Device as DrmControlDevice, ModeTypeFlags},
+        drm::control::{connector, Device as DrmControlDevice, Mode as DrmControlMode, ModeTypeFlags},
         input::Libinput,
         rustix,
         rustix::fs::OFlags,
@@ -155,6 +155,25 @@ impl smithay::backend::session::Session for KmsSession {
             KmsSession::Direct(s) => s.seat(),
         }
     }
+}
+
+/// Pick the mode to drive a connector with: PREFERRED (native) first.
+/// Pinning 1280x800 when native differs makes the kernel blit a shorter FB
+/// top-left into a taller GOP/scanout, leaving the bar floating above a
+/// black gap. 1280x800 is only the fallback, then the first listed mode.
+/// Used at startup and by the uevent-driven rescan (resolution changes).
+fn choose_drm_mode(modes: &[DrmControlMode]) -> Option<DrmControlMode> {
+    modes
+        .iter()
+        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .cloned()
+        .or_else(|| {
+            modes
+                .iter()
+                .find(|m| { let (w, h) = m.size(); w == 1280 && h == 800 })
+                .cloned()
+        })
+        .or_else(|| modes.first().cloned())
 }
 
 pub fn run_kms(
@@ -410,22 +429,7 @@ pub fn run_kms(
                     let (mw, mh) = m.size();
                     println!("[drm] available mode: {}x{}@{}Hz type={:?}", mw, mh, m.vrefresh(), m.mode_type());
                 }
-                // ponytail: take the connector PREFERRED (native) mode first. Pinning
-                // 1280x800 when native differs makes the kernel blit a shorter FB
-                // top-left into a taller GOP/scanout, leaving the bar floating
-                // above a black gap. 1280x800 is only the fallback.
-                if let Some(drm_mode) = modes
-                    .iter()
-                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-                    .cloned()
-                    .or_else(|| {
-                        modes
-                            .iter()
-                            .find(|m| { let (w, h) = m.size(); w == 1280 && h == 800 })
-                            .cloned()
-                    })
-                    .or_else(|| modes.first().cloned())
-                {
+                if let Some(drm_mode) = choose_drm_mode(modes) {
                     let (mw, mh) = drm_mode.size();
                     println!("[drm] CHOSEN mode: {}x{}@{}Hz", mw, mh, drm_mode.vrefresh());
                     let (w, h) = drm_mode.size();
@@ -484,7 +488,7 @@ pub fn run_kms(
                                 );
                                 output.user_data().insert_if_missing(|| std::sync::atomic::AtomicBool::new(true));
                                 primary_crtc_id = u32::from(crtc_handle);
-                                drm_outputs.insert(crtc_handle, (output, drm_output));
+                                drm_outputs.insert(crtc_handle, (output, drm_output, conn_handle));
                             }
                             Err(e) => {
                                 eprintln!(
@@ -523,6 +527,10 @@ pub fn run_kms(
     let libinput_suspended_pause = libinput_suspended.clone();
     let libinput_suspended_activate = libinput_suspended.clone();
     let output_manager_session = output_manager.clone();
+    // Set by DRM uevents (and session activation); the main loop rescans
+    // connector modes and reflows the layout when it sees this.
+    let outputs_dirty = Arc::new(AtomicBool::new(false));
+    let outputs_dirty_activate = outputs_dirty.clone();
 
     if let Some(notifier) = session_notifier {
         handle
@@ -537,6 +545,7 @@ pub fn run_kms(
                 SessionEvent::ActivateSession => {
                     println!("Session activated (VT switched back).");
                     session_paused_clone.store(false, Ordering::SeqCst);
+                    outputs_dirty_activate.store(true, Ordering::SeqCst);
                     if let Err(e) = output_manager_session.borrow_mut().activate(true) {
                         eprintln!("Failed to activate DRM device: {:?}", e);
                     }
@@ -696,12 +705,13 @@ pub fn run_kms(
     let mut libinput_rescan = libinput_context.clone();
     let libinput_suspended_boot = libinput_suspended.clone();
     let libinput_suspended_uevent = libinput_suspended.clone();
+    let outputs_dirty_uevent = outputs_dirty.clone();
     match uevent::uevent_socket() {
         Some(nl) => {
             // Register-then-recheck (same discipline as the kernel Input park
             // path): drain anything queued before we park in the loop, so a
             // boot-time add sitting in the queue isn't mistaken for hotplug.
-            let pre = uevent::drain_uevents(&nl);
+            let (pre, _) = uevent::drain_uevents(&nl);
             if pre > 0 {
                 eprintln!("[input] uevent: drained {pre} boot-time datagram(s)");
                 // ponytail: guarded — unpaired resume() re-opens devices (double keys).
@@ -715,8 +725,11 @@ pub fn run_kms(
                 smithay::reexports::calloop::Mode::Level,
             );
             if let Err(e) = handle.insert_source(src, move |_, fd, _data| {
-                let n = uevent::drain_uevents(fd);
+                let (n, drm_changed) = uevent::drain_uevents(fd);
                 eprintln!("[input] uevent: {n} datagram(s), rescanning devices");
+                if drm_changed {
+                    outputs_dirty_uevent.store(true, Ordering::SeqCst);
+                }
                 // ponytail: guarded — unpaired resume() re-opens devices (double keys).
                 if libinput_suspended_uevent.swap(false, Ordering::SeqCst) {
                     match libinput_rescan.resume() {
@@ -865,7 +878,7 @@ pub fn run_kms(
         let mut completed_crtcs = vblank_crtcs.borrow_mut();
         let had_vblank = !completed_crtcs.is_empty();
         for crtc in completed_crtcs.drain(..) {
-            if let Some((_, drm_output)) = drm_outputs.get_mut(&crtc) {
+            if let Some((_, drm_output, _)) = drm_outputs.get_mut(&crtc) {
                 drm_output.with_compositor(|compositor| {
                     let _ = compositor.frame_submitted();
                 });
@@ -878,6 +891,82 @@ pub fn run_kms(
             data.state.send_frames(start_time.elapsed().as_millis() as u32);
             if let Err(e) = data.display.flush_clients() {
                 eprintln!("[kms] flush_clients(vblank) error: {:?}", e);
+            }
+        }
+
+        // 3b. Display rescan on DRM uevents: if a connector's mode changed
+        // (resolution change, hotplug EDID change), switch the CRTC mode,
+        // publish the new output mode to clients, and reflow the layout.
+        // Skipped while paused (VT switched away, DRM master released);
+        // the flag stays set and the rescan runs after activation.
+        if outputs_dirty.load(Ordering::SeqCst) && !session_paused.load(Ordering::SeqCst) {
+            outputs_dirty.store(false, Ordering::SeqCst);
+            let mut layout_changed = false;
+            for (crtc, (output, _drm_output, conn)) in drm_outputs.iter_mut() {
+                let info = output_manager.borrow().device().get_connector(*conn, false);
+                match info {
+                    Ok(info) if info.state() == connector::State::Connected => {
+                        if let Some(drm_mode) = choose_drm_mode(info.modes()) {
+                            let (w, h) = drm_mode.size();
+                            let cur_size = output.current_mode().map(|m| m.size);
+                            if cur_size != Some((w as i32, h as i32).into()) {
+                                let vrefresh = drm_mode.vrefresh();
+                                match output_manager
+                                    .borrow_mut()
+                                    .use_mode(crtc, drm_mode, &mut renderer, &init_render_elements)
+                                {
+                                    Ok(()) => {
+                                        let mode = Mode {
+                                            size: (w as i32, h as i32).into(),
+                                            refresh: (vrefresh * 1000) as i32,
+                                        };
+                                        output.change_current_state(
+                                            Some(mode),
+                                            Some(Transform::Normal),
+                                            Some(smithay::output::Scale::Fractional(1.0)),
+                                            Some((0, 0).into()),
+                                        );
+                                        output.set_preferred(mode);
+                                        if u32::from(*crtc) == primary_crtc_id {
+                                            primary_output_size = (w as i32, h as i32).into();
+                                        }
+                                        if let Some(flag) =
+                                            output.user_data().get::<std::sync::atomic::AtomicBool>()
+                                        {
+                                            flag.store(true, Ordering::SeqCst);
+                                        }
+                                        layout_changed = true;
+                                        eprintln!(
+                                            "[kms] output {} mode changed to {}x{}@{}Hz — reflowing layout",
+                                            output.name(), w, h, vrefresh
+                                        );
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[kms] use_mode failed for {}: {:?}", output.name(), e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        // ponytail: full hot-unplug (destroy Output/DrmOutput,
+                        // reallocate the CRTC) is out of scope for the
+                        // single-output backend; keep the stale output mapped
+                        // so the session stays alive on the remaining display.
+                        eprintln!(
+                            "[kms] connector {:?} disconnected (hot-unplug unsupported; output kept)",
+                            conn
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[kms] connector {:?} query failed: {:?}", conn, e);
+                    }
+                }
+            }
+            if layout_changed {
+                data.state.workspaces.refresh_geometry(&mut data.state.space);
+                data.state.clear_title_cache = true;
+                data.state.render_requested = true;
             }
         }
 

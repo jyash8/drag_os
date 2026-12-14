@@ -70,7 +70,7 @@ impl RenderState {
     pub fn render_frame(
         &mut self,
         data: &mut data::Data,
-        drm_outputs: &mut HashMap<crtc::Handle, (Output, KmsDrmOutput)>,
+        drm_outputs: &mut HashMap<crtc::Handle, (Output, KmsDrmOutput, smithay::reexports::drm::control::connector::Handle)>,
         renderer: &mut GlesRenderer,
         pointer_element: &mut PointerElement<GlesTexture>,
         primary_output_size: Size<i32, Physical>,
@@ -145,7 +145,7 @@ impl RenderState {
                     } else {
                         self.title_texts.retain(|w, _| w.alive() && data.state.space.elements().any(|e| *e == *w));
                     }
-                for (_crtc, (output, drm_output)) in drm_outputs.iter_mut() {
+                for (_crtc, (output, drm_output, _conn)) in drm_outputs.iter_mut() {
                     pointer_element.set_current_delay(&data.state.clock);
                     pointer_element.set_status(data.state.cursor_status.clone());
     
