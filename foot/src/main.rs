@@ -27,7 +27,7 @@ const HEIGHT: i32 = 600;
 const HEADER_H: i32 = 28;
 
 // ---- baked atlas ----
-const ATLAS: &[u8] = include_bytes!("../assets/termfont.bin");
+const ATLAS: &[u8] = include_bytes!("../../mywima/src/assets/termfont.bin");
 
 struct Atlas {
     lo: u16,
@@ -51,7 +51,10 @@ impl Atlas {
 }
 
 // ---- serial diagnostics ----
+const FOOT_DEBUG: bool = true;
+
 fn serial_write(s: &str) {
+    if !FOOT_DEBUG { return; }
     let Ok(mut fd) = std::fs::OpenOptions::new().write(true).open("/dev/ttyS0") else {
         return;
     };
@@ -226,9 +229,9 @@ fn color_to_u32(color: Color, colors: &Colors) -> u32 {
                     NamedColor::BrightMagenta => 0xFFFF00FF,
                     NamedColor::BrightCyan => 0xFF00FFFF,
                     NamedColor::BrightWhite => 0xFFFFFFFF,
-                    NamedColor::Foreground => 0xFFCCCCCC,
-                    NamedColor::Background => 0xFF000000,
-                    NamedColor::Cursor => 0xFFCCCCCC,
+                    NamedColor::Foreground => 0xFFCDD6F4,
+                    NamedColor::Background => 0xFF1E1E2E,
+                    NamedColor::Cursor => 0xFFFFFFFF,
                     _ => 0xFFCCCCCC,
                 }
             }
@@ -252,6 +255,7 @@ struct State {
     ptr_x: f64,
     ptr_y: f64,
     shift: bool,
+    ctrl: bool,
     term: alacritty_terminal::Term<VoidListener>,
     processor: alacritty_terminal::vte::ansi::Processor,
     master: Option<OwnedFd>,
@@ -365,7 +369,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                     let cols = (width as usize / 13).max(1);
                     let rows = ((height as usize).saturating_sub(28) / 28).max(1);
                     state.term.resize(alacritty_terminal::term::test::TermSize::new(cols, rows));
-        
+                    state.draw(qh);
+
                     let _ = conn.flush();
                 }
             }
@@ -381,8 +386,53 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 let pressed = ks.into_result().map(|s| s == wayland_client::protocol::wl_keyboard::KeyState::Pressed).unwrap_or(false);
                 serial_print!("[foot] key code={} pressed={}\n", key, pressed);
                 if pressed {
-                    // Track shift state
+                    // Track shift and ctrl state (evdev: 29=L-Ctrl, 97=R-Ctrl, 42=L-Shift, 54=R-Shift)
                     if key == 42 || key == 54 { state.shift = true; }
+                    if key == 29 || key == 97 { state.ctrl = true; }
+
+                    if state.ctrl {
+                        // Handle Ctrl+letter control codes (Ctrl+A = 1, Ctrl+C = 3, Ctrl+D = 4, etc.)
+                        let ctrl_code = match key {
+                            30 => Some(1u8),   // Ctrl+A
+                            48 => Some(2u8),   // Ctrl+B
+                            46 => Some(3u8),   // Ctrl+C (SIGINT)
+                            32 => Some(4u8),   // Ctrl+D (EOF)
+                            18 => Some(5u8),   // Ctrl+E
+                            33 => Some(6u8),   // Ctrl+F
+                            34 => Some(7u8),   // Ctrl+G
+                            35 => Some(8u8),   // Ctrl+H (Backspace)
+                            23 => Some(9u8),   // Ctrl+I (Tab)
+                            36 => Some(10u8),  // Ctrl+J (LF)
+                            37 => Some(11u8),  // Ctrl+K
+                            38 => Some(12u8),  // Ctrl+L (Form feed)
+                            50 => Some(13u8),  // Ctrl+M (CR)
+                            49 => Some(14u8),  // Ctrl+N
+                            24 => Some(15u8),  // Ctrl+O
+                            25 => Some(16u8),  // Ctrl+P
+                            16 => Some(17u8),  // Ctrl+Q
+                            19 => Some(18u8),  // Ctrl+R
+                            31 => Some(19u8),  // Ctrl+S
+                            20 => Some(20u8),  // Ctrl+T
+                            22 => Some(21u8),  // Ctrl+U
+                            47 => Some(22u8),  // Ctrl+V
+                            17 => Some(23u8),  // Ctrl+W
+                            45 => Some(24u8),  // Ctrl+X
+                            21 => Some(25u8),  // Ctrl+Y
+                            44 => Some(26u8),  // Ctrl+Z (SIGTSTP)
+                            26 => Some(27u8),  // Ctrl+[ (ESC)
+                            43 => Some(28u8),  // Ctrl+\ (SIGQUIT)
+                            27 => Some(29u8),  // Ctrl+]
+                            _ => None,
+                        };
+                        if let Some(code) = ctrl_code {
+                            if let Some(ref m) = state.master {
+                                let buf = [code];
+                                unsafe { libc::write(m.as_raw_fd(), buf.as_ptr() as *const _, 1); }
+                            }
+                            return;
+                        }
+                    }
+
                     // Map evdev keycodes to characters (US QWERTY)
                     let ch = keycode_to_char(key, state.shift);
                     if let Some(ch) = ch {
@@ -420,6 +470,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 } else {
                     // Key released
                     if key == 42 || key == 54 { state.shift = false; }
+                    if key == 29 || key == 97 { state.ctrl = false; }
                 }
             }
             _ => {}
@@ -462,7 +513,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 }
 
 impl State {
-    fn draw(&mut self, qh: &QueueHandle<Self>) {
+    fn draw(&mut self, qh: &QueueHandle<Self>) -> bool {
         // Wait for the compositor to acknowledge the previous frame before
         // overwriting the shared SHM mapping. The acknowledgement is the
         // frame callback, not the buffer release: the compositor only
@@ -479,14 +530,14 @@ impl State {
         if self.frame_pending {
             let waited = self.frame_requested_at.map(|at| at.elapsed()).unwrap_or_default();
             if waited < FRAME_ACK_TIMEOUT {
-                return;
+                return false;
             }
             self.frame_pending = false;
         }
 
         let (shm, surface) = match (self.shm.clone(), self.surface.clone()) {
             (Some(a), Some(b)) => (a, b),
-            _ => { serial_print!("[foot] draw() missing state objects!\n"); return; }
+            _ => { serial_print!("[foot] draw() missing state objects!\n"); return false; }
         };
         let w = if self.win_w > 0 { self.win_w } else { WIDTH };
         let h = if self.win_h > 0 { self.win_h } else { HEIGHT };
@@ -519,7 +570,7 @@ impl State {
 
             let fd = match create_shm_file(capacity) {
                 Some(f) => f,
-                None => { serial_print!("[foot] draw: no shm backing\n"); return; }
+                None => { serial_print!("[foot] draw: no shm backing\n"); return false; }
             };
             let pool = shm.create_pool(fd.as_fd(), capacity as i32, qh, ());
 
@@ -548,7 +599,7 @@ impl State {
                 };
                 if p == libc::MAP_FAILED {
                     serial_print!("[foot] draw: mmap failed\n");
-                    return;
+                    return false;
                 }
                 self.shm_ptr = Some(p);
                 serial_print!("[foot] draw: mmap ok ptr={:p}\n", p);
@@ -586,8 +637,28 @@ impl State {
                     }
                 }
             }
-            // render glyph from atlas
-            let ch = if (32..=126).contains(&(cell.c as u8)) { cell.c as u8 } else { b'?' };
+            // render glyph from atlas with safe unicode mapping
+            let ch = match cell.c {
+                c if (c as u32) >= 32 && (c as u32) <= 126 => c as u8,
+                '─' | '━' => b'-',
+                '│' | '┃' => b'|',
+                '┌' | '┏' | '╔' | '╭' => b'+',
+                '┐' | '┓' | '╗' | '╮' => b'+',
+                '└' | '┗' | '╚' | '╰' => b'+',
+                '┘' | '┛' | '╝' | '╯' => b'+',
+                '├' | '┣' | '╠' => b'+',
+                '┤' | '┫' | '╣' => b'+',
+                '┬' | '┳' | '╦' => b'+',
+                '┴' | '┻' | '╩' => b'+',
+                '┼' | '╋' | '╬' => b'+',
+                '•' | '·' => b'*',
+                '…' => b'.',
+                '“' | '”' => b'"',
+                '‘' | '’' => b'\'',
+                '→' | '►' => b'>',
+                '←' | '◄' => b'<',
+                _ => b' ',
+            };
             let glyph = self.atlas.glyph(ch);
             for yy in 0..cell_h {
                 for xx in 0..cell_w {
@@ -647,6 +718,7 @@ impl State {
         // NOTE: Do NOT munmap here! The compositor reads from SHM memory
         // asynchronously after surface.commit(). We keep the mapping alive
         // and reuse it for the next frame since we reuse the same SHM pool.
+        true
     }
 }
 
@@ -747,6 +819,7 @@ fn main() {
             ptr_x: 0.0,
             ptr_y: 0.0,
             shift: false,
+            ctrl: false,
             term,
             processor,
             master,
@@ -766,6 +839,7 @@ fn main() {
         };
 
         let wl_fd = conn.backend().poll_fd().as_raw_fd();
+        let mut break_outer = false;
         let pty_fd = state.master.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
         let mut buf = [0u8; 4096];
         let mut pty_dirty = false;
@@ -778,7 +852,8 @@ fn main() {
                 libc::pollfd { fd: pty_fd, events: libc::POLLIN, revents: 0 },
             ];
             let nfds = if pty_fd >= 0 { 2 } else { 1 };
-            unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 50) };
+            let timeout = if pty_dirty { 2 } else { 50 };
+            unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
 
             if let Some(guard) = read_guard {
                 if pfds[0].revents & libc::POLLIN != 0 {
@@ -836,7 +911,7 @@ fn main() {
                         // EAGAIN/ EWOULDBLOCK: no more data right now.
                         break;
                     }
-                    if r == 0 { break; }
+                    if r == 0 { break_outer = true; break; }
                     state.processor.advance(&mut state.term, &buf[..r as usize]);
                     serial_print!("[foot] pty read {} bytes: {:?}\n", r, String::from_utf8_lossy(&buf[..r as usize]));
                     pty_dirty = true;
@@ -851,6 +926,7 @@ fn main() {
                     serial_print!("[foot] row0: {:?}\n", row0);
                 }
             }
+            if break_outer { break; }
 
             // Draw only when something changed. Redrawing on every iteration
             // would mean uploading a full frame buffer to the compositor
@@ -858,9 +934,12 @@ fn main() {
             // which is pure overhead on a virtual machine, where the copy
             // out of guest memory is the expensive part.
             if state.configured && pty_dirty {
-                pty_dirty = false;
-                state.draw(&qh);
-                let _ = conn.flush();
+                if state.draw(&qh) {
+                    pty_dirty = false;
+                    let _ = conn.flush();
+                }
             }
         }
+        serial_print!("[foot] shell exited, terminating foot\n");
+        std::process::exit(0);
     }

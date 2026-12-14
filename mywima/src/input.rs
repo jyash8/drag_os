@@ -1,4 +1,4 @@
-use smithay::input::keyboard::{Keysym, ModifiersState};
+use smithay::input::keyboard::{keysyms, Keysym, ModifiersState};
 use std::collections::HashMap;
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -7,6 +7,20 @@ pub enum Direction {
     Right,
     Up,
     Down,
+}
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapTarget {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Maximize,
 }
 
 #[derive(PartialEq, Debug, Clone)]
@@ -33,6 +47,16 @@ pub enum Action {
     SwapPrev,
     // Directional window swap
     SwapDirection(Direction),
+    // Resize active tiled window split in direction
+    ResizeDirection(Direction),
+    // Restore the most recently minimized window on the active workspace
+    RestoreMinimized,
+    // Toggle active workspace between Tiling and Floating modes
+    ToggleLayoutMode,
+    // Snap active window to an edge/corner or maximize in usable area
+    SnapWindow(SnapTarget),
+    // Restore active window from snapped geometry to its pre-snap floating size
+    UnsnapWindow,
     // Toggle fullscreen for the focused window
     ToggleFullscreen,
     // Toggle the focused window between tiling and floating
@@ -52,6 +76,22 @@ pub fn parse_action(cmd_str: &str) -> Action {
         "swap right" | "swap_right" | "swap-right" => Action::SwapDirection(Direction::Right),
         "swap up" | "swap_up" | "swap-up" => Action::SwapDirection(Direction::Up),
         "swap down" | "swap_down" | "swap-down" => Action::SwapDirection(Direction::Down),
+        "resize left" | "resize_left" | "resize-left" => Action::ResizeDirection(Direction::Left),
+        "resize right" | "resize_right" | "resize-right" => Action::ResizeDirection(Direction::Right),
+        "resize up" | "resize_up" | "resize-up" => Action::ResizeDirection(Direction::Up),
+        "resize down" | "resize_down" | "resize-down" => Action::ResizeDirection(Direction::Down),
+        "restore" | "restore_minimized" | "unminimize" => Action::RestoreMinimized,
+        "toggle_layout_mode" | "toggle_mode" | "toggle-layout-mode" => Action::ToggleLayoutMode,
+        "snap_left" | "snap-left" => Action::SnapWindow(SnapTarget::Left),
+        "snap_right" | "snap-right" => Action::SnapWindow(SnapTarget::Right),
+        "snap_up" | "snap_top" | "snap-up" => Action::SnapWindow(SnapTarget::Top),
+        "snap_down" | "snap_bottom" | "snap-down" => Action::SnapWindow(SnapTarget::Bottom),
+        "snap_top_left" => Action::SnapWindow(SnapTarget::TopLeft),
+        "snap_top_right" => Action::SnapWindow(SnapTarget::TopRight),
+        "snap_bottom_left" => Action::SnapWindow(SnapTarget::BottomLeft),
+        "snap_bottom_right" => Action::SnapWindow(SnapTarget::BottomRight),
+        "snap_maximize" | "snap-maximize" => Action::SnapWindow(SnapTarget::Maximize),
+        "unsnap" => Action::UnsnapWindow,
         "focus next" | "focus_next" => Action::FocusNext,
         "focus prev" | "focus_prev" => Action::FocusPrev,
         "swap next" | "swap_next" => Action::SwapNext,
@@ -136,6 +176,15 @@ fn match_keybinding(bind_str: &str, modifiers: &ModifiersState, keysym: Keysym) 
         "right" => keysym == Keysym::Right,
         "up" => keysym == Keysym::Up,
         "down" => keysym == Keysym::Down,
+        "xf86audiolowervolume" => keysym.raw() == keysyms::KEY_XF86AudioLowerVolume,
+        "xf86audiomute" => keysym.raw() == keysyms::KEY_XF86AudioMute,
+        "xf86audioraisevolume" => keysym.raw() == keysyms::KEY_XF86AudioRaiseVolume,
+        "xf86audioplay" => keysym.raw() == keysyms::KEY_XF86AudioPlay,
+        "xf86audiostop" => keysym.raw() == keysyms::KEY_XF86AudioStop,
+        "xf86audioprev" => keysym.raw() == keysyms::KEY_XF86AudioPrev,
+        "xf86audionext" => keysym.raw() == keysyms::KEY_XF86AudioNext,
+        "xf86monbrightnessup" => keysym.raw() == keysyms::KEY_XF86MonBrightnessUp,
+        "xf86monbrightnessdown" => keysym.raw() == keysyms::KEY_XF86MonBrightnessDown,
         s if s.len() == 1 => {
             let ch = s.chars().next().unwrap();
             let raw = keysym.raw();
@@ -200,6 +249,32 @@ mod tests {
         assert_eq!(
             find_custom_action(&binds, &mods, Keysym::Right),
             Some(Action::SwapDirection(Direction::Right))
+        );
+    }
+
+    #[test]
+    fn test_media_and_resize_restore_binds() {
+        let mut binds = HashMap::new();
+        binds.insert("XF86AudioRaiseVolume".to_string(), "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+".to_string());
+        binds.insert("Super+Ctrl+Left".to_string(), "resize_left".to_string());
+        binds.insert("Super+U".to_string(), "restore_minimized".to_string());
+
+        let mut mods = ModifiersState::default();
+        assert_eq!(
+            find_custom_action(&binds, &mods, Keysym::from(keysyms::KEY_XF86AudioRaiseVolume)),
+            Some(Action::Spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+".to_string()))
+        );
+
+        mods.logo = true;
+        assert_eq!(
+            find_custom_action(&binds, &mods, Keysym::u),
+            Some(Action::RestoreMinimized)
+        );
+
+        mods.ctrl = true;
+        assert_eq!(
+            find_custom_action(&binds, &mods, Keysym::Left),
+            Some(Action::ResizeDirection(Direction::Left))
         );
     }
 }

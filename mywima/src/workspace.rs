@@ -7,33 +7,294 @@ use smithay::{
     utils::IsAlive,
     wayland::{
         compositor::with_states,
-        shell::xdg::{SurfaceCachedState, ToplevelSurface},
+        shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData},
     },
     utils::{Logical, Rectangle, Size},
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
-use crate::{config::Config, element::MyRenderElement, renderer::BorderShader};
+use crate::{
+    config::{Config, LayoutMode, WindowRule},
+    element::MyRenderElement,
+    input::SnapTarget,
+    renderer::BorderShader,
+};
+
+pub const TITLEBAR_HEIGHT: i32 = 30;
+pub const SNAP_EDGE_THRESHOLD: f64 = 16.0;
+pub const SNAP_CORNER_BAND: f64 = 80.0;
+
+pub fn window_id(window: &Window) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    window.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+pub fn window_wl_surface(window: &Window) -> Option<WlSurface> {
+    window
+        .toplevel()
+        .map(|t| t.wl_surface().clone())
+        .or_else(|| window.x11_surface().and_then(|x| x.wl_surface()))
+}
+
+pub fn close_window(window: &Window) {
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.send_close();
+    } else if let Some(x11) = window.x11_surface() {
+        let _ = x11.close();
+    }
+}
+
+pub fn window_title_and_app_id(window: &Window) -> (String, String) {
+    if let Some(t) = window.toplevel() {
+        with_states(t.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .map(|d| {
+                    let guard = d.lock().unwrap();
+                    (
+                        guard.title.clone().unwrap_or_default(),
+                        guard.app_id.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default()
+        })
+    } else if let Some(x) = window.x11_surface() {
+        (x.title(), x.class())
+    } else {
+        Default::default()
+    }
+}
+
+/// Compute the usable logical output area after reserving layer-shell exclusive
+/// zones and (when `config.builtin_bar` is enabled) the built-in bar's 36px
+/// top bar. The bottom dock reserves nothing: it is hover-revealed and
+/// overlays windows, so tiled windows extend to the screen bottom.
+pub fn usable_output_bounds(space: &Space<Window>, config: &Config) -> Option<Rectangle<i32, Logical>> {
+    let output = space.outputs().next().cloned()?;
+    let output_geometry = space.output_geometry(&output)?;
+    let (ox, mut oy, ow, mut oh) = {
+        let mut map = smithay::desktop::layer_map_for_output(&output);
+        map.arrange();
+        let zone = map.non_exclusive_zone();
+        if map.layers().count() > 0 && zone.size.w > 0 && zone.size.h > 0 {
+            (zone.loc.x, zone.loc.y, zone.size.w, zone.size.h)
+        } else {
+            (
+                output_geometry.loc.x,
+                output_geometry.loc.y,
+                output_geometry.size.w,
+                output_geometry.size.h,
+            )
+        }
+    };
+    if config.builtin_bar {
+        oy += crate::bar::BAR_TOP_HEIGHT;
+        oh = oh.saturating_sub(crate::bar::BAR_TOP_HEIGHT);
+    }
+    Some(Rectangle::new((ox, oy).into(), (ow.max(1), oh.max(1)).into()))
+}
+
+/// Clamp a pointer position into `bounds`. Used for snap detection so that
+/// dragging the pointer onto the built-in top bar / dock (physically over the
+/// screen edge, logically outside the usable area) still counts as the edge.
+pub fn clamp_point_to_bounds(bounds: Rectangle<i32, Logical>, px: f64, py: f64) -> (f64, f64) {
+    (
+        px.clamp(
+            bounds.loc.x as f64,
+            (bounds.loc.x + bounds.size.w) as f64,
+        ),
+        py.clamp(
+            bounds.loc.y as f64,
+            (bounds.loc.y + bounds.size.h) as f64,
+        ),
+    )
+}
+
+/// Clamp a dragged window's surface location inside `bounds`.
+/// `titlebar_offset` is `TITLEBAR_HEIGHT` for SSD windows (their titlebar is
+/// drawn that far above the surface, so the surface must keep it inside the
+/// bounds — otherwise the drag handle ends up under the top bar) and `0` for
+/// CSD windows.
+pub fn clamp_drag_location(
+    bounds: Rectangle<i32, Logical>,
+    win_size: Size<i32, Logical>,
+    titlebar_offset: i32,
+    desired: (i32, i32),
+) -> (i32, i32) {
+    let min_x = bounds.loc.x;
+    let max_x = (bounds.loc.x + bounds.size.w - win_size.w).max(min_x);
+    let min_y = bounds.loc.y + titlebar_offset;
+    let max_y = (bounds.loc.y + bounds.size.h - win_size.h).max(min_y);
+    (desired.0.clamp(min_x, max_x), desired.1.clamp(min_y, max_y))
+}
+
+pub fn snap_zone_for_pointer(
+    bounds: Rectangle<i32, Logical>,
+    px: f64,
+    py: f64,
+) -> Option<SnapTarget> {
+    let left = bounds.loc.x as f64;
+    let right = (bounds.loc.x + bounds.size.w) as f64;
+    let top = bounds.loc.y as f64;
+    let bottom = (bounds.loc.y + bounds.size.h) as f64;
+
+    if px < left - 4.0 || px > right + 4.0 || py < top - 4.0 || py > bottom + 4.0 {
+        return None;
+    }
+
+    let near_left = (px - left) <= SNAP_EDGE_THRESHOLD;
+    let near_right = (right - px) <= SNAP_EDGE_THRESHOLD;
+    let near_top = (py - top) <= SNAP_EDGE_THRESHOLD;
+    let near_bottom = (bottom - py) <= SNAP_EDGE_THRESHOLD;
+
+    let corner_left = (px - left) <= SNAP_CORNER_BAND;
+    let corner_right = (right - px) <= SNAP_CORNER_BAND;
+    let corner_top = (py - top) <= SNAP_CORNER_BAND;
+    let corner_bottom = (bottom - py) <= SNAP_CORNER_BAND;
+
+    if (near_top && corner_left) || (near_left && corner_top) {
+        Some(SnapTarget::TopLeft)
+    } else if (near_top && corner_right) || (near_right && corner_top) {
+        Some(SnapTarget::TopRight)
+    } else if (near_bottom && corner_left) || (near_left && corner_bottom) {
+        Some(SnapTarget::BottomLeft)
+    } else if (near_bottom && corner_right) || (near_right && corner_bottom) {
+        Some(SnapTarget::BottomRight)
+    } else if near_top {
+        Some(SnapTarget::Maximize)
+    } else if near_bottom {
+        Some(SnapTarget::Bottom)
+    } else if near_left {
+        Some(SnapTarget::Left)
+    } else if near_right {
+        Some(SnapTarget::Right)
+    } else {
+        None
+    }
+}
+
+pub fn snap_rect_for_zone(
+    bounds: Rectangle<i32, Logical>,
+    zone: SnapTarget,
+    gap: i32,
+) -> WindowRect {
+    let g = gap.max(0);
+    let x = bounds.loc.x + g;
+    let y = bounds.loc.y + g;
+    let w = (bounds.size.w - 2 * g).max(100);
+    let h = (bounds.size.h - 2 * g).max(100);
+    let half_w = ((w - g) / 2).max(100);
+    let right_x = x + half_w + g;
+    let right_w = (x + w - right_x).max(100);
+    let half_h = ((h - g) / 2).max(100);
+    let bottom_y = y + half_h + g;
+    let bottom_h = (y + h - bottom_y).max(100);
+
+    match zone {
+        SnapTarget::Left => WindowRect { x, y, w: half_w, h },
+        SnapTarget::Right => WindowRect { x: right_x, y, w: right_w, h },
+        SnapTarget::Top => WindowRect { x, y, w, h: half_h },
+        SnapTarget::Bottom => WindowRect { x, y: bottom_y, w, h: bottom_h },
+        SnapTarget::TopLeft => WindowRect { x, y, w: half_w, h: half_h },
+        SnapTarget::TopRight => WindowRect { x: right_x, y, w: right_w, h: half_h },
+        SnapTarget::BottomLeft => WindowRect { x, y: bottom_y, w: half_w, h: bottom_h },
+        SnapTarget::BottomRight => WindowRect { x: right_x, y: bottom_y, w: right_w, h: bottom_h },
+        SnapTarget::Maximize => WindowRect { x, y, w, h },
+    }
+}
+
+pub fn cascade_floating_location(
+    bounds: Rectangle<i32, Logical>,
+    win_size: Size<i32, Logical>,
+    existing_count: usize,
+) -> (i32, i32) {
+    let (cx, cy) = center_on_output(&bounds, win_size);
+    let step = (existing_count % 6) as i32;
+    let offset = (step - 2) * 28;
+    let max_x = (bounds.loc.x + bounds.size.w - win_size.w).max(bounds.loc.x);
+    let max_y = (bounds.loc.y + bounds.size.h - win_size.h).max(bounds.loc.y);
+    (
+        (cx + offset).clamp(bounds.loc.x, max_x),
+        (cy + offset).clamp(bounds.loc.y, max_y),
+    )
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkspaceSnapshot {
+    pub index: usize,
+    pub number: usize,
+    pub mode: LayoutMode,
+    pub active: bool,
+    pub window_count: usize,
+    pub floating_count: usize,
+    pub minimized_count: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WindowSnapshot {
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub workspace: usize,
+    pub tiled: bool,
+    pub floating: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub focused: bool,
+}
 
 pub fn is_dialog(window: &Window) -> bool {
-    window.toplevel().map_or(false, |t| t.parent().is_some())
+    if let Some(t) = window.toplevel() {
+        return t.parent().is_some();
+    }
+    if let Some(x) = window.x11_surface() {
+        use smithay::xwayland::xwm::WmWindowType;
+        return x.is_popup()
+            || x.is_override_redirect()
+            || matches!(
+                x.window_type(),
+                Some(
+                    WmWindowType::Dialog
+                        | WmWindowType::Utility
+                        | WmWindowType::Splash
+                        | WmWindowType::Toolbar
+                        | WmWindowType::Menu
+                        | WmWindowType::DropdownMenu
+                        | WmWindowType::PopupMenu
+                        | WmWindowType::Notification
+                )
+            );
+    }
+    false
 }
 
 /// The size bounds the client declared with `xdg_toplevel.set_min_size` and
 /// `set_max_size`. A value of 0 on an axis means "this axis is not
 /// constrained".
 pub fn client_size_bounds(window: &Window) -> (Size<i32, Logical>, Size<i32, Logical>) {
-    let Some(toplevel) = window.toplevel() else {
-        return (Size::from((0, 0)), Size::from((0, 0)));
-    };
-    with_states(toplevel.wl_surface(), |states| {
-        let mut cached = states.cached_state.get::<SurfaceCachedState>();
-        // The client sends set_min_size/set_max_size as double-buffered
-        // requests; the pending copy holds the newest value, the current copy
-        // the last committed one. Prefer pending, fall back to current.
-        let pending = cached.pending();
-        (pending.min_size, pending.max_size)
-    })
+    if let Some(toplevel) = window.toplevel() {
+        return with_states(toplevel.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let pending = cached.pending();
+            (pending.min_size, pending.max_size)
+        });
+    }
+    if let Some(x11) = window.x11_surface() {
+        if let Some(hints) = x11.size_hints() {
+            let min = hints.min_size.unwrap_or((0, 0));
+            let max = hints.max_size.unwrap_or((0, 0));
+            return (Size::from(min), Size::from(max));
+        }
+    }
+    (Size::from((0, 0)), Size::from((0, 0)))
 }
 
 /// Clamp a size the compositor wants to configure to the bounds the client
@@ -154,6 +415,11 @@ struct Workspace {
     /// `Space::unmap_elem` discards their location, so it has to be remembered
     /// here or the window can never be put back where the user left it.
     floating_positions: Vec<(Window, (i32, i32))>,
+    /// Saved floating geometry before edge/corner/keyboard snapping so dragging
+    /// away or calling `unsnap` restores the original floating size & position.
+    pre_snap_geometries: Vec<(Window, WindowRect)>,
+    /// Current layout mode for this workspace (`Tiling` or `Floating`).
+    mode: LayoutMode,
     /// The geometry every window is *currently* drawn at. It is the
     /// interpolated value while an animation is running and the final value
     /// once it has finished.
@@ -171,14 +437,18 @@ struct Workspace {
     fullscreen_window: Option<Window>,
     maximized_window: Option<Window>,
     minimized_windows: Vec<Window>,
+    /// Per-split ratios (`0.15..=0.85`, default `0.5`) for the dwindle tree.
+    split_ratios: Vec<f32>,
 }
 
 impl Workspace {
-    pub fn new() -> Self {
+    pub fn new(mode: LayoutMode) -> Self {
         Self {
             windows: Vec::new(),
             floating_windows: Vec::new(),
             floating_positions: Vec::new(),
+            pre_snap_geometries: Vec::new(),
+            mode,
             layout: Vec::new(),
             target_layout: Vec::new(),
             animations: Vec::new(),
@@ -187,6 +457,7 @@ impl Workspace {
             fullscreen_window: None,
             maximized_window: None,
             minimized_windows: Vec::new(),
+            split_ratios: Vec::new(),
         }
     }
 }
@@ -197,12 +468,17 @@ pub struct Workspaces {
     active_workspace: usize,
     previous_workspace: usize,
     pub csd_windows: std::collections::HashSet<WlSurface>,
+    last_layout_bounds: (i32, i32, i32, i32),
+    skip_animation_once: bool,
+    pub snap_preview: Option<WindowRect>,
 }
 
 impl Workspaces {
     pub fn is_ssd(&self, window: &Window) -> bool {
         if let Some(toplevel) = window.toplevel() {
             !self.csd_windows.contains(toplevel.wl_surface())
+        } else if let Some(x11) = window.x11_surface() {
+            !x11.is_override_redirect() && !x11.is_decorated()
         } else {
             false
         }
@@ -218,13 +494,241 @@ impl Workspaces {
     }
 
     pub fn new(config: Rc<Config>) -> Self {
+        let default_mode = config.default_layout_mode;
         Self {
             config,
-            workspaces: (0..=8).map(|_| Workspace::new()).collect(),
+            workspaces: (0..=8).map(|_| Workspace::new(default_mode)).collect(),
             active_workspace: 0,
             previous_workspace: 0,
             csd_windows: std::collections::HashSet::new(),
+            last_layout_bounds: (0, 0, 1280, 800),
+            skip_animation_once: false,
+            snap_preview: None,
         }
+    }
+
+    pub fn reload_config(&mut self, new_config: Rc<Config>, space: &mut Space<Window>) {
+        self.config = new_config;
+        self.refresh_geometry(space);
+    }
+
+    pub fn layout_mode(&self, workspace: usize) -> LayoutMode {
+        self.workspaces
+            .get(workspace)
+            .map(|w| w.mode)
+            .unwrap_or_default()
+    }
+
+    pub fn active_layout_mode(&self) -> LayoutMode {
+        self.layout_mode(self.active_workspace)
+    }
+
+    pub fn set_layout_mode(
+        &mut self,
+        workspace: usize,
+        mode: LayoutMode,
+        space: &mut Space<Window>,
+    ) -> bool {
+        if workspace >= self.workspaces.len() {
+            return false;
+        }
+        if self.workspaces[workspace].mode == mode {
+            return false;
+        }
+        self.workspaces[workspace].mode = mode;
+
+        match mode {
+            LayoutMode::Floating => {
+                // Move tiled windows into floating_windows preserving their current on-screen coordinates.
+                let tiled: Vec<Window> = self.workspaces[workspace].windows.drain(..).collect();
+                for win in tiled {
+                    let loc = space
+                        .element_location(&win)
+                        .map(|p| (p.x, p.y))
+                        .unwrap_or((80, 80));
+                    record_floating_pos(
+                        &mut self.workspaces[workspace].floating_positions,
+                        &win,
+                        loc,
+                    );
+                    self.workspaces[workspace].floating_windows.push(win);
+                }
+            }
+            LayoutMode::Tiling => {
+                // Move eligible floating windows back into the tiled dwindle list.
+                let floating: Vec<Window> =
+                    self.workspaces[workspace].floating_windows.drain(..).collect();
+                for win in floating {
+                    let rule_float = self.matching_rule(&win).and_then(|r| r.floating);
+                    let must_float = should_float(&win) || rule_float == Some(true);
+                    if must_float {
+                        self.workspaces[workspace].floating_windows.push(win);
+                    } else {
+                        self.workspaces[workspace]
+                            .pre_snap_geometries
+                            .retain(|(w, _)| w != &win);
+                        self.workspaces[workspace].windows.push(win);
+                    }
+                }
+            }
+        }
+        self.refresh_geometry(space);
+        true
+    }
+
+    pub fn toggle_layout_mode(&mut self, space: &mut Space<Window>) -> LayoutMode {
+        let next = match self.active_layout_mode() {
+            LayoutMode::Tiling => LayoutMode::Floating,
+            LayoutMode::Floating => LayoutMode::Tiling,
+        };
+        self.set_layout_mode(self.active_workspace, next, space);
+        next
+    }
+
+    pub fn matching_rule(&self, window: &Window) -> Option<&WindowRule> {
+        if self.config.window_rules.is_empty() {
+            return None;
+        }
+        let (title, app_id) = window_title_and_app_id(window);
+        let title_low = title.to_lowercase();
+        let app_low = app_id.to_lowercase();
+        self.config.window_rules.iter().find(|rule| {
+            let app_ok = rule
+                .app_id
+                .as_ref()
+                .map(|pat| !pat.is_empty() && app_low.contains(&pat.to_lowercase()))
+                .unwrap_or(true);
+            let title_ok = rule
+                .title
+                .as_ref()
+                .map(|pat| !pat.is_empty() && title_low.contains(&pat.to_lowercase()))
+                .unwrap_or(true);
+            (rule.app_id.is_some() || rule.title.is_some()) && app_ok && title_ok
+        })
+    }
+
+    pub fn should_float_in_ws(&self, workspace: usize, window: &Window) -> bool {
+        if let Some(rule) = self.matching_rule(window) {
+            if let Some(forced) = rule.floating {
+                return forced || should_float(window);
+            }
+        }
+        self.layout_mode(workspace) == LayoutMode::Floating || should_float(window)
+    }
+
+    pub fn find_window_by_id(&self, id: u64) -> Option<Window> {
+        for ws in &self.workspaces {
+            for w in ws
+                .windows
+                .iter()
+                .chain(ws.floating_windows.iter())
+                .chain(ws.minimized_windows.iter())
+            {
+                if window_id(w) == Some(id) {
+                    return Some(w.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn workspace_of_window(&self, window: &Window) -> Option<usize> {
+        self.workspaces.iter().position(|ws| {
+            ws.windows.iter().any(|w| w == window)
+                || ws.floating_windows.iter().any(|w| w == window)
+                || ws.minimized_windows.iter().any(|w| w == window)
+        })
+    }
+
+    pub fn workspace_snapshots(&self) -> Vec<WorkspaceSnapshot> {
+        self.workspaces
+            .iter()
+            .enumerate()
+            .map(|(i, ws)| WorkspaceSnapshot {
+                index: i,
+                number: i + 1,
+                mode: ws.mode,
+                active: i == self.active_workspace,
+                window_count: ws.windows.len() + ws.floating_windows.len(),
+                floating_count: ws.floating_windows.len(),
+                minimized_count: ws.minimized_windows.len(),
+            })
+            .collect()
+    }
+
+    pub fn window_snapshots(&self, space: &Space<Window>) -> Vec<WindowSnapshot> {
+        let active_win = self.get_active_window();
+        let mut out = Vec::new();
+        for (ws_idx, ws) in self.workspaces.iter().enumerate() {
+            for (is_tiled, is_min, w) in ws
+                .windows
+                .iter()
+                .map(|w| (true, false, w))
+                .chain(ws.floating_windows.iter().map(|w| (false, false, w)))
+                .chain(ws.minimized_windows.iter().map(|w| (false, true, w)))
+            {
+                let Some(id) = window_id(w) else {
+                    continue;
+                };
+                let (title, app_id) = window_title_and_app_id(w);
+                let loc = space.element_location(w).unwrap_or_default();
+                let size = w.geometry().size;
+                out.push(WindowSnapshot {
+                    id,
+                    title,
+                    app_id,
+                    workspace: ws_idx,
+                    tiled: is_tiled,
+                    floating: !is_tiled && !is_min,
+                    minimized: is_min,
+                    fullscreen: ws.fullscreen_window.as_ref() == Some(w),
+                    maximized: ws.maximized_window.as_ref() == Some(w),
+                    x: loc.x,
+                    y: loc.y,
+                    w: size.w,
+                    h: size.h,
+                    focused: active_win.as_ref() == Some(w),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn unminimize_window_by_id(&mut self, id: u64, space: &mut Space<Window>) -> Option<Window> {
+        for (ws_idx, ws) in self.workspaces.iter_mut().enumerate() {
+            if let Some(pos) = ws.minimized_windows.iter().position(|w| window_id(w) == Some(id)) {
+                let win = ws.minimized_windows.remove(pos);
+                self.previous_workspace = self.active_workspace;
+                self.active_workspace = ws_idx;
+                self.insert_window(ws_idx, win.clone(), space);
+                return Some(win);
+            }
+        }
+        None
+    }
+
+    pub fn focus_window(&mut self, window: &Window, space: &mut Space<Window>) -> bool {
+        if let Some(ws_idx) = self.workspace_of_window(window) {
+            if let Some(pos) = self.workspaces[ws_idx]
+                .minimized_windows
+                .iter()
+                .position(|w| w == window)
+            {
+                let win = self.workspaces[ws_idx].minimized_windows.remove(pos);
+                self.previous_workspace = self.active_workspace;
+                self.active_workspace = ws_idx;
+                self.insert_window(ws_idx, win, space);
+                return true;
+            }
+            if ws_idx != self.active_workspace {
+                self.previous_workspace = self.active_workspace;
+                self.active_workspace = ws_idx;
+            }
+            self.set_active_window(ws_idx, window.clone());
+            self.refresh_geometry(space);
+            return true;
+        }
+        false
     }
 
     pub fn active(&self) -> usize {
@@ -305,20 +809,64 @@ impl Workspaces {
         None
     }
 
-    pub fn find_window_by_wl_surface(&self, wl_surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> Option<Window> {
+    pub fn find_window_by_x11(&self, x11: &smithay::xwayland::X11Surface) -> Option<Window> {
         for ws in &self.workspaces {
-            for w in ws.windows.iter().chain(ws.floating_windows.iter()).chain(ws.minimized_windows.iter()) {
-                if w.toplevel().map(|t| t.wl_surface() == wl_surface).unwrap_or(false) {
+            for w in ws
+                .windows
+                .iter()
+                .chain(ws.floating_windows.iter())
+                .chain(ws.minimized_windows.iter())
+            {
+                if w.x11_surface() == Some(x11) {
                     return Some(w.clone());
                 }
             }
             if let Some(ref fs) = ws.fullscreen_window {
-                if fs.toplevel().map(|t| t.wl_surface() == wl_surface).unwrap_or(false) {
+                if fs.x11_surface() == Some(x11) {
                     return Some(fs.clone());
                 }
             }
             if let Some(ref max) = ws.maximized_window {
-                if max.toplevel().map(|t| t.wl_surface() == wl_surface).unwrap_or(false) {
+                if max.x11_surface() == Some(x11) {
+                    return Some(max.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_window_maximized(&self, window: &Window) -> bool {
+        self.workspaces
+            .iter()
+            .any(|ws| ws.maximized_window.as_ref() == Some(window))
+    }
+
+    pub fn is_window_fullscreen(&self, window: &Window) -> bool {
+        self.workspaces
+            .iter()
+            .any(|ws| ws.fullscreen_window.as_ref() == Some(window))
+    }
+
+    pub fn is_window_minimized(&self, window: &Window) -> bool {
+        self.workspaces
+            .iter()
+            .any(|ws| ws.minimized_windows.iter().any(|w| w == window))
+    }
+
+    pub fn find_window_by_wl_surface(&self, wl_surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> Option<Window> {
+        for ws in &self.workspaces {
+            for w in ws.windows.iter().chain(ws.floating_windows.iter()).chain(ws.minimized_windows.iter()) {
+                if window_wl_surface(w).as_ref() == Some(wl_surface) {
+                    return Some(w.clone());
+                }
+            }
+            if let Some(ref fs) = ws.fullscreen_window {
+                if window_wl_surface(fs).as_ref() == Some(wl_surface) {
+                    return Some(fs.clone());
+                }
+            }
+            if let Some(ref max) = ws.maximized_window {
+                if window_wl_surface(max).as_ref() == Some(wl_surface) {
                     return Some(max.clone());
                 }
             }
@@ -379,6 +927,33 @@ impl Workspaces {
         }
         space.unmap_elem(window);
         self.refresh_geometry(space);
+    }
+
+    pub fn unminimize_window(&mut self, window: &Window, space: &mut Space<Window>) -> bool {
+        let mut found_ws = None;
+        for (idx, ws) in self.workspaces.iter_mut().enumerate() {
+            if let Some(pos) = ws.minimized_windows.iter().position(|w| w == window) {
+                ws.minimized_windows.remove(pos);
+                found_ws = Some(idx);
+                break;
+            }
+        }
+        let Some(ws_idx) = found_ws else {
+            return false;
+        };
+        if ws_idx != self.active_workspace {
+            self.previous_workspace = self.active_workspace;
+            self.active_workspace = ws_idx;
+        }
+        self.insert_window(ws_idx, window.clone(), space);
+        true
+    }
+
+    pub fn restore_last_minimized(&mut self, space: &mut Space<Window>) -> Option<Window> {
+        let ws_idx = self.active_workspace;
+        let window = self.workspaces[ws_idx].minimized_windows.pop()?;
+        self.insert_window(ws_idx, window.clone(), space);
+        Some(window)
     }
 
     pub fn toggle_fullscreen(&mut self, space: &mut Space<Window>) {
@@ -487,9 +1062,7 @@ impl Workspaces {
 
     pub fn close_active_window(&mut self) {
         if let Some(window) = self.get_active_window() {
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.send_close();
-            }
+            close_window(&window);
         }
     }
 
@@ -713,37 +1286,46 @@ impl Workspaces {
     }
 
     pub fn insert_window(&mut self, workspace: usize, window: Window, space: &mut Space<Window>) {
-        let float_it = should_float(&window);
+        let target_ws = self
+            .matching_rule(&window)
+            .and_then(|r| r.workspace)
+            .map(|w| w.min(self.workspaces.len().saturating_sub(1)))
+            .unwrap_or(workspace);
+        let float_it = self.should_float_in_ws(target_ws, &window);
         // eprintln! (not println!): the compositor's stdout is a serial
         // device, which is block-buffered, so a trace line can sit in the
         // buffer for a long time.
         eprintln!(
-            "[window] place: {} (dialog={} fixed_size={})",
+            "[window] place: {} (mode={:?} dialog={} fixed_size={})",
             if float_it { "floating" } else { "tiled" },
+            self.layout_mode(target_ws),
             is_dialog(&window),
             is_fixed_size(&window),
         );
         if float_it {
-            self.workspaces[workspace].floating_windows.push(window.clone());
-            self.set_active_window(workspace, window.clone());
+            let existing_count = self.workspaces[target_ws].floating_windows.len();
+            self.workspaces[target_ws].floating_windows.push(window.clone());
+            self.set_active_window(target_ws, window.clone());
 
-            let output_geo = space.outputs().next().and_then(|o| space.output_geometry(o));
+            let bounds = usable_output_bounds(space, &self.config)
+                .or_else(|| space.outputs().next().and_then(|o| space.output_geometry(o)));
             let win_size = window.geometry().size;
-            let loc = if let Some(geo) = output_geo {
-                center_on_output(&geo, win_size)
+            let loc = if let Some(geo) = bounds {
+                cascade_floating_location(geo, win_size, existing_count)
             } else {
                 (100, 100)
             };
             record_floating_pos(
-                &mut self.workspaces[workspace].floating_positions,
+                &mut self.workspaces[target_ws].floating_positions,
                 &window,
                 loc,
             );
 
             space.map_element(window, loc, true);
+            self.refresh_geometry(space);
         } else {
-            self.workspaces[workspace].windows.push(window.clone());
-            self.set_active_window(workspace, window);
+            self.workspaces[target_ws].windows.push(window.clone());
+            self.set_active_window(target_ws, window);
             self.refresh_geometry(space);
         }
     }
@@ -752,15 +1334,16 @@ impl Workspaces {
     /// When newly floating, center it on the output; when newly tiled, let the
     /// next `refresh_geometry` lay it out with dwindle.
     pub fn toggle_float(&mut self, workspace: usize, window: &Window, space: &mut Space<Window>) {
+        let bounds = usable_output_bounds(space, &self.config)
+            .or_else(|| space.outputs().next().and_then(|o| space.output_geometry(o)));
         let ws = &mut self.workspaces[workspace];
-        let output_geo = space.outputs().next().and_then(|o| space.output_geometry(o));
 
         let was_tiling = ws.windows.iter().position(|w| w == window).is_some();
 
         if was_tiling {
             let pos = ws.windows.iter().position(|w| w == window).unwrap();
             let win = ws.windows.remove(pos);
-            let loc = if let Some(geo) = output_geo {
+            let loc = if let Some(geo) = bounds {
                 center_on_output(&geo, win.geometry().size)
             } else {
                 (100, 100)
@@ -768,11 +1351,20 @@ impl Workspaces {
             space.unmap_elem(&win);
             space.map_element(win.clone(), loc, true);
             record_floating_pos(&mut ws.floating_positions, &win, loc);
+            ws.configured.retain(|(w, _)| w != &win);
+            if let Some(toplevel) = win.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.size = None;
+                });
+                toplevel.send_configure();
+            }
             ws.floating_windows.push(win);
-        } else {
-            let pos = ws.floating_windows.iter().position(|w| w == window).unwrap();
+        } else if let Some(pos) = ws.floating_windows.iter().position(|w| w == window) {
             let win = ws.floating_windows.remove(pos);
+            ws.pre_snap_geometries.retain(|(w, _)| w != &win);
             ws.windows.push(win);
+        } else {
+            return;
         }
 
         // Keep focus on this window if it still exists; otherwise fall back to 0.
@@ -846,6 +1438,7 @@ impl Workspaces {
             ws.windows.retain(|w| w != window);
             ws.floating_windows.retain(|w| w != window);
             ws.floating_positions.retain(|(w, _)| w != window);
+            ws.pre_snap_geometries.retain(|(w, _)| w != window);
             ws.minimized_windows.retain(|w| w != window);
             if ws.fullscreen_window.as_ref() == Some(window) {
                 ws.fullscreen_window = None;
@@ -880,10 +1473,17 @@ impl Workspaces {
         window: &Window,
         space: &mut Space<Window>,
     ) -> bool {
-        if !self.workspaces[workspace]
+        let Some(pos_in_floating) = self.workspaces[workspace]
             .floating_windows
             .iter()
-            .any(|w| w == window)
+            .position(|w| w == window)
+        else {
+            return false;
+        };
+        if self.workspaces[workspace]
+            .pre_snap_geometries
+            .iter()
+            .any(|(w, _)| w == window)
         {
             return false;
         }
@@ -891,54 +1491,75 @@ impl Workspaces {
         if size.w <= 0 || size.h <= 0 {
             return false;
         }
-        let Some(geo) = space.outputs().next().and_then(|o| space.output_geometry(o)) else {
+        let Some(bounds) = usable_output_bounds(space, &self.config)
+            .or_else(|| space.outputs().next().and_then(|o| space.output_geometry(o)))
+        else {
             return false;
         };
-        let loc = center_on_output(&geo, size);
+        let loc = cascade_floating_location(bounds, size, pos_in_floating);
         record_floating_pos(&mut self.workspaces[workspace].floating_positions, window, loc);
         space.map_element(window.clone(), loc, true);
+        self.refresh_geometry(space);
         true
     }
 
     /// Re-evaluate whether a tiled window should actually float.
     ///
-    /// Clients send `xdg_toplevel.set_min_size`/`set_max_size` *after*
-    /// `get_toplevel`, i.e. after the compositor has already created the
+    /// Clients send `xdg_toplevel.set_min_size`/`set_max_size` or `set_parent`
+    /// *after* `get_toplevel`, i.e. after the compositor has already created the
     /// toplevel and decided how to place it. The decision therefore has to be
-    /// revisited once the window is actually mapped.
+    /// revisited once the window is actually mapped or committed.
     ///
     /// Returns true when the window was moved to the floating list.
-    pub fn refloat_if_fixed_size(
+    pub fn refloat_if_should_float(
         &mut self,
         workspace: usize,
         window: &Window,
         space: &mut Space<Window>,
     ) -> bool {
-        let fixed = is_fixed_size(window);
+        if !self.should_float_in_ws(workspace, window) {
+            return false;
+        }
         let pos = self.workspaces[workspace]
             .windows
             .iter()
             .position(|w| w == window);
-        if !fixed {
-            return false;
-        }
         let Some(pos) = pos else {
             return false;
         };
 
+        let bounds = usable_output_bounds(space, &self.config)
+            .or_else(|| space.outputs().next().and_then(|o| space.output_geometry(o)));
         let ws = &mut self.workspaces[workspace];
         let win = ws.windows.remove(pos);
-        let output_geo = space.outputs().next().and_then(|o| space.output_geometry(o));
-        let loc = if let Some(geo) = output_geo {
-            center_on_output(&geo, win.geometry().size)
+        let existing_count = ws.floating_windows.len();
+        let loc = if let Some(geo) = bounds {
+            cascade_floating_location(geo, win.geometry().size, existing_count)
         } else {
             (100, 100)
         };
         space.unmap_elem(&win);
         space.map_element(win.clone(), loc, true);
         record_floating_pos(&mut ws.floating_positions, &win, loc);
+        ws.configured.retain(|(w, _)| w != &win);
+        if let Some(toplevel) = win.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.size = None;
+            });
+            toplevel.send_configure();
+        }
         ws.floating_windows.push(win);
+        self.refresh_geometry(space);
         true
+    }
+
+    pub fn refloat_if_fixed_size(
+        &mut self,
+        workspace: usize,
+        window: &Window,
+        space: &mut Space<Window>,
+    ) -> bool {
+        self.refloat_if_should_float(workspace, window, space)
     }
 
     /// True when the active workspace still points at a fullscreen or
@@ -971,6 +1592,7 @@ impl Workspaces {
             ws.windows.retain(|w| w.alive());
             ws.floating_windows.retain(|w| w.alive());
             ws.floating_positions.retain(|(w, _)| w.alive());
+            ws.pre_snap_geometries.retain(|(w, _)| w.alive());
             if let Some(ref fs_win) = ws.fullscreen_window {
                 if !fs_win.alive() {
                     ws.fullscreen_window = None;
@@ -1012,29 +1634,10 @@ impl Workspaces {
             return;
         };
 
-        let (output_x, output_y, output_width, output_height) = {
-            let mut map = smithay::desktop::layer_map_for_output(&output);
-            map.arrange();
-            let zone = map.non_exclusive_zone();
-            if map.layers().count() > 0 && zone.size.w > 0 && zone.size.h > 0 {
-                (zone.loc.x, zone.loc.y, zone.size.w, zone.size.h)
-            } else {
-                (
-                    output_geometry.loc.x,
-                    output_geometry.loc.y,
-                    output_geometry.size.w,
-                    output_geometry.size.h,
-                )
-            }
-        };
-
-        // Reserve room for the compositor-drawn status bar so tiled windows
-        // never render underneath it (it is a compositor overlay at the
-        // *bottom*, not a layer surface, so it does not shrink
-        // `non_exclusive_zone`). Only the usable height changes; do not shift
-        // the origin down — that would create a blank strip at the top.
-        const STATUS_BAR_HEIGHT: i32 = 30;
-        let output_height = output_height.saturating_sub(STATUS_BAR_HEIGHT);
+        let bounds = usable_output_bounds(space, &self.config).unwrap_or(output_geometry);
+        let (output_x, output_y, output_width, output_height) =
+            (bounds.loc.x, bounds.loc.y, bounds.size.w, bounds.size.h);
+        self.last_layout_bounds = (output_x, output_y, output_width, output_height);
 
         let ws_index = self.active_workspace;
         let gap = self.config.border_gap;
@@ -1083,12 +1686,20 @@ impl Workspaces {
                     }
                 }
                 if let Some(toplevel) = max_win.toplevel() {
+                    let is_ssd = !csd_windows.contains(toplevel.wl_surface());
+                    let (win_h, win_y) = if is_ssd {
+                        ((output_height - TITLEBAR_HEIGHT).max(1), output_y + TITLEBAR_HEIGHT)
+                    } else {
+                        (output_height, output_y)
+                    };
                     toplevel.with_pending_state(|state| {
-                        state.size = Some((output_width, output_height).into());
+                        state.size = Some((output_width, win_h).into());
                     });
                     toplevel.send_configure();
+                    space.map_element(max_win.clone(), (output_x, win_y), false);
+                } else {
+                    space.map_element(max_win.clone(), (output_x, output_y), false);
                 }
-                space.map_element(max_win.clone(), (output_x, output_y), false);
                 ws.animations.clear();
                 ws.layout.clear();
                 ws.target_layout.clear();
@@ -1096,10 +1707,21 @@ impl Workspaces {
             }
 
             let count = ws.windows.len();
-            let rects =
-                compute_dwindle_layout(output_x, output_y, output_width, output_height, gap, count);
-
-            const TITLEBAR_HEIGHT: i32 = 30;
+            let needed_splits = count.saturating_sub(1);
+            if ws.split_ratios.len() < needed_splits {
+                ws.split_ratios.resize(needed_splits, 0.5);
+            } else if ws.split_ratios.len() > needed_splits {
+                ws.split_ratios.truncate(needed_splits);
+            }
+            let (rects, _) = compute_dwindle_layout_with_splits(
+                output_x,
+                output_y,
+                output_width,
+                output_height,
+                gap,
+                count,
+                &ws.split_ratios,
+            );
 
             for (i, window) in ws.windows.iter().enumerate() {
                 let (x, y, width, height) = rects[i];
@@ -1152,11 +1774,11 @@ impl Workspaces {
         // away, so they have to be re-mapped explicitly here — otherwise they
         // stay invisible forever once the fullscreen window goes away.
         for (window, loc) in floating {
-            // Floating windows may go under the status bar: clamp only to the
-            // full output geometry, not the usable area.
+            // Floating windows may go under the hover dock (it overlays on
+            // reveal): clamp to the usable area, never above it (top bar).
             let size = window.geometry().size;
             let max_x = (output_x + output_width).max(output_x);
-            let max_y = (output_y + output_height + STATUS_BAR_HEIGHT).max(output_y);
+            let max_y = (output_y + output_height).max(output_y);
             let x = loc.0.clamp(output_x, max_x.saturating_sub(size.w));
             let y = loc.1.clamp(output_y, max_y.saturating_sub(size.h));
             target.push((
@@ -1182,7 +1804,8 @@ impl Workspaces {
         space: &mut Space<Window>,
     ) {
         let now = std::time::Instant::now();
-        let animate = self.config.animation_duration_ms > 0;
+        let animate = self.config.animation_duration_ms > 0 && !self.skip_animation_once;
+        self.skip_animation_once = false;
         let ws = &mut self.workspaces[ws_index];
 
         // Windows that are gone.
@@ -1289,6 +1912,11 @@ impl Workspaces {
                     state.size = Some((target_w, target_h).into());
                 });
                 toplevel.send_configure();
+            } else if let Some(x11) = window.x11_surface() {
+                let _ = x11.configure(Rectangle::new(
+                    (rect.x, rect.y).into(),
+                    (target_w.max(1), target_h.max(1)).into(),
+                ));
             }
             match configured.iter_mut().find(|(w, _)| *w == window) {
                 Some(entry) => entry.1 = (target_w, target_h),
@@ -1345,6 +1973,31 @@ impl Workspaces {
         let border_radius = self.config.border_radius as f32;
 
         let mut elements = vec![];
+        if let Some(preview) = self.snap_preview {
+            let preview_geo = Rectangle::new((preview.x, preview.y).into(), (preview.w, preview.h).into());
+            let fill = crate::config::parse_hex_color32f(&self.config.theme.primary, 0.20);
+            let outline_u32 = u32::from_str_radix(
+                self.config.theme.primary.trim().trim_start_matches('#'),
+                16,
+            )
+            .map(|rgb| 0xFF00_0000 | rgb)
+            .unwrap_or(self.config.active_border);
+            elements.push(MyRenderElement::from(BorderShader::element(
+                renderer,
+                preview_geo,
+                0.85,
+                outline_u32,
+                2.0,
+                border_radius,
+            )));
+            elements.push(MyRenderElement::from(crate::renderer::RoundedBoxShader::element(
+                renderer,
+                preview_geo,
+                fill,
+                border_radius,
+                1.5,
+            )));
+        }
         for (i, window) in ws
             .windows
             .iter()
@@ -1353,10 +2006,8 @@ impl Workspaces {
             .enumerate()
         {
             // Skip server-side border for clients that requested CSD.
-            if let Some(toplevel) = window.toplevel() {
-                if csd_windows.contains(toplevel.wl_surface()) {
-                    continue;
-                }
+            if !self.is_ssd(window) {
+                continue;
             }
             if let Some(mut geo) = space.element_geometry(window) {
                 let thickness_i32 = border_thickness as i32;
@@ -1386,6 +2037,364 @@ impl Workspaces {
 
         elements
     }
+
+    pub fn refresh_geometry_immediate(&mut self, space: &mut Space<Window>) {
+        self.skip_animation_once = true;
+        self.refresh_geometry(space);
+    }
+
+    pub fn is_window_snapped(&self, window: &Window) -> bool {
+        self.workspaces[self.active_workspace]
+            .pre_snap_geometries
+            .iter()
+            .any(|(w, _)| w == window)
+    }
+
+    /// Restore a snapped window's pre-snap floating size when the user begins
+    /// dragging it away from an edge.
+    pub fn restore_pre_snap_on_drag(
+        &mut self,
+        window: &Window,
+        pointer_x: f64,
+        pointer_y: f64,
+        space: &mut Space<Window>,
+    ) -> Option<(i32, i32)> {
+        let is_ssd = self.is_ssd(window);
+        let ws = &mut self.workspaces[self.active_workspace];
+        let pos = ws.pre_snap_geometries.iter().position(|(w, _)| w == window)?;
+        let (_, saved) = ws.pre_snap_geometries.remove(pos);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|s| {
+                s.size = Some((saved.w, saved.h).into());
+            });
+            toplevel.send_configure();
+        }
+        // Keep the restored window inside the usable area (never under the
+        // top bar): origin comes from the bounds, not a hardcoded (0, 0).
+        let (ox, oy, max_x, max_y) = match usable_output_bounds(space, &self.config) {
+            Some(b) => (b.loc.x, b.loc.y, b.loc.x + b.size.w, b.loc.y + b.size.h),
+            None => (0, 0, i32::MAX, i32::MAX),
+        };
+        let tb_offset = if is_ssd { TITLEBAR_HEIGHT } else { 0 };
+        let nx = (pointer_x as i32 - saved.w / 2).clamp(ox, (max_x - saved.w).max(ox));
+        let ny = (pointer_y as i32 - 15).clamp(oy + tb_offset, (max_y - saved.h).max(oy + tb_offset));
+        record_floating_pos(&mut ws.floating_positions, window, (nx, ny));
+        space.map_element(window.clone(), (nx, ny), true);
+        Some((nx, ny))
+    }
+
+    pub fn update_snap_preview(
+        &mut self,
+        window: &Window,
+        ptr_x: f64,
+        ptr_y: f64,
+        space: &Space<Window>,
+    ) -> Option<SnapTarget> {
+        if self.is_window_tiled(window) {
+            self.snap_preview = None;
+            return None;
+        }
+        let bounds = usable_output_bounds(space, &self.config)?;
+        let (cx, cy) = clamp_point_to_bounds(bounds, ptr_x, ptr_y);
+        let zone = snap_zone_for_pointer(bounds, cx, cy);
+        self.snap_preview = zone.map(|z| snap_rect_for_zone(bounds, z, self.config.border_gap));
+        zone
+    }
+
+    pub fn finish_snap_drag(
+        &mut self,
+        window: &Window,
+        ptr_x: f64,
+        ptr_y: f64,
+        space: &mut Space<Window>,
+    ) -> bool {
+        self.snap_preview = None;
+        if self.is_window_tiled(window) {
+            return false;
+        }
+        let Some(bounds) = usable_output_bounds(space, &self.config) else {
+            return false;
+        };
+        let (cx, cy) = clamp_point_to_bounds(bounds, ptr_x, ptr_y);
+        if let Some(zone) = snap_zone_for_pointer(bounds, cx, cy) {
+            self.snap_window(window, zone, space)
+        } else {
+            false
+        }
+    }
+
+    pub fn snap_window(
+        &mut self,
+        window: &Window,
+        zone: SnapTarget,
+        space: &mut Space<Window>,
+    ) -> bool {
+        if self.is_window_tiled(window) {
+            self.toggle_float(self.active_workspace, window, space);
+        }
+        let Some(bounds) = usable_output_bounds(space, &self.config) else {
+            return false;
+        };
+        let target = snap_rect_for_zone(bounds, zone, self.config.border_gap);
+        let is_ssd = self.is_ssd(window);
+        let ws = &mut self.workspaces[self.active_workspace];
+        if !ws.floating_windows.iter().any(|w| w == window) {
+            return false;
+        }
+        if !ws.pre_snap_geometries.iter().any(|(w, _)| w == window) {
+            let loc = space.element_location(window).unwrap_or_default();
+            let sz = window.geometry().size;
+            ws.pre_snap_geometries.push((
+                window.clone(),
+                WindowRect {
+                    x: loc.x,
+                    y: loc.y,
+                    w: sz.w.max(200),
+                    h: sz.h.max(150),
+                },
+            ));
+        }
+
+        let (win_y, win_h) = if is_ssd {
+            (target.y + TITLEBAR_HEIGHT, (target.h - TITLEBAR_HEIGHT).max(100))
+        } else {
+            (target.y, target.h)
+        };
+        let (win_w, win_h) = clamp_size_to_client(window, target.w, win_h);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|s| {
+                s.size = Some((win_w, win_h).into());
+            });
+            toplevel.send_configure();
+        }
+        record_floating_pos(&mut ws.floating_positions, window, (target.x, win_y));
+        space.map_element(window.clone(), (target.x, win_y), true);
+        self.refresh_geometry_immediate(space);
+        true
+    }
+
+    pub fn unsnap_window(&mut self, window: &Window, space: &mut Space<Window>) -> bool {
+        let ws = &mut self.workspaces[self.active_workspace];
+        let Some(pos) = ws.pre_snap_geometries.iter().position(|(w, _)| w == window) else {
+            return false;
+        };
+        let (_, saved) = ws.pre_snap_geometries.remove(pos);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|s| {
+                s.size = Some((saved.w, saved.h).into());
+            });
+            toplevel.send_configure();
+        }
+        record_floating_pos(&mut ws.floating_positions, window, (saved.x, saved.y));
+        space.map_element(window.clone(), (saved.x, saved.y), true);
+        self.refresh_geometry_immediate(space);
+        true
+    }
+
+    /// Adjust the dwindle split ratio(s) corresponding to dragging `edge` of `window`
+    /// toward `pointer_pos` without detaching `window` from the tiling grid.
+    pub fn adjust_tiled_split_for_edge(
+        &mut self,
+        window: &Window,
+        edge: crate::state::ResizeEdge,
+        pointer_x: f64,
+        pointer_y: f64,
+        space: &mut Space<Window>,
+    ) -> bool {
+        let ws_index = self.active_workspace;
+        let (ox, oy, ow, oh) = self.last_layout_bounds;
+        let gap = self.config.border_gap;
+        let half_gap = gap / 2;
+
+        let changed = {
+            let ws = &mut self.workspaces[ws_index];
+            let Some(win_idx) = ws.windows.iter().position(|w| w == window) else {
+                return false;
+            };
+            let count = ws.windows.len();
+            if count <= 1 {
+                return false;
+            }
+            let needed = count.saturating_sub(1);
+            if ws.split_ratios.len() < needed {
+                ws.split_ratios.resize(needed, 0.5);
+            }
+            let (rects, splits) =
+                compute_dwindle_layout_with_splits(ox, oy, ow, oh, gap, count, &ws.split_ratios);
+            let Some(&(wx, wy, ww, wh)) = rects.get(win_idx) else {
+                return false;
+            };
+
+            let check_x = matches!(
+                edge,
+                crate::state::ResizeEdge::Left
+                    | crate::state::ResizeEdge::Right
+                    | crate::state::ResizeEdge::TopLeft
+                    | crate::state::ResizeEdge::BottomLeft
+                    | crate::state::ResizeEdge::TopRight
+                    | crate::state::ResizeEdge::BottomRight
+            );
+            let check_y = matches!(
+                edge,
+                crate::state::ResizeEdge::Top
+                    | crate::state::ResizeEdge::Bottom
+                    | crate::state::ResizeEdge::TopLeft
+                    | crate::state::ResizeEdge::BottomLeft
+                    | crate::state::ResizeEdge::TopRight
+                    | crate::state::ResizeEdge::BottomRight
+            );
+
+            let want_left = matches!(
+                edge,
+                crate::state::ResizeEdge::Left
+                    | crate::state::ResizeEdge::TopLeft
+                    | crate::state::ResizeEdge::BottomLeft
+            );
+            let want_top = matches!(
+                edge,
+                crate::state::ResizeEdge::Top
+                    | crate::state::ResizeEdge::TopLeft
+                    | crate::state::ResizeEdge::TopRight
+            );
+
+            let mut updated = false;
+            if check_x {
+                let target_edge_x = if want_left {
+                    wx - half_gap
+                } else {
+                    wx + ww + half_gap
+                };
+                if let Some(split) = splits.iter().find(|s| {
+                    s.horizontal
+                        && (s.split_pos - target_edge_x).abs() <= 4
+                        && wy >= s.cell_y
+                        && (wy + wh) <= (s.cell_y + s.cell_h + 4)
+                }) {
+                    if split.cell_span > 0 {
+                        let new_ratio =
+                            ((pointer_x - split.cell_origin as f64) / split.cell_span as f64)
+                                as f32;
+                        ws.split_ratios[split.split_index] = new_ratio.clamp(0.15, 0.85);
+                        updated = true;
+                    }
+                }
+            }
+            if check_y {
+                let target_edge_y = if want_top {
+                    wy - half_gap
+                } else {
+                    wy + wh + half_gap
+                };
+                if let Some(split) = splits.iter().find(|s| {
+                    !s.horizontal
+                        && (s.split_pos - target_edge_y).abs() <= 4
+                        && wx >= s.cell_x
+                        && (wx + ww) <= (s.cell_x + s.cell_w + 4)
+                }) {
+                    if split.cell_span > 0 {
+                        let new_ratio =
+                            ((pointer_y - split.cell_origin as f64) / split.cell_span as f64)
+                                as f32;
+                        ws.split_ratios[split.split_index] = new_ratio.clamp(0.15, 0.85);
+                        updated = true;
+                    }
+                }
+            }
+            updated
+        };
+
+        if changed {
+            self.refresh_geometry_immediate(space);
+        }
+        changed
+    }
+
+    /// Keyboard-driven tiled split resize (`step` along `dir`).
+    pub fn resize_active_split(&mut self, dir: crate::input::Direction, space: &mut Space<Window>) {
+        let ws_index = self.active_workspace;
+        let (ox, oy, ow, oh) = self.last_layout_bounds;
+        let gap = self.config.border_gap;
+        let half_gap = gap / 2;
+        const STEP: f32 = 0.05;
+
+        let changed = {
+            let ws = &mut self.workspaces[ws_index];
+            let Some(active_idx) = ws.active_window else {
+                return;
+            };
+            if active_idx >= ws.windows.len() || ws.windows.len() <= 1 {
+                return;
+            }
+            let count = ws.windows.len();
+            let needed = count.saturating_sub(1);
+            if ws.split_ratios.len() < needed {
+                ws.split_ratios.resize(needed, 0.5);
+            }
+            let (rects, splits) =
+                compute_dwindle_layout_with_splits(ox, oy, ow, oh, gap, count, &ws.split_ratios);
+            let Some(&(wx, wy, ww, wh)) = rects.get(active_idx) else {
+                return;
+            };
+
+            let horizontal = matches!(dir, crate::input::Direction::Left | crate::input::Direction::Right);
+            let delta = match dir {
+                crate::input::Direction::Left | crate::input::Direction::Up => -STEP,
+                crate::input::Direction::Right | crate::input::Direction::Down => STEP,
+            };
+
+            // Prefer the split on the right/bottom side of the window, otherwise the left/top side.
+            let near_right_or_bottom = if horizontal { wx + ww + half_gap } else { wy + wh + half_gap };
+            let near_left_or_top = if horizontal { wx - half_gap } else { wy - half_gap };
+
+            let target_split = splits
+                .iter()
+                .find(|s| {
+                    s.horizontal == horizontal
+                        && (s.split_pos - near_right_or_bottom).abs() <= 4
+                        && if horizontal {
+                            wy >= s.cell_y && (wy + wh) <= (s.cell_y + s.cell_h + 4)
+                        } else {
+                            wx >= s.cell_x && (wx + ww) <= (s.cell_x + s.cell_w + 4)
+                        }
+                })
+                .or_else(|| {
+                    splits.iter().find(|s| {
+                        s.horizontal == horizontal
+                            && (s.split_pos - near_left_or_top).abs() <= 4
+                            && if horizontal {
+                                wy >= s.cell_y && (wy + wh) <= (s.cell_y + s.cell_h + 4)
+                            } else {
+                                wx >= s.cell_x && (wx + ww) <= (s.cell_x + s.cell_w + 4)
+                            }
+                    })
+                });
+
+            if let Some(split) = target_split {
+                let idx = split.split_index;
+                ws.split_ratios[idx] = (ws.split_ratios[idx] + delta).clamp(0.15, 0.85);
+                true
+            } else {
+                false
+            }
+        };
+
+        if changed {
+            self.refresh_geometry(space);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DwindleSplit {
+    pub split_index: usize,
+    pub horizontal: bool,
+    pub cell_origin: i32,
+    pub cell_span: i32,
+    pub split_pos: i32,
+    pub cell_x: i32,
+    pub cell_y: i32,
+    pub cell_w: i32,
+    pub cell_h: i32,
 }
 
 pub fn compute_dwindle_layout(
@@ -1396,27 +2405,48 @@ pub fn compute_dwindle_layout(
     gap: i32,
     count: usize,
 ) -> Vec<(i32, i32, i32, i32)> {
+    compute_dwindle_layout_with_splits(output_x, output_y, output_w, output_h, gap, count, &[]).0
+}
+
+pub fn compute_dwindle_layout_with_splits(
+    output_x: i32,
+    output_y: i32,
+    output_w: i32,
+    output_h: i32,
+    gap: i32,
+    count: usize,
+    ratios: &[f32],
+) -> (Vec<(i32, i32, i32, i32)>, Vec<DwindleSplit>) {
     if count == 0 {
-        return vec![];
+        return (vec![], vec![]);
     }
     if count == 1 {
-        return vec![(
-            output_x + gap,
-            output_y + gap,
-            (output_w - 2 * gap).max(100),
-            (output_h - 2 * gap).max(100),
-        )];
+        return (
+            vec![(
+                output_x + gap,
+                output_y + gap,
+                (output_w - 2 * gap).max(100),
+                (output_h - 2 * gap).max(100),
+            )],
+            vec![],
+        );
     }
 
     let mut rects = Vec::with_capacity(count);
+    let mut splits = Vec::with_capacity(count.saturating_sub(1));
     let mut curr_x = output_x;
     let mut curr_y = output_y;
     let mut curr_w = output_w;
     let mut curr_h = output_h;
+    // Track nominal (0.5-split) aspect ratio so resizing a split never flips
+    // downstream split orientations mid-drag.
+    let mut nom_w = output_w;
+    let mut nom_h = output_h;
 
     let half_gap = gap / 2;
 
     for i in 0..count {
+        let ratio = ratios.get(i).copied().unwrap_or(0.5).clamp(0.15, 0.85);
         if i == count - 1 {
             let x = curr_x + if curr_x == output_x { gap } else { half_gap };
             let y = curr_y + if curr_y == output_y { gap } else { half_gap };
@@ -1433,9 +2463,11 @@ pub fn compute_dwindle_layout(
             let w = (curr_w - (x - curr_x) - right_margin).max(100);
             let h = (curr_h - (y - curr_y) - bottom_margin).max(100);
             rects.push((x, y, w, h));
-        } else if curr_w >= curr_h {
+        } else if nom_w >= nom_h {
             // Horizontal split: Left gets window i, Right is remaining subcell
-            let split_w = curr_w / 2;
+            let min_pane = (100 + gap).min(curr_w / 2);
+            let split_w = ((curr_w as f32 * ratio).round() as i32)
+                .clamp(min_pane, (curr_w - min_pane).max(min_pane));
             let x = curr_x + if curr_x == output_x { gap } else { half_gap };
             let y = curr_y + if curr_y == output_y { gap } else { half_gap };
             let bottom_margin = if (curr_y + curr_h) >= (output_y + output_h - 1) {
@@ -1447,11 +2479,26 @@ pub fn compute_dwindle_layout(
             let h = (curr_h - (y - curr_y) - bottom_margin).max(100);
             rects.push((x, y, w, h));
 
+            splits.push(DwindleSplit {
+                split_index: i,
+                horizontal: true,
+                cell_origin: curr_x,
+                cell_span: curr_w,
+                split_pos: curr_x + split_w,
+                cell_x: curr_x,
+                cell_y: curr_y,
+                cell_w: curr_w,
+                cell_h: curr_h,
+            });
+
             curr_x += split_w;
             curr_w -= split_w;
+            nom_w -= nom_w / 2;
         } else {
             // Vertical split: Top gets window i, Bottom is remaining subcell
-            let split_h = curr_h / 2;
+            let min_pane = (100 + gap).min(curr_h / 2);
+            let split_h = ((curr_h as f32 * ratio).round() as i32)
+                .clamp(min_pane, (curr_h - min_pane).max(min_pane));
             let x = curr_x + if curr_x == output_x { gap } else { half_gap };
             let y = curr_y + if curr_y == output_y { gap } else { half_gap };
             let right_margin = if (curr_x + curr_w) >= (output_x + output_w - 1) {
@@ -1463,12 +2510,25 @@ pub fn compute_dwindle_layout(
             let h = (split_h - (y - curr_y) - half_gap).max(100);
             rects.push((x, y, w, h));
 
+            splits.push(DwindleSplit {
+                split_index: i,
+                horizontal: false,
+                cell_origin: curr_y,
+                cell_span: curr_h,
+                split_pos: curr_y + split_h,
+                cell_x: curr_x,
+                cell_y: curr_y,
+                cell_w: curr_w,
+                cell_h: curr_h,
+            });
+
             curr_y += split_h;
             curr_h -= split_h;
+            nom_h -= nom_h / 2;
         }
     }
 
-    rects
+    (rects, splits)
 }
 
 #[cfg(test)]
@@ -1504,5 +2564,87 @@ mod tests {
         // Window 2 is bottom right
         assert_eq!(rects[2].0, 965);
         assert_eq!(rects[2].1, 545);
+    }
+
+    #[test]
+    fn test_floating_windows_do_not_take_tiling_space() {
+        // When there is 1 tiled window and 1 floating window,
+        // tiling layout must compute rects for count = 1 (full workspace),
+        // not count = 2 (half workspace).
+        let tiled_count = 1;
+        let rects = compute_dwindle_layout(0, 0, 1920, 1080, 10, tiled_count);
+        assert_eq!(rects.len(), 1);
+        // The single tiled window takes the full available area
+        assert_eq!(rects[0], (10, 10, 1900, 1060));
+    }
+
+    #[test]
+    fn test_dwindle_custom_split_ratios_and_stability() {
+        // 3 windows on 1920x1080 with custom 30% horizontal split 0 and 70% vertical split 1.
+        // Note nominal 50% right cell is 960x1080 -> split 1 remains vertical even though
+        // actual right cell width (1344) > height (1080).
+        let (rects, splits) =
+            compute_dwindle_layout_with_splits(0, 0, 1920, 1080, 10, 3, &[0.3, 0.7]);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(splits.len(), 2);
+        assert!(splits[0].horizontal);
+        assert!(!splits[1].horizontal);
+
+        // Split 0 at ~0.3 * 1920 = 576
+        assert_eq!(splits[0].split_pos, 576);
+        assert_eq!(rects[0], (10, 10, 561, 1060));
+        // Window 1 (top-right): x = 576 + 5 = 581
+        assert_eq!(rects[1].0, 581);
+        assert_eq!(rects[1].1, 10);
+        // Window 2 (bottom-right): x = 581, y = 756 + 5 = 761
+        assert_eq!(rects[2].0, 581);
+        assert_eq!(rects[2].1, 761);
+    }
+
+    #[test]
+    fn test_snap_zones_and_rects() {
+        let bounds = Rectangle::new((0, 36).into(), (1920, 1004).into());
+        assert_eq!(snap_zone_for_pointer(bounds, 5.0, 500.0), Some(SnapTarget::Left));
+        assert_eq!(snap_zone_for_pointer(bounds, 1915.0, 500.0), Some(SnapTarget::Right));
+        assert_eq!(snap_zone_for_pointer(bounds, 960.0, 40.0), Some(SnapTarget::Maximize));
+        assert_eq!(snap_zone_for_pointer(bounds, 10.0, 40.0), Some(SnapTarget::TopLeft));
+        assert_eq!(snap_zone_for_pointer(bounds, 1910.0, 1035.0), Some(SnapTarget::BottomRight));
+        assert_eq!(snap_zone_for_pointer(bounds, 500.0, 500.0), None);
+
+        let left_rect = snap_rect_for_zone(bounds, SnapTarget::Left, 10);
+        assert_eq!(left_rect.x, 10);
+        assert_eq!(left_rect.y, 46);
+        assert_eq!(left_rect.h, 984);
+
+        let c0 = cascade_floating_location(bounds, (600, 400).into(), 0);
+        let c1 = cascade_floating_location(bounds, (600, 400).into(), 1);
+        assert_ne!(c0, c1);
+    }
+
+    #[test]
+    fn test_clamp_point_and_drag_location() {
+        // Usable area below the 36px top bar; the hover dock reserves
+        // nothing, so tiled windows reach the screen bottom:
+        // y in [36, 1080], x in [0, 1920].
+        let bounds = Rectangle::new((0, 36).into(), (1920, 1044).into());
+        let win: Size<i32, Logical> = (600, 400).into();
+
+        // Pointer over the top bar / bottom edge clamps onto the usable
+        // edge, so edge snapping still triggers from the physical edge.
+        assert_eq!(clamp_point_to_bounds(bounds, 960.0, 10.0), (960.0, 36.0));
+        assert_eq!(clamp_point_to_bounds(bounds, 960.0, 1079.0), (960.0, 1079.0));
+        let (cx, cy) = clamp_point_to_bounds(bounds, 960.0, 0.0);
+        assert_eq!(snap_zone_for_pointer(bounds, cx, cy), Some(SnapTarget::Maximize));
+
+        // SSD window: surface must stay TITLEBAR_HEIGHT below the top edge so
+        // the titlebar (the drag handle) never slides under the bar.
+        assert_eq!(clamp_drag_location(bounds, win, TITLEBAR_HEIGHT, (-50, -100)), (0, 66));
+        // CSD window: surface may touch the usable top edge.
+        assert_eq!(clamp_drag_location(bounds, win, 0, (-50, -100)), (0, 36));
+        // Bottom/right clamp keeps the whole window inside the usable area.
+        assert_eq!(clamp_drag_location(bounds, win, 0, (5000, 5000)), (1320, 680));
+        // Oversize window: pinned at the minimum corner instead of inverting.
+        let big: Size<i32, Logical> = (2000, 1200).into();
+        assert_eq!(clamp_drag_location(bounds, big, TITLEBAR_HEIGHT, (100, 100)), (0, 66));
     }
 }

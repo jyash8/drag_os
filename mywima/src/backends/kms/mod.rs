@@ -23,6 +23,7 @@ use smithay::{
             DrmDevice, DrmDeviceFd, DrmEvent,
         },
         egl::{EGLContext, EGLDisplay},
+        input::KeyState,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             gles::{GlesRenderer, GlesTexture},
@@ -42,7 +43,7 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::Display,
     },
-    utils::{DeviceFd, Logical, Physical, Point, Size, Transform},
+    utils::{DeviceFd, Logical, Physical, Point, Size, Transform, SERIAL_COUNTER},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 
@@ -61,9 +62,9 @@ pub mod render;
 
 pub use input::{detect_resize_edge, cursor_for_edge};
 
-// Direct session (ponytail: libseat always fails on DragOS guest
-// with ENOSYS 38 — seatd socket never binds — so skip it entirely and
-// open devices directly; single concrete type, no branching).
+// Session management: support both LibSeatSession (via seatd, /run/seatd.sock)
+// and DirectSession fallback for standalone / unmanaged execution.
+#[derive(Debug)]
 pub struct DirectSession;
 impl smithay::backend::session::Session for DirectSession {
     type Error = ();
@@ -76,8 +77,88 @@ impl smithay::backend::session::Session for DirectSession {
     fn seat(&self) -> String { "seat0".to_string() }
 }
 
+#[derive(Debug)]
+pub enum KmsSessionError {
+    #[cfg(feature = "backend_session_libseat")]
+    LibSeat(smithay::backend::session::libseat::Error),
+    Direct,
+}
+
+impl smithay::backend::session::AsErrno for KmsSessionError {
+    fn as_errno(&self) -> Option<i32> {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSessionError::LibSeat(e) => e.as_errno(),
+            KmsSessionError::Direct => None,
+        }
+    }
+}
+
+impl std::fmt::Display for KmsSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSessionError::LibSeat(e) => write!(f, "LibSeat error: {:?}", e),
+            KmsSessionError::Direct => write!(f, "DirectSession error"),
+        }
+    }
+}
+
+impl std::error::Error for KmsSessionError {}
+
+#[derive(Debug)]
+pub enum KmsSession {
+    #[cfg(feature = "backend_session_libseat")]
+    LibSeat(smithay::backend::session::libseat::LibSeatSession),
+    Direct(DirectSession),
+}
+
+impl smithay::backend::session::Session for KmsSession {
+    type Error = KmsSessionError;
+
+    fn open(&mut self, path: &std::path::Path, flags: rustix::fs::OFlags) -> Result<std::os::unix::io::OwnedFd, Self::Error> {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSession::LibSeat(s) => s.open(path, flags).map_err(KmsSessionError::LibSeat),
+            KmsSession::Direct(s) => s.open(path, flags).map_err(|_| KmsSessionError::Direct),
+        }
+    }
+
+    fn close(&mut self, fd: std::os::unix::io::OwnedFd) -> Result<(), Self::Error> {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSession::LibSeat(s) => s.close(fd).map_err(KmsSessionError::LibSeat),
+            KmsSession::Direct(s) => s.close(fd).map_err(|_| KmsSessionError::Direct),
+        }
+    }
+
+    fn change_vt(&mut self, vt: i32) -> Result<(), Self::Error> {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSession::LibSeat(s) => s.change_vt(vt).map_err(KmsSessionError::LibSeat),
+            KmsSession::Direct(s) => s.change_vt(vt).map_err(|_| KmsSessionError::Direct),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSession::LibSeat(s) => s.is_active(),
+            KmsSession::Direct(s) => s.is_active(),
+        }
+    }
+
+    fn seat(&self) -> String {
+        match self {
+            #[cfg(feature = "backend_session_libseat")]
+            KmsSession::LibSeat(s) => s.seat(),
+            KmsSession::Direct(s) => s.seat(),
+        }
+    }
+}
+
 pub fn run_kms(
-    mut event_loop: EventLoop<data::Data>,
+    mut event_loop: EventLoop<'static, data::Data>,
     display: Display<state::State>,
     config: Rc<Config>,
     socket_name: OsString,
@@ -117,16 +198,36 @@ pub fn run_kms(
 
     let dh = display.handle();
 
-    // 1. Direct session (ponytail: libseat always fails on DragOS guest
-    // with ENOSYS 38 — seatd socket never binds — so skip it entirely and
-    // open devices directly; single concrete type, no branching).
-    let session = Rc::new(RefCell::new(DirectSession));
+    // 1. Session initialization: try LibSeatSession first (e.g. via /run/seatd.sock),
+    // falling back to DirectSession if seatd is not running or fails.
+    let (session, session_notifier): (Rc<RefCell<KmsSession>>, Option<smithay::backend::session::libseat::LibSeatSessionNotifier>) = {
+        #[cfg(feature = "backend_session_libseat")]
+        {
+            match smithay::backend::session::libseat::LibSeatSession::new() {
+                Ok((libseat_session, notifier)) => {
+                    let seat_name = libseat_session.seat();
+                    println!("KMS Session active (libseat) on seat: {}", seat_name);
+                    (Rc::new(RefCell::new(KmsSession::LibSeat(libseat_session))), Some(notifier))
+                }
+                Err(err) => {
+                    eprintln!("[kms] libseat failed ({:?}), falling back to direct session", err);
+                    let direct = DirectSession;
+                    let seat_name = direct.seat();
+                    println!("KMS Session active (direct, no libseat) on seat: {}", seat_name);
+                    (Rc::new(RefCell::new(KmsSession::Direct(direct))), None)
+                }
+            }
+        }
+        #[cfg(not(feature = "backend_session_libseat"))]
+        {
+            let direct = DirectSession;
+            let seat_name = direct.seat();
+            println!("KMS Session active (direct, no libseat) on seat: {}", seat_name);
+            (Rc::new(RefCell::new(KmsSession::Direct(direct))), None)
+        }
+    };
     let seat_name = session.borrow().seat();
-    println!("KMS Session active (direct, no libseat) on seat: {}", seat_name);
-    // Dummy session event source: never fires, keeps event-loop wiring unchanged.
-    let (session_notifier_tx, session_notifier) =
-        smithay::reexports::calloop::channel::channel::<smithay::backend::session::Event>();
-    let _ = session_notifier_tx;
+    let _ = session_notifier;
 
     // 2. Setup libinput for keyboard/pointer devices
     // ponytail: udev_assign_seat hangs on DragOS, and path_add_device on a
@@ -188,15 +289,22 @@ pub fn run_kms(
     eprintln!("[mywima] input: {} path devices", path_added);
     let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
 
-    // 3. Initialize Udev backend to monitor DRM devices
-    let udev_backend = UdevBackend::new(&seat_name)
-        .map_err(|e| anyhow::anyhow!("Failed to initialize udev backend: {:?}", e))?;
+    // 3. Initialize Udev backend to monitor DRM devices (optional fallback)
+    let udev_backend = UdevBackend::new(&seat_name).ok();
 
     // 4. Find primary GPU
     let primary_gpu_path = primary_gpu(&seat_name)
         .ok()
         .flatten()
         .or_else(|| all_gpus(&seat_name).ok()?.into_iter().next())
+        .or_else(|| {
+            let card0 = std::path::PathBuf::from("/dev/dri/card0");
+            if card0.exists() {
+                Some(card0)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| anyhow::anyhow!("No GPU found for seat {}", seat_name))?;
 
     println!("Using primary GPU: {:?}", primary_gpu_path);
@@ -235,8 +343,10 @@ pub fn run_kms(
     }
 
     // 7. Global state
-    let (state, seat) = state::State::new(&dh, config.clone())?;
+    let (mut state, seat) = state::State::new(&dh, config.clone())?;
+    state.wayland_display = socket_name.to_string_lossy().into_owned();
     let mut data = data::Data { display, state };
+    crate::xwayland::start_xwayland(&event_loop.handle(), &data.display.handle(), &mut data.state);
 
     let gbm_allocator = GbmAllocator::new(
         gbm.clone(),
@@ -414,35 +524,37 @@ pub fn run_kms(
     let libinput_suspended_activate = libinput_suspended.clone();
     let output_manager_session = output_manager.clone();
 
-    handle
-        // ponytail: direct session never pauses (no VT switch events); channel never fires.
-        .insert_source(session_notifier, move |event, _, _| match event {
-            smithay::reexports::calloop::channel::Event::Msg(SessionEvent::PauseSession) => {
-                println!("Session paused (VT switched away).");
-                session_paused_clone.store(true, Ordering::SeqCst);
-                output_manager_session.borrow_mut().pause();
-                libinput_ctx_session.suspend();
-                libinput_suspended_pause.store(true, Ordering::SeqCst);
-            }
-            smithay::reexports::calloop::channel::Event::Msg(SessionEvent::ActivateSession) => {
-                println!("Session activated (VT switched back).");
-                session_paused_clone.store(false, Ordering::SeqCst);
-                if let Err(e) = output_manager_session.borrow_mut().activate(true) {
-                    eprintln!("Failed to activate DRM device: {:?}", e);
+    if let Some(notifier) = session_notifier {
+        handle
+            .insert_source(notifier, move |event, _, _| match event {
+                SessionEvent::PauseSession => {
+                    println!("Session paused (VT switched away).");
+                    session_paused_clone.store(true, Ordering::SeqCst);
+                    output_manager_session.borrow_mut().pause();
+                    libinput_ctx_session.suspend();
+                    libinput_suspended_pause.store(true, Ordering::SeqCst);
                 }
-                if libinput_suspended_activate.swap(false, Ordering::SeqCst) {
-                    if let Err(e) = libinput_ctx_session.resume() {
-                        eprintln!("Failed to resume libinput: {:?}", e);
+                SessionEvent::ActivateSession => {
+                    println!("Session activated (VT switched back).");
+                    session_paused_clone.store(false, Ordering::SeqCst);
+                    if let Err(e) = output_manager_session.borrow_mut().activate(true) {
+                        eprintln!("Failed to activate DRM device: {:?}", e);
+                    }
+                    if libinput_suspended_activate.swap(false, Ordering::SeqCst) {
+                        if let Err(e) = libinput_ctx_session.resume() {
+                            eprintln!("Failed to resume libinput: {:?}", e);
+                        }
                     }
                 }
-            }
-            smithay::reexports::calloop::channel::Event::Closed => {}
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to insert session source: {:?}", e.error))?;
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to insert session source: {:?}", e.error))?;
+    }
 
-    handle
-        .insert_source(udev_backend, |_, _, _| {})
-        .map_err(|e| anyhow::anyhow!("Failed to insert udev source: {:?}", e.error))?;
+    if let Some(udev_src) = udev_backend {
+        handle
+            .insert_source(udev_src, |_, _, _| {})
+            .map_err(|e| anyhow::anyhow!("Failed to insert udev source: {:?}", e.error))?;
+    }
 
     // DRM VBlank & PageFlip completion notifier
     let vblank_crtcs = Rc::new(RefCell::new(Vec::new()));
@@ -459,6 +571,12 @@ pub fn run_kms(
     let is_running = Arc::new(AtomicBool::new(true));
 
     // Center pointer on primary output
+    // Ensure the dynamic linker finds staged system libs (libc, librt, ...) for
+    // any child process: LD_LIBRARY_PATH is inherited by default from
+    // std::process::Command, so set it system-wide for the whole mywima tree.
+    unsafe { std::env::set_var("LD_LIBRARY_PATH", "/lib64:/usr/lib:/lib:/usr/lib64:/usr/lib/firefox"); }
+    println!("[startup-env] LD_LIBRARY_PATH={:?}", std::env::var("LD_LIBRARY_PATH"));
+    println!("[startup-env] PATH={:?}", std::env::var("PATH"));
     let logical_size = primary_output_size;
     data.state.pointer_location = Point::from((
         logical_size.w as f64 / 2.0,
@@ -480,24 +598,69 @@ pub fn run_kms(
                 cmd.arg(arg);
             }
             cmd.env("WAYLAND_DISPLAY", &socket_name);
+            // Propagate the staged library search path so the dynamic linker
+            // (ld-linux) finds libc, librt, libstdc++, etc. without
+            // ld.so.cache. Inherited from draginit's daemon.env by default,
+            // but make it explicit here since mywima build/boot sometimes run
+            // with a restricted PATH.
+            cmd.env("LD_LIBRARY_PATH", "/lib64:/usr/lib:/lib:/usr/lib64:/usr/lib/firefox");
             cmd.env("MOZ_ENABLE_WAYLAND", "1");
             cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
             cmd.env("QT_WAYLAND_SHELL_INTEGRATION", "xdg-shell");
             cmd.env("GDK_BACKEND", "wayland,x11");
-            cmd.env("WAYLAND_DEBUG", "1");
-            cmd.env("MOZ_LOG", "timestamp,nsBrowserApp:5,nsXPCOM:5,Wayland:5,WaylandWidget:5");
             cmd.env(
                 "XDG_RUNTIME_DIR",
                 std::env::var("XDG_RUNTIME_DIR")
                     .unwrap_or_else(|_| "/run/user/1000".into()),
             );
 
-            // Let Firefox inherit stdout/stderr so its diagnostic output
-            // (GTK warnings, Wayland protocol messages, D-Bus errors, etc.)
-            // reaches the serial console for debugging.
+            // Autostart children are piped back through the compositor's own
+            // stdout. A child's inherited stdout is a TtyDevice (VT cell buffer
+            // only) and never reaches COM1, so without this its diagnostics —
+            // WAYLAND_DEBUG, MOZ_LOG, loader errors — are invisible in the
+            // serial log. See AGENTS.md §0a.
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+
             println!("Autostarting: {}", expanded_cmd);
             match cmd.spawn() {
-                Ok(child) => println!("Autostarted {} pid {}", expanded_cmd, child.id()),
+                Ok(mut child) => {
+                    let pid = child.id();
+                    println!("Autostarted {} pid {}", expanded_cmd, pid);
+                    for (stream, name) in [
+                        (
+                            child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                            "out",
+                        ),
+                        (
+                            child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                            "err",
+                        ),
+                    ] {
+                        if let Some(stream) = stream {
+                            let label = format!("{}[{}]", expanded_cmd, name);
+                            std::thread::spawn(move || {
+                                use std::io::BufRead;
+                                let reader = std::io::BufReader::new(stream);
+                                for line in reader.split(b'\n') {
+                                    match line {
+                                        Ok(bytes) => println!(
+                                            "[{}] {}",
+                                            label,
+                                            String::from_utf8_lossy(&bytes)
+                                        ),
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let label = expanded_cmd.clone();
+                    std::thread::spawn(move || match child.wait() {
+                        Ok(status) => println!("[autostart] {} exited: {:?}", label, status),
+                        Err(err) => println!("[autostart] {} wait failed: {}", label, err),
+                    });
+                }
                 Err(err) => eprintln!("Failed to autostart '{}': {}", expanded_cmd, err),
             }
         }
@@ -590,6 +753,18 @@ pub fn run_kms(
     let mut render_state = render::RenderState::new(data.state.pointer_location);
 
     eprintln!("[kms-loop] entering main loop");
+    // Typematic key repeat. Wayland clients do not repeat on their own: the
+    // compositor owns repeat. The libinput callback records the held forwarded
+    // key; this loop fires the repeats so nothing runs in the input path.
+    let key_repeat_delay = Duration::from_millis(data.state.config.keyboard.repeat_delay_ms);
+    let key_repeat_interval = Duration::from_millis(data.state.config.keyboard.repeat_rate_ms);
+    // Input-priority (Linux-style): if rendering takes longer than this, drain
+    // pending libinput events immediately instead of waiting for the next
+    // dispatch timeout. Keeps input responsive during heavy GL scenes.
+    const INPUT_PRIORITY_THRESHOLD: Duration = Duration::from_millis(8);
+    let mut repeat_key = input::REPEAT_NONE;
+    let mut repeat_due = std::time::Instant::now();
+    let uptime_origin = std::time::Instant::now();
     while is_running.load(Ordering::SeqCst) {
         let loop_timeout = if !session_paused.load(Ordering::SeqCst) {
             Duration::from_millis(16)
@@ -597,6 +772,7 @@ pub fn run_kms(
             Duration::from_millis(50)
         };
         let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let t0 = std::time::Instant::now();
             match event_loop.dispatch(Some(loop_timeout), &mut data) {
                 Ok(()) => {}
                 Err(e) => {
@@ -604,8 +780,33 @@ pub fn run_kms(
                     return Err(());
                 }
             }
-            let _ = data.display.dispatch_clients(&mut data.state);
-            let _ = data.display.flush_clients();
+            let dt = t0.elapsed();
+            if dt.as_millis() > 50 {
+                eprintln!("[kms] event_loop.dispatch took {}ms", dt.as_millis());
+            }
+            let t1 = std::time::Instant::now();
+            match data.display.dispatch_clients(&mut data.state) {
+                Ok(n) => {
+                    static LAST_DISPATCH_SEC: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let prev = LAST_DISPATCH_SEC.swap(now_sec, std::sync::atomic::Ordering::Relaxed);
+                    if n > 0 || prev != now_sec {
+                        eprintln!("[kms] dispatch_clients: {n} requests dispatched (took {}ms)", t1.elapsed().as_millis());
+                    }
+                }
+                Err(e) => eprintln!("[kms] dispatch_clients error: {:?} (took {}ms)", e, t1.elapsed().as_millis()),
+            }
+            let dt2 = t1.elapsed();
+            if dt2.as_millis() > 50 {
+                eprintln!("[kms] dispatch_clients took {}ms", dt2.as_millis());
+            }
+            if let Err(e) = data.display.flush_clients() {
+                eprintln!("[kms] flush_clients error: {:?}", e);
+            }
             Ok(())
         }));
         match dispatch_result {
@@ -627,6 +828,39 @@ pub fn run_kms(
             }
         }
 
+        // Synthesize repeats for a held, forwarded key. Suppressed while the
+        // session is paused (VT switch) so a key held across a switch cannot
+        // keep repeating into another VT.
+        if !session_paused.load(Ordering::SeqCst) {
+            let held = input::REPEAT_HELD_KEY.load(Ordering::SeqCst);
+            let now = std::time::Instant::now();
+            if held == input::REPEAT_NONE {
+                repeat_key = input::REPEAT_NONE;
+            } else if held != repeat_key {
+                repeat_key = held;
+                repeat_due = now + key_repeat_delay;
+            } else if now >= repeat_due {
+                if let Some(keyboard) = data.state.seat.get_keyboard() {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let time_ms = uptime_origin.elapsed().as_millis() as u32;
+                    keyboard.input_forward(
+                        &mut data.state,
+                        smithay::input::keyboard::Keycode::new(held),
+                        KeyState::Pressed,
+                        serial,
+                        time_ms,
+                        false,
+                    );
+                }
+                repeat_due = now + key_repeat_interval;
+            }
+        } else {
+            // Release events are lost while libinput is suspended, so forget the
+            // held key rather than repeat it forever on resume.
+            input::REPEAT_HELD_KEY.store(input::REPEAT_NONE, Ordering::SeqCst);
+            repeat_key = input::REPEAT_NONE;
+        }
+
         // 2. Mark completed frames from VBlank notifications
         let mut completed_crtcs = vblank_crtcs.borrow_mut();
         let had_vblank = !completed_crtcs.is_empty();
@@ -642,11 +876,14 @@ pub fn run_kms(
         // 3. Deliver frame callbacks on vblank completion
         if had_vblank {
             data.state.send_frames(start_time.elapsed().as_millis() as u32);
-            let _ = data.display.flush_clients();
+            if let Err(e) = data.display.flush_clients() {
+                eprintln!("[kms] flush_clients(vblank) error: {:?}", e);
+            }
         }
 
         // 4. Render frame if session is active
         if !session_paused.load(Ordering::SeqCst) {
+            let render_t0 = std::time::Instant::now();
             render_state.render_frame(
                 &mut data,
                 &mut drm_outputs,
@@ -661,6 +898,26 @@ pub fn run_kms(
                 &last_input_ms,
                 &total_input_seen,
             );
+            let render_dt = render_t0.elapsed();
+            // Linux-style input priority: after a heavy render, immediately
+            // drain any libinput events that arrived during render instead of
+            // waiting for the next blocking dispatch timeout. A zero-timeout
+            // poll is cheap when nothing arrived and bounds input latency to
+            // one render cycle.
+            if render_dt > INPUT_PRIORITY_THRESHOLD {
+                let drain_t0 = std::time::Instant::now();
+                if let Err(e) = event_loop.dispatch(Some(Duration::ZERO), &mut data) {
+                    eprintln!("[kms] input-priority drain error: {:?}", e);
+                }
+                let drain_dt = drain_t0.elapsed();
+                if drain_dt.as_millis() > 0 {
+                    eprintln!(
+                        "[kms] input-priority drain after {}ms render took {}ms",
+                        render_dt.as_millis(),
+                        drain_dt.as_millis()
+                    );
+                }
+            }
         } else {
             std::thread::sleep(Duration::from_millis(50));
         }

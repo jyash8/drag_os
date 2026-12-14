@@ -1,7 +1,12 @@
 /target
-# Built binaries (also copied to the repo root during local experiments)
-/mywima
+
+# Stray built binaries / backup copies at the repo root
+# (crates themselves live in mywima/, mywima-ctl/, foot/ and build into /target)
 /mywima_orig
-/foot
-# Scratch
+/*.bak
+/*.old
 /debug_check.rs
+
+# Scratch work and captured screenshots
+/scratch/
+/screenshots/

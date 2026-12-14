@@ -2,10 +2,13 @@ use std::env::var;
 use std::fs::File;
 use std::ops::Bound;
 use std::time::Duration;
-use std::{collections::BTreeMap, io::Read};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Read,
+};
 
 use smithay::backend::renderer::element::AsRenderElements;
-use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
@@ -23,9 +26,163 @@ use smithay::{
 };
 use xcursor::{CursorTheme, parser::parse_xcursor};
 
-pub struct PointerElement<T: Texture> {
-    default: BTreeMap<u64, (TextureBuffer<T>, Point<i32, Physical>)>,
+/// The animated images for one named cursor. An xcursor file may contain an
+/// animation (for example a spinner), so images are keyed by their cumulative
+/// delay in milliseconds.
+struct CursorFrames<T: Texture> {
+    frames: BTreeMap<u64, (TextureBuffer<T>, Point<i32, Physical>)>,
     total_delay: u64,
+}
+
+impl<T: Texture> CursorFrames<T> {
+    fn image_at(&self, now_ms: u64) -> Option<&(TextureBuffer<T>, Point<i32, Physical>)> {
+        // `total_delay == 0` for a static cursor; the `max(1)` avoids a
+        // division by zero and still selects the first (delay 0) image.
+        let delay = now_ms % self.total_delay.max(1);
+        self.frames
+            .range((Bound::Included(delay), Bound::Unbounded))
+            .next()
+            .map(|(_, v)| v)
+            .or_else(|| self.frames.iter().next().map(|(_, v)| v))
+    }
+}
+
+/// Every named cursor the compositor can be asked to draw. Loaded eagerly at
+/// startup: the list is small and fixed, and eager loading keeps
+/// `render_elements(&self)` free of interior mutability.
+const NAMED_CURSORS: &[CursorIcon] = &[
+    CursorIcon::Default,
+    CursorIcon::ContextMenu,
+    CursorIcon::Help,
+    CursorIcon::Pointer,
+    CursorIcon::Progress,
+    CursorIcon::Wait,
+    CursorIcon::Cell,
+    CursorIcon::Crosshair,
+    CursorIcon::Text,
+    CursorIcon::VerticalText,
+    CursorIcon::Alias,
+    CursorIcon::Copy,
+    CursorIcon::Move,
+    CursorIcon::NoDrop,
+    CursorIcon::NotAllowed,
+    CursorIcon::Grab,
+    CursorIcon::Grabbing,
+    CursorIcon::EResize,
+    CursorIcon::NResize,
+    CursorIcon::NeResize,
+    CursorIcon::NwResize,
+    CursorIcon::SResize,
+    CursorIcon::SeResize,
+    CursorIcon::SwResize,
+    CursorIcon::WResize,
+    CursorIcon::EwResize,
+    CursorIcon::NsResize,
+    CursorIcon::NeswResize,
+    CursorIcon::NwseResize,
+    CursorIcon::ColResize,
+    CursorIcon::RowResize,
+    CursorIcon::AllScroll,
+    CursorIcon::ZoomIn,
+    CursorIcon::ZoomOut,
+    CursorIcon::DndAsk,
+    CursorIcon::AllResize,
+];
+
+/// Legacy X11 names for themes that predate the W3C cursor-name spec (or that
+/// ship both). Tried in order after `CursorIcon::name()`.
+fn legacy_cursor_names(icon: CursorIcon) -> &'static [&'static str] {
+    match icon {
+        CursorIcon::Default => &["left_ptr"],
+        CursorIcon::Pointer => &["hand2", "hand1"],
+        CursorIcon::Text => &["xterm"],
+        CursorIcon::Grab => &["hand1", "openhand"],
+        CursorIcon::Grabbing => &["hand1", "closedhand"],
+        CursorIcon::Move => &["fleur"],
+        CursorIcon::Help => &["question_arrow"],
+        CursorIcon::Crosshair => &["cross"],
+        CursorIcon::Wait => &["watch"],
+        CursorIcon::EResize => &["right_side"],
+        CursorIcon::WResize => &["left_side"],
+        CursorIcon::NResize => &["top_side"],
+        CursorIcon::SResize => &["bottom_side"],
+        CursorIcon::NeResize => &["top_right_corner"],
+        CursorIcon::NwResize => &["top_left_corner"],
+        CursorIcon::SeResize => &["bottom_right_corner"],
+        CursorIcon::SwResize => &["bottom_left_corner"],
+        _ => &[],
+    }
+}
+
+/// Load one named cursor (trying `names` in order) into GPU textures. Returns
+/// `None` if the theme has no usable image under any of the names.
+fn load_cursor_frames<R, T>(
+    renderer: &mut R,
+    theme: &CursorTheme,
+    size: i32,
+    names: &[&str],
+) -> Option<CursorFrames<T>>
+where
+    R: Renderer<TextureId = T> + ImportMem,
+    T: Texture,
+{
+    for name in names {
+        let Some(path) = theme.load_icon(name) else {
+            continue;
+        };
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        let mut data = Vec::new();
+        if file.read_to_end(&mut data).is_err() {
+            continue;
+        }
+        let Some(images) = parse_xcursor(&data) else {
+            continue;
+        };
+        // Prefer images at the requested size; fall back to whatever the
+        // theme ships so the cursor is at least visible.
+        let mut selected: Vec<_> = images
+            .iter()
+            .filter(|i| i.width == size as u32 && i.height == size as u32)
+            .collect();
+        if selected.is_empty() {
+            selected = images.iter().collect();
+        }
+        let mut frames = BTreeMap::new();
+        let mut total_delay = 0u64;
+        for image in selected {
+            total_delay += image.delay as u64;
+            let hotspot = Point::<i32, Physical>::from((image.xhot as i32, image.yhot as i32));
+            let texture = match renderer.import_memory(
+                image.pixels_rgba.as_slice(),
+                Fourcc::Abgr8888,
+                (image.width as i32, image.height as i32).into(),
+                false,
+            ) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let texture_buffer =
+                TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+            frames.insert(total_delay, (texture_buffer, hotspot));
+        }
+        if frames.is_empty() {
+            continue;
+        }
+        return Some(CursorFrames {
+            frames,
+            total_delay,
+        });
+    }
+    None
+}
+
+pub struct PointerElement<T: Texture> {
+    /// Named cursors loaded from the active xcursor theme, keyed by icon.
+    icons: HashMap<CursorIcon, CursorFrames<T>>,
+    /// Used when the requested icon is missing from the theme.
+    fallback: CursorFrames<T>,
     current_delay: u64,
     status: CursorImageStatus,
 }
@@ -36,7 +193,7 @@ impl<T: Texture> PointerElement<T> {
         R: Renderer<TextureId = T> + ImportMem,
     {
         // Get the xcursor theme. For example there might be a light and dark theme of cursors.
-        let theme = var("XCURSOR_THEME").ok().unwrap_or("default".into());
+        let theme = var("XCURSOR_THEME").unwrap_or_else(|_| "default".into());
 
         // Get the xcursor size. The options are 24, 32, 48, 64, with the default normally being
         // 24px.
@@ -45,67 +202,42 @@ impl<T: Texture> PointerElement<T> {
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(24);
 
-        // Load the theme and get the default cursor of that theme.
         let cursor_theme = CursorTheme::load(&theme);
-        let cursor_path = cursor_theme.load_icon("left_ptr").unwrap();
 
-        // Open the xcursor file and read the data.
-        let mut cursor_file = File::open(&cursor_path).unwrap();
-        let mut cursor_data = vec![];
-        cursor_file.read_to_end(&mut cursor_data).unwrap();
+        // The default arrow is mandatory; without it there is no sane fallback
+        // and every named cursor would be invisible.
+        let fallback =
+            load_cursor_frames::<R, T>(renderer, &cursor_theme, size, &["default", "left_ptr"])
+                .expect("xcursor theme has no usable default cursor");
 
-        // Parse the data into xcursor::parser::Image structs.
-        let cursor_images = parse_xcursor(&cursor_data)
-            .unwrap()
-            .into_iter()
-            .filter(move |image| image.width == size as u32 && image.height == size as u32);
-
-        // xcursor can contain an animation of a cursor (for example a cursor with a spinner).
-        // Each image can contain a delay, the time period until showing the next image of the
-        // cursor animation, the total delay from the start is used as the key.
-        let mut default = BTreeMap::new();
-
-        // Loop through the xcursor images and insert it into the BTreeMap.
-        let mut total_delay = 0;
-        for image in cursor_images {
-            // u64 should be plenty of room to store the delay.
-            total_delay += image.delay as u64;
-
-            let hotspot = Point::<i32, Physical>::from((image.xhot as i32, image.yhot as i32));
-
-            // Generates and binds textures in OpenGL since it is using GLES2.
-            let texture = renderer
-                .import_memory(
-                    image.pixels_rgba.as_slice(),
-                    Fourcc::Abgr8888,
-                    (size, size).into(),
-                    false,
-                )
-                .unwrap();
-
-            // A buffer that represents the texture and can be turned into a TextureRenderElement
-            // which provides damage tracking. It can then be rendered as an element and stacked
-            // on the output.
-            let texture_buffer =
-                TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
-
-            default.insert(total_delay, (texture_buffer, hotspot));
+        // Load every named cursor the compositor can request, so a client's
+        // `set_cursor(text/pointer/...)` is honoured rather than collapsing to
+        // the default arrow.
+        let mut icons = HashMap::new();
+        for &icon in NAMED_CURSORS {
+            let legacy = legacy_cursor_names(icon);
+            let mut names: Vec<&str> = Vec::with_capacity(1 + legacy.len());
+            names.push(icon.name());
+            names.extend_from_slice(legacy);
+            if let Some(frames) = load_cursor_frames::<R, T>(renderer, &cursor_theme, size, &names)
+            {
+                icons.insert(icon, frames);
+            }
         }
 
         Self {
-            default,
-            total_delay,
+            icons,
+            fallback,
             current_delay: 0,
             status: CursorImageStatus::Named(CursorIcon::Default),
         }
     }
 
     pub fn set_current_delay(&mut self, clock: &Clock<Monotonic>) {
-        // Updates the current delay, meaning the current position in the xcursor animation. For
-        // example if the current delay is 30ms, then the cursor image that has 30ms worth of
-        // animation delay before it should be shown.
-        let current_duration = Duration::from(clock.now());
-        self.current_delay = self.total_delay % current_duration.as_millis() as u64;
+        // The position in the cursor animation is derived from the clock in
+        // `image_at`, so animated cursors (spinners) stay in sync while static
+        // ones always select their first image.
+        self.current_delay = Duration::from(clock.now()).as_millis() as u64;
     }
 
     pub fn set_status(&mut self, status: CursorImageStatus) {
@@ -142,12 +274,9 @@ where
     {
         match &self.status {
             CursorImageStatus::Hidden => vec![],
-            CursorImageStatus::Named(_) => {
-                if let Some((_, (texture, hotspot))) = self
-                    .default
-                    .range((Bound::Included(self.current_delay), Bound::Unbounded))
-                    .next()
-                {
+            CursorImageStatus::Named(icon) => {
+                let frames = self.icons.get(icon).unwrap_or(&self.fallback);
+                if let Some((texture, hotspot)) = frames.image_at(self.current_delay) {
                     let render_loc = (location - *hotspot).to_f64();
                     let element =
                         PointerRenderElement::<R>::from(TextureRenderElement::from_texture_buffer(
@@ -365,103 +494,6 @@ pub fn create_wallpaper_element<T: Texture + Clone + 'static>(
     )
 }
 
-pub fn create_statusbar_element(
-    _renderer: &GlesRenderer,
-    output_size: Size<i32, Logical>,
-) -> SolidColorRenderElement {
-    let width = output_size.w;
-    let height = 30;
-    let y = output_size.h - height;
-    // ponytail: solid fill via the stock solid-color element, not the custom
-    // BorderShader program — truly opaque as intended (the shader's
-    // thickness hack lands near 50% alpha) and one less moving part.
-    let buf = SolidColorBuffer::new(
-        (width, height),
-        Color32F::new(30.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0),
-    );
-    SolidColorRenderElement::from_buffer(
-        &buf,
-        (0, y),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )
-}
-
-pub fn create_terminal_button_elements(
-    _renderer: &GlesRenderer,
-    output_size: Size<i32, Logical>,
-) -> Vec<MyRenderElement> {
-    let height = 30;
-    let y = output_size.h - height;
-    let bx = 10;
-    let by = y + 5;
-    let bw = 90;
-    let bh = 20;
-    let mut elems: Vec<MyRenderElement> = Vec::new();
-
-    // Button background
-    let bg_buf = SolidColorBuffer::new(
-        Size::from((bw, bh)),
-        Color32F::new(69.0 / 255.0, 71.0 / 255.0, 90.0 / 255.0, 1.0),
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &bg_buf,
-        (bx, by),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
-
-    // Terminal window body
-    let bw2 = 12i32;
-    let bh2 = 12i32;
-    let ix = bx + (bw - bw2) / 2;
-    let iy = by + (bh - bh2) / 2;
-    let body_buf = SolidColorBuffer::new(
-        Size::from((bw2, bh2)),
-        Color32F::new(30.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0, 1.0),
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &body_buf,
-        (ix, iy),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
-
-    // Screen content
-    let sw = 10i32;
-    let sh = 10i32;
-    let screen_buf = SolidColorBuffer::new(
-        Size::from((sw, sh)),
-        Color32F::new(205.0 / 255.0, 214.0 / 255.0, 244.0 / 255.0, 1.0),
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &screen_buf,
-        (ix + 1, iy + 1),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
-
-    // Prompt / cursor line
-    let pw = 5i32;
-    let ph = 1i32;
-    let prompt_buf = SolidColorBuffer::new(
-        Size::from((pw, ph)),
-        Color32F::new(205.0 / 255.0, 214.0 / 255.0, 244.0 / 255.0, 1.0),
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &prompt_buf,
-        (ix + 4, iy + bh2 - 1),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
-
-    elems
-}
 
 // Atlas for rendering simple text (time and labels)
 const FONT_ATLAS: &[u8] = include_bytes!("assets/termfont.bin");
@@ -481,7 +513,10 @@ impl FontAtlas {
     }
 
     fn glyph(&self, ch: u8) -> &[u8] {
-        let idx = (ch as usize).saturating_sub(self.lo as usize);
+        if (ch as usize) < (self.lo as usize) {
+            return &[];
+        }
+        let idx = (ch as usize) - (self.lo as usize);
         let stride = 4 + self.cell_w * self.cell_h;
         let o = self.off + idx * stride;
         if o + 4 + self.cell_w * self.cell_h <= FONT_ATLAS.len() {
@@ -501,6 +536,7 @@ impl FontAtlas {
 /// The GPU texture itself must NOT be cached: the renderer owns it and may
 /// evict it, which leaves the cached handle pointing at freed memory and
 /// crashes the compositor the next time it is used.
+#[derive(Clone)]
 pub struct RasterText {
     pub text: String,
     pub pixels: Vec<u8>,
@@ -517,12 +553,16 @@ impl RasterText {
         // outside the font (glyph returns empty) is rendered as a space, so the
         // width always matches the number of glyphs we know how to draw.
         let chars: Vec<char> = text.chars().collect();
-        let width = (chars.len() * atlas.cell_w) as i32;
+        let unaligned_width = (chars.len() * atlas.cell_w) as i32;
         let height = atlas.cell_h as i32;
 
-        if width == 0 || height == 0 {
+        if unaligned_width == 0 || height == 0 {
             return None;
         }
+
+        // Align width to a multiple of 16 pixels (16 * 4 bytes = 64 bytes stride)
+        // to prevent VirGL/GLES pitch-alignment texture shearing.
+        let width = (unaligned_width + 15) & !15;
 
         let mut pixels = vec![0u8; (width * height * 4) as usize];
 
@@ -537,9 +577,33 @@ impl RasterText {
             }
         }
 
+        let map_char = |c: char| -> u8 {
+            match c {
+                c if (c as u32) >= 32 && (c as u32) <= 126 => c as u8,
+                '─' | '━' => b'-',
+                '│' | '┃' => b'|',
+                '┌' | '┏' | '╔' | '╭' => b'+',
+                '┐' | '┓' | '╗' | '╮' => b'+',
+                '└' | '┗' | '╚' | '╰' => b'+',
+                '┘' | '┛' | '╝' | '╯' => b'+',
+                '├' | '┣' | '╠' => b'+',
+                '┤' | '┫' | '╣' => b'+',
+                '┬' | '┳' | '╦' => b'+',
+                '┴' | '┻' | '╩' => b'+',
+                '┼' | '╋' | '╬' => b'+',
+                '•' | '·' => b'*',
+                '…' => b'.',
+                '“' | '”' => b'"',
+                '‘' | '’' => b'\'',
+                '→' | '►' => b'>',
+                '←' | '◄' => b'<',
+                _ => b' ',
+            }
+        };
+
         // Render characters
         for (i, &ch) in chars.iter().enumerate() {
-            let glyph = atlas.glyph(ch as u8);
+            let glyph = atlas.glyph(map_char(ch));
             if glyph.len() != atlas.cell_w * atlas.cell_h {
                 continue;
             }
@@ -612,147 +676,83 @@ where
     Some((buffer, raster.size))
 }
 
-pub fn create_clock_element<R>(
-    renderer: &mut R,
-    output_size: Size<i32, Logical>,
-    time_str: &str,
-) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
-where
-    R: Renderer + ImportMem,
-    <R as RendererSuper>::TextureId: Clone,
-{
-    let (buffer, size) = render_text_to_texture(
-        renderer,
-        time_str,
-        (205, 214, 244), // Catppuccin text color
-        (30, 30, 46, 0),  // Transparent background
-    )?;
 
-    let x = (output_size.w - size.w - 15).clamp(0, output_size.w);
-    let y = (output_size.h - 30 + (30 - size.h) / 2).clamp(0, output_size.h);
-
-    Some(TextureRenderElement::from_texture_buffer(
-        (x as f64, y as f64),
-        &buffer,
-        None,
-        None,
-        Some(size),
-        Kind::Unspecified,
-    ))
-}
-
-/// The rasterised clock text.
+/// The cached window title text raster.
 ///
-/// The clock only changes once a second, so the rasterisation is cached and
-/// only the upload is repeated. The GPU texture is *not* cached: the
-/// renderer owns it and may evict it, which would leave a dangling handle.
-pub struct ClockText {
-    pub time: String,
-    pub raster: Option<RasterText>,
-}
-
-impl ClockText {
-    pub fn build(time: &str, cached: Option<&ClockText>) -> ClockText {
-        if let Some(c) = cached {
-            if c.time == time {
-                return ClockText {
-                    time: c.time.clone(),
-                    raster: c.raster.as_ref().map(|r| RasterText {
-                        text: r.text.clone(),
-                        pixels: r.pixels.clone(),
-                        size: r.size,
-                    }),
-                };
-            }
-        }
-        ClockText {
-            time: time.to_string(),
-            raster: RasterText::rasterize(time, (205, 214, 244), (30, 30, 46, 0)),
-        }
-    }
-}
-
-pub fn create_clock_element_from_text<R>(
-    renderer: &mut R,
-    text: &ClockText,
-    output_size: Size<i32, Logical>,
-) -> Option<TextureRenderElement<<R as RendererSuper>::TextureId>>
-where
-    R: Renderer + ImportMem,
-    <R as RendererSuper>::TextureId: Clone,
-{
-    let raster = text.raster.as_ref()?;
-    let buffer = raster.upload(renderer)?;
-    let size = raster.size;
-    let x = (output_size.w - size.w - 15).clamp(0, output_size.w);
-    let y = (output_size.h - 30 + (30 - size.h) / 2).clamp(0, output_size.h);
-    Some(TextureRenderElement::from_texture_buffer(
-        (x as f64, y as f64),
-        &buffer,
-        None,
-        None,
-        Some(size),
-        Kind::Unspecified,
-    ))
-}
-
-/// The rasterised text of a window title bar.
-///
-/// Rasterising text is expensive -- a font lookup and a blend per pixel --
-/// and the title of a window hardly ever changes, so the *rasterisation* is
-/// cached and only the (cheap) upload to the GPU is repeated for every
-/// frame. The compositor draws a title bar for every window on every frame,
-/// so re-rasterising the title and the close-button glyph each time was one
-/// of the biggest per-frame costs.
+/// The window title is re-rasterized only when the title string changes.
+/// Glyphs are uploaded to the GPU fresh per frame to prevent virgl texture desync.
 pub struct TitleText {
     pub title: String,
     pub title_raster: Option<RasterText>,
-    pub close_raster: Option<RasterText>,
+}
+
+impl Default for TitleText {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TitleText {
-    /// Rasterise the title and the close-button glyph. `cached` is reused
-    /// when it already holds the same title.
-    pub fn build(title: &str, cached: Option<&TitleText>) -> TitleText {
+    pub fn new() -> Self {
+        Self {
+            title: String::new(),
+            title_raster: None,
+        }
+    }
+
+    pub fn build(_renderer: &mut GlesRenderer, title: &str, cached: Option<&TitleText>) -> TitleText {
         if let Some(c) = cached {
             if c.title == title {
                 return TitleText {
                     title: c.title.clone(),
-                    title_raster: c.title_raster.as_ref().map(clone_raster),
-                    close_raster: c.close_raster.as_ref().map(clone_raster),
+                    title_raster: c.title_raster.clone(),
                 };
             }
         }
-        // Sanitise the title to a subset the bitmap font actually
-        // contains: a glyph whose byte index falls outside the font returns an
-        // empty slice, which the raster skipped, leaving a blank gap but
-        // more importantly mis-aligning the whole RasterText bounding box with
-        // the visible glyphs. Replace anything non-ASCII with a space (so the
-        // width we compute always matches the cells we draw) rather than
-        // dropping it mid-string.
         let safe_title: String = title.chars().map(|c| {
             if c.is_ascii_graphic() || c == ' ' { c } else { ' ' }
         }).collect();
         let title_raster = if safe_title.is_empty() {
             None
         } else {
-            RasterText::rasterize(&safe_title, (205, 214, 244), (0, 0, 0, 0))
+            RasterText::rasterize(&safe_title, (224, 224, 224), (0, 0, 0, 0))
         };
-        let close_raster = RasterText::rasterize("X", (255, 255, 255), (0, 0, 0, 0));
         TitleText {
             title: title.to_string(),
             title_raster,
-            close_raster,
         }
     }
 }
 
-fn clone_raster(r: &RasterText) -> RasterText {
-    RasterText {
-        text: r.text.clone(),
-        pixels: r.pixels.clone(),
-        size: r.size,
-    }
+/// Render a themed icon centered at `(center_x, center_y)` as a render element.
+///
+/// The PNG is decoded and cached once (see `crate::icons`); only the GPU
+/// upload happens per frame. Falls back to `None` (caller decides) when the
+/// icon is missing or unloadable.
+pub fn create_icon_element(
+    renderer: &mut GlesRenderer,
+    name: &str,
+    size: u32,
+    center_x: i32,
+    center_y: i32,
+) -> Option<MyRenderElement> {
+    let icon = crate::icons::get_icon(name, size)?;
+    let w = icon.width as i32;
+    let h = icon.height as i32;
+    let texture = renderer
+        .import_memory(icon.rgba.as_slice(), Fourcc::Abgr8888, (w, h).into(), false)
+        .ok()?;
+    let buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+    let x = center_x - w / 2;
+    let y = center_y - h / 2;
+    Some(MyRenderElement::from(TextureRenderElement::from_texture_buffer(
+        (x as f64, y as f64),
+        &buf,
+        None,
+        None,
+        Some(Size::from((w, h))),
+        Kind::Unspecified,
+    )))
 }
 
 pub fn create_titlebar_elements(
@@ -761,76 +761,80 @@ pub fn create_titlebar_elements(
     y: i32,
     w: i32,
     text: &TitleText,
+    config: &crate::config::Config,
 ) -> Vec<MyRenderElement> {
     let h = 30;
     let mut elems: Vec<MyRenderElement> = Vec::new();
 
-    let btn_w = 30;
-    let btn_x = x + w - btn_w;
+    let btn_w = 26;
+    let btn_size = 20;
+    let btn_pad_y = (h - btn_size) / 2;
+    let close_x = x + w - btn_w;
+    let max_x = close_x - btn_w;
+    let min_x = max_x - btn_w;
 
     // 1. Front-most text/glyphs (smithay is front-to-back):
     // Window title text (left side, with padding)
     if let Some(raster) = text.title_raster.as_ref() {
         if let Some(buf) = raster.upload(renderer) {
-            let tex_size = raster.size;
-            let tx = x + 10;
-            let ty = y + (h - tex_size.h) / 2;
+            let size = raster.size;
+            let tx = x + 12;
+            let ty = y + (h - size.h) / 2;
             elems.push(MyRenderElement::from(
                 TextureRenderElement::from_texture_buffer(
                     (tx as f64, ty as f64),
                     &buf,
                     None,
                     None,
-                    Some(tex_size),
+                    Some(size),
                     Kind::Unspecified,
                 ),
             ));
         }
     }
 
-    // Close button "X" glyph
-    if let Some(raster) = text.close_raster.as_ref() {
-        if let Some(buf) = raster.upload(renderer) {
-            let tex_size = raster.size;
-            let tx = btn_x + (btn_w - tex_size.w) / 2;
-            let ty = y + (h - tex_size.h) / 2;
-            elems.push(MyRenderElement::from(
-                TextureRenderElement::from_texture_buffer(
-                    (tx as f64, ty as f64),
-                    &buf,
-                    None,
-                    None,
-                    Some(tex_size),
-                    Kind::Unspecified,
-                ),
-            ));
-        }
+    // Minimize button icon
+    if let Some(elem) = create_icon_element(renderer, "window-minimize", 14, min_x + btn_w / 2, y + h / 2) {
+        elems.push(elem);
     }
 
-    // 2. Close button red square (underneath "X" glyph, but above titlebar background)
-    let btn_buf = SolidColorBuffer::new(
-        Size::from((btn_w as i32, h as i32)),
-        Color32F::new(203.0 / 255.0, 49.0 / 255.0, 49.0 / 255.0, 1.0), // catppuccin red
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &btn_buf,
-        (btn_x, y),
-        (1.0, 1.0),
-        1.0,
-        Kind::Unspecified,
-    )));
+    // Maximize button icon
+    if let Some(elem) = create_icon_element(renderer, "window-maximize", 14, max_x + btn_w / 2, y + h / 2) {
+        elems.push(elem);
+    }
 
-    // 3. Title bar background (dark catppuccin surface, underneath everything)
-    let buf = SolidColorBuffer::new(
-        Size::from((w as i32, h as i32)),
-        Color32F::new(30.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0),
-    );
-    elems.push(MyRenderElement::from(SolidColorRenderElement::from_buffer(
-        &buf,
-        (x, y),
-        (1.0, 1.0),
+    // Close button icon
+    if let Some(elem) = create_icon_element(renderer, "window-close", 14, close_x + btn_w / 2, y + h / 2) {
+        elems.push(elem);
+    }
+
+    // 2. Material 3 circular/pill button backgrounds
+    let err_color = crate::config::parse_hex_color32f(&config.theme.error, 1.0);
+    let surf_high = crate::config::parse_hex_color32f(&config.theme.surface_container_high, 1.0);
+    let surf_highest = crate::config::parse_hex_color32f(&config.theme.surface_container_highest, 1.0);
+    let surf_container = crate::config::parse_hex_color32f(&config.theme.surface_container, 1.0);
+
+    for (bx, col) in [
+        (close_x + (btn_w - btn_size) / 2, err_color),
+        (max_x + (btn_w - btn_size) / 2, surf_highest),
+        (min_x + (btn_w - btn_size) / 2, surf_high),
+    ] {
+        elems.push(MyRenderElement::from(crate::renderer::RoundedBoxShader::element(
+            renderer,
+            smithay::utils::Rectangle::new((bx, y + btn_pad_y).into(), (btn_size, btn_size).into()),
+            col,
+            (btn_size as f32) * 0.5,
+            1.0,
+        )));
+    }
+
+    // 3. Title bar background (Material 3 surface_container matching border_radius)
+    elems.push(MyRenderElement::from(crate::renderer::RoundedBoxShader::element(
+        renderer,
+        smithay::utils::Rectangle::new((x, y).into(), (w, h).into()),
+        surf_container,
+        config.border_radius.max(0) as f32,
         1.0,
-        Kind::Unspecified,
     )));
 
     elems
@@ -856,7 +860,7 @@ where
     let (buffer, size) = render_text_to_texture(
         renderer,
         label,
-        (205, 214, 244), // Catppuccin text color
+        (224, 224, 224), // Material on-surface
         (69, 71, 90, 0),  // Transparent background
     )?;
 

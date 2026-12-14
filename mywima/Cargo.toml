@@ -1,0 +1,54 @@
+[package]
+name = "mywima"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+smithay = { version = "0.7.0", default-features = false }
+toml = "1.1.4"
+xcursor = "0.3.11"
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+alacritty_terminal = "0.26"
+
+[features]
+default = ["kms"]
+kms = [
+    "backend_drm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "renderer_gl",
+    "smithay/desktop",
+    "smithay/wayland_frontend",
+    "smithay/backend_gbm",
+    "smithay/xwayland",
+]
+winit = [
+    "smithay/backend_winit",
+    "smithay/desktop",
+    "smithay/wayland_frontend",
+    "smithay/renderer_gl",
+    "smithay/xwayland",
+]
+backend_drm = ["smithay/backend_drm"]
+backend_libinput = ["smithay/backend_libinput"]
+backend_session_libseat = ["smithay/backend_session_libseat"]
+backend_udev = ["smithay/backend_udev"]
+renderer_gl = ["smithay/renderer_gl"]
+
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false

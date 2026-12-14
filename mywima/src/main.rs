@@ -7,15 +7,20 @@ use smithay::reexports::{
 use smithay::wayland::socket::ListeningSocketSource;
 
 mod backends;
+mod bar;
 mod channel;
 mod config;
 mod data;
 mod element;
+mod icons;
 mod input;
 mod renderer;
+mod screencopy;
 mod state;
 mod touchpad;
+mod wlr_toplevel;
 mod workspace;
+mod xwayland;
 
 use crate::config::get_config;
 
@@ -126,14 +131,12 @@ fn main() -> anyhow::Result<()> {
     // ... (rest of the file unchanged)
 
     // calloop::EventLoop: process events from various sources
-    let event_loop: EventLoop<data::Data> = EventLoop::try_new()?;
+    let event_loop: EventLoop<'static, data::Data> = EventLoop::try_new()?;
 
     // State of the compositor, and manages a backend to send events
     // and receive requests.
     let display: Display<state::State> = Display::new()?;
 
-    // ListeningSocket (implements calloop::EventSource) used as a source.
-    // Wayland Clients connect to this socket to receive events and send requests.
     let socket = ListeningSocketSource::new_auto()?;
     let socket_name = socket.socket_name().to_os_string();
     println!("Listening on WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
@@ -155,16 +158,22 @@ fn main() -> anyhow::Result<()> {
             }
         })?;
 
-    // Compositor channel (Phase 2 of xdg-desktop-portal plan) on a
-    // secondary Unix socket for portals to reach the compositor.
-    channel::start_channel();
+    // Start newline-delimited JSON-RPC 2.0 Unix socket IPC inside calloop.
+    if let Some(ipc_path) = channel::start_ipc_server(&event_loop.handle(), &socket_name) {
+        unsafe {
+            std::env::set_var("MYWIMA_SOCKET", &ipc_path);
+        }
+    }
 
     let config = Rc::new(get_config());
 
     #[cfg(feature = "kms")]
     #[cfg(not(feature = "winit"))]
     {
-        backends::kms::run_kms(event_loop, display, config, socket_name)?;
+        if let Err(e) = backends::kms::run_kms(event_loop, display, config, socket_name) {
+            eprintln!("[mywima] run_kms exited with error: {:?}", e);
+            std::process::exit(1);
+        }
     }
 
     #[cfg(feature = "winit")]
@@ -177,6 +186,7 @@ fn main() -> anyhow::Result<()> {
         eprintln!("No backend selected. Enable either 'winit' or 'kms' feature.");
     }
 
+    eprintln!("[mywima] main finished cleanly");
     Ok(())
 }
 
