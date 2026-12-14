@@ -1779,8 +1779,11 @@ impl Workspaces {
             let size = window.geometry().size;
             let max_x = (output_x + output_width).max(output_x);
             let max_y = (output_y + output_height).max(output_y);
-            let x = loc.0.clamp(output_x, max_x.saturating_sub(size.w));
-            let y = loc.1.clamp(output_y, max_y.saturating_sub(size.h));
+            // `.max(output_*)` guards the case where the window is larger
+            // than the (possibly just-resized) output: clamp(min > max)
+            // would panic.
+            let x = loc.0.clamp(output_x, max_x.saturating_sub(size.w).max(output_x));
+            let y = loc.1.clamp(output_y, max_y.saturating_sub(size.h).max(output_y));
             target.push((
                 window.clone(),
                 WindowRect {
