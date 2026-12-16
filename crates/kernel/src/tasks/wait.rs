@@ -9,6 +9,12 @@ pub static PIPE_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("
 pub static FUTEX_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("FUTEX_WAIT_QUEUE", VecDeque::new());
 pub static SYNCOBJ_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("SYNCOBJ_WAIT_QUEUE", VecDeque::new());
 pub static IO_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("IO_WAIT_QUEUE", VecDeque::new());
+/// Waiters of the sleeping LinuxKPI mutex (`kpi_mutex_lock`), keyed by
+/// the mutex address carried in `PendingBlock::KpiMutex { addr }`.
+/// `wake_kpi_mutex_waiters` drains it on unlock. Taken only from the
+/// smp park arm (under `SCHEDULER -> CPUS[k]`, the wait-queue position
+/// of AGENTS.md §1) and from the wake helper (`SCHEDULER -> queue`).
+pub static MUTEX_WAIT_QUEUE: SpinLock<VecDeque<ThreadHandle>> = SpinLock::named("MUTEX_WAIT_QUEUE", VecDeque::new());
 
 /// Monotonic count of io-worker wakeups (per-ring). Same lost-wakeup
 /// closure shape as PIPE_WAKE_SEQ: a worker records the sequence when
@@ -80,8 +86,16 @@ pub enum PendingBlock {
     // Unlike Futex, no futex-word re-check — always wake on expiry.
     // Interruptible by signal: sys_nanosleep checks pending on resume.
     Sleep { deadline: u64 },
-    // ponytail: DRM syncobj wait. Parked on SYNCOBJ_WAIT_QUEUE; wake on signal.
-    Syncobj { handle: u32, deadline: u64, pid: u64 },
+    // ponytail: DRM syncobj wait. Parked on SYNCOBJ_WAIT_QUEUE; wake on
+    // signal. `file_id` is the owning DRM open file
+    // (`VNode::DrmDevice::file_id`, the SYNCOBJ_FILES key), populated by
+    // the park site (drivers/drm/mod.rs syncobj_wait_loop), so the park
+    // re-check can resolve the caller's own per-file table
+    // (`syncobj::lookup_file_try`) instead of scanning every open file.
+    // Handle values come from one global counter, so they never collide
+    // across files and the wake path can still match by handle alone.
+    // Copy: two integers plus the handle -- no Arc/String.
+    Syncobj { file_id: u64, handle: u32, deadline: u64, pid: u64 },
     // Virtio-gpu execbuffer completion wait. Parks on SYNCOBJ_WAIT_QUEUE
     // (same queue discipline/purge/signal sweeps); woken by the tick reaper
     // via wake_virtgpu_fence_waiters when the host fence resolves, or by
@@ -96,6 +110,12 @@ pub enum PendingBlock {
     // lives on `Thread::vfork_wait` (probed by the smp park arm),
     // keeping this enum Copy+Eq. No deadline (event-only).
     VforkWait,
+    // Sleeping LinuxKPI mutex (`kpi_mutex_lock`). `addr` is the C
+    // `struct mutex *` identity. Parks on MUTEX_WAIT_QUEUE with the
+    // park arm's register-then-recheck on the owner word; the unlock
+    // path wakes every waiter of that address. Uninterruptible (Linux
+    // `mutex_lock` is), so no signal probe: the hook loops on the CAS.
+    KpiMutex { addr: u64 },
 }
 
 impl PendingBlock {
@@ -146,15 +166,50 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::PipeWait) => "PipeWait".to_string(),
             Some(crate::tasks::PendingBlock::JobControl) => "JobControl".to_string(),
             Some(crate::tasks::PendingBlock::Keyboard) => "Keyboard".to_string(),
-            Some(crate::tasks::PendingBlock::ChildWait) => "ChildWait".to_string(),
+            Some(crate::tasks::PendingBlock::ChildWait) => {
+                // TEMP-DIAG (GOAL-2): name the children this wait4 is
+                // actually waiting on (pid + status), so a ChildWait
+                // hang chains to the child's own dump line in this
+                // same snapshot. try_lock only (tick/idle contexts);
+                // child locks taken alone, never nested (AGENTS §1).
+                let kids = g
+                    .process
+                    .try_lock()
+                    .map(|p| {
+                        let mut s = alloc::string::String::from("ChildWait{kids=[");
+                        for c in &p.children {
+                            match c.try_lock() {
+                                Some(cg) => {
+                                    s.push_str(&alloc::format!("{}:{:?},", cg.pid, cg.status));
+                                }
+                                None => s.push_str("?,"),
+                            }
+                        }
+                        s.push(']');
+                        s.push_str(&alloc::format!(" pending={:#x}", p.pending));
+                        s
+                    })
+                    .unwrap_or_else(|| "ChildWait".to_string());
+                kids
+            }
             Some(crate::tasks::PendingBlock::VforkWait) => "VforkWait".to_string(),
             Some(crate::tasks::PendingBlock::Sleep { deadline }) => {
                 alloc::format!("Sleep{{deadline={deadline}}}")
             }
-            Some(crate::tasks::PendingBlock::Futex { .. }) => "Futex".to_string(),
-            Some(crate::tasks::PendingBlock::EpollWait { .. }) => "EpollWait".to_string(),
-            Some(crate::tasks::PendingBlock::PipeWaitDeadline { .. }) => "PipeWaitDeadline".to_string(),
-            Some(crate::tasks::PendingBlock::SocketWait { .. }) => "SocketWait".to_string(),
+            // TEMP-DIAG (GOAL-2): full futex key, not just "Futex" --
+            // the FF hang (uaddr/val/no-deadline) was invisible here.
+            Some(crate::tasks::PendingBlock::Futex { uaddr, expected, deadline, pid, private, bitset }) => {
+                alloc::format!("Futex{{uaddr={uaddr:#x},exp={expected},dl={deadline},pid={pid},priv={private},bs={bitset:#x}}}")
+            }
+            Some(crate::tasks::PendingBlock::EpollWait { deadline }) => {
+                alloc::format!("EpollWait{{dl={deadline}}}")
+            }
+            Some(crate::tasks::PendingBlock::PipeWaitDeadline { deadline }) => {
+                alloc::format!("PipeWaitDeadline{{dl={deadline}}}")
+            }
+            Some(crate::tasks::PendingBlock::SocketWait { id, deadline }) => {
+                alloc::format!("SocketWait{{id={id:#x},dl={deadline}}}")
+            }
             Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
                 alloc::format!("Syncobj{{handle={handle}}}")
             }
@@ -164,6 +219,9 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::IoWait { ring_id }) => {
                 alloc::format!("IoWait{{ring={ring_id}}}")
             }
+            Some(crate::tasks::PendingBlock::KpiMutex { addr }) => {
+                alloc::format!("KpiMutex{{addr={addr:#x}}}")
+            }
             // No catch-all `Some(_)`: every variant is listed, so a new
             // `PendingBlock` becomes a *compile error* here rather than
             // silently printing "other". That is the point of this dump —
@@ -171,57 +229,51 @@ pub(crate) fn dump_thread_states(reason: &str) {
             // reason that silently degrades to "other" is the failure mode
             // it was written to prevent.
         };
+        // Copy the remaining fields out, drop the Thread guard, and
+        // only then print: holding the Thread lock across the serial
+        // dprintln inverts against the tick pick path (RQS -> Thread
+        // lock in sched_rq pick) -- SPIN DEADLOCK (v170 chromium).
+        let tid = g.id;
+        let last_syscall = g.last_syscall_nr;
+        let state = g.sched_state.load(core::sync::atomic::Ordering::Relaxed);
+        drop(g);
         crate::dprintln!(
             "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={} state={:#x}",
             class,
             queue,
-            g.id,
+            tid,
             pid,
             exe,
-            g.last_syscall_nr,
+            last_syscall,
             blk,
-            g.sched_state.load(core::sync::atomic::Ordering::Relaxed)
+            state
         );
     }
 
     crate::dprintln!("[threads] dump: {}", reason);
 
-    // Runnable.
-    //
-    // try_lock, NOT lock: this runs from the timer tick, i.e. interrupt context
-    // with IF=0. A blocking acquire here would spin with interrupts masked
-    // waiting for a SCHEDULER holder on the *other* CPU, which cannot make
-    // progress because the thing it is waiting for may need this very
-    // interrupt to run. That is a self-inflicted deadlock — and the diagnostic
-    // must never be able to cause the failure it is diagnosing.
-    {
-        let run: Vec<ThreadHandle> = {
-            let s = match SCHEDULER.try_lock() {
-                Some(s) => s,
-                _ => {
-                    crate::dprintln!("[threads] dump: skipped (SCHEDULER held elsewhere)");
-                    return;
-                }
-            };
-            s.iter_threads().cloned().collect()
-        };
-        crate::dprintln!("[threads] runnable: {}", run.len());
-        for t in &run {
-            line(t, "RUNNABLE", "sched");
-        }
-    }
-
     // TEMP-DIAG: per-CPU RQ contents + GS fault counters.
+    // Scoped snapshot (AGENTS.md 16.12): the print loop must NOT run
+    // under the RQS scrutinee guard -- dprintln takes the serial lock
+    // and snapshot_handles allocates, inverting against the tick
+    // path's SCHEDULER -> RQS acquire (SPIN DEADLOCK, v162 chromium).
     {
         for cpu in 0..crate::smp::MAX_CPUS {
-            if let Some(rq) = crate::sched::RQS[cpu].try_lock() {
-                let handles = rq.snapshot_handles();
-                crate::dprintln!("[threads] RQ{} len={} min_vruntime={}", cpu, handles.len(), rq.min_vruntime);
-                for t in &handles {
-                    line(t, "RUNNABLE", &alloc::format!("rq{cpu}"));
+            let snap: Option<(alloc::vec::Vec<ThreadHandle>, u64)> =
+                match crate::sched::RQS[cpu].try_lock() {
+                    Some(rq) => Some((rq.snapshot_handles(), rq.min_vruntime)),
+                    None => None,
+                };
+            match snap {
+                Some((handles, min_vruntime)) => {
+                    crate::dprintln!("[threads] RQ{} len={} min_vruntime={}", cpu, handles.len(), min_vruntime);
+                    for t in &handles {
+                        line(t, "RUNNABLE", &alloc::format!("rq{cpu}"));
+                    }
                 }
-            } else {
-                crate::dprintln!("[threads] RQ{}: <busy>", cpu);
+                None => {
+                    crate::dprintln!("[threads] RQ{}: <busy>", cpu);
+                }
             }
         }
     }
@@ -259,6 +311,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
     dump_q!(FUTEX_WAIT_QUEUE, "FUTEX_WAIT_QUEUE");
     dump_q!(SYNCOBJ_WAIT_QUEUE, "SYNCOBJ_WAIT_QUEUE");
     dump_q!(IO_WAIT_QUEUE, "IO_WAIT_QUEUE");
+    dump_q!(MUTEX_WAIT_QUEUE, "MUTEX_WAIT_QUEUE");
 }
 
 /// Whether a parked thread's `pending_block` variant proves it holds
@@ -280,14 +333,17 @@ pub(crate) fn dump_thread_states(reason: &str) {
 ///   fs/pty.rs:932, tasks/signal.rs:294,370 park with only transient
 ///   pred-closure locks), ChildWait (syscalls/proc.rs:1153,1284 —
 ///   transient `.lock().pending` reads), VforkWait (wait.rs:974;
-///   proc.rs:775,989 park after the SCHEDULER push temp drops),
+///   proc.rs:775,989 park after the run-queue push temp drops),
 ///   Futex (syscalls/misc.rs:301 `sys_futex` holds no guard into the
 ///   park; seccomp USER_NOTIF `drop(p)` syscalls/mod.rs:693 before
-///   :701), Syncobj (drivers/drm/mod.rs:4451,4636 — SYNCOBJS guards
-///   live only inside the `satisfied`/find closures),
+///   :701), Syncobj (drivers/drm/mod.rs:4433-4440 readiness closure,
+///   :4469 per-file lookup — the object guards live only inside those
+///   scoped blocks),
 ///   VirtgpuFence (drivers/drm/virtgpu.rs:1802 "Park (without the GPU
 ///   lock)", park at :1843), SocketWait (fsio/poll.rs:417 — its only
-///   park site; the signal-check guard is scoped out at :384-392).
+///   park site; the signal-check guard is scoped out at :384-392),
+///   KpiMutex (linuxkpi/hooks.rs `kpi_mutex_lock` parks after releasing
+///   every guard; the owner word is the only state it holds).
 ///
 /// Boundary-only (a guard CAN be held across the park — erasing such
 /// a thread strands the guard forever):
@@ -319,7 +375,8 @@ fn purge_dead_eligible(pb: Option<PendingBlock>) -> bool {
             | PendingBlock::Futex { .. }
             | PendingBlock::Syncobj { .. }
             | PendingBlock::VirtgpuFence { .. }
-            | PendingBlock::SocketWait { .. },
+            | PendingBlock::SocketWait { .. }
+            | PendingBlock::KpiMutex { .. },
         ) => true,
         Some(PendingBlock::Sleep { .. } | PendingBlock::IoWait { .. }) | None => false,
     }
@@ -331,7 +388,7 @@ fn purge_dead_eligible(pb: Option<PendingBlock>) -> bool {
 /// reaped sibling comes back to life: it stays parked on a queue nobody prunes,
 /// a later `wake_*_waiters` re-enqueues it, and it then runs against a process
 /// that is already gone. `exit_group` had exactly that hole — it cleared
-/// `SCHEDULER` but not the wait queues (see the call in `exit_current_thread`).
+/// the run queue but not the wait queues (see the call in `exit_current_thread`).
 ///
 /// Takes one lock at a time, never two: the global order is
 /// `SCHEDULER -> CPUS[k] -> wait-queues -> process.lock()`, and a wait queue is
@@ -345,10 +402,10 @@ fn purge_dead_eligible(pb: Option<PendingBlock>) -> bool {
 /// Dead-erasing either strands its guard forever):
 /// - Dead (unreachable + provably guard-free): state ST_SLEEPING with
 ///   a `purge_dead_eligible` pending variant, not current anywhere —
-///   full retain-removal (SCHEDULER heap + wait queues + own socket
-///   queue), RQ erase, `mark_dead`, `purge_killed` (straggler
-///   hardening), and `purge_done` when not current. Already-ST_DEAD
-///   handles confirm the same way (idempotent).
+///   full retain-removal (wait queues + own socket queue; RQ erase in
+///   phase 3), `mark_dead`, `purge_killed` (straggler hardening), and
+///   `purge_done` when not current. Already-ST_DEAD handles confirm
+///   the same way (idempotent).
 /// - Boundary (everything else: RUNNING, RUNNABLE, NEW, Sleeping on
 ///   Sleep/IoWait or with no pending variant, current anywhere):
 ///   `purge_killed` + WAKE_PENDING only — NO retain-removal, NO RQ
@@ -454,7 +511,10 @@ pub(crate) fn purge_threads_from_queues(
     let retain_ids: alloc::collections::BTreeSet<u64> =
         ids.difference(&boundary_ids).copied().collect();
     if !retain_ids.is_empty() {
-        SCHEDULER.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        // (P3: the SCHEDULER-heap retain is deleted -- the heap was
+        // always empty. RQ erase for confirmed-Dead handles is phase 3
+        // below (RQS[cpu].lock().remove(h)); ids without handles keep
+        // the old behavior, which was also a no-op on the heap.)
         PIPE_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
         INPUT_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
         KEYBOARD_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
@@ -462,6 +522,13 @@ pub(crate) fn purge_threads_from_queues(
         VFORK_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
         FUTEX_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
         SYNCOBJ_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        MUTEX_WAIT_QUEUE.lock().retain(|t| !retain_ids.contains(&t.lock().id));
+        // Registry entries of Dead-erased threads never reach their resume
+        // path; drop them together with their queue entries.
+        for id in &retain_ids {
+            pi_requeue_unregister(*id);
+            waitv_unregister(*id);
+        }
         // SocketWait parks on its own per-socket queue, which the
         // retains above never covered (a Dead-erased waiter lingered
         // there until a drain discarded it — harmless only because
@@ -516,16 +583,17 @@ pub(crate) fn purge_threads_from_queues(
 /// into the wait queue by `timer_tick`. If the wake here only drains the wait
 /// queue, that still-`current` thread is missed by this wake, and — worse — if
 /// it had already been pushed into the wait queue and then the enqueue below
-/// re-adds it while it is still `current`, it is double-owned and the park
-/// path's `check_no_double_owner` panics (INV3[park]).
+/// re-adds it while it is still `current`, it is double-owned (the hazard the
+/// deleted INV3[park] checker used to catch).
 ///
 /// So, mirroring `wake_futex_waiters`/`wake_syncoff_waiters`, clear
 /// `pending_block` on any mid-park `current` thread (no enqueue — the park
-/// branch's register-then-recheck resumes it). `matches` selects the target
-/// threads; it must not clear unrelated mid-park threads.
+/// branch's register-then-recheck resumes it). `matches` gets the thread id
+/// and pending variant and selects the target threads; it must not clear
+/// unrelated mid-park threads.
 ///
 /// Returns the number of CPUS-slot threads cleared.
-pub(crate) fn wake_midpark_cpus(matches: impl Fn(&PendingBlock) -> bool) -> usize {
+pub(crate) fn wake_midpark_cpus(matches: impl Fn(u64, &PendingBlock) -> bool) -> usize {
     let mut cleared = 0;
     for cpu_id in 0..crate::smp::MAX_CPUS {
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
@@ -533,7 +601,7 @@ pub(crate) fn wake_midpark_cpus(matches: impl Fn(&PendingBlock) -> bool) -> usiz
             if let Some(t) = cpu_data.current.as_mut() {
                 let mut g = t.lock();
                 let hit = match g.pending_block.as_ref() {
-                    Some(p) => matches(p),
+                    Some(p) => matches(g.id, p),
                     None => false,
                 };
                 if hit {
@@ -547,7 +615,7 @@ pub(crate) fn wake_midpark_cpus(matches: impl Fn(&PendingBlock) -> bool) -> usiz
 }
 
 pub(crate) fn wake_pipe_waiters() {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     // Woken handles are placed on the waker's local RQ after the drain
     // (SCHEDULER still serializes the seq bump + park re-check window).
     // Advance the sequence *before* draining the queue. A waiter that has
@@ -557,8 +625,8 @@ pub(crate) fn wake_pipe_waiters() {
     let seq = PIPE_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     FD_ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
     // Clear a still-`current` mid-park pipe waiter (skip enqueue; its park
-    // re-check sees seq changed and resumes). Avoids INV3[park] double-owner.
-    wake_midpark_cpus(|p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. } | PendingBlock::PipeWaitDeadline { .. }));
+    // re-check sees seq changed and resumes). Avoids double-ownership.
+    wake_midpark_cpus(|_, p| matches!(p, PendingBlock::PipeWait | PendingBlock::EpollWait { .. } | PendingBlock::PipeWaitDeadline { .. }));
     let mut wq = PIPE_WAIT_QUEUE.lock();
     let mut woken: Vec<ThreadHandle> = Vec::new();
     while let Some(t) = wq.pop_front() {
@@ -582,7 +650,7 @@ pub(crate) fn wake_pipe_waiters() {
         }
     }
     drop(wq);
-    drop(sched);
+    drop(_sched);
     for t in &woken {
         crate::sched::wake_to_local(t, 4);
     }
@@ -593,16 +661,16 @@ pub(crate) fn wake_pipe_waiters() {
 /// under SCHEDULER first, clear mid-park currents, then drain matching
 /// waiters onto the run queue with the new baseline.
 pub(crate) fn wake_io_waiters(ring_id: u64) {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let seq = IO_WAKE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    wake_midpark_cpus(|p| matches!(p, PendingBlock::IoWait { ring_id: r } if *r == ring_id));
+    wake_midpark_cpus(|_, p| matches!(p, PendingBlock::IoWait { ring_id: r } if *r == ring_id));
     let mut wq = IO_WAIT_QUEUE.lock();
     let mut kept: VecDeque<ThreadHandle> = VecDeque::new();
     while let Some(t) = wq.pop_front() {
         if matches!(t.lock().pending_block, Some(PendingBlock::IoWait { ring_id: r }) if r == ring_id) {
             t.lock().pending_block = None;
             t.lock().pipe_seq_baseline = seq;
-            sched.enqueue_with_boost(t, 4);
+            crate::sched::wake_to_local(&t, 4);
         } else {
             kept.push_back(t);
         }
@@ -610,12 +678,185 @@ pub(crate) fn wake_io_waiters(ring_id: u64) {
     *wq = kept;
 }
 
+/// RAII publication of a device-completion waiter's tid for the INTx
+/// handler's targeted wake (`wake_parked_sleep`).
+///
+/// A driver that parks on a bounded `Sleep` slice while holding its
+/// device lock publishes its tid here so the device's INTx handler can
+/// turn a 2-tick slice latency into an immediate wake. This is the
+/// bounded counterpart of `PendingBlock::IoWait`: IoWait has no deadline
+/// arm (`PendingBlock::deadline` is None), so a lost INTx wake strands
+/// its waiter forever; a Sleep park always expires on the timer wheel.
+/// The handler's wake is therefore a latency optimization only --
+/// liveness stays with the deadline.
+///
+/// Tids are monotonic (`tasks::next_tid`), never reused, so a stale
+/// published tid can only fail to match, never match another thread.
+pub struct WaiterSlotGuard {
+    slot: &'static core::sync::atomic::AtomicU64,
+}
+
+impl WaiterSlotGuard {
+    /// Publish the current thread's tid in `slot` for the guard's
+    /// lifetime (cleared on drop, including early returns).
+    pub fn publish(slot: &'static core::sync::atomic::AtomicU64) -> Self {
+        let tid = current_thread().map(|t| t.lock().id).unwrap_or(0);
+        slot.store(tid, Ordering::Relaxed);
+        Self { slot }
+    }
+}
+
+impl Drop for WaiterSlotGuard {
+    fn drop(&mut self) {
+        self.slot.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Deferred device-completion wake slots: INTx handlers must not take
+/// `SCHEDULER` (AGENTS.md §1 COM1 deferred-wake discipline), so a
+/// handler only deposits the parked waiter's tid here, lock-free, and
+/// the idle service (`wake_expired_waiters`, process context, no locks
+/// held) performs the real targeted wake.
+///
+/// Written only by IRQ context via `request_deferred_wake`, drained
+/// only by the idle service. A full slot set drops the request: the
+/// waiter's `Sleep` slice deadline still bounds its wait, so a dropped
+/// request costs latency, never liveness.
+static DRIVER_WAKE_PENDING: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Request an IRQ-side deferred wake of the thread parked in a bounded
+/// `Sleep` slice (see `WaiterSlotGuard`). Lock-free and IRQ-safe: claims
+/// the first empty slot, or drops the request when all are full. Serviced
+/// by `wake_expired_waiters` in the idle loop.
+pub fn request_deferred_wake(tid: u64) {
+    if tid == 0 {
+        return;
+    }
+    for slot in &DRIVER_WAKE_PENDING {
+        if slot
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Drain the deferred device wakes into real targeted wakes. Called from
+/// the idle service only (process context, no locks held).
+fn service_deferred_wakes() -> usize {
+    let mut woken = 0;
+    for slot in &DRIVER_WAKE_PENDING {
+        let tid = slot.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            woken += wake_parked_sleep(tid);
+        }
+    }
+    woken
+}
+
+/// Wake thread `tid` if it is parked on a bounded `Sleep` slice: still
+/// mid-park in its CPU's current slot, or queued on `FUTEX_WAIT_QUEUE`.
+///
+/// Called from the idle service (`service_deferred_wakes`) with the tid
+/// published by `WaiterSlotGuard` and deferred out of the INTx handler.
+/// Races with the park are benign in both
+/// directions: if the waiter has not parked yet, the wake finds nothing
+/// and the waiter's own pre-park condition re-check (or the slice
+/// deadline) covers the window; if it is already running, the
+/// pending-`Some->None` claim in the queue drain skips it. A spurious
+/// wake just re-checks and re-parks.
+///
+/// Lock order: SCHEDULER -> CPUS[k] -> FUTEX_WAIT_QUEUE -> Thread, the
+/// established order (invariant 1); same shape as `wake_io_waiters` but
+/// run from the idle service with no locks held, never from IRQ context.
+pub(crate) fn wake_parked_sleep(tid: u64) -> usize {
+    if tid == 0 {
+        return 0;
+    }
+    let _sched = SCHEDULER.lock();
+    wake_midpark_cpus(|t, p| t == tid && matches!(p, PendingBlock::Sleep { .. }));
+    let mut woken: Vec<ThreadHandle> = Vec::new();
+    {
+        let mut wq = FUTEX_WAIT_QUEUE.lock();
+        let mut kept = VecDeque::with_capacity(wq.len());
+        while let Some(t) = wq.pop_front() {
+            let claimed = {
+                let mut g = t.lock();
+                // Claim-gated (see wake_pipe_waiters): only the waker
+                // that transitions pending_block Some->None enqueues.
+                let hit = g.id == tid
+                    && matches!(g.pending_block, Some(PendingBlock::Sleep { .. }));
+                if hit {
+                    g.pending_block = None;
+                }
+                hit
+            };
+            if claimed {
+                woken.push(t);
+            } else {
+                kept.push_back(t);
+            }
+        }
+        *wq = kept;
+    }
+    drop(_sched);
+    for t in &woken {
+        crate::sched::wake_to_local(t, 4);
+    }
+    woken.len()
+}
+
+/// Wake every thread parked on the sleeping LinuxKPI mutex at `addr`.
+/// Called by `kpi_mutex_unlock` after it releases the owner word.
+///
+/// Same shape as the other targeted wakes: take `SCHEDULER`, clear
+/// still-`current` mid-park threads on the CPUS slots (their park arm's
+/// register-then-recheck observes the released owner and resumes), then
+/// drain MUTEX_WAIT_QUEUE entries whose pending variant names `addr`.
+/// Only the waker that transitions `pending_block` Some->None enqueues
+/// (claim-gated), so a waiter already woken never double-dispatches.
+/// Lock order: SCHEDULER -> CPUS[k] -> MUTEX_WAIT_QUEUE (AGENTS.md §1).
+pub(crate) fn wake_kpi_mutex_waiters(addr: u64) {
+    let _sched = SCHEDULER.lock();
+    wake_midpark_cpus(|_, p| matches!(p, PendingBlock::KpiMutex { addr: a } if *a == addr));
+    let mut wq = MUTEX_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    let mut woken: Vec<ThreadHandle> = Vec::new();
+    while let Some(t) = wq.pop_front() {
+        let claimed = {
+            let mut g = t.lock();
+            let mine = matches!(g.pending_block, Some(PendingBlock::KpiMutex { addr: a }) if a == addr);
+            if mine {
+                g.pending_block = None;
+            }
+            mine
+        };
+        if claimed {
+            woken.push(t);
+        } else {
+            kept.push_back(t);
+        }
+    }
+    *wq = kept;
+    drop(wq);
+    drop(_sched);
+    for t in &woken {
+        crate::sched::wake_to_local(t, 4);
+    }
+}
+
 pub(crate) fn wake_input_waiters() {
     FD_ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     // Mid-park Input waiter on a CPUS slot: clear pending_block (its park
     // re-check sees the pushed event and resumes). No enqueue -> no double-owner.
-    wake_midpark_cpus(|p| matches!(p, PendingBlock::Input { .. }));
+    wake_midpark_cpus(|_, p| matches!(p, PendingBlock::Input { .. }));
     let mut wq = INPUT_WAIT_QUEUE.lock();
     let mut woken: Vec<ThreadHandle> = Vec::new();
     while let Some(t) = wq.pop_front() {
@@ -638,7 +879,7 @@ pub(crate) fn wake_input_waiters() {
         }
     }
     drop(wq);
-    drop(sched);
+    drop(_sched);
     for t in &woken {
         crate::sched::wake_to_local(t, 4);
     }
@@ -646,10 +887,10 @@ pub(crate) fn wake_input_waiters() {
 
 pub(crate) fn wake_keyboard_waiters() {
     FD_ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     // Mid-park Keyboard waiter on a CPUS slot: clear pending_block (its park
     // re-check sees the keystroke and resumes). No enqueue -> no double-owner.
-    wake_midpark_cpus(|p| matches!(p, PendingBlock::Keyboard));
+    wake_midpark_cpus(|_, p| matches!(p, PendingBlock::Keyboard));
     let mut wq = KEYBOARD_WAIT_QUEUE.lock();
     let mut woken: Vec<ThreadHandle> = Vec::new();
     while let Some(t) = wq.pop_front() {
@@ -672,9 +913,43 @@ pub(crate) fn wake_keyboard_waiters() {
         }
     }
     drop(wq);
-    drop(sched);
+    drop(_sched);
     for t in &woken {
         crate::sched::wake_to_local(t, 4);
+    }
+}
+
+/// Does a futex wake on `uaddr` with `wake_bitset` match the parked waiter
+/// `pb`?
+///
+/// Ordinary waiters match the same word with an intersecting bitset. An
+/// internal-marker waiter (`bitset == 0`; no user waiter can produce that:
+/// `WAIT_BITSET` rejects a zero bitset and every other op forces
+/// `MATCH_ANY`) is one of:
+/// - a `futex_waitv` waiter, registered in `WAITV_SETS`: it matches when
+///   `uaddr` is any of its words (recording which one woke it, so the
+///   syscall can return that index like Linux `futex_unqueue_multiple`);
+/// - a PI-requeued `WAIT_REQUEUE_PI` waiter, parked on the PI futex's waiter
+///   chain: only `wake_pi_requeue_waiter`'s handoff may wake it, never a
+///   plain wake (Linux keeps rtmutex waiters off the hash-bucket list).
+fn futex_wake_match(
+    tid: u64,
+    pb: Option<&PendingBlock>,
+    uaddr: u64,
+    wake_bitset: u32,
+    pid_matches: &impl Fn(u64) -> bool,
+) -> bool {
+    match pb {
+        Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. }) => {
+            if *a == uaddr && pid_matches(*pid) && *bitset & wake_bitset != 0 {
+                return true;
+            }
+            if *bitset == 0 {
+                return waitv_wake_match(tid, uaddr, pid_matches);
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -685,7 +960,7 @@ pub(crate) fn wake_futex_waiters(uaddr: u64, max_wake: usize, caller_pid: u64, p
 }
 
 pub(crate) fn wake_futex_waiters_bitset(uaddr: u64, max_wake: usize, caller_pid: u64, private: bool, wake_bitset: u32) -> usize {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let mut woken = 0;
 
     // For a private futex (FUTEX_PRIVATE), only threads of the same process
@@ -706,12 +981,11 @@ pub(crate) fn wake_futex_waiters_bitset(uaddr: u64, max_wake: usize, caller_pid:
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                let pb = t.lock().pending_block;
-                if let Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. }) = pb {
-                    if a == uaddr && pid_matches(pid) && bitset & wake_bitset != 0 {
-                        t.lock().pending_block = None;
-                        woken += 1;
-                    }
+                let mut g = t.lock();
+                let hit = futex_wake_match(g.id, g.pending_block.as_ref(), uaddr, wake_bitset, &pid_matches);
+                if hit {
+                    g.pending_block = None;
+                    woken += 1;
                 }
             }
         }
@@ -720,12 +994,15 @@ pub(crate) fn wake_futex_waiters_bitset(uaddr: u64, max_wake: usize, caller_pid:
     let mut wq = FUTEX_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
     while let Some(t) = wq.pop_front() {
-        if woken < max_wake
-            && matches!(t.lock().pending_block, Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. }) if a == uaddr && pid_matches(pid) && bitset & wake_bitset != 0)
-        {
-            let mut t = t;
+        let hit = if woken < max_wake {
+            let g = t.lock();
+            futex_wake_match(g.id, g.pending_block.as_ref(), uaddr, wake_bitset, &pid_matches)
+        } else {
+            false
+        };
+        if hit {
             t.lock().pending_block = None;
-            sched.enqueue_with_boost(t, 4);
+            crate::sched::wake_to_local(&t, 4);
             woken += 1;
         } else {
             kept.push_back(t);
@@ -738,7 +1015,7 @@ pub(crate) fn wake_futex_waiters_bitset(uaddr: u64, max_wake: usize, caller_pid:
 /// Wake all threads blocked on a specific syncobj handle.
 /// Lock order: SCHEDULER -> SYNCOBJ_WAIT_QUEUE (matches the park path).
 pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let mut woken = 0;
 
     // Check CPUS slots first: threads currently in block_current_thread(Syncobj)
@@ -768,7 +1045,7 @@ pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
         };
         if hit {
             t.lock().pending_block = None;
-            sched.enqueue_with_boost(t, 4);
+            crate::sched::wake_to_local(&t, 4);
             woken += 1;
         } else {
             kept.push_back(t);
@@ -782,7 +1059,7 @@ pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
 /// Same queue/lock discipline as `wake_syncoff_waiters`: SCHEDULER ->
 /// SYNCOBJ_WAIT_QUEUE, mid-park currents cleared without enqueue.
 pub(crate) fn wake_virtgpu_fence_waiters_up_to(max_id: u64) -> usize {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let mut woken = 0;
     for cpu_id in 0..crate::smp::MAX_CPUS {
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
@@ -804,7 +1081,7 @@ pub(crate) fn wake_virtgpu_fence_waiters_up_to(max_id: u64) -> usize {
         let hit = matches!(t.lock().pending_block, Some(PendingBlock::VirtgpuFence { fence_id, .. }) if fence_id <= max_id);
         if hit {
             t.lock().pending_block = None;
-            sched.enqueue_with_boost(t, 4);
+            crate::sched::wake_to_local(&t, 4);
             woken += 1;
             continue;
         }
@@ -817,7 +1094,7 @@ pub(crate) fn wake_virtgpu_fence_waiters_up_to(max_id: u64) -> usize {
 /// Wake virtio-gpu execbuffer waiters for exactly `fence_id` (failure and
 /// unconfirmed resolutions do not cascade to earlier fences).
 pub(crate) fn wake_virtgpu_fence_waiters_exact(fence_id: u64) -> usize {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let mut woken = 0;
     for cpu_id in 0..crate::smp::MAX_CPUS {
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
@@ -839,7 +1116,7 @@ pub(crate) fn wake_virtgpu_fence_waiters_exact(fence_id: u64) -> usize {
         let hit = matches!(t.lock().pending_block, Some(PendingBlock::VirtgpuFence { fence_id: f, .. }) if f == fence_id);
         if hit {
             t.lock().pending_block = None;
-            sched.enqueue_with_boost(t, 4);
+            crate::sched::wake_to_local(&t, 4);
             woken += 1;
             continue;
         }
@@ -857,7 +1134,7 @@ pub(crate) fn requeue_futex_waiters(
     caller_pid: u64,
     private: bool,
 ) -> (usize, usize) {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let mut woken = 0;
     let mut requeued = 0;
 
@@ -872,15 +1149,24 @@ pub(crate) fn requeue_futex_waiters(
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                let pb = t.lock().pending_block;
-                if let Some(PendingBlock::Futex { uaddr: a, pid, .. }) = pb {
+                let mut g = t.lock();
+                if let Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. }) = g.pending_block {
                     if a == uaddr1 && pid_matches(pid) {
-                        if woken < max_wake {
-                            t.lock().pending_block = None;
+                        if bitset == 0 {
+                            // Internal-marker waiter (futex_waitv or PI
+                            // requeued): never move its word -- a multi-wait
+                            // still waits on its other words, and a requeued
+                            // PI waiter sits on uaddr2's chain. Wake it in
+                            // place; both loops re-check and re-park.
+                            waitv_mark_woken(g.id, uaddr1);
+                            g.pending_block = None;
+                            woken += 1;
+                        } else if woken < max_wake {
+                            g.pending_block = None;
                             woken += 1;
                         } else if requeued < max_requeue {
                             // Clear pending_block so it returns to userspace and locks uaddr2 directly
-                            t.lock().pending_block = None;
+                            g.pending_block = None;
                             requeued += 1;
                         }
                     }
@@ -892,14 +1178,21 @@ pub(crate) fn requeue_futex_waiters(
     let mut wq = FUTEX_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
     while let Some(t) = wq.pop_front() {
-        let is_match = match t.lock().pending_block {
-            Some(PendingBlock::Futex { uaddr, pid, .. }) => uaddr == uaddr1 && pid_matches(pid),
-            _ => false,
+        let (is_match, special) = match t.lock().pending_block {
+            Some(PendingBlock::Futex { uaddr, pid, bitset, .. }) => {
+                (uaddr == uaddr1 && pid_matches(pid), bitset == 0)
+            }
+            _ => (false, false),
         };
         if is_match {
-            if woken < max_wake {
+            if special {
+                waitv_mark_woken(t.lock().id, uaddr1);
                 t.lock().pending_block = None;
-                sched.enqueue_with_boost(t, 4);
+                crate::sched::wake_to_local(&t, 4);
+                woken += 1;
+            } else if woken < max_wake {
+                t.lock().pending_block = None;
+                crate::sched::wake_to_local(&t, 4);
                 woken += 1;
             } else if requeued < max_requeue {
                 if let Some(PendingBlock::Futex { ref mut uaddr, .. }) = t.lock().pending_block {
@@ -918,28 +1211,397 @@ pub(crate) fn requeue_futex_waiters(
     (woken, requeued)
 }
 
+// ---------------------------------------------------------------------------
+// Multi-word waits (futex_waitv) and PI requeue (WAIT_REQUEUE_PI /
+// CMP_REQUEUE_PI) bookkeeping.
+// ---------------------------------------------------------------------------
+//
+// Both features park as ordinary `PendingBlock::Futex` entries: the enum is
+// matched exhaustively outside this file (smp.rs park arms, seccomp USER_NOTIF
+// park), so no new variant may be added here. The extra state lives in two
+// tid-keyed leaf registries instead, and either waiter parks with
+// `bitset = 0` -- a marker no user waiter can produce (Linux rejects a zero
+// bitset for WAIT_BITSET and forces MATCH_ANY for every other op) -- so
+// ordinary wakes skip it and only the matching code above/below interprets it.
+//
+// Lock order: WAITV_SETS and PI_REQUEUE are LEAF locks. The wake/requeue
+// paths take them under `SCHEDULER -> FUTEX_WAIT_QUEUE` (and a Thread lock),
+// the waiting thread takes them holding nothing, and nothing else is ever
+// acquired while one is held.
+
+/// Longest single park while waiting on a PI chain, in ticks (~1 ms each).
+/// The waiter re-evaluates the PI word and its owner after each chunk, so an
+/// owner that died without a robust-list cleanup cannot park it forever.
+/// Shared with the PI futex code in syscalls/misc.rs.
+pub(crate) const PI_WAIT_CHUNK_TICKS: u64 = 1_000;
+
+/// One `futex_waitv` waiter: every word it waits on, and which word a wake
+/// matched. `woken` is the only durable record of the wake -- pending_block is
+/// cleared by every wake before the waiter runs again -- and Linux returns
+/// exactly that index (`futex_unqueue_multiple`).
+struct WaitvSet {
+    tid: u64,
+    pid: u64,
+    uaddrs: Vec<u64>,
+    woken: u64,
+}
+
+static WAITV_SETS: SpinLock<Vec<WaitvSet>> = SpinLock::named("WAITV_SETS", Vec::new());
+
+/// Register (or replace) the calling thread's multi-wait set.
+pub(crate) fn waitv_register(tid: u64, pid: u64, uaddrs: Vec<u64>) {
+    let mut sets = WAITV_SETS.lock();
+    sets.retain(|s| s.tid != tid);
+    sets.push(WaitvSet { tid, pid, uaddrs, woken: 0 });
+}
+
+/// Remove the set, returning the word a wake matched (0 if none).
+pub(crate) fn waitv_unregister(tid: u64) -> u64 {
+    let mut sets = WAITV_SETS.lock();
+    match sets.iter().position(|s| s.tid == tid) {
+        Some(i) => sets.remove(i).woken,
+        None => 0,
+    }
+}
+
+/// Record a wake on `uaddr` for `tid`'s multi-wait set. Returns whether the
+/// set contains the word. Called by the wake path (already holding the
+/// waiter's Thread lock) before clearing its pending block.
+fn waitv_mark_woken(tid: u64, uaddr: u64) -> bool {
+    let mut sets = WAITV_SETS.lock();
+    match sets.iter_mut().find(|s| s.tid == tid) {
+        Some(s) if s.uaddrs.contains(&uaddr) => {
+            s.woken = uaddr;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Wake-path predicate for a multi-wait marker: match (and record) `uaddr`
+/// against `tid`'s set, applying the same private/shared pid rule as ordinary
+/// futex waiters.
+fn waitv_wake_match(tid: u64, uaddr: u64, pid_matches: &impl Fn(u64) -> bool) -> bool {
+    let mut sets = WAITV_SETS.lock();
+    match sets.iter_mut().find(|s| s.tid == tid) {
+        Some(s) if pid_matches(s.pid) && s.uaddrs.contains(&uaddr) => {
+            s.woken = uaddr;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One `FUTEX_WAIT_REQUEUE_PI` waiter. `requeued` flips once when a
+/// `FUTEX_CMP_REQUEUE_PI` moves the waiter onto `uaddr2`'s PI chain; the
+/// waiter reads it after every wake because its pending block no longer says
+/// which word it is waiting on.
+struct PiRequeueEntry {
+    tid: u64,
+    uaddr2: u64,
+    requeued: bool,
+}
+
+static PI_REQUEUE: SpinLock<Vec<PiRequeueEntry>> = SpinLock::named("PI_REQUEUE", Vec::new());
+
+/// Register the calling thread as a WAIT_REQUEUE_PI waiter targeting
+/// `uaddr2` (before its first park).
+pub(crate) fn pi_requeue_register(tid: u64, uaddr2: u64) {
+    let mut r = PI_REQUEUE.lock();
+    r.retain(|e| e.tid != tid);
+    r.push(PiRequeueEntry { tid, uaddr2, requeued: false });
+}
+
+/// Drop the waiter's entry (every return path and purge cleanup).
+pub(crate) fn pi_requeue_unregister(tid: u64) {
+    PI_REQUEUE.lock().retain(|e| e.tid != tid);
+}
+
+/// `(uaddr2, requeued)` for a registered PI-requeue waiter.
+pub(crate) fn pi_requeue_state(tid: u64) -> Option<(u64, bool)> {
+    PI_REQUEUE.lock().iter().find(|e| e.tid == tid).map(|e| (e.uaddr2, e.requeued))
+}
+
+/// Mark `tid`'s waiter requeued onto `uaddr2`. False if it never registered
+/// or targets a different word (Linux rejects requeueing anything that is not
+/// a WAIT_REQUEUE_PI waiter for this PI futex).
+fn pi_requeue_mark(tid: u64, uaddr2: u64) -> bool {
+    let mut r = PI_REQUEUE.lock();
+    match r.iter_mut().find(|e| e.tid == tid) {
+        Some(e) if e.uaddr2 == uaddr2 => {
+            e.requeued = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Wake ONE waiter parked on `uaddr`'s PI chain: a bitset-0 marker whose tid
+/// is registered as requeued. Called by FUTEX_UNLOCK_PI right after the word
+/// has been released to FUTEX_WAITERS, before any plain wake: the requeued
+/// waiter re-checks the word and either takes the lock or re-parks on the
+/// chain, so it can never return to userspace without the mutex.
+///
+/// Lock order: SCHEDULER -> CPUS[k] -> FUTEX_WAIT_QUEUE -> Thread -> PI_REQUEUE.
+pub(crate) fn wake_pi_requeue_waiter(uaddr: u64, caller_pid: u64, private: bool) -> usize {
+    let _sched = SCHEDULER.lock();
+    let pid_matches = |pid: u64| !private || pid == caller_pid || caller_pid == 0;
+    let matches_waiter = |tid: u64, pb: Option<&PendingBlock>| -> bool {
+        match pb {
+            Some(PendingBlock::Futex { uaddr: a, pid, bitset, .. })
+                if *a == uaddr && *bitset == 0 && pid_matches(*pid) =>
+            {
+                matches!(pi_requeue_state(tid), Some((u2, true)) if u2 == uaddr)
+            }
+            _ => false,
+        }
+    };
+    let mut woken = 0;
+    // CPUS slots first (same lost-wakeup closure as wake_futex_waiters).
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        if woken >= 1 {
+            break;
+        }
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                let mut g = t.lock();
+                if matches_waiter(g.id, g.pending_block.as_ref()) {
+                    g.pending_block = None;
+                    woken += 1;
+                }
+            }
+        }
+    }
+    if woken == 0 {
+        let mut wq = FUTEX_WAIT_QUEUE.lock();
+        let mut kept = VecDeque::with_capacity(wq.len());
+        while let Some(t) = wq.pop_front() {
+            let hit = if woken < 1 {
+                let g = t.lock();
+                matches_waiter(g.id, g.pending_block.as_ref())
+            } else {
+                false
+            };
+            if hit {
+                t.lock().pending_block = None;
+                crate::sched::wake_to_local(&t, 4);
+                woken += 1;
+            } else {
+                kept.push_back(t);
+            }
+        }
+        *wq = kept;
+    }
+    woken
+}
+
+/// Move `FUTEX_WAIT_REQUEUE_PI` waiters from `uaddr1` onto `uaddr2`'s PI
+/// chain (Linux `futex_requeue(requeue_pi = 1)`).
+///
+/// Returns `(woken, requeued)`: `woken` counts the top waiter handed the
+/// lock directly (Linux `futex_proxy_trylock_atomic`), or the errno Linux
+/// reports -- EINVAL when a waiter on `uaddr1` is not a WAIT_REQUEUE_PI
+/// waiter for this very `uaddr2`, EDEADLK when a waiter already owns
+/// `uaddr2` (rtmutex deadlock detection).
+///
+/// The PI futex word is the whole lock state (see the PI section in
+/// syscalls/misc.rs): a requeued waiter is simply a parked thread whose
+/// pending block names `uaddr2` and whose registry entry says "requeued".
+/// When the word is free the first waiter is handed the lock immediately;
+/// otherwise FUTEX_WAITERS is published so the owner's unlock enters the
+/// kernel and wakes it via `wake_pi_requeue_waiter`.
+///
+/// Lock order: SCHEDULER -> CPUS[k] -> FUTEX_WAIT_QUEUE -> Thread -> PI_REQUEUE.
+pub(crate) fn requeue_pi_futex_waiters(
+    uaddr1: u64,
+    uaddr2: u64,
+    max_requeue: usize,
+    caller_pid: u64,
+    private: bool,
+) -> Result<(usize, usize), u64> {
+    const FUTEX_WAITERS: u32 = 0x8000_0000;
+    const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+    const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+    const EINVAL: u64 = (-22i64) as u64;
+    const EFAULT: u64 = (-14i64) as u64;
+    const EDEADLK: u64 = (-35i64) as u64;
+
+    let _sched = SCHEDULER.lock();
+    let pid_matches = |pid: u64| !private || pid == caller_pid || caller_pid == 0;
+    let mut woken = 0usize;
+    let mut requeued = 0usize;
+    let mut handed = false;
+    let mut w2 = match crate::memory::uaccess::read::<u32>(uaddr2) {
+        Ok(v) => v,
+        Err(_) => return Err(EFAULT),
+    };
+    // Publish FUTEX_WAITERS while uaddr2 is owned so the owner's unlock takes
+    // the slow path and wakes the requeued waiter. CAS loop: the owner (or a
+    // fresh locker) may change the word concurrently.
+    if w2 & FUTEX_TID_MASK != 0 && w2 & FUTEX_WAITERS == 0 {
+        loop {
+            match crate::memory::uaccess::cmpxchg32(uaddr2, w2, w2 | FUTEX_WAITERS) {
+                Ok(prev) if prev == w2 => {
+                    w2 |= FUTEX_WAITERS;
+                    break;
+                }
+                Ok(prev) => {
+                    w2 = prev;
+                    if w2 & FUTEX_TID_MASK == 0 || w2 & FUTEX_WAITERS != 0 {
+                        break;
+                    }
+                }
+                Err(_) => return Err(EFAULT),
+            }
+        }
+    }
+    let mut process = |t: &ThreadHandle, enqueue: bool| -> Result<bool, u64> {
+        let mut g = t.lock();
+        let Some(PendingBlock::Futex { uaddr: a, expected: _, deadline, pid, private: p, bitset: _ }) =
+            g.pending_block
+        else {
+            return Ok(false);
+        };
+        if a != uaddr1 || !pid_matches(pid) {
+            return Ok(false);
+        }
+        let tid = g.id;
+        match pi_requeue_state(tid) {
+            Some((u2, false)) if u2 == uaddr2 => {}
+            Some((u2, true)) if u2 == uaddr2 => return Ok(false),
+            _ => return Err(EINVAL),
+        }
+        // Linux task_count bound: nr_wake (1) + nr_requeue moves in total.
+        if (woken + requeued) as i64 - 1 >= max_requeue as i64 {
+            return Ok(false);
+        }
+        if w2 & FUTEX_TID_MASK == (tid as u32) & FUTEX_TID_MASK {
+            // rtmutex deadlock detection: this waiter would block on a lock
+            // it already owns.
+            return Err(EDEADLK);
+        }
+        if !handed {
+            handed = true;
+            let cur = match crate::memory::uaccess::read::<u32>(uaddr2) {
+                Ok(v) => v,
+                Err(_) => return Err(EFAULT),
+            };
+            w2 = cur;
+            if cur & FUTEX_TID_MASK == 0 {
+                let new = (cur & (FUTEX_OWNER_DIED | FUTEX_WAITERS))
+                    | ((tid as u32) & FUTEX_TID_MASK);
+                match crate::memory::uaccess::cmpxchg32(uaddr2, cur, new) {
+                    Ok(prev) if prev == cur => {
+                        w2 = new;
+                        pi_requeue_mark(tid, uaddr2);
+                        g.pending_block = None;
+                        woken += 1;
+                        drop(g);
+                        if enqueue {
+                            crate::sched::wake_to_local(t, 4);
+                        }
+                        return Ok(true);
+                    }
+                    Ok(prev) => w2 = prev,
+                    Err(_) => return Err(EFAULT),
+                }
+            }
+        }
+        // Queue the waiter on uaddr2's PI chain: same park variant, marker
+        // bitset, expected = the word value it must see change.
+        //
+        // If the word is owned, FUTEX_WAITERS must be visible to the owner's
+        // unlock -- otherwise it takes the fast path (CAS to 0) and never
+        // wakes this waiter. A handoff above may have just installed a new
+        // owner without the bit, so publish it here as well.
+        if w2 & FUTEX_TID_MASK != 0 && w2 & FUTEX_WAITERS == 0 {
+            loop {
+                match crate::memory::uaccess::cmpxchg32(uaddr2, w2, w2 | FUTEX_WAITERS) {
+                    Ok(prev) if prev == w2 => {
+                        w2 |= FUTEX_WAITERS;
+                        break;
+                    }
+                    Ok(prev) => {
+                        w2 = prev;
+                        if w2 & FUTEX_TID_MASK == 0 || w2 & FUTEX_WAITERS != 0 {
+                            break;
+                        }
+                    }
+                    Err(_) => return Err(EFAULT),
+                }
+            }
+        }
+        pi_requeue_mark(tid, uaddr2);
+        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        g.pending_block = Some(PendingBlock::Futex {
+            uaddr: uaddr2,
+            expected: w2,
+            deadline: deadline.min(now.saturating_add(PI_WAIT_CHUNK_TICKS)),
+            pid,
+            private: p,
+            bitset: 0,
+        });
+        requeued += 1;
+        Ok(false)
+    };
+
+    // CPUS slots first: a mid-park waiter is not in FUTEX_WAIT_QUEUE yet.
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                if let Err(e) = process(t, false) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    let mut wq = FUTEX_WAIT_QUEUE.lock();
+    let mut kept = VecDeque::with_capacity(wq.len());
+    let mut err: Option<u64> = None;
+    while let Some(t) = wq.pop_front() {
+        if err.is_some() {
+            kept.push_back(t);
+            continue;
+        }
+        match process(&t, true) {
+            Ok(true) => {}
+            Ok(false) => kept.push_back(t),
+            Err(e) => {
+                err = Some(e);
+                kept.push_back(t);
+            }
+        }
+    }
+    *wq = kept;
+    drop(wq);
+    drop(process);
+    match err {
+        Some(e) => Err(e),
+        None => Ok((woken, requeued)),
+    }
+}
+
 /// Wake any threads sleeping (PendingBlock::Sleep) that belong to `pid`.
 /// Called by sys_kill so that nanosleep is signal-interruptible: the thread
 /// wakes, sys_nanosleep re-checks pending signals, and returns EINTR.
 /// Lock order: SCHEDULER -> FUTEX_WAIT_QUEUE (same as wake_futex_waiters).
 pub(crate) fn wake_sleep_waiters_for_pid(pid: u64) {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
     let mut wq = FUTEX_WAIT_QUEUE.lock();
     let mut kept = VecDeque::with_capacity(wq.len());
     while let Some(t) = wq.pop_front() {
         let is_sleep = matches!(t.lock().pending_block, Some(PendingBlock::Sleep { .. }));
         if is_sleep {
-            let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
+            let t_pid = t.lock().process.lock().pid;
             match t_pid {
                 t_pid if t_pid == pid => {
                     t.lock().pending_block = None;
-                    sched.enqueue_with_boost(t, 4);
+                    crate::sched::wake_to_local(&t, 4);
                 }
                  _ => {
-                    kept.push_back(t);
-                }
-                _ => {
-                    // process.lock() contended — keep in queue for later
                     kept.push_back(t);
                 }
             }
@@ -989,13 +1651,13 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     if need_futex {
         // try_lock: never block the tick handler on SCHEDULER (a wedged
         // holder would stall timer delivery pre-EOI); retry next tick.
-        if let Some(mut sched) = SCHEDULER.try_lock() {
+        if let Some(_sched) = SCHEDULER.try_lock() {
         let mut wq = FUTEX_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
         while let Some(t) = wq.pop_front() {
             if futex_expired(&t, now) {
                 t.lock().pending_block = None;
-                sched.enqueue_with_boost(t, 4);
+                crate::sched::wake_to_local(&t, 4);
                 woken += 1;
             } else {
                 kept.push_back(t);
@@ -1007,13 +1669,13 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     // Syncobj deadlines.
     let need_syncobj = SYNCOBJ_WAIT_QUEUE.try_lock().map(|g| g.iter().any(|t| syncobj_expired(t, now))).unwrap_or(false);
     if need_syncobj {
-        if let Some(mut sched) = SCHEDULER.try_lock() {
+        if let Some(_sched) = SCHEDULER.try_lock() {
         let mut wq = SYNCOBJ_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
         while let Some(t) = wq.pop_front() {
             if syncobj_expired(&t, now) {
                 t.lock().pending_block = None;
-                sched.enqueue_with_boost(t, 4);
+                crate::sched::wake_to_local(&t, 4);
                 woken += 1;
             } else {
                 kept.push_back(t);
@@ -1025,13 +1687,13 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     // Epoll deadlines (same queue as pipes for broad fd-activity wakes).
     let need_epoll = PIPE_WAIT_QUEUE.try_lock().map(|g| g.iter().any(|t| epoll_expired(t, now))).unwrap_or(false);
     if need_epoll {
-        if let Some(mut sched) = SCHEDULER.try_lock() {
+        if let Some(_sched) = SCHEDULER.try_lock() {
         let mut wq = PIPE_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(wq.len());
         while let Some(t) = wq.pop_front() {
             if epoll_expired(&t, now) {
                 t.lock().pending_block = None;
-                sched.enqueue_with_boost(t, 4);
+                crate::sched::wake_to_local(&t, 4);
                 woken += 1;
             } else {
                 kept.push_back(t);
@@ -1057,6 +1719,11 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
             }
         }
     }
+    // Deferred device-completion wakes requested by INTx handlers
+    // (lock-free slots; see request_deferred_wake). Runs last and
+    // takes no locks of its own beyond the wake helper's -- the
+    // handler side never touches SCHEDULER.
+    woken += service_deferred_wakes();
     woken
 }
 
@@ -1157,8 +1824,8 @@ fn set_current_vfork_wait(v: Option<Arc<core::sync::atomic::AtomicU32>>) {
 pub(crate) fn release_vfork(proc: &Arc<SpinLock<Process>>) {
     let Some(done) = proc.lock().vfork_done.take() else { return; };
     done.store(1, Ordering::Release);
-    let sched = SCHEDULER.lock();
-    wake_midpark_cpus(|p| matches!(p, PendingBlock::VforkWait));
+    let _sched = SCHEDULER.lock();
+    wake_midpark_cpus(|_, p| matches!(p, PendingBlock::VforkWait));
     let mut wq = VFORK_WAIT_QUEUE.lock();
     let mut kept: VecDeque<ThreadHandle> = VecDeque::new();
     let mut woken: Vec<ThreadHandle> = Vec::new();
@@ -1185,7 +1852,7 @@ pub(crate) fn release_vfork(proc: &Arc<SpinLock<Process>>) {
     }
     *wq = kept;
     drop(wq);
-    drop(sched);
+    drop(_sched);
     for t in &woken {
         crate::sched::wake_to_local(t, 4);
     }
@@ -1213,13 +1880,13 @@ pub(crate) fn set_current_pending_block(pb: Option<PendingBlock>) {
 ///
 /// Lock order: SCHEDULER -> wait-queue, the established order (invariant 1).
 pub(crate) fn wake_blocked_for_pid(pid: u64) {
-    let mut sched = SCHEDULER.lock();
+    let _sched = SCHEDULER.lock();
 
     let mut sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
         let mut q = wq.lock();
         let mut kept = VecDeque::with_capacity(q.len());
         while let Some(t) = q.pop_front() {
-            let t_pid = t.lock().process.try_lock().map(|p| p.pid).unwrap_or(0);
+            let t_pid = t.lock().process.lock().pid;
             match t_pid {
                 t_pid if t_pid == pid => {
                     // Claim-gated (see wake_pipe_waiters): only enqueue
@@ -1234,14 +1901,10 @@ pub(crate) fn wake_blocked_for_pid(pid: u64) {
                         c
                     };
                     if claimed {
-                        sched.enqueue_with_boost(t, 4);
+                        crate::sched::wake_to_local(&t, 4);
                     }
                 }
                  _ => {
-                    kept.push_back(t);
-                }
-                _ => {
-                    // process.lock() contended — keep in queue for later
                     kept.push_back(t);
                 }
             }
@@ -1270,13 +1933,13 @@ pub(crate) fn wake_blocked_for_pid(pid: u64) {
 /// harmless.
 pub(crate) fn wake_jobcontrol_waiters() {
     {
-        let mut sched = SCHEDULER.lock();
+        let _sched = SCHEDULER.lock();
         let mut q = PIPE_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(q.len());
         while let Some(t) = q.pop_front() {
             if t.lock().pending_block == Some(PendingBlock::JobControl) {
                 t.lock().pending_block = None;
-                sched.enqueue_with_boost(t, 4);
+                crate::sched::wake_to_local(&t, 4);
             } else {
                 kept.push_back(t);
             }
@@ -1302,7 +1965,21 @@ pub(crate) fn remove_self_from_wait_queue(target: &PendingBlock) {
 pub(crate) fn remove_thread_from_wait_queue(cur: &ThreadHandle, target: &PendingBlock) {
     let same = |t: &ThreadHandle| alloc::sync::Arc::ptr_eq(t, cur);
     match target {
-        PendingBlock::Futex { .. } | PendingBlock::Sleep { .. } => {
+        PendingBlock::Futex { bitset, .. } => {
+            FUTEX_WAIT_QUEUE.lock().retain(|t| !same(t));
+            // Registry entries live exactly as long as the wait: drop them
+            // here, the one cleanup shared by resume and purge. Only marker
+            // waiters (bitset 0 = futex_waitv / PI-requeued) have entries, so
+            // ordinary futex wakes stay lock-free here. A WAIT_REQUEUE_PI
+            // waiter's first park is not a marker but it unregisters on
+            // return itself; a killed one is covered by the purge cleanup.
+            if *bitset == 0 {
+                let tid = cur.lock().id;
+                pi_requeue_unregister(tid);
+                waitv_unregister(tid);
+            }
+        }
+        PendingBlock::Sleep { .. } => {
             FUTEX_WAIT_QUEUE.lock().retain(|t| !same(t));
         }
         PendingBlock::EpollWait { .. }
@@ -1323,6 +2000,9 @@ pub(crate) fn remove_thread_from_wait_queue(cur: &ThreadHandle, target: &Pending
         PendingBlock::VforkWait => {
             VFORK_WAIT_QUEUE.lock().retain(|t| !same(t));
         }
+        PendingBlock::KpiMutex { .. } => {
+            MUTEX_WAIT_QUEUE.lock().retain(|t| !same(t));
+        }
         PendingBlock::SocketWait { id, .. } => {
             crate::arch::x86_64::syscalls::net::socket_wq_remove(*id, cur);
         }
@@ -1336,21 +2016,98 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
     if is_zombie {
         exit_current_thread(0);
     }
-    // Check for pending signals before parking. A child may have exited
-    // between sys_wait4's pending check and this call, setting SIGCHLD on
-    // the parent. If we park now, the wake from exit_current_thread is lost
-    // (it already swept CHILD_WAIT_QUEUE when it was empty) and the parent
-    // sleeps forever. Checking here catches the race: if a signal is pending,
-    // don't block—let it be delivered on return to user mode.
+    // Interrupt check before parking. A signal that arrived between the
+    // caller's readiness check and this park must not be slept through:
+    // return without parking and let the caller / syscall-exit path act
+    // (EINTR + delivery at the user boundary). Masked signals NEVER
+    // interrupt: the old SIGCHLD-bit-only check ignored `sigmask`, so a
+    // process with blocked SIGCHLD (a stale bit from an unreaped child)
+    // instant-returned from every park forever — futex waiters spun at
+    // 100% CPU returning fake-success. Lost-wakeup closure for the
+    // underlying conditions (futex value, PIPE_WAKE_SEQ, zombie probe,
+    // vfork flag, socket readiness) lives in the smp park arms'
+    // register-then-recheck, not here.
+    //
+    // Per-variant policy:
+    // - VforkWait: never. Uninterruptible by design (Ferrite
+    //   wait_uninterruptible; audit B2) — `park_vfork_done` re-tests the
+    //   sticky done flag. Unchanged.
+    // - ChildWait: raw SIGCHLD bit, mask-independent. wait4/waitid reap by
+    //   scanning children, not by signal delivery; parking while the bit
+    //   is set loses the exit wake that already swept the queue. (The
+    //   proc.rs pre-park check already loops on the bit;
+    //   this is belt, and the park arm reprobes for a zombie.)
+    // - Sleep/IoWait/Syncobj/VirtgpuFence/JobControl: never early-return.
+    //   Internal cond waits (blk completion, SleepMutex slices, DRM fence
+    //   polls, io_uring workers, job-control stop) loop on their condition
+    //   in-kernel and never reach a user boundary to clear the bit, so an
+    //   early return turns a stale pending bit into a permanent spin.
+    //   Signal wakes still arrive via wake_blocked_for_pid /
+    //   wake_parked_for_pid sweeps; nanosleep/poll check `ready` themselves
+    //   before/after.
+    // - PipeWait/PipeWaitDeadline/Input/Keyboard: never early-return
+    //   (GOAL-2, DESIGN §5.6). These are byte-stream reader loops
+    //   (pty master/slave, pipe, tty, evdev) whose loops re-check
+    //   readiness and re-park; they have no EINTR return of their own,
+    //   so an early return only spins in-kernel (observed: pid1
+    //   ptyrun, unmasked stale SIGCHLD bit, 31+ earlyrets, never
+    //   reaching a user boundary to clear the bit) without delivering
+    //   anything. Parking for real defers delivery to the syscall
+    //   return -- which is also Linux's shape for an ignored SIGCHLD
+    //   (read(2) is not interrupted by it). Signal wakes still arrive
+    //   via the queue sweeps in wake_blocked_for_pid (all reader
+    //   queues are swept) and wake_parked_for_pid mid-park clears;
+    //   loops that DO own a ready check (pause/sigsuspend pre-park,
+    //   poll pre-park) EINTR on their next iteration regardless.
+    //   Lost-wakeup closure is the park arms' PIPE_WAKE_SEQ /
+    //   input-pending reprobe, unchanged.
+    // - Everything else (Futex/EpollWait/SocketWait): return iff any
+    //   unmasked signal is pending (thread or process). Callers EINTR
+    //   (futex Patch 2, epoll post-park check, poll ready checks).
     {
-        let t = current_thread().expect("block_current_thread: no current thread");
-        let proc = t.lock().process.clone();
-        let p = proc.lock();
-        // VforkWait excepted: an unrelated child's SIGCHLD must not
-        // release a suspended vfork parent early (Ferrite's
-        // wait_uninterruptible ignores non-fatal signals; audit B2).
-        // park_vfork_done's loop re-tests the sticky flag regardless.
-        if !matches!(target, PendingBlock::VforkWait) && p.pending & (1u64 << 16) != 0 {
+        let interrupt = match target {
+            PendingBlock::VforkWait
+            | PendingBlock::Sleep { .. }
+            | PendingBlock::IoWait { .. }
+            | PendingBlock::Syncobj { .. }
+            | PendingBlock::VirtgpuFence { .. }
+            | PendingBlock::PipeWait
+            | PendingBlock::PipeWaitDeadline { .. }
+            | PendingBlock::Input { .. }
+            | PendingBlock::Keyboard
+            | PendingBlock::JobControl
+            | PendingBlock::KpiMutex { .. } => false,
+            PendingBlock::ChildWait => {
+                let t = current_thread().expect("block_current_thread: no current thread");
+                let proc = {
+                    let g = t.lock();
+                    g.process.clone()
+                };
+                proc.lock().pending & (1u64 << 16) != 0
+            }
+            _ => crate::tasks::signal_ready() != 0,
+        };
+        if interrupt {
+            // TEMP-DIAG (GOAL): count early returns; delete after the
+            // FF/Chromium verification runs.
+            static EARLY: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if EARLY.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+                let t = current_thread().expect("block_current_thread: no current thread");
+                let (tid, pid, mask, tpend, ppending) = {
+                    let proc = {
+                        let g = t.lock();
+                        (g.id, g.sigmask, g.pending, g.process.clone())
+                    };
+                    let (tid, mask, tpend, proc) = proc;
+                    let p = proc.lock();
+                    (tid, p.pid, mask, tpend, p.pending)
+                };
+                crate::dprintln!(
+                    "[earlyret] pid={} tid={} block={:?} ppending={:#x} tpending={:#x} sigmask={:#x}",
+                    pid, tid, target, ppending, tpend, mask
+                );
+            }
             return;
         }
     }
@@ -1388,6 +2145,10 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
         PendingBlock::VirtgpuFence { .. } => crate::prof::P::ParkVirtgpuFence,
         PendingBlock::IoWait { .. } => crate::prof::P::ParkIoWait,
         PendingBlock::VforkWait => crate::prof::P::ParkVforkWait,
+        // The sleeping-mutex park shares the Sleep span: the prof park
+        // enum lives outside this change's surface and the wait shape
+        // (blocked in block_current_thread until a wake) is identical.
+        PendingBlock::KpiMutex { .. } => crate::prof::P::ParkSleep,
     });
     unsafe {
         // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).

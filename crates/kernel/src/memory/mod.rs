@@ -2,7 +2,6 @@ use crate::{arch::sync::spinlock::SpinLock, memory::frame::BootInfoFrameAllocato
 
 pub mod dma;
 pub mod frame;
-pub mod heap;
 pub mod dsocache;
 pub mod mmio;
 pub mod space;
@@ -11,16 +10,16 @@ pub mod filemmap;
 pub mod vmalloc;
 pub mod uaccess;
 
-/// Tier-1 (irqsave, non-preemptible) buddy lock. Converted from
-/// RawSpinLock after the ffh_v38/1cpu_2 guard-leak class: a
-/// preemptible holder preempted mid-section (e.g. inside clone's
-/// stack allocation) could starve indefinitely behind fresh
-/// higher-priority work while every other CPU spun on it, and
-/// guards abandoned across exec-morph/exit stack switches leaked
-/// forever (dealloc phase=5 with lock still held). Non-preemptible
-/// sections are short and fault-free by audit (HHDM meta touches
-/// only, no allocation, no parking); a fault inside one now
-/// reentry-panics loudly instead of leaking silently.
+/// Buddy lock: RawSpinLock (preemptible holder) + FrameNoPreempt
+/// sections. A tier-1 (irqsave) conversion was TRIED and REVERTED
+/// (51ae21b): demand paging re-enters the buddy allocator on the same
+/// CPU from inside a FRAME section (PF during install), so irqsave
+/// (cli) semantics self-deadlock; do not retry without proving every
+/// section fault-free. The ffh_v38 guard-leak class is instead
+/// covered by FrameNoPreempt around alloc/dealloc (a tick cannot
+/// deschedule a holder mid-section) and by the RAWSPIN same-tid
+/// reentry detector naming both sites. Sections must stay short and
+/// allocation-free on their own behalf (HHDM meta touches only).
 pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFrameAllocator> =
     crate::arch::sync::spinlock::RawSpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
 

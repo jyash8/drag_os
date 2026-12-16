@@ -107,10 +107,71 @@ impl SectorReader for FileReader {
         }
         Ok(())
     }
-    fn write_sector(&self, _sector: u64, _data: &[u8]) -> Result<(), &'static str> {
-        Err("read-only image")
+    /// Write-through to the backing file. The `FileNode` owns its own
+    /// locking (`Ext4Node::write_at` takes the inode lock internally), so —
+    /// exactly like the read path above — this reader adds no lock of its
+    /// own and never holds one across the write.
+    fn write_sector(&self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        if data.len() != 512 {
+            return Err("bad sector buffer size");
+        }
+        let off = sector * 512;
+        if off + 512 > self.size {
+            return Err("write past end of image");
+        }
+        let n = self
+            .node
+            .write_at(off as usize, data)
+            .map_err(errno_label)?;
+        if n != 512 {
+            return Err("short write");
+        }
+        Ok(())
+    }
+    fn write_sectors(&self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        if data.len() % 512 != 0 {
+            return Err("data size not a multiple of sector size");
+        }
+        let off = sector * 512;
+        if off + data.len() as u64 > self.size {
+            return Err("write past end of image");
+        }
+        let n = self
+            .node
+            .write_at(off as usize, data)
+            .map_err(errno_label)?;
+        if n != data.len() {
+            return Err("short write");
+        }
+        Ok(())
     }
     fn capacity(&self) -> u64 {
         self.size
+    }
+}
+
+/// Stable label for an errno returned by the backing `FileNode`.
+///
+/// `SectorReader`'s error type is `&'static str`, so the numeric errno cannot
+/// cross the trait boundary; mapping it to a distinct label keeps a read-only
+/// or out-of-space backing file diagnosable instead of collapsing every
+/// failure into one string. Callers that need the numeric errno (vfat maps
+/// reader failures to `EIO`) still see a failure, never a fake success.
+fn errno_label(errno: u64) -> &'static str {
+    use crate::arch::x86_64::syscalls::{EACCES, EINVAL, EIO, ENOMEM, EROFS};
+    /// `ENOSPC` (28), not in `syscalls::mod`'s table (same shape as
+    /// `vfat::ENOSPC`).
+    const ENOSPC: u64 = (-28i64) as u64;
+    /// `EFBIG` (27), likewise.
+    const EFBIG: u64 = (-27i64) as u64;
+    match errno {
+        EROFS => "read-only image",
+        EACCES => "permission denied",
+        ENOSPC => "no space left on image",
+        EFBIG => "file too large",
+        EINVAL => "invalid write",
+        ENOMEM => "out of memory",
+        EIO => "io error",
+        _ => "write failed",
     }
 }

@@ -304,6 +304,76 @@ fn input_evdev_ioctl(cmd: u64, argp: u64, dev: usize, reader_key: usize) -> u64 
     }
 }
 
+/// `<linux/fb.h>` wire layouts (x86_64): fb_bitfield=12B,
+/// fb_var_screeninfo=160B, fb_fix_screeninfo=80B — host-verified against
+/// the system header (artifacts/u7f-prep/fb_sizes.{c,txt}); the const
+/// asserts below re-pin the sizes in-kernel so a layout edit fails here.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FbBitfield {
+    offset: u32,
+    length: u32,
+    msb_right: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FbVarScreeninfo {
+    xres: u32,
+    yres: u32,
+    xres_virtual: u32,
+    yres_virtual: u32,
+    xoffset: u32,
+    yoffset: u32,
+    bits_per_pixel: u32,
+    grayscale: u32,
+    red: FbBitfield,
+    green: FbBitfield,
+    blue: FbBitfield,
+    transp: FbBitfield,
+    nonstd: u32,
+    activate: u32,
+    height: u32,
+    width: u32,
+    accel_flags: u32,
+    pixclock: u32,
+    left_margin: u32,
+    right_margin: u32,
+    upper_margin: u32,
+    lower_margin: u32,
+    hsync_len: u32,
+    vsync_len: u32,
+    sync: u32,
+    vmode: u32,
+    rotate: u32,
+    colorspace: u32,
+    reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FbFixScreeninfo {
+    id: [u8; 16],
+    smem_start: u64,
+    smem_len: u32,
+    type_: u32, // FB_TYPE_PACKED_PIXELS = 0
+    type_aux: u32,
+    visual: u32, // FB_VISUAL_TRUECOLOR = 2
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    line_length: u32,
+    mmio_start: u64,
+    mmio_len: u32,
+    accel: u32,
+    capabilities: u16,
+    reserved: [u16; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<FbBitfield>() == 12);
+const _: () = assert!(core::mem::size_of::<FbVarScreeninfo>() == 160);
+const _: () = assert!(core::mem::size_of::<FbFixScreeninfo>() == 80);
+
 pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
     let arc_opt = {
         if let Some(proc) = crate::tasks::current_process() {
@@ -346,6 +416,20 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
                 let file_id = *file_id;
                 drop(open_file);
                 return crate::drivers::drm::drm_ioctl_file(cmd, argp, minor, file_id);
+            }
+            crate::fs::vfs::VNode::FsNode { node, .. } => {
+                // V4L2: /dev/video* is an FsNode wrapper over the media
+                // core. Clone the per-open state out, drop the guard
+                // (DQBUF/read can block), then dispatch.
+                let video = node
+                    .as_any()
+                    .downcast_ref::<crate::drivers::media::videodev::VideoNode>()
+                    .map(|v| v.file().clone());
+                if let Some(file) = video {
+                    let nonblock = open_file.flags & 0o4000 != 0;
+                    drop(open_file);
+                    return crate::drivers::media::videodev::video_ioctl(&file, cmd, argp, nonblock);
+                }
             }
             crate::fs::vfs::VNode::DmaBuf(_) => {
                 drop(open_file);
@@ -410,9 +494,27 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
         return r;
     }
 
-    // Framebuffer ioctls: FBIOGET_VSCREENINFO = 0x4600, FBPUT_VSCREENINFO = 0x4601, FBIOGET_FSCREENINFO = 0x4602
+    // Framebuffer ioctls (<linux/fb.h>): FBIOGET_VSCREENINFO=0x4600,
+    // FBIOPUT_VSCREENINFO=0x4601, FBIOGET_FSCREENINFO=0x4602,
+    // FBIOPAN_DISPLAY=0x4606, FBIOBLANK=0x4611. Placement unchanged:
+    // still not gated on VNode::FbDevice (pre-existing fallthrough).
+    if cmd == 0x4606 {
+        // FBIOPAN_DISPLAY: arg -> fb_var_screeninfo. One virtual page,
+        // no hardware panning to apply: validate like Linux, accept,
+        // no-op (xoffset/yoffset intentionally ignored).
+        if !validate_user_read_range(argp, core::mem::size_of::<FbVarScreeninfo>()) {
+            return EFAULT;
+        }
+        return 0;
+    }
+    if cmd == 0x4611 {
+        // FBIOBLANK: arg is the blank level BY VALUE, not a pointer —
+        // never dereference it. No blanking implemented (screen stays
+        // on); accept-and-ignore so probe paths don't fail spuriously.
+        return 0;
+    }
     if cmd == 0x4600 || cmd == 0x4601 {
-        if !validate_user_write_range(argp, 28) {
+        if !validate_user_write_range(argp, core::mem::size_of::<FbVarScreeninfo>()) {
             return EFAULT;
         }
         let (w, h, stride) = unsafe {
@@ -420,30 +522,58 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
                 .map(|fb| (fb.width as u32, fb.height as u32, fb.stride as u32))
                 .unwrap_or((1280, 800, 1280))
         };
-        let ptr = argp as *mut u32;
+        // Existing field values preserved (xres_virtual=stride from the
+        // old 28B stub); everything else zero except the bitfields.
+        // 32bpp u32 LE pixel is 0xAARRGGBB in memory (Display packs
+        // R<<16|G<<8|B — graphics/color.rs `as_u32_bgr`), hence:
+        let var = FbVarScreeninfo {
+            xres: w,
+            yres: h,
+            xres_virtual: stride,
+            yres_virtual: h,
+            bits_per_pixel: 32,
+            red: FbBitfield { offset: 16, length: 8, msb_right: 0 },
+            green: FbBitfield { offset: 8, length: 8, msb_right: 0 },
+            blue: FbBitfield { offset: 0, length: 8, msb_right: 0 },
+            transp: FbBitfield { offset: 24, length: 8, msb_right: 0 },
+            ..Default::default()
+        };
         unsafe {
-            core::ptr::write_bytes(argp as *mut u8, 0, 28);
-            *ptr.add(0) = w;      // xres
-            *ptr.add(1) = h;      // yres
-            *ptr.add(2) = stride; // xres_virtual
-            *ptr.add(3) = h;      // yres_virtual
-            *ptr.add(6) = 32;     // bits_per_pixel
+            // SAFETY: argp validated for exactly size_of::<FbVarScreeninfo>()
+            // writable bytes above; `var` is a live stack value of that size.
+            core::ptr::copy_nonoverlapping(
+                &var as *const FbVarScreeninfo as *const u8,
+                argp as *mut u8,
+                core::mem::size_of::<FbVarScreeninfo>(),
+            );
         }
         return 0;
     }
     if cmd == 0x4602 {
-        if !validate_user_write_range(argp, 80) {
+        if !validate_user_write_range(argp, core::mem::size_of::<FbFixScreeninfo>()) {
             return EFAULT;
         }
-        let line_len = unsafe {
+        let (line_len, smem_start, smem_len) = unsafe {
             crate::graphics::FRAMEBUFFER_INFO
-                .map(|fb| (fb.stride * 4) as u32)
-                .unwrap_or(1280 * 4)
+                .map(|fb| ((fb.stride * 4) as u32, fb.address.0, fb.size as u32))
+                .unwrap_or((1280 * 4, 0, 1280 * 4 * 800))
         };
-        let ptr = argp as *mut u32;
+        let mut fix = FbFixScreeninfo {
+            smem_start,
+            smem_len,
+            visual: 2, // FB_VISUAL_TRUECOLOR; type=0=FB_TYPE_PACKED_PIXELS via Default
+            line_length: line_len,
+            ..Default::default()
+        };
+        fix.id[..10].copy_from_slice(b"DragOS GOP");
         unsafe {
-            core::ptr::write_bytes(argp as *mut u8, 0, 80);
-            *ptr.add(12) = line_len; // line_length / pitch
+            // SAFETY: argp validated for exactly size_of::<FbFixScreeninfo>()
+            // writable bytes above; `fix` is a live stack value of that size.
+            core::ptr::copy_nonoverlapping(
+                &fix as *const FbFixScreeninfo as *const u8,
+                argp as *mut u8,
+                core::mem::size_of::<FbFixScreeninfo>(),
+            );
         }
         return 0;
     }
@@ -557,6 +687,10 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
         // ponytail: _IO — argp IS the flags value (O_RDWR|O_NOCTTY...), not
         // a pointer. Reading it as a pointer EFAULTs (sshd passes ~0).
         let peer_flags = argp & 0xFFFF;
+        // Linux ptm_open_peer: get_unused_fd_flags(O_RDWR | (flags & O_CLOEXEC)).
+        // The 0xFFFF mask above deliberately drops the high flag bits from
+        // the OpenFile status word, so FD_CLOEXEC is taken from the raw arg.
+        let cloexec = (argp & 0o2000000) != 0; // O_CLOEXEC
         let pty = if let Some(arc_vnode) = &arc_opt {
             let of = arc_vnode.lock();
             match &of.vnode {
@@ -587,11 +721,12 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
         for (i, slot) in p.fd_table.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(slave);
+                p.fd_cloexec[i] = cloexec;
                 return i as u64;
             }
         }
         p.fd_table.push(Some(slave));
-        p.fd_cloexec.push(false);
+        p.fd_cloexec.push(cloexec);
         return (p.fd_table.len() - 1) as u64;
     }
     // TIOCPKT = 0x5420 / TIOCGPKT = 0x80045438
@@ -1135,6 +1270,10 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
                     available =
                         crate::arch::x86_64::syscalls::net::udp_fionread(udp);
                 }
+                crate::fs::vfs::VNode::Inotify(st) => {
+                    available =
+                        crate::fs::inotify::queued_bytes(st) as i32;
+                }
                 _ => {}
             }
         }
@@ -1143,7 +1282,7 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
         }
         // TEMP-DIAG (ffspin): FIONREAD result trace for Firefox (pid 8);
         // REMOVE with the other ff traces after diagnosis.
-        if crate::tasks::get_current_pid() == 8 {
+        if matches!(crate::tasks::get_current_pid(), 6 | 10) {
             use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static N: AtomicU64 = AtomicU64::new(0);
             let n = N.fetch_add(1, Relaxed);

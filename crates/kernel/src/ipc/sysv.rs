@@ -37,6 +37,24 @@ pub const IPC_RMID: i32 = 0;
 pub const IPC_SET: i32 = 1;
 pub const IPC_STAT: i32 = 2;
 
+// semctl(2) commands -- Linux uapi <linux/sem.h> (values 11..=20).
+// These MUST be named constants: a bare identifier used as a match arm
+// pattern is an irrefutable BINDING that silently swallows every later
+// arm (same class as the DRM GETFB dispatcher regression, AGENTS.md §0).
+pub const GETPID: i32 = 11;
+pub const GETVAL: i32 = 12;
+pub const GETALL: i32 = 13;
+pub const GETNCNT: i32 = 14;
+pub const GETZCNT: i32 = 15;
+pub const SETVAL: i32 = 16;
+pub const SETALL: i32 = 17;
+pub const SEM_STAT: i32 = 18;
+pub const SEM_INFO: i32 = 19;
+pub const SEM_STAT_ANY: i32 = 20;
+
+/// Maximum semaphore value -- Linux <linux/sem.h> SEMVMX.
+pub const SEMVMX: i32 = 32767;
+
 pub const SHM_R: i32 = 0o400;
 pub const SHM_W: i32 = 0o200;
 pub const SHM_RDONLY: i32 = 0o10000;
@@ -212,30 +230,74 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
     let pt_flags = PageTableFlags::USER | PageTableFlags::WRITABLE | PageTableFlags::SHARED;
 
     // mm-write before any VMA-list mutation (remove_range/insert below),
-    // held through the PTE install — same ordering as mmap_file.
+    // held through the PTE install and any rollback -- same ordering as
+    // mmap_file.
     let mm_arc = current_thread().map(|t| t.lock().mm_lock.clone());
     let _mm_guard = mm_arc.as_ref().map(|l| l.write());
-    let (vaddr, cr3) = match with_current_process(|p| {
-        let mut vg = p.mm.vmas.lock();
-        let base = if shmaddr != 0 && (shmflg & SHM_RDONLY) == 0 {
-            let start = align_down(shmaddr, PAGE_SIZE);
-            let end = start + aligned_len;
-            let _ = vg.remove_range(start, end);
-            start
-        } else {
-            let base = vg
-                .find_range(p.mmap_base.0, aligned_len)
-                .unwrap_or(p.mmap_base.0);
-            match base.checked_add(aligned_len) {
-                Some(nb) => p.mmap_base = VirtAddr(nb),
-                None => return Err(()),
+
+    // Phase 1: pick the address only. The VMA-list lock must NOT be held
+    // across the unmap below: unmap_user_range's device-range snapshot
+    // takes the same vmas lock (same-CPU reentry).
+    let (vaddr, cr3, fixed_range) =
+        match with_current_process(|p| -> Result<(u64, PhysAddr, Option<(u64, u64)>), u64> {
+            let mut vg = p.mm.vmas.lock();
+            if shmaddr != 0 && (shmflg & SHM_RDONLY) == 0 {
+                let start = align_down(shmaddr, PAGE_SIZE);
+                // Never attach into the kernel half: the fixed branch
+                // below unmaps and remaps this range, and the page tables
+                // share the kernel half, so a HEAP/HHDM address would
+                // clear kernel PTEs and free live kernel frames. Linux
+                // rejects addr > TASK_SIZE with EINVAL (get_unmapped_area).
+                if !crate::memory::space::is_user_range(start, aligned_len as usize) {
+                    return Err(EINVAL as u64);
+                }
+                let end = start.checked_add(aligned_len).ok_or(ENOMEM as u64)?;
+                Ok((start, p.cr3, Some((start, end))))
+            } else {
+                let base = vg
+                    .find_range(p.mmap_base.0, aligned_len)
+                    .unwrap_or(p.mmap_base.0);
+                // Exhausted address space can push mmap_base past the
+                // user limit; never map into the kernel half.
+                if !crate::memory::space::is_user_range(base, aligned_len as usize) {
+                    return Err(ENOMEM as u64);
+                }
+                match base.checked_add(aligned_len) {
+                    Some(nb) => p.mmap_base = VirtAddr(nb),
+                    None => return Err(ENOMEM as u64),
+                }
+                Ok((base, p.cr3, None))
             }
-            base
+        }) {
+            Ok(x) => x,
+            Err(e) => return e,
         };
 
+    // Fixed-address attach replaces like MAP_FIXED: unmap the old range
+    // (splitting any huge PMD inside) while the OLD VMAs are still listed
+    // -- unmap_user_range classifies Device ranges from the live list --
+    // and only then drop the replaced VMAs. A VMA-only remove_range left
+    // stale present leaves (and any promoted PMD) in place, so map_range
+    // failed AlreadyMapped and the caller was handed the OLD mapping
+    // (docs/thp-maprange-audit.md row 25 / sketch 1).
+    if let Some((start, end)) = fixed_range {
+        let to_free = unmap_user_range(start, end, shared::boot::boot_info::HHDM_BASE.0);
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            None => crate::memory::space::free_frame_batch(&to_free),
+        }
+    }
+
+    // Phase 2: replace the VMA range (fixed only) and record the
+    // attachment; both are rolled back if the install below fails.
+    if with_current_process(|p| -> Result<(), ()> {
+        let mut vg = p.mm.vmas.lock();
+        if fixed_range.is_some() {
+            let _ = vg.remove_range(vaddr, vaddr + aligned_len);
+        }
         let vma = Vma {
-            start: base,
-            end: base + aligned_len,
+            start: vaddr,
+            end: vaddr + aligned_len,
             prot: 3,
             flags: 0,
             kind: VmaKind::Shm { shmid },
@@ -244,15 +306,16 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
             return Err(());
         }
         p.shm_attachments.push(shmid);
-        Ok((base, p.cr3))
-    }) {
-        Ok(x) => x,
-        Err(_) => return ENOMEM as u64,
-    };
+        Ok(())
+    })
+    .is_err()
+    {
+        return ENOMEM as u64;
+    }
 
     let mut mapper = mapper_for(cr3);
     let mut alloc = FRAME_ALLOCATOR.lock();
-    let _ = mapper.map_range(
+    let installed = mapper.map_range(
         &mut *alloc,
         VirtAddr(vaddr),
         seg.phys,
@@ -260,6 +323,23 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
         pt_flags,
     );
     drop(alloc);
+    if installed.is_err() {
+        // Roll the (possibly partial) install and the VMA/attachment
+        // bookkeeping back; nattch is NOT bumped. SHARED leaves clear
+        // without puts -- the segment owns their frames.
+        let to_free = unmap_user_range(vaddr, vaddr + aligned_len, shared::boot::boot_info::HHDM_BASE.0);
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            None => crate::memory::space::free_frame_batch(&to_free),
+        }
+        with_current_process(|p| {
+            let _ = p.mm.vmas.lock().remove_range(vaddr, vaddr + aligned_len);
+            if let Some(pos) = p.shm_attachments.iter().rposition(|&x| x == shmid) {
+                p.shm_attachments.remove(pos);
+            }
+        });
+        return ENOMEM as u64;
+    }
     // Attach accounting: shmdt decrements on detach (and process exit
     // drains shm_attachments via shm_dec_nattch); without this increment
     // nattch stayed 0 forever and the first detach wrapped fetch_sub.
@@ -778,31 +858,52 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg_ptr: u64) -> u64 {
         }
         SETVAL => {
             let mut v = a.values.lock();
+            // Linux (semctl_main, SETVAL) checks the value range BEFORE the
+            // semnum range: an out-of-range value is ERANGE even when
+            // semnum is also invalid (verified against host Linux).
+            let val = arg_ptr as i32;
+            if val < 0 || val > SEMVMX {
+                return ERANGE as u64;
+            }
             if semnum < 0 || semnum as usize >= v.len() {
                 return EINVAL as u64;
             }
-            v[semnum as usize] = arg_ptr as i32;
+            v[semnum as usize] = val;
             0
         }
         GETALL => {
             let v = a.values.lock();
-            if !validate_user_range(arg_ptr, v.len() * 4, true) {
+            // Linux copies one `unsigned short` per semaphore.
+            if !validate_user_range(arg_ptr, v.len() * 2, true) {
                 return EFAULT as u64;
             }
-            let slice = unsafe { core::slice::from_raw_parts_mut(arg_ptr as *mut i32, v.len()) };
+            // SAFETY: validate_user_range above proved the whole array
+            // writable by the caller.
+            let slice = unsafe { core::slice::from_raw_parts_mut(arg_ptr as *mut u16, v.len()) };
             for (i, x) in v.iter().enumerate() {
-                slice[i] = *x;
+                slice[i] = *x as u16;
             }
             0
         }
         SETALL => {
             let mut v = a.values.lock();
-            if !validate_user_range(arg_ptr, v.len() * 4, false) {
+            // Linux copies one `unsigned short` per semaphore.
+            if !validate_user_range(arg_ptr, v.len() * 2, false) {
                 return EFAULT as u64;
             }
-            let slice = unsafe { core::slice::from_raw_parts(arg_ptr as *const i32, v.len()) };
+            // SAFETY: validate_user_range above proved the whole array
+            // readable by the caller.
+            let slice = unsafe { core::slice::from_raw_parts(arg_ptr as *const u16, v.len()) };
+            // Linux validates every element (0..=SEMVMX) before applying
+            // any of them; an out-of-range element is ERANGE with the
+            // array left unchanged.
+            for x in slice.iter() {
+                if *x as i32 > SEMVMX {
+                    return ERANGE as u64;
+                }
+            }
             for (i, x) in slice.iter().enumerate() {
-                v[i] = *x;
+                v[i] = *x as i32;
             }
             0
         }

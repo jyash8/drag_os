@@ -44,13 +44,13 @@ pub fn resolve(rel: &str) -> Option<Arc<dyn FileNode>> {
             (
                 String::from("c226:0"),
                 Arc::new(SysFile { writable: false,
-                    data: b"I:1000\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:master-of-seat:uaccess:\nV:1\n".to_vec(),
+                    data: b"I:1000\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:master-of-seat:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n".to_vec(),
                 }),
             ),
             (
                 String::from("c226:128"),
                 Arc::new(SysFile { writable: false,
-                    data: b"I:1001\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nV:1\n".to_vec(),
+                    data: b"I:1001\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n".to_vec(),
                 }),
             ),
         ];
@@ -60,7 +60,7 @@ pub fn resolve(rel: &str) -> Option<Arc<dyn FileNode>> {
             caps_guard.values().any(|c| c.rel != 0)
         };
         if has_mouse {
-            let mice_content = "I:6792955\nE:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_INPUT_POINTER=1\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nV:1\n";
+            let mice_content = "I:6792955\nE:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_INPUT_POINTER=1\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n";
             children.push((
                 String::from("c13:63"),
                 Arc::new(SysFile { writable: false,
@@ -102,12 +102,12 @@ pub fn resolve(rel: &str) -> Option<Arc<dyn FileNode>> {
         if major == 226 {
             // DRM card
             if minor == 0 {
-                let content = "I:1000\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:master-of-seat:uaccess:\nV:1\n";
+                let content = "I:1000\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:master-of-seat:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n";
                 return Some(Arc::new(SysFile { writable: false,
                     data: content.as_bytes().to_vec(),
                 }));
             } else if minor == 128 {
-                let content = "I:1001\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nV:1\n";
+                let content = "I:1001\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n";
                 return Some(Arc::new(SysFile { writable: false,
                     data: content.as_bytes().to_vec(),
                 }));
@@ -115,7 +115,7 @@ pub fn resolve(rel: &str) -> Option<Arc<dyn FileNode>> {
         } else if major == 13 {
             // Input device: minor = 64 + dev_id, or minor = 63 for mice
             if minor == 63 {
-                let mice_content = "I:6792955\nE:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_INPUT_POINTER=1\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nV:1\n";
+                let mice_content = "I:6792955\nE:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_INPUT_POINTER=1\nE:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n";
                 return Some(Arc::new(SysFile { writable: false,
                     data: mice_content.as_bytes().to_vec(),
                 }));
@@ -156,7 +156,7 @@ fn generate_input_udev_node(
             s.push_str("E:ID_INPUT_MOUSE=1\nE:ID_INPUT_POINTER=1\n");
         }
     }
-    s.push_str("E:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nV:1\n");
+    s.push_str("E:ID_SEAT=seat0\nE:TAGS=:seat:seat0:uaccess:\nE:USEC_INITIALIZED=1000000\nV:1\n");
 
     Some(Arc::new(SysFile { writable: false,
         data: s.into_bytes(),

@@ -7,3 +7,10 @@ rustflags = [
 
 [unstable]
 panic-abort-tests = true
+
+[env]
+# smoltcp's build script defaults IFACE_MAX_ADDR_COUNT to 2; the kernel
+# interface needs 5 (2 v4 + fec0::15, ::1, fe80::15 v6). Silently ignored
+# pushes (let _ = addrs.push(...)) if this is not set.
+SMOLTCP_IFACE_MAX_ADDR_COUNT = "8"
+

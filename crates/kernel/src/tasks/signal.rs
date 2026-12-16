@@ -1,10 +1,100 @@
 use super::*;
 
+use crate::arch::x86_64::abi::StackT;
+
 pub enum Delivery {
     None,
     Handled,
     Die(i32),
     Stopped,
+}
+
+// ── Alternate signal stack (sigaltstack(2), SA_ONSTACK) ─────────────────
+// Linux uapi values: include/uapi/linux/signal.h + asm-generic/signal-defs.h.
+/// `ss_flags`: the thread is executing on the alternate stack. Read-only:
+/// derived from the user stack pointer, never stored (Linux `sas_ss_flags`).
+pub const SS_ONSTACK: i32 = 1;
+/// `ss_flags`: no alternate stack is installed.
+pub const SS_DISABLE: i32 = 2;
+/// `ss_flags`: disarm the alternate stack while a handler runs; sigreturn
+/// re-arms it from the ucontext saved at delivery. Linux `(1U << 31)`.
+pub const SS_AUTODISARM: i32 = i32::MIN;
+/// `sa_flags`: run the handler on the alternate stack.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+/// Minimum `ss_size` for an enabled alternate stack. Linux keeps the
+/// historical 2048 even though an XSAVE signal frame can exceed it.
+pub const MINSIGSTKSZ: u64 = 2048;
+
+/// Linux `__on_sig_stack`: `sp` lies inside `(ss_sp, ss_sp + ss_size]`.
+/// The half-open-at-the-bottom interval is why `sp == ss_sp + ss_size`
+/// (the initial frame top) counts as on-stack.
+pub fn on_sig_stack_raw(ss: &StackT, sp: u64) -> bool {
+    ss.ss_size != 0 && sp > ss.ss_sp && sp - ss.ss_sp <= ss.ss_size
+}
+
+/// Linux `on_sig_stack`: like [`on_sig_stack_raw`], but an
+/// `SS_AUTODISARM` stack reports "not on it": by construction it is
+/// disarmed for the whole handler, so the kernel cannot be on it unless
+/// user state is corrupted.
+pub fn on_sig_stack(ss: &StackT, sp: u64) -> bool {
+    if ss.ss_flags & SS_AUTODISARM != 0 {
+        return false;
+    }
+    on_sig_stack_raw(ss, sp)
+}
+
+/// Linux `sas_ss_flags`: the read-only view of the alternate stack at `sp`.
+pub fn sas_ss_flags(ss: &StackT, sp: u64) -> i32 {
+    if ss.ss_size == 0 {
+        return SS_DISABLE;
+    }
+    if on_sig_stack(ss, sp) {
+        SS_ONSTACK
+    } else {
+        0
+    }
+}
+
+/// Linux `do_sigaltstack`: install `new` (when `Some`) on `t` and return the
+/// previous settings. `sp` is the caller's user stack pointer; `SS_ONSTACK`
+/// in the returned flags is derived from it, never stored.
+///
+/// The errno order is Linux's: `EPERM` while running on the stack, `EINVAL`
+/// for unknown flag bits, `ENOMEM` for an undersized enabled stack. The
+/// no-op short-circuit is also Linux's: an identical request succeeds
+/// before the size check.
+pub fn do_sigaltstack(t: &mut Thread, new: Option<StackT>, sp: u64) -> Result<StackT, u64> {
+    let old = StackT {
+        ss_sp: t.alt_stack.ss_sp,
+        ss_flags: sas_ss_flags(&t.alt_stack, sp) | (t.alt_stack.ss_flags & SS_AUTODISARM),
+        ss_size: t.alt_stack.ss_size,
+    };
+    if let Some(mut ss) = new {
+        if on_sig_stack(&t.alt_stack, sp) {
+            return Err(crate::arch::x86_64::syscalls::EPERM);
+        }
+        // SS_AUTODISARM is the only settable flag bit; SS_ONSTACK is
+        // accepted as a mode (legacy interface) but, like Linux, is
+        // stored verbatim rather than interpreted.
+        let mode = ss.ss_flags & !SS_AUTODISARM;
+        if mode != SS_DISABLE && mode != SS_ONSTACK && mode != 0 {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        if t.alt_stack.ss_sp == ss.ss_sp
+            && t.alt_stack.ss_size == ss.ss_size
+            && t.alt_stack.ss_flags == ss.ss_flags
+        {
+            return Ok(old);
+        }
+        if mode == SS_DISABLE {
+            ss.ss_sp = 0;
+            ss.ss_size = 0;
+        } else if ss.ss_size < MINSIGSTKSZ {
+            return Err(crate::arch::x86_64::syscalls::ENOMEM);
+        }
+        t.alt_stack = ss;
+    }
+    Ok(old)
 }
 
 /// The `Err` code `resume_with_signals` returns for [`Delivery::Stopped`].
@@ -98,8 +188,8 @@ fn mark_self_stopped(sig: i32) -> Option<u64> {
 /// `n_tty` / `tty_check_change` honour it. Without this, such a program would
 /// be stopped anyway, diverging from Linux.
 pub(crate) fn signal_is_ignored_or_blocked(sig: i32) -> bool {
-    // `sigactions` covers signals 1..=32 (the array is `[SigAction; 32]`).
-    if sig < 1 || sig > 32 {
+    // `sigactions` covers every valid signal 1..=NSIG (index sig-1).
+    if sig < 1 || sig > NSIG {
         return false;
     }
     let t = match current_thread() {

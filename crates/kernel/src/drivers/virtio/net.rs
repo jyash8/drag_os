@@ -1,5 +1,11 @@
-// ponytail: 2 queues (rx 0, tx 1), no mergeable, no offload, single MAC
+// ponytail: 2 queues (rx 0, tx 1), mergeable RX, no offload, single MAC
 // ponytail: single global SpinLock, O(1) rx/tx, repost rx on poll
+//
+// TX is a small multi-outstanding ring: each slot owns one DMA buffer,
+// descriptors are published with `VirtQueue::post_buffer` (which does NOT
+// kick the device), and the doorbell is batched (`kick_tx`). Completions
+// are reclaimed from the used ring before every enqueue, so `send` only
+// waits when the ring is genuinely full instead of after every frame.
 
 use core::ptr::{copy_nonoverlapping, read_volatile};
 
@@ -19,17 +25,42 @@ use super::{
 
 const RX_BUF_SIZE: usize = 2048; // 1514 + virtio_net_hdr + pad, backed by one page
 const RX_BUFS: usize = 32;
+/// TX descriptor slots, one DMA buffer each (bounded by the advertised
+/// queue size at init). Deep enough for a burst to stay in flight.
+const TX_SLOTS: usize = 8;
+/// Publish this many TX descriptors before forcing a doorbell.
+const TX_BATCH: usize = 4;
 // TEMP-DIAG: trying 12 (mrg_rxbuf-sized) header — pcap shows QEMU eats 2 frame
 // bytes on TX, i.e. it parses a 12-byte vnet header, not 10.
 pub const VIRTIO_NET_HDR: usize = 12;
+
+/// VIRTIO_NET_F_MRG_RXBUF (feature bit 15): the device may split one RX
+/// packet across several buffers. The virtio-net header keeps its 12-byte
+/// size - with MRG_RXBUF the trailing 2 bytes are `num_buffers` instead of
+/// padding - so `VIRTIO_NET_HDR` (and the consumer contract that the frame
+/// starts after it) is unchanged by negotiating this.
+const VIRTIO_NET_F_MRG_RXBUF: u32 = 1 << 15;
 
 pub(crate) struct NetDevice {
     rx_queue: VirtQueue,
     tx_queue: VirtQueue,
     rx_bufs: alloc::vec::Vec<DmaBuf>,
-    tx_buf: DmaBuf,
-    #[allow(dead_code)]
-    next_rx: usize,
+    tx_bufs: alloc::vec::Vec<DmaBuf>,
+    /// `tx_free[s]` = slot `s` holds no published descriptor.
+    tx_free: [bool; TX_SLOTS],
+    /// Slots actually usable (min(TX_SLOTS, tx queue size)).
+    tx_slots: usize,
+    /// Descriptors published to the TX avail ring since the last notify.
+    tx_pending_kick: usize,
+    /// Descriptors published and not yet reclaimed from the used ring.
+    tx_in_flight: usize,
+    /// VIRTIO_NET_F_MRG_RXBUF was offered and negotiated: an RX packet may
+    /// span several buffers and the header's trailing u16 is `num_buffers`.
+    mrg_rxbuf: bool,
+    /// Continuation buffers still owed by the device for a chain whose head
+    /// was dropped before the tail was visible. They carry payload only and
+    /// are reposted without being parsed as packet starts.
+    rx_chain_left: usize,
     mac: [u8; 6],
 }
 
@@ -65,19 +96,26 @@ impl NetDevice {
             common.write_u32(REG_DEVICE_FEATURE_SELECT, 1);
             common.read_u32(REG_DEVICE_FEATURE)
         };
-        let _dev_lo = unsafe {
+        let dev_lo = unsafe {
             common.write_u32(REG_DEVICE_FEATURE_SELECT, 0);
             common.read_u32(REG_DEVICE_FEATURE)
         };
         if dev_hi & 1 == 0 {
             return None; // need VIRTIO_F_VERSION_1
         }
-        // ponytail: clear MRG_RXBUF(15), GSO etc — keep only VERSION_1
+        // Negotiate mergeable RX when the device offers it (normal QEMU
+        // virtio-net does). GSO/checksum offloads stay cleared: the stack
+        // emits one segment per frame and computes checksums itself, so
+        // there is nothing to hand the device.
+        let mrg_rxbuf = dev_lo & VIRTIO_NET_F_MRG_RXBUF != 0;
         unsafe {
             common.write_u32(REG_DRIVER_FEATURE_SELECT, 1);
             common.write_u32(REG_DRIVER_FEATURE, 1);
             common.write_u32(REG_DRIVER_FEATURE_SELECT, 0);
-            common.write_u32(REG_DRIVER_FEATURE, 0);
+            common.write_u32(
+                REG_DRIVER_FEATURE,
+                if mrg_rxbuf { VIRTIO_NET_F_MRG_RXBUF } else { 0 },
+            );
         }
 
         unsafe {
@@ -118,7 +156,16 @@ impl NetDevice {
         for _ in 0..RX_BUFS {
             rx_bufs.push(DmaBuf::new(RX_BUF_SIZE)?);
         }
-        let tx_buf = DmaBuf::new(RX_BUF_SIZE)?;
+        // TX ring: one DMA buffer per descriptor slot, bounded by the
+        // advertised queue size so post_buffer's slot index stays in range.
+        let tx_slots = core::cmp::min(TX_SLOTS, tx_queue.queue_size() as usize);
+        if tx_slots == 0 {
+            return None;
+        }
+        let mut tx_bufs = alloc::vec::Vec::with_capacity(tx_slots);
+        for _ in 0..tx_slots {
+            tx_bufs.push(DmaBuf::new(RX_BUF_SIZE)?);
+        }
 
         // fill rx: post all RX_BUFS into the RX queue
         for i in 0..RX_BUFS {
@@ -159,29 +206,150 @@ impl NetDevice {
             rx_queue,
             tx_queue,
             rx_bufs,
-            tx_buf,
-            next_rx: 0,
+            tx_bufs,
+            tx_free: [true; TX_SLOTS],
+            tx_slots,
+            tx_pending_kick: 0,
+            tx_in_flight: 0,
+            mrg_rxbuf,
+            rx_chain_left: 0,
             mac,
         })
     }
 
     fn poll_rx(&mut self) -> Option<(usize, usize)> {
+        // Batch boundary: flush TX deferred by the previous poll pass and
+        // reclaim retired TX descriptors before harvesting RX.
+        self.kick_tx();
+        self.reap_tx();
+        let mut reposted = false;
+        let mut frame = None;
         while let Some((id, len)) = self.rx_queue.try_pop_used() {
             RX_HIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let buf_id = id as usize;
-            if buf_id < self.rx_bufs.len() {
-                if (len as usize) > VIRTIO_NET_HDR {
-                    return Some((buf_id, len as usize));
-                } else {
-                    // Malformed or empty, repost immediately
-                    self.repost_rx(buf_id);
-                }
+            if buf_id >= self.rx_bufs.len() {
+                // A used id we never posted: nothing to repost.
+                continue;
             }
+            // Tail of a chain whose head was already dropped (the device
+            // owed more buffers than the used ring showed at the time):
+            // payload only, no virtio-net header - repost it unparsed.
+            if self.rx_chain_left > 0 {
+                self.post_rx(buf_id);
+                reposted = true;
+                self.rx_chain_left -= 1;
+                continue;
+            }
+            let len = len as usize;
+            let nbufs = if self.mrg_rxbuf && len >= VIRTIO_NET_HDR {
+                self.rx_num_buffers(buf_id)
+            } else {
+                1
+            };
+            if nbufs > 1 {
+                if let Some(total) = self.rx_chain(buf_id, len, nbufs, &mut reposted) {
+                    frame = Some((buf_id, total));
+                    break;
+                }
+                continue;
+            }
+            if len > VIRTIO_NET_HDR {
+                frame = Some((buf_id, len));
+                break;
+            }
+            // Malformed or empty, repost immediately (one kick for
+            // the whole drain instead of one per descriptor).
+            self.post_rx(buf_id);
+            reposted = true;
         }
-        None
+        if reposted {
+            self.rx_queue.notify();
+        }
+        frame
     }
 
-    fn repost_rx(&mut self, buf_id: usize) {
+    /// `num_buffers` from the mergeable-RX header (LE u16 at offset 10).
+    fn rx_num_buffers(&self, buf_id: usize) -> usize {
+        let p = self.rx_bufs[buf_id].as_mut_ptr();
+        // SAFETY: `buf_id` was range-checked by the caller and names a live
+        // DMA buffer of RX_BUF_SIZE bytes. The caller also checked
+        // len >= VIRTIO_NET_HDR, so the device wrote the whole header -
+        // including offset 10..12 - into this buffer. The read is 2-aligned
+        // (page-aligned base + 10).
+        usize::from(u16::from_le(unsafe { read_volatile(p.add(10) as *const u16) }))
+    }
+
+    /// Reassemble one mergeable-RX chain in place.
+    ///
+    /// The head (`first`, `first_len`) was already popped by `poll_rx`;
+    /// `nbufs` is its header's `num_buffers`. With MRG_RXBUF only the head
+    /// carries the virtio-net header - every continuation buffer is pure
+    /// payload - so the chain is reassembled by copying each continuation
+    /// right after the head's bytes. Continuations are reposted as soon as
+    /// they are copied: the consumer only ever holds the head. Returns the
+    /// total frame length (header included), or None when the packet is
+    /// dropped - too large for one RX buffer, a bogus continuation, or a
+    /// chain tail that is not visible yet (the owed buffers are recorded in
+    /// `rx_chain_left` and reposted unparsed by later polls, so payload can
+    /// never be mistaken for a header).
+    fn rx_chain(
+        &mut self,
+        first: usize,
+        first_len: usize,
+        nbufs: usize,
+        reposted: &mut bool,
+    ) -> Option<usize> {
+        // A chain can never use more buffers than were posted.
+        let nbufs = core::cmp::min(nbufs, self.rx_bufs.len());
+        let dst = self.rx_bufs[first].as_mut_ptr();
+        let mut total = first_len;
+        let mut fits = total <= RX_BUF_SIZE;
+        for i in 1..nbufs {
+            let Some((id, len)) = self.rx_queue.try_pop_used() else {
+                // The device has not published the whole chain yet. Drop
+                // the packet, repost the head, and remember the tail so
+                // later polls repost it without parsing it.
+                self.rx_chain_left = nbufs - i;
+                self.post_rx(first);
+                *reposted = true;
+                log_rx_chain_drop(nbufs - i);
+                return None;
+            };
+            RX_HIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let cont = id as usize;
+            let len = len as usize;
+            let usable = cont < self.rx_bufs.len() && cont != first && len <= RX_BUF_SIZE;
+            if usable && fits && total + len <= RX_BUF_SIZE {
+                // SAFETY: `first` and `cont` are distinct live RX DMA
+                // buffers of RX_BUF_SIZE bytes. The head has not been
+                // reposted yet and `cont` was just retired from the used
+                // ring, so the device cannot DMA into either until the
+                // reposts below; `total + len <= RX_BUF_SIZE` bounds the
+                // copy inside the head buffer.
+                unsafe {
+                    copy_nonoverlapping(self.rx_bufs[cont].as_mut_ptr(), dst.add(total), len);
+                }
+                total += len;
+            } else {
+                fits = false;
+            }
+            if cont < self.rx_bufs.len() && cont != first {
+                self.post_rx(cont);
+                *reposted = true;
+            }
+        }
+        if fits && total > VIRTIO_NET_HDR {
+            Some(total)
+        } else {
+            self.post_rx(first);
+            *reposted = true;
+            log_rx_chain_drop(0);
+            None
+        }
+    }
+
+    /// Publish one RX buffer into the avail ring without kicking the device.
+    fn post_rx(&mut self, buf_id: usize) {
         if buf_id < self.rx_bufs.len() {
             self.rx_queue.post_buffer(
                 buf_id as u16,
@@ -189,40 +357,148 @@ impl NetDevice {
                 RX_BUF_SIZE as u32,
                 VIRTQ_DESC_F_WRITE,
             );
-            self.rx_queue.notify();
         }
+    }
+
+    fn repost_rx(&mut self, buf_id: usize) {
+        if buf_id < self.rx_bufs.len() {
+            self.post_rx(buf_id);
+            self.rx_queue.notify();
+            // The consumer calls this right after the stack processed the
+            // frame: any reply it transmitted is still pending, so this is
+            // also the batch boundary that flushes it.
+            self.kick_tx();
+        }
+    }
+
+    /// Reclaim every TX descriptor the device has retired.
+    fn reap_tx(&mut self) {
+        // At most `tx_slots` descriptors are outstanding, so the used ring
+        // cannot yield more entries than that: the loop stays bounded even
+        // if the device returns ids we did not publish.
+        for _ in 0..self.tx_slots {
+            let Some((id, _len)) = self.tx_queue.try_pop_used() else {
+                break;
+            };
+            let slot = id as usize;
+            if slot >= self.tx_slots {
+                continue;
+            }
+            // The used entry must name a slot that is still busy. An entry
+            // for an already-free slot is stale (its generation was
+            // reclaimed earlier): acting on it would free the descriptor
+            // that occupies the slot *now* while that one is still in
+            // flight, and the next enqueue would hand the same DMA buffer
+            // to two generations. Ignore it; `tx_in_flight` stays exact.
+            if self.tx_free[slot] {
+                log_tx_stale_used(slot);
+                continue;
+            }
+            self.tx_free[slot] = true;
+            self.tx_in_flight -= 1;
+        }
+    }
+
+    /// Ring the TX doorbell once for everything published since the last kick.
+    fn kick_tx(&mut self) {
+        if self.tx_pending_kick > 0 {
+            self.tx_queue.notify();
+            self.tx_pending_kick = 0;
+        }
+    }
+
+    /// Kick the ring, then wait (bounded) for a TX descriptor to retire.
+    ///
+    /// This stays a bounded spin, not a park: the only caller is
+    /// `send_bytes`, reached from smoltcp's TX token under the net
+    /// stack's `NET`/`SOCKETS` `RawSpinLock`s (`net/mod.rs` `poll_inner`
+    /// holds `NET` across `iface.poll`). Parking here would sleep while
+    /// holding those irqsave-capable spinlocks, and a `RawSpinLock`
+    /// waiter's yield budget exhausts against a parked holder
+    /// (SPIN DEADLOCK -- the BLK_DEV lesson). Converting this wait to a
+    /// park needs the net stack to release its namespace locks around
+    /// TX completion first, which is outside the driver. The spin is
+    /// nonetheless short-lived in practice: it reaps the used ring on
+    /// every iteration, so DMA progress itself ends it.
+    fn wait_tx_slot(&mut self) -> Option<usize> {
+        self.kick_tx();
+        for _ in 0..10_000_000 {
+            self.reap_tx();
+            if let Some(s) = self.tx_free[..self.tx_slots].iter().position(|f| *f) {
+                return Some(s);
+            }
+            core::hint::spin_loop();
+        }
+        None
     }
 
     fn send_bytes(&mut self, buf: &[u8]) -> bool {
         TX_ATTEMPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if buf.len() + VIRTIO_NET_HDR > self.tx_buf.len() {
+        if buf.len() + VIRTIO_NET_HDR > RX_BUF_SIZE {
             return false;
         }
+        // Reclaim first: completions that arrived since the last send must
+        // free their slots before we decide the ring is full.
+        self.reap_tx();
+        let slot = match self.tx_free[..self.tx_slots].iter().position(|f| *f) {
+            Some(s) => s,
+            None => match self.wait_tx_slot() {
+                Some(s) => s,
+                None => {
+                    let n = TX_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        crate::dprintln!(
+                            "[virtio-net] TX DROP wait timeout len={} total_drop={}",
+                            buf.len(),
+                            n + 1
+                        );
+                    }
+                    return false;
+                }
+            },
+        };
+        // The slot was free when it was picked and this whole path runs
+        // under NET_DEVICE, so no used entry can have been consumed between
+        // the reap above and this commit. Re-check anyway: a bookkeeping
+        // bug must cost one frame, not hand one DMA buffer to two
+        // generations that are in flight at once.
+        if !self.tx_free[slot] {
+            log_tx_stale_used(slot);
+            return false;
+        }
+        // SAFETY: `slot` is a free TX slot, so neither the driver nor the
+        // device touches tx_bufs[slot] until its descriptor is retired and
+        // reaped; header+frame fit in one RX_BUF_SIZE buffer (checked
+        // above) and the DMA allocation is at least that large.
         unsafe {
-            core::ptr::write_bytes(self.tx_buf.as_mut_ptr(), 0, VIRTIO_NET_HDR);
-            copy_nonoverlapping(buf.as_ptr(), self.tx_buf.as_mut_ptr().add(VIRTIO_NET_HDR), buf.len());
+            core::ptr::write_bytes(self.tx_bufs[slot].as_mut_ptr(), 0, VIRTIO_NET_HDR);
+            copy_nonoverlapping(
+                buf.as_ptr(),
+                self.tx_bufs[slot].as_mut_ptr().add(VIRTIO_NET_HDR),
+                buf.len(),
+            );
         }
-        let parts = [(self.tx_buf.phys().0, (buf.len() + VIRTIO_NET_HDR) as u32, 0u16)];
-        if self.tx_queue.push(&parts).is_err() {
-            // Silent drops force TCP RTO stalls (~60s gaps); count
-            // and log the first few (audit-ffstall Rank 4).
-            let n = TX_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 8 {
-                crate::dprintln!("[virtio-net] TX DROP push err len={} total_drop={}", buf.len(), n + 1);
-            }
-            return false;
+        self.tx_queue.post_buffer(
+            slot as u16,
+            self.tx_bufs[slot].phys().0,
+            (buf.len() + VIRTIO_NET_HDR) as u32,
+            0,
+        );
+        self.tx_free[slot] = false;
+        self.tx_in_flight += 1;
+        self.tx_pending_kick += 1;
+        // Kick immediately when nothing else is outstanding (there is no
+        // batch to join), at the batch bound, or when the ring just filled;
+        // poll_rx/repost_rx flush whatever is left at the next batch
+        // boundary, and wait_tx_slot kicks before it ever spins.
+        if self.tx_pending_kick >= TX_BATCH
+            || self.tx_pending_kick == self.tx_in_flight
+            || self.tx_free[..self.tx_slots].iter().all(|f| !*f)
+        {
+            self.kick_tx();
         }
-        // ponytail: blocking wait, single-flight; smoltcp calls from timer so bounded
-        let ok = self.tx_queue.wait().is_ok();
-        if ok {
-            TX_OK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        } else {
-            let n = TX_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 8 {
-                crate::dprintln!("[virtio-net] TX DROP wait timeout len={} total_drop={}", buf.len(), n + 1);
-            }
-        }
-        ok
+        TX_OK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
     }
 }
 
@@ -233,6 +509,30 @@ pub static TX_ATTEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 pub static TX_OK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static TX_DROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static RX_HIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+// Private diagnostics for the two "cannot happen unless the device or the
+// bookkeeping lies" paths; the logs are bounded so a broken device cannot
+// flood the debug console.
+static TX_STALE_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RX_CHAIN_DROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn log_tx_stale_used(slot: usize) {
+    let n = TX_STALE_USED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        crate::dprintln!("[virtio-net] TX stale used slot={} total={}", slot, n + 1);
+    }
+}
+
+fn log_rx_chain_drop(missing: usize) {
+    let n = RX_CHAIN_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        crate::dprintln!(
+            "[virtio-net] RX chain drop missing={} total_drop={}",
+            missing,
+            n + 1
+        );
+    }
+}
 
 pub fn init() {
     if let Some(dev) = NetDevice::init() {
@@ -260,6 +560,11 @@ pub fn with_rx_buf<R, F: FnOnce(&mut [u8]) -> R>(buf_id: usize, f: F) -> Option<
     let mut g = NET_DEVICE.try_lock()?;
     let dev = g.as_mut()?;
     let buf = dev.rx_bufs.get_mut(buf_id)?;
+    // SAFETY: `buf` is a live DMA allocation of buf.len() bytes owned by
+    // the driver. `buf_id` was retired from the RX used ring and has not
+    // been reposted, so the device does not DMA into it; NET_DEVICE is
+    // held across the closure, so it cannot be reposted or reused
+    // underneath the slice.
     Some(f(unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) }))
 }
 

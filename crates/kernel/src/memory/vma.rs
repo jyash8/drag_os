@@ -14,6 +14,12 @@ pub const MAP_ANONYMOUS: u64 = 0x20;
 /// is unused by Linux mmap flags.
 pub const MAP_DEVICE: u64 = 0x8000_0000;
 pub const MAP_GROWSDOWN: u64 = 0x100;
+/// Internal VMA seal bit (Linux `VM_SEALED`). NOT a userspace mmap flag:
+/// stripped from user flags at the mmap entry points
+/// (`syscalls/mod.rs` mmap choke point, `syscalls/mem.rs` defensively).
+/// Bit 32 is above the 32-bit mmap flag space, so it cannot collide with
+/// `MAP_DEVICE` (bit 31).
+pub const VM_SEALED: u64 = 1 << 32;
 /// 2 MiB huge-page span (one PMD entry / 512 4K pages, buddy order 9).
 pub const HUGE_PAGE_SIZE: u64 = 2 << 20;
 
@@ -80,6 +86,11 @@ impl Vma {
         (self.start..self.end).contains(&addr)
     }
 
+    /// True iff this VMA carries the internal seal bit (`mseal(2)`).
+    pub fn is_sealed(&self) -> bool {
+        self.flags & VM_SEALED != 0
+    }
+
     /// True iff a 2 MiB huge page may be installed for a write fault at
     /// `addr` in this VMA (first cut, `memory/space.rs`): `addr` is the
     /// 2 MiB-aligned chunk base, the whole chunk lies inside this single
@@ -99,6 +110,27 @@ impl Vma {
             && (self.flags & MAP_GROWSDOWN) == 0
             && (self.prot & PROT_READ) != 0
             && (self.prot & PROT_WRITE) != 0
+    }
+}
+
+/// Advance a File/MappedFile/Device kind's offset by `delta` bytes (the
+/// piece's start relative to the original VMA start). Split pieces MUST
+/// carry adjusted offsets — keeping the original offset maps the wrong
+/// file pages (the bug demand_probe's split case exposed).
+fn shifted_kind(kind: &VmaKind, delta: u64) -> VmaKind {
+    match kind {
+        VmaKind::File { file, offset } => VmaKind::File {
+            file: file.clone(),
+            offset: offset.saturating_add(delta),
+        },
+        VmaKind::MappedFile { inode, offset } => VmaKind::MappedFile {
+            inode: *inode,
+            offset: offset.saturating_add(delta),
+        },
+        VmaKind::Device { phys } => VmaKind::Device {
+            phys: phys.saturating_add(delta),
+        },
+        other => other.clone(),
     }
 }
 
@@ -156,6 +188,69 @@ impl VmaList {
             .or_else(|| self.find_gap(0x1_0000, len))
     }
 
+    /// True iff [start,end) is fully covered by VMAs (sorted by start).
+    /// Shared by mprotect/msync/madvise/mseal coverage checks; the
+    /// former `mem.rs::range_covered` loop now delegates here.
+    pub fn covers(&self, start: u64, end: u64) -> bool {
+        let mut cur = start;
+        for v in &self.vmas {
+            if v.end <= cur {
+                continue;
+            }
+            if v.start > cur {
+                return false;
+            }
+            cur = cur.max(v.end);
+            if cur >= end {
+                return true;
+            }
+        }
+        cur >= end
+    }
+
+    /// True iff any VMA overlapping [start,end) is sealed (Linux
+    /// `can_modify_mm` for a whole range). An empty range is never
+    /// sealed.
+    pub fn range_sealed(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .iter()
+            .any(|v| v.start < end && start < v.end && v.is_sealed())
+    }
+
+    /// Seal exactly [start,end); the caller has proved `covers`.
+    /// Splits at the boundaries, shifting file/device kind offsets like
+    /// `mprotect_range`. Idempotent (`VM_SEALED` OR is a no-op on
+    /// already-sealed pieces), matching Linux `mseal(2)`; adjacent
+    /// sealed pieces are deliberately not merged (bounded fragmentation:
+    /// at most 2 extra VMAs per call).
+    pub fn seal_range(&mut self, start: u64, end: u64) {
+        let mut out = Vec::with_capacity(self.vmas.len() + 2);
+        for v in self.vmas.drain(..) {
+            if v.end <= start || v.start >= end {
+                out.push(v);
+                continue;
+            }
+            if v.start < start {
+                out.push(Vma { end: start, ..v.clone() });
+            }
+            let m_start = v.start.max(start);
+            let m_end = v.end.min(end);
+            let kind = shifted_kind(&v.kind, m_start - v.start);
+            out.push(Vma {
+                start: m_start,
+                end: m_end,
+                kind,
+                flags: v.flags | VM_SEALED,
+                ..v.clone()
+            });
+            if v.end > end {
+                let kind = shifted_kind(&v.kind, end - v.start);
+                out.push(Vma { start: end, end: v.end, kind, ..v });
+            }
+        }
+        self.vmas = out;
+    }
+
     pub fn insert(&mut self, vma: Vma) -> Result<(), ()> {
         if vma.start >= vma.end {
             return Err(());
@@ -179,27 +274,6 @@ impl VmaList {
     }
 
     pub fn mprotect_range(&mut self, start: u64, end: u64, prot: u64) -> bool {
-        // Advance a File/MappedFile/Device kind's offset by `delta`
-        // bytes (the piece's start relative to the original VMA
-        // start). Split pieces MUST carry adjusted offsets — keeping
-        // the original offset maps the wrong file pages (the bug
-        // demand_probe's split case exposed).
-        fn shifted_kind(kind: &VmaKind, delta: u64) -> VmaKind {
-            match kind {
-                VmaKind::File { file, offset } => VmaKind::File {
-                    file: file.clone(),
-                    offset: offset.saturating_add(delta),
-                },
-                VmaKind::MappedFile { inode, offset } => VmaKind::MappedFile {
-                    inode: *inode,
-                    offset: offset.saturating_add(delta),
-                },
-                VmaKind::Device { phys } => VmaKind::Device {
-                    phys: phys.saturating_add(delta),
-                },
-                other => other.clone(),
-            }
-        }
         fn push_merged(vmas: &mut Vec<Vma>, v: Vma) {
             if let Some(last) = vmas.last_mut() {
                 // Merge only when the file offset is also continuous:
@@ -507,5 +581,29 @@ mod tests {
         l.insert(anon(0x1000, 0x2000)).unwrap();
         assert!(l.remove_range(0x3000, 0x4000).is_empty());
         assert_eq!(l.vmas.len(), 1);
+    }
+
+    #[test_case]
+    fn seal_range_splits_and_is_idempotent() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x1000, 0x10000)).unwrap();
+        assert!(l.covers(0x1000, 0x10000));
+        assert!(!l.covers(0x1000, 0x11000));
+        assert!(!l.range_sealed(0x1000, 0x10000));
+        l.seal_range(0x4000, 0x8000);
+        assert_eq!(l.vmas.len(), 3, "seal splits at both boundaries");
+        assert!(!l.vmas[0].is_sealed());
+        assert!(l.vmas[1].is_sealed());
+        assert!(!l.vmas[2].is_sealed());
+        assert_eq!((l.vmas[1].start, l.vmas[1].end), (0x4000, 0x8000));
+        assert!(l.range_sealed(0x3000, 0x5000), "partial overlap");
+        assert!(!l.range_sealed(0x1000, 0x4000), "end-exclusive");
+        // Idempotent: sealing the same range again changes nothing.
+        l.seal_range(0x4000, 0x8000);
+        assert_eq!(l.vmas.len(), 3);
+        assert!(l.vmas[1].is_sealed());
+        // Whole-range seal does not merge neighbours.
+        l.seal_range(0x1000, 0x10000);
+        assert!(l.vmas.iter().all(|v| v.is_sealed()));
     }
 }

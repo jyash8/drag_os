@@ -149,14 +149,14 @@ int main(void) {
         struct iovec rv[2] = { { buf, 2 }, { buf + 2, 4 } };
         ssize_t nr = ok ? syscall(__NR_preadv, fd, rv, 2, 3) : -1;
         ok = ok && nr == 6 && memcmp(buf, "ABCDEF", 6) == 0;
-        /* preadv2/pwritev2, flags 0 accepted; unknown flag bits EINVAL */
+        /* preadv2/pwritev2: pos_l, pos_h, flags; unknown flag bits EOPNOTSUPP */
         struct iovec wv2[1] = { { "Z", 1 } };
-        ssize_t nw2 = ok ? syscall(__NR_pwritev2, fd, wv2, 1, 0, 0) : -1;
-        ssize_t bad = syscall(__NR_pwritev2, fd, wv2, 1, 0, 0x40000000UL);
-        ok = ok && nw2 == 1 && bad == -1 && errno == EINVAL;
+        ssize_t nw2 = ok ? syscall(__NR_pwritev2, fd, wv2, 1, 0, 0, 0) : -1;
+        ssize_t bad = syscall(__NR_pwritev2, fd, wv2, 1, 0, 0, 0x40000000UL);
+        ok = ok && nw2 == 1 && bad == -1 && errno == EOPNOTSUPP;
         char b0 = 0;
         struct iovec rv2[1] = { { &b0, 1 } };
-        ssize_t nr2 = syscall(__NR_preadv2, fd, rv2, 1, 0, 0);
+        ssize_t nr2 = syscall(__NR_preadv2, fd, rv2, 1, 0, 0, 0);
         ok = ok && nr2 == 1 && b0 == 'Z';
         check("PREADV_PWRITEV", ok);
         if (fd >= 0)

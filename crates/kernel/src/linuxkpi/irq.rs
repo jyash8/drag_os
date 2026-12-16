@@ -89,6 +89,7 @@
 //! allocation, or any other lock acquisition.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::idt::{Idt, InterruptStackFrame};
@@ -130,6 +131,46 @@ const IRQ_NAME_MAX: usize = 32;
 pub const KPI_IRQ_VECTOR_FIRST: u32 = 0x50;
 /// Number of vectors in the reserved KPI pool (0x50..=0x57).
 pub const KPI_IRQ_VECTOR_COUNT: u32 = 8;
+
+/// Pool occupancy bitmap: bit `i` = `KPI_IRQ_VECTOR_FIRST + i` in use.
+/// A leaf atomic, so allocation never takes a spinlock and is safe from
+/// probe/IRQ context.
+static IRQ_VECTORS_IN_USE: AtomicU32 = AtomicU32::new(0);
+
+/// Allocate one vector from the reserved KPI device-vector pool. Returns
+/// `None` when every vector is taken. Pair with [`free_irq_vector`] on
+/// the failure path; a claimed device keeps its vector for its
+/// lifetime.
+pub fn alloc_irq_vector() -> Option<u32> {
+    let mask: u32 = (1u32 << KPI_IRQ_VECTOR_COUNT) - 1;
+    let mut in_use = IRQ_VECTORS_IN_USE.load(Ordering::Acquire);
+    loop {
+        let free = !in_use & mask;
+        if free == 0 {
+            return None;
+        }
+        let bit = free.trailing_zeros();
+        match IRQ_VECTORS_IN_USE.compare_exchange_weak(
+            in_use,
+            in_use | (1 << bit),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(KPI_IRQ_VECTOR_FIRST + bit),
+            Err(current) => in_use = current,
+        }
+    }
+}
+
+/// Return a vector from [`alloc_irq_vector`]. Vectors outside the pool
+/// are ignored (nothing was recorded for them).
+pub fn free_irq_vector(vector: u32) {
+    if vector < KPI_IRQ_VECTOR_FIRST || vector >= KPI_IRQ_VECTOR_FIRST + KPI_IRQ_VECTOR_COUNT {
+        return;
+    }
+    let bit = vector - KPI_IRQ_VECTOR_FIRST;
+    IRQ_VECTORS_IN_USE.fetch_and(!(1 << bit), Ordering::Release);
+}
 
 #[derive(Clone, Copy)]
 struct IrqEntry {
@@ -280,6 +321,12 @@ pub extern "C" fn free_irq(irq: u32, dev_id: *mut c_void) {
     }
 }
 
+/// Number of KPI IRQ handlers currently executing (any irq).
+/// `synchronize_irq` waits for this to reach zero; a global count is a
+/// safe over-approximation of the per-irq in-flight state (documented at
+/// the function).
+static IRQ_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
 /// Dispatch `irq` to every registered handler (shared lines call
 /// all of theirs, in registration order). Returns true iff at
 /// least one handler ran and returned non-`IRQ_NONE`
@@ -321,12 +368,35 @@ pub fn dispatch_irq(irq: u32) -> bool {
         // its caller contract. Entries always carry Some (the
         // EMPTY sentinel is past `len` and never snapshotted).
         if let Some(h) = handler {
-            if h(irq as c_int, dev_id) != IRQ_NONE {
+            IRQ_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+            let rc = h(irq as c_int, dev_id);
+            IRQ_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+            if rc != IRQ_NONE {
                 handled = true;
             }
         }
     }
     handled
+}
+
+/// `void synchronize_irq(unsigned int irq)` (interrupt.h) - wait until no
+/// handler for `irq` is running, so the caller may safely tear the device
+/// down afterwards.
+///
+/// DragOS model: the in-flight state is one global counter (not per irq),
+/// so this waits for every KPI handler to finish - a safe
+/// over-approximation, never a shorter wait than Linux's. Handlers run in
+/// interrupt-gate context and complete without waiting on process
+/// context, so the spin terminates as long as the caller does not hold a
+/// lock a handler needs (Linux's own caller contract). Interrupts stay
+/// enabled while spinning: disabling them here would not stop a handler
+/// on another core, and parking needs a wait queue this layer does not
+/// own.
+#[unsafe(no_mangle)]
+pub extern "C" fn synchronize_irq(_irq: u32) {
+    while IRQ_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
 }
 
 macro_rules! kpi_irq_entry {

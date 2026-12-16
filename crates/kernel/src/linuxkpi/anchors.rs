@@ -39,7 +39,7 @@
 //! statics (`system_wq`, `jiffies`). The table is never called
 //! through and never dereferenced; it exists only to create
 //! link-time relocations and to be inspected with `nm`. Storing
-//! addresses instead of typed function pointers avoids 43
+//! addresses instead of typed function pointers avoids 68
 //! signature spellings while the explicit `as extern "C" fn(...)`
 //! casts below still pin each signature: a signature change in a
 //! sibling module fails to compile here instead of silently
@@ -68,7 +68,10 @@ use core::ffi::{c_char, c_int, c_void};
 
 use super::dma::DmaAddr;
 use super::hooks::{KpiMutex, KpiSpinLock};
-use super::netdevice::{NetDevice, Skb};
+use super::idr::Idr;
+use super::kref::Kref;
+use super::napi::NapiStruct;
+use super::netdevice::{NetDevice, NetdevQueue, Skb, SkbFrag};
 use super::pci::PciDriver;
 
 unsafe extern "C" {
@@ -102,17 +105,29 @@ pub fn call_virtio_net_driver_init() -> c_int {
 /// `netdevice::lookup_registered`); poll is atomic-safe per the
 /// C contract (GFP_ATOMIC refill, leaf locks).
 pub fn call_virtio_net_poll(dev: *mut NetDevice, budget: c_int) -> c_int {
+    // A KPI e1000 device may be registered under the same "eth0" name; the C
+    // virtio poll must never run against it (it would read virtio
+    // capabilities out of an e1000 BAR). The e1000 driver's RX is
+    // IRQ/NAPI driven, so there is no synchronous Rust-side poll to run:
+    // report 0 frames drained, never a fake receive.
+    if super::e1000::owns_netdev(dev) {
+        return 0;
+    }
     // SAFETY: caller contract above.
     unsafe { virtio_net_poll(dev, budget) }
 }
 use super::timer::{TimerCallback, TimerList};
 use super::workqueue::{WorkStruct, WorkqueueStruct};
 
-/// Number of anchored symbols: 52 `#[unsafe(no_mangle)]` functions
-/// (incl. the C oracle's `virtio_net_driver_init`/`virtio_net_poll`)
-/// plus the `system_wq` and `jiffies` statics. Keep in sync with
-/// the table below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 54;
+/// Number of anchored symbols: 234 function entry points (incl. the
+/// C oracle's `virtio_net_driver_init`/`virtio_net_poll`, the 8
+/// crate-allocator entry points, and the gfx/net extension family:
+/// kref 5, idr 8, napi 18, netdevice 39, sleeps 3, crate dup helpers 3,
+/// pci drvdata/resource 5, pci managed/region 7, pci core 16, io 29,
+/// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
+/// `jiffies` and `system_state` statics. Keep in sync with the table
+/// below (a length mismatch is a compile error).
+pub const KPI_ANCHOR_COUNT: usize = 237;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -146,6 +161,8 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::hooks::kpi_mutex_trylock as extern "C" fn(*mut KpiMutex) -> c_int) as *const (),
     (super::hooks::kpi_udelay as extern "C" fn(u32)) as *const (),
     (super::hooks::kpi_mdelay as extern "C" fn(u32)) as *const (),
+    (super::hooks::udelay as extern "C" fn(u32)) as *const (),
+    (super::hooks::mdelay as extern "C" fn(u32)) as *const (),
     (super::hooks::kpi_bug_on as extern "C" fn(c_int, *const c_char, c_int, *const c_char))
         as *const (),
     (super::hooks::kpi_warn_on
@@ -161,9 +178,10 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::hooks::mutex_lock as extern "C" fn(*mut KpiMutex)) as *const (),
     (super::hooks::mutex_unlock as extern "C" fn(*mut KpiMutex)) as *const (),
     (super::hooks::mutex_trylock as extern "C" fn(*mut KpiMutex) -> c_int) as *const (),
-    // printk is variadic: its fn-item type uses the nightly VaList form,
-    // which has no stable cast target spelling — anchor it directly.
-    (super::hooks::printk as *const ()),
+    // printk is truly variadic (`mut ap: ...`); the variadic fn-pointer
+    // spelling below pins that signature (a plain-VaList regression
+    // would fail to compile here).
+    (super::hooks::printk as unsafe extern "C" fn(*const c_char, ...) -> c_int) as *const (),
     // --- workqueue.rs (include/linux/workqueue.h): variable, then fns
     core::ptr::addr_of!(super::workqueue::system_wq) as *const (),
     (super::workqueue::queue_work as extern "C" fn(*mut WorkqueueStruct, *mut WorkStruct) -> bool)
@@ -196,9 +214,15 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::netdevice::dev_alloc_skb as extern "C" fn(u32, u32) -> *mut Skb) as *const (),
     (super::netdevice::kfree_skb as extern "C" fn(*mut Skb)) as *const (),
     (super::netdevice::consume_skb as extern "C" fn(*mut Skb)) as *const (),
+    (super::netdevice::netif_receive_skb as extern "C" fn(*mut NetDevice, *mut Skb) -> c_int) as *const (),
     // --- pci.rs (include/linux/pci.h)
     (super::pci::pci_register_driver as extern "C" fn(*mut PciDriver) -> c_int) as *const (),
     (super::pci::pci_unregister_driver as extern "C" fn(*mut PciDriver)) as *const (),
+    (super::pci::pci_enable_device as extern "C" fn(*mut super::pci::PciDev) -> c_int) as *const (),
+    (super::pci::pci_set_master as extern "C" fn(*mut super::pci::PciDev)) as *const (),
+    (super::pci::pci_iomap as extern "C" fn(*mut super::pci::PciDev, c_int, usize) -> *mut c_void)
+        as *const (),
+    (super::pci::iounmap as extern "C" fn(*mut c_void)) as *const (),
     // --- irq.rs (include/linux/interrupt.h)
     (super::irq::request_irq
         as extern "C" fn(u32, Option<super::irq::IrqHandler>, usize, *const c_char, *mut c_void)
@@ -209,6 +233,280 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
         as unsafe extern "C" fn(*mut super::pci::PciDev, u32, *mut u32) -> *mut u8) as *const (),
     (super::virtio::kpi_virtio_irq_vector
         as unsafe extern "C" fn(*mut super::pci::PciDev) -> u32) as *const (),
+    // --- wait.rs (include/linux/wait.h)
+    (super::wait::init_waitqueue_head as extern "C" fn(*mut super::wait::WaitQueueHead))
+        as *const (),
+    // --- crates/linuxkpi allocator family (include/linux/slab.h):
+    // anchored together so a pairing symbol (`kfree`/`kvfree`) can
+    // never be GC'd while its allocation counterpart survives.
+    (::linuxkpi::kmalloc as extern "C" fn(usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kzalloc as extern "C" fn(usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kcalloc as extern "C" fn(usize, usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kmalloc_array as extern "C" fn(usize, usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kvzalloc as extern "C" fn(usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kzmalloc as extern "C" fn(usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kfree as extern "C" fn(*mut u8)) as *const (),
+    (::linuxkpi::kvfree as extern "C" fn(*mut u8)) as *const (),
+    // --- crate duplicate helpers (include/linux/slab.h): same allocator
+    // family, anchored beside their kmalloc/kfree pair.
+    (::linuxkpi::kmemdup as extern "C" fn(*const u8, usize, u32) -> *mut u8) as *const (),
+    (::linuxkpi::kstrdup as extern "C" fn(*const c_char, u32) -> *mut c_char) as *const (),
+    (::linuxkpi::kstrndup as extern "C" fn(*const c_char, usize, u32) -> *mut c_char) as *const (),
+    // --- hooks.rs: sleep-shaped delays (include/linux/kernel.h)
+    (super::hooks::msleep as extern "C" fn(u32)) as *const (),
+    (super::hooks::usleep_range as extern "C" fn(u64, u64)) as *const (),
+    // --- kref.rs (include/linux/kref.h)
+    (super::kref::kref_init as extern "C" fn(*mut Kref)) as *const (),
+    (super::kref::kref_get as extern "C" fn(*mut Kref)) as *const (),
+    (super::kref::kref_get_unless_zero as extern "C" fn(*mut Kref) -> c_int) as *const (),
+    (super::kref::kref_put as extern "C" fn(*mut Kref, Option<super::kref::KrefRelease>) -> c_int)
+        as *const (),
+    (super::kref::kref_read as extern "C" fn(*const Kref) -> u32) as *const (),
+    // --- idr.rs (include/linux/idr.h)
+    (super::idr::idr_init as extern "C" fn(*mut Idr)) as *const (),
+    (super::idr::idr_destroy as extern "C" fn(*mut Idr)) as *const (),
+    (super::idr::idr_alloc as extern "C" fn(*mut Idr, *mut c_void, c_int, c_int, u32) -> c_int)
+        as *const (),
+    (super::idr::idr_alloc_u32
+        as extern "C" fn(*mut Idr, *mut c_void, *mut u32, usize, u32) -> c_int) as *const (),
+    (super::idr::idr_find as extern "C" fn(*const Idr, usize) -> *mut c_void) as *const (),
+    (super::idr::idr_get_next as extern "C" fn(*mut Idr, *mut c_int) -> *mut c_void) as *const (),
+    (super::idr::idr_remove as extern "C" fn(*mut Idr, usize)) as *const (),
+    (super::idr::idr_is_empty as extern "C" fn(*const Idr) -> bool) as *const (),
+    // --- napi.rs (include/linux/netdevice.h NAPI surface)
+    (super::napi::netif_napi_add
+        as extern "C" fn(*mut NetDevice, *mut NapiStruct, Option<super::napi::NapiPollFn>, c_int))
+        as *const (),
+    (super::napi::netif_napi_del as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::napi_enable as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::napi_disable as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::napi_schedule as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::napi_schedule_prep as extern "C" fn(*mut NapiStruct) -> bool) as *const (),
+    (super::napi::napi_reschedule as extern "C" fn(*mut NapiStruct) -> bool) as *const (),
+    (super::napi::napi_complete_done as extern "C" fn(*mut NapiStruct, c_int) -> bool) as *const (),
+    (super::napi::napi_complete as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::__napi_schedule as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::__napi_schedule_irqoff as extern "C" fn(*mut NapiStruct)) as *const (),
+    // --- netdevice.rs receive-path additions
+    (super::netdevice::eth_type_trans as extern "C" fn(*mut Skb, *mut NetDevice) -> u16)
+        as *const (),
+    (super::netdevice::netif_rx as extern "C" fn(*mut Skb) -> c_int) as *const (),
+    (super::netdevice::netif_carrier_on as extern "C" fn(*mut NetDevice)) as *const (),
+    (super::netdevice::netif_carrier_off as extern "C" fn(*mut NetDevice)) as *const (),
+    (super::netdevice::netif_carrier_ok as extern "C" fn(*const NetDevice) -> c_int) as *const (),
+    // --- pci.rs device-model name + drvdata + BAR resource queries
+    (super::pci::pci_name as extern "C" fn(*const super::pci::PciDev) -> *const c_char) as *const (),
+    (super::pci::pci_set_drvdata as extern "C" fn(*mut super::pci::PciDev, *mut c_void))
+        as *const (),
+    (super::pci::pci_get_drvdata as extern "C" fn(*mut super::pci::PciDev) -> *mut c_void)
+        as *const (),
+    (super::pci::pci_resource_start as extern "C" fn(*mut super::pci::PciDev, c_int) -> usize)
+        as *const (),
+    (super::pci::pci_resource_len as extern "C" fn(*mut super::pci::PciDev, c_int) -> usize)
+        as *const (),
+    (super::pci::pci_resource_flags as extern "C" fn(*mut super::pci::PciDev, c_int) -> usize)
+        as *const (),
+    (super::pci::pci_request_region
+        as extern "C" fn(*mut super::pci::PciDev, c_int, *const c_char) -> c_int) as *const (),
+    (super::pci::pci_release_region as extern "C" fn(*mut super::pci::PciDev, c_int)) as *const (),
+    (super::pci::pcim_request_region
+        as extern "C" fn(*mut super::pci::PciDev, c_int, *const c_char) -> c_int) as *const (),
+    (super::pci::pcim_enable_device as extern "C" fn(*mut super::pci::PciDev) -> c_int)
+        as *const (),
+    (super::pci::pcim_iomap_range
+        as extern "C" fn(*mut super::pci::PciDev, c_int, usize, usize) -> *mut c_void)
+        as *const (),
+    (super::pci::pcim_iomap as extern "C" fn(*mut super::pci::PciDev, c_int, usize) -> *mut c_void)
+        as *const (),
+    (super::pci::pcim_iounmap as extern "C" fn(*mut super::pci::PciDev, *mut c_void)) as *const (),
+    // --- io.rs (include/linux/io.h): MMIO accessors, mappings, port I/O
+    (super::io::ioremap as extern "C" fn(u64, usize) -> *mut c_void) as *const (),
+    (super::io::ioremap_wc as extern "C" fn(u64, usize) -> *mut c_void) as *const (),
+    (super::io::readb as extern "C" fn(*const c_void) -> u8) as *const (),
+    (super::io::readw as extern "C" fn(*const c_void) -> u16) as *const (),
+    (super::io::readl as extern "C" fn(*const c_void) -> u32) as *const (),
+    (super::io::readq as extern "C" fn(*const c_void) -> u64) as *const (),
+    (super::io::writeb as extern "C" fn(u8, *mut c_void)) as *const (),
+    (super::io::writew as extern "C" fn(u16, *mut c_void)) as *const (),
+    (super::io::writel as extern "C" fn(u32, *mut c_void)) as *const (),
+    (super::io::writeq as extern "C" fn(u64, *mut c_void)) as *const (),
+    (super::io::readb_relaxed as extern "C" fn(*const c_void) -> u8) as *const (),
+    (super::io::readw_relaxed as extern "C" fn(*const c_void) -> u16) as *const (),
+    (super::io::readl_relaxed as extern "C" fn(*const c_void) -> u32) as *const (),
+    (super::io::readq_relaxed as extern "C" fn(*const c_void) -> u64) as *const (),
+    (super::io::writeb_relaxed as extern "C" fn(u8, *mut c_void)) as *const (),
+    (super::io::writew_relaxed as extern "C" fn(u16, *mut c_void)) as *const (),
+    (super::io::writel_relaxed as extern "C" fn(u32, *mut c_void)) as *const (),
+    (super::io::writeq_relaxed as extern "C" fn(u64, *mut c_void)) as *const (),
+    (super::io::memcpy_fromio as extern "C" fn(*mut c_void, *const c_void, usize)) as *const (),
+    (super::io::memcpy_toio as extern "C" fn(*mut c_void, *const c_void, usize)) as *const (),
+    (super::io::memset_io as extern "C" fn(*mut c_void, c_int, usize)) as *const (),
+    (super::io::inb as extern "C" fn(u16) -> u8) as *const (),
+    (super::io::inw as extern "C" fn(u16) -> u16) as *const (),
+    (super::io::inl as extern "C" fn(u16) -> u32) as *const (),
+    (super::io::outb as extern "C" fn(u8, u16)) as *const (),
+    (super::io::outw as extern "C" fn(u16, u16)) as *const (),
+    (super::io::outl as extern "C" fn(u32, u16)) as *const (),
+    // --- genalloc.rs (include/linux/genalloc.h)
+    (super::genalloc::gen_pool_create
+        as extern "C" fn(c_int, c_int) -> *mut super::genalloc::GenPool) as *const (),
+    (super::genalloc::gen_pool_add_virt
+        as extern "C" fn(*mut super::genalloc::GenPool, usize, u64, usize, c_int) -> c_int)
+        as *const (),
+    (super::genalloc::gen_pool_alloc
+        as extern "C" fn(*mut super::genalloc::GenPool, usize) -> usize) as *const (),
+    (super::genalloc::gen_pool_dma_alloc
+        as extern "C" fn(*mut super::genalloc::GenPool, usize, *mut u64) -> *mut c_void)
+        as *const (),
+    (super::genalloc::gen_pool_free
+        as extern "C" fn(*mut super::genalloc::GenPool, usize, usize)) as *const (),
+    (super::genalloc::gen_pool_virt_to_phys
+        as extern "C" fn(*mut super::genalloc::GenPool, usize) -> u64) as *const (),
+    (super::genalloc::gen_pool_destroy
+        as extern "C" fn(*mut super::genalloc::GenPool)) as *const (),
+    (super::genalloc::gen_pool_size
+        as extern "C" fn(*mut super::genalloc::GenPool) -> usize) as *const (),
+    (super::genalloc::gen_pool_avail
+        as extern "C" fn(*mut super::genalloc::GenPool) -> usize) as *const (),
+    // --- e1000 link-completeness family (phase 3): every C-visible entry
+    // point the unmodified Linux e1000 objects reference. The C driver is
+    // the only consumer; anchoring keeps them alive when it is not linked.
+    // pci.rs: core helpers over the arch config-space primitive
+    (super::pci::pci_enable_device_mem as extern "C" fn(*mut super::pci::PciDev) -> c_int)
+        as *const (),
+    (super::pci::pci_disable_device as extern "C" fn(*mut super::pci::PciDev)) as *const (),
+    (super::pci::pci_select_bars as extern "C" fn(*mut super::pci::PciDev, usize) -> c_int)
+        as *const (),
+    (super::pci::pci_request_selected_regions
+        as extern "C" fn(*mut super::pci::PciDev, c_int, *const c_char) -> c_int) as *const (),
+    (super::pci::pci_release_selected_regions as extern "C" fn(*mut super::pci::PciDev, c_int))
+        as *const (),
+    (super::pci::pci_set_mwi as extern "C" fn(*mut super::pci::PciDev) -> c_int) as *const (),
+    (super::pci::pci_clear_mwi as extern "C" fn(*mut super::pci::PciDev)) as *const (),
+    (super::pci::pci_save_state as extern "C" fn(*mut super::pci::PciDev) -> c_int) as *const (),
+    (super::pci::pci_set_power_state as extern "C" fn(*mut super::pci::PciDev, c_int) -> c_int)
+        as *const (),
+    (super::pci::pci_enable_wake as extern "C" fn(*mut super::pci::PciDev, c_int, bool) -> c_int)
+        as *const (),
+    (super::pci::pci_wake_from_d3 as extern "C" fn(*mut super::pci::PciDev, bool) -> c_int)
+        as *const (),
+    (super::pci::pcix_get_mmrbc as extern "C" fn(*mut super::pci::PciDev) -> c_int) as *const (),
+    (super::pci::pcix_set_mmrbc as extern "C" fn(*mut super::pci::PciDev, c_int) -> c_int)
+        as *const (),
+    (super::pci::pci_channel_offline as extern "C" fn(*mut super::pci::PciDev) -> c_int)
+        as *const (),
+    (super::pci::pci_read_config_word
+        as extern "C" fn(*mut super::pci::PciDev, c_int, *mut u16) -> c_int) as *const (),
+    (super::pci::pci_ioremap_bar as extern "C" fn(*mut super::pci::PciDev, c_int) -> *mut c_void)
+        as *const (),
+    // dma.rs: page mapping + mask
+    (super::dma::dma_map_page
+        as extern "C" fn(*mut c_void, *mut c_void, usize, usize, c_int) -> DmaAddr) as *const (),
+    (super::dma::dma_unmap_page as extern "C" fn(*mut c_void, DmaAddr, usize, c_int)) as *const (),
+    (super::dma::dma_mapping_error as extern "C" fn(*mut c_void, DmaAddr) -> c_int) as *const (),
+    (super::dma::dma_set_mask_and_coherent as extern "C" fn(*mut c_void, u64) -> c_int)
+        as *const (),
+    // netdevice.rs: netif/tx-queue/skb helpers
+    (super::netdevice::netif_running as extern "C" fn(*const NetDevice) -> c_int) as *const (),
+    (super::netdevice::netif_xmit_stopped as extern "C" fn(*const NetdevQueue) -> c_int)
+        as *const (),
+    (super::netdevice::netif_device_detach as extern "C" fn(*mut NetDevice)) as *const (),
+    (super::netdevice::netif_device_attach as extern "C" fn(*mut NetDevice)) as *const (),
+    (super::netdevice::netif_tx_disable as extern "C" fn(*mut NetDevice)) as *const (),
+    (super::netdevice::netdev_sent_queue as extern "C" fn(*mut NetDevice, u32)) as *const (),
+    (super::netdevice::netdev_completed_queue as extern "C" fn(*mut NetDevice, u32, u32))
+        as *const (),
+    (super::netdevice::netdev_reset_queue as extern "C" fn(*mut NetDevice)) as *const (),
+    (super::netdevice::netdev_uc_count as extern "C" fn(*const NetDevice) -> c_int) as *const (),
+    (super::netdevice::netdev_get_tx_queue as extern "C" fn(*const NetDevice, u32) -> *mut NetdevQueue)
+        as *const (),
+    (super::netdevice::netdev_xmit_more as extern "C" fn() -> bool) as *const (),
+    (super::netdevice::net_ratelimit as extern "C" fn() -> c_int) as *const (),
+    (super::netdevice::eth_validate_addr as extern "C" fn(*mut NetDevice) -> c_int) as *const (),
+    (super::netdevice::eth_skb_pad as extern "C" fn(*mut Skb) -> c_int) as *const (),
+    (super::netdevice::skb_fill_page_desc
+        as extern "C" fn(*mut Skb, c_int, *mut c_void, c_int, c_int)) as *const (),
+    (super::netdevice::netdev_alloc_frag as extern "C" fn(u32) -> *mut c_void) as *const (),
+    (super::netdevice::skb_free_frag as extern "C" fn(*mut c_void)) as *const (),
+    (super::netdevice::skb_frag_dma_map
+        as extern "C" fn(*mut c_void, *const SkbFrag, usize, usize, c_int) -> u64) as *const (),
+    (super::netdevice::skb_cow_head as extern "C" fn(*mut Skb, u32) -> c_int) as *const (),
+    (super::netdevice::skb_tx_timestamp as extern "C" fn(*mut Skb)) as *const (),
+    (super::netdevice::skb_vlan_tag_present as extern "C" fn(*const Skb) -> c_int) as *const (),
+    (super::netdevice::skb_vlan_tag_get as extern "C" fn(*const Skb) -> u16) as *const (),
+    (super::netdevice::__vlan_hwaccel_put_tag as extern "C" fn(*mut Skb, u16, u16))
+        as *const (),
+    (super::netdevice::pskb_trim as extern "C" fn(*mut Skb, u32) -> c_int) as *const (),
+    (super::netdevice::__pskb_pull_tail as extern "C" fn(*mut Skb, c_int) -> *mut u8) as *const (),
+    (super::netdevice::skb_checksum_none_assert as extern "C" fn(*const Skb) -> c_int)
+        as *const (),
+    (super::netdevice::skb_checksum_start_offset as extern "C" fn(*const Skb) -> u32)
+        as *const (),
+    (super::netdevice::skb_network_offset as extern "C" fn(*const Skb) -> c_int) as *const (),
+    (super::netdevice::skb_transport_offset as extern "C" fn(*const Skb) -> c_int) as *const (),
+    (super::netdevice::skb_tcp_all_headers as extern "C" fn(*const Skb) -> u32) as *const (),
+    (super::netdevice::ip_hdr as extern "C" fn(*const Skb) -> *mut u8) as *const (),
+    (super::netdevice::ipv6_hdr as extern "C" fn(*const Skb) -> *mut u8) as *const (),
+    (super::netdevice::tcp_hdr as extern "C" fn(*const Skb) -> *mut u8) as *const (),
+    (super::netdevice::tcp_v6_gso_csum_prep as extern "C" fn(*mut Skb) -> c_int) as *const (),
+    // napi.rs: skb helpers
+    (super::napi::napi_alloc_skb as extern "C" fn(*mut NapiStruct, u32) -> *mut Skb) as *const (),
+    (super::napi::napi_build_skb as extern "C" fn(*mut c_void, u32) -> *mut Skb) as *const (),
+    (super::napi::napi_consume_skb as extern "C" fn(*mut Skb, c_int)) as *const (),
+    (super::napi::napi_get_frags as extern "C" fn(*mut NapiStruct) -> *mut Skb) as *const (),
+    (super::napi::napi_free_frags as extern "C" fn(*mut NapiStruct)) as *const (),
+    (super::napi::napi_gro_receive as extern "C" fn(*mut NapiStruct, *mut Skb) -> c_int)
+        as *const (),
+    (super::napi::napi_gro_frags as extern "C" fn(*mut NapiStruct) -> c_int) as *const (),
+    // mm.rs: page allocator + vmalloc
+    (super::mm::alloc_page as extern "C" fn(u32) -> *mut super::mm::Page) as *const (),
+    (super::mm::page_address as extern "C" fn(*const super::mm::Page) -> *mut c_void) as *const (),
+    (super::mm::page_to_phys as extern "C" fn(*mut super::mm::Page) -> u64) as *const (),
+    (super::mm::put_page as extern "C" fn(*mut super::mm::Page)) as *const (),
+    (super::mm::vzalloc as extern "C" fn(usize) -> *mut c_void) as *const (),
+    (super::mm::vfree as extern "C" fn(*const c_void)) as *const (),
+    // io.h: repeated MMIO + the HHDM translation
+    (super::io::phys_to_virt as extern "C" fn(u64) -> *mut c_void) as *const (),
+    (super::io::ioread16_rep as extern "C" fn(*mut c_void, *mut c_void, usize)) as *const (),
+    (super::io::iowrite16_rep as extern "C" fn(*mut c_void, *const c_void, usize)) as *const (),
+    // irq.rs: handler quiesce
+    (super::irq::synchronize_irq as extern "C" fn(u32)) as *const (),
+    // workqueue.rs: delayed work + cancellation
+    (super::workqueue::schedule_delayed_work
+        as extern "C" fn(*mut super::workqueue::DelayedWork, u64) -> bool) as *const (),
+    (super::workqueue::cancel_delayed_work_sync
+        as extern "C" fn(*mut super::workqueue::DelayedWork) -> bool) as *const (),
+    (super::workqueue::cancel_work_sync as extern "C" fn(*mut WorkStruct) -> bool) as *const (),
+    // hooks.rs: dev_* print wrappers (variadic, spelled like printk above),
+    // strings, scheduler/timestamp helpers, and the system_state static
+    core::ptr::addr_of!(super::hooks::system_state) as *const (),
+    (super::hooks::dev_err
+        as unsafe extern "C" fn(*const super::pci::Device, *const c_char, ...) -> c_int)
+        as *const (),
+    (super::hooks::dev_warn
+        as unsafe extern "C" fn(*const super::pci::Device, *const c_char, ...) -> c_int)
+        as *const (),
+    (super::hooks::dev_info
+        as unsafe extern "C" fn(*const super::pci::Device, *const c_char, ...) -> c_int)
+        as *const (),
+    (super::hooks::strcpy as extern "C" fn(*mut c_char, *const c_char) -> *mut c_char) as *const (),
+    (super::hooks::strscpy as extern "C" fn(*mut c_char, *const c_char, usize) -> isize)
+        as *const (),
+    (super::hooks::cond_resched as extern "C" fn() -> c_int) as *const (),
+    (super::hooks::msleep_interruptible as extern "C" fn(u32)) as *const (),
+    (super::hooks::ethtool_op_get_ts_info
+        as extern "C" fn(*mut NetDevice, *mut c_void) -> c_int) as *const (),
+    (super::hooks::print_hex_dump
+        as unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            c_int,
+            c_int,
+            c_int,
+            *const c_void,
+            usize,
+            bool,
+        )) as *const (),
     // --- C oracle archive (crates/linuxkpi/oracle/virtio_net.c)
     (virtio_net_driver_init as unsafe extern "C" fn() -> c_int) as *const (),
     (virtio_net_poll as unsafe extern "C" fn(*mut NetDevice, c_int) -> c_int) as *const (),

@@ -74,6 +74,7 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
     idt.entries[13].set_handler(gpf_handler as *const () as u64, cs);
     idt.entries[14].set_handler(page_fault_handler as *const () as u64, cs);
     idt.entries[0].set_handler(divide_by_zero_handler as *const () as u64, cs);
+    idt.entries[1].set_handler(debug_watchpoint_handler as *const () as u64, cs);
     // NMI (vector 2): hang dump (see nmi_handler). Always installed;
     // triggered by Ctrl+Alt+F10 self-IPI, never by QEMU inject-nmi (broken).
     idt.entries[2].set_handler(nmi_handler as *const () as u64, cs);
@@ -147,6 +148,43 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
     // Kernel-mode breakpoint is a kernel bug.
     crate::dprintln!("BREAKPOINT in kernel mode:\n{:#?}", stack_frame);
     panic!("kernel breakpoint");
+}
+
+/// TEMP-DIAG framezero watchpoint (#DB data breakpoint): armed by
+/// the tick csum-mismatch detector on a victim saved frame's rip/cs
+/// slots (DR0/DR1). Names the writer RIP, then disarms everywhere.
+/// Delete after the FF frame-corruption audit.
+extern "x86-interrupt" fn debug_watchpoint_handler(stack_frame: InterruptStackFrame) {
+    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    let from_user = (stack_frame.code_segment & 3) == 3;
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+    let dr6: u64;
+    unsafe {
+        core::arch::asm!("mov {}, dr6", out(reg) dr6, options(nomem, nostack));
+    }
+    crate::dprintln!(
+        "[wp-hit] dr6={:#x} rip={:#x} cs={:#x} rsp={:#x} cpu={} tid={}",
+        dr6,
+        stack_frame.instruction_pointer,
+        stack_frame.code_segment,
+        stack_frame.stack_pointer,
+        crate::smp::current_cpu_id(),
+        crate::tasks::fault_tid()
+    );
+    crate::smp::wp_disarm();
+    unsafe {
+        core::arch::asm!(
+            "xor eax, eax",
+            "mov dr7, rax",
+            "mov dr6, rax",
+            options(nostack)
+        );
+    }
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
 }
 
 extern "x86-interrupt" fn divide_by_zero_handler(stack_frame: InterruptStackFrame) {
@@ -252,6 +290,7 @@ fn nmi_block_tag(pb: &Option<crate::tasks::PendingBlock>) -> &'static str {
         Some(crate::tasks::PendingBlock::JobControl) => "jobctl",
         Some(crate::tasks::PendingBlock::IoWait { .. }) => "iowait",
         Some(crate::tasks::PendingBlock::SocketWait { .. }) => "sockwait",
+        Some(crate::tasks::PendingBlock::KpiMutex { .. }) => "kpimtx",
     }
 }
 
@@ -325,10 +364,15 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
             None => nmi_emit(format_args!("[nmi] cpu{}: <busy>\n", k)),
         }
     }
-    // Runqueue (CFS heap, arbitrary order — diagnostic only).
-    match crate::tasks::SCHEDULER.try_lock() {
-        Some(q) => nmi_threads("run", q.iter_threads(), q.len()),
-        None => nmi_emit(format_args!("[nmi] run: <busy>\n")),
+    // Runqueues (per-CPU RQ trees, arbitrary order — diagnostic only).
+    for cpu in 0..crate::smp::MAX_CPUS {
+        match crate::sched::RQS[cpu].try_lock() {
+            Some(rq) => {
+                let v = rq.snapshot_handles();
+                nmi_threads(&alloc::format!("rq{}", cpu), v.iter(), v.len());
+            }
+            None => nmi_emit(format_args!("[nmi] rq{}: <busy>\n", cpu)),
+        }
     }
     // Wait queues.
     match crate::tasks::KEYBOARD_WAIT_QUEUE.try_lock() {
@@ -357,9 +401,10 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     IN_NMI_DUMP.store(false, Ordering::SeqCst);
 }
 
-/// Virtio-net RX interrupt (level-triggered INTx via IOAPIC): reading
-/// the ISR config byte acks the device; the actual RX harvest happens
-/// in the idle-loop service (net::poll), never in IRQ context.
+/// Shared NET_RX interrupt (level-triggered INTx via IOAPIC) for
+/// virtio-net and Intel PRO/1000: reading the virtio ISR config byte or
+/// the e1000 ICR acks the device; the actual RX harvest happens in the
+/// idle-loop service (net::poll), never in IRQ context.
 extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame) {
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
@@ -375,6 +420,13 @@ extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame
         // probe time; reading it clears the device interrupt.
         let _isr = unsafe { core::ptr::read_volatile(isr_base as *const u8) };
     }
+    // Intel PRO/1000 shares this vector: reading ICR deasserts its
+    // level-triggered INTx. Lock-free MMIO read, safe in IRQ context;
+    // no-op when the e1000 driver did not probe.
+    crate::drivers::e1000::ack_irq();
+    // Intel I225 shares the same vector: same lock-free ICR read ack,
+    // no-op until the igc driver probes.
+    crate::drivers::igc::ack_irq();
     crate::net::NET_RX_DIRTY.store(true, core::sync::atomic::Ordering::Relaxed);
     crate::arch::x86_64::apic::lapic_eoi();
     if from_user {
@@ -408,7 +460,12 @@ extern "x86-interrupt" fn virtio_blk_handler(stack_frame: InterruptStackFrame) {
         // probe time; reading it clears the device interrupt.
         let _isr = unsafe { core::ptr::read_volatile(isr_base as *const u8) };
     }
-    if crate::drivers::virtio::blk::blk_completion_peek() {
+    let peeked = crate::drivers::virtio::blk::blk_completion_peek();
+    // Drain orphaned completions before waking: an unconsumed used
+    // entry keeps the level-triggered line asserted and re-fires
+    // this handler forever (v103 CPU0 pin at handler entry).
+    crate::drivers::virtio::blk::blk_drain_orphans();
+    if peeked {
         crate::tasks::wake_io_waiters(crate::drivers::virtio::blk::BLK_IOWAIT_KEY);
     }
     crate::arch::x86_64::apic::lapic_eoi();
@@ -485,6 +542,23 @@ extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame
 static PF_IDX: [core::sync::atomic::AtomicUsize; 8] = [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
 static PF_REC: [[[core::sync::atomic::AtomicU64; 4]; 4]; 8] =
     [const { [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; 4] }; 8];
+
+/// TEMP-DIAG (GOAL s3): most recent page-fault record for `cpu`
+/// (cr2, rip, err, rsp). Read-only, used by the FAULT-NOLOCK dump in
+/// `tasks::fault_process` to name the fault that could not resolve an mm.
+/// Delete with the rest of the GOAL s3 traces.
+pub fn pf_recent(cpu: usize) -> (u64, u64, u64, u64) {
+    if cpu >= 8 {
+        return (0, 0, 0, 0);
+    }
+    let idx = PF_IDX[cpu].load(core::sync::atomic::Ordering::Relaxed).wrapping_sub(1) & 3;
+    (
+        PF_REC[cpu][idx][0].load(core::sync::atomic::Ordering::Relaxed),
+        PF_REC[cpu][idx][1].load(core::sync::atomic::Ordering::Relaxed),
+        PF_REC[cpu][idx][2].load(core::sync::atomic::Ordering::Relaxed),
+        PF_REC[cpu][idx][3].load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFrame, error_code: u64) {
     // DF=0 kernel invariant (see FMASK note in syscalls/mod.rs): a
@@ -618,19 +692,6 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 }
             }
         }
-        // Lazy vmalloc (kernel-only): a not-present fault in the
-        // vmalloc window on a registered range demand-installs a
-        // zeroed frame. Checked before file/anon dispatch: kernel
-        // VAs have no VMA, and the anon path must never install a
-        // USER page over a kernel demand placeholder. Guarded
-        // !from_user — a user-mode touch of the kernel window must
-        // never take this path (it would still fault as protection
-        // on retry, but never claim the page as user-owned work).
-        if !from_user && crate::memory::vmalloc::is_vmalloc(cr2) {
-            if crate::memory::vmalloc::vmalloc_fault(cr2, HHDM_BASE.0) {
-                return;
-            }
-        }
         // Try file-backed demand paging first (mmap of a regular file).
         let _pf_file = crate::prof::span(crate::prof::P::FaultFileRead);
         let dispatch_res = crate::memory::filemmap::dispatch_demand_fault(fault_mm.as_ref(), cr2, is_write);
@@ -724,6 +785,37 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
 
     // Unresolvable fault - deliver SIGSEGV to user mode
     if from_user {
+        // TEMP-DIAG (GOAL s3): classify which user-fault path killed the
+        // process. This line precedes the cr2==0 NULL-DEREF fast branch and
+        // the verbose dump, so it is present for every fatal user fault.
+        // Delete after the FF SIGSEGV classification.
+        {
+            static NU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NU.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                // RIP's bytes are usually mapped (it is being executed), but
+                // an INSTRUCTION-FETCH fault (err bit 4) is exactly the case
+                // where they are not -- reading them blindly would fault in
+                // the kernel. Read only bytes whose page is present+user.
+                let mut code_bytes = [0u8; 16];
+                for i in 0..16 {
+                    let a = stack_frame.instruction_pointer + i as u64;
+                    if !crate::memory::space::user_pages_mapped(a, 1, false) {
+                        break;
+                    }
+                    code_bytes[i] = unsafe { core::ptr::read_volatile(a as *const u8) };
+                }
+                crate::dprintln!(
+                    "[pf-user-fail] pid={} cr2={:#x} rip={:#x} cs={:#x} rsp={:#x} err={:#x} bytes={:02x?}",
+                    crate::tasks::get_current_pid(),
+                    cr2,
+                    stack_frame.instruction_pointer,
+                    stack_frame.code_segment,
+                    stack_frame.stack_pointer,
+                    error_code,
+                    code_bytes
+                );
+            }
+        }
         let (vmas_dump, cur_cr3, pid, sigactions, sigmask) = crate::tasks::fault_process().map(|p| {
             let proc = p.lock();
             // Try to get thread's sigmask via CPUS try_lock
@@ -737,18 +829,23 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 proc.sigactions,
                 sigmask,
             )
-        }).unwrap_or((alloc::vec::Vec::new(), shared::memory::address::PhysAddr(0), 0, [crate::arch::x86_64::abi::SigAction::default(); 32], 0));
+        }).unwrap_or((alloc::vec::Vec::new(), shared::memory::address::PhysAddr(0), 0, [crate::arch::x86_64::abi::SigAction::default(); crate::tasks::NSIG_SLOTS], 0));
         // For non-sh null derefs (e.g., ls), don't spam verbose VMA dump; just exit quietly
         if cr2 == 0x0 {
             let rsp = stack_frame.stack_pointer;
             let tid = crate::tasks::fault_process().map(|_| 0u64).unwrap_or(0);
             let _ = tid;
-            let ret0 = if rsp >= 0x1000 && rsp < 0x7fff_ffff_f000 && (rsp & 7) == 0 {
+            let ret0 = if rsp >= 0x1000
+                && rsp < 0x7fff_ffff_f000
+                && (rsp & 7) == 0
+                && crate::memory::space::user_pages_mapped(rsp, 8, false)
+            {
                 unsafe { *(rsp as *const u64) }
             } else {
                 0
             };
             crate::println!("[NULL-DEREF] pid={} rip={:#x} rsp={:#x} [rsp]={:#x} -> SIGSEGV", pid, stack_frame.instruction_pointer, rsp, ret0);
+            crate::dprintln!("[pf-path] null-deref branch pid={} rip={:#x}", pid, stack_frame.instruction_pointer);
             for (i, v) in vmas_dump.iter().enumerate() {
                 crate::dprintln!("  vma{} {:#x}-{:#x} prot={} kind={:?}", i, v.start, v.end, v.prot, v.kind);
             }
@@ -768,20 +865,73 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
         );
         // TEMP-DIAG: PTE + covering-VMA state for the SIGSEGV (the
         // dprintln! dump below goes to debugcon only, lost on kill).
-        if cr2 >= 0x7000_0000_0000 {
+        if cr2 >= 0x1000 {
+            // User addresses too (mywima heap fault): a missing VMA vs a
+            // present-but-bad leaf PTE distinguishes an mmap gap from a
+            // paging bug. Window keeps the serial dump bounded.
             let cpu_cr3 = crate::arch::x86_64::cpu::read_cr3();
             match crate::memory::space::probe_leaf_pte(cpu_cr3, cr2) {
                 Some((fb, phys)) => crate::println!("[ffsegvdiag] pid={} cr2={:#x} pte_flags={:#x} frame={:#x}\n", pid, cr2, fb, phys),
                 None => crate::println!("[ffsegvdiag] pid={} cr2={:#x} no-leaf\n", pid, cr2),
             }
-            if let Some(mm) = fault_mm.as_ref() {
-                let g = mm.vmas.lock();
-                for v in g.vmas.iter().filter(|v| v.start <= cr2 && cr2 < v.end) {
-                    crate::println!("[ffsegvdiag]  vma {:#x}-{:#x} prot={} flags={:#x}\n", v.start, v.end, v.prot, v.flags);
+            let lo = cr2.saturating_sub(0x10000);
+            let hi = cr2.saturating_add(0x10000);
+            let mut n = 0;
+            for v in vmas_dump.iter().filter(|v| v.end > lo && v.start < hi) {
+                if n >= 12 { break; }
+                n += 1;
+                crate::println!("[ffsegvdiag]  vma {:#x}-{:#x} prot={} kind={:?} flags={:#x}\n", v.start, v.end, v.prot, v.kind, v.flags);
+            }
+            if n == 0 {
+                crate::println!("[ffsegvdiag]  no vma within 64K of cr2\n");
+                // Full layout (bounded): shows whether the address ever had
+                // a mapping (heap/mmap region) or is a wild pointer.
+                let mut m = 0;
+                for v in vmas_dump.iter() {
+                    if m >= 64 {
+                        break;
+                    }
+                    m += 1;
+                    crate::println!(
+                        "[ffsegvdiag]  all {:#x}-{:#x} prot={} kind={:?}\n",
+                        v.start, v.end, v.prot, v.kind
+                    );
                 }
             }
+            // Where does the faulting instruction live? Its VMA start gives
+            // the load base to correlate rip with the staged ELFs on the host.
+            let rip = stack_frame.instruction_pointer;
+            match vmas_dump.iter().find(|v| v.start <= rip && rip < v.end) {
+                Some(v) => crate::println!(
+                    "[ffsegvdiag]  rip {:#x} in vma {:#x}-{:#x} prot={} kind={:?}\n",
+                    rip, v.start, v.end, v.prot, v.kind
+                ),
+                None => crate::println!("[ffsegvdiag]  rip {:#x} in no vma\n", rip),
+            }
+            for v in vmas_dump.iter().filter(|v| v.start >= 0x7000_0000_0000).take(24) {
+                crate::println!(
+                    "[ffsegvdiag]  lib {:#x}-{:#x} prot={} kind={:?}\n",
+                    v.start, v.end, v.prot, v.kind
+                );
+            }
+            // User stack words: return addresses into the libs, so the
+            // wild-jump call chain can be symbolized offline. Each qword is
+            // guarded; stop at the first unmapped page.
+            let rsp = stack_frame.stack_pointer;
+            for i in 0..24u64 {
+                let a = rsp + i * 8;
+                if !crate::memory::space::user_pages_mapped(a, 8, false) {
+                    break;
+                }
+                // SAFETY: user_pages_mapped just checked this 8-byte range is
+                // present+user in the current page tables; diagnostic read.
+                let v = unsafe { core::ptr::read_volatile(a as *const u64) };
+                crate::println!("[ffsegvdiag]  stk+{:#x} = {:#x}\n", i * 8, v);
+            }
         }
-        for (i, a) in sigactions.iter().enumerate() {
+        // Only the NSIG real slots: index i is signal i+1 (signo-1 layout);
+        // the padding slot at NSIG is never a signal.
+        for (i, a) in sigactions.iter().enumerate().take(crate::tasks::NSIG as usize) {
             if a.sa_handler != 0 && a.sa_handler != 1 {
                 crate::dprintln!("  sigaction[{}] handler={:#x} restorer={:#x}", i + 1, a.sa_handler, a.sa_restorer);
             }
@@ -1073,7 +1223,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
     {
         use crate::tasks::{
             CHILD_WAIT_QUEUE, FUTEX_WAIT_QUEUE, INPUT_WAIT_QUEUE,
-            KEYBOARD_WAIT_QUEUE, PIPE_WAIT_QUEUE, SCHEDULER,
+            KEYBOARD_WAIT_QUEUE, PIPE_WAIT_QUEUE,
         };
         // TEMP-DIAG duplicate-tid hunt: collect every live tid across all
         // cores and queues; any tid seen twice is double ownership.
@@ -1101,19 +1251,22 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 }
             }
         }
-        if let Some(g) = SCHEDULER.try_lock() {
-            let v = g.to_vec();
-            let mut s = alloc::string::String::new();
-            
-            for t in v.iter().take(10) {
-                let _ = core::fmt::write(&mut s, format_args!("{} ", t.lock().id));
+        for k in 0..crate::smp::MAX_CPUS {
+            // Scoped snapshot (AGENTS §16.12): print/note run after the RQ
+            // guard drops; note() takes only the Thread lock.
+            let snap = match crate::sched::RQS[k].try_lock() {
+                Some(rq) => Some(rq.snapshot_handles()),
+                None => None,
+            };
+            match snap {
+                Some(v) => {
+                    crate::dprintln!("  OWNQ RQ{}: len={}", k, v.len());
+                    for t in v.iter() {
+                        note(t.lock().id, 30 + k as u8);
+                    }
+                }
+                None => crate::dprintln!("  OWNQ RQ{}: <busy>", k),
             }
-            crate::dprintln!("  OWNQ SCHED: len={} [{}]", v.len(), s);
-            for t in v.iter() {
-                note(t.lock().id, 20);
-            }
-        } else {
-            crate::dprintln!("  OWNQ SCHED: <busy>");
         }
         let mut dump = |name: &str, code: u8, q: &crate::arch::sync::spinlock::SpinLock<alloc::collections::VecDeque<crate::tasks::ThreadHandle>>| {
             if let Some(g) = q.try_lock() {
@@ -1243,7 +1396,7 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
         let vt = crate::graphics::vt::active_vt_number();
 
         {
-            let mut sched = crate::tasks::SCHEDULER.lock();
+            let _sched = crate::tasks::SCHEDULER.lock();
             let mut wait_queue = crate::tasks::KEYBOARD_WAIT_QUEUE.lock();
             while let Some(t) = wait_queue.pop_front() {
                 // Claim-gated wake (see tasks::wait::wake_pipe_waiters):
@@ -1257,11 +1410,11 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
                     c
                 };
                 if claimed {
-                    sched.enqueue_with_boost(t, 4);
+                    crate::sched::wake_to_local(&t, 4);
                 }
             }
             drop(wait_queue);
-            drop(sched);
+            drop(_sched);
             crate::tasks::wake_pipe_waiters();
         }
         // All locks are dropped; only now may a signal reach PROCESS_TABLE.
@@ -1405,21 +1558,66 @@ extern "x86-interrupt" fn gpf_handler(
             code_bytes[i] = unsafe { core::ptr::read_volatile((rip + i as u64) as *const u8) };
         }
         let cpu = crate::smp::current_cpu_id();
-        let pid = match crate::smp::CPUS[cpu as usize].try_lock() {
+        // TEMP-DIAG (GOAL s3): also report the VMA covering the faulting
+        // rip -- a stack/anonymous VMA there means a wild branch, not a
+        // legitimate code fetch. Delete after classification.
+        let (pid, tid, rip_vma) = match crate::smp::CPUS[cpu as usize].try_lock() {
             Some(slot) => match slot.as_ref().and_then(|c| c.current.as_ref()) {
                 Some(t) => {
-                    let proc = t.lock().process.clone();
-                    proc.lock().pid
+                    let (tid, proc) = {
+                        let g = t.lock();
+                        (g.id, g.process.clone())
+                    };
+                    let p = proc.lock();
+                    let vma = p.mm.vmas.lock().vmas.iter()
+                        .find(|v| v.start <= rip && rip < v.end)
+                        .map(|v| (v.start, v.end, v.kind.clone()));
+                    (p.pid, tid, vma)
                 }
-                None => 0,
+                None => (0, 0, None),
             },
-            None => 0,
+            None => (0, 0, None),
         };
         crate::println!(
             "USER GPF [pid {}]: rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x}, ss={:#x}, err={:#x}, bytes={:02x?}",
             pid, stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
             stack_frame.stack_pointer, stack_frame.stack_segment, error_code, code_bytes
         );
+        // TEMP-DIAG (GOAL s3): PTE of the faulting rip and user stack words,
+        // to name the caller chain. Guarded by translation probes so a bad
+        // address cannot double-fault the handler. Delete after classification.
+        {
+            let cr3 = crate::arch::x86_64::cpu::read_cr3();
+            match crate::memory::space::probe_leaf_pte(cr3, rip) {
+                Some((f, ph)) => crate::dprintln!("  gpf-rip {:#x}: pte_flags={:#x} phys={:#x}", rip & !0xfff, f, ph),
+                None => crate::dprintln!("  gpf-rip {:#x}: <no leaf>", rip & !0xfff),
+            }
+            let usp = stack_frame.stack_pointer;
+            if crate::memory::space::user_pages_mapped(usp, 128, false) {
+                for i in 0..16u64 {
+                    let w = unsafe { *((usp + i * 8) as *const u64) };
+                    crate::dprintln!("  gpf-stk[{:#x}] = {:#x}", i * 8, w);
+                }
+            } else {
+                crate::dprintln!("  gpf-stk {:#x}: <unmapped>", usp);
+            }
+        }
+        // TEMP-DIAG (GOAL s3): debugcon copy (serial is lost on QEMU kill).
+        // Delete after the FF SIGSEGV classification.
+        {
+            static NG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::dprintln!(
+                    "[gpf-user] pid={} tid={} rip={:#x} cs={:#x} rsp={:#x} err={:#x} bytes={:02x?}",
+                    pid, tid, stack_frame.instruction_pointer, stack_frame.code_segment,
+                    stack_frame.stack_pointer, error_code, code_bytes
+                );
+                // TEMP-DIAG: GPRs at the last user iretq on this CPU --
+                // garbage here = kernel frame corruption, sane here = the
+                // wild pointer was computed in user mode.
+                crate::tasks::dump_user_ret_snapshot(tid);
+            }
+        }
         // Exec-purged sibling: thread-only death (see PF handler).
         if crate::tasks::current_thread()
             .map_or(false, |t| t.lock().purge_killed)
@@ -1471,10 +1669,19 @@ extern "x86-interrupt" fn invalid_opcode_handler(
                     .map(|t| { let proc = t.lock().process.clone(); proc.try_lock().map(|p| p.pid).unwrap_or(0) })
             })
             .unwrap_or(0);
+        // TEMP-DIAG: dump faulting bytes (loader-copy vs wild-jump
+        // discriminator; cf. GPF handler above).
+        let rip = stack_frame.instruction_pointer;
+        let mut code_bytes = [0u8; 16];
+        for i in 0..16 {
+            code_bytes[i] = unsafe { core::ptr::read_volatile((rip + i as u64) as *const u8) };
+        }
         crate::println!(
-            "[INVALID-OPCODE] user pid={} rip={:#x} -> SIGILL",
+            "[INVALID-OPCODE] user pid={} rip={:#x} rsp={:#x} bytes={:02x?} -> SIGILL",
             pid,
-            stack_frame.instruction_pointer,
+            rip,
+            stack_frame.stack_pointer,
+            code_bytes,
         );
         crate::tasks::exit_signal(4);
     } else {
@@ -1498,6 +1705,12 @@ pub fn signal_ctrl_c() {
 }
 
 pub fn signal_ctrl_c_from_isr() {
+    // Deliberately NO signalfd deposit here: this runs in IRQ context
+    // with CPUS[cpu] held/IF masked, and `signalfd_deposit` allocates
+    // and takes process/fd locks plus SCHEDULER wakes — the AGENTS.md
+    // §1 COM1 deferred-wake discipline forbids that in IRQ context.
+    // The tty ^C path (COM1/VT line discipline) already deposits via
+    // sys_kill_pgrp -> sys_kill; only this PS/2 shortcut is exempt.
     // This ISR may be called with CPUS[cpu] already held (e.g., timer tick).
     // Must never call current_thread() here, as it would re-lock CPUS[cpu] and deadlock.
     // Instead, take the local slot without re-locking.

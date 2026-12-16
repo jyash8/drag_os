@@ -291,13 +291,20 @@ pub fn input_unregister(key: usize) {
     }
 }
 
-pub fn input_push(mut ev: InputEvent, dev: usize) {
-    if ev.time_sec == 0 && ev.time_usec == 0 {
-        let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-        let ns = crate::time::monotonic_nanos(ticks);
-        ev.time_sec = (ns / 1_000_000_000) as u64;
-        ev.time_usec = ((ns % 1_000_000_000) / 1_000) as u64;
-    }
+pub fn input_push(ev: InputEvent, dev: usize) {
+    // Central timestamp — single funnel for every evdev producer (PS/2
+    // kbd/mouse, xHCI all construct time=0 events and call input_push).
+    // Linux stamps in input_event() unconditionally; do the same so a
+    // producer-supplied stale/garbage stamp can never reach userspace
+    // and the monotonic clock is the one source. Resolution is 1 tick
+    // (time.rs `monotonic_nanos`: TICKS * 1ms), as CLOCK_MONOTONIC here.
+    let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let ns = crate::time::monotonic_nanos(ticks);
+    let ev = InputEvent {
+        time_sec: (ns / 1_000_000_000) as u64,
+        time_usec: ((ns % 1_000_000_000) / 1_000) as u64,
+        ..ev
+    };
 
     push_locked(ev, dev);
 

@@ -448,19 +448,25 @@ fn deliver_timer_signal(pid: u64, signo: i32, value: u64) -> bool {
         Some(p) => p,
         None => return false,
     };
+    let info = crate::tasks::SigInfo {
+        signo,
+        code: crate::tasks::SI_TIMER,
+        pid: 0,
+        value: value as i64,
+    };
     {
         let mut p = proc.lock();
         if p.status == crate::tasks::ProcessStatus::Zombie {
             return true;
         }
         p.pending |= 1u64 << (signo - 1);
-        p.sigqueue.push_back(crate::tasks::SigInfo {
-            signo,
-            code: crate::tasks::SI_TIMER,
-            pid: 0,
-            value: value as i64,
-        });
+        p.sigqueue.push_back(info);
     }
+    // signalfd: deposit a copy into every matching signalfd of the target
+    // (e.g. timer_create(SIGEV_SIGNAL) with the signal blocked). No locks
+    // held; the deposit snapshots the fd table under the process lock
+    // alone and wakes pipe waiters lock-free (AGENTS.md §1).
+    crate::tasks::signalfd_deposit(&proc, &info);
     // The signal is only delivered at a user-mode boundary, so a thread parked
     // in nanosleep/read/pause must be made runnable or it would never see it.
     // Called with every lock released: this takes SCHEDULER then wait-queues.
@@ -538,6 +544,26 @@ pub extern "C" fn timer_interrupt_handler() {
         "mov rdi, rsp",
         "call timer_rust_handler",
         "mov rsp, rax",
+        // finish_switch handoff: rsp is now on next's stack and this
+        // CPU never touches prev's stack again; enqueue prev here
+        // (alignment trampoline: rbx is callee-saved scratch, all
+        // other regs are next's to be popped below).
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call finish_switch",
+        "add rsp, rbx",
+        // Last-chance frame check (diag: fz_tail_check reports; empty
+        // otherwise). rdi = the CpuContext about to be popped, checked
+        // after every funnel and every mutation. All GPRs are restored
+        // from the frame below, so clobbering them here is free; rbx is
+        // callee-saved across the call.
+        "mov rdi, rsp",
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call fz_tail_check",
+        "add rsp, rbx",
         "pop rax",
         "pop rbx",
         "pop rcx",
@@ -588,6 +614,23 @@ pub extern "C" fn yield_interrupt_handler() {
         "mov rdi, rsp",
         "call yield_rust_handler",
         "mov rsp, rax",
+        // finish_switch handoff (see timer handler).
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call finish_switch",
+        "add rsp, rbx",
+        // Last-chance frame check (diag: fz_tail_check reports; empty
+        // otherwise). rdi = the CpuContext about to be popped, checked
+        // after every funnel and every mutation. All GPRs are restored
+        // from the frame below, so clobbering them here is free; rbx is
+        // callee-saved across the call.
+        "mov rdi, rsp",
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call fz_tail_check",
+        "add rsp, rbx",
         "pop rax",
         "pop rbx",
         "pop rcx",
@@ -673,6 +716,12 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
         // (SCHEDULER -> queue -> thread.lock cycles vs park arms),
         // freezing TICKS and every timed wakeup. Tick keeps only
         // try_lock housekeeping (vdso) + port IO (pcspeaker).
+        // NOTE (GOAL-2 resume): tick-periodic dump stays #[cfg(prof)].
+        // Un-gating it was tried: tick-context dump allocations can
+        // spin on FRAME_ALLOCATOR while interrupting its holder
+        // (Chromium RAWSPIN panic in exec teardown). The smp.rs idle
+        // gate is the forced dump -- it fired in every stage-1/stage-2
+        // hang (FF 11x, Chromium 4x, both gates here).
         #[cfg(feature = "prof")]
         {
             static LAST_TDUMP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -801,10 +850,20 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     crate::arch::x86_64::apic::lapic_timer_rearm(period_us);
     // cgroup v2 cpu.stat accounting: 1 tick = 1ms of runtime charged
     // to the running thread's cgroup (subtree sums computed at read).
+    // try_lock deferral (FF SAME-CPU REENTRY at this site): the
+    // interrupted syscall frame may hold this Thread/proc lock on
+    // this CPU across a slab/copy section; cgroup tick accounting
+    // is deferrable by a tick, a blocking lock here self-deadlocks.
     if let Some(t) = crate::tasks::current_thread() {
-        let proc = t.lock().process.clone();
-        let cg = proc.lock().cgroup.clone();
-        crate::fs::cgroup::account_tick(&cg);
+        if let Some(g) = t.try_lock() {
+            let proc = g.process.clone();
+            drop(g);
+            if let Some(p) = proc.try_lock() {
+                let cg = p.cgroup.clone();
+                drop(p);
+                crate::fs::cgroup::account_tick(&cg);
+            }
+        }
     }
     crate::net::poll();
     let r = crate::smp::timer_tick_on_core(current_stack_ptr);

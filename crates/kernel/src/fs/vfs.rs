@@ -5,11 +5,70 @@ use crate::{
     tasks::{PendingBlock, block_current_thread, wake_pipe_waiters},
 };
 
+// Inotify registry/event generation lives at `crate::fs::inotify`
+// (`pub mod inotify;` in `fs/mod.rs`). This re-export keeps the old
+// `vfs::inotify` path working for callers outside this change's
+// globs (epoll.rs, fsio.rs); internal references below use
+// `crate::fs::inotify::` directly. Bare `inotify::` in this file
+// resolves through this re-export.
+pub use crate::fs::inotify;
+
+/// Linux `O_PATH` (x86-64 `0o10000000`): open a location handle, not a data
+/// stream. In Linux terms an O_PATH fd has `f_mode == 0` -- it is usable for
+/// `*at()` dirfd arguments, `fstat`, `fchdir`, `dup`, `fcntl`, `readlinkat(fd,
+/// "")` and `/proc/self/fd/N` reopening, and nothing else. Every
+/// read/write-family call must answer `EBADF`, never treat it as a normal
+/// `O_RDONLY` descriptor.
+pub const O_PATH: u64 = 0o10000000;
+
+/// True when `flags` carries `O_PATH`.
+///
+/// This is the single marker test for the handle contract: every consumer
+/// goes through it (or `OpenFile::is_path_handle`), never an open-coded bit
+/// test, so there is exactly one definition of what an O_PATH descriptor is.
+pub fn is_path_flags(flags: u64) -> bool {
+    (flags & O_PATH) != 0
+}
+
+/// `d_type` for one directory entry, derived from its inode mode exactly as
+/// Linux's `fs/stat.c` does (`S_IFMT` -> `DT_*`).
+///
+/// `DT_UNKNOWN` for a mode that reports no type. That is deliberate: a
+/// fabricated `DT_REG` is worse than an honest unknown, because
+/// `find -type l` / `ls -l` trust the reported type without stat'ing, while
+/// `DT_UNKNOWN` makes every consumer stat the entry.
+pub fn dirent_type(mode: u32) -> u8 {
+    use crate::fs::dirent::{DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN};
+    match mode & 0o170000 {
+        0o040000 => DT_DIR,
+        0o100000 => DT_REG,
+        0o120000 => DT_LNK,
+        0o020000 => DT_CHR,
+        0o060000 => DT_BLK,
+        0o010000 => DT_FIFO,
+        0o140000 => DT_SOCK,
+        _ => DT_UNKNOWN,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeEnd {
     Read,
     Write,
+    /// Both ends held by one descriptor (a FIFO opened `O_RDWR`). Reads and
+    /// writes use the same buffer, and because the fd itself keeps a token
+    /// of each side alive it never sees EOF/EPIPE from its own existence --
+    /// exactly Linux's reason for allowing `O_RDWR` on FIFOs (it lets a
+    /// process open a FIFO without the rendezvous deadlock).
+    ReadWrite,
 }
+
+/// Minimum pipe capacity: Linux `PIPE_BUF`, the write-atomicity quantum.
+pub const PIPE_BUF: usize = 4096;
+/// Maximum pipe capacity this kernel allows for `fcntl(F_SETPIPE_SZ)`.
+/// Linux's default soft limit is 1 MiB; there is no CAP_SYS_RESOURCE
+/// distinction here (documented simplification).
+pub const PIPE_MAX_SIZE: usize = 1 << 20;
 
 pub struct PipeBuffer {
     pub buffer: VecDeque<u8>,
@@ -35,6 +94,88 @@ impl PipeBuffer {
             out_gen: 0,
         }
     }
+
+    /// `fcntl(F_SETPIPE_SZ)`: resize the accounting cap (the `VecDeque`
+    /// itself grows on demand, so no realloc is needed here).
+    ///
+    /// Linux semantics: round up to a 4096 page multiple, clamp to
+    /// `[PIPE_BUF, PIPE_MAX_SIZE]`, and never shrink below the bytes
+    /// already queued (queued data is never truncated). Returns the
+    /// actual (rounded) capacity.
+    pub fn set_cap(&mut self, want: usize) -> Result<usize, u64> {
+        // Round up to a page multiple without overflowing on a huge
+        // userspace argument (release builds would wrap silently).
+        let rounded = match want.div_ceil(4096).checked_mul(4096) {
+            Some(v) => v,
+            None => return Err(crate::arch::x86_64::syscalls::EINVAL),
+        };
+        if rounded < PIPE_BUF || rounded > PIPE_MAX_SIZE || rounded < self.buffer.len() {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
+        self.capacity = rounded;
+        Ok(rounded)
+    }
+}
+
+/// `ENXIO` as a syscall return (`-6`). `syscalls/mod.rs` has no `ENXIO`
+/// const and is owned by another unit this round, so derive it from the
+/// kernel errno table instead of duplicating a literal.
+pub const ENXIO: u64 = (-(crate::errno::ENXIO.0 as i64)) as u64;
+
+// ── FIFO rendezvous registry ────────────────────────────────────────────────
+//
+// A named FIFO is two objects: the persistent inode (what lookup/stat see)
+// and the open endpoint (a `VNode::Pipe`, so all read/write/poll/epoll/
+// FIONREAD/fcntl machinery is inherited unchanged). The shared pipe state
+// cannot live on the inode: ext4/ext2 build a fresh node per lookup, so two
+// opens of one FIFO would get different buffers. Key by `cache_id()` instead
+// -- already collision-free across filesystems (tmpfs: never-reused
+// standalone id; ext: `(fs_id << 32) | inode`), see the identity notes above
+// `NEXT_DSO_ID`.
+static FIFO_PIPES: SpinLock<alloc::collections::BTreeMap<u64, Arc<SpinLock<PipeBuffer>>>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Shared pipe state for the FIFO inode identified by `key`, creating it on
+/// first open. `None` for key 0 (a node with no stable identity cannot be a
+/// FIFO -- every real FIFO inode has one).
+///
+/// The registry lock is taken alone and only to get/insert; the `PipeBuffer`
+/// Arc is cloned out and the guard dropped before the caller can lock it
+/// (AGENTS §1: never nest the registry lock with the buffer lock).
+pub fn fifo_shared(key: u64) -> Option<Arc<SpinLock<PipeBuffer>>> {
+    if key == 0 {
+        return None;
+    }
+    let mut reg = FIFO_PIPES.lock();
+    if let Some(p) = reg.get(&key) {
+        return Some(p.clone());
+    }
+    let p = Arc::new(SpinLock::new(PipeBuffer::new()));
+    reg.insert(key, p.clone());
+    Some(p)
+}
+
+/// Forget a FIFO's shared state if no endpoint or pending opener references
+/// it. Called from unlink sites.
+///
+/// The idle test is exactly the EOF/EPIPE test (both tokens master-only),
+/// which also implies no parked opener holds a token clone -- a pending
+/// opener's local token keeps its side's count > 1. Scrutinee-temporary rule
+/// (AGENTS §16.12): the registry guard is dropped before the buffer lock is
+/// taken, and re-taken only after it is dropped again.
+pub fn fifo_forget(key: u64) {
+    if key == 0 {
+        return;
+    }
+    let victim = { FIFO_PIPES.lock().get(&key).cloned() };
+    let Some(p) = victim else { return };
+    let idle = {
+        let b = p.lock();
+        Arc::strong_count(&b.read_token) == 1 && Arc::strong_count(&b.write_token) == 1
+    };
+    if idle {
+        FIFO_PIPES.lock().remove(&key);
+    }
 }
 
 pub trait FileNode: Send + Sync {
@@ -53,16 +194,36 @@ pub trait FileNode: Send + Sync {
     fn size(&self) -> usize;
     /// Returns `(name, is_dir)` for each directory entry.
     fn list_dir(&self) -> Result<alloc::vec::Vec<(alloc::string::String, bool)>, u64>;
-    /// Returns `(name, d_type)` for each directory entry. Default maps `is_dir` to `DT_DIR` or `DT_REG`.
+    /// Returns `(name, d_type)` for each directory entry.
+    ///
+    /// The default resolves each entry and maps its inode mode
+    /// (`dirent_type`), which is what Linux filesystems do from their
+    /// on-disk type byte. Filesystems that already carry the type should
+    /// override this: the default costs one inode lookup per entry.
+    ///
+    /// A filesystem whose `stat()` is a stub (ext2 returns zeros) yields
+    /// `DT_UNKNOWN`, not `DT_REG`: unknown is honest and makes callers
+    /// stat, a wrong `DT_REG` for a symlink or device is trusted and
+    /// breaks `find -type l`.
     fn list_dir_types(&self) -> Result<alloc::vec::Vec<(alloc::string::String, u8)>, u64> {
         let list = self.list_dir()?;
         Ok(list
             .into_iter()
             .map(|(n, is_dir)| {
-                let dt = if is_dir {
-                    crate::fs::dirent::DT_DIR
-                } else {
-                    crate::fs::dirent::DT_REG
+                let dt = match self.lookup(&n) {
+                    Ok(child) => match dirent_type(child.stat().st_mode) {
+                        // Keep the one bit list_dir did report when stat
+                        // carries no type at all.
+                        crate::fs::dirent::DT_UNKNOWN if is_dir => crate::fs::dirent::DT_DIR,
+                        t => t,
+                    },
+                    Err(_) => {
+                        if is_dir {
+                            crate::fs::dirent::DT_DIR
+                        } else {
+                            crate::fs::dirent::DT_UNKNOWN
+                        }
+                    }
                 };
                 (n, dt)
             })
@@ -80,6 +241,26 @@ pub trait FileNode: Send + Sync {
         &UNIT
     }
     fn symlink(&self, _name: &str, _target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    /// Create a FIFO (named pipe) child. `mode` is the umasked permission
+    /// bits only; the implementation supplies the `S_IFIFO` type bits.
+    /// `uid`/`gid` are the owner, as with `create`.
+    fn create_fifo(&self, _name: &str, _mode: u32, _uid: u32, _gid: u32) -> Result<alloc::sync::Arc<dyn FileNode>, u64> {
+        Err(crate::arch::x86_64::syscalls::ENOSYS)
+    }
+    /// True if this inode is a FIFO (named pipe).
+    ///
+    /// A trait predicate rather than `stat().st_mode & S_IFMT`: ext2's
+    /// `stat()` is a stub returning zeros, so a mode-based test would miss
+    /// its FIFOs entirely.
+    fn is_fifo(&self) -> bool { false }
+    /// Shared pipe state backing this FIFO inode, or `None` for non-FIFOs.
+    fn fifo_shared_pipe(&self) -> Option<Arc<SpinLock<PipeBuffer>>> {
+        if self.is_fifo() {
+            fifo_shared(self.cache_id())
+        } else {
+            None
+        }
+    }
     fn chmod(&self, _mode: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     fn chown(&self, _uid: u32, _gid: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
     /// Set atime/mtime (`utimensat`). `None` = leave unchanged (UTIME_OMIT);
@@ -134,14 +315,69 @@ pub struct TimerFdState {
     pub edge_gen: u64,
 }
 
-/// State for an inotify instance.
+/// One queued `struct signalfd_siginfo` record (128 bytes, Linux uapi):
+/// signal number / errno / code, sender pid/uid, rest zero padding (the
+/// `_sigfault`/`_sigchld` union tail is not populated by this kernel's
+/// `SigInfo`, which carries signo/code/pid/value only).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SignalFdSiginfo {
+    pub ssi_signo: u32,
+    pub ssi_errno: i32,
+    pub ssi_code: i32,
+    // Linux uapi (<linux/signalfd.h>): ssi_pid immediately follows
+    // ssi_code at offset 12 (no pad), then ssi_uid at 16; the rest
+    // is the zero-filled union tail + padding to 128 bytes.
+    pub ssi_pid: u32,
+    pub ssi_uid: u32,
+    pub __pad2: [u8; 108],
+}
+
+const _: () = assert!(core::mem::size_of::<SignalFdSiginfo>() == 128);
+
+impl Default for SignalFdSiginfo {
+    fn default() -> Self {
+        SignalFdSiginfo {
+            ssi_signo: 0,
+            ssi_errno: 0,
+            ssi_code: 0,
+            ssi_pid: 0,
+            ssi_uid: 0,
+            __pad2: [0; 108],
+        }
+    }
+}
+
+/// Real `signalfd(2)` state: the signal mask captured at creation (or
+/// last `signalfd(fd, ...)` update) plus the FIFO of records deposited
+/// by the signal-queue hook (`tasks::signalfd_deposit`) for every
+/// queued signal whose signo is in `mask`. Shared via Arc across
+/// fork/dup like every other VNode state (Linux OFD semantics).
+pub struct SignalFdState {
+    pub mask: u64,
+    pub queue: alloc::collections::VecDeque<SignalFdSiginfo>,
+    pub nonblock: bool,
+    /// EPOLLET producer generation: bumps on every deposit (under this
+    /// lock), mirroring EventFdState::edge_gen. See epoll.rs.
+    pub edge_gen: u64,
+}
+
+/// State for an inotify instance. Event generation, the global watch
+/// registry, and last-close cleanup (`Drop`) live in `inotify.rs`.
 pub struct InotifyState {
-    /// Watches: wd -> (path, mask)
-    pub watches: alloc::collections::BTreeMap<i32, (alloc::string::String, u32)>,
+    /// Watches: wd -> ((dev, ino) identity key, mask)
+    pub watches: alloc::collections::BTreeMap<i32, (inotify::WatchKey, u32)>,
+    /// Reverse map identity key -> wd (dedup on add_watch).
+    pub key_to_wd: alloc::collections::BTreeMap<inotify::WatchKey, i32>,
     /// Next watch descriptor to assign.
     pub next_wd: i32,
-    /// Pending events queue (serialized inotify_event structs).
-    pub events: alloc::collections::VecDeque<u8>,
+    /// Pending events, oldest at the front.
+    pub queue: alloc::collections::VecDeque<inotify::InotifyEvent>,
+    /// Sum of `wire_len()` over `queue` (for `ioctl(FIONREAD)`).
+    pub queued_bytes: usize,
+    /// EPOLLET producer generation: bumps on every event enqueue
+    /// (under this lock). See `fd_edge_gens` in syscalls/epoll.rs.
+    pub in_gen: u64,
     /// Whether the fd is non-blocking.
     pub nonblock: bool,
 }
@@ -180,6 +416,14 @@ pub enum VNode {
     InitrdFile {
         data: &'static [u8],
         cursor: usize,
+        /// Metadata carried from the archive header (cpio newc fields; tar
+        /// header fields for the legacy fallback). `mode` includes the
+        /// file-type bits, so stat reports the real S_IF* kind and the
+        /// staged 0600 ssh host keys are no longer world-readable.
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime_sec: u64,
     },
     BlockFile {
         start_sector: u64,
@@ -190,6 +434,12 @@ pub enum VNode {
     /// the registry entry in `drivers::usb::msc::MSC_BLOCKS`.
     UsbBlockDevice { index: usize, cursor: usize },
     Namespace(crate::fs::ns::NamespaceKind),
+    /// fs_context fd (`fsopen`/`fspick`): a filesystem being configured.
+    FsContext(Arc<SpinLock<crate::fs::mount_api::FsContext>>),
+    /// Detached mount fd (`fsmount`/`open_tree(CLONE)`): a mount object not
+    /// attached to any namespace (yet). The mount stays alive through this
+    /// Arc, exactly like Linux's struct file over struct mount.
+    MountFd(Arc<SpinLock<crate::fs::mount_api::MountFd>>),
     PtyMaster(Arc<SpinLock<crate::fs::pty::PtyPair>>),
     PtySlave(Arc<SpinLock<crate::fs::pty::PtyPair>>),
     FsNode {
@@ -225,6 +475,11 @@ pub enum VNode {
         end: PipeEnd,
         nonblock: bool,
         token: Arc<()>, // clones the token matching `end`
+        /// Second token for `PipeEnd::ReadWrite` (the write master);
+        /// `None` for single-ended endpoints. Both tokens must stay alive
+        /// for the fd's lifetime so peers' EOF/EPIPE strong-count tests see
+        /// this open. For Read/Write, `token` is the matching side.
+        token2: Option<Arc<()>>,
     },
     PcSpeakerDevice,
     DspAudioDevice,
@@ -276,6 +531,7 @@ pub enum VNode {
     UdpSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::UdpInner>>),
     EventFd(Arc<SpinLock<EventFdState>>),
     TimerFd(Arc<SpinLock<TimerFdState>>),
+    SignalFd(Arc<SpinLock<SignalFdState>>),
     /// seccomp USER_NOTIF listener fd (SECCOMP_FILTER_FLAG_NEW_LISTENER).
     SeccompListener(Arc<crate::arch::x86_64::syscalls::seccomp::SeccompListener>),
     Inotify(Arc<SpinLock<InotifyState>>),
@@ -413,6 +669,9 @@ impl VNode {
     pub fn truncate(&self, size: usize) -> Result<(), u64> {
         match self {
             VNode::FsNode { node, .. } => node.truncate(size),
+            // A pipe/FIFO endpoint has no file contents (Linux ftruncate on a
+            // pipe returns EINVAL, not ENOSYS).
+            VNode::Pipe { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
             _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
         }
     }
@@ -430,6 +689,7 @@ impl VNode {
             return crate::arch::x86_64::syscalls::net::inet_read(
                 inet,
                 buf,
+                false,
                 false,
             );
         }
@@ -449,7 +709,7 @@ impl VNode {
             // read here is EOF rather than blocking -- a program that opens it
             // for output only must not hang on a stray read.
             VNode::SerialDevice => return Ok(0),
-            VNode::InitrdFile { data, cursor } => {
+            VNode::InitrdFile { data, cursor, .. } => {
                 if *cursor >= data.len() {
                     return Ok(0); // EOF
                 }
@@ -516,11 +776,17 @@ impl VNode {
                 Err(e) => Err(e),
             },
             VNode::SeccompListener(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            // signalfd reads are intercepted by epoll::try_read in the
+            // sys_read path (record queue + blocking park live there,
+            // like eventfd/timerfd); reaching this backstop is a bug in
+            // the caller, never a zero-length EOF.
+            VNode::SignalFd(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
             // sync_file / syncobj files are poll+ioctl only (Linux fops
             // have no read/write); reads are EINVAL.
             VNode::SyncFile { .. } | VNode::SyncObjFile { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
             VNode::Directory { .. } => Err(crate::arch::x86_64::syscalls::EISDIR),
-            VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::NullDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
+            VNode::DspAudioDevice => crate::drivers::audio::vfs_node::dsp_read(buf),
+            VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::NullDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
             VNode::ZeroDevice => {
                 buf.fill(0);
                 Ok(buf.len())
@@ -529,7 +795,11 @@ impl VNode {
                 crate::arch::x86_64::random::fill_random(buf);
                 Ok(buf.len())
             }
-            VNode::Inotify(..) => Err(11), // EAGAIN - no events available
+            VNode::Inotify(state) => {
+                let st = state.clone();
+                let nb = st.lock().nonblock;
+                crate::fs::inotify::read_events(&st, buf, nb)
+            }
             VNode::SndPcmDevice { sub } => {
                 // ALSA capture. The flags-aware path is OpenFile::read_file;
                 // this backstop (buffered reads) blocks.
@@ -579,6 +849,11 @@ impl VNode {
                 Ok(n)
             }
             VNode::Namespace(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            // fs_context fds carry no data stream; Linux's fs_context file
+            // operations answer ENODATA for read().
+            VNode::FsContext(_) => Err(crate::arch::x86_64::syscalls::ENODATA),
+            // A mount fd is control-only (statmount/mount_setattr); no read.
+            VNode::MountFd(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
         }
     }
 
@@ -738,7 +1013,7 @@ impl VNode {
                     _ => return -1,
                 }
             }
-            VNode::InitrdFile { data, cursor } => {
+            VNode::InitrdFile { data, cursor, .. } => {
                 let new_cursor = match whence {
                     0 => offset,                       // SEEK_SET
                     1 => *cursor as isize + offset,    // SEEK_CUR
@@ -815,7 +1090,7 @@ impl VNode {
                     -1
                 }
             }
-            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice { .. } | VNode::SndPcmDevice { .. } | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) => 0,
+            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice { .. } | VNode::SndPcmDevice { .. } | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::SignalFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) | VNode::FsContext(_) | VNode::MountFd(_) => 0,
         }
     }
 
@@ -863,13 +1138,89 @@ impl VNode {
         }
     }
 
+    /// Open one endpoint of a named FIFO: the rendezvous half of `open(2)`
+    /// on a FIFO path. `accmode` is `flags & O_ACCMODE` (0 = O_RDONLY,
+    /// 1 = O_WRONLY, 2 = O_RDWR; 3 is rejected by the caller).
+    ///
+    /// The handshake state is the existing token strong-count discipline --
+    /// no new counters: a pending opener clones its side's token under the
+    /// buffer lock *before* parking, so the peer's
+    /// `strong_count(peer_token) > 1` check sees it (the same shape as
+    /// Linux incrementing `pipe->readers`/`writers` before the wait).
+    ///
+    /// Linux semantics (`fifo(7)`, `open(2)`):
+    /// - `O_RDONLY` blocking parks until a writer opens;
+    /// - `O_RDONLY|O_NONBLOCK` succeeds immediately;
+    /// - `O_WRONLY` blocking parks until a reader opens;
+    /// - `O_WRONLY|O_NONBLOCK` is `ENXIO` without a reader;
+    /// - `O_RDWR` succeeds immediately holding both tokens.
+    pub fn fifo_open_endpoint(
+        shared: Arc<SpinLock<PipeBuffer>>,
+        accmode: u64,
+        nonblock: bool,
+    ) -> Result<VNode, u64> {
+        let mut my_read: Option<Arc<()>> = None;
+        let mut my_write: Option<Arc<()>> = None;
+        loop {
+            let proceed = {
+                let pb = shared.lock();
+                if my_read.is_none() && accmode != 1 {
+                    my_read = Some(pb.read_token.clone());
+                }
+                if my_write.is_none() && accmode != 0 {
+                    my_write = Some(pb.write_token.clone());
+                }
+                let has_r = Arc::strong_count(&pb.read_token) > 1;
+                let has_w = Arc::strong_count(&pb.write_token) > 1;
+                match accmode {
+                    0 => has_w || nonblock,
+                    1 => {
+                        if has_r {
+                            true
+                        } else if nonblock {
+                            // No reader and we may not block: Linux ENXIO.
+                            // Our cloned write token drops as the frame unwinds.
+                            return Err(ENXIO);
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true, // O_RDWR takes both ends (Linux)
+                }
+                // pb guard dropped here, before any park/wake (AGENTS §1).
+            };
+            if proceed {
+                break;
+            }
+            block_current_thread(PendingBlock::PipeWait);
+        }
+        let end = match accmode {
+            0 => PipeEnd::Read,
+            1 => PipeEnd::Write,
+            _ => PipeEnd::ReadWrite,
+        };
+        let (token, token2) = match accmode {
+            0 => (my_read.expect("fifo open: read token"), None),
+            1 => (my_write.expect("fifo open: write token"), None),
+            _ => (
+                my_read.expect("fifo open: read token"),
+                Some(my_write.expect("fifo open: write token")),
+            ),
+        };
+        // A peer may be parked in open waiting for exactly this side: wake it
+        // (pipe readers/writers also wake spuriously and re-park; accepted,
+        // same as every other broad pipe wake).
+        wake_pipe_waiters();
+        Ok(VNode::Pipe { shared, end, nonblock, token, token2 })
+    }
+
     pub fn read_pipe_impl(
         shared: Arc<SpinLock<PipeBuffer>>,
         end: PipeEnd,
         nonblock: bool,
         buf: &mut [u8],
     ) -> Result<usize, u64> {
-        if end == PipeEnd::Write {
+        if matches!(end, PipeEnd::Write) {
             return Err(syscalls::EBADF);
         }
         loop {
@@ -910,7 +1261,7 @@ impl VNode {
         nonblock: bool,
         buf: &[u8],
     ) -> Result<usize, u64> {
-        if end == PipeEnd::Read {
+        if matches!(end, PipeEnd::Read) {
             return Err(syscalls::EBADF);
         }
         loop {
@@ -955,10 +1306,35 @@ impl OpenFile {
         self.vnode.clone()
     }
 
+    /// True for an `O_PATH` descriptor: a location handle, not a data
+    /// stream (Linux `f_mode == 0`). It stays usable for exactly what Linux
+    /// allows on such a handle -- `*at()` dirfd arguments, `fstat`,
+    /// `fchdir`, `dup`, `fcntl`, `readlinkat(fd, "")` and
+    /// `/proc/self/fd/N` reopening -- and nothing else.
+    pub fn is_path_handle(&self) -> bool {
+        is_path_flags(self.flags)
+    }
+
+    /// Gate for every data or mutating fd entry point.
+    ///
+    /// An `O_PATH` handle has no data access on Linux (`f_mode == 0`), so
+    /// reading, writing or changing file state through one is `EBADF` --
+    /// never the underlying vnode's answer and never success. Centralized
+    /// here so every entry point applies the same rule.
+    pub fn require_data_access(&self) -> Result<(), u64> {
+        if self.is_path_handle() {
+            Err(crate::arch::x86_64::syscalls::EBADF)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl OpenFile {
     pub fn read(&mut self, buf: &mut [u8], key: usize) -> Result<usize, u64> {
+        // O_PATH is a handle, not a data stream (Linux f_mode == 0):
+        // read/write-family operations are EBADF whatever the vnode is.
+        self.require_data_access()?;
         // O_NONBLOCK must be honored from the OpenFile (the VNode carries no
         // flags); libevdev reads until EAGAIN and deadlocks otherwise.
         // key is the OpenFile Arc pointer: selects this open's private evdev
@@ -979,6 +1355,7 @@ impl OpenFile {
                 inet,
                 buf,
                 self.flags & 0o4000 != 0,
+                false,
             );
         }
         if let VNode::PtyMaster(pty) = &self.vnode {
@@ -986,6 +1363,10 @@ impl OpenFile {
         }
         if let VNode::PtySlave(pty) = &self.vnode {
             return crate::fs::pty::pty_slave_read(pty, buf, self.flags & 0o4000 != 0);
+        }
+        if let VNode::Inotify(state) = &self.vnode {
+            let st = state.clone();
+            return crate::fs::inotify::read_events(&st, buf, self.flags & 0o4000 != 0);
         }
         self.vnode.read(buf)
     }
@@ -1027,6 +1408,8 @@ impl OpenFile {
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, u64> {
+        // O_PATH handles have no data access (see `read` above).
+        self.require_data_access()?;
         if let VNode::UnixSocket(sock) = &self.vnode {
             return crate::arch::x86_64::syscalls::net::sock_write(
                 sock,
@@ -1054,7 +1437,29 @@ impl OpenFile {
                 *cursor = node.size();
             }
         }
-        self.vnode.write(buf)
+        let r = self.vnode.write(buf);
+        // inotify: a successful write to a regular file is IN_MODIFY on
+        // the file itself. Centralized here so sys_write, writev and
+        // sendfile (all via write_file -> this method) emit exactly one
+        // event per write call. No locks are held at this point beyond
+        // `&mut self` (callers use the cloned-vnode dispatch), and
+        // notify() itself is a fast no-op when no watches exist.
+        if let Ok(n) = r {
+            if n > 0 {
+                if let VNode::FsNode { node, .. } = &self.vnode {
+                    let node = node.clone();
+                    let path = self.path.clone();
+                    crate::fs::inotify::notify_node_fallback(
+                        &node,
+                        Some(&path),
+                        crate::fs::inotify::IN_MODIFY,
+                        0,
+                        &[],
+                    );
+                }
+            }
+        }
+        r
     }
 
     // Cursor accessors for the unlocked fallback dispatch in
@@ -1086,6 +1491,10 @@ impl OpenFile {
     pub fn read_file(file: &Arc<SpinLock<OpenFile>>, buf: &mut [u8]) -> Result<usize, u64> {
         let (vnode_clone, flags) = {
             let f = file.lock();
+            // O_PATH: no data access at all (Linux f_mode == 0). Checked
+            // before the per-type arms so an O_PATH handle on a pipe, socket
+            // or tty is EBADF too, not just regular files.
+            f.require_data_access()?;
             (f.vnode.clone(), f.flags)
         };
         let nonblock = flags & 0o4000 != 0;
@@ -1102,7 +1511,7 @@ impl OpenFile {
                 crate::arch::x86_64::syscalls::net::sock_read(&sock, buf, nonblock, false)
             }
             VNode::InetSocket(inet) => {
-                crate::arch::x86_64::syscalls::net::inet_read(&inet, buf, nonblock)
+                crate::arch::x86_64::syscalls::net::inet_read(&inet, buf, nonblock, false)
             }
             VNode::UdpSocket(udp) => {
                 crate::arch::x86_64::syscalls::net::udp_read(&udp, buf, nonblock)
@@ -1135,6 +1544,9 @@ impl OpenFile {
                 // across a VT switch. Reading drains only this VT's queue, which
                 // is what makes per-VT input independent.
                 crate::arch::x86_64::syscalls::read_tty_vt(vt, buf)
+            }
+            VNode::Inotify(state) => {
+                crate::fs::inotify::read_events(&state, buf, nonblock)
             }
             _ => {
                 // Enforce the fd's open access mode (O_RDONLY/O_WRONLY/O_RDWR)
@@ -1172,6 +1584,8 @@ impl OpenFile {
     pub fn write_file(file: &Arc<SpinLock<OpenFile>>, buf: &[u8]) -> Result<usize, u64> {
         let (vnode_clone, flags) = {
             let f = file.lock();
+            // O_PATH: no data access (see read_file).
+            f.require_data_access()?;
             (f.vnode.clone(), f.flags)
         };
         let nonblock = flags & 0o4000 != 0;

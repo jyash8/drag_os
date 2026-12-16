@@ -8,6 +8,7 @@ mod mount;
 pub use mount::*;
 mod tty;
 pub(crate) use tty::*;
+use crate::fs::vfs::inotify;
 
 pub static CONSOLE_KD_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0); // 0 = KD_TEXT, 1 = KD_GRAPHICS
 pub static CONSOLE_KB_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2); // 2 = K_UNICODE
@@ -16,17 +17,22 @@ pub static CONSOLE_KB_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::
 /// the OFD variants, plus BSD `flock(2)` -- Ferrite `fs/locks.rs`
 /// semantics ported onto DragOS primitives.
 ///
-/// Design (per inode key = FsNode pointer):
+/// Design (per inode key = `LockKey`, the stable identity every `VNode`
+/// kind derives in `vnode_lock_key`):
 /// - POSIX locks are owned by (process, inode): any close of an fd to
 ///   the inode by that process drops ALL its POSIX locks on it; locks
 ///   are not inherited across fork (child pid differs).
 /// - OFD locks are owned by the open file description (OpenFile Arc
 ///   identity, shared by dup/fork): released when the last reference
 ///   to that OFD closes. `l_pid` is reported 0 for OFD locks.
+/// - BSD `flock(2)` locks are also OFD-owned, in their own table, so they
+///   never conflict with POSIX/OFD byte-range locks (Linux keeps them
+///   independent too).
 /// - Ranges are inclusive [start, end]; unlocking/re-locking a subrange
 ///   splits existing ranges of the same owner (remnants survive).
-/// - Blocking waits park on the broad PipeWait queue and re-test on
-///   wake (the epoll pattern); every release wakes all waiters.
+/// - Blocking waits park on the broad PipeWait queue (with a periodic
+///   `PipeWaitDeadline` re-check) and re-test on wake (the epoll
+///   pattern); every release wakes all waiters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LockOwner {
     Pid(u64),
@@ -52,9 +58,106 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-static RANGE_LOCKS: SpinLock<alloc::collections::BTreeMap<usize, alloc::vec::Vec<RangeLock>>> =
+/// No locks available (Linux `ENOLCK`): the BSD flock table is at its
+/// entry cap (see `FLOCK_MAX_ENTRIES`).
+const ENOLCK: u64 = (-37i64) as u64;
+
+/// Cap on live BSD `flock(2)` entries (one per (inode, open file
+/// description) pair). Linux returns `ENOLCK` when it cannot allocate a
+/// lock; this kernel's allocator aborts on OOM instead, so the cap is the
+/// one exhaustion case that can be reported cleanly. A conversion (same
+/// OFD re-flock) never counts as a new entry.
+const FLOCK_MAX_ENTRIES: usize = 4096;
+
+/// Periodic re-check interval (milliseconds -- the unit of `TICKS`) for a
+/// blocking lock wait. A wake can race the conflict check (a release
+/// between the check and the park), and the broad pipe wake queue has no
+/// per-lock registration to close that race; a bounded park turns a lost
+/// wake into a one-second delay instead of a permanent sleep.
+const LOCK_RECHECK_MS: u64 = 1000;
+
+/// Stable identity of the inode behind a `VNode`, used as the key of both
+/// lock tables (`RANGE_LOCKS` for POSIX/OFD byte ranges, `FLOCK_TABLE` for
+/// BSD `flock(2)`).
+///
+/// `ns` namespaces the payload: two kinds of object may legitimately reuse
+/// the same numeric payload (a device index 3 vs a DRM minor 3), and
+/// address payloads are only unique among *live* objects. `a`/`b` carry the
+/// identity within that namespace.
+///
+/// Two opens of the SAME underlying object must derive the SAME key -- that
+/// is what makes independent opens of one pipe/socket/device conflict, as
+/// Linux's inode-keyed locks do -- and different objects must differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct LockKey {
+    ns: u16,
+    a: u64,
+    b: u64,
+}
+
+const fn lk(ns: u16, a: u64) -> LockKey {
+    LockKey { ns, a, b: 0 }
+}
+const fn lk2(ns: u16, a: u64, b: u64) -> LockKey {
+    LockKey { ns, a, b }
+}
+
+// LockKey namespaces.
+/// An object addressed by its allocation address (Arc payload, static data,
+/// or `dyn FileNode`). Unique among live objects.
+const LK_PTR: u16 = 1;
+/// Initrd archive file: `a` = data slice address, `b` = length.
+const LK_INITRD: u16 = 2;
+/// Raw block device file: `a` = first sector, `b` = size.
+const LK_BLOCKFILE: u16 = 3;
+/// USB mass-storage disk: `a` = registry index.
+const LK_USB_BLOCK: u16 = 4;
+/// Namespace object: `a` = namespace kind, `b` = namespace id.
+const LK_NAMESPACE: u16 = 5;
+/// Synthetic directory: `a` = FNV-1a hash of its name.
+const LK_DIR: u16 = 6;
+/// io_uring ring: `a` = ring registry slot.
+const LK_IOURING: u16 = 7;
+/// Singleton/parameterised device: `a` = device class, `b` = sub-index.
+const LK_DEVICE: u16 = 8;
+/// DRM node: `a` = minor.
+const LK_DRM: u16 = 9;
+/// PTY: `a` = `PtyPair` address, `b` = 1 master / 2 slave.
+const LK_PTY: u16 = 10;
+
+// LK_DEVICE classes.
+const DEV_PCSPEAKER: u64 = 1;
+const DEV_DSP: u64 = 2;
+const DEV_TTY: u64 = 3;
+const DEV_INPUT_EVENT: u64 = 4;
+const DEV_INPUT_MICE: u64 = 5;
+const DEV_FB: u64 = 6;
+const DEV_NULL: u64 = 7;
+const DEV_RANDOM: u64 = 8;
+const DEV_ZERO: u64 = 9;
+const DEV_SERIAL: u64 = 10;
+const DEV_SND_CONTROL: u64 = 11;
+const DEV_FUSE: u64 = 12;
+
+// LK_NAMESPACE kinds.
+const NS_MOUNT: u64 = 1;
+const NS_USER: u64 = 2;
+const NS_PID: u64 = 3;
+const NS_NET: u64 = 4;
+
+/// POSIX/OFD byte-range lock table, keyed by inode identity.
+///
+/// Exhaustion divergence: this table has no ENOLCK path -- a failed `Vec`/
+/// BTreeMap allocation aborts via the allocator, exactly as before. Only
+/// `FLOCK_TABLE` is capped and returns ENOLCK; byte-range locks stay
+/// allocation-bound because their split-on-partial-unlock behaviour makes a
+/// flat entry cap an accounting problem of its own.
+static RANGE_LOCKS: SpinLock<alloc::collections::BTreeMap<LockKey, alloc::vec::Vec<RangeLock>>> =
     SpinLock::new(alloc::collections::BTreeMap::new());
-static FLOCK_TABLE: SpinLock<alloc::collections::BTreeMap<usize, alloc::vec::Vec<FlockEntry>>> =
+/// BSD `flock(2)` table, keyed by inode identity; owners are open file
+/// descriptions. Capped at `FLOCK_MAX_ENTRIES` so exhaustion reports
+/// ENOLCK instead of aborting.
+static FLOCK_TABLE: SpinLock<alloc::collections::BTreeMap<LockKey, alloc::vec::Vec<FlockEntry>>> =
     SpinLock::new(alloc::collections::BTreeMap::new());
 
 fn lock_ranges_overlap(a_s: u64, a_e: u64, b_s: u64, b_e: u64) -> bool {
@@ -95,20 +198,28 @@ fn lock_waiters_wake() {
     crate::tasks::wake_pipe_waiters();
 }
 
+/// Park a lock waiter until a lock-release wake or `LOCK_RECHECK_MS`
+/// elapses, whichever comes first. Never called with a lock table held
+/// (AGENTS §1): the caller drops its guard before parking and re-tests its
+/// condition on resume. The deadline is what bounds a lost wake.
+fn lock_wait_park() {
+    let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    crate::tasks::block_current_thread(crate::tasks::PendingBlock::PipeWaitDeadline {
+        deadline: now.saturating_add(LOCK_RECHECK_MS),
+    });
+}
+
 fn lock_signal_pending() -> bool {
-    match crate::tasks::current_thread() {
-        Some(t) => {
-            let ready = t.lock().pending | crate::tasks::thread_process(&t).lock().pending;
-            ready != 0
-        }
-        None => false,
-    }
+    // Mask-aware (was any-bit): a pending-but-blocked signal must not
+    // EINTR a blocking F_SETLKW/flock — it stays pending (cf. poll.rs:386,
+    // sound::signal_pending which already masks).
+    crate::tasks::signal_ready() != 0
 }
 
 /// Set/release a byte-range lock. Blocking waits park until granted,
 /// a signal arrives (EINTR), mirroring Linux F_SETLKW* semantics.
 fn set_range_lock(
-    inode_key: usize,
+    inode_key: LockKey,
     owner: LockOwner,
     pid_report: i32,
     l_type: i16,
@@ -166,14 +277,14 @@ fn set_range_lock(
         if lock_signal_pending() {
             return EINTR;
         }
-        crate::tasks::block_current_thread(crate::tasks::PendingBlock::PipeWait);
+        lock_wait_park();
     }
 }
 
 /// First lock conflicting with `owner`'s prospective range lock (for
 /// F_GETLK reporting), returned as (type, start, len, pid).
 fn get_range_lock_conflict(
-    inode_key: usize,
+    inode_key: LockKey,
     owner: LockOwner,
     exclusive: bool,
     start: u64,
@@ -206,17 +317,47 @@ fn get_range_lock_conflict(
 }
 
 /// BSD flock(2) core on `inode_key` for open-file `file_id`.
-fn do_flock_lock(inode_key: usize, file_id: usize, exclusive: bool, nonblock: bool) -> u64 {
+///
+/// `file_id` is the open file description, so dup/fork shares convert the
+/// same lock (Linux `flock` semantics): a same-OFD re-flock is a conversion
+/// -- upgrade can block against other holders, downgrade never does.
+/// Independent OFDs on the same inode conflict. Returns `ENOLCK` when a
+/// *new* entry would exceed `FLOCK_MAX_ENTRIES`.
+///
+/// Conversion is non-atomic, exactly as Linux documents it (`flock(2)`):
+/// the existing lock is dropped *before* the conflict check, so a pending
+/// request by another OFD may be granted in between. Two upgraders
+/// therefore cannot deadlock each other, and a conversion that fails
+/// (`EWOULDBLOCK`) or is interrupted (`EINTR`) leaves this OFD unlocked.
+fn do_flock_lock(inode_key: LockKey, file_id: usize, exclusive: bool, nonblock: bool) -> u64 {
     loop {
         let conflict = {
             let mut map = FLOCK_TABLE.lock();
-            let list = map.entry(inode_key).or_default();
-            let conflict = list
-                .iter()
-                .any(|e| e.file_id != file_id && (exclusive || e.exclusive));
-            if !conflict {
+            if let Some(list) = map.get_mut(&inode_key) {
+                // Same OFD already holds the requested type: nothing to do.
+                if list
+                    .iter()
+                    .any(|e| e.file_id == file_id && e.exclusive == exclusive)
+                {
+                    return 0;
+                }
+                // Conversion: drop the old lock first (Linux semantics).
                 list.retain(|e| e.file_id != file_id);
-                list.push(FlockEntry {
+                if list.is_empty() {
+                    map.remove(&inode_key);
+                }
+            }
+            let conflict = map
+                .get(&inode_key)
+                .map(|list| list.iter().any(|e| exclusive || e.exclusive))
+                .unwrap_or(false);
+            if !conflict {
+                // Check the cap before taking the entry borrow below.
+                if map.values().map(|v| v.len()).sum::<usize>() >= FLOCK_MAX_ENTRIES {
+                    // Linux reports ENOLCK when it cannot allocate a lock.
+                    return ENOLCK;
+                }
+                map.entry(inode_key).or_default().push(FlockEntry {
                     file_id,
                     exclusive,
                 });
@@ -228,16 +369,17 @@ fn do_flock_lock(inode_key: usize, file_id: usize, exclusive: bool, nonblock: bo
             return 0;
         }
         if nonblock {
+            // EWOULDBLOCK == EAGAIN (11) on x86_64 Linux.
             return EAGAIN;
         }
         if lock_signal_pending() {
             return EINTR;
         }
-        crate::tasks::block_current_thread(crate::tasks::PendingBlock::PipeWait);
+        lock_wait_park();
     }
 }
 
-fn flock_unlock(inode_key: usize, file_id: usize) {
+fn flock_unlock(inode_key: LockKey, file_id: usize) {
     let mut removed = false;
     {
         let mut map = FLOCK_TABLE.lock();
@@ -256,7 +398,7 @@ fn flock_unlock(inode_key: usize, file_id: usize) {
 }
 
 /// Release all POSIX range locks of `pid` on `inode_key` (any-close rule).
-pub(super) fn release_posix_on_close(pid: u64, inode_key: usize) {
+pub(super) fn release_posix_on_close(pid: u64, inode_key: LockKey) {
     let mut removed = false;
     {
         let mut map = RANGE_LOCKS.lock();
@@ -295,7 +437,7 @@ pub(crate) fn release_all_posix_locks(pid: u64) {
 
 /// Release OFD range locks and flock entries for `file_id` on
 /// `inode_key` (last close of the open file description).
-fn release_ofd_flock(file_id: usize, inode_key: usize) {
+fn release_ofd_flock(file_id: usize, inode_key: LockKey) {
     let mut removed = false;
     {
         let mut map = RANGE_LOCKS.lock();
@@ -324,24 +466,102 @@ fn release_ofd_flock(file_id: usize, inode_key: usize) {
     }
 }
 
-/// Extract a comparable key from a vnode for use as a file-lock key.
+/// Address identity of an `Arc` payload (thin pointer; a fat `dyn` pointer
+/// is cast through `*const ()`).
+fn arc_key<T: ?Sized>(arc: &alloc::sync::Arc<T>) -> u64 {
+    alloc::sync::Arc::as_ptr(arc) as *const () as u64
+}
+
+/// FNV-1a 64-bit hash (synthetic-directory identity).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Stable inode identity for every `VNode` kind, so both lock tables work on
+/// ANY inode the way Linux's inode-keyed locks do.
 ///
-/// Only `VNode::FsNode` (real files) supports locking; everything else
-/// returns `None`.
-fn vnode_lock_key(vnode: &crate::fs::vfs::VNode) -> Option<usize> {
+/// Deliberately total: `flock(2)` and `fcntl` locks are properties of the
+/// underlying inode, not of the file type, so there is no "non-regular:
+/// no-op" case. Two opens of one object agree (shared Arc/static address,
+/// registry index, device class); distinct objects differ (namespace tag +
+/// payload).
+fn vnode_lock_key(vnode: &crate::fs::vfs::VNode) -> LockKey {
+    use crate::fs::vfs::VNode;
     match vnode {
-        crate::fs::vfs::VNode::FsNode { node, .. } => {
-            // Cast through a thin pointer: *const dyn FileNode is fat, so go
-            // via *const () to get a plain address.
-            Some(alloc::sync::Arc::as_ptr(node) as *const () as usize)
+        // Real filesystem inode. `cache_id()` is the filesystem's stable
+        // (fs_id, inode) identity and survives ext4's fresh-node-per-lookup;
+        // nodes without one (vfat, default 0) fall back to the object address.
+        VNode::FsNode { node, .. } => {
+            let id = node.cache_id();
+            if id != 0 {
+                lk(LK_PTR, id)
+            } else {
+                lk(LK_PTR, arc_key(node))
+            }
         }
-        _ => None,
+        VNode::InitrdFile { data, .. } => lk2(LK_INITRD, data.as_ptr() as u64, data.len() as u64),
+        VNode::BlockFile {
+            start_sector,
+            size,
+            ..
+        } => lk2(LK_BLOCKFILE, *start_sector, *size as u64),
+        VNode::UsbBlockDevice { index, .. } => lk(LK_USB_BLOCK, *index as u64),
+        VNode::Namespace(kind) => match kind {
+            crate::fs::ns::NamespaceKind::Mount(ns) => lk2(LK_NAMESPACE, NS_MOUNT, ns.id),
+            crate::fs::ns::NamespaceKind::User(ns) => lk2(LK_NAMESPACE, NS_USER, ns.id),
+            crate::fs::ns::NamespaceKind::Pid(ns) => lk2(LK_NAMESPACE, NS_PID, ns.id),
+            crate::fs::ns::NamespaceKind::Net(ns) => lk2(LK_NAMESPACE, NS_NET, ns.id),
+        },
+        VNode::FsContext(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::MountFd(arc) => lk(LK_PTR, arc_key(arc)),
+        // Master and slave of one pair are distinct inodes in Linux, so the
+        // side is part of the key; two opens of the same side share it.
+        VNode::PtyMaster(pty) => lk2(LK_PTY, arc_key(pty), 1),
+        VNode::PtySlave(pty) => lk2(LK_PTY, arc_key(pty), 2),
+        // Synthetic directories have no inode of their own; the name is the
+        // only identity they carry. Distinct same-named synthetic dirs would
+        // share a lock domain -- advisory only, so accepted.
+        VNode::Directory { name, .. } => lk(LK_DIR, fnv1a(name.as_bytes())),
+        VNode::IoUring { slot } => lk(LK_IOURING, *slot as u64),
+        VNode::DmaBuf(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::SyncFile { fence } => lk(LK_PTR, arc_key(fence)),
+        VNode::SyncObjFile { obj } => lk(LK_PTR, arc_key(obj)),
+        // Both ends of one pipe share `shared`, matching the one pipe inode.
+        VNode::Pipe { shared, .. } => lk(LK_PTR, arc_key(shared)),
+        VNode::PcSpeakerDevice => lk2(LK_DEVICE, DEV_PCSPEAKER, 0),
+        VNode::DspAudioDevice => lk2(LK_DEVICE, DEV_DSP, 0),
+        VNode::TtyDevice { vt } => lk2(LK_DEVICE, DEV_TTY, *vt as u64),
+        VNode::InputEventDevice { minor } => lk2(LK_DEVICE, DEV_INPUT_EVENT, *minor as u64),
+        VNode::InputMiceDevice { minor } => lk2(LK_DEVICE, DEV_INPUT_MICE, *minor as u64),
+        VNode::FbDevice { .. } => lk2(LK_DEVICE, DEV_FB, 0),
+        // `file_id` is per-open, not inode identity -- the DRM node is the minor.
+        VNode::DrmDevice { minor, .. } => lk(LK_DRM, *minor as u64),
+        VNode::NullDevice => lk2(LK_DEVICE, DEV_NULL, 0),
+        VNode::RandomDevice => lk2(LK_DEVICE, DEV_RANDOM, 0),
+        VNode::ZeroDevice => lk2(LK_DEVICE, DEV_ZERO, 0),
+        VNode::SerialDevice => lk2(LK_DEVICE, DEV_SERIAL, 0),
+        VNode::SndControlDevice { card } => lk2(LK_DEVICE, DEV_SND_CONTROL, *card as u64),
+        VNode::SndPcmDevice { sub } => lk(LK_PTR, arc_key(sub)),
+        VNode::Epoll(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::UnixSocket(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::InetSocket(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::UdpSocket(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::EventFd(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::TimerFd(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::SignalFd(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::SeccompListener(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::Inotify(arc) => lk(LK_PTR, arc_key(arc)),
+        VNode::FuseDevice => lk2(LK_DEVICE, DEV_FUSE, 0),
     }
 }
 
-/// Look up the vnode key for an fd, returning `None` if the fd is invalid or
-/// not a regular file.
-fn vnode_key_of_fd(fd: usize) -> Option<usize> {
+/// Inode key of an fd, `None` only for an invalid fd.
+fn vnode_key_of_fd(fd: usize) -> Option<LockKey> {
     let proc = crate::tasks::current_process()?;
     let open_file = {
         let p = proc.lock();
@@ -351,7 +571,7 @@ fn vnode_key_of_fd(fd: usize) -> Option<usize> {
         p.fd_table[fd].clone()?
     };
     let of = open_file.lock();
-    vnode_lock_key(&of.vnode)
+    Some(vnode_lock_key(&of.vnode))
 }
 
 /// Userspace `struct flock` subset (x86_64 layout: l_type i16 @0,
@@ -395,8 +615,12 @@ fn write_flock_result(ptr: u64, l_type: i16, l_start: i64, l_len: i64, l_pid: i3
     true
 }
 
-/// Inode key + file cursor + size for lockable `fd` (FsNode only).
-fn fd_lock_info(fd: usize) -> Option<(usize, i64, i64)> {
+/// Inode key + file cursor + size for byte-range locking on `fd`.
+///
+/// Byte-range (`fcntl`/POSIX/OFD) locks stay restricted to `FsNode` files:
+/// only those carry a meaningful file offset and size for `l_whence`.
+/// `flock(2)` is inode-wide and keys through `vnode_key_of_fd` directly.
+fn fd_lock_info(fd: usize) -> Option<(LockKey, i64, i64)> {
     let proc = crate::tasks::current_process()?;
     let open_file = {
         let p = proc.lock();
@@ -406,12 +630,10 @@ fn fd_lock_info(fd: usize) -> Option<(usize, i64, i64)> {
         p.fd_table[fd].clone()?
     };
     let of = open_file.lock();
-    let key = vnode_lock_key(&of.vnode)?;
-    let (cursor, size) = match &of.vnode {
-        crate::fs::vfs::VNode::FsNode { node, cursor } => (*cursor as i64, node.stat().st_size),
-        _ => (0, 0),
+    let crate::fs::vfs::VNode::FsNode { node, cursor } = &of.vnode else {
+        return None;
     };
-    Some((key, cursor, size))
+    Some((vnode_lock_key(&of.vnode), *cursor as i64, node.stat().st_size))
 }
 
 /// Open-file-description identity of `fd` (OpenFile Arc address):
@@ -431,9 +653,9 @@ fn ofd_id_of_fd(fd: usize) -> Option<usize> {
 /// Inode lock key of an open file (for close-time lock release).
 pub(super) fn inode_key_of_openfile(
     v: &alloc::sync::Arc<SpinLock<crate::fs::vfs::OpenFile>>,
-) -> Option<usize> {
+) -> Option<LockKey> {
     let of = v.lock();
-    vnode_lock_key(&of.vnode)
+    Some(vnode_lock_key(&of.vnode))
 }
 
 /// Release OFD/flock locks when `v` was the last reference to its open
@@ -443,8 +665,16 @@ pub(crate) fn release_ofd_flock_for_openfile(
     kind: &crate::fs::vfs::VNode,
 ) {
     if alloc::sync::Arc::strong_count(v) == 1 {
-        if let Some(key) = vnode_lock_key(kind) {
-            release_ofd_flock(alloc::sync::Arc::as_ptr(v) as *const () as usize, key);
+        let key = vnode_lock_key(kind);
+        release_ofd_flock(alloc::sync::Arc::as_ptr(v) as *const () as usize, key);
+        // Exit-path counterpart of the `VNode::DrmDevice` arm in
+        // `release_open_file`: the process-exit fd teardown (tasks.rs:2351)
+        // calls this helper under the same last-reference guard (dup/fork
+        // shares keep count > 1), and it does not go through
+        // `release_open_file`. Without this, a DRM file's syncobj handle
+        // table (and every object only it references) leaks at process exit.
+        if let crate::fs::vfs::VNode::DrmDevice { file_id, .. } = kind {
+            crate::drivers::drm::syncobj::release_file(*file_id);
         }
     }
 }
@@ -480,10 +710,84 @@ fn flock_range(req: &FlockReq, cursor: i64, size: i64) -> Result<(u64, u64), u64
 /// other -- so activating a VT moved a number that nothing read.
 pub use crate::graphics::vt::ACTIVE_VT;
 
-pub(super) fn sys_read(fd: usize, buf_ptr: *mut u8, count: usize) -> u64 {
-    if !validate_user_write_range(buf_ptr as u64, count) {
-        return EFAULT;
+/// Linux user-copy semantics: the leading run of writable bytes in
+/// `[ptr, ptr+len)`. Validates page by page (demand-faulting where the fault
+/// path allows), stopping at the first page that cannot be made writable.
+/// `None` when not even the first byte is writable (EFAULT). A caller that
+/// copies only `n` bytes must NOT fail just because a later page is bad:
+/// Linux faults per touched page and returns a short count.
+///
+/// `pub(super)` so net.rs can reuse the same semantics instead of carrying
+/// its own copy.
+pub(super) fn writable_prefix(ptr: u64, len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
     }
+    if !crate::memory::space::validate_user_write_range(ptr, 1) {
+        return None;
+    }
+    let end = ptr + len as u64;
+    let mut cur = ptr;
+    while cur < end {
+        let page_end = (cur & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+        let chunk_end = end.min(page_end);
+        let chunk = (chunk_end - cur) as usize;
+        if !crate::memory::space::validate_user_write_range(cur, chunk) {
+            break;
+        }
+        cur = chunk_end;
+    }
+    Some((cur - ptr) as usize)
+}
+
+/// Read-side twin of [`writable_prefix`] for source buffers.
+pub(super) fn readable_prefix(ptr: u64, len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    if !crate::memory::space::validate_user_read_range(ptr, 1) {
+        return None;
+    }
+    let end = ptr + len as u64;
+    let mut cur = ptr;
+    while cur < end {
+        let page_end = (cur & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+        let chunk_end = end.min(page_end);
+        let chunk = (chunk_end - cur) as usize;
+        if !crate::memory::space::validate_user_read_range(cur, chunk) {
+            break;
+        }
+        cur = chunk_end;
+    }
+    Some((cur - ptr) as usize)
+}
+
+/// Linux `copy_to_user` for one buffer: copy the writable prefix of `src`
+/// (capped to `limit`) and return the byte count copied. A short return means
+/// the copy faulted; the caller decides between EFAULT (readlink/getsockname
+/// shape, where Linux returns EFAULT even after a partial copy) and a short
+/// count (read/write shape).
+fn copy_to_user_prefix(dst: u64, src: &[u8], limit: usize) -> usize {
+    let len = src.len().min(limit);
+    let prefix = writable_prefix(dst, len).unwrap_or(0);
+    if prefix > 0 {
+        // SAFETY: writable_prefix validated [dst, dst+prefix) as writable user
+        // memory, and src holds at least len >= prefix bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, prefix);
+        }
+    }
+    prefix
+}
+
+pub(super) fn sys_read(fd: usize, buf_ptr: *mut u8, count: usize) -> u64 {
+    // Short-read semantics: clamp to the writable prefix instead of
+    // rejecting the whole read when a tail page is not backed (Mesa's
+    // drirc read hit exactly this and got EFAULT).
+    let count = match writable_prefix(buf_ptr as u64, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
     let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, count) };
 
     let proc = match crate::tasks::current_process() {
@@ -514,9 +818,12 @@ pub(super) fn sys_read(fd: usize, buf_ptr: *mut u8, count: usize) -> u64 {
 }
 
 pub(super) fn sys_write(fd: usize, buf_ptr: *const u8, count: usize) -> u64 {
-    if !validate_user_read_range(buf_ptr as u64, count) {
-        return EFAULT;
-    }
+    // Short-write semantics: clamp to the readable prefix (Linux copies
+    // what it can and returns that count).
+    let count = match readable_prefix(buf_ptr as u64, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
 
     let slice = unsafe { core::slice::from_raw_parts(buf_ptr, count) };
 
@@ -603,6 +910,83 @@ fn check_create_dir(path: &str, creds: &crate::fs::perm::Creds) -> u64 {
 
 /// Shared open logic used by `open` and `openat`. `path` is already resolved
 /// to an absolute or cwd-relative path string.
+
+/// The final component of `path` as a directory entry of its parent,
+/// without following a symlink there.
+///
+/// `lookup_checked` resolves symlinks at every position, final included.
+/// Callers that must distinguish "the link itself" (`O_NOFOLLOW`,
+/// `AT_SYMLINK_NOFOLLOW`, `linkat` without `AT_SYMLINK_FOLLOW`) need the
+/// entry node instead. Parent resolution stays the normal one: earlier
+/// components follow, exactly as on Linux.
+///
+/// `None` when the path names the root, or when the entry cannot be reached
+/// this way (synthetic nodes such as `/dev/input/event0` are produced only
+/// by the whole-path lookup arms); callers then fall back to the resolving
+/// lookup, the same policy `sys_readlinkat` documents.
+fn lookup_final_entry(path: &str) -> Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> {
+    // Same base as `lookup`: relative paths against the process cwd. The
+    // parent is then re-resolved through `lookup_checked`, which applies
+    // the process root exactly once.
+    let cwd = match crate::tasks::current_thread() {
+        Some(t) => crate::tasks::thread_process(&t).lock().cwd.clone(),
+        None => alloc::string::String::from("/"),
+    };
+    let full_path = crate::fs::canonicalize_path(&cwd, path);
+    let trimmed = full_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (parent_path, leaf) = match trimmed.rfind('/') {
+        Some(0) => ("/", &trimmed[1..]),
+        Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
+        None => ("/", trimmed),
+    };
+    if leaf.is_empty() {
+        return None;
+    }
+    match crate::fs::lookup_checked(parent_path) {
+        Ok(crate::fs::vfs::VNode::FsNode { node, .. }) => node.lookup(leaf).ok(),
+        _ => None,
+    }
+}
+
+/// The current working directory as a VNode.
+///
+/// For `AT_EMPTY_PATH` with `AT_FDCWD`: since Linux 6.11 the "file" behind
+/// AT_FDCWD is the cwd (verified on a 7.x host for fstatat, faccessat2,
+/// fchownat and utimensat). The stored cwd string is used directly as a
+/// namespace path -- `lookup` would re-apply the process root to an
+/// absolute path.
+fn cwd_vnode() -> Result<crate::fs::vfs::VNode, u64> {
+    let cwd = match crate::tasks::current_thread() {
+        Some(t) => crate::tasks::thread_process(&t).lock().cwd.clone(),
+        None => alloc::string::String::from("/"),
+    };
+    crate::fs::lookup_relative_to(&cwd, ".").ok_or(ENOENT)
+}
+
+/// Stat an already-resolved vnode into `st`.
+fn stat_vnode(v: &crate::fs::vfs::VNode, st: &mut Stat) -> u64 {
+    stat::fill_stat_from_vnode(st as *mut Stat, v);
+    0
+}
+
+/// Whether a directory entry is a symlink.
+///
+/// `st_mode` is the primary test (Linux `S_ISLNK`), but some filesystems'
+/// `stat()` is a stub returning zeros (ext2) while their `read_link` is the
+/// only type-revealing call, so a successful `read_link` also counts.
+fn is_symlink_node(node: &alloc::sync::Arc<dyn crate::fs::vfs::FileNode>) -> bool {
+    let mode = node.stat().st_mode;
+    if mode & 0o170000 != 0 {
+        // A real type: S_ISLNK is the answer, no second inode read.
+        return mode & 0o170000 == 0o120000;
+    }
+    // No type reported at all (ext2 stub stat): read_link is the only
+    // call that can still tell.
+    node.read_link().is_ok()
+}
 
 /// `O_TMPFILE` open: create an unnamed inode in the directory at `path`
 /// and return it as a regular fd (Linux semantics: link count 0, no name
@@ -706,7 +1090,37 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     const O_TRUNC: u64 = 0o1000;
     const O_DIRECTORY: u64 = 0o200000;
     const O_CLOEXEC: u64 = 0o2000000;
+    // Final component must not be a symlink (Linux open(2): ELOOP).
+    const O_NOFOLLOW: u64 = 0o400000;
+    // Location handle, not a data stream: see `vfs::O_PATH`.
+    const O_PATH: u64 = crate::fs::vfs::O_PATH;
     let cloexec = (flags & O_CLOEXEC) != 0;
+    let is_path = crate::fs::vfs::is_path_flags(flags);
+
+    // Linux build_open_flags rejects bits it does not know with EINVAL
+    // instead of silently ignoring them (VALID_OPEN_FLAGS). O_SYNC is
+    // __O_SYNC|O_DSYNC, O_TMPFILE is __O_TMPFILE|O_DIRECTORY.
+    const VALID_OPEN_FLAGS: u64 = 0o3 // access mode
+        | 0o100 // O_CREAT
+        | 0o200 // O_EXCL
+        | 0o400 // O_NOCTTY
+        | 0o1000 // O_TRUNC
+        | 0o2000 // O_APPEND
+        | 0o4000 // O_NONBLOCK
+        | 0o10000 // O_DSYNC
+        | 0o20000 // O_ASYNC / FASYNC
+        | 0o40000 // O_DIRECT
+        | 0o100000 // O_LARGEFILE
+        | 0o200000 // O_DIRECTORY
+        | 0o400000 // O_NOFOLLOW
+        | 0o1000000 // O_NOATIME
+        | 0o2000000 // O_CLOEXEC
+        | 0o4000000 // __O_SYNC
+        | 0o10000000 // O_PATH
+        | 0o20000000; // __O_TMPFILE
+    if flags & !VALID_OPEN_FLAGS != 0 {
+        return EINVAL;
+    }
 
     let clean = path.trim_start_matches('/');
     if clean.is_empty() && path != "/" {
@@ -716,6 +1130,21 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     // The caller's identity, fetched once: the access check below and, in the
     // create branch, the parent-directory write check, both need it.
     let creds = crate::fs::perm::current_creds();
+
+    // Linux build_open_flags for O_PATH: every flag except O_DIRECTORY and
+    // O_NOFOLLOW is dropped (O_CLOEXEC is an fd flag, kept in `cloexec`).
+    // This is what makes O_PATH|O_TRUNC not truncate, O_PATH|O_CREAT not
+    // create, O_PATH|O_WRONLY skip the write-intent checks, and O_PATH|
+    // O_EXCL not report EEXIST -- matching open(2)'s "flag bits other than
+    // O_CLOEXEC, O_DIRECTORY, and O_NOFOLLOW are ignored". O_TMPFILE is
+    // dropped too: Linux opens the directory O_PATH (verified: F_GETFL is
+    // O_PATH|O_DIRECTORY, read is EBADF), so this mask must run before the
+    // O_TMPFILE branch.
+    let flags = if is_path {
+        flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW)
+    } else {
+        flags
+    };
 
     // O_TMPFILE (__O_TMPFILE bit 0x400000; O_TMPFILE also sets
     // O_DIRECTORY): create an unnamed inode in the directory instead of
@@ -727,7 +1156,34 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
         return open_tmpfile_fd(&path, flags, _mode, &creds, cloexec);
     }
 
-    let vnode = match crate::fs::lookup_checked(&path) {
+    // O_NOFOLLOW applies to the final component only: earlier components
+    // still follow (Linux open(2)). A trailing slash makes the last
+    // component a directory lookup, which follows the link (verified on
+    // Linux: open("link-to-dir/", O_NOFOLLOW) succeeds), so only a path
+    // without one can name a symlink here.
+    //
+    // With O_PATH the open succeeds and returns a handle to the link
+    // itself; otherwise it is ELOOP. `lookup_checked` below resolves the
+    // whole path, final link included, so the entry has to be inspected in
+    // its parent first.
+    let nofollow_link = if (flags & O_NOFOLLOW) != 0 && !path.ends_with('/') {
+        lookup_final_entry(&path).filter(is_symlink_node)
+    } else {
+        None
+    };
+    if nofollow_link.is_some() && !is_path {
+        return ELOOP;
+    }
+
+    let vnode = if let Some(link) = nofollow_link {
+        // O_PATH|O_NOFOLLOW on a symlink: Linux returns a descriptor
+        // referring to the link itself (open(2), O_PATH notes).
+        if (flags & O_DIRECTORY) != 0 {
+            return ENOTDIR;
+        }
+        VNode::FsNode { node: link, cursor: 0 }
+    } else {
+        match crate::fs::lookup_checked(&path) {
         Ok(v) => {
             // /proc/self/fd/N and /proc/<pid>/fd/N are magic links:
             // opening one reopens the *target* file (new description,
@@ -808,28 +1264,63 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
             // asked to read or to write — and O_TRUNC counts as a write even
             // when the file is also opened read-only, because it changes the
             // file's contents.
-            if let VNode::FsNode { node, .. } = &v {
-                let intent = if (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0 {
-                    crate::fs::perm::Access::Write
-                } else {
-                    crate::fs::perm::Access::Read
-                };
-                if let Some(creds) = creds.as_ref() {
-                    let decision =
-                        crate::fs::perm::check(&crate::fs::perm::perms_of(&**node), creds, intent);
-                    if !decision.is_allow() {
-                        return decision.errno();
+            //
+            // O_PATH is exempt: Linux performs no permission check on the
+            // file itself for it (only directory search, already done by
+            // lookup), and it has no write intent to guard.
+            if !is_path {
+                if let VNode::FsNode { node, .. } = &v {
+                    let intent = if (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0 {
+                        crate::fs::perm::Access::Write
+                    } else {
+                        crate::fs::perm::Access::Read
+                    };
+                    if let Some(creds) = creds.as_ref() {
+                        let decision =
+                            crate::fs::perm::check(&crate::fs::perm::perms_of(&**node), creds, intent);
+                        if !decision.is_allow() {
+                            return decision.errno();
+                        }
                     }
-                }
-                // Mount-readonly check: writes through a readonly mount are refused.
-                if intent == crate::fs::perm::Access::Write {
-                    if let Some((mnt, _)) = crate::fs::mount::resolve_mount_current(&path) {
-                        if mnt.is_readonly() {
-                            return crate::arch::x86_64::syscalls::EROFS;
+                    // Mount-readonly check: writes through a readonly mount are refused.
+                    if intent == crate::fs::perm::Access::Write {
+                        if let Some((mnt, _)) = crate::fs::mount::resolve_mount_current(&path) {
+                            if mnt.is_readonly() {
+                                return crate::arch::x86_64::syscalls::EROFS;
+                            }
                         }
                     }
                 }
             }
+            // Named-FIFO translation: replace the persistent FIFO inode with a
+            // live pipe endpoint. The rendezvous IS the open (Linux), so this
+            // must happen after the inode access check above and before
+            // O_TRUNC (which Linux ignores on FIFOs). O_PATH never
+            // rendezvouses: it returns the plain inode fd for stat-only use.
+            let is_fifo = match &v {
+                VNode::FsNode { node, .. } => node.is_fifo(),
+                _ => false,
+            };
+            let v = if is_fifo && !crate::fs::vfs::is_path_flags(flags) {
+                let node = match &v {
+                    VNode::FsNode { node, .. } => node.clone(),
+                    _ => unreachable!("is_fifo implies FsNode"),
+                };
+                let shared = match node.fifo_shared_pipe() {
+                    Some(s) => s,
+                    None => return ENODEV,
+                };
+                let acc = flags & 0x3;
+                if acc == 3 {
+                    return EINVAL; // invalid O_ACCMODE
+                }
+                match VNode::fifo_open_endpoint(shared, acc, (flags & 0o4000) != 0) {
+                    Ok(pv) => pv,
+                    Err(e) => return e,
+                }
+            } else {
+                v
+            };
             if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: '{}' -> OK", path); }
             // ponytail: O_TRUNC on an existing regular file empties it.
             // O_TRUNC on device nodes (/dev/null etc.) is a Linux no-op —
@@ -839,8 +1330,14 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
                     if node.is_dir() {
                         return EISDIR;
                     }
-                    if v.truncate(0).is_err() {
-                        return EIO;
+                    // O_PATH on a FIFO keeps the inode fd (no rendezvous), and
+                    // Linux ignores O_TRUNC there; a FIFO has no contents.
+                    if !node.is_fifo() {
+                        if v.truncate(0).is_err() {
+                            return EIO;
+                        }
+                        // inotify: O_TRUNC on an existing file is IN_MODIFY.
+                        inotify::notify_node(node, inotify::IN_MODIFY, 0, &[]);
                     }
                 }
             }
@@ -871,17 +1368,23 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
                     }
                 }
                 match crate::fs::create(&path, false, _mode as u32 & 0o7777) {
-                    Some(v) => v,
+                    Some(v) => {
+                        // inotify: O_CREAT creating a new entry is
+                        // IN_CREATE on the parent directory.
+                        inotify::notify_parent_of(&path, inotify::IN_CREATE, 0);
+                        v
+                    }
                     None => return ENOENT,
                 }
             } else {
                 return ENOENT;
             }
         }
+        }
     };
     // Opening a locked pty slave fails EIO on Linux (the pair is still
     // in its pre-unlockpt state). O_PATH is exempt.
-    if (flags & 0x200000) == 0 {
+    if !crate::fs::vfs::is_path_flags(flags) {
         if let crate::fs::vfs::VNode::PtySlave(pty) = &vnode {
             if pty.lock().locked {
                 return EIO;
@@ -958,7 +1461,7 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     fd
 }
 
-pub(super) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<alloc::string::String> {
+pub(crate) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<alloc::string::String> {
     const AT_FDCWD: i32 = -100;
     if path.starts_with('/') {
         return Some(crate::fs::canonicalize_path("/", path));
@@ -980,11 +1483,20 @@ pub(super) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<alloc::string
         crate::fs::vfs::VNode::FsNode { node, .. } => Some(node.clone()),
         _ => None,
     };
+    let cwd = p.cwd.clone();
     drop(file);
     drop(p);
-    if base.is_empty() || !base.starts_with('/') {
+    if base.is_empty() {
         return None;
     }
+    // A relative remembered path (plain open(2) stores the path as given):
+    // resolve it against the cwd. The fd's inode stays authoritative -- the
+    // identity checks below verify the string still names it.
+    let base = if base.starts_with('/') {
+        base
+    } else {
+        crate::fs::canonicalize_path(&cwd, &base)
+    };
     let candidate = crate::fs::canonicalize_path(&base, path);
     // Fast path: remembered string still resolves to the fd's inode.
     let same_inode = |p: &str| -> bool {
@@ -1030,7 +1542,15 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -> u6
         Some(p) => p,
         None => return EBADF,
     };
-    open_path(full_path.clone(), flags, mode)
+    // TEMP-DIAG (FF fd7 open/close loop hunt): pid6 openat trace.
+    let r = open_path(full_path.clone(), flags, mode);
+    if crate::tasks::get_current_pid() == 6 {
+        static NOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NOP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
+            crate::dprintln!("[ffopen] path={} flags={:#x} -> {:#x}", full_path, flags, r);
+        }
+    }
+    r
 }
 
 /// `openat2(2)` (x86-64 437): openat with `struct open_how` + RESOLVE_*
@@ -1102,19 +1622,30 @@ pub(super) fn sys_openat2(dirfd: i32, path_ptr: u64, how_ptr: u64, size: usize) 
             None => return EBADF,
         }
     };
-    if resolve & RESOLVE_NO_SYMLINKS != 0 && openat2_has_symlink(&abs_path) {
+    // RESOLVE_NO_SYMLINKS: the final component is exempt for the
+    // O_PATH|O_NOFOLLOW pair, where Linux returns a handle to the link
+    // itself (verified on a 7.x host: openat2 succeeds, plain
+    // O_RDONLY|O_NOFOLLOW is ELOOP).
+    let opath_nofollow = crate::fs::vfs::is_path_flags(flags) && (flags & 0o400000) != 0;
+    if resolve & RESOLVE_NO_SYMLINKS != 0 && openat2_has_symlink(&abs_path, opath_nofollow) {
         return ELOOP;
     }
     let r = open_path(abs_path.clone(), flags, mode);
     r
 }
 
-/// True if any component of `abs` (final included) is a symlink node.
-/// Walks parent-by-parent so intermediate links are seen as links,
-/// not as their targets.
-fn openat2_has_symlink(abs: &str) -> bool {
+/// True if a component of `abs` is a symlink node. Walks parent-by-parent
+/// so intermediate links are seen as links, not as their targets. With
+/// `allow_final_link` the last component is not inspected (the caller
+/// handles it: O_PATH|O_NOFOLLOW opens the link itself).
+fn openat2_has_symlink(abs: &str, allow_final_link: bool) -> bool {
     let parts: Vec<&str> = abs.split('/').filter(|c| !c.is_empty()).collect();
-    for i in 0..parts.len() {
+    let checked = if allow_final_link {
+        parts.len().saturating_sub(1)
+    } else {
+        parts.len()
+    };
+    for i in 0..checked {
         let parent_path = if i == 0 {
             alloc::string::String::from("/")
         } else {
@@ -1137,6 +1668,13 @@ fn openat2_has_symlink(abs: &str) -> bool {
 }
 
 pub(super) fn sys_close(fd: usize) -> u64 {
+    // TEMP-DIAG (FF forkserver fd lifecycle): pid6 closes.
+    if crate::tasks::get_current_pid() == 6 {
+        static NCL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NCL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
+            crate::dprintln!("[ffclose] fd={}", fd);
+        }
+    }
     let proc = match crate::tasks::current_process() {
         Some(p) => p,
         None => return EBADF,
@@ -1197,9 +1735,34 @@ pub(super) fn sys_close(fd: usize) -> u64 {
 /// `process.lock()` is innermost (AGENTS.md §1). Exec collects the Arcs under
 /// the lock and calls this after dropping it.
 pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
-    let vnode_kind = { v.lock().vnode.clone() };
-    if matches!(vnode_kind, VNode::Pipe { .. }) {
-        wake_pipe_waiters();
+    let (vnode_kind, oflags, opath) = {
+        let g = v.lock();
+        (g.vnode.clone(), g.flags, g.path.clone())
+    };
+    // Pipe EOF/EPIPE/rendezvous wake is emitted at the END of this function,
+    // after the last token clone this close owns is dropped (see the note
+    // there). Capture whether this is a pipe now, before `vnode_kind` moves.
+    let is_pipe = matches!(vnode_kind, VNode::Pipe { .. });
+    // TEMP-DIAG (gai dual-query): socket identity at last close, to place
+    // the resolver's close relative to [dnsrx]/[udprx].
+    if Arc::strong_count(&v) == 1 && crate::tasks::get_current_pid() <= 5 {
+        static NCLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NCLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 300 {
+            match &vnode_kind {
+                VNode::UdpSocket(u) => {
+                    let h = u.try_lock().map(|g| alloc::format!("{}", g.handle)).unwrap_or_default();
+                    crate::dprintln!("[sockclose] udp handle={}", h);
+                }
+                VNode::InetSocket(i) => {
+                    let (h, port) = i
+                        .try_lock()
+                        .map(|g| (alloc::format!("{}", g.handle), g.bound_port.unwrap_or(0)))
+                        .unwrap_or_default();
+                    crate::dprintln!("[sockclose] inet handle={} port={}", h, port);
+                }
+                _ => {}
+            }
+        }
     }
     // Last close of an io_uring ring fd: unregister + cancel queued
     // work (same last-close guard as the pty arm below; fork/dup
@@ -1217,13 +1780,31 @@ pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
             VNode::PtySlave(pty) => crate::fs::pty::pty_release(pty, false),
             VNode::SeccompListener(l) => l.close(),
             VNode::SndPcmDevice { sub } => sub.release(),
+            // Last close of a DRM file: release its per-open-file syncobj
+            // handle table (handles, alias entries, eventfd registrations,
+            // parked waiters). dup/fork share this OpenFile, so the
+            // strong_count guard gives exactly the OFD last-close semantics;
+            // exported syncobj/sync_file fds keep their objects alive
+            // independently through Arc.
+            VNode::DrmDevice { file_id, .. } => {
+                crate::drivers::drm::syncobj::release_file(*file_id);
+            }
             _ => {}
+        }
+        // inotify: last close of a regular file is IN_CLOSE_WRITE when
+        // opened writable (O_ACCMODE != O_RDONLY), else IN_CLOSE_NOWRITE.
+        if let VNode::FsNode { node, .. } = &vnode_kind {
+            let ev = if (oflags & 0o3) != 0 {
+                inotify::IN_CLOSE_WRITE
+            } else {
+                inotify::IN_CLOSE_NOWRITE
+            };
+            inotify::notify_node_fallback(node, Some(&opath), ev, 0, &[]);
         }
         // OFD range locks + BSD flock locks die with the last reference
         // to this open file description (fork/dup shares keep count>1).
-        if let Some(key) = vnode_lock_key(&vnode_kind) {
-            release_ofd_flock(alloc::sync::Arc::as_ptr(&v) as *const () as usize, key);
-        }
+        let key = vnode_lock_key(&vnode_kind);
+        release_ofd_flock(alloc::sync::Arc::as_ptr(&v) as *const () as usize, key);
     }
     if matches!(vnode_kind, VNode::DspAudioDevice) {
         crate::drivers::audio::vfs_node::dsp_flush();
@@ -1237,10 +1818,30 @@ pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
     {
         crate::drivers::keyboard::input_unregister(Arc::as_ptr(&v) as usize);
     }
-    // mount open-count accounting for umount2 EBUSY
-    {
+    // mount open-count accounting for umount2 EBUSY.
+    //
+    // New-mount-API fds (fs_context / mount fd) never take part in
+    // open_count accounting: they are control objects that keep their
+    // target alive via Arc (Linux-like), and their remembered path is a
+    // mountpoint, not an open file on that mount. Counting them would make
+    // umount2 EBUSY while a mount fd exists, which the design forbids.
+    if !matches!(vnode_kind, VNode::FsContext(_) | VNode::MountFd(_)) {
         let of = v.lock();
         crate::fs::mount::record_close(&of.path);
+    }
+    // Pipe wake, ordered STRICTLY AFTER the last token drop.
+    //
+    // The peer of a closing pipe/FIFO end rechecks `strong_count` of our
+    // token when it wakes. Waking while this close still held clones (the
+    // `vnode_kind` copy and the `v` OpenFile Arc) let an SMP peer observe
+    // the old count, re-park -- and no second wake follows the final drop,
+    // so it slept forever. Dropping both first makes the count final
+    // before the wake. `wake_pipe_waiters` takes SCHEDULER: do it with no
+    // other lock held (AGENTS §1).
+    drop(vnode_kind);
+    drop(v);
+    if is_pipe {
+        wake_pipe_waiters();
     }
 }
 
@@ -1257,24 +1858,45 @@ pub fn close_opened_fd(fd: i32) {
 }
 
 
+/// `lseek(fd, offset, whence)`: seek the open file description behind `fd`.
+///
+/// fds 0-2 are ordinary descriptors: a redirected stdin seeks the file, a
+/// closed one is EBADF, and a console fd gets its `TtyDevice` vnode's answer.
+/// The old `fd > 2` gate made every `lseek(0)` on a redirected stdin fail.
 pub(super) fn sys_lseek(fd: usize, offset: isize, whence: usize) -> u64 {
-    if fd > 2 {
-        let vnode_opt = {
-            let proc = match crate::tasks::current_process() {
-                Some(p) => p,
-                None => return EBADF,
-            };
-            let p = proc.lock();
-            p.fd_table.get(fd).cloned().flatten()
+    let vnode_opt = {
+        let proc = match crate::tasks::current_process() {
+            Some(p) => p,
+            None => return EBADF,
         };
+        let p = proc.lock();
+        p.fd_table.get(fd).cloned().flatten()
+    };
 
-        if let Some(vnode_arc) = vnode_opt {
+    match vnode_opt {
+        Some(vnode_arc) => {
             let mut open_file = vnode_arc.lock();
-            let ret = open_file.vnode.lseek(offset, whence) as u64;
-            return ret;
+            // O_PATH handles are not seekable (Linux lseek EBADF).
+            if open_file.is_path_handle() {
+                return EBADF;
+            }
+            open_file.vnode.lseek(offset, whence) as u64
         }
+        None => EBADF,
     }
-    EBADF
+}
+
+/// The open flags of `fd`, or `None` when it is not open.
+///
+/// Used to gate fds that Linux refuses on O_PATH handles (flock, ...). The
+/// fd table is the only source; no fd-number special case.
+fn fd_open_flags(fd: usize) -> Option<u64> {
+    let thread = crate::tasks::current_thread()?;
+    let file = {
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+        p.fd_table.get(fd).cloned().flatten()
+    };
+    file.map(|f| f.lock().flags)
 }
 
 
@@ -1294,6 +1916,7 @@ pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool, cloexec: bool) -> u64 {
             end: PipeEnd::Read,
             nonblock,
             token: shared.lock().read_token.clone(),
+            token2: None,
         },
         flags: 0,
         path: alloc::string::String::from("pipe:[read]"),
@@ -1304,6 +1927,7 @@ pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool, cloexec: bool) -> u64 {
             end: PipeEnd::Write,
             nonblock,
             token: shared.lock().write_token.clone(),
+            token2: None,
         },
         flags: 0,
         path: alloc::string::String::from("pipe:[write]"),
@@ -1365,6 +1989,10 @@ pub(super) fn sys_dup(oldfd: usize) -> u64 {
             for (i, slot) in p.fd_table.iter_mut().enumerate() {
                 if slot.is_none() {
                     *slot = vnode.clone();
+                    // Linux dup(2): "the close-on-exec flag for the new
+                    // descriptor is off". A reused slot may still carry the
+                    // previous occupant's FD_CLOEXEC.
+                    p.fd_cloexec[i] = false;
                     result = Some(i as u64);
                     break;
                 }
@@ -1384,12 +2012,27 @@ pub(super) fn sys_dup(oldfd: usize) -> u64 {
 
 pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
     const O_NONBLOCK: u64 = 0x800;
+    // The only file-status bits F_SETFL may change (Linux SETFL_MASK,
+    // fcntl(2)): O_APPEND | O_ASYNC | O_DIRECT | O_NOATIME | O_NONBLOCK.
+    const O_APPEND: u64 = 0o2000;
+    const O_ASYNC: u64 = 0o20000;
+    const O_DIRECT: u64 = 0o40000;
+    const O_NOATIME: u64 = 0o1000000;
+    const SETFL_MASK: u64 = O_APPEND | O_ASYNC | O_DIRECT | O_NOATIME | O_NONBLOCK;
     // TEMP-DIAG: which fcntl cmds hit sockets.
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("[fcntl-tmp] pid={} fd={} cmd={} arg={:#x}", crate::tasks::current_thread().map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0), fd, cmd, arg); }
 
     match cmd {
         0 | 1030 => {
+            // F_DUPFD (0) / F_DUPFD_CLOEXEC (1030): lowest free fd >= arg.
+            // Linux dup(2): F_DUPFD leaves FD_CLOEXEC off on the new fd;
+            // F_DUPFD_CLOEXEC sets it. Both must overwrite whatever flag the
+            // reused slot carried.
+            if (arg as i64) < 0 {
+                return EINVAL; // Linux: negative arg is EINVAL
+            }
             let min_fd = arg as usize;
+            let cloexec = cmd == 1030;
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
@@ -1400,16 +2043,17 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
                     let mut i = min_fd.max(3);
                     while i < p.fd_table.len() {
                         if p.fd_table[i].is_none() {
-                            p.fd_table[i] = vnode.clone();
                             break;
                         }
                         i += 1;
                     }
                     if i >= p.fd_table.len() {
                         p.fd_table.push(vnode);
-                        p.fd_cloexec.push(false);
+                        p.fd_cloexec.push(cloexec);
                         (p.fd_table.len() - 1) as u64
                     } else {
+                        p.fd_table[i] = vnode;
+                        p.fd_cloexec[i] = cloexec;
                         i as u64
                     }
                 }
@@ -1495,9 +2139,17 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
                 } else if fd < p.fd_table.len() {
                     if let Some(v) = &p.fd_table[fd] {
                         let mut of = v.lock();
-                        of.flags = arg;
+                        // Linux fcntl(2) F_SETFL: only O_APPEND, O_ASYNC,
+                        // O_DIRECT, O_NOATIME and O_NONBLOCK are changeable.
+                        // The access mode and every other status bit are
+                        // preserved -- a wholesale `of.flags = arg` rewrote
+                        // O_RDWR to O_RDONLY and cleared O_APPEND.
+                        of.flags = (of.flags & !SETFL_MASK) | (arg & SETFL_MASK);
                         if let VNode::Pipe { nonblock: nb, .. } = &mut of.vnode {
                             *nb = nonblock;
+                        }
+                        if let VNode::Inotify(state) = &of.vnode {
+                            state.lock().nonblock = nonblock;
                         }
                         // ponytail: O_NONBLOCK must reach sockets too (wayland
                         // listeners/clients set it; without this accept() blocks
@@ -1541,7 +2193,22 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             crate::tasks::set_current_thread(Some(t));
             result
         }
-        9 => 0,
+        // F_GETOWN (9): report the SIGIO recipient. No owner is tracked
+        // (see F_SETOWN above), so 0 for a valid fd -- but a closed fd is
+        // EBADF, exactly like F_SETOWN, never a fake 0.
+        9 => {
+            let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
+            let result = {
+                let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+                if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
+                    0
+                } else {
+                    EBADF
+                }
+            };
+            crate::tasks::set_current_thread(Some(t));
+            result
+        }
         1033 => {
             // F_ADD_SEALS: seals on memfd / tmpfs file (stored on the
             // tmpfs node; enforced in truncate/write_at). Gecko's IPC
@@ -1612,6 +2279,54 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
                 }
             }
         }
+        // F_SETPIPE_SZ (1031) / F_GETPIPE_SZ (1032). Only pipe inodes have
+        // these; any other fd is EBADF (Linux pipe_fcntl). Resolve the fd
+        // under process.lock(), clone the OpenFile Arc out, drop the guards,
+        // and only then take the pipe lock -- never hold process.lock()
+        // across the PipeBuffer lock (AGENTS §1 innermost rule), and no
+        // scrutinee-temporary guards (§16.12).
+        1031 | 1032 => {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return ESRCH,
+            };
+            let file = {
+                let proc_tmp = thread.lock().process.clone();
+                let p = proc_tmp.lock();
+                if fd < p.fd_table.len() {
+                    p.fd_table[fd].clone()
+                } else {
+                    None
+                }
+            };
+            let Some(arc) = file else { return EBADF };
+            let shared = {
+                let of = arc.lock();
+                match &of.vnode {
+                    VNode::Pipe { shared, .. } => shared.clone(),
+                    _ => return EBADF,
+                }
+            };
+            if cmd == 1032 {
+                let cap = shared.lock().capacity;
+                cap as u64
+            } else {
+                // Bind the result FIRST: matching on `shared.lock().set_cap(..)`
+                // would keep the PipeBuffer guard alive for the whole match
+                // (scrutinee temporary, AGENTS §16.12) and the wake below
+                // takes SCHEDULER while holding it.
+                let r = shared.lock().set_cap(arg as usize);
+                match r {
+                    Ok(n) => {
+                        // Growth may unblock writers parked on a full pipe;
+                        // wake with the pipe lock dropped.
+                        crate::tasks::wake_pipe_waiters();
+                        n as u64
+                    }
+                    Err(e) => e,
+                }
+            }
+        }
         _ => EINVAL,
     }
 }
@@ -1679,6 +2394,16 @@ fn fcntl_setlk(fd: usize, arg: u64, blocking: bool, ofd: bool) -> u64 {
         Ok(r) => r,
         Err(e) => return e,
     };
+    // TEMP-DIAG (FF profile-lock hunt): pid6 lock attempts.
+    if crate::tasks::get_current_pid() == 6 {
+        static NLK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NLK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+            crate::dprintln!(
+                "[fflock] setlk fd={} ofd={} blocking={} type={} start={} end={}",
+                fd, ofd, blocking, req.l_type, start, end
+            );
+        }
+    }
     let (owner, pid_report) = if ofd {
         match ofd_id_of_fd(fd) {
             Some(id) => (LockOwner::Ofd(id), 0),
@@ -1705,16 +2430,21 @@ pub(super) fn sys_flock(fd: usize, op: i32) -> u64 {
     if mode != LOCK_SH && mode != LOCK_EX && mode != LOCK_UN {
         return EINVAL;
     }
-    // Valid fd required even for the non-regular no-op path below.
+    // O_PATH handles cannot be locked (Linux flock EBADF).
+    if fd_open_flags(fd).map_or(false, crate::fs::vfs::is_path_flags) {
+        return EBADF;
+    }
+    // The open file description is the lock owner (shared by dup/fork and
+    // released at its last close); the vnode key is the underlying inode.
+    // Both are required for a valid fd -- there is no non-regular no-op:
+    // every VNode kind has an inode identity (see `vnode_lock_key`).
     let file_id = match ofd_id_of_fd(fd) {
         Some(id) => id,
         None => return EBADF,
     };
-    let Some(key) = vnode_key_of_fd(fd) else {
-        // Non-regular files (pipes/sockets/devices): flock is accepted
-        // as a no-op, preserving the previous success behaviour; real
-        // locking applies to FsNode-backed files.
-        return 0;
+    let key = match vnode_key_of_fd(fd) {
+        Some(k) => k,
+        None => return EBADF,
     };
     if mode == LOCK_UN {
         flock_unlock(key, file_id);
@@ -1724,41 +2454,45 @@ pub(super) fn sys_flock(fd: usize, op: i32) -> u64 {
 }
 
 pub(super) fn sys_getcwd(buf: *mut u8, size: usize) -> u64 {
-    if validate_user_write_range(buf as u64, size) {
-        let thread = match crate::tasks::current_thread() {
-            Some(t) => t,
-            None => return ESRCH,
-        };
-        let (cwd, root) = {
-            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-            (p.cwd.clone(), p.root.clone())
-        };
-        // getcwd returns the path relative to the process root (chroot-aware).
-        // When the root is "/" the result is the absolute path itself
-        // (e.g. "/root"); the old code returned "root" here, which made
-        // every user program that stats the cwd fail — bash printed
-        // "getcwd: cannot access parent directories" at session start.
-        let rel = if cwd == root {
-            alloc::string::String::from("/")
-        } else if root == "/" {
-            cwd.clone()
-        } else if cwd.starts_with(&root) && cwd.len() > root.len() {
-            alloc::string::String::from(&cwd[root.len()..])
-        } else {
-            cwd.clone()
-        };
-        let bytes = rel.as_bytes();
-        if bytes.len() + 1 <= size {
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-                *buf.add(bytes.len()) = 0;
-            }
-            return (bytes.len() + 1) as u64;
-        } else {
-            return ERANGE;
-        }
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    let (cwd, root) = {
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+        (p.cwd.clone(), p.root.clone())
+    };
+    // getcwd returns the path relative to the process root (chroot-aware).
+    // When the root is "/" the result is the absolute path itself
+    // (e.g. "/root"); the old code returned "root" here, which made
+    // every user program that stats the cwd fail — bash printed
+    // "getcwd: cannot access parent directories" at session start.
+    let rel = if cwd == root {
+        alloc::string::String::from("/")
+    } else if root == "/" {
+        cwd.clone()
+    } else if cwd.starts_with(&root) && cwd.len() > root.len() {
+        alloc::string::String::from(&cwd[root.len()..])
+    } else {
+        cwd.clone()
+    };
+    let bytes = rel.as_bytes();
+    let needed = bytes.len() + 1;
+    // Linux order: ERANGE for a too-small buffer before touching it.
+    if needed > size {
+        return ERANGE;
     }
-    EFAULT
+    // Only the path + NUL is copied, so only those bytes must be writable;
+    // the old whole-`size` check EFAULTed on an unbacked tail page of a
+    // large buffer that getcwd never writes.
+    if writable_prefix(buf as u64, needed) != Some(needed) {
+        return EFAULT;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    needed as u64
 }
 
 /// ponytail: on-disk dirs resolve as FsNode (is_dir), not VNode::Directory
@@ -1877,10 +2611,99 @@ pub(super) fn sys_getdents(fd: usize, dirp: *mut u8, count: usize) -> u64 {
     sys_getdents_impl(fd, dirp, count, false)
 }
 
-fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 {
-    if !validate_user_write_range(dirp as u64, count) {
-        return EFAULT;
+/// `getdents(64)` on an initrd `Directory`: dispatch by archive format.
+///
+/// `dirent::list_dir_into` only understands the legacy 512-byte tar header
+/// walk, so on cpio bytes it emits garbage/nothing -- `ls /` would break the
+/// moment staging switches to cpio. This cpio walker lives in fsio.rs (the
+/// file is owned by this unit) rather than dirent.rs.
+fn list_dir_into_initrd(
+    data: &[u8],
+    dir_name: &str,
+    cursor: usize,
+    out: &mut [u8],
+    is64: bool,
+) -> (usize, usize) {
+    if !crate::fs::tar::is_cpio(data) {
+        return crate::fs::dirent::list_dir_into(data, dir_name, cursor, out, is64);
     }
+    use crate::fs::dirent::{
+        pack_dirent, pack_dirent64, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK,
+        DT_UNKNOWN,
+    };
+    use crate::fs::tar::TarKind;
+
+    let prefix = if dir_name == "/" {
+        alloc::string::String::new()
+    } else {
+        alloc::format!("{}/", dir_name.trim_end_matches('/'))
+    };
+    // Immediate children, deduped by name (first entry wins). Same cursor
+    // contract as the tar walker: cursor indexes this child list.
+    let mut children: alloc::vec::Vec<(alloc::string::String, u8)> = alloc::vec::Vec::new();
+    for e in crate::fs::tar::parse_cpio(data) {
+        let Some(rest) = e.name.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let child = rest.split('/').next().unwrap_or(rest);
+        if child.is_empty()
+            || child == "."
+            || child == ".."
+            || children.iter().any(|(n, _)| n.as_str() == child)
+        {
+            continue;
+        }
+        let d_type = match e.kind {
+            TarKind::Dir => DT_DIR,
+            TarKind::Symlink => DT_LNK,
+            TarKind::Fifo => DT_FIFO,
+            TarKind::Chr => DT_CHR,
+            TarKind::Blk => DT_BLK,
+            TarKind::Sock => DT_SOCK,
+            TarKind::Reg => DT_REG,
+            TarKind::Other => DT_UNKNOWN,
+        };
+        children.push((alloc::string::String::from(child), d_type));
+    }
+
+    let mut written = 0usize;
+    let mut new_cursor = children.len();
+    for (i, (name, d_type)) in children.iter().enumerate().skip(cursor) {
+        let rec = if is64 {
+            pack_dirent64(&mut out[written..], i as u64, (i as i64) + 1, *d_type, name)
+        } else {
+            pack_dirent(&mut out[written..], i as u64, (i as i64) + 1, *d_type, name)
+        };
+        if rec == 0 {
+            new_cursor = i;
+            break;
+        }
+        written += rec;
+    }
+    (written, new_cursor)
+}
+
+fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 {
+    // Incremental fill (Linux filldir): only the writable prefix of the
+    // caller's buffer is touched, so a tail page that is not backed stops the
+    // walk at the last complete entry instead of EFAULTing the whole call.
+    // glibc's DIR buffer is 32 KiB and its tail page is often unbacked -- the
+    // old whole-range check made every readdir() fail with EFAULT.
+    let prefix = match writable_prefix(dirp as u64, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
+    // Empty slice for a zero-length prefix: dirp may be anything, and
+    // from_raw_parts_mut requires a non-null aligned pointer even for len 0.
+    let out: &mut [u8] = if prefix == 0 {
+        &mut []
+    } else {
+        // SAFETY: writable_prefix validated [dirp, dirp+prefix).
+        unsafe { core::slice::from_raw_parts_mut(dirp, prefix) }
+    };
 
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
@@ -1897,7 +2720,14 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
     };
     drop(p);
 
-    // ── TAR-backed Directory: extract name+cursor, drop lock, then run list_dir_into.
+    // O_PATH is a handle, not a data stream: getdents on one is EBADF
+    // (Linux f_mode == 0; the fd may still be used as a *at() dirfd).
+    if vnode.lock().is_path_handle() {
+        return EBADF;
+    }
+
+    // ── initrd-backed Directory: extract name+cursor, drop lock, then run
+    // list_dir_into_initrd (cpio or tar walker).
     // IMPORTANT: we must NOT hold the vnode spinlock while calling vnode.lock() again
     // to update the cursor (that would re-entrantly deadlock the spinlock).
     let dir_info: Option<(alloc::string::String, usize)> = {
@@ -1916,14 +2746,24 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
             Some(d) => d,
             None => return 0,
         };
-        let out = unsafe { core::slice::from_raw_parts_mut(dirp, count) };
         let (written, new_cursor) =
-            crate::fs::dirent::list_dir_into(data, &dir_name, dir_cursor, out, is64);
+            list_dir_into_initrd(data, &dir_name, dir_cursor, &mut *out, is64);
         if written > 0 {
             // Safe: previous lock was dropped above.
             let mut v2 = vnode.lock();
             if let crate::fs::vfs::VNode::Directory { cursor: c, .. } = &mut v2.vnode {
                 *c = new_cursor;
+            }
+        } else if new_cursor == dir_cursor {
+            // Nothing written: end-of-directory or the first record did not
+            // fit. Re-walk into a probe buffer to tell them apart. Linux
+            // filldir checks `reclen > count` first (EINVAL) and only then
+            // faults in copy_to_user (EFAULT).
+            let probe_len = if count == 0 { 512 } else { core::cmp::min(count, 8192) };
+            let mut probe = alloc::vec![0u8; probe_len];
+            let (n, _) = list_dir_into_initrd(data, &dir_name, dir_cursor, &mut probe, is64);
+            if n > 0 {
+                return if prefix < count { EFAULT } else { EINVAL };
             }
         }
         return written as u64;
@@ -1931,21 +2771,25 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
     }
 
     // ── FsNode (ext2 / real filesystem / synthetic filesystems) ───────────────────
-    let (entries, cursor) = {
+    // Clone the node and cursor out, then list with the OpenFile lock
+    // dropped: the default `list_dir_types` resolves every entry, which can
+    // read inodes from disk (ext4/ext2) and park on their mutexes. Holding
+    // the spinlock (IRQs off) across that is the sleeping-while-atomic
+    // class AGENTS §1 warns about. Cursor write-back stays brief, like
+    // read_file's.
+    let (node, cursor) = {
         let v = vnode.lock();
         match &v.vnode {
-            crate::fs::vfs::VNode::FsNode { node, cursor } => {
-                match node.list_dir_types() {
-                    Ok(list) => (list, *cursor),
-                    Err(_) => return EIO,
-                }
-            }
+            crate::fs::vfs::VNode::FsNode { node, cursor } => (node.clone(), *cursor),
             _ => return ENOTDIR,
         }
     };
+    let entries = match node.list_dir_types() {
+        Ok(list) => list,
+        Err(_) => return EIO,
+    };
     crate::dprintln!("sys_getdents64: fd={} cursor={} entries={:?}", fd, cursor, entries);
 
-    let out = unsafe { core::slice::from_raw_parts_mut(dirp, count) };
     let mut written: usize = 0;
     let mut new_cursor = entries.len();
     for (i, (name, d_type)) in entries.iter().enumerate().skip(cursor) {
@@ -1967,6 +2811,24 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
             )
         };
         if rec == 0 {
+            if written == 0 {
+                // Nothing written yet: distinguish EINVAL (record larger
+                // than the buffer) from EFAULT (record fits `count` but the
+                // page is not backed) by packing into a probe buffer of
+                // min(count, 512) bytes -- enough for any 255-byte name.
+                let probe_len = core::cmp::min(core::cmp::max(count, 1), 512);
+                let mut probe = [0u8; 512];
+                let fits = if is64 {
+                    crate::fs::dirent::pack_dirent64(
+                        &mut probe[..probe_len], i as u64, (i as i64) + 1, *d_type, name,
+                    )
+                } else {
+                    crate::fs::dirent::pack_dirent(
+                        &mut probe[..probe_len], i as u64, (i as i64) + 1, *d_type, name,
+                    )
+                };
+                return if fits > 0 { EFAULT } else { EINVAL };
+            }
             new_cursor = i;
             break;
         }
@@ -1984,6 +2846,12 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
 }
 
 pub(super) fn sys_readv(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
+    // IOV_MAX (Linux import_iovec): also keeps the byte-count multiplication
+    // below overflow-free -- without it a wrapped length validates a tiny
+    // array and the loop then dereferences iov entries past it.
+    if iovcnt > 1024 {
+        return EINVAL;
+    }
     if !validate_user_read_range(iov as u64, (iovcnt as usize) * core::mem::size_of::<[u64; 2]>()) {
         return EFAULT;
     }
@@ -2005,14 +2873,20 @@ pub(super) fn sys_readv(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
             let base = unsafe { (*ptr)[0] } as *mut u8;
             let len = unsafe { (*ptr)[1] } as usize;
             if len > 0 {
-                if !validate_user_write_range(base as u64, len) {
-                    return if total == 0 { EFAULT } else { total };
-                }
+                // Linux iov_iter: copy what this iov can take and stop at the
+                // first fault. A short prefix IS a fault, so stop after the
+                // clamped copy even if it fully succeeded.
+                let prefix = match writable_prefix(base as u64, len) {
+                    Some(n) => n,
+                    None => return if total == 0 { EFAULT } else { total },
+                };
+                let faulted = prefix < len;
+                let len = prefix;
                 let slice = unsafe { core::slice::from_raw_parts_mut(base, len) };
                 match crate::fs::vfs::OpenFile::read_file(&vnode_arc, slice) {
                     Ok(n) => {
                         total += n as u64;
-                        if n < len { break; } // Short read
+                        if n < len || faulted { break; } // Short read or fault
                     }
                     Err(e) => if total == 0 { return e; } else { break; }
                 }
@@ -2027,9 +2901,12 @@ pub(super) fn sys_readv(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
             let base = unsafe { (*ptr)[0] } as *mut u8;
             let len = unsafe { (*ptr)[1] } as usize;
             if len > 0 {
-                let n = sys_read(fd, base, len) as usize;
-                total += n as u64;
-                if n < len { break; }
+                let n = sys_read(fd, base, len);
+                if (n as i64) < 0 {
+                    return if total == 0 { n } else { total };
+                }
+                total += n;
+                if (n as usize) < len { break; }
             }
         }
         return total;
@@ -2038,6 +2915,10 @@ pub(super) fn sys_readv(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
 }
 
 pub(super) fn sys_writev(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
+    // IOV_MAX (Linux import_iovec): see sys_readv.
+    if iovcnt > 1024 {
+        return EINVAL;
+    }
     if !validate_user_read_range(iov as u64, (iovcnt as usize) * core::mem::size_of::<[u64; 2]>()) {
         return EFAULT;
     }
@@ -2059,12 +2940,18 @@ pub(super) fn sys_writev(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
             let base = unsafe { (*ptr)[0] } as *const u8;
             let len = unsafe { (*ptr)[1] } as usize;
             if len > 0 {
-                if !validate_user_read_range(base as u64, len) {
-                    return if total == 0 { EFAULT } else { total };
-                }
+                let prefix = match readable_prefix(base as u64, len) {
+                    Some(n) => n,
+                    None => return if total == 0 { EFAULT } else { total },
+                };
+                let faulted = prefix < len;
+                let len = prefix;
                 let slice = unsafe { core::slice::from_raw_parts(base, len) };
                 match crate::fs::vfs::OpenFile::write_file(&vnode_arc, slice) {
-                    Ok(n) => total += n as u64,
+                    Ok(n) => {
+                        total += n as u64;
+                        if n < len || faulted { break; } // Short write or fault
+                    }
                     Err(e) => if total == 0 { return e; } else { break; }
                 }
             }
@@ -2077,10 +2964,12 @@ pub(super) fn sys_writev(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
             let base = unsafe { (*ptr)[0] } as *const u8;
             let len = unsafe { (*ptr)[1] } as usize;
             if len > 0 {
-                if !validate_user_read_range(base as u64, len) {
-                    return if total == 0 { EFAULT } else { total };
-                }
-                let slice = unsafe { core::slice::from_raw_parts(base, len) };
+                let prefix = match readable_prefix(base as u64, len) {
+                    Some(n) => n,
+                    None => return if total == 0 { EFAULT } else { total },
+                };
+                let faulted = prefix < len;
+                let slice = unsafe { core::slice::from_raw_parts(base, prefix) };
                 if let Ok(s) = core::str::from_utf8(slice) {
                     crate::print!("{}", s);
                     tprint!("{}", s);
@@ -2092,10 +2981,11 @@ pub(super) fn sys_writev(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
                         crate::dprint!("{}", b as char);
                     }
                 }
-                total += len as u64;
+                total += prefix as u64;
+                if faulted { break; }
             }
         }
-        return total as u64;
+        return total;
     }
     EBADF
 }
@@ -2254,6 +3144,8 @@ fn resolve_utime(spec: UtimeSpec) -> Option<(i64, u32)> {
 }
 
 fn do_utimensat(dirfd: i32, path_ptr: u64, times: [UtimeSpec; 2], flags: u32) -> u64 {
+    const AT_FDCWD_LOCAL: i32 = -100;
+    const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const AT_EMPTY_PATH: u32 = 0x1000;
     let path_is_null = path_ptr == 0;
     let path = if path_is_null {
@@ -2266,38 +3158,57 @@ fn do_utimensat(dirfd: i32, path_ptr: u64, times: [UtimeSpec; 2], flags: u32) ->
     };
     let node: alloc::sync::Arc<dyn crate::fs::vfs::FileNode> = if path.is_empty() {
         // Linux: NULL pathname always means "the fd" (futimens case);
-        // an empty STRING requires AT_EMPTY_PATH.
+        // an empty STRING requires AT_EMPTY_PATH. AT_FDCWD names the cwd
+        // for both on current kernels (verified: utimensat(AT_FDCWD,
+        // NULL, ...) returns 0 on a 7.x host).
         if !path_is_null && flags & AT_EMPTY_PATH == 0 {
             return ENOENT;
         }
-        if dirfd < 0 {
-            return EBADF;
-        }
-        let thread = match crate::tasks::current_thread() {
-            Some(t) => t,
-            None => return EBADF,
-        };
-        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        match p.fd_table.get(dirfd as usize).cloned().flatten() {
-            Some(f) => {
-                let g = f.lock();
-                match &g.vnode {
-                    VNode::FsNode { node, .. } => node.clone(),
-                    _ => return EINVAL,
-                }
+        if dirfd == AT_FDCWD_LOCAL {
+            match cwd_vnode() {
+                Ok(VNode::FsNode { node, .. }) => node,
+                Ok(_) => return EINVAL,
+                Err(e) => return e,
             }
-            None => return EBADF,
+        } else if dirfd < 0 {
+            return EBADF;
+        } else {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return EBADF,
+            };
+            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+            match p.fd_table.get(dirfd as usize).cloned().flatten() {
+                Some(f) => {
+                    let g = f.lock();
+                    match &g.vnode {
+                        VNode::FsNode { node, .. } => node.clone(),
+                        _ => return EINVAL,
+                    }
+                }
+                None => return EBADF,
+            }
         }
     } else {
         let full = match resolve_dirfd_path(dirfd, &path) {
             Some(p) => p,
             None => return EBADF,
         };
-        match crate::fs::lookup_checked(&full) {
-            Ok(VNode::FsNode { node, .. }) => node,
-            Ok(_) => return EINVAL,
-            Err(crate::fs::LookupError::Denied) => return EACCES,
-            Err(_) => return ENOENT,
+        // AT_SYMLINK_NOFOLLOW updates the link's own times, not the
+        // target's (utimensat(2)).
+        let vnode_opt = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            lookup_final_entry(&full)
+        } else {
+            None
+        };
+        match vnode_opt {
+            Some(node) => node,
+            None => match crate::fs::lookup_checked(&full) {
+                Ok(VNode::FsNode { node, .. }) => node,
+                Ok(_) => return EINVAL,
+                Err(crate::fs::LookupError::Denied) => return EACCES,
+                Err(_) => return ENOENT,
+            },
         }
     };
     // Permission: owner (or root) may set arbitrary times; anyone else
@@ -2318,7 +3229,10 @@ fn do_utimensat(dirfd: i32, path_ptr: u64, times: [UtimeSpec; 2], flags: u32) ->
         }
     }
     match node.set_times(resolve_utime(times[0]), resolve_utime(times[1])) {
-        Ok(()) => 0,
+        Ok(()) => {
+            inotify::notify_node(&node, inotify::IN_ATTRIB, 0, &[]);
+            0
+        }
         Err(e) => e,
     }
 }
@@ -2497,12 +3411,34 @@ fn rename_via_link_unlink(
     }
 }
 
+/// inotify wrapper around `renameat_full_inner`: pre-stats the source
+/// for the ISDIR bit, then on success emits the cookie-paired
+/// IN_MOVED_FROM/IN_MOVED_TO on both parents plus IN_MOVE_SELF on the
+/// moved object. (Linux also reports IN_DELETE_SELF on an overwritten
+/// destination; not emitted here.)
+fn renameat_full(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
+    let pre_isdir = inotify::has_watches()
+        && matches!(
+            crate::fs::lookup_checked(old_full),
+            Ok(VNode::FsNode { node, .. }) if node.is_dir()
+        );
+    let r = renameat_full_inner(old_full, new_full, noreplace);
+    if r == 0 && old_full != new_full && inotify::has_watches() {
+        let isdir_bit = if pre_isdir { inotify::IN_ISDIR } else { 0 };
+        let cookie = inotify::next_cookie();
+        inotify::notify_parent_of(old_full, inotify::IN_MOVED_FROM | isdir_bit, cookie);
+        inotify::notify_parent_of(new_full, inotify::IN_MOVED_TO | isdir_bit, cookie);
+        inotify::notify_self_path(new_full, inotify::IN_MOVE_SELF | isdir_bit, 0);
+    }
+    r
+}
+
 /// Shared core of renameat/renameat2 operating on already-resolved paths.
 /// `noreplace` (RENAME_NOREPLACE) fails EEXIST when the destination
 /// exists, checked against the same lookup the rename itself uses rather
 /// than a separate pre-check that could race a create between check and
 /// rename.
-fn renameat_full(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
+fn renameat_full_inner(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
     let creds = match crate::fs::perm::current_creds() {
         Some(c) => c,
         None => return EPERM,
@@ -2828,13 +3764,24 @@ pub(super) fn sys_get_fb_info(arg1: u64) -> u64 {
     if !validate_user_write_range(arg1, core::mem::size_of::<FbInfoSys>()) {
         return EFAULT;
     }
-    
+
+    // Page-table mutation: take the per-process mm lock first (AGENTS §1
+    // order mm_lock -> FRAME_ALLOCATOR; §16.14 lock discipline). Without
+    // it a concurrent fault/fork could race this install (audit row 27).
+    let mm_arc = crate::tasks::current_thread().map(|t| t.lock().mm_lock.clone());
+    let _mm_guard = mm_arc.as_ref().map(|l| l.write());
+
     let info = unsafe { crate::graphics::FRAMEBUFFER_INFO };
     if let Some(fb) = info {
         let mut alloc = FRAME_ALLOCATOR.lock();
         let mut mapper = mapper_for(read_cr3());
         let page_count = (fb.size as usize + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
-        let _ = mapper.map_range(
+        // Repeat calls are idempotent: map_4k/map_2m/map_1g over an
+        // already-present same-phys entry returns Ok (shared mapper), so
+        // Err means a real conflict, level mismatch or OOM -- propagate
+        // it instead of claiming success over a missing/stale identity
+        // map (docs/thp-maprange-audit.md row 27 / sketch 3).
+        let mapped = mapper.map_range(
             &mut *alloc,
             VirtAddr(fb.address.0),
             PhysAddr(fb.address.0),
@@ -2842,9 +3789,21 @@ pub(super) fn sys_get_fb_info(arg1: u64) -> u64 {
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER,
         );
         drop(alloc);
+        if mapped.is_err() {
+            // A mid-range failure may leave a partial identity map; the
+            // next call retries idempotently, so ENOMEM is honest.
+            return ENOMEM;
+        }
         unsafe {
             write_cr3(read_cr3());
         }
+        // Address-space work is done: release mm-write before touching user
+        // memory. The write below can still fault if a concurrent munmap
+        // raced the validation above; faulting *while holding mm-write*
+        // would take a nested mm read in the fault path and can invert
+        // mm against fs locks on a file-backed page, so validate-under-guard
+        // is deliberately not used here.
+        drop(_mm_guard);
 
         let ptr = arg1 as *mut FbInfoSys;
         unsafe {
@@ -2866,6 +3825,7 @@ pub(super) fn sys_access(path_ptr: u64, mode: u32) -> u64 {
 }
 
 pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) -> u64 {
+    const AT_FDCWD: i32 = -100;
     const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const AT_EACCESS: u32 = 0x200;
     const AT_EMPTY_PATH: u32 = 0x1000;
@@ -2884,10 +3844,18 @@ pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) ->
         if flags & AT_EMPTY_PATH == 0 {
             return ENOENT;
         }
-        if dirfd < 0 {
+        // AT_EMPTY_PATH: check dirfd itself; AT_FDCWD means the cwd
+        // (Linux 6.11+, same rule as fstatat).
+        if dirfd == AT_FDCWD {
+            match cwd_vnode() {
+                Ok(v) => stat_vnode(&v, &mut st),
+                Err(e) => e,
+            }
+        } else if dirfd < 0 {
             return EBADF;
+        } else {
+            fstat_internal(dirfd as usize, &mut st)
         }
-        fstat_internal(dirfd as usize, &mut st)
     } else {
         let full_path = match resolve_dirfd_path(dirfd, &path) {
             Some(p) => p,
@@ -2988,6 +3956,20 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> u64 {
             return EPERM;
         }
     }
+    // inotify: capture the target identity/ISDIR before removal -- after
+    // a successful unlink the path no longer resolves, but the registry
+    // key (captured now) still names the watch for IN_DELETE_SELF.
+    let (self_key, self_isdir_bit) = if inotify::has_watches() {
+        match &target_vn {
+            VNode::FsNode { node, .. } => (
+                inotify::key_of_node(node.as_ref(), Some(&full_path)),
+                if node.is_dir() { inotify::IN_ISDIR } else { 0 },
+            ),
+            _ => (None, 0),
+        }
+    } else {
+        (None, 0)
+    };
     let creds = match crate::fs::perm::current_creds() {
         Some(c) => c,
         None => return EPERM,
@@ -3025,6 +4007,21 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> u64 {
                 Ok(()) => {
                     crate::arch::x86_64::syscalls::net::remove_listener(&full_path);
                     crate::fs::dentry_remove(&full_path);
+                    if inotify::has_watches() {
+                        inotify::notify_parent_of(
+                            &full_path,
+                            inotify::IN_DELETE | self_isdir_bit,
+                            0,
+                        );
+                        if let Some(k) = self_key {
+                            inotify::notify(
+                                k,
+                                inotify::IN_DELETE_SELF | self_isdir_bit,
+                                0,
+                                &[],
+                            );
+                        }
+                    }
                     0 },
                 Err(e) => if e == 0 { ENOTEMPTY } else { e },
             }
@@ -3095,9 +4092,23 @@ pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, statbuf: *mut Stat, flags: 
         None => return EFAULT,
     };
     let mut st = Stat::default();
-    let ret = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+    // Linux: an empty path is only meaningful with AT_EMPTY_PATH; without
+    // it the call is ENOENT (fstatat(2)). It used to resolve to the cwd and
+    // stat that instead.
+    if path.is_empty() && (flags & AT_EMPTY_PATH) == 0 {
+        return ENOENT;
+    }
+    let ret = if path.is_empty() {
+        // AT_EMPTY_PATH: operate on dirfd itself. Since Linux 6.11
+        // AT_FDCWD means the current working directory (verified on a
+        // 7.x host: fstatat(AT_FDCWD, "", AT_EMPTY_PATH) succeeds).
         if dirfd == AT_FDCWD {
-            stat_internal("/", &mut st)
+            match cwd_vnode() {
+                Ok(v) => stat_vnode(&v, &mut st),
+                Err(e) => e,
+            }
+        } else if dirfd < 0 {
+            EBADF
         } else {
             fstat_internal(dirfd as usize, &mut st)
         }
@@ -3170,7 +4181,14 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
         }
     }
     match crate::fs::create(&full_path, true, mode as u32 & 0o7777) {
-        Some(_) => 0,
+        Some(_) => {
+            inotify::notify_parent_of(
+                &full_path,
+                inotify::IN_CREATE | inotify::IN_ISDIR,
+                0,
+            );
+            0
+        }
         None => {
             ENOENT
         }
@@ -3313,6 +4331,11 @@ fn read_regular_at(
     buf: &mut [u8],
 ) -> Result<usize, u64> {
     let mut f = file.lock();
+    // O_PATH handles have no data access (sendfile source with an explicit
+    // offset reaches here directly, bypassing read_file).
+    if f.is_path_handle() {
+        return Err(EBADF);
+    }
     // BlockFile has no positioned read, so borrow its cursor briefly, use the
     // cursor-advancing VNode::read, then restore. Done before the match below
     // so the two borrows of `f.vnode` cannot overlap.
@@ -3356,9 +4379,12 @@ fn unread_regular(
 }
 
 pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -> u64 {
-    if !validate_user_write_range(buf_ptr, count) {
-        return EFAULT;
-    }
+    // Short-read semantics (Linux): copy only the writable prefix and return
+    // that count; EFAULT only when the first byte cannot be copied.
+    let count = match writable_prefix(buf_ptr, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return EBADF,
@@ -3371,6 +4397,19 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
         }
     };
     let file_guard = file.lock();
+    // O_PATH handles have no data access (Linux f_mode == 0): EBADF, not a
+    // read through the underlying vnode.
+    if file_guard.is_path_handle() {
+        return EBADF;
+    }
+    // Empty slice for count 0: buf_ptr may be anything then, and
+    // from_raw_parts_mut requires a non-null aligned pointer even for len 0.
+    let user_buf: &mut [u8] = if count == 0 {
+        &mut []
+    } else {
+        // SAFETY: writable_prefix validated [buf_ptr, buf_ptr+count).
+        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count) }
+    };
     match &file_guard.vnode {
         VNode::InitrdFile { data, .. } => {
             let off = offset as usize;
@@ -3379,13 +4418,18 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
             }
             let avail = data.len() - off;
             let n = core::cmp::min(avail, count);
-            let user_buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count) };
             user_buf[..n].copy_from_slice(&data[off..off + n]);
             n as u64
         }
         VNode::FsNode { node, .. } => {
-            let user_buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count) };
             match node.read_at(offset as usize, user_buf) {
+                Ok(bytes) => bytes as u64,
+                Err(_) => EIO,
+            }
+        }
+        VNode::UsbBlockDevice { index, .. } => {
+            // SAFETY: writable_prefix validated [buf_ptr, buf_ptr+count).
+            match crate::drivers::usb::msc::read_at(*index, offset as usize, user_buf) {
                 Ok(bytes) => bytes as u64,
                 Err(_) => EIO,
             }
@@ -3395,9 +4439,12 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
 }
 
 pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -> u64 {
-    if !validate_user_read_range(buf_ptr, count) {
-        return EFAULT;
-    }
+    // Short-write semantics (Linux): copy only the readable prefix and return
+    // that count; EFAULT only when the first byte cannot be read.
+    let count = match readable_prefix(buf_ptr, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return EBADF,
@@ -3409,17 +4456,47 @@ pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -
             None => return EBADF,
         }
     };
-    let mut file_guard = file.lock();
-    match &mut file_guard.vnode {
-        VNode::FsNode { node, .. } => {
-            let user_buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) };
-            match node.write_at(offset as usize, user_buf) {
-                Ok(bytes) => bytes as u64,
-                Err(_) => EIO,
-            }
+    let (result, node_opt) = {
+        let mut file_guard = file.lock();
+        // O_PATH: no data access (Linux f_mode == 0).
+        if file_guard.is_path_handle() {
+            return EBADF;
         }
-        _ => EINVAL,
+        // Empty slice for count 0: buf_ptr may be anything then.
+        let user_buf: &[u8] = if count == 0 {
+            &[]
+        } else {
+            // SAFETY: readable_prefix validated [buf_ptr, buf_ptr+count).
+            unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) }
+        };
+        match &mut file_guard.vnode {
+            VNode::FsNode { node, .. } => {
+                let node = node.clone();
+                let r = match node.write_at(offset as usize, user_buf) {
+                    Ok(bytes) => bytes as u64,
+                    Err(_) => EIO,
+                };
+                (r, Some(node))
+            }
+            VNode::UsbBlockDevice { index, .. } => {
+                let index = *index;
+                let r = match crate::drivers::usb::msc::write_at(index, offset as usize, user_buf) {
+                    Ok(bytes) => bytes as u64,
+                    Err(_) => EIO,
+                };
+                (r, None)
+            }
+            _ => (EINVAL, None),
+        }
+    };
+    // inotify: pwrite64 bypasses OpenFile::write_file, so emit IN_MODIFY
+    // here (after dropping the OpenFile guard).
+    if let Some(node) = node_opt {
+        if (result as i64) > 0 {
+            inotify::notify_node(&node, inotify::IN_MODIFY, 0, &[]);
+        }
     }
+    result
 }
 
 /// `creat(2)`: legacy open(path, O_WRONLY|O_CREAT|O_TRUNC, mode).
@@ -3430,8 +4507,20 @@ pub(super) fn sys_creat(path_ptr: u64, mode: u64) -> u64 {
 /// `mknod(2)`: legacy form of mknodat(AT_FDCWD, ...).
 pub(super) fn sys_mknod(path_ptr: u64, mode: u32, dev: u64) -> u64 {
     const AT_FDCWD: i32 = -100;
+    // inotify IN_CREATE is emitted by sys_mknodat itself (fsio/
+    // mount.rs, gated on `created.is_some()`); a wrapper notify here
+    // double-reported every mknod creation. The old IN_ISDIR case
+    // was dead: mknodat ENOTSUPs non-regular modes (dirs included)
+    // before creating anything.
     sys_mknodat(AT_FDCWD, path_ptr, mode, dev)
 }
+
+// NOTE: there is deliberately no `sys_mkfifo` here. x86-64 has no
+// `__NR_mkfifo` (asm/unistd_64.h: only mknod 133 / mknodat 259; 300 is
+// fanotify_init), and libc `mkfifo(3)` is `mknodat(AT_FDCWD, path,
+// S_IFIFO|mode, 0)` -- which `sys_mknodat` already serves. Adding a
+// `300 => mkfifo` dispatch arm (as an older design sketch suggested)
+// would silently hijack fanotify_init: the AGENTS §0 wrong-handler bug.
 
 /// `lchown(2)`: like chown but without following a final symlink. Our
 /// fchownat lookup follows symlinks (same limitation as sys_chown), so this
@@ -3459,11 +4548,15 @@ pub(super) fn sys_fadvise64(fd: usize, _offset: u64, _len: u64, advice: i32) -> 
 }
 
 /// Shared engine for preadv/pwritev(295/296) and preadv2/pwritev2(327/328).
-/// `offset < 0` means "use (and advance) the file cursor", as with readv.
-/// Flags: RWF_HIPRI/DSYNC/SYNC are accepted and ignored (the I/O itself is
-/// performed identically; only the durability hint is dropped), RWF_NOWAIT
-/// is refused with EAGAIN rather than silently blocking, RWF_APPEND on
-/// writes ignores the offset and appends via the cursor.
+/// `offset == -1` means "use (and advance) the file cursor", as with readv;
+/// any other negative offset is EINVAL like Linux's do_preadv/do_pwritev.
+/// `flags` is the RWF_* word of preadv2/pwritev2 (0 for the plain forms):
+/// HIPRI is a polled-I/O hint, DSYNC/SYNC ask for durability and this
+/// memory-backed fs is durable as soon as a write returns (the same reason
+/// tmpfs accepts them), APPEND makes a write positional at EOF (i_size)
+/// without touching f_pos and has no read semantics (Linux accepts and
+/// ignores it there too), NOWAIT is refused with EOPNOTSUPP because
+/// pipe/socket waits here can block.
 fn sys_preadv_impl(
     fd: usize,
     iov: *const [u64; 2],
@@ -3477,11 +4570,18 @@ fn sys_preadv_impl(
     const RWF_SYNC: u32 = 0x4;
     const RWF_NOWAIT: u32 = 0x8;
     const RWF_APPEND: u32 = 0x10;
+    // Linux kiocb_set_rw_flags(): a bit outside RWF_SUPPORTED is
+    // EOPNOTSUPP -- never EINVAL, never silently dropped. NOAPPEND,
+    // ATOMIC, DONTCACHE and NOSIGNAL are not supported here, so they land
+    // in this arm.
     if flags & !(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND) != 0 {
-        return EINVAL;
+        return EOPNOTSUPP;
     }
+    // RWF_NOWAIT requires FMODE_NOWAIT; our pipe/socket waits can block, so
+    // refuse it (Linux returns EOPNOTSUPP when the file lacks NOWAIT)
+    // instead of silently blocking.
     if flags & RWF_NOWAIT != 0 {
-        return EAGAIN;
+        return EOPNOTSUPP;
     }
     if iovcnt > 1024 {
         return EINVAL; // IOV_MAX
@@ -3489,20 +4589,49 @@ fn sys_preadv_impl(
     if !validate_user_read_range(iov as u64, (iovcnt as usize) * core::mem::size_of::<[u64; 2]>()) {
         return EFAULT;
     }
-    let effective_offset = if write && flags & RWF_APPEND != 0 { -1 } else { offset };
+    // Linux vfs_writev(): with IOCB_APPEND (RWF_APPEND on a write) the
+    // position is set to i_size before the iov loop and the offset
+    // argument is ignored -- it is a positional write, so f_pos is not
+    // touched; ki_pos advances, so the remaining iovs continue
+    // sequentially. A bad fd is EBADF, exactly as if the write itself
+    // had failed. Otherwise only pos == -1 selects the cursor-based
+    // do_readv/do_writev path; any other negative offset is EINVAL
+    // (do_preadv/do_pwritev).
+    let effective_offset = if write && flags & RWF_APPEND != 0 {
+        let mut st = Stat::default();
+        let ret = stat::fstat_internal(fd, &mut st);
+        if ret != 0 {
+            return ret;
+        }
+        st.st_size
+    } else {
+        if offset < -1 {
+            return EINVAL;
+        }
+        offset
+    };
     let mut total: u64 = 0;
     let mut pos = effective_offset;
     for i in 0..iovcnt {
         let ptr = unsafe { iov.add(i as usize) };
         let base = unsafe { (*ptr)[0] };
-        let len = unsafe { (*ptr)[1] } as usize;
-        if len == 0 {
+        let full_len = unsafe { (*ptr)[1] } as usize;
+        if full_len == 0 {
             continue;
         }
+        // Linux iov_iter: each iov is copied up to its readable/writable
+        // prefix. A short prefix IS a fault, so stop after the clamped copy
+        // even if it fully succeeded.
+        let len = match if write {
+            readable_prefix(base, full_len)
+        } else {
+            writable_prefix(base, full_len)
+        } {
+            Some(n) => n,
+            None => return if total == 0 { EFAULT } else { total },
+        };
+        let faulted = len < full_len;
         let n = if write {
-            if !validate_user_read_range(base, len) {
-                return if total == 0 { EFAULT } else { total };
-            }
             if pos < 0 {
                 // Sequential write through the cursor.
                 match crate::tasks::current_thread() {
@@ -3528,9 +4657,6 @@ fn sys_preadv_impl(
                 sys_pwrite64(fd, base, len, pos as u64)
             }
         } else {
-            if !validate_user_write_range(base, len) {
-                return if total == 0 { EFAULT } else { total };
-            }
             if pos < 0 {
                 match crate::tasks::current_thread() {
                     Some(t) => {
@@ -3563,8 +4689,8 @@ fn sys_preadv_impl(
         if pos >= 0 {
             pos += n as i64;
         }
-        if n < len as u64 {
-            break; // short transfer
+        if n < len as u64 || faulted {
+            break; // short transfer or fault
         }
     }
     total
@@ -3578,15 +4704,19 @@ pub(super) fn sys_pwritev(fd: usize, iov: *const [u64; 2], iovcnt: u64, offset: 
     sys_preadv_impl(fd, iov, iovcnt, offset, 0, true)
 }
 
-pub(super) fn sys_preadv2(fd: usize, iov: *const [u64; 2], iovcnt: u64, offset: i64, flags: u32) -> u64 {
-    if flags & 0x10 != 0 {
-        return EINVAL; // RWF_APPEND is write-only
-    }
-    sys_preadv_impl(fd, iov, iovcnt, offset, flags, false)
+/// `preadv2(2)`: `flags` is the RWF_* word from arg6 of
+/// `preadv2(fd, vec, vlen, pos_l, pos_h, flags)`. RWF_APPEND has no read
+/// semantics in Linux (it only feeds `generic_write_checks`), so it is
+/// accepted and ignored here exactly as upstream does.
+pub(super) fn sys_preadv2(fd: usize, iov: *const [u64; 2], iovcnt: u64, offset: i64, flags: i32) -> u64 {
+    sys_preadv_impl(fd, iov, iovcnt, offset, flags as u32, false)
 }
 
-pub(super) fn sys_pwritev2(fd: usize, iov: *const [u64; 2], iovcnt: u64, offset: i64, flags: u32) -> u64 {
-    sys_preadv_impl(fd, iov, iovcnt, offset, flags, true)
+/// `pwritev2(2)`: see `sys_preadv2`. RWF_APPEND makes the write positional
+/// at EOF (i_size); the offset argument is ignored and f_pos is not moved,
+/// as in Linux.
+pub(super) fn sys_pwritev2(fd: usize, iov: *const [u64; 2], iovcnt: u64, offset: i64, flags: i32) -> u64 {
+    sys_preadv_impl(fd, iov, iovcnt, offset, flags as u32, true)
 }
 
 /// `copy_file_range(2)`: copy bytes between two files in-kernel. Regular
@@ -3640,6 +4770,10 @@ pub(super) fn sys_copy_file_range(
     };
     let (in_node, in_cursor) = {
         let g = in_arc.lock();
+        // O_PATH handles have no data access (Linux copy_file_range EBADF).
+        if g.is_path_handle() {
+            return EBADF;
+        }
         match &g.vnode {
             VNode::FsNode { node, cursor } => (node.clone(), *cursor as i64),
             _ => return EXDEV,
@@ -3647,6 +4781,9 @@ pub(super) fn sys_copy_file_range(
     };
     let (out_node, out_cursor) = {
         let g = out_arc.lock();
+        if g.is_path_handle() {
+            return EBADF;
+        }
         match &g.vnode {
             VNode::FsNode { node, cursor } => (node.clone(), *cursor as i64),
             _ => return EXDEV,
@@ -3723,6 +4860,10 @@ fn splice_resolve(fd: i32) -> Result<SpliceEnd, u64> {
     };
     let node = {
         let g = file.lock();
+        // O_PATH handles have no data access: splice on one is EBADF.
+        if g.is_path_handle() {
+            return Err(EBADF);
+        }
         match &g.vnode {
             VNode::FsNode { node, .. } => Some(node.clone()),
             _ => None,
@@ -3787,7 +4928,7 @@ fn splice_file_arc(end: &SpliceEnd) -> &alloc::sync::Arc<crate::arch::sync::spin
 fn splice_pipe_len(end: &SpliceEnd) -> Option<usize> {
     let g = splice_file_arc(end).lock();
     match &g.vnode {
-        VNode::Pipe { shared, end: crate::fs::vfs::PipeEnd::Read, .. } => Some(shared.lock().buffer.len()),
+        VNode::Pipe { shared, end: crate::fs::vfs::PipeEnd::Read | crate::fs::vfs::PipeEnd::ReadWrite, .. } => Some(shared.lock().buffer.len()),
         _ => None,
     }
 }
@@ -3961,7 +5102,7 @@ pub(super) fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> u64 {
     let in_shared = {
         let g = in_file.lock();
         match &g.vnode {
-            VNode::Pipe { shared, end: crate::fs::vfs::PipeEnd::Read, .. } => shared.clone(),
+            VNode::Pipe { shared, end: crate::fs::vfs::PipeEnd::Read | crate::fs::vfs::PipeEnd::ReadWrite, .. } => shared.clone(),
             _ => return EINVAL,
         }
     };
@@ -4019,7 +5160,7 @@ pub(super) fn sys_vmsplice(fd: i32, iov_ptr: u64, nr_segs: i32, flags: u32) -> u
     {
         let g = splice_file_arc(&end).lock();
         match &g.vnode {
-            VNode::Pipe { end: crate::fs::vfs::PipeEnd::Write, .. } => {}
+            VNode::Pipe { end: crate::fs::vfs::PipeEnd::Write | crate::fs::vfs::PipeEnd::ReadWrite, .. } => {}
             _ => return EINVAL,
         }
     }
@@ -4033,9 +5174,14 @@ pub(super) fn sys_vmsplice(fd: i32, iov_ptr: u64, nr_segs: i32, flags: u32) -> u
         if len == 0 {
             continue;
         }
-        if !validate_user_read_range(base, len) {
-            return if total == 0 { EFAULT } else { total as u64 };
-        }
+        // Linux iov_iter: copy this iov's readable prefix and stop at the
+        // first fault (a short prefix IS a fault).
+        let prefix = match readable_prefix(base, len) {
+            Some(n) => n,
+            None => return if total == 0 { EFAULT } else { total as u64 },
+        };
+        let faulted = prefix < len;
+        let len = prefix;
         let mut off = 0usize;
         while off < len {
             let chunk = core::cmp::min(8192, len - off);
@@ -4051,6 +5197,9 @@ pub(super) fn sys_vmsplice(fd: i32, iov_ptr: u64, nr_segs: i32, flags: u32) -> u
             if off == 0 {
                 break;
             }
+        }
+        if faulted {
+            break;
         }
     }
     total as u64
@@ -4068,13 +5217,44 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
     if bufsiz == 0 {
         return EINVAL;
     }
-    if !validate_user_write_range(buf_ptr as u64, bufsiz) {
-        return EFAULT;
-    }
+    // No up-front whole-range check: Linux validates only the bytes it
+    // actually copies (min(target_len, bufsiz)) -- an unbacked tail page of a
+    // larger buffer is not an error. A fault in that copy is EFAULT.
     let path = match read_user_cstring(pathname_ptr) {
         Some(p) => p,
         None => return EFAULT,
     };
+    if path.is_empty() {
+        // Linux 2.6.39+: readlinkat(fd, "") reads the link behind the fd --
+        // the O_PATH|O_NOFOLLOW idiom. A non-symlink fd is ENOENT (verified
+        // on Linux for a regular-file fd). AT_FDCWD names the cwd, which is
+        // not a link, so it is ENOENT too (verified); any other negative
+        // value is not a descriptor.
+        if dirfd < 0 {
+            return if dirfd == -100 { ENOENT } else { EBADF };
+        }
+        let thread = match crate::tasks::current_thread() {
+            Some(t) => t,
+            None => return EBADF,
+        };
+        let fd_arc = {
+            let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+            p.fd_table.get(dirfd as usize).cloned().flatten()
+        };
+        let target = match fd_arc {
+            Some(f) => match f.lock().vnode.read_link() {
+                Ok(t) => t,
+                Err(_) => return ENOENT,
+            },
+            None => return EBADF,
+        };
+        let bytes = target.as_bytes();
+        let len = bytes.len().min(bufsiz);
+        if copy_to_user_prefix(buf_ptr as u64, bytes, bufsiz) < len {
+            return EFAULT;
+        }
+        return len as u64;
+    }
     let full_path = match resolve_dirfd_path(dirfd, &path) {
         Some(p) => p,
         None => return EBADF,
@@ -4089,8 +5269,8 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
             if let Ok(target) = pf.node.read_link() {
                 let bytes = target.as_bytes();
                 let len = bytes.len().min(bufsiz);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
+                if copy_to_user_prefix(buf_ptr as u64, bytes, bufsiz) < len {
+                    return EFAULT;
                 }
                 return len as u64;
             }
@@ -4146,8 +5326,8 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
         Ok(target) => {
             let bytes = target.as_bytes();
             let len = bytes.len().min(bufsiz);
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, len);
+            if copy_to_user_prefix(buf_ptr as u64, bytes, bufsiz) < len {
+                return EFAULT;
             }
             crate::dprintln!("sys_readlinkat: '{}' -> '{}'", full_path, target);
             len as u64
@@ -4185,7 +5365,13 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> u64 {
         _ => return EPERM,
     };
     match vnode.chmod(mode) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if let VNode::FsNode { node, .. } = &vnode {
+                let n = node.clone();
+                inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+            }
+            0
+        }
         Err(e) => e,
     }
 }
@@ -4248,11 +5434,9 @@ pub(super) fn sys_ptsname_r(fd: u32, buf: u64, buflen: usize) -> u64 {
     if buflen < path.len() {
         return crate::arch::x86_64::syscalls::ERANGE;
     }
-    if !validate_user_write_range(buf, path.len()) {
+    // Linux copy_to_user: any fault is EFAULT.
+    if copy_to_user_prefix(buf, path.as_bytes(), path.len()) < path.len() {
         return EFAULT;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(path.as_ptr(), buf as *mut u8, path.len());
     }
     path.len() as u64
 }
@@ -4309,7 +5493,13 @@ pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
     // plain chmod(2).
     match crate::fs::lookup(&full_path) {
         Some(vnode) => match vnode.chmod(mode) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let VNode::FsNode { node, .. } = &vnode {
+                    let n = node.clone();
+                    inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+                }
+                0
+            }
             Err(e) => e,
         },
         None => ENOENT,
@@ -4321,24 +5511,70 @@ pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
 /// Without it `chown` fell through to the dispatcher's ENOSYS default, so no
 /// program could give a file a group of its own. `(uid, gid)` of `u32::MAX`
 /// means "leave unchanged", as in Linux.
-pub(super) fn sys_fchownat(dirfd: i32, path_ptr: u64, uid: u32, gid: u32, _flags: u32) -> u64 {
+pub(super) fn sys_fchownat(dirfd: i32, path_ptr: u64, uid: u32, gid: u32, flags: u32) -> u64 {
     const AT_FDCWD_LOCAL: i32 = -100;
+    const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL;
+    }
     let path = match read_user_cstring(path_ptr) {
         Some(p) => p,
         None => return EFAULT,
     };
-    let full_path = if dirfd == AT_FDCWD_LOCAL {
-        path
-    } else {
-        match resolve_dirfd_path(dirfd, &path) {
-            Some(p) => p,
-            None => return EBADF,
+    let vnode = if path.is_empty() {
+        // Linux: empty path needs AT_EMPTY_PATH; AT_FDCWD then means the
+        // cwd, otherwise the file behind dirfd (O_PATH fds included).
+        if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT;
         }
-    };
-    let vnode = match crate::fs::lookup_checked(&full_path) {
-        Ok(v) => v,
-        Err(crate::fs::LookupError::Denied) => return EACCES,
-        Err(_) => return ENOENT,
+        if dirfd == AT_FDCWD_LOCAL {
+            match cwd_vnode() {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
+        } else if dirfd < 0 {
+            return EBADF;
+        } else {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return EBADF,
+            };
+            let fd_arc = {
+                let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+                p.fd_table.get(dirfd as usize).cloned().flatten()
+            };
+            match fd_arc {
+                Some(f) => f.lock().vnode.clone(),
+                None => return EBADF,
+            }
+        }
+    } else {
+        let full_path = if dirfd == AT_FDCWD_LOCAL {
+            path
+        } else {
+            match resolve_dirfd_path(dirfd, &path) {
+                Some(p) => p,
+                None => return EBADF,
+            }
+        };
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            // lchown: operate on the final entry itself, not its target.
+            match lookup_final_entry(&full_path) {
+                Some(node) => VNode::FsNode { node, cursor: 0 },
+                None => match crate::fs::lookup_checked(&full_path) {
+                    Ok(v) => v,
+                    Err(crate::fs::LookupError::Denied) => return EACCES,
+                    Err(_) => return ENOENT,
+                },
+            }
+        } else {
+            match crate::fs::lookup_checked(&full_path) {
+                Ok(v) => v,
+                Err(crate::fs::LookupError::Denied) => return EACCES,
+                Err(_) => return ENOENT,
+            }
+        }
     };
     let creds = match crate::fs::perm::current_creds() {
         Some(c) => c,
@@ -4369,7 +5605,13 @@ pub(super) fn sys_fchownat(dirfd: i32, path_ptr: u64, uid: u32, gid: u32, _flags
     let new_uid = if uid == u32::MAX { perms.uid } else { uid };
     let new_gid = if gid == u32::MAX { perms.gid } else { gid };
     match vnode.chown(new_uid, new_gid) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if let VNode::FsNode { node, .. } = &vnode {
+                let n = node.clone();
+                inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+            }
+            0
+        }
         Err(e) => e,
     }
 }
@@ -4379,14 +5621,37 @@ pub(super) fn sys_fchmod(fd: usize, mode: u32) -> u64 {
         Some(t) => t,
         None => return EBADF,
     };
-    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-    if let Some(Some(vnode)) = p.fd_table.get(fd) {
-        let f = vnode.lock(); match f.vnode.chmod(mode) {
-            Ok(_) => 0,
-            Err(e) => e,
+    // Clone the vnode out and drop the process/OpenFile guards before
+    // chmod (and the inotify notify, which wakes waiters).
+    let (vnode_opt, is_path) = {
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+        match p.fd_table.get(fd).and_then(|s| s.as_ref()) {
+            Some(a) => {
+                let g = a.lock();
+                (Some(g.vnode.clone()), g.is_path_handle())
+            }
+            None => (None, false),
         }
-    } else {
-        EBADF
+    };
+    // O_PATH handles cannot change file state (Linux fchmod EBADF).
+    if is_path {
+        return EBADF;
+    }
+    match vnode_opt {
+        Some(vnode) => {
+            let r = vnode.chmod(mode);
+            if r.is_ok() {
+                if let VNode::FsNode { node, .. } = &vnode {
+                    let n = node.clone();
+                    inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+                }
+            }
+            match r {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        None => EBADF,
     }
 }
 
@@ -4430,7 +5695,13 @@ pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> u64 {
     let new_uid = if uid == u32::MAX { perms.uid } else { uid };
     let new_gid = if gid == u32::MAX { perms.gid } else { gid };
     match vnode.chown(new_uid, new_gid) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if let VNode::FsNode { node, .. } = &vnode {
+                let n = node.clone();
+                inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+            }
+            0
+        }
         Err(e) => e,
     }
 }
@@ -4440,14 +5711,35 @@ pub(super) fn sys_fchown(fd: usize, uid: u32, gid: u32) -> u64 {
         Some(t) => t,
         None => return EBADF,
     };
-    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-    if let Some(Some(vnode)) = p.fd_table.get(fd) {
-        let f = vnode.lock(); match f.vnode.chown(uid, gid) {
-            Ok(_) => 0,
-            Err(e) => e,
+    let (vnode_opt, is_path) = {
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+        match p.fd_table.get(fd).and_then(|s| s.as_ref()) {
+            Some(a) => {
+                let g = a.lock();
+                (Some(g.vnode.clone()), g.is_path_handle())
+            }
+            None => (None, false),
         }
-    } else {
-        EBADF
+    };
+    // O_PATH handles cannot change file state (Linux fchown EBADF).
+    if is_path {
+        return EBADF;
+    }
+    match vnode_opt {
+        Some(vnode) => {
+            let r = vnode.chown(uid, gid);
+            if r.is_ok() {
+                if let VNode::FsNode { node, .. } = &vnode {
+                    let n = node.clone();
+                    inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+                }
+            }
+            match r {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        None => EBADF,
     }
 }
 
@@ -4470,12 +5762,23 @@ pub(super) fn sys_link(oldpath_ptr: u64, newpath_ptr: u64) -> u64 {
         Some(p) => p,
         None => return EFAULT,
     };
+    if newpath.is_empty() {
+        return ENOENT;
+    }
+    // link(2) is linkat(AT_FDCWD, ..., 0): the final symlink is linked as
+    // itself, not followed (Linux link(2)).
+    if let Some(link) = lookup_final_entry(&oldpath).filter(is_symlink_node) {
+        return link_target_to_path(link, &newpath);
+    }
     link_paths(&oldpath, &newpath)
 }
 
 /// linkat(2): dirfd-relative hardlink (io_uring LINKAT + syscall 265).
-/// AT_SYMLINK_FOLLOW is accepted and ignored (we link the resolved node,
-/// matching sys_link's existing follow behaviour).
+///
+/// Flags (Linux linkat(2)): `AT_SYMLINK_FOLLOW` makes the source follow a
+/// final symlink (the default links the link itself); `AT_EMPTY_PATH`
+/// links the file behind `olddfd` when `oldpath` is empty (requires
+/// `CAP_DAC_READ_SEARCH`).
 pub(super) fn sys_linkat(
     olddfd: i32,
     oldpath_ptr: u64,
@@ -4484,7 +5787,8 @@ pub(super) fn sys_linkat(
     flags: u32,
 ) -> u64 {
     const AT_SYMLINK_FOLLOW: u32 = 0x400;
-    if flags & !AT_SYMLINK_FOLLOW != 0 {
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return EINVAL;
     }
     let oldpath = match read_user_cstring(oldpath_ptr) {
@@ -4495,36 +5799,103 @@ pub(super) fn sys_linkat(
         Some(p) => p,
         None => return EFAULT,
     };
-    let old_full = match resolve_dirfd_path(olddfd, &oldpath) {
-        Some(p) => p,
-        None => return EBADF,
-    };
+    if newpath.is_empty() {
+        return ENOENT;
+    }
     let new_full = match resolve_dirfd_path(newdfd, &newpath) {
         Some(p) => p,
         None => return EBADF,
     };
+    if oldpath.is_empty() {
+        // Linux: an empty oldpath needs AT_EMPTY_PATH, and then the source
+        // is olddfd's open file rather than a path.
+        if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT;
+        }
+        return link_fd_to_path(olddfd, &new_full);
+    }
+    let old_full = match resolve_dirfd_path(olddfd, &oldpath) {
+        Some(p) => p,
+        None => return EBADF,
+    };
+    // Without AT_SYMLINK_FOLLOW the final component is linked as itself
+    // when it is a symlink (Linux linkat(2) default; link(2) too).
+    if flags & AT_SYMLINK_FOLLOW == 0 {
+        if let Some(link) = lookup_final_entry(&old_full).filter(is_symlink_node) {
+            return link_target_to_path(link, &new_full);
+        }
+    }
     link_paths(&old_full, &new_full)
 }
 
 fn link_paths(oldpath: &str, newpath: &str) -> u64 {
+    // Source must exist (traversal is enforced by lookup). link() itself does
+    // not read the source, so no read check on it — only its existence.
+    let target_node = match crate::fs::lookup(oldpath) {
+        Some(crate::fs::vfs::VNode::FsNode { node, .. }) => node,
+        _ => return ENOENT,
+    };
+    link_target_to_path(target_node, newpath)
+}
+
+/// `linkat(olddfd, "", ..., AT_EMPTY_PATH)`: link the open file behind a fd.
+fn link_fd_to_path(olddfd: i32, newpath: &str) -> u64 {
     let creds = match crate::fs::perm::current_creds() {
         Some(c) => c,
         None => return EPERM,
     };
-    // Source must exist (traversal is enforced by lookup). link() itself does
-    // not read the source, so no read check on it — only its existence.
-    let target_node = match crate::fs::lookup(&oldpath) {
-        Some(crate::fs::vfs::VNode::FsNode { node, .. }) => node,
-        _ => return ENOENT,
+    // Linux checks the capability before it even looks at the fd.
+    if creds.cap_effective & crate::fs::perm::CAP_DAC_READ_SEARCH == 0 {
+        return EPERM;
+    }
+    if olddfd < 0 {
+        return EBADF; // AT_FDCWD is not a file
+    }
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EBADF,
     };
-    // The directory getting the new link needs w+x on it.
-    let last_slash = newpath.rfind('/');
+    let fd_arc = {
+        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+        p.fd_table.get(olddfd as usize).cloned().flatten()
+    };
+    let target_node = match fd_arc {
+        Some(f) => match &f.lock().vnode {
+            crate::fs::vfs::VNode::FsNode { node, .. } => node.clone(),
+            _ => return ENOENT,
+        },
+        None => return EBADF,
+    };
+    link_target_to_path(target_node, newpath)
+}
+
+/// Create the link `newpath` -> `target_node`. The directory getting the new
+/// link needs w+x on it.
+fn link_target_to_path(
+    target_node: alloc::sync::Arc<dyn crate::fs::vfs::FileNode>,
+    newpath: &str,
+) -> u64 {
+    let creds = match crate::fs::perm::current_creds() {
+        Some(c) => c,
+        None => return EPERM,
+    };
+    // Resolve the parent like every other path consumer: relative newpath
+    // against the cwd, then the process root once (via lookup_checked).
+    let cwd = match crate::tasks::current_thread() {
+        Some(t) => crate::tasks::thread_process(&t).lock().cwd.clone(),
+        None => alloc::string::String::from("/"),
+    };
+    let full = crate::fs::canonicalize_path(&cwd, newpath);
+    let last_slash = full.rfind('/');
     let (parent_path, name) = if let Some(idx) = last_slash {
-        let parent = if idx == 0 { "/" } else { &newpath[..idx] };
-        (parent, &newpath[idx + 1..])
+        let parent = if idx == 0 { "/" } else { &full[..idx] };
+        (parent, &full[idx + 1..])
     } else {
-        ("/", newpath)
+        ("/", full.as_str())
     };
+    if name.is_empty() {
+        return ENOENT;
+    }
     let parent_node = match crate::fs::lookup_checked(parent_path) {
         Ok(crate::fs::vfs::VNode::FsNode { node, .. }) => node,
         Err(crate::fs::LookupError::Denied) => return EACCES,
@@ -4536,7 +5907,10 @@ fn link_paths(oldpath: &str, newpath: &str) -> u64 {
         return EACCES;
     }
     match parent_node.link(name, target_node) {
-        Ok(_) => 0,
+        Ok(_) => {
+            inotify::notify_parent_of(&full, inotify::IN_CREATE, 0);
+            0
+        }
         Err(e) => e,
     }
 }
@@ -4567,7 +5941,10 @@ fn do_symlink(target: &str, linkpath: &str) -> u64 {
         return EACCES;
     }
     match parent_node.symlink(name, target) {
-        Ok(_) => 0,
+        Ok(_) => {
+            inotify::notify_parent_of(linkpath, inotify::IN_CREATE, 0);
+            0
+        }
         Err(e) => e,
     }
 }
@@ -4589,15 +5966,36 @@ pub(super) fn sys_ftruncate(fd: usize, length: u64) -> u64 {
         Some(t) => t,
         None => return EBADF,
     };
-    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-    if let Some(Some(vnode_arc)) = p.fd_table.get(fd) {
-        let f = vnode_arc.lock();
-        match f.vnode.truncate(length as usize) {
-            Ok(_) => 0,
-            Err(e) => e,
+    let vnode_arc = {
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
+        p.fd_table.get(fd).cloned().flatten()
+    };
+    match vnode_arc {
+        Some(vnode_arc) => {
+            let (r, node_opt) = {
+                let f = vnode_arc.lock();
+                // O_PATH handles cannot be truncated (Linux ftruncate EBADF).
+                if f.is_path_handle() {
+                    return EBADF;
+                }
+                let r = f.vnode.truncate(length as usize);
+                let n = match &f.vnode {
+                    VNode::FsNode { node, .. } => Some(node.clone()),
+                    _ => None,
+                };
+                (r, n)
+            };
+            if r.is_ok() {
+                if let Some(n) = node_opt {
+                    inotify::notify_node(&n, inotify::IN_MODIFY, 0, &[]);
+                }
+            }
+            match r {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
         }
-    } else {
-        EBADF
+        None => EBADF,
     }
 }
 
@@ -4651,10 +6049,28 @@ pub(super) fn sys_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> u64 
     let Some(vnode_arc) = vnode_arc else {
         return EBADF;
     };
+    // O_PATH handles cannot be written or resized (Linux fallocate EBADF).
+    if vnode_arc.lock().is_path_handle() {
+        return EBADF;
+    }
     let cur_size = vnode_arc.lock().vnode.size() as u64;
     if end > cur_size && (mode & FALLOC_FL_KEEP_SIZE) == 0 {
         // Extend the file to cover the requested range.
-        match vnode_arc.lock().vnode.truncate(end as usize) {
+        let (r, node_opt) = {
+            let g = vnode_arc.lock();
+            let r = g.vnode.truncate(end as usize);
+            let n = match &g.vnode {
+                VNode::FsNode { node, .. } => Some(node.clone()),
+                _ => None,
+            };
+            (r, n)
+        };
+        if r.is_ok() {
+            if let Some(n) = node_opt {
+                inotify::notify_node(&n, inotify::IN_MODIFY, 0, &[]);
+            }
+        }
+        match r {
             Ok(()) => 0,
             Err(e) => e,
         }
@@ -4672,7 +6088,13 @@ pub(super) fn sys_truncate(path_ptr: u64, length: u64) -> u64 {
     };
     if let Some(vnode) = crate::fs::lookup(&path) {
         match vnode.truncate(length as usize) {
-            Ok(_) => 0,
+            Ok(_) => {
+                if let VNode::FsNode { node, .. } = &vnode {
+                    let n = node.clone();
+                    inotify::notify_node_fallback(&n, Some(&path), inotify::IN_MODIFY, 0, &[]);
+                }
+                0
+            }
             Err(e) => e,
         }
     } else {
@@ -4695,8 +6117,13 @@ pub(super) fn sys_fsync(fd: usize) -> u64 {
     };
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     match p.fd_table.get(fd).cloned().flatten() {
-        Some(_) => {
+        Some(f) => {
+            // O_PATH handles cannot be synced (Linux fsync EBADF).
+            let is_path = f.lock().is_path_handle();
             drop(p);
+            if is_path {
+                return EBADF;
+            }
             crate::fs::sync_all();
             0
         }
@@ -4740,6 +6167,9 @@ pub(super) fn sys_memfd_create(name_ptr: u64, flags: u32) -> u64 {
         for (i, slot) in p.fd_table.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(arc_vnode.clone());
+                // A reused slot may carry a stale FD_CLOEXEC from its
+                // previous occupant; MFD_CLOEXEC is applied below.
+                p.fd_cloexec[i] = false;
                 found = Some(i as u64);
                 break;
             }

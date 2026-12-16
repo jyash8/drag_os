@@ -8,21 +8,22 @@
  * pointer and length a first netdev port needs, plus - oracle slice
  * (README "Oracle (item 4)") - two appended fields (`head`, `cap`)
  * so the put/pull helpers below can bounds-check against the
- * allocation the skb family handed out. Queue linkage and ownership
- * fields are intentionally still absent until the kernel-side
- * implementation (the sk_buff -> frame-buffer translation over the
- * smoltcp shim, support-list section 9) defines them.
+ * allocation the skb family handed out, plus (gfx/net extension)
+ * `protocol` and `dev` for the eth_type_trans receive path. Queue
+ * linkage and ownership fields are intentionally still absent until
+ * the kernel-side implementation (the sk_buff -> frame-buffer
+ * translation over the smoltcp shim, support-list section 9)
+ * defines them.
  *
- * LAYOUT NOTE (parent integration): `data` (offset 0) and `len`
- * (offset 8) keep their M0.5 offsets; `head` is appended at offset
- * 16 and `cap` at offset 24, growing the struct from 16 to 32
- * bytes. The kernel-side Rust mirror (crates/kernel/src/
- * linuxkpi/netdevice.rs, which asserts 16 bytes today) and its
- * alloc_skb implementation (which must set head = buffer start
- * and cap = allocation size) are parent-owned follow-ups listed
- * in the README oracle section; until they land, the helpers
- * below fail closed (NULL / 0) on a skb with head == NULL instead
- * of writing past an unknown allocation.
+ * LAYOUT NOTE (parent integration): `data` (offset 0), `len`
+ * (offset 8), `head` (16), `cap` (24), `protocol` (28), `dev`
+ * (32), then the e1000 slice appends the checksum/paged-data
+ * fields: `ip_summed` (40), `no_fcs` (41), `csum_start` (42),
+ * `csum_offset` (44), `data_len` (48), `truesize` (52) - struct
+ * size 56, alignment 8. The kernel-side Rust mirror
+ * (crates/kernel/src/linuxkpi/netdevice.rs) asserts every offset;
+ * alloc_skb() zeroes the appended fields (ip_summed ==
+ * CHECKSUM_NONE, data_len == 0, ...) and sets head/cap.
  *
  * The allocation/free entry points are DECLARED ONLY (link-loud
  * until the implementation lands). GFP flags follow slab.h.
@@ -37,6 +38,8 @@
 
 #include <linux/types.h>
 
+struct net_device;	/* for the appended `dev` field */
+
 struct sk_buff {
 	unsigned char *data;	/* start of the packet data */
 	unsigned int len;	/* packet data length in bytes */
@@ -47,6 +50,28 @@ struct sk_buff {
 	 * head + cap bounds every byte the helpers touch. */
 	unsigned char *head;
 	unsigned int cap;
+	/* Gfx/net extension (appended): the on-wire ethertype word as
+	 * stored in memory (Linux __be16) and the device the frame was
+	 * received on / is being sent through. Written by
+	 * eth_type_trans(); zero/NULL after allocation. */
+	unsigned short protocol;
+	struct net_device *dev;
+	/* Appended e1000 fields (existing offsets unchanged; the Rust
+	 * mirror asserts the new offsets):
+	 * - ip_summed: CHECKSUM_* state the TX path branches on.
+	 * - no_fcs: Linux's 1-bit request-NIC-to-keep-FCS flag, stored
+	 *   as a byte here (the KPI does not reproduce Linux's bitfield
+	 *   packing; layout is unpinned).
+	 * - csum_start/csum_offset: checksum fields the TX checksum
+	 *   offload computes from.
+	 * - data_len: paged-data length (len - data_len is linear).
+	 * - truesize: total buffer charge for the packet. */
+	unsigned char ip_summed;
+	unsigned char no_fcs;
+	unsigned short csum_start;
+	unsigned short csum_offset;
+	unsigned int data_len;
+	unsigned int truesize;
 };
 
 /* Allocate a socket buffer with room for `size` bytes of packet
@@ -63,6 +88,16 @@ void kfree_skb(struct sk_buff *skb);
 
 /* Free a socket buffer whose packet was successfully consumed. */
 void consume_skb(struct sk_buff *skb);
+
+/*
+ * Standard aliases drivers use. There is no softirq deferral here, and
+ * skb freeing is IRQ-safe (the skb registry lock is a leaf), so every
+ * spelling frees immediately.
+ */
+#define dev_kfree_skb(skb)		kfree_skb(skb)
+#define dev_kfree_skb_any(skb)		kfree_skb(skb)
+#define dev_kfree_skb_irq(skb)		kfree_skb(skb)
+#define dev_consume_skb_any(skb)		consume_skb(skb)
 
 /*
  * Packet-window helpers (oracle slice). Pure header inline code over
@@ -133,6 +168,63 @@ static __inline__ void skb_trim(struct sk_buff *skb, unsigned int len)
 {
 	if (skb && len < skb->len)
 		skb->len = len;
+}
+
+/* Packet payload length in the linear buffer (no frags exist here). */
+static __inline__ unsigned int skb_headlen(const struct sk_buff *skb)
+{
+	return skb ? skb->len : 0;
+}
+
+/* No paged/frag data in this skeleton, always linear. */
+static __inline__ int skb_is_nonlinear(const struct sk_buff *skb)
+{
+	(void)skb;
+	return 0;
+}
+
+/* Current tail (first free byte) and end of the allocation. */
+static __inline__ unsigned char *skb_tail_pointer(const struct sk_buff *skb)
+{
+	return skb && skb->data ? skb->data + skb->len : (unsigned char *)0;
+}
+
+static __inline__ unsigned char *skb_end_pointer(const struct sk_buff *skb)
+{
+	return skb && skb->head ? skb->head + skb->cap : (unsigned char *)0;
+}
+
+/*
+ * Prepend `len` bytes of headroom: returns the new data pointer (the
+ * start of the new space), or NULL without changing the skb when the
+ * headroom is insufficient. (Linux has no failure return here; this
+ * skeleton fails closed, same convention as skb_put/skb_pull.)
+ */
+static __inline__ unsigned char *skb_push(struct sk_buff *skb,
+					 unsigned int len)
+{
+	if (!skb || !skb->head || skb->data < skb->head)
+		return (unsigned char *)0;
+	if (len > (unsigned int)(skb->data - skb->head))
+		return (unsigned char *)0;
+	skb->data -= len;
+	skb->len += len;
+	return skb->data;
+}
+
+/*
+ * Reserve `len` bytes at the head (typically between allocation and
+ * filling). Fails closed (no change) if it would pass data + len beyond
+ * the allocation's tailroom bound. Linux does not bounds-check; the
+ * check here only rejects a call that would corrupt the buffer.
+ */
+static __inline__ void skb_reserve(struct sk_buff *skb, unsigned int len)
+{
+	if (!skb || !skb->head || skb->data < skb->head)
+		return;
+	if (len > skb_tailroom(skb))
+		return;
+	skb->data += len;
 }
 
 #endif /* _DRAGOS_LINUXKPI_LINUX_SKBUFF_H_ */

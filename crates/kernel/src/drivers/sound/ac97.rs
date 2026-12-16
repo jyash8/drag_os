@@ -278,8 +278,14 @@ pub fn register_card(nam_bar: u16, nabm_bar: u16) {
         driver: String::from("AC97"),
         shortname: String::from("Intel 82801AA-ICH"),
         longname: String::from("Intel 82801AA-ICH with ALC203"),
-        mixername: String::new(),
+        mixername: String::from("AC97 Mixer"),
         components: format!("AC97"),
+        elements: Vec::from([
+            super::ctl::Element { name: "Master Playback Volume", index: 0, kind: super::ctl::ElementKind::Ac97MasterVolume, min: 0, max: 100 },
+            super::ctl::Element { name: "Master Playback Switch", index: 0, kind: super::ctl::ElementKind::Ac97MasterSwitch, min: 0, max: 1 },
+            super::ctl::Element { name: "PCM Playback Volume", index: 0, kind: super::ctl::ElementKind::Ac97PcmVolume, min: 0, max: 100 },
+            super::ctl::Element { name: "Capture Volume", index: 0, kind: super::ctl::ElementKind::Ac97RecordGain, min: 0, max: 100 },
+        ]),
         pcms: Vec::from([Pcm {
             device: 0,
             id: String::from("AC97"),

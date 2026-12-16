@@ -18,6 +18,7 @@ pub mod errno;
 pub mod exec;
 pub mod fs;
 pub mod graphics;
+pub mod hal;
 pub mod interrupts;
 pub mod ipc;
 pub mod linuxkpi;
@@ -49,9 +50,7 @@ use crate::{
         syscalls::init_syscalls,
     },
     graphics::{Display, terminal::WRITER},
-    memory::{
-        FRAME_ALLOCATOR, heap::init_heap, space::mapper_for,
-    },
+    memory::FRAME_ALLOCATOR,
 };
 use core::sync::atomic::Ordering;
 use shared::boot::boot_info::BootInfo;
@@ -73,6 +72,9 @@ pub fn init(boot_info: *const BootInfo) {
     // consumer (getrandom/urandom). Pure arithmetic on static state,
     // safe pre-heap.
     crate::arch::x86_64::random::init(boot_info.rng_seed);
+
+    // Publish the kernel-hal service table before any sub-component runs.
+    crate::hal::init();
 
     // Frame allocator from the boot memory map.
     {
@@ -170,11 +172,6 @@ pub fn init(boot_info: *const BootInfo) {
             crate::println!("[mm]   region {:#x}+{:#x} pages={} kind={:?}", r.start.as_u64(), r.length, r.page_count(), r.kind);
         }
     }
-
-    // Kernel heap (16 MiB) — must come before any heap allocations.
-    let mut mapper = mapper_for(read_cr3());
-    init_heap(&mut mapper, &mut *FRAME_ALLOCATOR.lock()).expect("heap init failed");
-
 
     // Framebuffer console.
     // Establish the kernel's own .text bounds from linker-provided symbols, before
@@ -279,6 +276,18 @@ pub fn init(boot_info: *const BootInfo) {
     {
         let rc = crate::linuxkpi::anchors::call_virtio_net_driver_init();
         crate::tprintln!("[linuxkpi] virtio_net_driver_init rc={rc}");
+    }
+
+    // LinuxKPI e1000: register the C e1000 driver before enumeration so the
+    // PCI scan's per-function probe dispatch can offer it the NIC first
+    // (claim rule: KPI owns the function, the Rust e1000 runs only when
+    // unclaimed). Idempotent - scan() keeps its call as a safety net for
+    // direct pci::init() users. Default builds skip this: the C driver is
+    // not built without `oracle-net`.
+    #[cfg(feature = "oracle-net")]
+    {
+        let rc = crate::linuxkpi::e1000::register();
+        crate::tprintln!("[linuxkpi] e1000 register rc={rc}");
     }
 
     // Scan PCI bus to discover VirtIO-GPU, block devices, audio, xHCI

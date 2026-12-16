@@ -186,6 +186,12 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let ioapic_ok = kernel::arch::x86_64::ioapic::init_and_route_legacy();
     if ioapic_ok {
         kernel::net::route_rx_interrupt();
+        // KPI e1000 INTx -> its reserved pool vector (0x50..=0x57, the
+        // pci.h contract: pdev->irq is a KPI IDT vector, not the raw GSI).
+        // route_irq programmes the IOAPIC entry for the device's GSI
+        // (config 0x3C) and verifies it by readback; poll-only without it.
+        #[cfg(feature = "oracle-net")]
+        kernel::linuxkpi::e1000::route_irq();
         kernel::drivers::virtio::blk::route_blk_interrupt();
     }
     kernel::arch::x86_64::apic::lapic_timer_start(

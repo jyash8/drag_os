@@ -474,3 +474,29 @@ tick off only when implemented and verified.
   poll granularity is 1 tick (`sq_thread_idle` not honoured as a park
   duration); the shared pbuf-ring mmap page is not populated (buffer
   ids come from CQE flags only); SQE128/NO_MMAP setups return -EINVAL.
+
+## mm read held across blocking file I/O (fault path) - leak
+
+Evidence (2026-12-16): `[mm-lock] READ->WRITE UPGRADE ... at mem.rs:69
+(read held since memory/filemmap.rs:1080) holder_alive=true same_thread=true`,
+reproduced intermittently under the mywima_apps test. `[mmtrail]` shows a
+thread resumed to USER (cs=0x23) while the read was still counted, and later
+syscalls inherit it; a wild jump in llvmpipe JIT code coexists. The kernel
+ELF keeps symbols (`file` says not stripped), so panic stacks are
+symbolizable via addr2line.
+
+Plan (do not half-apply):
+1. Move the mm read guard out of `dispatch_demand_fault`'s whole-dispatch
+   scope: take it for the snapshot/revalidate phases, drop it around
+   `prefetch_fault_block` and the `read_file_page` call in
+   `file_demand_paging_fault` (filemmap.rs:918), which can park on disk I/O.
+2. Re-take the read for the cache insert and `demand_paging_fault_use_frame`
+   install phases and re-run the existing identity revalidation
+   (`reverified`, filemmap.rs:929) after re-acquiring - the VMA may have
+   changed while unlocked.
+3. Keep the fault-around loop's invariants in mind: it documents that the
+   mm-read lock is held across the whole dispatch. Either move it under the
+   re-acquired guard or reduce it to per-page revalidation.
+4. Regression gates: mounttest, kms_fault, mywima_apps capture, firefox boot,
+   plus a boot loop for the intermittent upgrade panic.
+5. Remove the TEMP-DIAG `[mmtrail]`/`[ext4-diag]`/`[vmap]` prints once green.

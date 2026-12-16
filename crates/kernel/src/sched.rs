@@ -1,8 +1,5 @@
 //! Completely Fair Scheduler (CFS) vruntime-based priority scheduling subsystem.
 
-use alloc::collections::BinaryHeap;
-use alloc::vec::Vec;
-use core::cmp::Ordering as CmpOrdering;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use crate::tasks::Thread;
 
@@ -10,8 +7,14 @@ use crate::tasks::Thread;
 /// cache-padded spinlock. `RQ_NONEMPTY` mirrors Ferrite: bit k set ⟺
 /// RQS[k] has ≥1 runnable thread, so idle CPUs find victims without
 /// touching any lock. `MIN_VRUNTIME` is the global placement floor.
-pub static RQS: [crate::arch::sync::spinlock::SpinLock<crate::sched_rq::PerCpuRunQueue>; crate::smp::MAX_CPUS] = [
-    const { crate::arch::sync::spinlock::SpinLock::new(crate::sched_rq::PerCpuRunQueue::new()) };
+pub static RQS: [crate::arch::sync::spinlock::CachePadded<
+    crate::arch::sync::spinlock::SpinLock<crate::sched_rq::PerCpuRunQueue>,
+>; crate::smp::MAX_CPUS] = [
+    const {
+        crate::arch::sync::spinlock::CachePadded::new(
+            crate::arch::sync::spinlock::SpinLock::new(crate::sched_rq::PerCpuRunQueue::new()),
+        )
+    };
     crate::smp::MAX_CPUS
 ];
 pub static RQ_NONEMPTY: AtomicU64 = AtomicU64::new(0);
@@ -179,7 +182,13 @@ fn waker_cpu_busy(waker: usize, t: &crate::tasks::ThreadHandle) -> bool {
     if alloc::sync::Arc::ptr_eq(&cur, t) {
         return false;
     }
-    let schedin_tsc = cur.lock().last_sched_in_tsc;
+    // try_lock: the waker's own syscall frame may hold this Thread
+    // lock on this CPU (FF SAME-CPU REENTRY at this site); placement
+    // is a heuristic -- contention just means "not busy".
+    let schedin_tsc = match cur.try_lock() {
+        Some(g) => g.last_sched_in_tsc,
+        None => return false,
+    };
     if schedin_tsc == 0 {
         return false;
     }
@@ -342,25 +351,36 @@ fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
 /// the waker's CPU is busy (asymmetric load: a socket thread
 /// waking the main thread must not queue it behind its own
 /// runner while sibling CPUs park idle).
-/// The global SCHEDULER lock must NOT be held by the caller for the
-/// RQ leg — callers that already hold it (the legacy wake helpers)
-/// pass their guard via `wake_to_local_locked` instead.
+/// Callers may hold the SCHEDULER serialization lock (de-facto order
+/// SCHEDULER -> RQS[k], as every legacy wake helper already did via
+/// enqueue_with_boost); the RQ leg itself takes only RQS[k].
 pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
     let cpu = crate::smp::current_cpu_id() as usize;
     {
-        let mut g = t.lock();
-        let boost = (boost_ticks * 1024) / weight(g.nice);
-        // Lag floor (Ferrite): sleepers may lag the global floor by one
-        // slice instead of being clamped all the way to it.
-        let floor = MIN_VRUNTIME
-            .load(AtomicOrdering::Relaxed)
-            .saturating_sub(slice_vruntime(g.nice));
-        // place_entity: normalize to the global floor, then credit the
-        // wakeup boost (never below the floor-boost bound).
-        let placed = g.vruntime.max(floor);
-        g.vruntime = placed.saturating_sub(boost).max(floor.saturating_sub(boost));
-        if g.sched_deadline != 0 {
-            g.sched_deadline = g.sched_deadline.saturating_sub(boost);
+        if let Some(mut g) = t.try_lock() { // try: self-wake reentry guard (see slice-end block)
+        // Key-mutation guard (vruntime audit #1): vruntime/deadline are
+        // RB key fields. Normalizing a thread that is already linked
+        // (Runnable) or transiently linked (Running prev inside
+        // pick_next_prev) mutates its key in place and silently
+        // stales BST order/leftmost. Only Sleeping/New targets --
+        // by construction unlinked -- may be normalized here; the
+        // enqueue path re-clamps at link time for everyone else.
+        let st = g.sched_state.load(AtomicOrdering::Relaxed) & 0xff;
+        if st == crate::sched_rq::ST_SLEEPING || st == crate::sched_rq::ST_NEW {
+            let boost = (boost_ticks * 1024) / weight(g.nice);
+            // Lag floor (Ferrite): sleepers may lag the global floor by one
+            // slice instead of being clamped all the way to it.
+            let floor = MIN_VRUNTIME
+                .load(AtomicOrdering::Relaxed)
+                .saturating_sub(slice_vruntime(g.nice));
+            // place_entity: normalize to the global floor, then credit the
+            // wakeup boost (never below the floor-boost bound).
+            let placed = g.vruntime.max(floor);
+            g.vruntime = placed.saturating_sub(boost).max(floor.saturating_sub(boost));
+            if g.sched_deadline != 0 {
+                g.sched_deadline = g.sched_deadline.saturating_sub(boost);
+            }
+        }
         }
     }
     let target = pick_wake_cpu(cpu, t);
@@ -401,16 +421,20 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
             // SAFETY: _rdtsc is a bare register read.
             let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
             let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
-            let woken_vr = t.lock().vruntime;
-            let (schedin_tsc, schedin_vr) = {
-                let g = cur.lock();
-                (g.last_sched_in_tsc, g.vruntime_at_sched_in)
-            };
-            if schedin_tsc != 0
-                && now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
-                && woken_vr < schedin_vr
-            {
-                crate::smp::with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
+            // try_lock (FF SAME-CPU REENTRY at this site): arming is
+            // heuristic-only; contention with the interrupted frame's
+            // Thread lock simply skips it this wakeup.
+            let woken_vr = t.try_lock().map(|g| g.vruntime);
+            let schedin = cur
+                .try_lock()
+                .map(|g| (g.last_sched_in_tsc, g.vruntime_at_sched_in));
+            if let (Some(woken_vr), Some((schedin_tsc, schedin_vr))) = (woken_vr, schedin) {
+                if schedin_tsc != 0
+                    && now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
+                    && woken_vr < schedin_vr
+                {
+                    crate::smp::with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
+                }
             }
         }
     }
@@ -472,7 +496,13 @@ pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
         (delta, g.process.clone())
     };
     let _ = delta;
-    proc.lock().utime += ticks;
+    // try_lock (v99 FF FRAME deadlock): tick context -- the
+    // interrupted syscall frame on this CPU may hold proc.lock
+    // across a slab free; a blocking acquire self-deadlocks
+    // (same-CPU, IF=0). utime is accounting-only: skip on contention.
+    if let Some(mut p) = proc.try_lock() {
+        p.utime += ticks;
+    }
     // Per-CPU load EWMA for wake placement (see CPU_LOAD_EWMA): this
     // CPU is by construction running `thread` at accounting time, so
     // the sample is 1 (the runner) + queued length. `try_lock` only
@@ -510,191 +540,10 @@ pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
     }
 }
 
-/// An entry in the scheduler's runqueue, ordered such that the smallest `vruntime`
-/// is popped first (min-heap via reversed `Ord`). The thread is a shared
-/// handle (Arc<SpinLock<Thread>>), never a clone: dispatch moves the
-/// handle, and every core sees the same Thread object.
-#[derive(Clone)]
-pub struct RunQueueEntry {
-    pub thread: crate::tasks::ThreadHandle,
-    pub vruntime: u64,
-}
-
-impl PartialEq for RunQueueEntry {
-    fn eq(&self, o: &Self) -> bool {
-        self.vruntime == o.vruntime && self.thread.lock().id == o.thread.lock().id
-    }
-}
-impl Eq for RunQueueEntry {}
-
-impl PartialOrd for RunQueueEntry {
-    fn partial_cmp(&self, o: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(o))
-    }
-}
-
-impl Ord for RunQueueEntry {
-    // Reversed: smaller vruntime is greater in Ord so BinaryHeap pops smallest vruntime first.
-    fn cmp(&self, o: &Self) -> CmpOrdering {
-        o.vruntime
-            .cmp(&self.vruntime)
-            .then_with(|| o.thread.lock().id.cmp(&self.thread.lock().id))
-    }
-}
-
-/// The CFS min-heap runqueue.
-pub struct SchedRunQueue {
-    heap: BinaryHeap<RunQueueEntry>,
-    pub min_vruntime: u64,
-}
-
-impl SchedRunQueue {
-    pub const fn new() -> Self {
-        Self {
-            heap: BinaryHeap::new(),
-            min_vruntime: 0,
-        }
-    }
-
-    /// Enqueues a thread. Its vruntime is normalized against the queue's `min_vruntime`
-    /// so newly created or migrated threads do not starve existing ones.
-    pub fn enqueue(&mut self, thread: crate::tasks::ThreadHandle) {
-        // Migration step 3: place on the caller's local RQ. The global
-        // heap is retained only as a legacy fallback surface.
-        let cpu = crate::smp::current_cpu_id() as usize;
-        rq_push(cpu, &thread, true);
-    }
-
-    /// Enqueues a thread with an interactivity boost (for wakeups from I/O or sleep).
-    pub fn enqueue_with_boost(&mut self, thread: crate::tasks::ThreadHandle, boost_ticks: u64) {
-        wake_to_local(&thread, boost_ticks);
-    }
-
-    /// Picks the next thread with the smallest virtual runtime.
-    ///
-    /// Threads belonging to stopped processes (SIGTSTP/SIGSTOP, job
-    /// control) are skipped: held aside and pushed back before
-    /// returning, so a stopped process keeps its saved kernel-stack
-    /// frame without ever being dispatched. Clearing
-    /// `Process::stopped` (SIGCONT) is therefore all that is needed to
-    /// make it runnable again -- there is no separate re-enqueue path
-    /// to keep in sync.
-    ///
-    /// `min_vruntime` is advanced only for the entry actually
-    /// returned. A skipped entry is not "run", so letting it raise the
-    /// floor would hand free CPU time to everything behind it.
-    ///
-    /// Allocation-free (lowers the wb19 SCHEDULER deadlock class):
-    /// entries are MOVED out of the heap (no clone), stopped ones are
-    /// held in a fixed on-stack array, and pushing them back cannot
-    /// grow the heap (count never exceeds the pre-pop length, whose
-    /// capacity the heap already has). If more than the array depth of
-    /// stopped entries stack at the top, returns None this tick; a
-    /// SIGCONT must clear one before dispatch resumes — pathological
-    /// depth only.
-    pub fn pick_next(&mut self) -> Option<crate::tasks::ThreadHandle> {
-        const DEFER_MAX: usize = 16;
-        // Raw-pointer slots (no Option<RunQueueEntry> array — that would
-        // drop uninitialized entries on early return inside pick_next;
-        // the wb21 slab panic). Ownership is manual: each slot is
-        // written exactly once and taken exactly once below.
-        let mut deferred: [*const RunQueueEntry; DEFER_MAX] = [core::ptr::null(); DEFER_MAX];
-        let mut ndeferred = 0usize;
-        let picked = 'outer: loop {
-            let Some(entry) = self.heap.pop() else {
-                break None;
-            };
-            if entry
-                .thread
-                .lock()
-                .process
-                .lock()
-                .stopped
-                .load(core::sync::atomic::Ordering::Acquire)
-            {
-                // SAFETY: entry is owned by this iteration; its address
-                // is stable until taken back below (no code moves it).
-                deferred[ndeferred] = &entry as *const RunQueueEntry;
-                // Leak-prevention: forget the stack copy; the raw pointer
-                // above is now the sole owner.
-                core::mem::forget(entry);
-                ndeferred += 1;
-                if ndeferred == DEFER_MAX {
-                    break 'outer None;
-                }
-                continue;
-            }
-            self.min_vruntime = self.min_vruntime.max(entry.vruntime);
-            break Some(entry.thread);
-        };
-        for i in 0..ndeferred {
-            // SAFETY: slot i was written once above and is read once here.
-            let e = unsafe { core::ptr::read(deferred[i]) };
-            self.heap.push(e);
-        }
-        picked
-    }
-
-    // Compatibility aliases for existing queue call sites
-    pub fn pop_front(&mut self) -> Option<crate::tasks::ThreadHandle> {
-        let cpu = crate::smp::current_cpu_id() as usize;
-        {
-            let mut rq = RQS[cpu].lock();
-            if let Some(t) = rq.pick_next() {
-                return Some(t);
-            }
-        }
-        self.pick_next()
-    }
-
-    pub fn push_back(&mut self, thread: crate::tasks::ThreadHandle) {
-        self.enqueue(thread);
-    }
-
-    pub fn push_front(&mut self, thread: crate::tasks::ThreadHandle) {
-        // High priority / immediate return: place at the local floor.
-        {
-            let mut g = thread.lock();
-            g.vruntime = MIN_VRUNTIME.load(AtomicOrdering::Relaxed);
-        }
-        let cpu = crate::smp::current_cpu_id() as usize;
-        rq_push(cpu, &thread, true);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
-    }
-
-    /// Minimum queued vruntime without popping (MIN_RUN gate probe).
-    pub fn peek_vruntime(&self) -> Option<u64> {
-        self.heap.peek().map(|e| e.vruntime)
-    }
-
-    pub fn len(&self) -> usize {
-        self.heap.len()
-    }
-
-    /// Borrowed thread iteration for diagnostics (NMI hang dump): no
-    /// allocation and no locks beyond the caller's SCHEDULER guard.
-    /// Order is heap-arbitrary — diagnostic only, not scheduling order.
-    pub fn iter_threads(&self) -> impl Iterator<Item = &crate::tasks::ThreadHandle> {
-        self.heap.iter().map(|e| &e.thread)
-    }
-
-    /// Retains only the elements specified by the predicate.
-    pub fn retain<F>(&mut self, mut f: F)
-    where
-        F: FnMut(&crate::tasks::ThreadHandle) -> bool,
-    {
-        let entries: Vec<_> = self.heap.drain().filter(|e| f(&e.thread)).collect();
-        self.heap = BinaryHeap::from(entries);
-    }
-
-    /// Returns a cloned snapshot vector of threads for diagnostic invariants.
-    pub fn to_vec(&self) -> Vec<crate::tasks::ThreadHandle> {
-        self.heap.iter().map(|e| e.thread.clone()).collect()
-    }
-}
+// The legacy global-heap runqueue is deleted (P3): RQS (above) is the
+// only runqueue. `tasks::SCHEDULER` survives as a SpinLock<()> purely as
+// the §1 wake/park serialization lock; it never held queued threads in
+// steady state (all pushes delegated to rq_push/wake_to_local).
 
 #[cfg(test)]
 mod tests {
@@ -741,42 +590,6 @@ mod tests {
     }
 
     #[test_case]
-    fn test_runqueue_minheap_order() {
-        let mut rq = SchedRunQueue::new();
-        rq.enqueue(mk_thread(1, 0, 500));
-        rq.enqueue(mk_thread(2, 0, 100));
-        rq.enqueue(mk_thread(3, 0, 300));
-        assert_eq!(rq.len(), 3);
-        assert_eq!(rq.pick_next().unwrap().id, 2, "smallest vruntime pops first");
-        assert_eq!(rq.pick_next().unwrap().id, 3);
-        assert_eq!(rq.pick_next().unwrap().id, 1);
-        assert!(rq.is_empty());
-    }
-
-    #[test_case]
-    fn test_runqueue_min_vruntime_drips() {
-        let mut rq = SchedRunQueue::new();
-        rq.enqueue(mk_thread(1, 0, 0));
-        rq.enqueue(mk_thread(2, 0, 200));
-        rq.pick_next();
-        assert_eq!(rq.min_vruntime, 0);
-        rq.pick_next();
-        assert_eq!(rq.min_vruntime, 200, "min_vruntime tracks highest vruntime picked");
-    }
-
-    #[test_case]
-    fn test_enqueue_normalizes_against_min() {
-        let mut rq = SchedRunQueue::new();
-        rq.enqueue(mk_thread(1, 0, 1000));
-        assert_eq!(rq.pick_next().unwrap().id, 1);
-        // A new thread with vruntime=0 is promoted to min_vruntime for heap order,
-        // so it pops ahead of an existing thread parked at min_vruntime.
-        rq.enqueue(mk_thread(2, 0, 0));
-        assert_eq!(rq.pick_next().unwrap().id, 2, "fresh thread picks next");
-        assert_eq!(rq.min_vruntime, 1000, "min_vruntime stays pinned");
-    }
-
-    #[test_case]
     fn test_sched_account_utime() {
         let mut t = mk_thread(3, 0, 0);
         sched_account(&mut t, 10);
@@ -795,18 +608,6 @@ mod tests {
         let mut high = mk_thread(2, -20, 0);
         sched_account(&mut high, 10);
         assert_eq!(high.vruntime, (10 * 1024) / 88761);
-    }
-
-    #[test_case]
-    fn test_runqueue_entry_break_ties_by_id() {
-        let a = RunQueueEntry { thread: mk_thread(5, 0, 42), vruntime: 42 };
-        let b = RunQueueEntry { thread: mk_thread(7, 0, 42), vruntime: 42 };
-        let mut heap = BinaryHeap::new();
-        heap.push(a.clone());
-        heap.push(b);
-        // Same vruntime: smaller thread id pops first.
-        assert_eq!(heap.pop().unwrap().thread.lock().id, 5);
-        assert_eq!(heap.pop().unwrap().thread.lock().id, 7);
     }
 
     #[test_case]
@@ -889,14 +690,5 @@ mod tests {
         assert_eq!(thread_last_cpu(&h), Some(2));
         // Lock-free read agrees through the Thread lock too.
         assert_eq!(h.lock().last_cpu.load(core::sync::atomic::Ordering::Relaxed), 2);
-    }
-
-    #[test_case]
-    fn test_runqueue_entry_eq() {
-        let a = RunQueueEntry { thread: mk_thread(1, 0, 42), vruntime: 42 };
-        let b = RunQueueEntry { thread: mk_thread(1, 0, 42), vruntime: 42 };
-        let c = RunQueueEntry { thread: mk_thread(2, 0, 42), vruntime: 42 };
-        assert!(a == b, "same id + vruntime must be equal");
-        assert!(a != c, "different id must not be equal");
     }
 }

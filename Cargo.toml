@@ -3,6 +3,10 @@ members = [
     "crates/kernel",
     "crates/tools",
     "crates/fs-core",
+    "crates/kernel-spec",
+    "crates/kernel-hal",
+    "crates/hwmon",
+    "crates/drivers-net",
     "crates/linuxkpi",
 ]
 

@@ -20,27 +20,23 @@ const SECTOR_SIZE: u64 = 512;
 
 /// Reserved `PendingBlock::IoWait` ring key for virtio-blk completion.
 ///
-/// Collision-free by construction: io_uring's IoWait keys are SQ-ring
-/// *physical* frame addresses (`ring_id() = sq_ring_phys`, also used by
-/// the poll-park path). Physical frame addresses are bounded by the top
-/// of RAM (far below 2^48 on any supported machine) and are never
-/// `u64::MAX - 1`, so this key can never alias a ring key. The blk INTx
-/// handler (interrupts.rs, vector 0x61) passes this key to
-/// `wake_io_waiters` when its lock-free used-ring peek sees a
-/// completion for any outstanding head (legacy head 0 or a pipelined
-/// allocated head); the wait loops park on
-/// `IoWait { ring_id: BLK_IOWAIT_KEY }` when its peek sees a
-/// completion. The blk wait loops deliberately do NOT park on this
-/// key any more (see `io_legacy`): IoWait is unbounded (no timer-
-/// wheel deadline), so one lost peek/delivery stranded the BLK_DEV
-/// holder forever. The key/handler/peek remain as advisory plumbing
-/// only; liveness comes from bounded Sleep slices.
+/// No blk waiter parks on it any more: `IoWait` has no deadline arm
+/// (`PendingBlock::deadline` is None, so the timer wheel cannot expire
+/// it), and its only wake source is one evaluation of the INTx peek --
+/// a single lost peek/delivery would strand the `BLK_DEV` holder
+/// forever (the ffh_v8/v10b quiesce). The wait loops park bounded
+/// `Sleep` slices instead; the INTx handler wakes them via
+/// `blk_drain_orphans` -> `wake_parked_sleep`. The handler still calls
+/// `wake_io_waiters(BLK_IOWAIT_KEY)`, which is a no-op while nothing
+/// parks here. The key stays reserved and collision-free: io_uring's
+/// IoWait keys are SQ-ring physical frame addresses (far below 2^48 on
+/// any supported machine), never `u64::MAX - 1`.
 pub const BLK_IOWAIT_KEY: u64 = u64::MAX - 1;
 
 /// INTx plumbing (mirrors virtio-net in net/mod.rs): ISR config base
 /// (reading it acks the device), captured PCI INTx GSI, and the
-/// verified-route flag. Advisory only: the wait loops park bounded
-/// Sleep slices regardless of this flag (see `io_legacy`).
+/// verified-route flag. The route flag is advisory: the wait loops park
+/// bounded Sleep slices regardless of it (see `io_legacy`).
 /// The used-ring peek triple (base/size/last_used) is published here
 /// because the INTx handler cannot take `BLK_DEV`: the parked `io()`
 /// thread itself holds `BLK_DEV` across the transfer, so a handler
@@ -63,6 +59,17 @@ static BLK_LAST_USED: AtomicU32 = AtomicU32::new(0);
 /// clear can only suppress a wake for an entry already harvested,
 /// whose completion the waiter has therefore already observed.
 static BLK_OUTSTANDING_HEADS: AtomicU32 = AtomicU32::new(0);
+
+/// Tid of the thread currently parked in the bounded completion wait
+/// (`WaiterSlotGuard`), read by the INTx service path
+/// (`blk_drain_orphans`) to wake it early.
+///
+/// The wait loops park on `Sleep` slices (which always expire on the
+/// timer wheel), and the handler turns the completion interrupt into an
+/// immediate wake instead of waiting out the slice. 0 = nobody waiting.
+/// A stale value (waiter killed between publish and clear) can never
+/// match a live thread: tids are monotonic and never reused.
+pub static BLK_WAITER_TID: AtomicU64 = AtomicU64::new(0);
 
 fn mark_blk_outstanding(head: u16) {
     if head < 32 {
@@ -116,6 +123,67 @@ pub fn blk_completion_peek() -> bool {
     }
     let mask = BLK_OUTSTANDING_HEADS.load(Ordering::Relaxed);
     (mask >> id) & 1 == 1
+}
+
+/// Drain orphaned used-ring completions (INTx storm guard, called
+/// from the IRQ handler): a completion whose waiter timed out (or
+/// exited) sits in the used ring forever, and the level-triggered
+/// INTx line re-fires the handler endlessly -- measured as CPU0
+/// pinned in virtio_blk_handler for 200s+ after the Firefox wrapper
+/// died (v103). Consumption needs BLK_DEV exclusivity vs the
+/// transfer path, so this is try_lock-only: when a transfer owns
+/// the device the waiter consumes its own completions (no orphan
+/// can exist mid-transfer since completion-matching is per-head);
+/// when idle, consume everything pending (pipelined heads via
+/// try_wait_for into the retired FIFO, then legacy head-0 entries)
+/// so the line deasserts. Bounded by queue size.
+///
+/// Also the IRQ-side wake for the bounded completion park: when the
+/// used ring has a completion for an outstanding head, deposit the
+/// `Sleep` waiter's tid (`BLK_WAITER_TID`) in a deferred-wake slot
+/// (`request_deferred_wake`) so the idle service resumes it without
+/// waiting out its slice. Lock-free and SCHEDULER-free by design
+/// (AGENTS §1 COM1 deferred-wake discipline); spurious by construction
+/// (the peek races the waiter's own consumption) and harmless: the
+/// woken loop re-checks the ring under BLK_DEV and re-parks. Runs
+/// before the try_lock drain so a parked holder still gets its wake.
+pub fn blk_drain_orphans() {
+    if blk_completion_peek() {
+        let tid = BLK_WAITER_TID.load(Ordering::Relaxed);
+        crate::tasks::request_deferred_wake(tid);
+    }
+    let Some(mut guard) = BLK_DEV.try_lock() else {
+        return;
+    };
+    let Some(dev) = guard.as_mut() else {
+        return;
+    };
+    let bits = BLK_OUTSTANDING_HEADS.load(Ordering::Relaxed);
+    for head in 1..32u16 {
+        if (bits >> head) & 1 == 1 {
+            let _ = dev.queue.try_wait_for(head);
+        }
+    }
+    for _ in 0..128 {
+        match dev.queue.try_wait() {
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    publish_blk_last_used(&dev.queue);
+}
+
+/// Exit-teardown force-release: if the dying thread holds BLK_DEV
+/// (transfer guard abandoned by the divergent exit path -- guards
+/// in syscall frames never drop), release it so the device and the
+/// INTx drain path are not wedged forever (v147 FF freeze class).
+pub fn release_blkdev_if_holder(tid: u64) {
+    // A waiter killed while parked never runs its guard's Drop: clear its
+    // publication so the INTx path stops queueing wakes for a dead tid.
+    // CAS on the dying tid -- a later holder has a different (never
+    // reused) tid, so this can never clobber a live waiter.
+    let _ = BLK_WAITER_TID.compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed);
+    BLK_DEV.release_if_holder(tid);
 }
 
 /// Route the virtio-blk INTx line through the IOAPIC to the BSP at the
@@ -653,7 +721,7 @@ impl VirtioBlk {
             core::hint::spin_loop();
         }
         if blk_wait_parkable() {
-            // Bounded Sleep slices only -- never the routed IoWait
+            // Bounded Sleep slices, IRQ-woken -- never the routed IoWait
             // park. IoWait has no deadline arm (PendingBlock::deadline
             // is None, so block_current_thread registers no timer-
             // wheel entry) and its sole wake source is one evaluation
@@ -669,6 +737,14 @@ impl VirtioBlk {
             // PARK_SLICE_TICKS, with the batch deadline enforced both
             // by the slice bound (min below) and the check above.
             // Spurious wakes simply re-test the ring.
+            //
+            // The guard publishes this thread's tid so the INTx handler
+            // can wake the park on completion (wake_parked_sleep) instead
+            // of waiting out the slice. The wake is a latency
+            // optimization only: the slice deadline remains the
+            // liveness guarantee, so a wake lost to the
+            // check-then-park window costs at most one slice.
+            let _waiter = crate::tasks::WaiterSlotGuard::publish(&BLK_WAITER_TID);
             loop {
                 match self.queue.try_wait_for(head) {
                     Some(r) => {
@@ -680,6 +756,19 @@ impl VirtioBlk {
                 }
                 let now = blk_now_ticks();
                 if now >= *deadline {
+                    // Drain-or-orphan guard: consume any late
+                    // completion now so the used ring never carries
+                    // an entry nobody will consume (level-triggered
+                    // INTx storm pinning a CPU in the handler --
+                    // v147 FF freeze). try_wait_for consumes all
+                    // pending entries into the retired FIFO.
+                    let _ = self.queue.try_wait_for(head);
+                    for _ in 0..128 {
+                        if self.queue.try_wait().is_none() {
+                            break;
+                        }
+                    }
+                    publish_blk_last_used(&self.queue);
                     clear_blk_outstanding(head);
                     self.queue.release_head(head);
                     return Err("virtio device timeout");
@@ -703,6 +792,14 @@ impl VirtioBlk {
             }
             core::hint::spin_loop();
         }
+        // Drain-or-orphan guard (see park-path timeout above).
+        let _ = self.queue.try_wait_for(head);
+        for _ in 0..128 {
+            if self.queue.try_wait().is_none() {
+                break;
+            }
+        }
+        publish_blk_last_used(&self.queue);
         clear_blk_outstanding(head);
         self.queue.release_head(head);
         Err("virtio device timeout")
@@ -800,12 +897,14 @@ impl VirtioBlk {
         // a used-ring re-test at least every PARK_SLICE_TICKS and
         // the 5 s budget is enforced by the slice bound as well as
         // the check below; signal wakes also find them there and
-        // the loop simply re-tests and re-parks. The INTx peek and
-        // BLK_INTX_ROUTED remain as advisory plumbing only -- no
-        // wait loop depends on them for liveness.
+        // the loop simply re-tests and re-parks. The INTx peek now
+        // also drives the deferred wake of this park
+        // (blk_drain_orphans -> request_deferred_wake ->
+        // wake_parked_sleep in the idle service), but no wait loop
+        // depends on it for liveness; BLK_INTX_ROUTED stays advisory.
         //
-        // Locking notes: callers hold the RAW `BLK_DEV` guard (IF=1
-        // spin + yield slices -- see the static's doc). Pipelining
+        // Locking notes: callers hold the `BLK_DEV` SleepMutex guard
+        // (holders park by design -- see the static's doc). Pipelining
         // deliberately keeps that whole-transfer serialization: a
         // multi-caller depth would need per-request state published
         // outside `&mut self` plus a sleeping lock in block.rs,
@@ -837,6 +936,12 @@ impl VirtioBlk {
             // its pre-park SIGCHLD check) -- then this is just another
             // poll, still bounded by the tick deadline, never by
             // iteration count.
+            //
+            // The guard publishes our tid for the INTx handler's
+            // targeted wake (wake_parked_sleep), so a completion wakes
+            // this park immediately; the slice deadline remains the
+            // liveness guarantee for a lost wake.
+            let _waiter = crate::tasks::WaiterSlotGuard::publish(&BLK_WAITER_TID);
             loop {
                 if let Some(r) = self.queue.try_wait() {
                     publish_blk_last_used(&self.queue);
@@ -923,4 +1028,5 @@ mod tests {
 /// waiters yield-slice to the holder instead. Residual: a same-
 /// THREAD re-entry still deadlocks to the Raw budget (holder ==
 /// waiter) — callers must not re-enter blk I/O under BLK_DEV.
-pub static BLK_DEV: RawSpinLock<Option<VirtioBlk>> = RawSpinLock::new(None);
+pub static BLK_DEV: crate::arch::sync::spinlock::SleepMutex<Option<VirtioBlk>> =
+    crate::arch::sync::spinlock::SleepMutex::new(None);

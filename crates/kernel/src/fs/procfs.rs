@@ -1,7 +1,9 @@
 //! /proc pseudo-filesystem tree.
 //!
 //! Handles /proc/self, /proc/self/fd/N, /proc/self/uid_map, /proc/self/gid_map,
-//! /proc/self/setgroups, and /proc/asound/* entries.
+//! /proc/self/setgroups, /proc/asound/* entries, and the pid-namespace
+//! translation of every pid that crosses the procfs boundary (see the
+//! "PID-namespace translation" section below).
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::syscalls::Stat;
@@ -10,9 +12,196 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::fs::ns::MountNamespace;
+use crate::fs::ns::{MountNamespace, PidNamespace};
 use crate::fs::vfs::{FileNode, VNode};
 use crate::tasks::PROCESS_TABLE;
+
+// ────────────────────────────────────────────────────────────────────────────
+// PID-namespace translation at the procfs boundary
+// ────────────────────────────────────────────────────────────────────────────
+//
+// The kernel keeps one global pid per process (PROCESS_TABLE key, Thread.id,
+// Process.pid). A reader inside a pid namespace must never see those numbers:
+// every pid that crosses into user-visible content is translated here, and
+// every numeric /proc lookup is translated back. Nothing else in the kernel
+// changes identity.
+
+/// The pid namespace `pid` actually belongs to, starting from `stored`
+/// (`Process.namespaces.pidns`) and walking up until the process is a member.
+///
+/// `Process.namespaces.pidns` is the namespace this kernel's `unshare(2)`/
+/// `setns(2)` replace, i.e. the pid namespace *future children* are created
+/// in (Linux `nsproxy.pid_ns_for_children`). The caller itself is never moved
+/// into it: its identity stays registered in the namespace chain it was born
+/// in (setns/unshare deliberately do not re-register the caller; Linux moves
+/// only children). So a process's own view resolves by membership: walk up
+/// from the stored namespace to the first one that holds it. Without that
+/// walk a process that unshared a pid namespace would read an empty `/proc`
+/// and `/proc/self/*` would stop resolving - Linux keeps the caller's
+/// `/proc` view in its old namespace (the pidns is bound at mount time),
+/// which is what the membership walk reproduces.
+fn membership_pidns(pid: u64, stored: &Arc<PidNamespace>) -> Arc<PidNamespace> {
+    let mut ns = Arc::clone(stored);
+    loop {
+        // `members` is a leaf lock, taken here with no process lock held.
+        if ns.to_local_pid(pid).is_some() {
+            return ns;
+        }
+        // Clone before assigning: the parent link is read through `ns`, so
+        // the borrow must end before `ns` is replaced.
+        let Some(parent) = ns.parent.clone() else {
+            return ns;
+        };
+        ns = parent;
+    }
+}
+
+/// PID namespace the calling process belongs to. `None` when there is no
+/// user context (kernel-internal lookup): the global view, where translation
+/// is the identity.
+pub(crate) fn reader_pidns() -> Option<Arc<PidNamespace>> {
+    let thread = crate::tasks::current_thread()?;
+    let (pid, stored) = {
+        let process = thread.lock().process.clone();
+        let p = process.lock();
+        (p.pid, Arc::clone(&p.namespaces.pidns))
+    };
+    Some(membership_pidns(pid, &stored))
+}
+
+/// True when `ancestor` is `ns` itself or one of its ancestors.
+///
+/// Namespace ids are unique and the parent chain terminates at the root
+/// namespace, so the walk is bounded by the namespace nesting depth.
+fn pidns_is_ancestor_or_self(ancestor: &PidNamespace, ns: &PidNamespace) -> bool {
+    let mut cur = ns;
+    loop {
+        if cur.id == ancestor.id {
+            return true;
+        }
+        match &cur.parent {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+}
+
+/// Global *process* pid -> the pid the reader sees. `None` when the process
+/// has no identity in the reader's namespace (it must be invisible: ENOENT).
+///
+/// Process identities use the process-only translation: the generic
+/// `to_local` falls back to thread tids, and a tid numerically equal to some
+/// pid must never be mistaken for that process (leader tid != process pid in
+/// this kernel, so the two id spaces overlap arbitrarily).
+fn to_reader_pid(ns: Option<&PidNamespace>, global: u64) -> Option<u64> {
+    match ns {
+        Some(n) => n.to_local_pid(global).map(|l| l as u64),
+        None => Some(global),
+    }
+}
+
+/// Global *thread* tid -> the tid the reader sees. Thread-only translation:
+/// never satisfied by a process pid that happens to share the number.
+fn to_reader_tid(ns: Option<&PidNamespace>, global: u64) -> Option<u64> {
+    match ns {
+        Some(n) => n.to_local_tid(global).map(|l| l as u64),
+        None => Some(global),
+    }
+}
+
+/// Reader-visible pid -> global pid. `None` when no process carries that
+/// local pid (including numeric overflow: a pid that cannot exist is ENOENT,
+/// never a wild table probe).
+fn to_global(ns: Option<&PidNamespace>, local: u64) -> Option<u64> {
+    match ns {
+        Some(n) => n.to_global(u32::try_from(local).ok()?),
+        None => Some(local),
+    }
+}
+
+/// Reader-visible *thread* tid -> global tid, restricted to the threads of
+/// process `pid` (already resolved to a global process pid).
+///
+/// `PidNamespace` has no local-tid -> global-tid map, so the candidate set is
+/// the process's own thread list: a local tid only ever names a thread of the
+/// process the path selected, which also makes `/proc/<pid>/task/<tid>` reject
+/// a tid belonging to another process (or a process pid that numerically
+/// equals a thread tid) instead of aliasing it.
+fn global_tid_in_process(pid: u64, local_tid: u64, ns: Option<&PidNamespace>) -> Option<u64> {
+    let target = PROCESS_TABLE.lock().get(&pid).cloned()?;
+    // Snapshot under try_lock (never a blocking lock: a wedged target must
+    // not hang a /proc lookup), then translate with no process lock held -
+    // `members` is a namespace lock and stays innermost.
+    let tids: Vec<u64> = {
+        let p = target.try_lock()?;
+        p.threads.keys().copied().collect()
+    };
+    match ns {
+        Some(n) => {
+            let local = u32::try_from(local_tid).ok()?;
+            tids.into_iter()
+                .find(|global| n.to_local_tid(*global) == Some(local))
+        }
+        None => tids.into_iter().find(|global| *global == local_tid),
+    }
+}
+
+/// Resolve a numeric /proc entry name to the global pid of a process
+/// *visible* from `ns`, or `None` (the caller reports ENOENT).
+///
+/// Visibility is the Linux pid-namespace rule: a process is visible iff its
+/// namespace is `ns` itself or a descendant of it. A process in an ancestor
+/// namespace has no pid in `ns` and must not be reachable (the namespace's
+/// own init, local pid 1, is a member and stays visible).
+fn visible_global_pid(ns: Option<&PidNamespace>, local: u64) -> Option<u64> {
+    let global = to_global(ns, local)?;
+    let target = { PROCESS_TABLE.lock().get(&global).cloned()? };
+    if let Some(reader) = ns {
+        // Root is the top of every chain: the identity view needs no check.
+        if reader.parent.is_some() {
+            // try_lock, never a blocking lock: a wedged target must not
+            // hang a /proc lookup. On contention the membership check in
+            // `to_global` already stands.
+            if let Some(g) = target.try_lock() {
+                if !pidns_is_ancestor_or_self(reader, &g.namespaces.pidns) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(global)
+}
+
+/// Local pids of every process visible from `ns`, sorted for a stable
+/// readdir order.
+fn visible_local_pids(ns: Option<&PidNamespace>) -> Vec<u64> {
+    let mut pids = Vec::new();
+    match ns {
+        Some(n) if n.parent.is_some() => {
+            let procs: Vec<Arc<SpinLock<crate::tasks::Process>>> =
+                PROCESS_TABLE.lock().values().cloned().collect();
+            for p in procs {
+                // try_lock: readdir must not hang on a wedged process.
+                // A process whose lock is busy is omitted for this pass.
+                if let Some(g) = p.try_lock() {
+                    if pidns_is_ancestor_or_self(n, &g.namespaces.pidns) {
+                        if let Some(local) = n.to_local_pid(g.pid) {
+                            pids.push(local as u64);
+                        }
+                    }
+                }
+            }
+        }
+        // Root (identity) and the kernel-internal view list the table as-is,
+        // exactly as before namespaces were considered: no process lock and
+        // no translation is needed.
+        _ => {
+            pids.extend(PROCESS_TABLE.lock().keys().copied());
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // /proc/self/uid_map and /proc/self/gid_map content
@@ -239,12 +428,34 @@ impl core::fmt::Debug for ProcStat {
 }
 
 pub fn stat_content(pid: u64) -> Option<String> {
-    stat_content_disp(pid, pid)
+    let ns = reader_pidns();
+    stat_content_in(pid, None, ns.as_deref())
 }
 
-pub fn stat_content_disp(pid: u64, disp: u64) -> Option<String> {
+/// `/proc/<pid>/task/<tid>/stat`: the pid field is the thread id `tid`.
+/// `tid` is the kernel-global thread id; both it and the process fields are
+/// translated into the reader's namespace inside `stat_content_in`.
+pub fn stat_content_disp(pid: u64, tid: u64) -> Option<String> {
+    let ns = reader_pidns();
+    stat_content_in(pid, Some(tid), ns.as_deref())
+}
+
+/// Shared body of the stat generators. Every pid field is translated into
+/// `ns`; a pid with no identity there (a group/session leader outside the
+/// namespace) is printed as 0, exactly as Linux does. `tid`, when present,
+/// is a **global** thread id (the resolver translated the path's local tid);
+/// the `pid` field of a task stat is that thread's local tid, while
+/// ppid/pgrp/session are process-level fields translated as process ids.
+fn stat_content_in(pid: u64, tid: Option<u64>, ns: Option<&PidNamespace>) -> Option<String> {
     let target = PROCESS_TABLE.lock().get(&pid).map(Arc::clone)?;
-    let p = target.lock();
+    // Never block a /proc reader on a wedged target (a blocking lock
+    // here hung the Firefox probe at its first /proc/<pid>/stat dump).
+    let p = target.try_lock()?;
+
+    let disp = match tid {
+        Some(t) => to_reader_tid(ns, t)?,
+        None => to_reader_pid(ns, p.pid)?,
+    };
 
     let comm = p
         .exe_path
@@ -266,9 +477,9 @@ pub fn stat_content_disp(pid: u64, disp: u64) -> Option<String> {
             pid: disp,
             comm,
             state,
-            ppid: p.ppid,
-            pgrp: p.pgid,
-            session: p.sid,
+            ppid: to_reader_pid(ns, p.ppid).unwrap_or(0),
+            pgrp: to_reader_pid(ns, p.pgid).unwrap_or(0),
+            session: to_reader_pid(ns, p.sid).unwrap_or(0),
             tty_nr: 0,
             tpgid: 0,
             flags: 0,
@@ -303,7 +514,7 @@ fn all_procs() -> Vec<Arc<SpinLock<crate::tasks::Process>>> {
     PROCESS_TABLE.lock().values().cloned().collect()
 }
 
-fn top_stat_content() -> String {
+fn top_stat_content(ns: Option<&PidNamespace>) -> String {
     let ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
     let procs = all_procs();
     let (mut user, mut system, mut running, mut blocked, mut max_pid) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -311,7 +522,22 @@ fn top_stat_content() -> String {
         let g = p.lock();
         user += g.utime;
         system += g.stime;
-        max_pid = max_pid.max(g.pid);
+        // `processes` below is a pre-existing approximation of Linux's
+        // fork counter; it must not leak a global pid into a child
+        // namespace, so it tracks the highest *reader-visible* pid.
+        let local = match ns {
+            Some(n) => {
+                if pidns_is_ancestor_or_self(n, &g.namespaces.pidns) {
+                    n.to_local_pid(g.pid).map(|l| l as u64)
+                } else {
+                    None
+                }
+            }
+            None => Some(g.pid),
+        };
+        if let Some(l) = local {
+            max_pid = max_pid.max(l);
+        }
         match g.status {
             crate::tasks::ProcessStatus::Running => running += 1,
             crate::tasks::ProcessStatus::Stopped => blocked += 1,
@@ -485,9 +711,17 @@ fn vma_totals(p: &crate::tasks::Process) -> (u64, u64, u64, u64) {
     (total, resident, text, data)
 }
 
-fn status_content(pid: u64) -> Option<String> {
+fn status_content(pid: u64, ns: Option<&PidNamespace>) -> Option<String> {
     let target = proc_by_pid(pid)?;
-    let p = target.lock();
+    let p = target.try_lock()?;
+    // Namespace-local ids: Pid/Tgid share the process id, PPid and
+    // TracerPid are 0 when that process lives outside the reader's
+    // namespace (Linux prints 0 for an invisible parent/tracer). Process
+    // identities use the process-only translation so a thread tid that
+    // numerically equals a pid cannot leak in.
+    let disp = to_reader_pid(ns, p.pid).unwrap_or(0);
+    let ppid = to_reader_pid(ns, p.ppid).unwrap_or(0);
+    let tracer = to_reader_pid(ns, p.tracer_pid).unwrap_or(0);
     let comm_full = p.exe_path.split('/').last().unwrap_or("");
     let comm: String = comm_full.chars().take(15).collect();
     let (state_word, state_char) = match p.status {
@@ -499,23 +733,35 @@ fn status_content(pid: u64) -> Option<String> {
     let (total, resident, _text, _data) = vma_totals(&p);
     let mut sig_cgt: u64 = 0;
     let mut sig_ign: u64 = 0;
-    for (i, a) in p.sigactions.iter().enumerate() {
+    // Index i is signal i+1 (signo-1 layout); the padding slot at NSIG is
+    // not a signal, so only the first NSIG slots are displayed (1u64 << i
+    // would also overflow at i == 64).
+    for (i, a) in p.sigactions.iter().enumerate().take(crate::tasks::NSIG as usize) {
         if a.sa_handler == 1 {
             sig_ign |= 1u64 << i;
         } else if a.sa_handler != 0 {
             sig_cgt |= 1u64 << i;
         }
     }
+    // SigBlk is per-thread (Thread.sigmask); report the union over the
+    // process's threads. try_lock under the held process lock: a thread
+    // lock held elsewhere is skipped, never waited on (lock order).
+    let mut sig_blk: u64 = 0;
+    for t in p.threads.values() {
+        if let Some(g) = t.try_lock() {
+            sig_blk |= g.sigmask;
+        }
+    }
     let groups: Vec<String> = p.groups.iter().map(|g| g.to_string()).collect();
     Some(format!(
-        "Name:\t{}\nUmask:\t{:04o}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\nVmPeak:\t{} kB\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nSigBlk:\t0000000000000000\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\n",
+        "Name:\t{}\nUmask:\t{:04o}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\nVmPeak:\t{} kB\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\n",
         comm,
         p.umask,
         state_word,
-        p.pid,
-        p.pid,
-        p.ppid,
-        p.tracer_pid,
+        disp,
+        disp,
+        ppid,
+        tracer,
         p.uid,
         p.euid,
         p.suid,
@@ -531,6 +777,7 @@ fn status_content(pid: u64) -> Option<String> {
         resident * 4,
         p.threads.len(),
         p.pending,
+        sig_blk,
         sig_ign,
         sig_cgt,
         p.cap_inheritable,
@@ -542,8 +789,9 @@ fn status_content(pid: u64) -> Option<String> {
 
 fn maps_content(pid: u64) -> Option<String> {
     let target = proc_by_pid(pid)?;
-    let p = target.lock();
-    let mut vmas: Vec<crate::memory::vma::Vma> = p.mm.vmas.lock().vmas.clone();
+    // try_lock: a wedged target must not wedge the reader (observed).
+    let p = target.try_lock()?;
+    let mut vmas: Vec<crate::memory::vma::Vma> = p.mm.vmas.try_lock()?.vmas.clone();
     vmas.sort_by_key(|v| v.start);
     let mut s = String::new();
     for v in &vmas {
@@ -574,7 +822,7 @@ fn maps_content(pid: u64) -> Option<String> {
 
 fn statm_content(pid: u64) -> Option<String> {
     let target = proc_by_pid(pid)?;
-    let p = target.lock();
+    let p = target.try_lock()?;
     let (total, resident, text, data) = vma_totals(&p);
     Some(format!("{} {} 0 {} 0 {} 0\n", total, resident, text, data))
 }
@@ -696,6 +944,8 @@ pub enum ProcNode {
     TopKmsg,
     TopProf,
     TopLoadavg,
+    /// On-demand full thread-state dump (debugcon) - see dump_thread_states.
+    ThreadStates,
     TopVersion,
     TopCpuinfo,
     TopFilesystems,
@@ -707,6 +957,13 @@ pub enum ProcNode {
     /// /proc/sys/kernel directory + files (hostname/domainname writable).
     SysKernelDir,
     SysKernelFile { name: String },
+    /// /proc/sys/fs directory (currently only `inotify` inside).
+    SysFsDir,
+    /// /proc/sys/fs/inotify directory.
+    SysFsInotifyDir,
+    /// /proc/sys/fs/inotify/{max_user_watches,max_user_instances,
+    /// max_queued_events} — read-only, Linux default values.
+    SysFsInotifyFile { name: String },
     /// Per-process files (self variants resolve to the current pid).
     PidStatus { pid: u64 },
     PidCmdline { pid: u64 },
@@ -747,7 +1004,9 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         // /proc/<pid>/stat already resolves by number below, but a
         // directory listing that omits them makes processes undiscoverable
         // via readdir (pid1_reap_probe case 6 scans /proc for the
-        // grandchild's ppid). Global pids, matching stat_content.
+        // grandchild's ppid). These are the *reader's* local pids: a
+        // process with no identity in the reader's pid namespace is not
+        // listed at all (Linux's visibility rule).
         let mut entries = vec![
             "self".into(),
             "asound".into(),
@@ -767,10 +1026,11 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
             "kallsyms".into(),
             "net".into(),
         ];
-        // Clone the pid set first, drop the table lock, then format: the
-        // guard must not live across per-pid String allocations.
-        let pids: Vec<u64> = PROCESS_TABLE.lock().keys().copied().collect();
-        for pid in pids {
+        // Translate the pid set into the reader's namespace first (the
+        // helper drops the table lock before per-pid formatting): the
+        // guard must not live across String allocations.
+        let ns = reader_pidns();
+        for pid in visible_local_pids(ns.as_deref()) {
             entries.push(pid.to_string());
         }
         return Some(ProcFile {
@@ -840,7 +1100,13 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidTaskDir { pid } })
                 } else if parts.len() == 4 && parts[3] == "stat" {
-                    parts[2].parse::<u64>().ok().map(|tid| ProcFile { node: ProcNode::PidTaskStat { pid, tid } })
+                    // The path names a local tid; store the global tid so the
+                    // stat generator translates it exactly once (and only
+                    // for a thread of this process).
+                    let local_tid = parts[2].parse::<u64>().ok()?;
+                    let ns = reader_pidns();
+                    let tid = global_tid_in_process(pid, local_tid, ns.as_deref())?;
+                    Some(ProcFile { node: ProcNode::PidTaskStat { pid, tid } })
                 } else {
                     None
                 }
@@ -849,12 +1115,23 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                     Some(ProcFile { node: ProcNode::SelfNsDir })
                 } else if matches!(parts[2], "mnt" | "user" | "pid" | "net") {
                     let thread = crate::tasks::current_thread()?;
-                    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+                    let (pid, stored, mnt_id, user_id, net_id) = {
+                        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+                        (
+                            p.pid,
+                            Arc::clone(&p.namespaces.pidns),
+                            p.namespaces.mntns.id,
+                            p.namespaces.userns.id,
+                            p.namespaces.netns.id,
+                        )
+                    };
+                    // For "pid": the caller's *own* pid namespace, not the
+                    // children-target one unshare/setns installed.
                     let ino = match parts[2] {
-                        "mnt" => p.namespaces.mntns.id,
-                        "user" => p.namespaces.userns.id,
-                        "pid" => p.namespaces.pidns.id,
-                        "net" => p.namespaces.netns.id,
+                        "mnt" => mnt_id,
+                        "user" => user_id,
+                        "pid" => membership_pidns(pid, &stored).id,
+                        "net" => net_id,
                         _ => unreachable!(),
                     };
                     Some(ProcFile { node: ProcNode::SelfNsEntry { name: parts[2].into(), target_ino: ino } })
@@ -865,15 +1142,15 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 None
             }
         }
-        // /proc/<pid>/ns/* — look the process up in the global table.
+        // /proc/<pid>/... — the numeric name is the *reader's* local pid;
+        // translate it back to the kernel's global identity. Invisible or
+        // unparsable pids (including numeric overflow) are ENOENT: a
+        // reaped pid, a pid of an ancestor namespace, or a number that
+        // cannot be a pid must never resolve.
         pid_str if pid_str.parse::<u64>().is_ok() => {
-            let pid: u64 = pid_str.parse().unwrap();
-            // A reaped pid (wait4 or SIG_IGN/SA_NOCLDWAIT auto-reap) is
-            // gone from PROCESS_TABLE, so /proc/<pid> must not resolve —
-            // previously any numeric name returned an empty Dir.
-            if !PROCESS_TABLE.lock().contains_key(&pid) {
-                return None;
-            }
+            let local: u64 = pid_str.parse().unwrap();
+            let ns = reader_pidns();
+            let pid = visible_global_pid(ns.as_deref(), local)?;
             if parts.len() == 1 {
                 Some(ProcFile { node: ProcNode::Dir(vec![]) })
             } else if parts[1] == "stat" {
@@ -922,7 +1199,12 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidTaskDir { pid } })
                 } else if parts.len() == 4 && parts[3] == "stat" {
-                    parts[2].parse::<u64>().ok().map(|tid| ProcFile { node: ProcNode::PidTaskStat { pid, tid } })
+                    // `parts[2]` is the reader's local tid; the stat generator
+                    // takes a global tid (translated back exactly once).
+                    let local_tid = parts[2].parse::<u64>().ok()?;
+                    let ns = reader_pidns();
+                    let tid = global_tid_in_process(pid, local_tid, ns.as_deref())?;
+                    Some(ProcFile { node: ProcNode::PidTaskStat { pid, tid } })
                 } else {
                     None
                 }
@@ -931,12 +1213,24 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                     Some(ProcFile { node: ProcNode::PidNsDir { pid } })
                 } else if matches!(parts[2], "mnt" | "user" | "pid" | "net") {
                     let target = PROCESS_TABLE.lock().get(&pid).map(|p| Arc::clone(p))?;
-                    let p = target.lock();
+                    // Snapshot under the process lock, translate after it is
+                    // dropped (`members` is a namespace lock, kept innermost).
+                    let (stored, mnt_id, user_id, net_id) = {
+                        let p = target.lock();
+                        (
+                            Arc::clone(&p.namespaces.pidns),
+                            p.namespaces.mntns.id,
+                            p.namespaces.userns.id,
+                            p.namespaces.netns.id,
+                        )
+                    };
+                    // For "pid": the target's own pid namespace, not the
+                    // children-target one unshare/setns installed.
                     let ino = match parts[2] {
-                        "mnt" => p.namespaces.mntns.id,
-                        "user" => p.namespaces.userns.id,
-                        "pid" => p.namespaces.pidns.id,
-                        "net" => p.namespaces.netns.id,
+                        "mnt" => mnt_id,
+                        "user" => user_id,
+                        "pid" => membership_pidns(pid, &stored).id,
+                        "net" => net_id,
                         _ => unreachable!(),
                     };
                     Some(ProcFile { node: ProcNode::PidNsEntry { pid, name: parts[2].into(), target_ino: ino } })
@@ -949,7 +1243,25 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         }
         "sys" => {
             if parts.len() == 1 {
-                Some(ProcFile { node: ProcNode::Dir(vec!["kernel".into()]) })
+                Some(ProcFile { node: ProcNode::Dir(vec!["kernel".into(), "fs".into()]) })
+            } else if parts[1] == "fs" {
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::SysFsDir })
+                } else if parts.len() == 3 && parts[2] == "inotify" {
+                    Some(ProcFile { node: ProcNode::SysFsInotifyDir })
+                } else if parts.len() == 4
+                    && parts[2] == "inotify"
+                    && matches!(
+                        parts[3],
+                        "max_user_watches" | "max_user_instances" | "max_queued_events"
+                    )
+                {
+                    Some(ProcFile {
+                        node: ProcNode::SysFsInotifyFile { name: parts[3].to_string() },
+                    })
+                } else {
+                    None
+                }
             } else if parts[1] == "kernel" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::SysKernelDir })
@@ -995,6 +1307,7 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         "kmsg" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopKmsg }),
         "prof" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopProf }),
         "loadavg" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopLoadavg }),
+        "thread_states" if parts.len() == 1 => Some(ProcFile { node: ProcNode::ThreadStates }),
         "version" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopVersion }),
         "cpuinfo" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopCpuinfo }),
         "filesystems" if parts.len() == 1 => Some(ProcFile { node: ProcNode::TopFilesystems }),
@@ -1021,6 +1334,12 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
 
 impl FileNode for ProcNode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        // Resolve the reader's namespace once, before any target lock: the
+        // content generators translate pids into it, and taking the
+        // reader's own process lock inside a target lock would deadlock
+        // on /proc/self/*.
+        let ns_arc = reader_pidns();
+        let ns = ns_arc.as_deref();
         let content: String = match self {
             ProcNode::Dir(_)
             | ProcNode::SelfNsDir
@@ -1073,7 +1392,7 @@ impl FileNode for ProcNode {
                 }
                 None => String::new(),
             },
-            ProcNode::ProcStat { pid } => match stat_content(*pid) {
+            ProcNode::ProcStat { pid } => match stat_content_in(*pid, None, ns) {
                 Some(s) => s,
                 None => String::new(),
             },
@@ -1107,12 +1426,20 @@ impl FileNode for ProcNode {
                     None => String::new(),
                 }
             }
-            ProcNode::TopStat => top_stat_content(),
+            ProcNode::TopStat => top_stat_content(ns),
             ProcNode::TopMeminfo => meminfo_content(),
             ProcNode::TopUptime => uptime_content(),
             ProcNode::TopKmsg => crate::fs::kmsg::snapshot_string(),
             ProcNode::TopProf => crate::prof::format_table(),
             ProcNode::TopLoadavg => loadavg_content(),
+            ProcNode::ThreadStates => {
+                // On-demand scheduler snapshot: runs in process context
+                // (no kernel locks held), and dump_thread_states uses
+                // try_lock throughout, so it cannot deadlock against a
+                // wedge - it reports one instead. Output goes to debugcon.
+                crate::tasks::dump_thread_states("proc-read");
+                String::new()
+            }
             ProcNode::TopVersion => {
                 "Linux version 6.12.0-dragos (gcc) #1 SMP PREEMPT_DYNAMIC DragOS\n".to_string()
             }
@@ -1122,7 +1449,14 @@ impl FileNode for ProcNode {
             }
             ProcNode::TopCmdline => String::new(),
             ProcNode::TopKallsyms => String::new(),
-            ProcNode::NetDir | ProcNode::SysKernelDir => String::new(),
+            ProcNode::NetDir | ProcNode::SysKernelDir | ProcNode::SysFsDir
+            | ProcNode::SysFsInotifyDir => String::new(),
+            ProcNode::SysFsInotifyFile { name } => match name.as_str() {
+                "max_user_watches" => "524288\n".to_string(),
+                "max_user_instances" => "1024\n".to_string(),
+                "max_queued_events" => "16384\n".to_string(),
+                _ => String::new(),
+            },
             ProcNode::NetDev => {
                 "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n  eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n".to_string()
             }
@@ -1150,7 +1484,7 @@ impl FileNode for ProcNode {
                 "boot_id" => format!("{}\n", boot_id_string()),
                 _ => String::new(),
             },
-            ProcNode::PidStatus { pid } => status_content(*pid).unwrap_or_default(),
+            ProcNode::PidStatus { pid } => status_content(*pid, ns).unwrap_or_default(),
             ProcNode::PidCmdline { pid } => match proc_by_pid(*pid) {
                 Some(t) => String::from_utf8_lossy(&t.lock().cmdline).into_owned(),
                 None => String::new(),
@@ -1180,7 +1514,7 @@ impl FileNode for ProcNode {
                 }
             }
             ProcNode::PidFdInfo { pid, fd } => fdinfo_content(*pid, *fd).unwrap_or_default(),
-            ProcNode::PidTaskStat { pid, tid } => stat_content_disp(*pid, *tid).unwrap_or_default(),
+            ProcNode::PidTaskStat { pid, tid } => stat_content_in(*pid, Some(*tid), ns).unwrap_or_default(),
             ProcNode::PidExe { .. }
             | ProcNode::SelfCwd
             | ProcNode::PidCwd { .. }
@@ -1336,6 +1670,8 @@ impl FileNode for ProcNode {
             | ProcNode::SelfNsDir
             | ProcNode::PidNsDir { .. }
             | ProcNode::SysKernelDir
+            | ProcNode::SysFsDir
+            | ProcNode::SysFsInotifyDir
             | ProcNode::NetDir
             | ProcNode::SelfFdDir
             | ProcNode::PidFdDir { .. }
@@ -1358,6 +1694,7 @@ impl FileNode for ProcNode {
             | ProcNode::TopUptime
             | ProcNode::TopKmsg
             | ProcNode::TopLoadavg
+            | ProcNode::ThreadStates
             | ProcNode::TopVersion
             | ProcNode::TopCpuinfo
             | ProcNode::TopFilesystems
@@ -1376,6 +1713,8 @@ impl FileNode for ProcNode {
             | ProcNode::PidTaskStat { .. } => 0o100000 | 0o444,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
             ProcNode::SysKernelOverflowUid | ProcNode::SysKernelOverflowGid => 0o100000 | 0o444,
+            // Read-only (Linux defaults; writes are refused with EROFS).
+            ProcNode::SysFsInotifyFile { .. } => 0o100000 | 0o444,
         };
         // Map files are owned by the target process (Linux proc inodes
         // carry the task's euid/egid) so the creating parent passes the
@@ -1414,6 +1753,8 @@ impl FileNode for ProcNode {
                 | ProcNode::SelfNsDir
                 | ProcNode::PidNsDir { .. }
                 | ProcNode::SysKernelDir
+                | ProcNode::SysFsDir
+                | ProcNode::SysFsInotifyDir
                 | ProcNode::NetDir
                 | ProcNode::SelfFdDir
                 | ProcNode::PidFdDir { .. }
@@ -1462,14 +1803,23 @@ impl FileNode for ProcNode {
                     .collect()),
                 None => Ok(Vec::new()),
             }
-            ProcNode::PidTaskDir { pid } => match proc_by_pid(*pid) {
-                Some(t) => Ok(t
-                    .lock()
-                    .threads
-                    .keys()
-                    .map(|tid| (tid.to_string(), true))
-                    .collect()),
-                None => Ok(Vec::new()),
+            ProcNode::PidTaskDir { pid } => {
+                // Thread ids are namespace pids too: list only the ones with
+                // an identity in the reader's namespace. Thread-only
+                // translation - a tid must never be satisfied by a process
+                // pid that numerically equals it (leader tid != pid).
+                let ns_arc = reader_pidns();
+                let ns = ns_arc.as_deref();
+                match proc_by_pid(*pid) {
+                    Some(t) => Ok(t
+                        .lock()
+                        .threads
+                        .keys()
+                        .filter_map(|tid| to_reader_tid(ns, *tid))
+                        .map(|tid| (tid.to_string(), true))
+                        .collect()),
+                    None => Ok(Vec::new()),
+                }
             }
             ProcNode::SysKernelDir => Ok([
                 "hostname",
@@ -1483,6 +1833,15 @@ impl FileNode for ProcNode {
                 "boot_id",
                 "overflowuid",
                 "overflowgid",
+            ]
+            .iter()
+            .map(|n| (n.to_string(), false))
+            .collect()),
+            ProcNode::SysFsDir => Ok(vec![("inotify".into(), true)]),
+            ProcNode::SysFsInotifyDir => Ok([
+                "max_user_watches",
+                "max_user_instances",
+                "max_queued_events",
             ]
             .iter()
             .map(|n| (n.to_string(), false))

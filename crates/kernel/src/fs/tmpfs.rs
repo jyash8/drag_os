@@ -64,6 +64,10 @@ enum TmpNodeType {
     File,
     Symlink(String),
     Device(DevKind),
+    /// Named pipe: a persistent FIFO inode. Opening it hands out a
+    /// `VNode::Pipe` endpoint keyed by this inode's cache_id (fs/vfs.rs
+    /// FIFO_PIPES); the inode itself keeps only mode/owner/time.
+    Fifo,
 }
 
 struct TmpInner {
@@ -191,6 +195,32 @@ impl TmpFsNode {
         }
     }
 
+    /// Persistent FIFO inode (mkfifo). Its open endpoints are pipes; see
+    /// `TmpNodeType::Fifo`.
+    fn new_fifo(uid: u32, gid: u32, mode: u32) -> Self {
+        Self {
+            cache_id: next_cache_id(),
+            me: SpinLock::new(None),
+            inner: Arc::new(SpinLock::new(TmpInner {
+                node_type: TmpNodeType::Fifo,
+                size: 0,
+                pages: BTreeMap::new(),
+                children: BTreeMap::new(),
+                parent: None,
+                name: String::new(),
+                mode: mode & 0o7777,
+                seals: 0,
+                sealable: true,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                uid,
+                gid,
+            })),
+        }
+    }
+
     pub fn new_file_node() -> Arc<dyn FileNode> {
         let n = Arc::new(Self::new_file(0, 0, 0o644));
         register_me(&n);
@@ -207,7 +237,7 @@ impl TmpFsNode {
     /// F_ADD_SEALS backing: OR seals into the node (memfd semantics).
     pub fn add_seals(&self, bits: u32) -> Result<(), u64> {
         let mut inner = self.inner.lock();
-        if matches!(inner.node_type, TmpNodeType::Dir | TmpNodeType::Device(_)) {
+        if matches!(inner.node_type, TmpNodeType::Dir | TmpNodeType::Device(_) | TmpNodeType::Fifo) {
             return Err(crate::arch::x86_64::syscalls::EINVAL);
         }
         if !inner.sealable {
@@ -357,6 +387,10 @@ impl FileNode for TmpFsNode {
             }
             TmpNodeType::Device(DevKind::Tty) => Ok(0),
             TmpNodeType::Symlink(_) => Err(0), // symlinks resolved at lookup
+            // A FIFO inode has no data stream of its own: open(2) translates
+            // it into a pipe endpoint. Reaching read_at means an O_PATH fd
+            // (never translated) -- EINVAL, never a silent EOF.
+            TmpNodeType::Fifo => Err(crate::arch::x86_64::syscalls::EINVAL),
             TmpNodeType::File => {
                 if offset >= inner.size {
                     return Ok(0);
@@ -398,6 +432,9 @@ impl FileNode for TmpFsNode {
             | TmpNodeType::Device(DevKind::Urandom)
             | TmpNodeType::Device(DevKind::Tty) => Ok(buf.len()),
             TmpNodeType::Symlink(_) => Err(0),
+            // FIFO writes go through the pipe endpoint installed by open(2);
+            // an O_PATH fd never has one. EINVAL, not a swallowed success.
+            TmpNodeType::Fifo => Err(crate::arch::x86_64::syscalls::EINVAL),
             TmpNodeType::File => {
                 let end = offset.saturating_add(buf.len());
                 if inner.seals & 0x4 != 0 && end > inner.size {
@@ -500,6 +537,12 @@ impl FileNode for TmpFsNode {
         if matches!(inner.node_type, TmpNodeType::Dir) {
             return Err(0);
         }
+        // A FIFO has no file contents to truncate (Linux ignores O_TRUNC at
+        // open, which never reaches here because open translates to a pipe
+        // first; ftruncate on a FIFO fd is EINVAL).
+        if matches!(inner.node_type, TmpNodeType::Fifo) {
+            return Err(crate::arch::x86_64::syscalls::EINVAL);
+        }
         // memfd seals: SHRINK forbids shrinking, GROW forbids extending.
         if inner.seals & 0x2 != 0 && size < inner.size {
             return Err(crate::arch::x86_64::syscalls::EINVAL);
@@ -534,6 +577,7 @@ impl FileNode for TmpFsNode {
                 TmpNodeType::File => 0o100000 | (inner.mode & 0o7777),
                 TmpNodeType::Symlink(_) => 0o120000 | (inner.mode & 0o7777),
                 TmpNodeType::Device(_) => 0o100000 | (inner.mode & 0o7777),
+                TmpNodeType::Fifo => 0o010000 | (inner.mode & 0o7777),
             };
             st.st_uid = inner.uid;
             st.st_gid = inner.gid;
@@ -631,14 +675,72 @@ impl FileNode for TmpFsNode {
             .collect())
     }
 
-    fn unlink(&self, name: &str) -> Result<(), u64> {
+    fn list_dir_types(&self) -> Result<Vec<(String, u8)>, u64> {
+        use crate::fs::dirent::{DT_DIR, DT_FIFO, DT_LNK, DT_REG};
+        let inner = self.inner.lock();
+        Ok(inner
+            .children
+            .iter()
+            .map(|(n, f)| {
+                let dt = {
+                    let ni = f.inner.lock();
+                    match &ni.node_type {
+                        TmpNodeType::Dir => DT_DIR,
+                        TmpNodeType::Symlink(_) => DT_LNK,
+                        TmpNodeType::Fifo => DT_FIFO,
+                        _ => DT_REG,
+                    }
+                };
+                (n.clone(), dt)
+            })
+            .collect())
+    }
+
+    fn create_fifo(&self, name: &str, mode: u32, uid: u32, gid: u32) -> Result<Arc<dyn FileNode>, u64> {
         let mut inner = self.inner.lock();
-        if let Some(child) = inner.children.get(name) {
-            if child.is_dir() && !child.inner.lock().children.is_empty() {
-                return Err(0); // ENOTEMPTY
-            }
+        if !matches!(inner.node_type, TmpNodeType::Dir) {
+            return Err(crate::arch::x86_64::syscalls::ENOTDIR);
         }
-        inner.children.remove(name).map(|_| ()).ok_or(0)
+        if inner.children.contains_key(name) {
+            return Err(crate::arch::x86_64::syscalls::EEXIST);
+        }
+        let node = Arc::new(TmpFsNode::new_fifo(uid, gid, mode));
+        register_me(&node);
+        {
+            let mut ni = node.inner.lock();
+            ni.name = String::from(name);
+            ni.parent = self.me.lock().clone();
+        }
+        inner.children.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn is_fifo(&self) -> bool {
+        matches!(self.inner.lock().node_type, TmpNodeType::Fifo)
+    }
+
+    fn unlink(&self, name: &str) -> Result<(), u64> {
+        // Remove under the parent lock, then release it before touching the
+        // FIFO registry: fifo_forget takes the registry lock, then the pipe
+        // buffer lock, then the registry again -- nesting that under a tmpfs
+        // node lock would invert against open paths.
+        let removed = {
+            let mut inner = self.inner.lock();
+            if let Some(child) = inner.children.get(name) {
+                if child.is_dir() && !child.inner.lock().children.is_empty() {
+                    return Err(0); // ENOTEMPTY
+                }
+            }
+            inner
+                .children
+                .remove(name)
+                .ok_or(crate::arch::x86_64::syscalls::ENOENT)?
+        };
+        let is_fifo = matches!(removed.inner.lock().node_type, TmpNodeType::Fifo);
+        if is_fifo {
+            crate::fs::vfs::fifo_forget(removed.cache_id);
+        }
+        Ok(())
     }
 
     fn read_link(&self) -> Result<String, u64> {

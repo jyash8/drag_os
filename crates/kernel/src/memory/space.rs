@@ -40,12 +40,12 @@ pub fn map_demand_range(
     allocator: &mut impl FrameAllocator,
 ) {
     let mut mapper = mapper_for(cr3);
-    // Mapper::ensure_pt is huge-blind (shared/mapper.rs): a present
-    // 2MiB PMD would be returned as the PT and the placeholder store
-    // below would land in user frame 0 of the huge block (the
-    // map-over-huge corruption shape). Split any huge PMD overlapping
-    // the range first — plain split under the caller's mm-write /
-    // exclusive-CR3 exclusion (fork-split precedent in
+    // Mapper::ensure_table refuses a present-HUGE intermediate entry
+    // (shared/mapper.rs), so a 4K install over a 2MiB PMD would fail
+    // rather than corrupt the huge block. Split any huge PMD
+    // overlapping the range first so the chunk's pages install normally
+    // instead of being skipped: plain split under the caller's
+    // mm-write / exclusive-CR3 exclusion (fork-split precedent in
     // fork_address_space_with_vmas), with the caller's allocator;
     // if the split fails (PT-frame OOM) skip the chunk's pages
     // instead of corrupting the block: they stay covered by the
@@ -408,6 +408,33 @@ pub fn destroy_address_space(pml4_phys: PhysAddr) {
     destroy_address_space_with_vmas(pml4_phys, None);
 }
 
+/// Address spaces whose last `Process` reference dropped while the
+/// dropping thread held the mm lock for READ (e.g. inside a fault path
+/// that killed the process). Destroying them there would be a
+/// READ->WRITE upgrade - the self-deadlock `MmLock` panics on - so the
+/// work is queued and drained by the idle loop, which holds no mm lock.
+static DEFERRED_DESTROY: crate::arch::sync::spinlock::SpinLock<
+    Vec<(PhysAddr, Option<crate::memory::vma::VmaList>)>,
+> = crate::arch::sync::spinlock::SpinLock::new(Vec::new());
+
+pub fn defer_address_space_destroy(
+    pml4_phys: PhysAddr,
+    vmas: Option<crate::memory::vma::VmaList>,
+) {
+    DEFERRED_DESTROY.lock().push((pml4_phys, vmas));
+}
+
+/// Drain `DEFERRED_DESTROY`. Must run with no mm lock held (idle loop).
+pub fn drain_deferred_address_space_destroy() {
+    loop {
+        let item = DEFERRED_DESTROY.lock().pop();
+        match item {
+            Some((pml4, vmas)) => destroy_address_space_with_vmas(pml4, vmas.as_ref()),
+            None => break,
+        }
+    }
+}
+
 pub fn destroy_address_space_with_vmas(
     pml4_phys: PhysAddr,
     vmas: Option<&crate::memory::vma::VmaList>,
@@ -658,12 +685,14 @@ pub(crate) fn fault_mm_lock_arc() -> Option<alloc::sync::Arc<crate::tasks::MmLoc
     crate::tasks::fault_mm_lock()
 }
 
-/// Retained ONLY for the `smp.rs` shootdown-timeout diagnostic, which
-/// probes `is_locked()` on it (that file is outside this conversion's
-/// glob; removing the symbol breaks its compile). No installer in this
-/// file takes it anymore: install serialization is the per-table ptl
-/// array below. Delete this once the smp diagnostic probes a ptl slot.
-pub static PAGE_TABLE_INSTALL_LOCK: SpinLock<()> = SpinLock::new(());
+/// Diagnostic for the `smp.rs` shootdown-timeout dump: true iff any
+/// per-table ptl slot is held. Hash collisions between distinct
+/// tables can only produce false positives, which is acceptable in a
+/// timeout dump (never a correctness gate) -- install serialization
+/// itself is the per-table ptl array below.
+pub(crate) fn any_ptl_locked() -> bool {
+    PT_INSTALL_LOCKS.iter().any(|l| l.is_locked())
+}
 
 // ---- Per-PTE-page locks (ptl), replacing the former global PT lock ----
 //
@@ -951,11 +980,15 @@ fn ptl_lock_leaf_entry(
 //   reused as a heap kernel stack/Thread, the write lands in a live
 //   dispatch frame, matching the PF-DIAG signature exactly. The
 //   fault-path sites were re-checked under the PT lock (918255f);
-//   `map_demand_range` now splits-or-skips above. Remaining map_range
-//   callers in io_uring/loader/sysv still walk huge-blind, so
-//   THP_ENABLED stays FALSE (gate in `try_huge_anon_install`): a
-//   disabled-but-correct THP beats an enabled-corrupt one. The
-//   orphaned-PT leak per promotion is retained: lock-free demand-CAS
+//   `map_demand_range` now splits-or-skips above. The map_range caller
+//   audit (docs/thp-maprange-audit.md, §16.14) classified every caller,
+//   and its three semantic must-fixes (shmat fixed-address replace,
+//   io_uring MAP_FIXED ring replace, fb-info Err propagation) are
+//   applied, so THP_ENABLED is now TRUE (gate below).
+//   `ensure_table`'s HUGE refusal keeps any missed walk fail-clean
+//   instead of corrupting a block frame; the flip still needs a clean
+//   Firefox-exec verdict on the merged tree before it can be trusted.
+//   The orphaned-PT leak per promotion is retained: lock-free demand-CAS
 //   walkers hold leaf pointers into it with no grace-period
 //   reclamation, so freeing it cannot be proven safe.
 //
@@ -966,15 +999,17 @@ fn ptl_lock_leaf_entry(
 //   eligibility gates, refcount transfer, and the split/teardown
 //   safety argument for a FILE_CACHE PMD). MAP_SHARED stays 4K.
 
-/// Master gate for 2MiB huge-anon promotion. FALSE since the FF exec
-/// PF (see ROOT-CAUSE NOTE in the section header above): the remaining
-/// huge-blind `map_range` caller audit (io_uring/loader/sysv in
-/// shared/mapper.rs `ensure_pt` shape) is outstanding, so promotion
-/// stays disabled-but-correct until that closes. Flip to true only
-/// together with that audit. File-backed promotion
-/// (`try_huge_file_install`, reached from filemmap faults) checks
-/// this same constant first — one gate for both flavours.
-const THP_ENABLED: bool = false;
+/// Master gate for 2MiB huge-anon promotion. TRUE: the §16.14 caller
+/// audit (docs/thp-maprange-audit.md) is complete and its three
+/// semantic must-fixes landed (shmat fixed-address replace, io_uring
+/// MAP_FIXED ring replace, fb-info error propagation). The exec-window
+/// hazard behind the FF exec PF is closed independently by
+/// `huge_tables_consistent` (see the ROOT-CAUSE NOTE above). This flip
+/// still needs a clean Firefox-exec verdict on the merged tree before
+/// it can be trusted (AGENTS §16.14 audit outcome). File-backed
+/// promotion (`try_huge_file_install`, reached from filemmap faults)
+/// checks this same constant first -- one gate for both flavours.
+const THP_ENABLED: bool = true;
 
 const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
 const HUGE_PAGES: u64 = HUGE_SIZE / PAGE_SIZE;
@@ -3588,8 +3623,8 @@ pub fn demand_paging_fault_with_source(
 /// 0 = failed (caller drops its cache ref and fails the fault).
 ///
 /// Install is a bounded CAS loop on the leaf word (Ferrite
-/// `install_file_pages_shared` shape) instead of the former
-/// PAGE_TABLE_INSTALL_LOCK serialization, which put a global lock on
+/// `install_file_pages_shared` shape) instead of the former global
+/// page-table-install lock serialization, which put one lock on
 /// every file fault. The caller holds mm READ (see
 /// `dispatch_demand_fault`), excluding unmap/remap and page-table
 /// teardown, so the slot stays valid for the loop; concurrent

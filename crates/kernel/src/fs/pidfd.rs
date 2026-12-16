@@ -3,8 +3,10 @@
 //! Created by `pidfd_open` (434), consumed by `pidfd_send_signal` (424).
 //! The node carries only the target pid; liveness is resolved against
 //! PROCESS_TABLE at send time (a pidfd to a since-reaped process yields
-//! ESRCH, as on Linux). Poll-readiness as exit notification is NOT
-//! implemented (FsNode default readiness) — documented limitation.
+//! ESRCH, as on Linux). Poll-readiness (POLLIN iff the target exited)
+//! is implemented at the syscall layer: `epoll.rs:pidfd_exited` plus
+//! the PidFdNode downcast arms in epoll readiness and fsio/poll —
+//! FileNode has no poll hook, so this node stays a plain pid carrier.
 
 use alloc::sync::Arc;
 

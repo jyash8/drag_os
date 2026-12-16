@@ -1,7 +1,7 @@
 use super::*;
 use super::super::epoll::{EPOLLOUT, EPOLLIN, EPOLLHUP, EPOLLERR};
 
-pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> u64 {
+pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32, mask_override: Option<u64>) -> u64 {
     if nfds == 0 {
         return 0;
     }
@@ -13,13 +13,44 @@ pub(crate) fn sys_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> u64 {
         return EFAULT;
     }
     let fds: &mut [PollFd] = unsafe { core::slice::from_raw_parts_mut(fds, nfds) };
-    poll_core(fds, timeout)
+    poll_core(fds, timeout, mask_override)
 }
 
 /// Slice-based poll core shared by poll/ppoll/select/pselect: `fds` may be
 /// user memory (validated by the caller) or a kernel Vec. Never blocks with
 /// locks held; parks on Keyboard/PipeWait/Input like the old inline loop.
-fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
+/// TEMP-DIAG (GOAL s3): short vnode kind tag for the FF poll trace.
+/// Delete with the rest of the GOAL s3 traces.
+fn vnode_tag(v: &VNode) -> &'static str {
+    match v {
+        VNode::Pipe { .. } => "pipe",
+        VNode::UnixSocket(_) => "unix",
+        VNode::InetSocket(_) => "inet",
+        VNode::UdpSocket(_) => "udp",
+        VNode::EventFd(_) => "eventfd",
+        VNode::SignalFd(_) => "signalfd",
+        VNode::TimerFd(_) => "timerfd",
+        VNode::Inotify(_) => "inotify",
+        VNode::IoUring { .. } => "io_uring",
+        VNode::TtyDevice { .. } => "tty",
+        VNode::SerialDevice => "serial",
+        VNode::FbDevice { .. } => "fb",
+        VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } => "input",
+        VNode::PtyMaster(_) => "pty_m",
+        VNode::PtySlave(_) => "pty_s",
+        VNode::FsNode { .. } => "fsnode",
+        VNode::DrmDevice { .. } => "drm",
+        VNode::SyncFile { .. } => "syncfile",
+        VNode::DmaBuf(_) => "dmabuf",
+        VNode::NullDevice => "null",
+        VNode::RandomDevice => "random",
+        VNode::ZeroDevice => "zero",
+        VNode::Directory { .. } => "dir",
+        _ => "other",
+    }
+}
+
+fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u64 {
     let _span = crate::prof::span(crate::prof::P::Poll);
     const POLLIN: i16 = 0x001;
     const POLLOUT: i16 = 0x004;
@@ -31,6 +62,11 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
         Some(t) => t,
         None => return ESRCH,
     };
+    // TEMP-DIAG (GOAL s3): per-thread poll tracing for the FF poll spin.
+    // Delete after fix.
+    let trace_tid = thread.lock().id;
+    let trace_pid = crate::tasks::thread_process(&thread).lock().pid;
+    let trace = trace_pid == 6 || trace_pid == 5;
 
     let deadline = if timeout > 0 {
         let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
@@ -63,8 +99,15 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                 watches.push(w);
             }
         };
+        // TEMP-DIAG (GOAL s3): (fd, events, revents) of the first 4 entries,
+        // printed with the park variant. Delete after fix.
+        let mut trace_pairs = [(0i32, 0i16, 0i16); 4];
+        let mut trace_kinds: [&'static str; 4] = ["none"; 4];
+        let mut trace_npairs = 0usize;
         for entry in fds.iter_mut() {
             let mut revents = 0i16;
+            // TEMP-DIAG (GOAL s3): vnode kind of this entry for the trace.
+            let mut trace_tag: &'static str = "none";
             let efd = entry.fd;
             if efd < 0 {
                 entry.revents = 0;
@@ -72,9 +115,10 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
             }
             let efd = efd as usize;
 
-            let pid = crate::tasks::thread_process(&thread).lock().pid;
+            let pid = trace_pid;
             if let Some(poll_rev) = epoll::check_poll_fd(pid, entry.fd, entry.events) {
                 revents = poll_rev;
+                trace_tag = "special-fd";
                 watch_pipe = true;
             } else {
                 let vnode_opt = {
@@ -102,22 +146,39 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                     }
                     Some(v) => {
                         let vn = v.lock();
+                        trace_tag = vnode_tag(&vn.vnode);
                         match &vn.vnode {
                             VNode::Pipe { shared, end, .. } => {
                                 watch_pipe = true;
                                 let pb = shared.lock();
                                 if *end == crate::fs::vfs::PipeEnd::Read {
                                     if entry.events & POLLIN != 0
-                                        && (!pb.buffer.is_empty()
-                                            || Arc::strong_count(&pb.write_token) == 1)
+                                        && !pb.buffer.is_empty()
                                     {
                                         revents |= POLLIN;
                                     }
-                                } else if entry.events & POLLOUT != 0
-                                    && Arc::strong_count(&pb.read_token) > 1
-                                    && pb.buffer.len() < pb.capacity
-                                {
-                                    revents |= POLLOUT;
+                                    // Linux pipe_poll: no live writer => HUP
+                                    // (unconditional, independent of the
+                                    // requested events). Same rule as the
+                                    // epoll arm below in this kernel; the
+                                    // missing bit left EOF pipes permanently
+                                    // "readable" with no HUP for the app to
+                                    // act on (tight poll loop).
+                                    if Arc::strong_count(&pb.write_token) == 1 {
+                                        revents |= POLLHUP | POLLIN;
+                                    }
+                                } else {
+                                    // Linux: no live reader => ERR (a write
+                                    // would EPIPE). Without it a broken pipe's
+                                    // write end stays POLLOUT-ready forever.
+                                    if Arc::strong_count(&pb.read_token) == 1 {
+                                        revents |= POLLERR | POLLHUP;
+                                    }
+                                    if entry.events & POLLOUT != 0
+                                        && pb.buffer.len() < pb.capacity
+                                    {
+                                        revents |= POLLOUT;
+                                    }
                                 }
                             }
                             VNode::UnixSocket(sock) => {
@@ -129,15 +190,24 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     let g = sock.lock();
                                     match &g.kind {
                                         crate::arch::x86_64::syscalls::net::SockKind::Connected(st, e) => {
+                                            trace_tag = "unix-conn";
                                             Some((st.clone(), *e))
                                         }
-                                        _ => None,
+                                        crate::arch::x86_64::syscalls::net::SockKind::Listening { .. } => {
+                                            trace_tag = "unix-listen";
+                                            None
+                                        }
+                                        _ => {
+                                            trace_tag = "unix-other";
+                                            None
+                                        }
                                     }
                                 };
                                 if entry.events & POLLIN != 0 {
                                     if rev & EPOLLIN != 0 {
                                         revents |= POLLIN;
                                     } else if let Some((stream, end)) = &unix_end {
+                                        trace_tag = "unix-conn";
                                         push_watch(&mut socket_watches, (
                                             crate::arch::x86_64::syscalls::net::unix_wake_id(stream, *end),
                                             crate::arch::x86_64::syscalls::net::PollSockKind::Unix(Arc::downgrade(sock)),
@@ -230,6 +300,56 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                                     } else {
                                         watch_pipe = true;
                                     }
+                                }
+                            }
+                            VNode::SignalFd(s) => {
+                                if entry.events & POLLIN != 0 {
+                                    if !s.lock().queue.is_empty() {
+                                        revents |= POLLIN;
+                                    } else {
+                                        watch_pipe = true;
+                                    }
+                                }
+                            }
+                            VNode::FsNode { node, .. } => {
+                                // V4L2 /dev/video*: POLLIN iff a frame is
+                                // queued; no dedicated wait queue, so a
+                                // pending read parks in the broad wake.
+                                // (No `continue` here: revents must reach
+                                // entry.revents and the ready count below.)
+                                if let Some(video) = node
+                                    .as_any()
+                                    .downcast_ref::<crate::drivers::media::videodev::VideoNode>()
+                                {
+                                    if entry.events & POLLIN != 0 {
+                                        if crate::drivers::media::videodev::video_poll(video.file()) & 0x1 != 0 {
+                                            revents |= POLLIN;
+                                        } else {
+                                            watch_pipe = true;
+                                        }
+                                    }
+                                } else {
+                                // pidfd: POLLIN iff target exited;
+                                // other FsNodes keep the `_` default.
+                                match node.as_any().downcast_ref::<crate::fs::pidfd::PidFdNode>() {
+                                    Some(pfd) => {
+                                        if entry.events & POLLIN != 0 {
+                                            if super::epoll::pidfd_exited(pfd.0) {
+                                                revents |= POLLIN;
+                                            } else {
+                                                watch_pipe = true;
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if entry.events & POLLIN != 0 {
+                                            revents |= POLLIN;
+                                        }
+                                        if entry.events & POLLOUT != 0 {
+                                            revents |= POLLOUT;
+                                        }
+                                    }
+                                }
                                 }
                             }
                             VNode::TimerFd(t) => {
@@ -355,8 +475,29 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
                 }
             }
             entry.revents = revents;
+            // TEMP-DIAG (GOAL s3): name the always-ready fd behind the tid20
+            // tight poll spin (nfds=2 timeout=-1 -> 1). Per-thread cap; only
+            // ready entries printed. Delete after fix.
+            if trace && revents != 0 {
+                static NP: [core::sync::atomic::AtomicU32; 8] =
+                    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+                if NP[(trace_tid as usize) & 7]
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                    < 32
+                {
+                    crate::dprintln!(
+                        "[poll6] tid={} fd={} ev={:#x} rev={:#x} kind={}",
+                        trace_tid, entry.fd, entry.events, revents, trace_tag
+                    );
+                }
+            }
             if revents != 0 {
                 ready += 1;
+            }
+            if trace && trace_npairs < 4 {
+                trace_pairs[trace_npairs] = (entry.fd, entry.events, revents);
+                trace_kinds[trace_npairs] = trace_tag;
+                trace_npairs += 1;
             }
         }
 
@@ -373,20 +514,40 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
             }
         }
 
-        // Check for pending signals before sleeping (EINTR)
-        //
-        // Mesa's wl_display_dispatch_queue() calls poll(&pfd, 1, -1) waiting
-        // for wl_callback.done, and does NOT retry on EINTR — it immediately
-        // returns VK_ERROR_DEVICE_LOST (-4). For infinite-timeout polls,
-        // loop back and re-check fds instead of failing. For bounded polls,
-        // return EINTR so userspace can retry.
+        // Check for pending signals before sleeping (EINTR).
+        // Linux: poll/ppoll return EINTR only for signals that would
+        // be delivered now -- pending AND NOT blocked by the effective
+        // mask (thread sigmask, or ppoll's temporary sigmask). A
+        // pending-but-blocked signal must NOT interrupt (it stays
+        // pending); EINTR-ing on it spins ppoll forever (FF socket
+        // thread: 250+ instant EINTR returns, v171 trace).
         {
             let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-            // select()/poll() return EINTR for ANY pending signal regardless
-            // of the signal mask (the mask only affects handler delivery).
-            let ready_sigs = thread.lock().pending | p.pending;
+            let eff_mask = mask_override.unwrap_or_else(|| thread.lock().sigmask);
+            // SIGKILL/SIGSTOP are never blockable: a pending KILL/STOP must
+            // interrupt even if the effective mask somehow carries its bit.
+            let ready_sigs =
+                (thread.lock().pending | p.pending) & (!eff_mask | crate::tasks::SIG_KILLSTOP_MASK);
             if ready_sigs != 0 {
                 return (-4i64) as u64; // EINTR
+            }
+        }
+
+        // TEMP-DIAG (GOAL s3): which park variant a spinning poll takes.
+        // Delete after fix.
+        if trace {
+            static NPP: [core::sync::atomic::AtomicU32; 8] =
+                [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+            if NPP[(trace_tid as usize) & 7]
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                < 32
+            {
+                crate::dprintln!(
+                    "[poll6-park] tid={} io_ring={} socks={} pipe={} stdin={} input={} timeout={} fds={:?} kinds={:?}",
+                    trace_tid, watch_io_ring.is_some(), socket_watches.len(), watch_pipe,
+                    watch_stdin, watch_input, timeout, &trace_pairs[..trace_npairs],
+                    &trace_kinds[..trace_npairs]
+                );
             }
         }
 
@@ -440,9 +601,35 @@ fn poll_core(fds: &mut [PollFd], timeout: i32) -> u64 {
     }
 }
 
-/// 271 — ponytail: ppoll == poll with timespec timeout; sigmask ignored
-/// (no RT signal delivery to mask). Timeout semantics match sys_poll.
-pub(crate) fn sys_ppoll(fds: *mut PollFd, nfds: usize, ts_ptr: u64, _sigmask: u64) -> u64 {
+/// Linux `set_user_sigmask()`/`restore_sigmask()` pair (fs/select.c): swap the
+/// caller's temporary mask in for the duration of a wait, then restore the
+/// original on every return path. SIGKILL/SIGSTOP are silently dropped from
+/// the temporary mask (they can never be blocked); a fatal signal released by
+/// the restore is delivered synchronously (same rule as `rt_sigprocmask` /
+/// `rt_sigsuspend`).
+fn with_user_sigmask<F: FnOnce() -> u64>(temp: u64, f: F) -> u64 {
+    let temp = temp & !crate::tasks::SIG_KILLSTOP_MASK;
+    let saved = match crate::tasks::current_thread() {
+        Some(t) => {
+            let mut g = t.lock();
+            let saved = g.sigmask;
+            g.sigmask = temp;
+            saved
+        }
+        None => return ESRCH,
+    };
+    let ret = f();
+    if let Some(t) = crate::tasks::current_thread() {
+        t.lock().sigmask = saved;
+    }
+    crate::tasks::check_any_fatal();
+    ret
+}
+
+/// 271 — ppoll == poll with timespec timeout plus a temporary
+/// sigmask (mask_override) honored by poll_core's EINTR check.
+/// Timeout semantics match sys_poll.
+pub(crate) fn sys_ppoll(fds: *mut PollFd, nfds: usize, ts_ptr: u64, sigmask: u64) -> u64 {
     let timeout: i32 = if ts_ptr == 0 {
         -1
     } else {
@@ -458,7 +645,23 @@ pub(crate) fn sys_ppoll(fds: *mut PollFd, nfds: usize, ts_ptr: u64, _sigmask: u6
             .saturating_add(nsec / 1_000_000)
             .min(i32::MAX as i64) as i32
     };
-    sys_poll(fds, nfds, timeout)
+    let mask_override = if sigmask == 0 {
+        None
+    } else {
+        if !validate_user_read_range(sigmask, 8) {
+            return EFAULT;
+        }
+        // SAFETY: kernel sigset (8 bytes) validated readable above.
+        Some(unsafe { *(sigmask as *const u64) })
+    };
+    match mask_override {
+        // NULL sigmask: wait under the caller's own mask.
+        None => sys_poll(fds, nfds, timeout, None),
+        // Linux ppoll(): the temporary mask is the thread's mask for the
+        // whole wait (delivery and the EINTR test both see it), then it is
+        // restored on every return path.
+        Some(m) => with_user_sigmask(m, || sys_poll(fds, nfds, timeout, Some(m))),
+    }
 }
 
 /// 23: select(nfds, readfds, writefds, exceptfds, timeval*).
@@ -487,19 +690,20 @@ pub(crate) fn sys_select(nfds: usize, readfds: u64, writefds: u64, exceptfds: u6
             .saturating_add(usec / 1000)
             .min(i32::MAX as i64) as i32
     };
-    select_common(nfds, readfds, writefds, exceptfds, timeout)
+    select_common(nfds, readfds, writefds, exceptfds, timeout, None)
 }
 
 /// 270: pselect6(nfds, readfds, writefds, exceptfds, timespec*, sigmask*).
-/// ponytail: same as select with timespec timeout; sigmask ignored (no RT
-/// signal delivery to mask — signals here are either pending or not).
+/// The sigmask is plumbed as poll_core's mask_override exactly like
+/// ppoll: EINTR is returned only for pending signals outside the
+/// temporary mask (a NULL mask pointer means the caller's own mask).
 pub(crate) fn sys_pselect6(
     nfds: usize,
     readfds: u64,
     writefds: u64,
     exceptfds: u64,
     ts: u64,
-    _sigmask: u64,
+    sigmask: u64,
 ) -> u64 {
     const FD_SETSIZE: usize = 1024;
     if nfds > FD_SETSIZE {
@@ -520,10 +724,19 @@ pub(crate) fn sys_pselect6(
             .saturating_add(nsec / 1_000_000)
             .min(i32::MAX as i64) as i32
     };
-    select_common(nfds, readfds, writefds, exceptfds, timeout)
+    let mask_override = if sigmask == 0 {
+        None
+    } else {
+        if !validate_user_read_range(sigmask, 8) {
+            return EFAULT;
+        }
+        // SAFETY: kernel sigset (8 bytes) validated readable above.
+        Some(unsafe { core::ptr::read_unaligned(sigmask as *const u64) })
+    };
+    select_common(nfds, readfds, writefds, exceptfds, timeout, mask_override)
 }
 
-fn select_common(nfds: usize, readfds: u64, writefds: u64, exceptfds: u64, timeout: i32) -> u64 {
+fn select_common(nfds: usize, readfds: u64, writefds: u64, exceptfds: u64, timeout: i32, mask_override: Option<u64>) -> u64 {
     const POLLIN: i16 = 0x001;
     const POLLOUT: i16 = 0x004;
     const POLLERR: i16 = 0x008;
@@ -593,7 +806,7 @@ fn select_common(nfds: usize, readfds: u64, writefds: u64, exceptfds: u64, timeo
         }
     }
 
-    let ret = poll_core(&mut pfds, timeout);
+    let ret = poll_core(&mut pfds, timeout, mask_override);
     // Note: poll_core's only error is ESRCH (no current thread), unreachable
     // mid-syscall, so `ret` is always the ready count here.
 

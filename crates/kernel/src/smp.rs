@@ -73,6 +73,21 @@ pub static CPU_STATES: CpuStateArray = CpuStateArray([
 /// not an early-boot condition — and we must not silently return 0.
 static BSP_EARLY_BOOT: AtomicBool = AtomicBool::new(true);
 
+/// TEMP-DIAG (GOAL s3): address of the indexed `CpuState` cell, so the
+/// FAULT-NOLOCK dump can compare it with the GS-relative cell that
+/// `with_cpu_state` reads (a mismatch would mean install/take and the
+/// fast path disagree about which cell belongs to this CPU). Delete with
+/// the rest of the GOAL s3 traces.
+pub fn cpu_state_addr(cpu: usize) -> usize {
+    CPU_STATES.0[cpu].get() as usize
+}
+
+/// TEMP-DIAG (GOAL s3): `current_data` read from the indexed cell (not via
+/// GS), paired with `cpu_state_addr` for the FAULT-NOLOCK identity check.
+pub fn cpu_state_current_data(cpu: usize) -> usize {
+    unsafe { (*CPU_STATES.0[cpu].get()).current_data.load(Ordering::Acquire) as usize }
+}
+
 /// Per-CPU structure. Each core mutates only `CPUS[my_id]` except for reads of
 /// other cores' `active`/wake state. Holds everything that is physically
 /// per-CPU: TSS (rsp0), GDT (per-CPU TSS entry), and this core's
@@ -107,6 +122,369 @@ pub static CPUS: [SpinLock<Option<CpuLocal>>; MAX_CPUS] = [
 
 pub static IDLE_STACK_TOPS: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per-CPU prev_drop stash (Ferrite `pc.prev_drop` shape): the losing
+/// prev's handle, stashed by the tick just before the RSP switch and
+/// enqueued by `finish_switch` AFTER the switch (naked-handler hook),
+/// so prev never becomes runnable while this CPU still executes on
+/// prev's kernel stack (double-dispatch frame-corruption window,
+/// `[framezero-mut] age=1` class). Lock-free: owner CPU is the only
+/// writer and the hook consumer is the same CPU; the swap is the
+/// synchronization. Established: smp.rs finish_switch (audit3 step 2).
+static PREV_DROP: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CPUS];
+
+pub(crate) fn stash_prev(cpu: usize, t: crate::tasks::ThreadHandle) {
+    let p = alloc::sync::Arc::into_raw(t) as usize;
+    let old = PREV_DROP[cpu].swap(p, core::sync::atomic::Ordering::AcqRel);
+    debug_assert!(old == 0, "prev_drop double-stash cpu={cpu}");
+    if old != 0 {
+        // SAFETY: old bits came from a previous stash_prev into_raw
+        // on this CPU that was never consumed (bug path); dropping
+        // balances the raw refcount. The thread itself stays alive
+        // via the process thread map.
+        drop(unsafe {
+            alloc::sync::Arc::from_raw(old as *const SpinLock<crate::tasks::Thread>)
+        });
+    }
+}
+
+/// Per-CPU parked-thread stash (post-switch park commit). A tick that
+/// parks its current thread leaves it in ST_RUNNING -- the sched_state
+/// CAS to SLEEPING is deferred -- stashes the handle here, and only
+/// `finish_switch` (running after `mov rsp` left that thread's kernel
+/// stack) performs the CAS or requeues it when a wake raced. While the
+/// handle is stashed the thread stays RUNNING, so a waker can only set
+/// WAKE_PENDING (enqueue's RUNNING arm), never link it Runnable: no
+/// peer can dispatch a stack this CPU is still executing on.
+/// Lock-free: the owner CPU writes, the same CPU consumes after the
+/// switch; the swap is the synchronization. Depth-1 invariant like
+/// PREV_DROP: every filler diverges through a finish_switch hook.
+static PARK_DROP: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CPUS];
+
+pub(crate) fn stash_park(cpu: usize, t: crate::tasks::ThreadHandle) {
+    let p = alloc::sync::Arc::into_raw(t) as usize;
+    let old = PARK_DROP[cpu].swap(p, core::sync::atomic::Ordering::AcqRel);
+    debug_assert!(old == 0, "park_drop double-stash cpu={cpu}");
+    if old != 0 {
+        // SAFETY: as stash_prev -- an unconsumed stash from a lost
+        // commit (bug path); dropping balances the raw refcount.
+        drop(unsafe {
+            alloc::sync::Arc::from_raw(old as *const SpinLock<crate::tasks::Thread>)
+        });
+    }
+}
+
+/// Per-CPU dead-thread drop stash (I1 abandoned-frame leak fix):
+/// the exit funnel diverges off the dying thread's own kernel stack
+/// via `switch_to_stack_and_iretq`/`cpu_idle_loop`, abandoning its
+/// frame without unwinding, so the funnel's `ThreadHandle` clone
+/// would never drop -- pinning the `Thread` (and its `process` Arc,
+/// hence `Process::drop`/address-space teardown) forever. The funnel
+/// `into_raw`s the handle here instead and `finish_switch` drops it
+/// once this CPU runs on a different stack (next thread's or idle).
+/// Separate slot from PREV_DROP: that slot's empty invariant is
+/// tick-owned (runnable prev), this one is exit-funnel-owned (dead
+/// victim); conflating them risks a lost requeue. Depth-1 invariant:
+/// the slot is empty whenever a funnel stashes, because every filler
+/// diverges through a `finish_switch` hook (iretq asm, naked time
+/// handlers, idle entry).
+static DEAD_DROP: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CPUS];
+
+/// Stash a dying thread's handle for post-switch drop (see
+/// DEAD_DROP). Never drop the victim here on the depth-1 path: the
+/// victim IS the thread whose kernel stack is executing.
+pub(crate) fn stash_dead(t: crate::tasks::ThreadHandle) {
+    let cpu = current_cpu_id() as usize;
+    let p = alloc::sync::Arc::into_raw(t) as usize;
+    if DEAD_DROP[cpu]
+        .compare_exchange(0, p, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: slot occupied ⟹ an outer exit funnel already
+        // stashed the outermost entry thread, which owns the
+        // currently-executing kernel stack (nested funnels via the
+        // exit_signal recursion run on that same stack -- no switch
+        // has occurred). `t` is the innermost funnel's entry thread,
+        // a distinct thread whose kernel stack is idle, so dropping
+        // it here (Thread::drop frees its kernel stack,
+        // tasks.rs; Process::drop destroys its AS if last) cannot
+        // free the executing stack. Paired into_raw/from_raw: the
+        // CAS failure leaves us sole owner of the raw ref.
+        drop(unsafe {
+            alloc::sync::Arc::from_raw(p as *const SpinLock<crate::tasks::Thread>)
+        });
+    }
+}
+
+/// Post-switch prev requeue (Ferrite `finish_switch`): runs on the
+/// NEXT thread's stack (naked-handler hook between `mov rsp,rax` and
+/// the first pop, exit-funnel hook, or idle-entry flush). Consumes
+/// the stash exactly once; enqueues prev Runnable (preempt CAS in
+/// enqueue consumes WAKE_PENDING and grants deadline/lag clamp).
+/// Dead prev: handle drops here (stack freed on a live stack).
+/// Also drains DEAD_DROP (I1): the exit funnel's dying-thread handle
+/// drops here, off the victim's stack. The dead drain must run even
+/// when no prev was stashed, so neither arm early-returns past it.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn finish_switch() {
+    let cpu = current_cpu_id() as usize;
+    let p = PREV_DROP[cpu].swap(0, core::sync::atomic::Ordering::AcqRel);
+    if p != 0 {
+        // SAFETY: p came from stash_prev's into_raw on this CPU.
+        let h = unsafe { alloc::sync::Arc::from_raw(p as *const SpinLock<crate::tasks::Thread>) };
+        if crate::sched_rq::state_of(&h) != crate::sched_rq::ST_DEAD {
+            crate::sched::rq_push(cpu, &h, true);
+        }
+        // Dead prev: h drops at scope end, on this live stack.
+    }
+    // Park commit (see stash_park): this CPU has left the parked thread's
+    // kernel stack, so the RUNNING->SLEEPING CAS (or the requeue of a
+    // wake that raced it) can no longer hand a live stack to a peer.
+    let k = PARK_DROP[cpu].swap(0, core::sync::atomic::Ordering::AcqRel);
+    if k != 0 {
+        // SAFETY: k came from stash_park's into_raw on this CPU; the swap
+        // claims sole ownership of that raw ref, and no other CPU can be
+        // executing on the parked thread's stack any more.
+        let hp = unsafe { alloc::sync::Arc::from_raw(k as *const SpinLock<crate::tasks::Thread>) };
+        let st = crate::sched_rq::state_of(&hp);
+        let oc = crate::sched_rq::on_cpu_of(&hp);
+        if st == crate::sched_rq::ST_DEAD {
+            // Purge owns the reap; the handle drops here on a live stack.
+        } else if st == crate::sched_rq::ST_RUNNING {
+            if oc == crate::sched_rq::OC_WAKE_PENDING {
+                // Wake raced the park: consume WAKE_PENDING and link
+                // (preempt CAS: RUNNING -> RUNNABLE).
+                crate::sched::rq_push(cpu, &hp, true);
+            } else {
+                match crate::sched_rq::try_sleep(&hp) {
+                    // Slept: it stays in its wait queue as SLEEPING.
+                    0 => {}
+                    // Raced wake (WAKE_PENDING) or DEAD: link the woken
+                    // thread; a dead one is not requeued.
+                    1 => {
+                        if crate::sched_rq::state_of(&hp) != crate::sched_rq::ST_DEAD {
+                            crate::sched::rq_push(cpu, &hp, true);
+                        }
+                    }
+                    // Already Runnable/Sleeping: another path owns it.
+                    _ => {}
+                }
+            }
+        }
+    }
+    let d = DEAD_DROP[cpu].swap(0, core::sync::atomic::Ordering::AcqRel);
+    if d != 0 {
+        // SAFETY: d came from stash_dead's into_raw on this CPU; the
+        // swap claims sole ownership of that raw ref (paired
+        // into_raw/from_raw), and finish_switch only runs after rsp
+        // left the victim's kernel stack, so Thread::drop freeing
+        // the victim stack (and Process::drop destroying its AS)
+        // cannot touch the executing stack.
+        drop(unsafe {
+            alloc::sync::Arc::from_raw(d as *const SpinLock<crate::tasks::Thread>)
+        });
+    }
+}
+
+/// TEMP-DIAG framezero watchpoint: DR0/DR1 armed on a victim saved
+/// frame's rip (+120) / cs (+128) slots when the csum ring first
+/// detects mutation; programmed per-CPU at tick entry; #DB handler
+/// (interrupts.rs) prints the writer RIP and disarms via wp_disarm.
+/// Rip/cs slots only: GPR slots are legitimately rewritten by every
+/// tick's own pushes. Delete after the FF frame-corruption audit.
+static WP_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static WP_SP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WP_PROG: [core::sync::atomic::AtomicBool; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
+
+pub(crate) fn wp_disarm() {
+    WP_ARMED.store(false, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "diag")]
+fn wp_program(sp: u64) {
+    // DR7: L0|L1 enables, RW=01 (write) for DR0/DR1, LEN=10 (8B) each.
+    let dr7: u64 = 0x5 | (1u64 << 16) | (1u64 << 20) | (2u64 << 18) | (2u64 << 22);
+    unsafe {
+        core::arch::asm!("mov dr0, {}", in(reg) sp + 120, options(nostack));
+        core::arch::asm!("mov dr1, {}", in(reg) sp + 128, options(nostack));
+        core::arch::asm!("mov dr7, {}", in(reg) dr7, options(nostack));
+    }
+}
+
+/// TEMP-DIAG lost-thread scan (CPU0 tick, every ~4096 ticks): names
+/// threads that can never run again as-is -- NEW (never dispatched),
+/// Runnable-but-unlinked and current nowhere (lost enqueue/prev),
+/// or Sleeping past its timer-wheel deadline (lost wake). try_lock
+/// only (tick holds CPUS[0] via cpu_slot); data_ptr reads (diag).
+#[cfg(feature = "diag")]
+fn diag_scan_lost_threads(tick_current: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = crate::time::TICKS.load(Relaxed) as u64;
+    if now < LAST.load(Relaxed).wrapping_add(4096) {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    let Some(table) = crate::tasks::PROCESS_TABLE.try_lock() else {
+        return;
+    };
+    let procs: alloc::vec::Vec<_> = table.values().cloned().collect();
+    drop(table);
+    let mut currents: [u64; MAX_CPUS] = [u64::MAX; MAX_CPUS];
+    currents[0] = tick_current; // own slot is held by the tick; try_lock would fail
+    for ci in 0..MAX_CPUS {
+        if let Some(slot) = CPUS[ci].try_lock() {
+            if let Some(c) = slot.as_ref().and_then(|cl| cl.current.as_ref()) {
+                currents[ci] = unsafe { &*c.data_ptr() }.id;
+            }
+        }
+    }
+    static NPRINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    for p in procs {
+        if NPRINT.load(Relaxed) >= 32 {
+            break;
+        }
+        let (pid, threads) = {
+            let g = p.lock();
+            (g.pid, g.threads.values().cloned().collect::<alloc::vec::Vec<_>>())
+        };
+        if pid == 0 {
+            continue; // kernel idle/boot threads: not lost-thread material
+        }
+        let nthreads = threads.len();
+        for h in threads {
+            if NPRINT.load(Relaxed) >= 32 {
+                break;
+            }
+            // SAFETY: diag reads via data_ptr; holder handles cloned.
+            let g = unsafe { &*h.data_ptr() };
+            let st = g.sched_state.load(Relaxed) & 0xff;
+            let pbname = match &g.pending_block {
+                Some(crate::tasks::PendingBlock::Keyboard) => "keyboard",
+                Some(crate::tasks::PendingBlock::ChildWait) => "childwait",
+                Some(crate::tasks::PendingBlock::PipeWait) => "pipe",
+                Some(crate::tasks::PendingBlock::PipeWaitDeadline { .. }) => "pipe-dl",
+                Some(crate::tasks::PendingBlock::Futex { .. }) => "futex",
+                Some(crate::tasks::PendingBlock::EpollWait { .. }) => "epoll",
+                Some(crate::tasks::PendingBlock::SocketWait { .. }) => "socket",
+                Some(crate::tasks::PendingBlock::Input { .. }) => "input",
+                Some(crate::tasks::PendingBlock::JobControl) => "jobctl",
+                Some(crate::tasks::PendingBlock::Sleep { .. }) => "sleep",
+                Some(crate::tasks::PendingBlock::Syncobj { .. }) => "syncobj",
+                Some(crate::tasks::PendingBlock::VirtgpuFence { .. }) => "vgpu-fence",
+                Some(crate::tasks::PendingBlock::IoWait { .. }) => "iowait",
+                Some(crate::tasks::PendingBlock::VforkWait) => "vfork",
+                Some(crate::tasks::PendingBlock::KpiMutex { .. }) => "kpi-mutex",
+                None => "-",
+            };
+            // Stuck-sleeping tracking: same tid Sleeping across
+            // scans spanning >12000 ticks (~12s) with a pending
+            // block = lost wakeup (leader in waitpid whose child
+            // exit wake never lands, timer wheel miss, ...).
+            let mut stuck = false;
+            if st == crate::sched_rq::ST_SLEEPING && g.pending_block.is_some() {
+                static STUCK_TID: [core::sync::atomic::AtomicU64; 64] =
+                    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+                static STUCK_SINCE: [core::sync::atomic::AtomicU64; 64] =
+                    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+                static STUCK_NEXT: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                let mut slot: Option<usize> = None;
+                for i in 0..64 {
+                    if STUCK_TID[i].load(Relaxed) == g.id {
+                        slot = Some(i);
+                        break;
+                    }
+                }
+                match slot {
+                    Some(i) => {
+                        let since = STUCK_SINCE[i].load(Relaxed);
+                        if since != u64::MAX && now >= since.wrapping_add(12000) {
+                            stuck = true;
+                            STUCK_SINCE[i].store(u64::MAX, Relaxed);
+                        }
+                    }
+                    None => {
+                        let i = STUCK_NEXT.fetch_add(1, Relaxed) % 64;
+                        STUCK_TID[i].store(g.id, Relaxed);
+                        STUCK_SINCE[i].store(now, Relaxed);
+                    }
+                }
+            }
+            let why: Option<&str> = if st == crate::sched_rq::ST_NEW {
+                Some("NEW")
+            } else if st == crate::sched_rq::ST_RUNNABLE
+                && !g.rb.in_tree
+                && !currents.contains(&g.id)
+            {
+                Some("RUNNABLE-UNLINKED")
+            } else if st == crate::sched_rq::ST_RUNNING
+                && !g.rb.in_tree
+                && !currents.contains(&g.id)
+            {
+                Some("RUNNING-LOST")
+            } else if stuck {
+                Some("STUCK-SLEEPING")
+            } else if st == crate::sched_rq::ST_SLEEPING {
+                match &g.pending_block {
+                    Some(pb) => match pb.deadline() {
+                        Some(d) if d != u64::MAX && d <= now => Some("SLEEPING-PAST-DEADLINE"),
+                        _ => None,
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                NPRINT.fetch_add(1, Relaxed);
+                crate::dprintln!(
+                    "[lost-scan] {} pid={} tid={} vr={} in_tree={} pending={} last_syscall={}",
+                    why, pid, g.id, g.vruntime, g.rb.in_tree, pbname, g.last_syscall_nr
+                );
+                if why == "STUCK-SLEEPING" {
+                    // Discriminators: still queued? zombie child present?
+                    let in_q = {
+                        let hit = |q: &SpinLock<alloc::collections::VecDeque<crate::tasks::ThreadHandle>>| {
+                            q.try_lock().map_or(false, |qq| {
+                                qq.iter().any(|t| unsafe { &*t.data_ptr() }.id == g.id)
+                            })
+                        };
+                        match pbname {
+                            "childwait" => hit(&crate::tasks::CHILD_WAIT_QUEUE),
+                            "pipe" | "pipe-dl" => hit(&crate::tasks::PIPE_WAIT_QUEUE),
+                            "futex" => hit(&crate::tasks::FUTEX_WAIT_QUEUE),
+                            "epoll" => hit(&crate::tasks::PIPE_WAIT_QUEUE),
+                            "input" => hit(&crate::tasks::INPUT_WAIT_QUEUE),
+                            "keyboard" => hit(&crate::tasks::KEYBOARD_WAIT_QUEUE),
+                            "syncobj" => hit(&crate::tasks::SYNCOBJ_WAIT_QUEUE),
+                            "vfork" => hit(&crate::tasks::VFORK_WAIT_QUEUE),
+                            _ => false,
+                        }
+                    };
+                    let zombie_kids = p.try_lock().map_or(-1i64, |pg| {
+                        pg.children
+                            .iter()
+                            .filter(|c| {
+                                c.try_lock()
+                                    .map_or(false, |cg| cg.status == crate::tasks::ProcessStatus::Zombie)
+                            })
+                            .count() as i64
+                    });
+                    crate::dprintln!(
+                        "[lost-scan2] tid={} in_queue={} zombie_children={} proc_threads={}",
+                        g.id, in_q, zombie_kids, nthreads
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// Bumps when a runnable thread is pushed to the shared queue and an AP is
 /// parked. APs park on this condition rather than busy-polling the queue.
@@ -320,6 +698,17 @@ pub(crate) fn install_current_atomic(
     h: Option<crate::tasks::ThreadHandle>,
 ) {
     let cpu = current_cpu_id() as usize;
+    // TEMP-DIAG (T5 dispatch-ownership witness): the outgoing thread
+    // stops running here; clear its owner if this CPU was it. Lock-free
+    // atomic access through data_ptr (the sched_state/last_cpu pattern):
+    // never Thread.lock() at install sites.
+    if let Some(old) = &slot.current {
+        // SAFETY: `old` is a live ThreadHandle; running_cpu is an
+        // atomic field touched lock-free like sched_state, valid for
+        // the handle's lifetime.
+        let rc = unsafe { &(*old.data_ptr()).running_cpu };
+        let _ = rc.compare_exchange(cpu as u8, 0xFF, Ordering::AcqRel, Ordering::Acquire);
+    }
     // Single dispatch funnel: this is the only writer of
     // `slot.current` (smp.rs) and every dispatch / write-back
     // install routes through here, so record the thread's
@@ -328,6 +717,26 @@ pub(crate) fn install_current_atomic(
     // never Thread.lock() at install sites.
     if let Some(th) = &h {
         crate::sched::note_last_cpu(th, cpu);
+        // TEMP-DIAG (T5): claim ownership 0xFF -> cpu. A failure is a
+        // second CPU installing the same Thread (double dispatch);
+        // print the pair, then track the actual runner so later
+        // transitions do not cascade false positives.
+        // SAFETY: as above: live handle, atomic field.
+        let rc = unsafe { &(*th.data_ptr()).running_cpu };
+        if rc
+            .compare_exchange(0xFF, cpu as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let owner = rc.load(Ordering::Acquire);
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                // SAFETY: as above; id read without the lock
+                // (diagnostic only).
+                let tid = unsafe { (*th.data_ptr()).id };
+                crate::dprintln!("[run-cpu] tid={} owner={} new={}", tid, owner, cpu);
+            }
+            rc.store(cpu as u8, Ordering::Release);
+        }
     }
     let raw = h
         .as_ref()
@@ -354,6 +763,16 @@ pub(crate) fn take_current_atomic(
         (*CPU_STATES.0[cpu].get())
             .current_data
             .store(core::ptr::null_mut(), Ordering::Release);
+    }
+    // TEMP-DIAG (T5): the taken thread leaves the running state; the
+    // caller either reinstalls it (resume in place) or parks /
+    // preempts it. Clearing here keeps a parked thread from carrying
+    // a stale owner into its next dispatch. Never Thread.lock() here.
+    if let Some(old) = &slot.current {
+        // SAFETY: `old` is a live ThreadHandle; running_cpu is an
+        // atomic field valid for the handle's lifetime.
+        let rc = unsafe { &(*old.data_ptr()).running_cpu };
+        let _ = rc.compare_exchange(cpu as u8, 0xFF, Ordering::AcqRel, Ordering::Acquire);
     }
     slot.current.take()
 }
@@ -714,6 +1133,7 @@ pub(crate) fn switch_to_kernel_cr3() {
 /// range check would strand a traced exec; BADRIP2 in
 /// `resume_with_signals` remains the kernel-RIP-range backstop.
 pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
+    #[cfg_attr(not(feature = "diag"), allow(unused_variables))]
     let (usable, tid, sp, kstop) = {
         let g = t.lock();
         let sp = g.stack_ptr;
@@ -746,6 +1166,7 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
         };
         (usable, g.id, sp, g.kernel_stack_top)
     };
+    #[cfg(feature = "diag")]
     if !usable {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
@@ -788,6 +1209,27 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
                         w[0], w[1], w[2], w[3]
                     );
                 }
+            }
+        }
+    }
+    // TEMP-DIAG (T3 own-stack gate, diagnostic only): a usable-shaped
+    // frame at a foreign stack is the H1 signature (stale stack_ptr
+    // resume). Exempt tid 1 (bootstrap stack) and the no_preempt pin
+    // (the exec-morph window legitimately runs on the pre-morph
+    // stack). Delete after FF audit.
+    #[cfg(feature = "diag")]
+    if usable && sp != 0 && tid != 1 {
+        let no_preempt = with_cpu_state(|st| st.no_preempt);
+        if no_preempt == 0 && kstop > 69632 && !(sp >= kstop - 69632 && sp < kstop) {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                // SAFETY: usable implies sp passed the HHDM/alignment
+                // gate and points at a CpuContext-shaped frame.
+                let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+                crate::dprintln!(
+                    "[stackgate] tid={} sp={:#x} ktop={:#x} no_preempt={} rip={:#x} cs={:#x}",
+                    tid, sp, kstop, no_preempt, ctx.rip, ctx.cs
+                );
             }
         }
     }
@@ -854,16 +1296,470 @@ pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
 /// debugcon). Meta words discriminate "stack freed while live"
 /// (state!=ALLOC/rc==0) from wild write (ALLOC/rc>=1). Delete with
 /// the framegate diag after the FF audit.
-// TEMP-DIAG (framezero timeline): ring of (sp, csum) recorded at
-// every tick save; verified at checked return. A mismatch for a
-// recently-saved entry (within the last 32 pairs) means the frame
-// was mutated between save and return. Delete after FF audit.
+// TEMP-DIAG (framezero timeline, T1): ring of (sp, tid, generation,
+// csum) recorded at every tick save; verified at checked return. A
+// mismatch is only a mutation when the entry's tid AND generation
+// match the verifying return: the top-of-stack frame slot is rebuilt
+// on every user->kernel entry, so a same-sp cross-generation match is
+// structural reuse ([framezero-reuse]), not mutation. Generation is
+// per-CPU, bumped once per tick save. Delete after FF audit.
+// Gated under `diag`: per-tick fetch_add + stores otherwise.
+#[cfg(feature = "diag")]
 static FRAME_CSUM_SP: [core::sync::atomic::AtomicU64; 256] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+#[cfg(feature = "diag")]
+static FRAME_CSUM_TID: [core::sync::atomic::AtomicU64; 256] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+#[cfg(feature = "diag")]
+static FRAME_CSUM_GEN: [core::sync::atomic::AtomicU64; 256] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+#[cfg(feature = "diag")]
 static FRAME_CSUM: [core::sync::atomic::AtomicU64; 256] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+#[cfg(feature = "diag")]
 static FRAME_CSUM_IDX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Per-CPU kernel-entry generation (see the ring above).
+#[cfg(feature = "diag")]
+static FRAME_GEN: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+/// Tid saved with the most recent generation on this CPU (u64::MAX
+/// when this tick saved nothing -- try_lock deferral path).
+#[cfg(feature = "diag")]
+static FRAME_LAST_TID: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; MAX_CPUS];
+/// Pre-overwrite stack_ptr of the interrupted thread on this CPU, for
+/// the [framezero-range] print.
+#[cfg(feature = "diag")]
+static FRAME_PREV_SP: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
+// TEMP-DIAG (framezero save-table, fz-id): lock-free ring of every
+// CpuContext the tick saves, verified at the resume funnels
+// (resume_with_signals / exit handoff in tasks.rs) and consumed at the
+// checked tick return. Each entry records the saved frame's identity
+// (tid, sp, ktop, seq), ALL twenty CpuContext words (the 15 GPR slots
+// plus the iretq words rip/cs/rflags/rsp/ss -- CpuContext is
+// #[repr(C)] in tasks.rs, so word index = field index) and a checksum
+// over {sp, words[0..20]}. At resume the latest entry for sp is
+// compared with the live frame:
+//   [fz-id] CROSS-THREAD  entry tid != resuming tid -- stale stack_ptr
+//                         or another thread's frame: explanation (b).
+//   [fz-id] MUTATED       entry checksum != live checksum -- post-save
+//                         write to the frame: explanation (a), with
+//                         per-word saved->now diffs (only the words
+//                         that differ).
+//   [fz-id] SAVED-BAD     checksums match but the saved kernel rip is
+//                         already outside .text: explanation (c), the
+//                         frame was bad when saved.
+//   [fz-id] NO-ENTRY      no save recorded for sp (synthetic frame:
+//                         exec/clone-initial, signal scratch). Quiet
+//                         unless kernel-CS with rip outside .text.
+// Entries are seq-tagged and consumed at a legitimate resume, so an
+// old park of the same sp cannot fire. Atomics only: no locks, no
+// allocation, and the frame is never written. 256 entries x 26
+// AtomicU64 = ~53 KiB of BSS: the entry count stays 256 (the original
+// size choice) now that an entry covers the whole frame. Delete after
+// the FF audit.
+#[cfg(feature = "diag")]
+const FZ_RING_LEN: usize = 256;
+#[cfg(feature = "diag")]
+const FZ_KTEXT_BASE: u64 = 0xffff_ffff_8000_0000;
+/// CpuContext words recorded per entry: 15 GPRs + rip/cs/rflags/rsp/ss.
+#[cfg(feature = "diag")]
+const FZ_WORDS: usize = 20;
+/// Word indices of the iretq slots inside a CpuContext.
+#[cfg(feature = "diag")]
+const FZ_RIP: usize = 15;
+#[cfg(feature = "diag")]
+const FZ_CS: usize = 16;
+#[cfg(feature = "diag")]
+const FZ_RSP: usize = 18;
+#[cfg(feature = "diag")]
+const FZ_SS: usize = 19;
+/// CpuContext word names, index = word offset (tasks.rs field order).
+#[cfg(feature = "diag")]
+const FZ_WORD_NAMES: [&str; FZ_WORDS] = [
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+    "r15", "rip", "cs", "rflags", "rsp", "ss",
+];
+
+#[cfg(feature = "diag")]
+struct FzEntry {
+    /// Published last with Release; 0 = slot being rewritten. Readers
+    /// re-read it after the fields (seqlock: never a torn entry).
+    seq: AtomicU64,
+    sp: AtomicU64,
+    tid: AtomicU64,
+    ktop: AtomicU64,
+    /// The twenty CpuContext words, index = word offset from sp.
+    frame: [AtomicU64; FZ_WORDS],
+    csum: AtomicU64,
+    /// Seq of the save this entry's resume consumed; `< seq` = live.
+    consumed_seq: AtomicU64,
+}
+
+#[cfg(feature = "diag")]
+impl FzEntry {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            sp: AtomicU64::new(0),
+            tid: AtomicU64::new(0),
+            ktop: AtomicU64::new(0),
+            frame: [const { AtomicU64::new(0) }; FZ_WORDS],
+            csum: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(feature = "diag")]
+static FZ_RING: [FzEntry; FZ_RING_LEN] = [const { FzEntry::new() }; FZ_RING_LEN];
+/// Monotonic save sequence (1-based; 0 is the invalid marker).
+#[cfg(feature = "diag")]
+static FZ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Read the twenty CpuContext words at `sp` (read-only).
+#[cfg(feature = "diag")]
+fn fz_read_frame(sp: u64) -> [u64; FZ_WORDS] {
+    // SAFETY: sp passed the HHDM + alignment gate and holds the
+    // CpuContext the interrupt handler pushed on a thread's kernel
+    // stack; CpuContext is #[repr(C)] over exactly 20 u64, so the
+    // [u64; 20] read covers it. Reads only (same exposure as
+    // frame_csum).
+    unsafe { core::ptr::read_volatile(sp as *const [u64; FZ_WORDS]) }
+}
+
+/// Mix of sp and all twenty frame words (FNV-1a).
+#[cfg(feature = "diag")]
+fn fz_csum(sp: u64, w: &[u64; FZ_WORDS]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ sp;
+    let mut i = 0;
+    while i < FZ_WORDS {
+        h ^= w[i];
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// One stable ring entry (fields copied out under the seqlock).
+#[cfg(feature = "diag")]
+#[derive(Clone, Copy)]
+struct FzSnap {
+    seq: u64,
+    tid: u64,
+    ktop: u64,
+    frame: [u64; FZ_WORDS],
+    csum: u64,
+    consumed: bool,
+}
+
+/// Highest-seq published entry for `sp`. A slot being overwritten is
+/// skipped (seq changed, or the field checksum does not match), never
+/// returned mixed.
+#[cfg(feature = "diag")]
+fn fz_latest(sp: u64) -> Option<FzSnap> {
+    let mut best: Option<FzSnap> = None;
+    let mut i = 0;
+    while i < FZ_RING_LEN {
+        let e = &FZ_RING[i];
+        let s1 = e.seq.load(Ordering::Acquire);
+        if s1 != 0 {
+            let sp_e = e.sp.load(Ordering::Relaxed);
+            let tid = e.tid.load(Ordering::Relaxed);
+            let ktop = e.ktop.load(Ordering::Relaxed);
+            let mut w = [0u64; FZ_WORDS];
+            let mut k = 0;
+            while k < FZ_WORDS {
+                w[k] = e.frame[k].load(Ordering::Relaxed);
+                k += 1;
+            }
+            let csum = e.csum.load(Ordering::Relaxed);
+            let consumed = e.consumed_seq.load(Ordering::Relaxed) == s1;
+            let s2 = e.seq.load(Ordering::Acquire);
+            // The ring is multi-writer: two saves exactly FZ_RING_LEN
+            // apart can target this slot concurrently, so seq stability
+            // alone is not proof against a mixed entry. The checksum is
+            // recomputed from the fields read and must match the stored
+            // one; a torn mix fails it with overwhelming probability.
+            if s1 == s2
+                && sp_e == sp
+                && fz_csum(sp_e, &w) == csum
+                && best.map(|b| b.seq < s1).unwrap_or(true)
+            {
+                best = Some(FzSnap {
+                    seq: s1,
+                    tid,
+                    ktop,
+                    frame: w,
+                    csum,
+                    consumed,
+                });
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Record a saved frame at the SAVE site (`g.stack_ptr = current_stack_ptr`).
+/// Fields are plain stores, then `seq` is published with Release: an
+/// Acquire reader sees either the complete entry or the invalid marker.
+#[cfg(feature = "diag")]
+pub(crate) fn fz_record_save(sp: u64, tid: u64, ktop: u64) {
+    if sp < 0xffff_8000_0000_0000 || sp & 7 != 0 {
+        return;
+    }
+    let w = fz_read_frame(sp);
+    let seq = FZ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let e = &FZ_RING[(seq as usize) & (FZ_RING_LEN - 1)];
+    // Invalidate first: a reader that sampled the old seq before this
+    // store and the new fields after it re-reads seq and sees 0/new.
+    e.seq.store(0, Ordering::Relaxed);
+    e.sp.store(sp, Ordering::Relaxed);
+    e.tid.store(tid, Ordering::Relaxed);
+    e.ktop.store(ktop, Ordering::Relaxed);
+    let mut k = 0;
+    while k < FZ_WORDS {
+        e.frame[k].store(w[k], Ordering::Relaxed);
+        k += 1;
+    }
+    e.csum.store(fz_csum(sp, &w), Ordering::Relaxed);
+    e.consumed_seq.store(0, Ordering::Relaxed);
+    e.seq.store(seq, Ordering::Release);
+}
+
+/// Mark every entry for `sp` with `seq <= upto` consumed. The resumed
+/// save is `upto`; older saves of the same frame are superseded by it.
+/// Consuming only the latest would let an older entry resurface as
+/// "latest for sp" after the ring wraps and fire on a later resume.
+/// Seq-tagged stores: a late mark landing on a reused slot writes the
+/// old seq and can never hide the new entry.
+#[cfg(feature = "diag")]
+fn fz_consume_entries(sp: u64, upto: u64) {
+    let mut i = 0;
+    while i < FZ_RING_LEN {
+        let e = &FZ_RING[i];
+        let s1 = e.seq.load(Ordering::Acquire);
+        if s1 != 0 && s1 <= upto && e.sp.load(Ordering::Relaxed) == sp {
+            e.consumed_seq.store(s1, Ordering::Relaxed);
+        }
+        i += 1;
+    }
+}
+
+/// Consume the latest entry for `sp` at the actual iretq tail (checked
+/// tick return). Live-frame returns are legitimate resumes that never
+/// pass resume_with_signals, so their entries must not survive to a
+/// later reuse of the same stack address.
+#[cfg(feature = "diag")]
+pub(crate) fn fz_consume_sp(sp: u64) {
+    if sp < 0xffff_8000_0000_0000 || sp & 7 != 0 {
+        return;
+    }
+    if let Some(s) = fz_latest(sp) {
+        fz_consume_entries(sp, s.seq);
+    }
+}
+
+/// Last-chance check at the actual iretq tail (`switch_to_stack_and_iretq`),
+/// after every funnel check and every frame mutation: if the RIP slot is
+/// already outside kernel .text for a kernel-CS frame, the write happened
+/// in the post-check window (or the frame never passed a funnel). Reports
+/// the live words and the matching save-table entry. Read-only.
+#[cfg(feature = "diag")]
+#[unsafe(no_mangle)]
+pub(crate) fn fz_tail_check(sp: u64) {
+    if sp < 0xffff_8000_0000_0000 || sp & 7 != 0 {
+        return;
+    }
+    let w = fz_read_frame(sp);
+    if w[FZ_CS] != 8 || w[FZ_RIP] >= FZ_KTEXT_BASE {
+        return;
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    let ring = match fz_latest(sp) {
+        Some(s) => {
+            alloc::format!(
+                "saved_seq={} saved_tid={} saved(rip={:#x} cs={:#x} rsp={:#x} ss={:#x}) consumed={}",
+                s.seq,
+                s.tid,
+                s.frame[FZ_RIP],
+                s.frame[FZ_CS],
+                s.frame[FZ_RSP],
+                s.frame[FZ_SS],
+                s.consumed
+            )
+        }
+        None => alloc::string::String::from("no-entry"),
+    };
+    crate::dprintln!(
+        "[fz-tail] BAD-RIP sp={:#x} now(rip={:#x} cs={:#x} rsp={:#x} ss={:#x}) {}",
+        sp,
+        w[FZ_RIP],
+        w[FZ_CS],
+        w[FZ_RSP],
+        w[FZ_SS],
+        ring
+    );
+}
+
+/// Non-diag builds: keep the naked tail's single call site unconditional.
+#[cfg(not(feature = "diag"))]
+#[unsafe(no_mangle)]
+pub(crate) fn fz_tail_check(_sp: u64) {}
+
+/// Consume every save-table entry belonging to a stack lifetime that is
+/// ending (Thread::drop). Without this, an entry whose thread never resumed
+/// through a funnel can resurface after the stack VA is recycled and fire as
+/// a STALE-REUSE false positive.
+#[cfg(feature = "diag")]
+pub(crate) fn fz_consume_stack(ktop: u64) {
+    if ktop == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < FZ_RING_LEN {
+        let e = &FZ_RING[i];
+        let s1 = e.seq.load(Ordering::Acquire);
+        if s1 != 0 && e.ktop.load(Ordering::Relaxed) == ktop {
+            e.consumed_seq.store(s1, Ordering::Relaxed);
+        }
+        i += 1;
+    }
+}
+
+/// Verify the frame a resume funnel is about to iretq into against the
+/// save table. Read-only with respect to the frame; consumes the entry.
+/// Prints are capped per class (32) and only fire on evidence.
+#[cfg(feature = "diag")]
+pub(crate) fn fz_check_resume(t: &crate::tasks::Thread, sp: u64) {
+    if sp < 0xffff_8000_0000_0000 || sp & 7 != 0 {
+        return;
+    }
+    let w = fz_read_frame(sp);
+    let now = fz_csum(sp, &w);
+    let sstate = t.sched_state.load(Ordering::Relaxed);
+    match fz_latest(sp) {
+        None => {
+            // Synthetic frame (exec/clone-initial, signal scratch):
+            // expected and quiet. A kernel-CS frame with a non-.text
+            // rip is evidence -- BADRIP2 panics on it right after, so
+            // the words are printed first.
+            if w[FZ_CS] == 8 && w[FZ_RIP] < FZ_KTEXT_BASE {
+                static N: AtomicUsize = AtomicUsize::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                    crate::dprintln!(
+                        "[fz-id] NO-ENTRY sp={:#x} tid={} cs={:#x} rip={:#x} rsp={:#x} ss={:#x}",
+                        sp,
+                        t.id,
+                        w[FZ_CS],
+                        w[FZ_RIP],
+                        w[FZ_RSP],
+                        w[FZ_SS]
+                    );
+                }
+            }
+        }
+        Some(s) if s.consumed => {}
+        Some(s) => {
+            let age = FZ_SEQ.load(Ordering::Relaxed).saturating_sub(s.seq);
+            if s.tid != t.id {
+                static N: AtomicUsize = AtomicUsize::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                    let own = t.kernel_stack_top > 69632
+                        && sp >= t.kernel_stack_top - 69632
+                        && sp < t.kernel_stack_top;
+                    crate::dprintln!(
+                        "[fz-id] CROSS-THREAD sp={:#x} saved_by={} resuming={} age={} saved_ktop={:#x} resuming_ktop={:#x} own_stack={} csum_match={} saved(rip={:#x} cs={:#x} rsp={:#x} ss={:#x}) now(rip={:#x} cs={:#x} rsp={:#x} ss={:#x})",
+                        sp,
+                        s.tid,
+                        t.id,
+                        age,
+                        s.ktop,
+                        t.kernel_stack_top,
+                        own,
+                        s.csum == now,
+                        s.frame[FZ_RIP],
+                        s.frame[FZ_CS],
+                        s.frame[FZ_RSP],
+                        s.frame[FZ_SS],
+                        w[FZ_RIP],
+                        w[FZ_CS],
+                        w[FZ_RSP],
+                        w[FZ_SS]
+                    );
+                }
+            } else if s.csum != now {
+                static N: AtomicUsize = AtomicUsize::new(0);
+                // A stale save whose stack lifetime is over (the thread
+                // exited or the stack VA was recycled) reads as a
+                // checksum mismatch at a later, unrelated resume of the
+                // same sp. Distinguish it from a real post-save write:
+                // the entry's kernel_stack_top must still be THIS
+                // thread's stack for the frame to be the same object.
+                let same_stack = s.ktop != 0 && s.ktop == t.kernel_stack_top;
+                if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                    // Per-word diffs, only the words that differ. Built
+                    // inside the print cap: at most 32 formats per boot.
+                    let mut diffs = alloc::string::String::new();
+                    let mut k = 0;
+                    while k < FZ_WORDS {
+                        if s.frame[k] != w[k] {
+                            if !diffs.is_empty() {
+                                diffs.push(' ');
+                            }
+                            diffs.push_str(&alloc::format!(
+                                "{}:{:#x}->{:#x}",
+                                FZ_WORD_NAMES[k],
+                                s.frame[k],
+                                w[k]
+                            ));
+                        }
+                        k += 1;
+                    }
+                    crate::dprintln!(
+                        "[fz-id] {} sp={:#x} tid={} age={} same_stack={} saved_ktop={:#x} now_ktop={:#x} diffs=[{}] sigmask={:#x} pending={:#x} sstate={:#x}",
+                        if same_stack { "MUTATED" } else { "STALE-REUSE" },
+                        sp,
+                        t.id,
+                        age,
+                        same_stack,
+                        s.ktop,
+                        t.kernel_stack_top,
+                        diffs,
+                        t.sigmask,
+                        t.pending,
+                        sstate
+                    );
+                }
+            } else if s.frame[FZ_CS] == 8 && s.frame[FZ_RIP] < FZ_KTEXT_BASE {
+                // Checksum matches: nothing wrote the frame since the
+                // save -- it was saved bad (explanation (c)).
+                static N: AtomicUsize = AtomicUsize::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                    crate::dprintln!(
+                        "[fz-id] SAVED-BAD sp={:#x} tid={} age={} rip={:#x} cs={:#x} rsp={:#x} ss={:#x}",
+                        sp,
+                        t.id,
+                        age,
+                        s.frame[FZ_RIP],
+                        s.frame[FZ_CS],
+                        s.frame[FZ_RSP],
+                        s.frame[FZ_SS]
+                    );
+                }
+            }
+            fz_consume_entries(sp, s.seq);
+        }
+    }
+}
+
+#[cfg(feature = "diag")]
 fn frame_csum(sp: u64) -> u64 {
     // SAFETY: caller gates sp to HHDM kernel territory, aligned.
     let w = unsafe { core::ptr::read_volatile(sp as *const [u64; 20]) };
@@ -879,11 +1775,21 @@ fn frame_csum(sp: u64) -> u64 {
 
 extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64) -> u64 {
     let sp = timer_tick_on_core_inner(current_stack_ptr, from_yield);
+    // Stash lifetime fix: FAULT_TID/PROC are only valid during the
+    // dispatch's resume window (nested faults inside
+    // resume_with_signals). Leaving them set afterwards makes every
+    // later fault_tid() on this CPU return the last dispatched
+    // thread -- false SAME-CPU/SLEEPMUTEX reentry panics (holder_tid
+    // tags also misattribute). Clear on every tick return; diverge
+    // paths (idle/exit) clear at their entries (idle loop below,
+    // exit funnel in tasks.rs).
+    crate::tasks::fault_stash_clear();
     // TEMP-DIAG (framezero-range): a PICKED return (sp != the live
     // frame of this tick) must land inside the picked thread's own
     // kernel stack. Live returns are exempt (morph windows run on
     // the old stack). Identity pairing is what rip/cs checks cannot
     // see. Delete after FF audit.
+    #[cfg(feature = "diag")]
     if sp != current_stack_ptr && sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
         let cpu = current_cpu_id() as usize;
         let picked = crate::smp::CPUS[cpu].try_lock().and_then(|slot| {
@@ -897,29 +1803,77 @@ extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64
                     core::sync::atomic::AtomicU32::new(0);
                 if NR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
                     crate::dprintln!(
-                        "[framezero-range] tid={} sp={:#x} ktop={:#x} own_stack_ptr={:#x}",
-                        g.id, sp, ktop, g.stack_ptr
+                        "[framezero-range] tid={} sp={:#x} ktop={:#x} prev_saved_sp={:#x}",
+                        g.id, sp, ktop,
+                        FRAME_PREV_SP[cpu].load(core::sync::atomic::Ordering::Relaxed)
                     );
                 }
             }
         }
     }
-    // TEMP-DIAG (framezero timeline): verify returned frame
-    // checksum against the save-time ring (last 32 pairs).
+    // TEMP-DIAG (framezero timeline, T1): verify the returned frame
+    // against the save-time ring. Only an entry whose tid AND
+    // generation match this return is a mutation candidate; a same-sp
+    // match from an older generation (or another owner) is structural
+    // reuse -- the top-of-stack frame slot is rebuilt on every kernel
+    // entry ([framezero-reuse], not [framezero-mut]).
+    #[cfg(feature = "diag")]
     if sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
+        let cpu = current_cpu_id() as usize;
         let now = FRAME_CSUM_IDX.load(core::sync::atomic::Ordering::Relaxed) as usize;
+        let cur_gen = FRAME_GEN[cpu].load(core::sync::atomic::Ordering::Relaxed)
+            | ((cpu as u64) << 56);
+        let saved_tid = FRAME_LAST_TID[cpu].load(core::sync::atomic::Ordering::Relaxed);
         let mut k = 1usize;
         while k <= 256 && k <= now {
             let idx = (now - k) & 255;
             if FRAME_CSUM_SP[idx].load(core::sync::atomic::Ordering::Relaxed) == sp {
                 let want = FRAME_CSUM[idx].load(core::sync::atomic::Ordering::Relaxed);
-                if want != 0 && want != frame_csum(sp) {
+                let e_gen = FRAME_CSUM_GEN[idx].load(core::sync::atomic::Ordering::Relaxed);
+                let e_tid = FRAME_CSUM_TID[idx].load(core::sync::atomic::Ordering::Relaxed);
+                // Owner tid of sp at this return: the live frame is the
+                // interrupted thread (saved this tick); a picked frame
+                // belongs to CPUS[cpu]'s current thread.
+                let owner_tid = if sp == current_stack_ptr {
+                    saved_tid
+                } else {
+                    CPUS[cpu]
+                        .try_lock()
+                        .and_then(|slot| slot.as_ref().and_then(|c| c.current.clone()))
+                        // SAFETY: id is immutable after Thread::new and
+                        // the handle keeps the allocation alive; read
+                        // via data_ptr to avoid Thread.lock() in the
+                        // tick path (AGENTS §16.12 class).
+                        .map(|th| unsafe { (*th.data_ptr()).id })
+                        .unwrap_or(u64::MAX)
+                };
+                let same_identity = e_gen == cur_gen && e_tid == owner_tid && e_tid != u64::MAX;
+                // Only a changed frame is evidence; an unchanged cross-gen
+                // match is plain reuse.
+                let csum_changed = want != 0 && want != frame_csum(sp);
+                // A live return with no save this tick (Thread try_lock
+                // deferral) has no trusted baseline: the ring entry may
+                // predate the frame now at sp (structural false positive).
+                let baseline_ok = sp != current_stack_ptr || saved_tid != u64::MAX;
+                if baseline_ok && !same_identity {
+                    static NR: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if csum_changed && NR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+                        crate::dprintln!(
+                            "[framezero-reuse] sp={:#x} saved_tid={} owner_tid={} saved_gen={:#x} cur_gen={:#x} age={} saved_csum={:#x} now_csum={:#x}",
+                            sp, e_tid, owner_tid, e_gen, cur_gen, k, want, frame_csum(sp)
+                        );
+                        // Any stamp on this frame names a mutator that
+                        // ran across generations (the T2 signal).
+                        crate::tasks::dump_frame_writers(sp, true);
+                    }
+                } else if baseline_ok && csum_changed {
                     static NM: core::sync::atomic::AtomicU32 =
                         core::sync::atomic::AtomicU32::new(0);
                     if NM.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
                         crate::dprintln!(
-                            "[framezero-mut] sp={:#x} saved_csum={:#x} now_csum={:#x} age={}",
-                            sp, want, frame_csum(sp), k
+                            "[framezero-mut] sp={:#x} tid={} saved_csum={:#x} now_csum={:#x} age={}",
+                            sp, e_tid, want, frame_csum(sp), k
                         );
                         // TEMP-DIAG: dump current words -- the anomalous
                         // slot (zeroed/shifted) localizes the writer.
@@ -929,6 +1883,55 @@ extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64
                             "[framezero-mut] w0={:#x} w3={:#x} w11={:#x} w14={:#x} w15rip={:#x} w16cs={:#x} w17fl={:#x}",
                             w[0], w[3], w[11], w[14], w[15], w[16], w[17]
                         );
+                        // TEMP-DIAG (T4 alias audit): the frame page
+                        // must be kernel-only with refcount 1. A USER
+                        // leaf or rc>1 proves a PTE/COW alias (H3);
+                        // healthy meta + no writer stamp points at a
+                        // stale stack_ptr dispatch (H1). Resolve the
+                        // PFN from the leaf's physical address (the
+                        // stack's HHDM identity is not assumed).
+                        let page = sp & !0xfffu64;
+                        let pte = crate::memory::space::probe_leaf_pte(
+                            crate::arch::x86_64::cpu::read_cr3(),
+                            sp,
+                        );
+                        match pte {
+                            Some((bits, phys)) => {
+                                crate::dprintln!(
+                                    "[framezero-alias] page={:#x} pte={:#x} phys={:#x} user={} rw={}",
+                                    page,
+                                    bits,
+                                    phys,
+                                    bits & 4 != 0,
+                                    bits & 2 != 0
+                                );
+                                let pfn = (phys >> 12) as usize;
+                                match crate::memory::frame::page_meta_diag_words(pfn) {
+                                    Some((st, rc, pcp, fl)) => crate::dprintln!(
+                                        "[framezero-alias] pfn={:#x} state={} rc={} in_pcp={} flags={:#x}",
+                                        pfn, st, rc, pcp, fl
+                                    ),
+                                    None => crate::dprintln!(
+                                        "[framezero-alias] pfn={:#x} <no meta>",
+                                        pfn
+                                    ),
+                                }
+                            }
+                            None => crate::dprintln!("[framezero-alias] page={:#x} pte=<none>", page),
+                        }
+                        // TEMP-DIAG (T2): name the saved-frame writer.
+                        crate::tasks::dump_frame_writers(sp, false);
+                        // TEMP-DIAG: arm DR watchpoint on this frame
+                        // (one-shot; #DB handler names the writer).
+                        if !WP_ARMED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                            WP_SP.store(sp, core::sync::atomic::Ordering::Relaxed);
+                            crate::dprintln!(
+                                "[wp-arm] sp={:#x} tid={} ring_tid={}",
+                                sp,
+                                crate::tasks::fault_tid(),
+                                e_tid
+                            );
+                        }
                     }
                 }
                 break;
@@ -940,6 +1943,7 @@ extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64
     // deterministic FF-main stack range (top 0xffff8000781f1000 in
     // all ffh_v15+ runs) so the faulting return is in the log with
     // live/picked + from_yield context. Delete after FF audit.
+    #[cfg(feature = "diag")]
     if sp >= 0xffff_8000_0781_0000u64.wrapping_sub(69632)
         && sp < 0xffff_8000_0781_0000u64
         && sp & 7 == 0
@@ -1004,6 +2008,11 @@ extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64
             }
         }
     }
+    // TEMP-DIAG (fz-id): the tick return is the iretq tail for
+    // live-frame returns too (they bypass resume_with_signals); consume
+    // the entry so a later reuse of this stack address cannot fire it.
+    #[cfg(feature = "diag")]
+    fz_consume_sp(sp);
     sp
 }
 
@@ -1013,6 +2022,31 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
     // no_preempt early return below so a CPU spinning in a shootdown
     // wait still reads as alive to a peer's timeout confirmation.
     CPU_HEARTBEATS[current_cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
+    // TEMP-DIAG (T1): no save yet this tick; the save block below
+    // stamps the tid that the checked return may trust.
+    #[cfg(feature = "diag")]
+    FRAME_LAST_TID[current_cpu_id() as usize].store(u64::MAX, Ordering::Relaxed);
+    // TEMP-DIAG framezero watchpoint maintenance (see WP_ARMED).
+    #[cfg(feature = "diag")]
+    {
+        let cpu = current_cpu_id() as usize;
+        if WP_ARMED.load(Ordering::Relaxed) {
+            if !WP_PROG[cpu].load(Ordering::Relaxed) {
+                wp_program(WP_SP.load(Ordering::Relaxed));
+                WP_PROG[cpu].store(true, Ordering::Relaxed);
+            }
+        } else if WP_PROG[cpu].load(Ordering::Relaxed) {
+            WP_PROG[cpu].store(false, Ordering::Relaxed);
+            unsafe {
+                core::arch::asm!(
+                    "xor eax, eax",
+                    "mov dr7, rax",
+                    "mov dr6, rax",
+                    options(nostack)
+                );
+            }
+        }
+    }
     // Shootdown wait in progress on this CPU: tick accounting already
     // happened in the handler; do not schedule away (nested fault ->
     // nested shootdown -> same-CPU lock reentry). IPIs still land.
@@ -1020,7 +2054,16 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
         return current_stack_ptr;
     }
     let cpu_id = current_cpu_id();
-    let mut cpu_slot = CPUS[cpu_id as usize].lock();
+    // try_lock deferral (v100 FF FRAME deadlock): the interrupted
+    // context on this CPU may hold CPUS[me] across a slab free
+    // (with_current_process); a blocking acquire here self-deadlocks
+    // the tick with IF=0 (FRAME held by the interrupted epilogue).
+    // Defer preemption one tick: return the live frame; the timer
+    // was already rearmed by the handler before this call.
+    let mut cpu_slot = match CPUS[cpu_id as usize].try_lock() {
+        Some(g) => g,
+        None => return current_stack_ptr,
+    };
 
     if let Some(current) = take_current_atomic(cpu_slot.as_mut().unwrap()) {
         // Dead sibling (exec purge marked it while it was current
@@ -1038,12 +2081,58 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
         // run on *every* tick, including the int 0x81 yield path: a thread that
         // blocks before the first timer tick (e.g. sh on stdin) would otherwise
         // keep the consumed exec frame and double-fault on re-dispatch.
-        current.lock().stack_ptr = current_stack_ptr;
-        // TEMP-DIAG (framezero timeline): record (sp, csum).
+        // try_lock deferral (same class as cpu_slot above): if the
+        // interrupted context holds this Thread lock on this CPU,
+        // reinstall current and return the live frame unchanged.
+        // Scoped so the guard drops before `current` moves below.
+        let mut saved_tid = u64::MAX;
+        let saved_ok = {
+            match current.try_lock() {
+                Some(mut g) => {
+                    // Pre-overwrite value for the [framezero-range] print
+                    // (the post-assign read made own_stack_ptr tautological).
+                    #[cfg(feature = "diag")]
+                    FRAME_PREV_SP[current_cpu_id() as usize]
+                        .store(g.stack_ptr, core::sync::atomic::Ordering::Relaxed);
+                    g.stack_ptr = current_stack_ptr;
+                    saved_tid = g.id;
+                    // TEMP-DIAG (fz-id): record the saved frame identity
+                    // + iretq words for verification at the resume funnel.
+                    #[cfg(feature = "diag")]
+                    fz_record_save(current_stack_ptr, g.id, g.kernel_stack_top);
+                    true
+                }
+                None => false,
+            }
+        };
+        // saved_tid feeds the diag timeline ring only; keep it "read" in
+        // default builds so its assignment is not dead-store-warned.
+        #[cfg(not(feature = "diag"))]
+        let _ = saved_tid;
+        if !saved_ok {
+            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(current));
+            return current_stack_ptr;
+        }
+        // TEMP-DIAG (framezero timeline, T1): record (sp, tid,
+        // generation, csum). Generation is per-CPU and bumped once per
+        // save; a return only trusts entries from its own generation.
+        #[cfg(feature = "diag")]
         if current_stack_ptr >= 0xffff_8000_0000_0000 && current_stack_ptr & 7 == 0 {
-            let idx = FRAME_CSUM_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as usize & 255;
+            let cpu = current_cpu_id() as usize;
+            let generation = (FRAME_GEN[cpu]
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1))
+                | ((cpu as u64) << 56);
+            let idx =
+                FRAME_CSUM_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as usize & 255;
             FRAME_CSUM_SP[idx].store(current_stack_ptr, core::sync::atomic::Ordering::Relaxed);
-            FRAME_CSUM[idx].store(frame_csum(current_stack_ptr), core::sync::atomic::Ordering::Relaxed);
+            FRAME_CSUM_TID[idx].store(saved_tid, core::sync::atomic::Ordering::Relaxed);
+            FRAME_CSUM_GEN[idx].store(generation, core::sync::atomic::Ordering::Relaxed);
+            FRAME_LAST_TID[cpu].store(saved_tid, core::sync::atomic::Ordering::Relaxed);
+            FRAME_CSUM[idx].store(
+                frame_csum(current_stack_ptr),
+                core::sync::atomic::Ordering::Relaxed,
+            );
         }
         // TEMP-DIAG (framesave-bad): validate the just-saved frame.
         // A tick-saved frame is born of the handler push above, so
@@ -1051,6 +2140,7 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
         // was already running on a forged/corrupt frame (birth
         // defect upstream) -- distinguishing that from post-save
         // corruption of a parked frame. Delete after FF audit.
+        #[cfg(feature = "diag")]
         {
             let sp = current_stack_ptr;
             if sp >= 0xffff_8000_0000_0000 && sp & 7 == 0 {
@@ -1061,12 +2151,32 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                 // thread's own kernel-stack allocation. A valid-shaped
                 // frame at a foreign stack (gs:[0] stale / cross-paired
                 // save) passes rip/cs checks but fails this.
-                let ktop = current.lock().kernel_stack_top;
+                let (tid, ktop, rcpu, sstate) = {
+                    let g = current.lock();
+                    (
+                        g.id,
+                        g.kernel_stack_top,
+                        g.running_cpu.load(Ordering::Relaxed),
+                        g.sched_state.load(Ordering::Relaxed) & 0xff,
+                    )
+                };
                 // tid1 (init) legitimately runs on the bootstrap stack
                 // outside its kernel_stack_top range -- exempt it from
                 // the range arm only (rip/cs arms still apply).
-                let in_own = current.lock().id == 1
+                let in_own = tid == 1
                     || (ktop > 69632 && sp >= ktop - 69632 && sp < ktop);
+                // Which CPU's idle stack is sp in, if any? The idle
+                // loop can leave a stale `current` installed while
+                // running on the idle stack; that window is benign and
+                // must be told apart from a real foreign-stack run.
+                let mut idle_cpu = u64::MAX;
+                for ci in 0..MAX_CPUS {
+                    let top = IDLE_STACK_TOPS[ci].load(Ordering::Relaxed);
+                    if top > 69632 && sp >= top - 69632 && sp < top {
+                        idle_cpu = ci as u64;
+                        break;
+                    }
+                }
                 let bad = (ctx.cs == 8 && ctx.rip < 0xffff_ffff_8000_0000)
                     || (ctx.cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64
                         && ctx.rip == 0)
@@ -1078,8 +2188,9 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         core::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
                         crate::dprintln!(
-                            "[framesave-bad] tid={} sp={:#x} rip={:#x} cs={:#x} rsp={:#x} ktop={:#x} in_own={}",
-                            current.lock().id, sp, ctx.rip, ctx.cs, ctx.rsp, ktop, in_own
+                            "[framesave-bad] tid={} sp={:#x} rip={:#x} cs={:#x} rsp={:#x} ktop={:#x} in_own={} no_preempt={} running_cpu={} sstate={} idle_cpu={}",
+                            tid, sp, ctx.rip, ctx.cs, ctx.rsp, ktop, in_own,
+                            with_cpu_state(|st| st.no_preempt), rcpu, sstate, idle_cpu
                         );
                     }
                 }
@@ -1099,10 +2210,22 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     g.last_account_tsc = now_tsc;
                     0u64
                 } else {
-                    let d = now_tsc.wrapping_sub(g.last_account_tsc)
-                        / crate::prof::tsc_khz().max(1);
+                    let khz = crate::prof::tsc_khz().max(1);
+                    // Remainder-preserving accounting (v84 prevwin
+                    // livelock): snap the base to dispatch time only
+                    // after a >1ms gap (thread was preempted/sleeping
+                    // -- not chargeable); same-thread continuations
+                    // keep the sub-ms remainder so 750us MIN_RUN ticks
+                    // still accumulate into whole-ms charges.
+                    if g.last_sched_in_tsc > g.last_account_tsc.wrapping_add(khz) {
+                        g.last_account_tsc = g.last_sched_in_tsc;
+                    }
+                    let d = now_tsc.wrapping_sub(g.last_account_tsc) / khz;
                     if d > 0 {
-                        g.last_account_tsc = now_tsc;
+                        // Advance by the CHARGED amount only; the
+                        // sub-ms remainder stays for the next tick.
+                        g.last_account_tsc =
+                            g.last_account_tsc.wrapping_add(d.saturating_mul(khz));
                     }
                     d
                 }
@@ -1110,6 +2233,12 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
             if elapsed_ms > 0 {
                 crate::sched::sched_account(&current, elapsed_ms);
             }
+        }
+
+        // TEMP-DIAG: periodic lost-thread scan (CPU0 only).
+        #[cfg(feature = "diag")]
+        if cpu_id == 0 {
+            diag_scan_lost_threads(current.lock().id);
         }
 
         // Check if the current thread requested to be blocked
@@ -1189,11 +2318,18 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     // Register-then-recheck: push first, then probe for a
                     // zombie. Exit sets zombie status before its queue
                     // sweep, so either the probe sees it here or the
-                    // sweep drains us after the push. try_lock on the
-                    // process (innermost, AGENTS §1); on contention
-                    // assume no zombie -- the sweep/next tick catches up.
+                    // sweep drains us after the push. Blocking lock on
+                    // the process (innermost, AGENTS §1): try_lock +
+                    // assume-no-zombie loses the wake forever when the
+                    // sweep already ran (v98 vmstress stall).
                     crate::tasks::CHILD_WAIT_QUEUE.lock().push_back(current.clone());
-                    let has_zombie = parked_handle.as_ref().unwrap().lock().process.try_lock().map(|p| p.children.iter().any(|c| c.lock().status == crate::tasks::ProcessStatus::Zombie)).unwrap_or(false);
+                    // Blocking lock (not try_lock): assuming no-zombie
+                    // on contention loses the wake forever when the
+                    // exit sweep already ran (v98 vmstress stall:
+                    // leader asleep in ChildWait beside its zombie).
+                    // Order: cpu_slot -> Thread -> process (innermost,
+                    // AGENTS S1); parent->child matches sys_wait4.
+                    let has_zombie = parked_handle.as_ref().unwrap().lock().process.lock().children.iter().any(|c| c.lock().status == crate::tasks::ProcessStatus::Zombie);
                     if has_zombie {
                         let cur = parked_handle.take().unwrap();
                         crate::tasks::remove_thread_from_wait_queue(&cur, &target);
@@ -1416,13 +2552,24 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                 // re-check (signal may have landed between the ioctl's
                 // fast-path check and this park). Signal path wakes via
                 // wake_syncoff_waiters; deadline expiry via the tick sweep.
-                crate::tasks::PendingBlock::Syncobj { handle, .. } => {
+                crate::tasks::PendingBlock::Syncobj { file_id, handle, .. } => {
                     let mut wq = crate::tasks::SYNCOBJ_WAIT_QUEUE.lock();
                     wq.push_back(current);
-                    let signaled = crate::drivers::drm::syncobj::SYNCOBJS
-                        .try_lock()
-                        .map(|m| m.get(&handle).map(|s| s.lock().is_signaled()).unwrap_or(true))
-                        .unwrap_or(false);
+                    // The block carries the DRM file id and the handle, so
+                    // resolve the exact per-file table the wait came from.
+                    // try-locks only: this runs under the wait queue, and a
+                    // contended lock must never block here -- treat it as
+                    // "not signaled" and let the signaller's wake find us
+                    // queued above. A handle no table owns can never be
+                    // signalled again: resume so the wait loop takes its
+                    // EINVAL branch.
+                    let signaled = match crate::drivers::drm::syncobj::lookup_file_try(file_id, handle) {
+                        Some(Some(obj)) => {
+                            obj.try_lock().map(|g| g.is_signaled()).unwrap_or(false)
+                        }
+                        Some(None) => true,
+                        None => false,
+                    };
                     if signaled {
                         // Identity-checked pop (SocketWait-arm precedent):
                         // a peer CPU parking after us would otherwise hand
@@ -1504,14 +2651,46 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         return current_stack_ptr;
                     }
                 }
+                // Sleeping LinuxKPI mutex (`kpi_mutex_lock`): register on
+                // MUTEX_WAIT_QUEUE first, then re-check the owner word
+                // (register-then-recheck lost-wakeup closure, PipeWait
+                // shape). An unlock racing the push either drains us in
+                // `wake_kpi_mutex_waiters` (claim; WAKE_PENDING consumed
+                // at the fallthrough) or releases the owner before our
+                // probe (resume here; the hook loop retries its CAS).
+                // `kpi_mutex_owner_free` is one atomic load: no lock
+                // beyond the queue is taken here (§1: CPUS -> wait queue).
+                crate::tasks::PendingBlock::KpiMutex { addr } => {
+                    let mut wq = crate::tasks::MUTEX_WAIT_QUEUE.lock();
+                    wq.push_back(current);
+                    if crate::linuxkpi::hooks::kpi_mutex_owner_free(addr) {
+                        let still_ours = wq.back().map_or(false, |t| {
+                            alloc::sync::Arc::ptr_eq(
+                                t,
+                                parked_handle.as_ref().unwrap(),
+                            )
+                        });
+                        if still_ours {
+                            let resumed = wq.pop_back().unwrap();
+                            drop(wq);
+                            resumed.lock().pending_block = None;
+                            crate::sched_rq::clear_wake_pending(&resumed);
+                            install_current_atomic(cpu_slot.as_mut().unwrap(), Some(resumed));
+                            return current_stack_ptr;
+                        }
+                    }
+                }
             }
 
             // Parked: the match pushed `current` into its wait queue
-            // and no recheck resumed it. Transition to SLEEPING via
-            // try_sleep's CAS loop -- a wake racing this park either
-            // sets WAKE_PENDING (resume in place below), links the
-            // thread Runnable (waker drain won; dispatch normally),
-            // or loses to the CAS (truly asleep in its wait queue).
+            // and no recheck resumed it. The RUNNING->SLEEPING CAS is
+            // DEFERRED to finish_switch (after `mov rsp` left this
+            // thread's kernel stack): until then the thread stays
+            // RUNNING, so a wake racing this park only sets
+            // WAKE_PENDING (enqueue's RUNNING arm never links) and no
+            // peer CPU can dispatch a stack this CPU still executes
+            // on. finish_switch performs the sleep CAS, or requeues the
+            // thread when a wake raced it.
             // Dead (exec purge raced) counts as raced: unqueue +
             // resume; the next tick's Dead-current check exits it.
             // A pending_block already cleared by a mid-park sweep
@@ -1525,7 +2704,8 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     } else if st == crate::sched_rq::ST_DEAD || h.lock().pending_block.is_none() {
                         1
                     } else {
-                        crate::sched_rq::try_sleep(h)
+                        // Park committed; sleep CAS happens post-switch.
+                        0
                     }
                 };
                 if outcome == 1 {
@@ -1536,8 +2716,15 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     install_current_atomic(cpu_slot.as_mut().unwrap(), Some(h));
                     return current_stack_ptr;
                 }
-                // outcome 0 (asleep in queue) or 2 (runnable, waker
-                // linked it): fall through to dispatch either way.
+                if outcome == 0 {
+                    stash_park(cpu_id as usize, parked_handle.take().unwrap());
+                }
+                // outcome 2 (runnable, waker linked it): fall through to
+                // dispatch. Not reachable through a live stack: enqueue
+                // only links RUNNING under `preempt`, and every preempt
+                // enqueue runs either from finish_switch (already off the
+                // stack) or on a thread that is not executing. Kept as
+                // before for the belt-and-suspenders case.
             }
 
             // Scope the guard: a scrutinee-temporary guard would live
@@ -1716,7 +2903,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
             let (is_zombie, curr_id, schedin_vr, schedin_tsc, schedin_dl) = {
                 let g = current.lock();
                 let proc = g.process.clone();
-                let z = proc.lock().status == crate::tasks::ProcessStatus::Zombie;
+                // try_lock (v99 FF deadlock): interrupted syscall
+                // frame may hold proc.lock on this CPU across a slab
+                // free; defer the zombie verdict a tick on contention.
+                let z = proc.try_lock().map_or(false, |p| p.status == crate::tasks::ProcessStatus::Zombie);
                 (z, g.id, g.vruntime_at_sched_in, g.last_sched_in_tsc, g.sched_deadline)
             };
             if !is_zombie {
@@ -1742,11 +2932,20 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         .lock()
                         .peek()
                         .map(|h| h.lock().sched_deadline);
-                    // Heap fallback deleted: the global heap is empty by
-                    // construction (enqueue goes to per-CPU RQs); the
-                    // local candidate is the only preemption probe.
+                    // Heap fallback deleted (P3: the global heap no longer
+                    // exists; enqueue goes to per-CPU RQs); the local
+                    // candidate is the only preemption probe.
                     let better = matches!(local_dl, Some(dl) if dl < schedin_dl);
                     if !better {
+                        // TEMP-DIAG: MIN_RUN livelock detector (v77:
+                        // tid5 linked+usable yet never picked).
+                        #[cfg(feature = "diag")]
+                        if curr_id >= 90 {
+                            static NMR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                            if NMR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                                crate::dprintln!("[minrun-ret] tid={} ran_tsc={} local_dl={:?} schedin_dl={}", curr_id, ran_tsc, local_dl, schedin_dl);
+                            }
+                        }
                         // Slice-end arming (Ferrite set_slice_end): fire
                         // the next tick exactly at MIN_RUN expiry for
                         // this dispatch instead of relying on the <=4ms
@@ -1757,7 +2956,11 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         return current_stack_ptr;
                     }
                 }
-                crate::sched::rq_push(cpu_id as usize, &current, true);
+                // Prev competes in place via pick_next_prev below
+                // (inserted+erased inside that call under the rq
+                // lock; gated on ST_RUNNING). No pre-link here:
+                // linking prev across the pick window let peers
+                // erase/steal it mid-flight (baseline deviation).
             }
 
             // Pick-and-dispatch loop.
@@ -1784,16 +2987,28 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                 // RQS lock into it.
                 let next = match preset_next.take() {
                     Some(p) => p,
-                    None => match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
+                    None => match { crate::sched::RQS[cpu_id as usize].lock().pick_next_prev(if crate::sched_rq::state_of(&current) == crate::sched_rq::ST_RUNNING { Some(&current) } else { None }) } {
                     Some(n) => n,
                     None => {
-                        // Nothing runnable. `current` was enqueued above
-                        // unless it is a zombie, so `None` means either the
-                        // process died or every queued thread belongs to a
-                        // stopped process (pick_next skips those). Either way
-                        // there is nothing to iretq into -- returning
-                        // `current_stack_ptr` here would resume a thread the
-                        // scheduler just refused to hand out. Park instead.
+                        // Nothing runnable: either the process died or
+                        // every candidate belongs to a stopped process
+                        // (pick skips those). Either way there is nothing
+                        // to iretq into -- returning `current_stack_ptr`
+                        // here would resume a thread the scheduler just
+                        // refused to hand out. Park instead.
+                        // TEMP-DIAG: prev-lost detector (step 3 handoff
+                        // is the eventual fix for unlinked prev here).
+                        #[cfg(feature = "diag")]
+                        {
+                            static NNL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                            if NNL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+                                crate::dprintln!("[tick-none] curr_tid={} state={}", curr_id, crate::sched_rq::state_of(&current));
+                            }
+                        }
+                        // Finish-switch stash: prev competed
+                        // virtually (unlinked); idle entry flushes
+                        // the stash on the idle stack (post-switch).
+                        stash_prev(cpu_id as usize, current.clone());
                         install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                         drop(cpu_slot);
                         unsafe {
@@ -1811,13 +3026,21 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     }
                 };
                 crate::tasks::check_thread(&next.lock(), "cfs-pop");
+                // TEMP-DIAG: did pick ever hand us tid5? (v77 bisect)
+                #[cfg(feature = "diag")]
+                if next.lock().id == 5 {
+                    static NP5: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if NP5.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                        crate::dprintln!("[pick-tid5] curr_tid={} from_yield={}", curr_id, from_yield);
+                    }
+                }
                 if !resume_frame_usable(&next) {
                     if alloc::sync::Arc::ptr_eq(&next, &current) {
                         // No persistent resume frame exists yet, so the live
                         // frame on this kernel stack IS this thread's resume
                         // point. Keep it `current` and return; it must NOT stay
                         // in the run queue, or a thread that is both `current`
-                        // and enqueued trips INV3 the moment it parks.
+                        // and enqueued is double-owned the moment it parks.
                         install_current_atomic(cpu_slot.as_mut().unwrap(), Some(next));
                         return current_stack_ptr;
                     }
@@ -1825,6 +3048,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     // and while it does it is always `current`. Re-queue and
                     // park rather than resume the wrong context.
                     { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
+                    // Finish-switch stash for prev (see None arm).
+                    if !alloc::sync::Arc::ptr_eq(&next, &current) {
+                        stash_prev(cpu_id as usize, current.clone());
+                    }
                     install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                     drop(cpu_slot);
                     unsafe {
@@ -1861,7 +3088,9 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         yield_excluded = true;
                         match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
                             Some(other) => {
-                                crate::sched::rq_push(cpu_id as usize, &next, true);
+                                // No synchronous requeue: prev stays
+                                // virtual this tick; the final dispatch
+                                // tail stashes it for finish_switch.
                                 preset_next = Some(other);
                                 continue;
                             }
@@ -1972,6 +3201,23 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     Err(code) => {
                         // Stash stays set for exit's clear_child_tid write;
                         // exit_group clears it afterwards.
+                        // TEMP-DIAG: prev-lost detector for the Die
+                        // diverge. Finish-enqueue prev before the
+                        // exit path diverges: prev competed virtually
+                        // (unlinked), and the exit funnel never
+                        // returns here (v82 tick-die wedge).
+                        if !alloc::sync::Arc::ptr_eq(&next, &current) {
+                            #[cfg(feature = "diag")]
+                            {
+                                static NDL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                                if NDL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+                                    crate::dprintln!("[tick-die] prev_tid={} winner_tid={} code={}", current.lock().id, next.lock().id, code);
+                                }
+                            }
+                            // Stash: consumed by the exit funnel's
+                            // switch_to_stack_and_iretq hook.
+                            stash_prev(cpu_id as usize, current.clone());
+                        }
                         let t = next;
                         drop(cpu_slot);
                         crate::tasks::set_current_thread(Some(t));
@@ -1983,8 +3229,18 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                 };
 
                 let new_rsp = sp;
+                let next_is_prev =
+                    alloc::sync::Arc::ptr_eq(&next, &current);
                 next.lock().fpu_restore();
                 install_current_atomic(cpu_slot.as_mut().unwrap(), Some(next));
+                // Switch-away: prev competed virtually (unlinked,
+                // still ST_RUNNING). Stash it; finish_switch enqueues
+                // it after the naked handler switches RSP to next's
+                // stack, so it never becomes runnable while this CPU
+                // still executes on prev's kernel stack.
+                if !next_is_prev {
+                    stash_prev(cpu_id as usize, current.clone());
+                }
                 return new_rsp;
             }
         }
@@ -2063,8 +3319,18 @@ extern "C" fn idle_stack_top_for(cpu: u64) -> u64 {
 }
 
 pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
+    // Post-switch stash flush (idle stack): enqueue any prev the
+    // tick stashed before diverging here.
+    finish_switch();
+    // Stash may survive a tick that diverged into idle (checked-
+    // wrapper clear never ran); clear for idle-context lock tags.
+    crate::tasks::fault_stash_clear();
     clear_active_mm(my_id);
     loop {
+        // Deferred address-space teardown (queued by a Process Drop that
+        // ran inside a read-held fault path). Idle context holds no locks,
+        // so this is the safe place to take mm-WRITE and free the space.
+        crate::memory::space::drain_deferred_address_space_destroy();
         // Liveness heartbeat (see CPU_HEARTBEATS): an idling CPU loops
         // at least once per LAPIC tick wake (~1 ms via the hlt below).
         CPU_HEARTBEATS[my_id].fetch_add(1, Ordering::Relaxed);
@@ -2076,13 +3342,12 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         // Take the lock first so that the empty-queue check and the baseline
         // snapshot are atomic with respect to producers.
         let baseline = loop {
-            // Per-CPU RQ first (steal-aware pick), then the global queue
-            // (legacy fallback during migration), then steal.
+            // Per-CPU RQ first (steal-aware pick), then steal.
             let local_pick = {
                 let mut rq = crate::sched::RQS[my_id].lock();
                 rq.pick_next()
             };
-            let t = match local_pick.or_else(|| crate::tasks::SCHEDULER.lock().pop_front()) {
+            let t = match local_pick.or_else(|| { crate::sched::RQS[my_id].lock().pick_next() }) {
                 Some(t) => t,
                 None => match crate::sched::try_steal(my_id) {
                     Some(t) => t,
@@ -2090,14 +3355,17 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
                 },
             };
             if !resume_frame_usable(&t) {
-                crate::tasks::SCHEDULER.lock().push_front(t);
+                {
+                    t.lock().vruntime = crate::sched::MIN_VRUNTIME.load(Ordering::Relaxed);
+                    crate::sched::rq_push(my_id, &t, true);
+                }
                 break RUNNABLE_COUNT.load(Ordering::Acquire);
             }
             // Locks dropped before dispatching.
             crate::tasks::check_thread(&t.lock(), "idle-pop");
             if run_thread_on_core(my_id, t) {
                 // iretq'd into the thread; returns here only after a timer
-                // tick parks it back in SCHEDULER. Re-scan from the top.
+                // tick parks it back on the RQ. Re-scan from the top.
                 continue;
             }
             // The thread turned out to be stopped and has been re-queued by
@@ -2138,6 +3406,13 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
                 crate::prof::dump();
             }
         }
+        // TEMP-DIAG lost-thread scan (idle context): the tick-side
+        // call is skipped whenever a CPU has no current (all-idle
+        // wedge shape), so idle iterations run it too (time-gated
+        // inside, deduped with the tick-side call).
+        #[cfg(feature = "diag")]
+        diag_scan_lost_threads(u64::MAX);
+        #[cfg(feature = "diag")]
         {
             static LAST_DUMP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
             let now_t = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -2145,6 +3420,13 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
             if now_t >= last + 16384 {
                 LAST_DUMP.store(now_t, core::sync::atomic::Ordering::Relaxed);
                 crate::tasks::dump_thread_states("idle-periodic");
+                // TEMP-DIAG: buddy live-accounting trajectory
+                // (post-exit frame leak hunt; chromium v171 showed
+                // ~1M pages live after process exit).
+                if let Some(g) = crate::memory::FRAME_ALLOCATOR.try_lock() {
+                    let (ac, dc) = g.alloc_stats();
+                    crate::dprintln!("[buddy-live] alloc={} dealloc={} live={} free_blocks={}", ac, dc, ac.wrapping_sub(dc), g.free_count());
+                }
             }
         }
         // Timed-wait expiry + POSIX timers + GPU fence reaping
@@ -2187,9 +3469,9 @@ fn ap_idle_loop() -> ! {
 
 /// Switches AP `my_id` into thread `t` (mirror of the BSP timer switch body for
 /// the runnable path). Returns when `t` is preempted (its timer tick parks it
-/// back into `SCHEDULER`).
+/// back on the RQ).
 ///
-/// `t` was already removed from `SCHEDULER` by the caller under the lock, so it
+/// `t` was already removed from its RQ by the caller under the lock, so it
 /// is exclusively owned here; installing it into `current` keeps it owned by
 /// exactly this core until a later tick moves it back to the queue.
 ///
@@ -2294,10 +3576,7 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
         // it, which surfaced as a double fault once the doomed thread's exit
         // path ran on a process the parent still considered stopped.
         Err(STOPPED) => {
-            {
-                let mut q = crate::tasks::SCHEDULER.lock();
-                q.enqueue(t);
-            }
+            crate::sched::rq_push(my_id, &t, true);
             drop(cpu_slot);
             return false;
         }
@@ -2549,7 +3828,7 @@ fn shootdown_common(
                                 tid,
                                 st,
                                 crate::memory::FRAME_ALLOCATOR.is_locked(),
-                                crate::memory::space::PAGE_TABLE_INSTALL_LOCK.is_locked(),
+                                crate::memory::space::any_ptl_locked(),
                             );
                         }
                         None => crate::dprintln!("  [shootdown-timeout] cpu{} idle/no-current", cpu),

@@ -11,8 +11,13 @@
 //!     ├── Connectors   – physical ports (HDMI-A)
 //!     ├── Framebuffers – registered pixel-format buffers
 //!     └── DumbBuffers  – CPU-accessible BGRA dumb render targets
+//!
+//! One card, one driver: VirtIO-GPU when the PCI device is present, else
+//! `simpledrm` driving the firmware (UEFI GOP) framebuffer (`simpledrm.rs`).
+//! Both share every ioctl handler in this module.
 
 pub mod kms;
+pub mod simpledrm;
 pub mod sync_file;
 pub mod syncobj;
 pub mod types;
@@ -62,6 +67,7 @@ pub fn trace() -> bool {
     crate::trace::trace_enabled(crate::trace::TraceId::Gpu)
 }
 use crate::drivers::virtio::gpu::VirtioGpuRect;
+use self::simpledrm::{blit_dumb_rows_to_gop, blit_dumb_to_gop};
 use self::virtgpu::VIRTGPU_MANAGER;
 use crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU;
 
@@ -72,9 +78,79 @@ const ENOMEM: u64 = (-12i64) as u64;
 const ENOENT: u64 = (-2i64) as u64;
 const ENOSYS: u64 = (-38i64) as u64;
 const ETIMEDOUT: u64 = (-110i64) as u64;
+/// `MODE_CLOSEFB` on a framebuffer still bound to a CRTC/plane.
+const EBUSY: u64 = (-16i64) as u64;
 /// Upstream's `framebuffer_check` answers ERANGE when the framebuffer extent
 /// is not representable (`drm_framebuffer.c`).
 const ERANGE: u64 = (-34i64) as u64;
+
+// ── ABI requests not (yet) exported by the `drm-uapi` crate ─────────────────
+//
+// GETFB2 / CLOSEFB / OBJ_SETPROPERTY arrived after the pinned set in
+// `crates/drm-uapi/src/lib.rs` was written. That crate is outside this
+// worker's file scope, so the numbers are encoded here with the same
+// `<asm-generic/ioctl.h>` arithmetic it uses -- direction, 'd', request
+// number and `size_of` of the payload struct -- and each is pinned below to
+// the value the system `<drm/drm.h>` expands to (verified with the C
+// preprocessor). When `drm-uapi` grows them, move this block there and
+// delete it: never hand-write the hex literal at a use site (AGENTS §0).
+
+const IOC_NRBITS: u32 = 8;
+const IOC_TYPEBITS: u32 = 8;
+const IOC_SIZEBITS: u32 = 14;
+const IOC_NRSHIFT: u32 = 0;
+const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
+const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
+const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
+const IOC_READ: u32 = 2;
+const IOC_WRITE: u32 = 1;
+
+/// `_IOWR('d', nr, size)` -- the encoding every DRM request below uses.
+const fn ioc_rw(nr: u32, size: u32) -> u64 {
+    (((IOC_READ | IOC_WRITE) << IOC_DIRSHIFT)
+        | ((b'd' as u32) << IOC_TYPESHIFT)
+        | (nr << IOC_NRSHIFT)
+        | (size << IOC_SIZESHIFT)) as u64
+}
+
+/// `struct drm_mode_closefb` (`<drm/drm_mode.h>`): fb id plus a zero pad.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeCloseFb {
+    fb_id: u32,
+    pad: u32,
+}
+
+/// `struct drm_mode_obj_set_property` (`<drm/drm_mode.h>`). Note `value` is
+/// `__u64` -- the struct is 24 bytes, not the 16 a `u32` value would give.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeObjSetProperty {
+    value: u64,
+    prop_id: u32,
+    obj_id: u32,
+    obj_type: u32,
+}
+
+/// `DRM_FORMAT_MOD_LINEAR` (`<drm/drm_fourcc.h>`) = `fourcc_mod_code(NONE, 0)`.
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+const DRM_IOCTL_MODE_GETFB: u64 =
+    ioc_rw(0xAD, core::mem::size_of::<DrmModeFbCmd>() as u32);
+const DRM_IOCTL_MODE_GETFB2: u64 =
+    ioc_rw(0xCE, core::mem::size_of::<DrmModeFbCmd2>() as u32);
+const DRM_IOCTL_MODE_CLOSEFB: u64 =
+    ioc_rw(0xD0, core::mem::size_of::<DrmModeCloseFb>() as u32);
+const DRM_IOCTL_MODE_OBJ_SETPROPERTY: u64 =
+    ioc_rw(0xBA, core::mem::size_of::<DrmModeObjSetProperty>() as u32);
+
+// Upstream pins (system <drm/drm.h>, libdrm-identical). A payload-layout
+// drift changes the encoded size and fails the build instead of silently
+// dispatching to the wrong handler.
+const _: () = assert!(DRM_IOCTL_MODE_GETFB == 0xC01C64AD);
+const _: () = assert!(DRM_IOCTL_MODE_GETFB2 == 0xC06864CE);
+const _: () = assert!(DRM_IOCTL_MODE_CLOSEFB == 0xC00864D0);
+const _: () = assert!(DRM_IOCTL_MODE_OBJ_SETPROPERTY == 0xC01864BA);
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -656,6 +732,27 @@ pub fn drm_init() {
     // Build-time display offset (DRAGOS_SCANOUT_OFF), default 0,0.
     virtgpu_plane::init_scanout_offset();
 
+    // Driver preference: VirtIO-GPU when present, else the firmware
+    // framebuffer via simpledrm. `probe` only answers `Available` while no
+    // GPU driver owns the card, so this never shadows the virtio path.
+    match simpledrm::probe() {
+        simpledrm::ProbeResult::Available(fb) => {
+            if simpledrm::init(fb) {
+                return;
+            }
+        }
+        simpledrm::ProbeResult::GpuPresent => {
+            crate::dprintln!(
+                "[drm] simpledrm: not registered (a GPU driver owns the card; virtio-gpu preferred)"
+            );
+        }
+        simpledrm::ProbeResult::NoFramebuffer => {
+            crate::dprintln!(
+                "[drm] simpledrm: not registered (no firmware framebuffer in boot info)"
+            );
+        }
+    }
+
     let mut dev = DrmDevice::new();
 
     // Mode discovery, in Linux's order (virtio_gpu_conn_get_modes,
@@ -913,8 +1010,47 @@ pub fn drm_ioctl(cmd: u64, argp: u64) -> u64 {
     drm_ioctl_file(cmd, argp, 0, 0)
 }
 
-pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, _file_id: u64) -> u64 {
+/// DRM requests that only exist on the VirtIO-GPU card.
+///
+/// Used to answer ENOTTY on the simpledrm card instead of running a virtio
+/// handler against state that cannot exist there (AGENTS §0: a valid but
+/// unsupported request is ENOTTY, never EINVAL and never a fake success).
+fn is_virtgpu_only_ioctl(cmd: u64) -> bool {
+    matches!(
+        cmd,
+        DRM_IOCTL_VIRTGPU_MAP
+            | DRM_IOCTL_VIRTGPU_EXECBUFFER
+            | DRM_IOCTL_VIRTGPU_GETPARAM
+            | DRM_IOCTL_VIRTGPU_RESOURCE_CREATE
+            | DRM_IOCTL_VIRTGPU_RESOURCE_INFO
+            | DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST
+            | DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST
+            | DRM_IOCTL_VIRTGPU_WAIT
+            | DRM_IOCTL_VIRTGPU_GET_CAPS
+            | DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB
+            | DRM_IOCTL_VIRTGPU_CONTEXT_INIT
+    )
+}
+
+pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
     let cmd32 = (cmd & 0xFFFF_FFFF) as u64;
+    // TEMP-DIAG (EGL init): the ioctl sequence a client issues, so a Mesa
+    // failure can be attributed to the exact request. Render-node only
+    // (minor >= 128 is /dev/dri/renderD128, what gl_test and GBM open) so
+    // the boot console's card0 traffic cannot exhaust the budget. Capped;
+    // delete with the other TEMP-DIAG traces.
+    {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 1200 {
+            crate::dprintln!(
+                "[drmio] cmd={:#x} argp={:#x} minor={} pid={}",
+                cmd32,
+                argp,
+                minor,
+                crate::tasks::get_current_pid()
+            );
+        }
+    }
     if minor >= 128 {
         match cmd32 {
             DRM_IOCTL_SET_MASTER
@@ -947,6 +1083,17 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, _file_id: u64) -> u64 {
             _ => {}
         }
     }
+    // VirtIO-GPU-private requests are not part of the simpledrm card. With no
+    // virtio-gpu device they are valid requests this driver does not support,
+    // which is ENOTTY (AGENTS §0) -- never a handler answering from state that
+    // cannot exist (empty caps, all-zero params). When the GPU is present the
+    // dispatch below is unchanged.
+    if is_virtgpu_only_ioctl(cmd32) {
+        let gpu_present = { crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().is_some() };
+        if !gpu_present {
+            return crate::arch::x86_64::syscalls::ENOTTY;
+        }
+    }
     let ret = match cmd32 {
         DRM_IOCTL_VERSION => handle_version(argp),
         DRM_IOCTL_GET_CAP => handle_get_cap(argp),
@@ -962,6 +1109,7 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, _file_id: u64) -> u64 {
         DRM_IOCTL_MODE_GETGAMMA => crate::arch::x86_64::syscalls::ENOTTY,
         DRM_IOCTL_MODE_SETGAMMA => crate::arch::x86_64::syscalls::ENOTTY,
         DRM_IOCTL_MODE_OBJ_GETPROPERTIES => handle_obj_get_properties(argp),
+        DRM_IOCTL_MODE_OBJ_SETPROPERTY => handle_obj_set_property(argp),
         DRM_IOCTL_MODE_GETPROPERTY => handle_get_property(argp),
         DRM_IOCTL_MODE_GETPROPBLOB => handle_get_prop_blob(argp),
         DRM_IOCTL_MODE_CREATEPROPBLOB => handle_create_prop_blob(argp),
@@ -969,42 +1117,46 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, _file_id: u64) -> u64 {
         DRM_IOCTL_MODE_GETPLANERESOURCES => handle_get_plane_res(argp),
         DRM_IOCTL_MODE_GETPLANE => handle_get_plane(argp),
         DRM_IOCTL_MODE_SETPLANE => handle_set_plane(argp),
-        DRM_IOCTL_MODE_ADDFB => handle_add_fb(argp),
-        DRM_IOCTL_MODE_ADDFB2 => handle_add_fb2(argp),
+        DRM_IOCTL_MODE_ADDFB => handle_add_fb(argp, file_id),
+        DRM_IOCTL_MODE_GETFB => handle_get_fb(argp),
+        DRM_IOCTL_MODE_GETFB2 => handle_get_fb2(argp),
+        DRM_IOCTL_MODE_ADDFB2 => handle_add_fb2(argp, file_id),
         DRM_IOCTL_MODE_RMFB => handle_rm_fb(argp),
+        DRM_IOCTL_MODE_CLOSEFB => handle_close_fb(argp, file_id),
         DRM_IOCTL_MODE_PAGE_FLIP => handle_page_flip(argp),
         DRM_IOCTL_MODE_DIRTYFB => handle_dirtyfb(argp),
         DRM_IOCTL_MODE_CURSOR => handle_mode_cursor(argp),
-        DRM_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(argp),
-        DRM_IOCTL_MODE_MAP_DUMB => handle_map_dumb(argp),
+        DRM_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(argp, file_id),
+        DRM_IOCTL_MODE_MAP_DUMB => handle_map_dumb(argp, file_id),
         DRM_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(argp),
         DRM_IOCTL_MODE_ATOMIC => handle_atomic_commit(argp),
         DRM_IOCTL_GEM_CLOSE => handle_gem_close(argp),
-        DRM_IOCTL_GEM_CREATE => handle_gem_create(argp),
+        DRM_IOCTL_GEM_CREATE => handle_gem_create(argp, file_id),
         DRM_IOCTL_PRIME_HANDLE_TO_FD => handle_prime_handle_to_fd(argp),
         DRM_IOCTL_PRIME_FD_TO_HANDLE => handle_prime_fd_to_handle(argp),
         DRM_IOCTL_VIRTGPU_MAP => virtgpu::handle_virtgpu_map(argp),
-        DRM_IOCTL_VIRTGPU_EXECBUFFER => virtgpu::handle_virtgpu_execbuffer(argp),
+        DRM_IOCTL_VIRTGPU_EXECBUFFER => virtgpu::handle_virtgpu_execbuffer(argp, file_id),
         DRM_IOCTL_VIRTGPU_GETPARAM => virtgpu::handle_virtgpu_getparam(argp),
-        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => virtgpu::handle_virtgpu_resource_create(argp),
+        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => virtgpu::handle_virtgpu_resource_create(argp, file_id),
         DRM_IOCTL_VIRTGPU_RESOURCE_INFO => virtgpu::handle_virtgpu_resource_info(argp),
         DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST => virtgpu::handle_virtgpu_transfer_from_host(argp),
         DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST => virtgpu::handle_virtgpu_transfer_to_host(argp),
         DRM_IOCTL_VIRTGPU_WAIT => virtgpu::handle_virtgpu_wait(argp),
         DRM_IOCTL_VIRTGPU_GET_CAPS => virtgpu::handle_virtgpu_get_caps(argp),
-        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB => virtgpu::handle_virtgpu_resource_create_blob(argp),
+        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB => virtgpu::handle_virtgpu_resource_create_blob(argp, file_id),
         DRM_IOCTL_VIRTGPU_CONTEXT_INIT => virtgpu::handle_virtgpu_context_init(argp),
-        DRM_IOCTL_SYNCOBJ_CREATE => handle_syncoff_create(argp),
-        DRM_IOCTL_SYNCOBJ_DESTROY => handle_syncoff_destroy(argp),
-        DRM_IOCTL_SYNCOBJ_WAIT => handle_syncoff_wait(argp),
-        DRM_IOCTL_SYNCOBJ_SIGNAL => handle_syncoff_signal(argp),
-        DRM_IOCTL_SYNCOBJ_RESET => handle_syncoff_reset(argp),
-        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => handle_syncoff_handle_to_fd(argp),
-        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => handle_syncoff_fd_to_handle(argp),
-        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => handle_syncoff_timeline_wait(argp),
-        DRM_IOCTL_SYNCOBJ_QUERY => handle_syncoff_query(argp),
-        DRM_IOCTL_SYNCOBJ_TRANSFER => handle_syncoff_transfer(argp),
-        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => handle_syncoff_timeline_signal(argp),
+        DRM_IOCTL_SYNCOBJ_CREATE => handle_syncoff_create(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_DESTROY => handle_syncoff_destroy(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_WAIT => handle_syncoff_wait(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_SIGNAL => handle_syncoff_signal(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_EVENTFD => handle_syncobj_eventfd(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_RESET => handle_syncoff_reset(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => handle_syncoff_handle_to_fd(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => handle_syncoff_fd_to_handle(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => handle_syncoff_timeline_wait(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_QUERY => handle_syncoff_query(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_TRANSFER => handle_syncoff_transfer(file_id, argp),
+        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => handle_syncoff_timeline_signal(file_id, argp),
         other => {
             // Unimplemented ioctl. Linux returns ENOTTY from drm_ioctl when the
             // request is valid but the driver has no handler, and EINVAL only
@@ -1172,6 +1324,210 @@ fn handle_obj_get_properties(argp: u64) -> u64 {
     }
     p.count_props = total;
     crate::dprintln!("[DRM] obj_get_props obj_id={} returning {} props", p.obj_id, total);
+    0
+}
+
+// ── DRM_IOCTL_MODE_OBJ_SETPROPERTY ───────────────────────────────────────────
+
+/// The mode object a set-property request names, after existence checks.
+enum SetPropTarget {
+    Crtc(usize),
+    Plane(usize),
+    Connector(usize),
+    Encoder(usize),
+    /// Object exists but has no settable properties of its own (a
+    /// framebuffer, blob or property object): every property is EINVAL.
+    Other,
+}
+
+/// True for every property id this driver exposes through GETPROPERTY.
+fn is_known_property(prop_id: u32) -> bool {
+    matches!(
+        prop_id,
+        PROP_TYPE
+            | PROP_FB_ID
+            | PROP_CRTC_ID
+            | PROP_CRTC_X
+            | PROP_CRTC_Y
+            | PROP_CRTC_W
+            | PROP_CRTC_H
+            | PROP_SRC_X
+            | PROP_SRC_Y
+            | PROP_SRC_W
+            | PROP_SRC_H
+            | PROP_ACTIVE
+            | PROP_MODE_ID
+            | PROP_IN_FENCE_FD
+    )
+}
+
+/// Set one property on one mode object (drm_mode_obj_set_property_ioctl).
+///
+/// Validation follows upstream's order: the object must exist for the given
+/// `obj_type` (ENOENT), then the property must exist (ENOENT), then the
+/// property must belong to that object (EINVAL). The values modelled here are
+/// the same fields MODE_ATOMIC's parser writes -- the KMS state structs are
+/// the property store this driver reports through OBJ_GETPROPERTIES -- so a
+/// successful set updates internal state only; presentation happens on the
+/// next SETCRTC/PAGE_FLIP/ATOMIC, exactly as a legacy driver sees a property
+/// change at its next commit. IN_FENCE_FD is known but unmodelled: accepted
+/// and logged without effect, matching MODE_ATOMIC.
+// TEMP-DIAG (mywima connector disable): log each MODE_OBJ_SETPROPERTY
+// call and its return so the failing property set is named.
+fn handle_obj_set_property(argp: u64) -> u64 {
+    let ret = handle_obj_set_property_inner(argp);
+    static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+        crate::dprintln!("[drmio-setprop] ret={:#x}", ret);
+    }
+    ret
+}
+
+fn handle_obj_set_property_inner(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeObjSetProperty>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a full DrmModeObjSetProperty; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmModeObjSetProperty) };
+    let value = req.value;
+    let prop_id = req.prop_id;
+    {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::dprintln!(
+                "[drmio-setprop] obj={} type={:#x} prop={} value={}",
+                req.obj_id, req.obj_type, prop_id, value
+            );
+        }
+    }
+
+    let mut drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_mut() else { return ENOSYS };
+
+    let target = match req.obj_type {
+        DRM_MODE_OBJECT_CRTC => match dev.crtcs.iter().position(|c| c.id == req.obj_id) {
+            Some(i) => SetPropTarget::Crtc(i),
+            None => return ENOENT,
+        },
+        DRM_MODE_OBJECT_PLANE => match dev.planes.iter().position(|p| p.id == req.obj_id) {
+            Some(i) => SetPropTarget::Plane(i),
+            None => return ENOENT,
+        },
+        DRM_MODE_OBJECT_CONNECTOR => match dev.connectors.iter().position(|c| c.id == req.obj_id) {
+            Some(i) => SetPropTarget::Connector(i),
+            None => return ENOENT,
+        },
+        DRM_MODE_OBJECT_ENCODER => match dev.encoders.iter().position(|e| e.id == req.obj_id) {
+            Some(i) => SetPropTarget::Encoder(i),
+            None => return ENOENT,
+        },
+        // Objects with no properties of their own still resolve upstream, so
+        // an existing id is EINVAL (below) rather than ENOENT.
+        DRM_MODE_OBJECT_FB => {
+            if !dev.framebuffers.contains_key(&req.obj_id) {
+                return ENOENT;
+            }
+            SetPropTarget::Other
+        }
+        DRM_MODE_OBJECT_BLOB => {
+            if !dev.property_blobs.contains_key(&req.obj_id) {
+                return ENOENT;
+            }
+            SetPropTarget::Other
+        }
+        DRM_MODE_OBJECT_PROPERTY => {
+            if !is_known_property(req.obj_id) {
+                return ENOENT;
+            }
+            SetPropTarget::Other
+        }
+        // Unknown type bits: upstream's drm_mode_object_find returns NULL
+        // (warning), which the ioctl maps to ENOENT.
+        _ => return ENOENT,
+    };
+
+    if !is_known_property(prop_id) {
+        return ENOENT;
+    }
+
+    match target {
+        SetPropTarget::Crtc(i) => match prop_id {
+            PROP_ACTIVE => dev.crtcs[i].active = value != 0,
+            PROP_MODE_ID => {
+                let mode_id = value as u32;
+                if mode_id == 0 {
+                    dev.crtcs[i].mode_blob_id = 0;
+                    dev.crtcs[i].mode = None;
+                } else {
+                    // Resolve the blob before mutating the CRTC: `crtcs` and
+                    // `property_blobs` are both fields of `dev`.
+                    let parsed = match dev.property_blobs.get(&mode_id) {
+                        Some(blob) if blob.len() >= core::mem::size_of::<DrmModeInfo>() => {
+                            // SAFETY: the blob is at least one DrmModeInfo;
+                            // DrmModeInfo is POD and we only read it.
+                            let mi = unsafe { &*(blob.as_ptr() as *const DrmModeInfo) };
+                            Some(DrmModeResolution {
+                                width: mi.hdisplay as u32,
+                                height: mi.vdisplay as u32,
+                                refresh_hz: mi.vrefresh,
+                                clock_khz: mi.clock,
+                                preferred: (mi.type_ & DRM_MODE_TYPE_PREFERRED) != 0,
+                            })
+                        }
+                        Some(_) => return EINVAL, // too short to be a mode
+                        None => return ENOENT,
+                    };
+                    dev.crtcs[i].mode_blob_id = mode_id;
+                    dev.crtcs[i].mode = parsed;
+                }
+            }
+            _ => return EINVAL,
+        },
+        SetPropTarget::Plane(i) => {
+            // Upstream's drm_property_change_valid_get looks OBJECT properties
+            // up in the object tables and returns ENOENT for unknown ids; 0 is
+            // the documented clear value and stays accepted.
+            match prop_id {
+                PROP_FB_ID if value != 0 && !dev.framebuffers.contains_key(&(value as u32)) => {
+                    return ENOENT;
+                }
+                PROP_CRTC_ID if value != 0 && !dev.crtcs.iter().any(|c| c.id == value as u32) => {
+                    return ENOENT;
+                }
+                _ => {}
+            }
+            let plane = &mut dev.planes[i];
+            match prop_id {
+                PROP_FB_ID => plane.fb_id = value as u32,
+                PROP_CRTC_ID => plane.crtc_id = value as u32,
+                PROP_CRTC_X => plane.crtc_x = value as i32,
+                PROP_CRTC_Y => plane.crtc_y = value as i32,
+                PROP_CRTC_W => plane.crtc_w = value as u32,
+                PROP_CRTC_H => plane.crtc_h = value as u32,
+                // These properties carry 16.16 fixed point, which is also how
+                // DrmPlaneState stores them.
+                PROP_SRC_X => plane.src_x = value as u32,
+                PROP_SRC_Y => plane.src_y = value as u32,
+                PROP_SRC_W => plane.src_w = value as u32,
+                PROP_SRC_H => plane.src_h = value as u32,
+                PROP_IN_FENCE_FD => {
+                    crate::dprintln!("[DRM] setproperty: IN_FENCE_FD={} accepted, not modelled", value as i32);
+                }
+                _ => return EINVAL,
+            }
+        }
+        SetPropTarget::Connector(i) => match prop_id {
+            PROP_CRTC_ID => {
+                if value != 0 && !dev.crtcs.iter().any(|c| c.id == value as u32) {
+                    return ENOENT;
+                }
+                dev.connectors[i].crtc_id = value as u32;
+            }
+            _ => return EINVAL,
+        },
+        // Encoders expose no properties in this driver.
+        SetPropTarget::Encoder(_) | SetPropTarget::Other => return EINVAL,
+    }
     0
 }
 
@@ -1636,10 +1992,36 @@ fn handle_set_plane(argp: u64) -> u64 {
 
 // ── DRM_IOCTL_MODE_ATOMIC ───────────────────────────────────────────────────
 
+/// Capped diagnostic trace for the ATOMIC return paths (the atomic reset
+/// smithay runs on device creation goes through here, and an error from it
+/// surfaces only as "Failed to disable connectors" in userspace).
+macro_rules! atomic_diag {
+    ($($arg:tt)*) => {{
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+            crate::dprintln!("[drmio-atomic] {}", alloc::format!($($arg)*));
+        }
+    }};
+}
+
+// TEMP-DIAG (mywima): log the return value of every MODE_ATOMIC commit so
+// the connector-disable failure is named.
 fn handle_atomic_commit(argp: u64) -> u64 {
+    let ret = handle_atomic_commit_inner(argp);
+    static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+        crate::dprintln!("[drmio-atomic] ret={:#x}", ret);
+    }
+    ret
+}
+
+fn handle_atomic_commit_inner(argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmModeAtomic>()) {
+        atomic_diag!("EFAULT argp={:#x}", argp);
         return EFAULT;
     }
+    // SAFETY: vr_read just validated a full DrmModeAtomic at argp; the
+    // struct is plain-old-data and is copied by value.
     let req = unsafe { *(argp as *const DrmModeAtomic) };
 
     if trace() {
@@ -1659,6 +2041,12 @@ fn handle_atomic_commit(argp: u64) -> u64 {
     if !vr_read(req.objs_ptr, count_objs * core::mem::size_of::<u32>())
         || !vr_read(req.count_props_ptr, count_objs * core::mem::size_of::<u32>())
     {
+        atomic_diag!(
+            "EFAULT objs_ptr={:#x} count_props_ptr={:#x} count_objs={}",
+            req.objs_ptr,
+            req.count_props_ptr,
+            count_objs
+        );
         return EFAULT;
     }
 
@@ -1669,7 +2057,10 @@ fn handle_atomic_commit(argp: u64) -> u64 {
     for &cnt in count_props {
         total_props = match total_props.checked_add(cnt as usize) {
             Some(t) => t,
-            None => return EINVAL,
+            None => {
+                atomic_diag!("EINVAL total_props overflow");
+                return EINVAL;
+            }
         };
     }
 
@@ -1677,9 +2068,11 @@ fn handle_atomic_commit(argp: u64) -> u64 {
         if !vr_read(req.props_ptr, total_props * core::mem::size_of::<u32>())
             || !vr_read(req.prop_values_ptr, total_props * core::mem::size_of::<u64>())
         {
-            crate::dprintln!(
-                "[DRM] MODE_ATOMIC: EFAULT on flat prop arrays total_props={}: pr_ptr={:#x} val_ptr={:#x}",
-                total_props, req.props_ptr, req.prop_values_ptr
+            atomic_diag!(
+                "EFAULT flat prop arrays total_props={}: pr_ptr={:#x} val_ptr={:#x}",
+                total_props,
+                req.props_ptr,
+                req.prop_values_ptr
             );
             return EFAULT;
         }
@@ -1756,6 +2149,7 @@ fn handle_atomic_commit(argp: u64) -> u64 {
                         0
                     }
                 } else {
+                    atomic_diag!("ENOSYS no drm device (obj_id={})", obj_id);
                     return ENOSYS;
                 }
             };
@@ -1787,7 +2181,10 @@ fn handle_atomic_commit(argp: u64) -> u64 {
                             PROP_SRC_Y => pu.src_y = Some((p_vals[j] >> 16) as u32),
                             PROP_SRC_W => pu.src_w = Some((p_vals[j] >> 16) as u32),
                             PROP_SRC_H => pu.src_h = Some((p_vals[j] >> 16) as u32),
-                            _ => {}
+                            other => atomic_diag!(
+                                "plane {} ignored prop {} value {}",
+                                obj_id, other, p_vals[j]
+                            ),
                         }
                     }
                     plane_updates.push(pu);
@@ -1802,7 +2199,10 @@ fn handle_atomic_commit(argp: u64) -> u64 {
                         match p_ids[j] {
                             PROP_ACTIVE => cu.active = Some(p_vals[j] != 0),
                             PROP_MODE_ID => cu.mode_id = Some(p_vals[j] as u32),
-                            _ => {}
+                            other => atomic_diag!(
+                                "crtc {} ignored prop {} value {}",
+                                obj_id, other, p_vals[j]
+                            ),
                         }
                     }
                     crtc_updates.push(cu);
@@ -1836,7 +2236,10 @@ fn handle_atomic_commit(argp: u64) -> u64 {
     let mut dev = GLOBAL_DRM.lock();
     let d = match dev.as_mut() {
         Some(d) => d,
-        None => return ENOSYS,
+        None => {
+            atomic_diag!("ENOSYS no drm device (commit)");
+            return ENOSYS;
+        }
     };
 
     for cu in &crtc_updates {
@@ -2016,15 +2419,15 @@ fn handle_atomic_commit(argp: u64) -> u64 {
             None
         };
 
-        if trace() {
-            crate::dprintln!(
-                "[ATOMIC_COMMIT] plane_id={} fb_id={:?} db={:?} bo={:?}",
-                c.plane_id,
-                c.new_state.fb,
-                c.db.as_ref().map(|d| (d.id, d.virtio_rid, d.is_3d)),
-                bo.as_ref().map(|b| (b.res_id, b.is_3d, b.is_blob))
-            );
-        }
+        atomic_diag!(
+            "commit plane_id={} fb_id={:?} db={:?} bo={:?} crtc={} active={}",
+            c.plane_id,
+            c.new_state.fb,
+            c.db.as_ref().map(|d| (d.id, d.virtio_rid, d.is_3d)),
+            bo.as_ref().map(|b| (b.res_id, b.is_3d, b.is_blob)),
+            c.crtc_id,
+            c.active
+        );
 
         if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             let mut plane_st = c.new_state;
@@ -2039,9 +2442,7 @@ fn handle_atomic_commit(argp: u64) -> u64 {
                 None,
                 g,
             );
-            if trace() {
-                crate::dprintln!("[ATOMIC_COMMIT] primary_plane_update ok={}", ok);
-            }
+            atomic_diag!("primary_plane_update ok={}", ok);
         }
 
         if let Some(ref db) = c.db {
@@ -2077,6 +2478,16 @@ fn handle_atomic_commit(argp: u64) -> u64 {
         queue_flip_event(crtc_id, req.user_data);
     }
 
+    // The primary plane (and its CRTC mirror) may have moved off a closed
+    // file's fb; reclaim it now.
+    reclaim_closed_fbs_and_retry();
+    atomic_diag!(
+        "ok flags={:#x} planes={} crtcs={} conns={}",
+        req.flags,
+        plane_updates.len(),
+        crtc_updates.len(),
+        conn_updates.len()
+    );
     0
 }
 
@@ -2097,9 +2508,21 @@ fn handle_version(argp: u64) -> u64 {
 
     // Copy driver name / date / desc into the caller-supplied buffers.
     // The caller sets *_len to buffer capacity; we set it to actual length.
-    write_user_str(v.name, &mut v.name_len, b"virtio_gpu");
+    //
+    // The name is what clients fingerprint the driver by, so it must follow
+    // whichever driver actually owns the card (virtio_gpu vs simpledrm).
+    let (driver_name, driver_desc) = {
+        let drm = GLOBAL_DRM.lock();
+        match drm.as_ref().map(|d| d.driver) {
+            Some(driver) => (driver.name(), driver.desc()),
+            // No card registered yet: keep the historical answer rather than
+            // inventing a driver.
+            None => (DrmDriver::VirtioGpu.name(), DrmDriver::VirtioGpu.desc()),
+        }
+    };
+    write_user_str(v.name, &mut v.name_len, driver_name.as_bytes());
     write_user_str(v.date, &mut v.date_len, b"20260901");
-    write_user_str(v.desc, &mut v.desc_len, b"virtio_gpu");
+    write_user_str(v.desc, &mut v.desc_len, driver_desc.as_bytes());
     0
 }
 
@@ -2261,23 +2684,103 @@ fn handle_get_crtc(argp: u64) -> u64 {
 
 // ── DRM_IOCTL_MODE_SETCRTC ───────────────────────────────────────────────────
 
+/// Capped diagnostic trace for the SETCRTC return paths.
+///
+/// SETCRTC sits on the compositor bring-up path (smithay's
+/// `disable_connectors` reset issues it before any surface exists), and a
+/// single unexplained failure has to be attributable from debugcon alone --
+/// no `[DRM] set_crtc: CRTC disable` line told us nothing about *which*
+/// early return fired. Bounded so a broken client cannot flood the log
+/// (debugcon is one vmexit per character).
+macro_rules! setcrtc_diag {
+    ($($arg:tt)*) => {{
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+            crate::dprintln!("[drmio-setcrtc] {}", alloc::format!($($arg)*));
+        }
+    }};
+}
+
 /// Apply a mode-set: wire the given connector(s), framebuffer and display mode
 /// to the CRTC, then push the scanout to the KMS backend (GOP bridge).
 fn handle_set_crtc(argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmModeSetCrtc>()) {
+        setcrtc_diag!("EFAULT argp={:#x}", argp);
         return EFAULT;
     }
+    // SAFETY: vr_read validated a full DrmModeSetCrtc at argp; the struct
+    // is plain-old-data and is only read here.
     let req = unsafe { &*(argp as *const DrmModeSetCrtc) };
+    setcrtc_diag!(
+        "entry crtc_id={} fb_id={} conns={} conns_ptr={:#x} mode_valid={} {}x{}",
+        req.crtc_id,
+        req.fb_id,
+        req.count_connectors,
+        req.set_connectors_ptr,
+        req.mode_valid,
+        req.mode.hdisplay,
+        req.mode.vdisplay
+    );
 
     let mut drm = GLOBAL_DRM.lock();
     let dev = match drm.as_mut() {
         Some(d) => d,
-        None => return EINVAL,
+        None => {
+            setcrtc_diag!("EINVAL no drm device");
+            return EINVAL;
+        }
     };
 
-    let crtc = match dev.crtcs.iter_mut().find(|c| c.id == req.crtc_id) {
-        Some(c) => c,
-        None => return ENOENT,
+    // Connector array first, with Linux's copy_from_user semantics
+    // (drm_mode_setcrtc): a non-zero count means the pointer must be readable
+    // (EFAULT), the count is bounded by the device's connector table (EINVAL),
+    // and every id must resolve (ENOENT). Validating before touching any
+    // state keeps a bad request from half-applying. The connector ids do NOT
+    // gate fb==0: a disable request carrying connectors is accepted (Linux's
+    // stricter "count but no mode/fb" EINVAL would reject it, but the reset
+    // path is exactly this call and the CRTC is being torn down anyway).
+    let connectors: alloc::vec::Vec<u32> = if req.count_connectors > 0 {
+        if req.count_connectors as usize > dev.connectors.len() {
+            setcrtc_diag!(
+                "EINVAL count_connectors={} > {}",
+                req.count_connectors,
+                dev.connectors.len()
+            );
+            return EINVAL;
+        }
+        if !vr_read(req.set_connectors_ptr, req.count_connectors as usize * 4) {
+            setcrtc_diag!(
+                "EFAULT connectors ptr={:#x} count={}",
+                req.set_connectors_ptr,
+                req.count_connectors
+            );
+            return EFAULT;
+        }
+        // SAFETY: vr_read validated count_connectors u32s at the pointer;
+        // the slice is only read while the caller's request is live.
+        let ids = unsafe {
+            core::slice::from_raw_parts(
+                req.set_connectors_ptr as *const u32,
+                req.count_connectors as usize,
+            )
+        };
+        for id in ids {
+            if !dev.connectors.iter().any(|c| c.id == *id) {
+                setcrtc_diag!("ENOENT connector id={}", id);
+                return ENOENT;
+            }
+        }
+        ids.to_vec()
+    } else {
+        alloc::vec::Vec::new()
+    };
+
+    let crtc_idx = match dev.crtcs.iter().position(|c| c.id == req.crtc_id) {
+        Some(i) => i,
+        None => {
+            setcrtc_diag!("ENOENT crtc_id={}", req.crtc_id);
+            return ENOENT;
+        }
     };
 
     // Item 3: CRTC disable blanks the output.
@@ -2297,23 +2800,32 @@ fn handle_set_crtc(argp: u64) -> u64 {
     // fb_id == 0) leaves the *previous* buffer still scanning out, so the
     // display shows stale content instead of blanking.
     if req.fb_id == 0 {
-        let mut g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
-        if let Some(g) = g.as_mut() {
-            let blanked = g.set_scanout(
-                0,
-                0,
-                crate::drivers::virtio::gpu::VirtioGpuRect { x: 0, y: 0, width: 0, height: 0 },
-            );
-            crate::dprintln!(
-                "[DRM] set_crtc: CRTC disable -> scanout resource 0 ({})",
-                if blanked { "sent" } else { "FAILED" }
-            );
+        {
+            let mut g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
+            if let Some(g) = g.as_mut() {
+                let blanked = g.set_scanout(
+                    0,
+                    0,
+                    crate::drivers::virtio::gpu::VirtioGpuRect { x: 0, y: 0, width: 0, height: 0 },
+                );
+                setcrtc_diag!("disable crtc={} -> scanout 0 ({})", req.crtc_id, if blanked { "sent" } else { "FAILED" });
+            } else {
+                setcrtc_diag!("disable crtc={} -> scanout 0 (no virtio-gpu)", req.crtc_id);
+            }
         }
-        crtc.fb_id = 0;
+        dev.crtcs[crtc_idx].fb_id = 0;
         HOST_SCANOUT.store(0, Ordering::Relaxed);
+        // Linux's set_config(NULL mode) also unlinks the connectors it was
+        // handed (drm_atomic_set_crtc_for_connector(conn, NULL)).
+        for id in &connectors {
+            if let Some(c) = dev.connectors.iter_mut().find(|c| c.id == *id) {
+                c.crtc_id = 0;
+            }
+        }
         return 0;
     }
 
+    let crtc = &mut dev.crtcs[crtc_idx];
     crtc.fb_id = req.fb_id;
     crtc.x = req.x;
     crtc.y = req.y;
@@ -2326,7 +2838,7 @@ fn handle_set_crtc(argp: u64) -> u64 {
             conn.modes.iter().any(|m| m.width == req_w && m.height == req_h)
         });
         if !mode_valid && !dev.connectors.is_empty() {
-            crate::dprintln!("[DRM] set_crtc: mode {}x{} not found in connector modes", req_w, req_h);
+            setcrtc_diag!("EINVAL mode {}x{} not in connector modes", req_w, req_h);
             return EINVAL;
         }
 
@@ -2356,8 +2868,8 @@ fn handle_set_crtc(argp: u64) -> u64 {
                 let near_native = req_w <= native.0 && req_w >= w_lo
                     && req_h <= native.1 && req_h >= h_lo;
                 if !near_native {
-                    crate::dprintln!(
-                        "[DRM] set_crtc: rejecting PREFERRED {}x{}, native is {}x{} (+/-{}px)",
+                    setcrtc_diag!(
+                        "EINVAL PREFERRED {}x{}, native {}x{} (+/-{})",
                         req_w, req_h, native.0, native.1, TOL
                     );
                     return EINVAL;
@@ -2403,12 +2915,25 @@ fn handle_set_crtc(argp: u64) -> u64 {
     }
     let fb = match dev.framebuffers.get(&req.fb_id) {
         Some(f) => *f,
-        None => return ENOENT,
+        None => {
+            setcrtc_diag!("ENOENT fb_id={}", req.fb_id);
+            return ENOENT;
+        }
     };
     let db = match dev.find_dumb(fb.handle) {
         Some(d) => *d,
-        None => return ENOENT,
+        None => {
+            setcrtc_diag!("ENOENT dumb handle={} (fb={})", fb.handle, req.fb_id);
+            return ENOENT;
+        }
     };
+    // A successful modeset binds the listed connectors to this CRTC (Linux
+    // set_config -> drm_atomic_set_crtc_for_connector).
+    for id in &connectors {
+        if let Some(c) = dev.connectors.iter_mut().find(|c| c.id == *id) {
+            c.crtc_id = req.crtc_id;
+        }
+    }
     drop(drm);
 
     // Proper KMS: if VirtIO-GPU backing exists, program scanout + flush via virtqueue
@@ -2474,9 +2999,11 @@ fn handle_set_crtc(argp: u64) -> u64 {
     if !virtio_done {
         match take_flip_damage(scan_w, scan_h) {
             FlipDamage::Clips { y0, y1, .. } => {
-                blit_dumb_rows_to_gop(db.phys, scan_w, y0, y1, db.pitch)
+                let _ = blit_dumb_rows_to_gop(db.phys, scan_w, y0, y1, db.pitch);
             }
-            FlipDamage::Full => blit_dumb_to_gop(db.phys, scan_w, scan_h, db.pitch),
+            FlipDamage::Full => {
+                let _ = blit_dumb_to_gop(db.phys, scan_w, scan_h, db.pitch);
+            }
         }
     }
     mark_scanout_dirty();
@@ -2484,61 +3011,10 @@ fn handle_set_crtc(argp: u64) -> u64 {
         crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64,
         core::sync::atomic::Ordering::Relaxed,
     );
+    // A previous client's scanout-pinned framebuffer may now be unbound.
+    reclaim_closed_fbs_and_retry();
+    setcrtc_diag!("ok crtc={} fb={}", req.crtc_id, req.fb_id);
     0
-}
-
-/// Copy pixels from a dumb buffer (physical) to the GOP framebuffer.
-/// Both are 32 bpp BGRA; stride may differ.
-/// Uses row-wise copy_nonoverlapping for performance (avoids scalar pixel loop VMEXITs).
-fn blit_dumb_to_gop(src_phys: PhysAddr, width: u32, height: u32, src_pitch: u32) {
-    blit_dumb_rows_to_gop(src_phys, width, 0, height, src_pitch);
-}
-
-/// Row-range variant for damage-clipped blits (union bbox rows of the
-/// transfer clips). Same semantics as the full blit on the covered rows.
-fn blit_dumb_rows_to_gop(src_phys: PhysAddr, width: u32, y0: u32, y1: u32, src_pitch: u32) {
-    let fb_info = unsafe { crate::graphics::FRAMEBUFFER_INFO };
-    let fb = match fb_info {
-        Some(f) => f,
-        None => return,
-    };
-
-    let src_virt = (HHDM_BASE.0 + src_phys.0) as *const u8;
-    let dst_virt = (HHDM_BASE.0 + fb.address.0) as *mut u8;
-
-    let blit_w = width.min(fb.width as u32) as usize;
-    let dst_pitch = (fb.stride * 4) as usize;
-    let src_pitch = src_pitch as usize;
-    let row_bytes = blit_w * 4;
-    // Clamp the row range into the framebuffer (defensive; callers clamp).
-    let y_lo = (y0 as usize).min(fb.height as usize);
-    let y_hi = (y1 as usize).min(fb.height as usize).max(y_lo);
-    let nrows = y_hi - y_lo;
-    if nrows == 0 || row_bytes == 0 {
-        return;
-    }
-
-    // Fast row-wise copy: avoids per-pixel scalar overhead and debugcon spam.
-    if src_pitch == dst_pitch && src_pitch == row_bytes {
-        // Pitches match: single contiguous copy at the row offset.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src_virt.add(y_lo * src_pitch),
-                dst_virt.add(y_lo * dst_pitch),
-                nrows * row_bytes,
-            );
-        }
-    } else {
-        for row in y_lo..y_hi {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src_virt.add(row * src_pitch),
-                    dst_virt.add(row * dst_pitch),
-                    row_bytes,
-                );
-            }
-        }
-    }
 }
 
 // ── DRM_IOCTL_MODE_GETENCODER ────────────────────────────────────────────────
@@ -2658,6 +3134,73 @@ fn build_mode_info(mode: &DrmModeResolution) -> DrmModeInfo {
     info
 }
 
+// ── DRM_IOCTL_MODE_GETFB ─────────────────────────────────────────────────────
+
+/// Report a framebuffer's metadata (drm_mode_getfb). Linux: ENOENT for an
+/// unknown fb id, 0 with the fields filled otherwise. fbcap/GETFB2-style
+/// capture tools need this to map the scanout.
+fn handle_get_fb(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeFbCmd>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &mut *(argp as *mut DrmModeFbCmd) };
+    let drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_ref() else {
+        return EINVAL;
+    };
+    let Some(fb) = dev.framebuffers.get(&req.fb_id) else {
+        return ENOENT;
+    };
+    req.width = fb.width;
+    req.height = fb.height;
+    req.pitch = fb.pitch;
+    req.bpp = fb.bpp;
+    req.depth = fb.depth;
+    req.handle = fb.handle;
+    0
+}
+
+// ── DRM_IOCTL_MODE_GETFB2 ────────────────────────────────────────────────────
+
+/// Report a framebuffer in the richer `drm_mode_fb_cmd2` form
+/// (drm_mode_getfb2_ioctl): the modern buffer-handoff / capture query that
+/// Mesa and Wayland compositors use instead of the legacy GETFB. Linux
+/// answers ENOENT for an unknown fb id and otherwise fills the fb's
+/// geometry, format, and each plane's handle/pitch/offset/modifier. The fbs
+/// this kernel registers are single-plane 32-bpp buffers, so only index 0 is
+/// meaningful; the remaining array entries stay zero, and the modifier is
+/// reported as LINEAR (the only layout we create).
+fn handle_get_fb2(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeFbCmd2>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmModeFbCmd2 at argp; the struct is
+    // plain-old-data and is only accessed through this exclusive reference.
+    let req = unsafe { &mut *(argp as *mut DrmModeFbCmd2) };
+    let drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_ref() else {
+        return EINVAL;
+    };
+    let Some(fb) = dev.framebuffers.get(&req.fb_id) else {
+        return ENOENT;
+    };
+    req.width = fb.width;
+    req.height = fb.height;
+    req.pixel_format = fb.pixel_format;
+    // No DRM_MODE_FB_INTERLACED: every scanout path here is progressive.
+    req.flags = 0;
+    req.handles = [0; 4];
+    req.pitches = [0; 4];
+    req.offsets = [0; 4];
+    req.modifier = [0; 4];
+    req.handles[0] = fb.handle;
+    req.pitches[0] = fb.pitch;
+    req.offsets[0] = 0;
+    req.modifier[0] = DRM_FORMAT_MOD_LINEAR;
+    // req.fb_id is input/output passthrough: leave the caller's value.
+    0
+}
+
 // ── DRM_IOCTL_MODE_ADDFB ─────────────────────────────────────────────────────
 
 /// Validate a framebuffer description against the buffer it names.
@@ -2728,7 +3271,7 @@ fn validate_fb(handle: u32, width: u32, height: u32, pitch: u32, bpp: u32) -> u6
 }
 
 /// Register a dumb-buffer handle as a displayable framebuffer.
-fn handle_add_fb(argp: u64) -> u64 {
+fn handle_add_fb(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeFbCmd>()) {
         return EFAULT;
     }
@@ -2763,6 +3306,13 @@ fn handle_add_fb(argp: u64) -> u64 {
             bpp: req.bpp,
             depth: req.depth,
             handle: req.handle,
+            // Legacy ADDFB carries depth/bpp, not a fourcc: derive the
+            // format the way upstream's drm_mode_legacy_fb_format does.
+            // Only 32-bpp buffers reach here (validate_fb), so depth 24
+            // is XRGB8888 and depth 32 ARGB8888; anything else keeps the
+            // 32-bpp XRGB8888 the scanout paths assume.
+            pixel_format: legacy_fb_format(req.bpp, req.depth),
+            owner_file_id: file_id,
             rect: VirtioGpuRect::default(),
         },
     );
@@ -2774,7 +3324,7 @@ fn handle_add_fb(argp: u64) -> u64 {
 // ── DRM_IOCTL_MODE_ADDFB2 ────────────────────────────────────────────────────
 
 /// Register a dumb-buffer handle as a displayable framebuffer.
-fn handle_add_fb2(argp: u64) -> u64 {
+fn handle_add_fb2(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeFbCmd2>()) {
         return EFAULT;
     }
@@ -2783,7 +3333,18 @@ fn handle_add_fb2(argp: u64) -> u64 {
     // Same validation as ADDFB (see `validate_fb`): ADDFB2 has the identical
     // exposure, since `mode_size == None` still makes the flip path trust the
     // framebuffer's own dimensions.
-    let rc = validate_fb(req.handles[0], req.width, req.height, req.pitches[0], 32);
+    //
+    // The handle is backed by a 32-bpp dumb buffer (`handle_create_dumb`
+    // rejects everything else), so a pixel format that implies a different
+    // width cannot describe it -- an RGB565 fb over a 32-bpp buffer would be
+    // scanned 4 bytes per pixel and show garbage. Known 32-bpp fourccs are
+    // accepted; an unknown fourcc keeps the historical 32-bpp assumption
+    // rather than rejecting a client we cannot classify.
+    if fourcc_bpp(req.pixel_format) == Some(16) {
+        return EINVAL;
+    }
+    let bpp = fourcc_bpp(req.pixel_format).unwrap_or(32);
+    let rc = validate_fb(req.handles[0], req.width, req.height, req.pitches[0], bpp);
     if rc != 0 {
         return rc;
     }
@@ -2819,9 +3380,14 @@ fn handle_add_fb2(argp: u64) -> u64 {
             width: req.width,
             height: req.height,
             pitch: req.pitches[0],
-            bpp: 32,
+            bpp,
             depth: 24,
             handle,
+            // Recorded so GETFB2 can report the format back: the client
+            // created this fb with a specific fourcc, and guessing from bpp
+            // would lose it.
+            pixel_format: req.pixel_format,
+            owner_file_id: file_id,
             rect: VirtioGpuRect::default(),
         },
     );
@@ -2850,6 +3416,64 @@ fn handle_rm_fb(argp: u64) -> u64 {
     };
     // The FB may have been the last reference keeping a deferred
     // GEM_CLOSE pending — retry it now that the FB row is gone.
+    retry_deferred_close(handle);
+    0
+}
+
+/// True when `fb_id` is still bound to a CRTC or a plane. That is the
+/// condition MODE_CLOSEFB reports as EBUSY, and the one under which the
+/// release path must never free the fb's backing buffer.
+fn fb_in_use(dev: &DrmDevice, fb_id: u32) -> bool {
+    dev.crtcs.iter().any(|c| c.fb_id == fb_id)
+        || dev.planes.iter().any(|p| p.fb_id == fb_id)
+}
+
+// ── DRM_IOCTL_MODE_CLOSEFB ───────────────────────────────────────────────────
+
+/// Drop a framebuffer (drm_mode_closefb_ioctl). Linux: EINVAL for a non-zero
+/// pad, ENOENT for an unknown fb id, EBUSY while the fb is still bound to a
+/// CRTC/plane (detach it first), 0 after removing it. The fb's dumb handle is
+/// then retried through the deferred-close protocol, since the fb may have
+/// been the last reference keeping a GEM_CLOSE pending.
+fn handle_close_fb(argp: u64, file_id: u64) -> u64 {
+    if !vr_read(argp, core::mem::size_of::<DrmModeCloseFb>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr_read validated the full DrmModeCloseFb range; it is POD.
+    let req = unsafe { &*(argp as *const DrmModeCloseFb) };
+    if req.pad != 0 {
+        return EINVAL;
+    }
+    let handle = {
+        let mut drm = GLOBAL_DRM.lock();
+        let Some(dev) = drm.as_mut() else { return EINVAL };
+        // Upstream looks the fb up in the CALLING FILE's list: an fb owned
+        // by another file is ENOENT, exactly like an unknown id.
+        match dev.framebuffers.get(&req.fb_id) {
+            Some(fb) if fb.owner_file_id == file_id => {}
+            _ => return ENOENT,
+        }
+        // A second MODE_CLOSEFB on the same fb: the first call already dropped
+        // this file's reference and the row survives only because a CRTC/plane
+        // still binds it. Upstream returns ENOENT once the file's reference is
+        // gone, so do not report success again from the fb_in_use branch below.
+        if dev.closed_fbs.contains(&req.fb_id) {
+            return ENOENT;
+        }
+        if fb_in_use(dev, req.fb_id) {
+            // Upstream never refuses here: it drops the file's reference and
+            // the plane/CRTC references keep the fb alive. A live scanout
+            // must not be freed, so remember the id and let
+            // `reclaim_closed_fbs` take it when a modeset unbinds it (the
+            // same keep-and-reclaim-later policy as release_file_resources).
+            dev.closed_fbs.insert(req.fb_id);
+            return 0;
+        }
+        match dev.framebuffers.remove(&req.fb_id) {
+            Some(fb) => fb.handle,
+            None => return ENOENT,
+        }
+    };
     retry_deferred_close(handle);
     0
 }
@@ -3397,14 +4021,15 @@ fn handle_page_flip(argp: u64) -> u64 {
         }
     } else {
         // ponytail: GOP fallback (no virtio rid) blits the damage rows when
-        // clips are pending, else the full frame as before.
+        // clips are pending, else the full frame as before. The blit's verdict
+        // is the flip's: reporting success for a copy that did not happen is
+        // exactly the fake success AGENTS §0 forbids.
         match take_flip_damage(scan_w, scan_h) {
             FlipDamage::Clips { y0, y1, .. } => {
                 blit_dumb_rows_to_gop(db.phys, scan_w, y0, y1, db.pitch)
             }
             FlipDamage::Full => blit_dumb_to_gop(db.phys, scan_w, scan_h, db.pitch),
         }
-        true
     };
     if ok {
         mark_scanout_dirty();
@@ -3427,6 +4052,8 @@ fn handle_page_flip(argp: u64) -> u64 {
             crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64,
             core::sync::atomic::Ordering::Relaxed,
         );
+        // The CRTC now scans the new fb; a closed file's old fb can go.
+        reclaim_closed_fbs_and_retry();
         queue_flip_event(req.crtc_id, req.user_data);
         0
     } else {
@@ -3581,8 +4208,10 @@ fn handle_dirtyfb(argp: u64) -> u64 {
 
 /// Hardware cursor plane via the VirtIO-GPU cursor virtqueue.
 /// MOVE repositions a bound cursor; BO binds (or with handle=0, hides) a
-/// dumb buffer as the cursor image. Falls back to EINVAL when no GPU
-/// cursor queue exists (GOP-only display).
+/// dumb buffer as the cursor image. With no GPU (simpledrm/GOP-only display)
+/// there is no cursor plane at all, so the request is answered ENOTTY -- the
+/// "valid but not supported by this driver" errno clients probe for
+/// (AGENTS §0), never ENOSYS or a fake success.
 fn handle_mode_cursor(argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeCursor>()) {
         return EFAULT;
@@ -3603,7 +4232,7 @@ fn handle_mode_cursor(argp: u64) -> u64 {
     let mut gpu_guard = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
     let mut g = match gpu_guard.as_mut() {
         Some(g) => g,
-        None => return ENOSYS,
+        None => return crate::arch::x86_64::syscalls::ENOTTY,
     };
     let x = req.x.max(0) as u32;
     let y = req.y.max(0) as u32;
@@ -3691,7 +4320,7 @@ pub(crate) fn handle_drop_master(_argp: u64) -> u64 {
 /// Allocate a CPU-accessible dumb render target.
 /// The caller supplies width × height × bpp; we allocate physical pages,
 /// assign a handle, and return pitch + size.
-fn handle_create_dumb(argp: u64) -> u64 {
+fn handle_create_dumb(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeCreateDumb>()) {
         return EFAULT;
     }
@@ -3817,6 +4446,7 @@ fn handle_create_dumb(argp: u64) -> u64 {
         owner_pid: crate::tasks::current_thread()
             .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
             .unwrap_or(0),
+        owner_file_id: file_id,
     });
 
     crate::dprintln!("[drm] create_dumb handle={} {}x{} pitch={} size={}", handle, req.width, req.height, pitch, size);
@@ -3839,7 +4469,7 @@ fn handle_create_dumb(argp: u64) -> u64 {
 /// The Linux DRM ABI says the offset is only meaningful as an argument to
 /// `mmap(2)`; we use the physical address directly, which works because
 /// DragOS's `mmap_device` expects a physical address.
-fn handle_map_dumb(argp: u64) -> u64 {
+fn handle_map_dumb(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeMapDumb>()) {
         return EFAULT;
     }
@@ -3857,7 +4487,7 @@ fn handle_map_dumb(argp: u64) -> u64 {
         None => return ENOENT,
     };
 
-    req.offset = dev.alloc_mmap_offset(db.phys.0, db.size, 0);
+    req.offset = dev.alloc_mmap_offset(db.id, db.phys.0, db.size, file_id);
     crate::dprintln!("[map dumb] handle={} -> offset={:#x}", req.handle, req.offset);
     mark_scanout_dirty();
     0
@@ -4046,6 +4676,146 @@ pub fn retry_deferred_close(handle: u32) {
     }
 }
 
+/// Reclaim framebuffers whose owning file has fully closed but which were
+/// still pinned as scanout at close time (`release_file_resources` never
+/// frees the active scanout). Called from the modeset/flip paths after they
+/// rebind a CRTC's fb: the old fb is unbound by then, so the "never free the
+/// scanout" rule no longer applies and the file's deferred GEM close can
+/// complete.
+///
+/// Returns the handles whose deferred close should be retried (caller drops
+/// all locks first).
+fn reclaim_closed_fbs() -> alloc::vec::Vec<u32> {
+    let mut drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_mut() else {
+        return alloc::vec::Vec::new();
+    };
+    if dev.closed_files.is_empty() && dev.closed_fbs.is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    let stale: alloc::vec::Vec<u32> = {
+        let fbs = &dev.framebuffers;
+        let closed = &dev.closed_files;
+        let explicit = &dev.closed_fbs;
+        fbs.iter()
+            .filter(|(id, fb)| {
+                (closed.contains(&fb.owner_file_id) || explicit.contains(*id))
+                    && !fb_in_use(dev, **id)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let mut handles = alloc::vec::Vec::new();
+    for id in stale {
+        if let Some(fb) = dev.framebuffers.remove(&id) {
+            dev.closed_fbs.remove(&id);
+            crate::dprintln!("[DRM] reclaim closed-file fb={} handle={}", id, fb.handle);
+            handles.push(fb.handle);
+        }
+    }
+    // Bound the set: forget file ids no framebuffer references any more.
+    {
+        let fbs = &dev.framebuffers;
+        dev.closed_files.retain(|fid| fbs.values().any(|fb| fb.owner_file_id == *fid));
+        dev.closed_fbs.retain(|id| fbs.contains_key(id));
+    }
+    handles
+}
+
+/// `reclaim_closed_fbs` + the deferred-close retries, for callers that hold
+/// no DRM lock.
+fn reclaim_closed_fbs_and_retry() {
+    for handle in reclaim_closed_fbs() {
+        retry_deferred_close(handle);
+    }
+}
+
+/// Release the GEM/KMS resources one DRM open file owns.
+///
+/// This is the missing analogue of Linux's `drm_gem_release` (H11): before
+/// it, a process's dumb buffers and framebuffers survived every fd close and
+/// only *some* of them were reclaimed at process exit. Called from
+/// `syncobj::release_file`, the VFS last-close hook for a DRM file
+/// (`fsio::release_open_file` and the exit-path
+/// `release_ofd_flock_for_openfile`).
+///
+/// Idempotent: each step removes only entries still present, and every
+/// handle goes through `release_handle`, whose deferred-close protocol is
+/// shared with GEM_CLOSE/DESTROY_DUMB -- a handle still pinned by an FB, a
+/// live mmap or a PRIME export is deferred and retried when its last
+/// reference drops, never double-freed. Framebuffers still bound to a
+/// CRTC/plane are kept (never free the scanout under the host); the file id
+/// is remembered in `closed_files` so `reclaim_closed_fbs` takes them at the
+/// next modeset that unbinds them.
+pub fn release_file_resources(file_id: u64) {
+    // Internal drm_ioctl() calls (minor 0, no VNode) carry no file id and
+    // own nothing: their resources have owner_file_id == 0.
+    if file_id == 0 {
+        return;
+    }
+    let mut retry: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let handles: alloc::vec::Vec<u32> = {
+        let mut drm = GLOBAL_DRM.lock();
+        let Some(dev) = drm.as_mut() else {
+            return;
+        };
+        // FBs first: each pins its handle, so releasing the handle before
+        // the FB row is gone would only defer. Unbound ones are removed now.
+        let fb_ids: alloc::vec::Vec<u32> = dev
+            .framebuffers
+            .iter()
+            .filter(|(_, fb)| fb.owner_file_id == file_id)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut kept = 0usize;
+        for id in fb_ids {
+            if fb_in_use(dev, id) {
+                kept += 1;
+                continue;
+            }
+            if let Some(fb) = dev.framebuffers.remove(&id) {
+                retry.push(fb.handle);
+            }
+        }
+        if kept > 0 {
+            dev.closed_files.insert(file_id);
+            crate::dprintln!(
+                "[DRM] release file={} keeps {} scanout fb(s) for later reclaim",
+                file_id,
+                kept
+            );
+        }
+        // Then the handles this file created, from both tables (a handle
+        // may be mirrored in dumb_buffers and the virtgpu manager; one
+        // release_handle frees it exactly once).
+        // The file's mmap-offset records die with it: an already-installed
+        // userspace mapping keeps its PTEs, but the offset is only consulted
+        // at mmap(2) time, so nothing still needs the entry.
+        dev.mmap_offsets.retain(|_, v| v.3 != file_id);
+        dev.dumb_buffers
+            .values()
+            .filter(|db| db.owner_file_id == file_id)
+            .map(|db| db.id)
+            .chain(
+                dev.gem_objects
+                    .values()
+                    .filter(|go| go.owner_file_id == file_id)
+                    .map(|go| go.handle),
+            )
+            .collect()
+    };
+    for h in retry {
+        retry_deferred_close(h);
+    }
+    for h in handles {
+        // consume_close: the fd close destroys this file's handle reference.
+        // A handle already closed by GEM_CLOSE is pending in
+        // deferred_closes, and release_handle consumes that one accounting
+        // exactly once; an already-freed handle is NotFound (no-op).
+        release_handle(h, true);
+    }
+}
+
 fn handle_destroy_dumb(argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmModeDestroyDumb>()) {
         return EFAULT;
@@ -4064,7 +4834,7 @@ fn handle_destroy_dumb(argp: u64) -> u64 {
     }
 }
 
-fn handle_gem_create(argp: u64) -> u64 {
+fn handle_gem_create(argp: u64, file_id: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmGemCreate>()) {
         return EFAULT;
     }
@@ -4092,14 +4862,29 @@ fn handle_gem_create(argp: u64) -> u64 {
     let mut drm = GLOBAL_DRM.lock();
     let dev = match drm.as_mut() {
         Some(d) => d,
-        None => return EINVAL,
+        None => {
+            // SAFETY: the pages were just allocated above and have no other
+            // owner or mapping yet (refcount 1), so returning them is sound.
+            unsafe {
+                FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
+            }
+            return EINVAL;
+        }
     };
 
-    // Find a free handle number, colliding with neither GEM objects nor dumb
-    // buffers so a client can't confuse the two tables.
+    // Find a free handle number across every namespace (GEM objects, dumb
+    // buffers, virtgpu manager) so one number never names two objects -- a
+    // PRIME import resolves a handle through exactly these tables. Lock order
+    // GLOBAL_DRM -> VIRTGPU_MANAGER is the established one.
     let mut handle = 1u32;
-    while dev.gem_objects.contains_key(&handle) || dev.has_dumb(handle) {
-        handle = handle.wrapping_add(1);
+    {
+        let mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        while dev.gem_objects.contains_key(&handle)
+            || dev.has_dumb(handle)
+            || mgr.resources.contains_key(&handle)
+        {
+            handle = handle.wrapping_add(1);
+        }
     }
 
     dev.gem_objects.insert(handle, GemObject {
@@ -4111,6 +4896,7 @@ fn handle_gem_create(argp: u64) -> u64 {
         owner_pid: crate::tasks::current_thread()
             .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
             .unwrap_or(0),
+        owner_file_id: file_id,
     });
 
     req.handle = handle;
@@ -4178,17 +4964,40 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
     }
 
     // Copy out dumb buffer info before releasing the DRM lock.
-    let (dumb_handle, dumb_res_id, dumb_size, dumb_is_blob, dumb_phys) = {
+    let (dumb_handle, dumb_size, dumb_is_blob, dumb_phys) = {
         let dumb = match dev.find_dumb_mut(req.handle) {
             Some(d) => d,
             None => return ENOENT,
         };
-        dumb.map_count += 1;
-        (dumb.id, dumb.virtio_rid, dumb.size, dumb.blob, dumb.phys)
+        dumb.map_count = dumb.map_count.saturating_add(1);
+        (dumb.id, dumb.size, dumb.blob, dumb.phys)
     };
+    drop(drm);
+
+    // An exported fd owns one reference to the resource, released by
+    // `DmaBufFile::Drop`. Manager-backed resources carry it in
+    // `VirtgpuResource3d::refcount` -- the same counter GEM_CLOSE consumes --
+    // so a close in one process cannot free the buffer while another process
+    // still holds this fd or a handle imported from it. Dumb-only 2D buffers
+    // have no manager entry; there the `map_count` pin above is the fd's
+    // lifetime.
+    {
+        let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        if let Some(r) = mgr.resources.get_mut(&req.handle) {
+            r.refcount = r.refcount.saturating_add(1);
+        }
+    }
     let dma_buf = DmaBufFile {
         handle: dumb_handle,
-        res_id: dumb_res_id,
+        // Deliberately not a snapshot of the host resource id: that id is
+        // device state owned by the manager entry for `handle`, not a
+        // property of the file description. The process-exit fd teardown
+        // (tasks.rs, VNode::DmaBuf arm) unrefs whatever res_id it finds,
+        // unconditionally -- with a snapshot here that destroyed a host
+        // resource an FB or another process's imported handle still
+        // referenced (the black-texture use-after-free). Host release is
+        // owned by the reference-counted Drop/release_handle path.
+        res_id: None,
         size: dumb_size,
         is_blob: dumb_is_blob,
         // Self-describing: carry the backing memory on the fd so the mmap path
@@ -4196,11 +5005,11 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
         phys: dumb_phys,
     };
 
-    drop(drm);
-
     // Allocate a real VFS fd in the calling process's fd table.
     let t = match crate::tasks::current_thread() {
         Some(t) => t,
+        // No owner for the fd: returning drops `dma_buf`, whose Drop
+        // releases the map pin and the manager reference taken above.
         None => return EINVAL,
     };
     let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
@@ -4228,13 +5037,6 @@ fn handle_prime_handle_to_fd(argp: u64) -> u64 {
     crate::tasks::set_current_thread(Some(t));
 
     req.fd = fd_num;
-    // Register the prime fd with the global handle registry so that
-    // mmap() (which maps via GLOBAL_DRM.prime_handles) can resolve it
-    // to the underlying dumb-buffer physical memory.  Without this, the
-    // VFS fd is readable (as a VNode::DmaBuf) but unmappable.
-    GLOBAL_DRM.lock().as_mut().map(|d| {
-        d.prime_handles.insert(fd_num as u32, req.handle);
-    });
     crate::dprintln!("[PRIME] handle_to_fd: handle={} -> vfs fd={} (size={} blob={})",
                      req.handle, fd_num, db_size, db_is_blob);
     0
@@ -4254,38 +5056,96 @@ fn handle_prime_fd_to_handle(argp: u64) -> u64 {
         Some(t) => t,
         None => return EINVAL,
     };
-    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-
+    // Resolve fd -> OpenFile under process.lock(), then drop it before
+    // touching the vnode: process.lock() is innermost (AGENTS §1), so the
+    // dma-buf's own lock must never nest inside it.
     let fd = req.fd as usize;
-    if fd >= p.fd_table.len() {
-        return EBADF;
-    }
-    let Some(vnode) = &p.fd_table[fd] else {
-        return EBADF;
-    };
-    let (handle, res_id) = match &vnode.lock().vnode {
-        VNode::DmaBuf(dma_buf) => {
-            let db = dma_buf.lock();
-            (db.handle, db.res_id)
+    let of = {
+        let proc_tmp = t.lock().process.clone();
+        let p = proc_tmp.lock();
+        if fd >= p.fd_table.len() {
+            return EBADF;
         }
-        _ => return EINVAL,
+        match &p.fd_table[fd] {
+            Some(of) => of.clone(),
+            None => return EBADF,
+        }
     };
-    drop(p);
-    crate::tasks::set_current_thread(Some(t));
+    // The fd's file description IS the buffer's identity: the handle field
+    // is input-ignored (Linux's FD_TO_HANDLE only reads fd) and no pid or
+    // fd-number registry is consulted, so the same description works in any
+    // process under any fd number after dup/fork/SCM_RIGHTS.
+    let (handle, fd_phys, fd_res_id) = {
+        let ofg = of.lock();
+        match &ofg.vnode {
+            VNode::DmaBuf(dma_buf) => {
+                let db = dma_buf.lock();
+                (db.handle, db.phys.0, db.res_id)
+            }
+            _ => return EINVAL,
+        }
+    };
 
+    // Revalidate the fd's payload against live device state before handing
+    // out the handle. The fd carries snapshots from export time; if the
+    // underlying buffer was freed and the handle number reused, trusting
+    // them would give the importer a handle whose pages are NOT the
+    // exporter's (the black-texture / use-after-free shape). Never fake
+    // success: a stale dma-buf is ENOENT.
+    let live_res_id = {
+        let (has_dumb, dumb_phys, dumb_rid, has_gem) = {
+            let drm = GLOBAL_DRM.lock();
+            match drm.as_ref() {
+                Some(dev) => match dev.find_dumb(handle) {
+                    Some(d) => (
+                        true,
+                        Some(d.phys.0),
+                        d.virtio_rid,
+                        dev.gem_objects.contains_key(&handle),
+                    ),
+                    None => (false, None, None, dev.gem_objects.contains_key(&handle)),
+                },
+                None => return ENOENT,
+            }
+        };
+        if let Some(live_phys) = dumb_phys {
+            if live_phys != fd_phys {
+                crate::dprintln!(
+                    "[PRIME] fd_to_handle: STALE fd={} handle={} fd_phys={:#x} live_phys={:#x}",
+                    fd, handle, fd_phys, live_phys
+                );
+                return ENOENT;
+            }
+        }
+        let mgr_res = {
+            let mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+            mgr.resources.get(&handle).map(|r| r.res_id)
+        };
+        if !has_dumb && !has_gem && mgr_res.is_none() {
+            crate::dprintln!("[PRIME] fd_to_handle: fd={} handle={} no longer alive", fd, handle);
+            return ENOENT;
+        }
+        mgr_res.or(dumb_rid).or(fd_res_id)
+    };
+
+    // The imported handle is a second owner of the resource: take one
+    // manager reference (the importer's GEM_CLOSE releases it) so the
+    // exporter closing its handle/fd cannot free the buffer under this
+    // process. Dumb-only 2D buffers have no manager entry; the export's
+    // map pin covers them until the fd closes.
     if let Some(r) = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
         .lock()
         .resources
         .get_mut(&handle)
     {
-        r.refcount += 1;
+        r.refcount = r.refcount.saturating_add(1);
     }
 
     // Attach the underlying host resource to the caller's context so that
     // the caller's GL/EGL context can access the blob memory. Without this,
     // virglrenderer on the host rejects the resource because it is not
     // associated with the caller's context.
-    if let Some(res_id) = res_id {
+    if let Some(res_id) = live_res_id {
         let me = crate::drivers::drm::virtgpu::calling_pid();
         let ctx_id = {
             let mgr = VIRTGPU_MANAGER.lock();
@@ -4309,56 +5169,168 @@ fn handle_prime_fd_to_handle(argp: u64) -> u64 {
         }
     }
 
-    // Register the imported fd so that mmap() in this process can resolve
-    // the fd number to the BO physical memory via GLOBAL_DRM.prime_handles
-    // (mirrors handle_prime_handle_to_fd's export registration).
-    GLOBAL_DRM.lock().as_mut().map(|d| {
-        d.prime_handles.insert(fd as u32, handle);
-    });
-
     req.handle = handle;
-    crate::dprintln!("[PRIME] fd_to_handle: vfs fd={} -> handle={} res_id={:?}", fd, handle, res_id);
+    crate::dprintln!("[PRIME] fd_to_handle: vfs fd={} -> handle={} res_id={:?}", fd, handle, live_res_id);
     0
 }
 
 // ── DRM_IOCTL_SYNCOBJ_* ──────────────────────────────────────────────────────
 //
 // Binary syncobjs + timeline points (see the TIMELINE_* handlers below).
+// Handles are private to the calling open file (the `file_id` threaded in
+// from `VNode::DrmDevice`), so `dup`/`fork` share them and a second open of
+// the node does not; see `syncobj.rs` for the table and object model.
 // SIGNAL signals the fence and wakes SYNCOBJ_WAIT_QUEUE via
 // wake_syncoff_waiters (lock released before the wake, per the
 // data-queue/SCHEDULER invariant). WAIT fast-paths already-signaled
-// handles, otherwise parks with a tick deadline (ETIMEDOUT on expiry).
+// handles, otherwise parks with a TICKS deadline (ETIMEDOUT on expiry).
 
-fn handle_syncoff_create(argp: u64) -> u64 {
+fn handle_syncoff_create(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjCreate>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjCreate.
     let req = unsafe { &mut *(argp as *mut DrmSyncobjCreate) };
-    // flag bit 0 = DRM_SYNCOBJ_CREATE_SIGNALED
-    let signaled = req.flags & 1 != 0;
+    // drm.h: DRM_SYNCOBJ_CREATE_SIGNALED = 1,
+    // DRM_SYNCOBJ_CREATE_TYPE_TIMELINE = 2. Unknown bits are EINVAL in
+    // Linux (drm_syncobj_create_ioctl).
+    const CREATE_SIGNALED: u32 = 1 << 0;
+    const CREATE_TYPE_TIMELINE: u32 = 1 << 1;
+    if req.flags & !(CREATE_SIGNALED | CREATE_TYPE_TIMELINE) != 0 {
+        return EINVAL;
+    }
+    let signaled = req.flags & CREATE_SIGNALED != 0;
+    let timeline = req.flags & CREATE_TYPE_TIMELINE != 0;
     let id = syncobj::alloc_id();
-    syncobj::SYNCOBJS
-        .lock()
-        .insert(id, Arc::new(SpinLock::new(syncobj::SyncObj::new(signaled))));
+    syncobj::insert_handle(
+        file_id,
+        id,
+        Arc::new(SpinLock::new(syncobj::SyncObj::new_with_flags(signaled, timeline))),
+    );
     req.handle = id;
-    crate::dprintln!("[DRM] syncobj create handle={} signaled={}", id, signaled);
+    crate::dprintln!(
+        "[DRM] syncobj create file={} handle={} signaled={} timeline={}",
+        file_id, id, signaled, timeline
+    );
     0
 }
 
-fn handle_syncoff_destroy(argp: u64) -> u64 {
+fn handle_syncoff_destroy(file_id: u64, argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmSyncobjDestroy>()) {
         return EFAULT;
     }
+    // SAFETY: vr_read validated argp for a full DrmSyncobjDestroy.
     let req = unsafe { &*(argp as *const DrmSyncobjDestroy) };
-    if syncobj::SYNCOBJS.lock().remove(&req.handle).is_none() {
+    // Per-file handle table: another open file's handle is not ours to
+    // destroy. (Linux drm_syncobj_find answers -ENOENT here; EINVAL is this
+    // kernel's established errno for a bad syncobj handle.)
+    if syncobj::remove_handle(file_id, req.handle).is_none() {
         return EINVAL;
     }
     // Waiters parked on this handle can never be signalled again, and an
     // untimed wait has no deadline the tick sweep can expire. Wake them so
     // they re-check and take the "handle vanished" branch instead of hanging.
     crate::tasks::wake_syncoff_waiters(req.handle, 0);
-    crate::dprintln!("[DRM] syncobj destroy handle={}", req.handle);
+    // The registration is per-handle; it dies with the handle. (An fd still
+    // holding the object keeps the object, not this handle's registration.)
+    syncobj::drop_eventfds(req.handle);
+    crate::dprintln!("[DRM] syncobj destroy file={} handle={}", file_id, req.handle);
     0
+}
+
+/// Resolve every handle in the caller's per-file table. All-or-nothing,
+/// like Linux's drm_syncobj_array_find: one bad handle fails the ioctl
+/// before any object is mutated.
+fn syncobj_resolve(
+    file_id: u64,
+    handles: &[u32],
+) -> Option<alloc::vec::Vec<Arc<SpinLock<syncobj::SyncObj>>>> {
+    let mut out = alloc::vec::Vec::with_capacity(handles.len());
+    for &h in handles {
+        out.push(syncobj::lookup(file_id, h)?);
+    }
+    Some(out)
+}
+
+/// Shared park/re-check loop for SYNCOBJ_WAIT and SYNCOBJ_TIMELINE_WAIT.
+///
+/// Every park carries a finite TICKS deadline: `syncobj::park_deadline`
+/// slices the caller's absolute deadline to at most `SYNCOBJ_POLL_MS`, so
+/// even an infinite (`u64::MAX`) wait is re-armed each slice and observes
+/// fence completion that had no wake callback, and the Ferrite deadline
+/// wheel can always expire the park. Each iteration either returns or
+/// parks -- there is no spin.
+fn syncobj_wait_loop(
+    file_id: u64,
+    handles: &[u32],
+    objs: &[Arc<SpinLock<syncobj::SyncObj>>],
+    points: &[u64],
+    flags: u32,
+    timeout_nsec: i64,
+    timeout_errno: u64,
+    first_signaled: &mut u32,
+) -> u64 {
+    let wait_all = flags & SYNCOBJ_WAIT_ALL != 0;
+    let wait_available = flags & SYNCOBJ_WAIT_AVAILABLE != 0;
+    let deadline = syncobj::deadline_from_nsec(timeout_nsec);
+    let probe = timeout_nsec == 0;
+    let pid = crate::tasks::get_current_pid();
+    loop {
+        let mut first = 0u32;
+        let mut any_ready = false;
+        let mut all_ready = true;
+        let mut park = handles[0];
+        let mut park_set = false;
+        for (i, obj) in objs.iter().enumerate() {
+            let ready = {
+                let g = obj.lock();
+                if wait_available {
+                    g.is_point_available(points[i])
+                } else {
+                    g.is_point_signaled(points[i])
+                }
+            };
+            if ready {
+                if !any_ready {
+                    first = i as u32;
+                    any_ready = true;
+                }
+            } else {
+                all_ready = false;
+                if !park_set {
+                    park = handles[i];
+                    park_set = true;
+                }
+            }
+        }
+        let satisfied = if wait_all { all_ready } else { any_ready };
+        if satisfied {
+            *first_signaled = first;
+            return 0;
+        }
+        // Destroyed/closed while parked: the object lives on through our
+        // Arc, but no alias remains to signal it through. EINVAL is this
+        // kernel's existing contract for that (Linux would keep waiting on
+        // the fence it already resolved). Resolve through the caller's own
+        // table, never a global handle namespace.
+        //
+        // A point that has no fence yet is NOT an error here: a timeline
+        // point can be submitted later, and the existing niri probe waits a
+        // not-yet-submitted point with a finite deadline and expects ETIME.
+        // Every park below is deadline-bounded, so that wait cannot hang.
+        if syncobj::lookup(file_id, park).is_none() {
+            return EINVAL;
+        }
+        if probe || syncobj::now_ticks() >= deadline {
+            return timeout_errno;
+        }
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Syncobj {
+            file_id,
+            handle: park,
+            deadline: syncobj::park_deadline(deadline),
+            pid,
+        });
+    }
 }
 
 fn syncobj_copy_handles(ptr: u64, count: u32) -> Option<alloc::vec::Vec<u32>> {
@@ -4370,16 +5342,19 @@ fn syncobj_copy_handles(ptr: u64, count: u32) -> Option<alloc::vec::Vec<u32>> {
         return None;
     }
     let mut out = alloc::vec![0u32; count as usize];
+    // SAFETY: validate_user_read_range checked `count` u32s at ptr above,
+    // and out is a freshly allocated buffer of exactly that size.
     unsafe {
         core::ptr::copy_nonoverlapping(ptr as *const u32, out.as_mut_ptr(), count as usize);
     }
     Some(out)
 }
 
-fn handle_syncoff_wait(argp: u64) -> u64 {
+fn handle_syncoff_wait(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjWait>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjWait.
     let req = unsafe { &mut *(argp as *mut DrmSyncobjWait) };
     if req.count_handles == 0 {
         // Mesa's vn_syncobj_wait() may call this with count=0; return success
@@ -4390,129 +5365,100 @@ fn handle_syncoff_wait(argp: u64) -> u64 {
         Some(h) => h,
         None => return EINVAL,
     };
-    // flag bit 0 = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
-    let wait_all = req.flags & 1 != 0;
-    let pid = crate::tasks::get_current_pid();
-    let deadline = if req.timeout_nsec < 0 {
-        u64::MAX
-    } else {
-        (req.timeout_nsec as u64) / 10_000_000 // absolute CLOCK_MONOTONIC in 10ms ticks
+    let objs = match syncobj_resolve(file_id, &handles) {
+        Some(o) => o,
+        None => return EINVAL,
     };
-
-    let satisfied = |handles: &[u32], first: &mut u32| -> bool {
-        let map = syncobj::SYNCOBJS.lock();
-        if wait_all {
-            let mut ok = true;
-            for &h in handles {
-                match map.get(&h) {
-                    Some(s) if s.lock().is_signaled() => {}
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            ok
-        } else {
-            for (i, &h) in handles.iter().enumerate() {
-                if let Some(s) = map.get(&h) {
-                    if s.lock().is_signaled() {
-                        *first = i as u32;
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-    };
-
+    // Binary wait: every handle is waited at point 0.
+    let points = alloc::vec![0u64; handles.len()];
     let mut first = 0u32;
-    if satisfied(&handles, &mut first) {
+    let timeout_nsec = syncobj_timeout_nsec(req.flags, req.timeout_nsec, req.deadline_nsec);
+    let ret = syncobj_wait_loop(
+        file_id,
+        &handles,
+        &objs,
+        &points,
+        req.flags,
+        timeout_nsec,
+        ETIMEDOUT,
+        &mut first,
+    );
+    if ret == 0 {
         req.first_signaled = first;
-        return 0;
+    } else {
+        crate::dprintln!(
+            "[SYNCOBJ_WAIT] count={} timeout_nsec={} handles={:?} -> ret={}",
+            req.count_handles,
+            req.timeout_nsec,
+            handles,
+            ret
+        );
     }
-    crate::dprintln!("[SYNCOBJ_WAIT] count={} timeout_nsec={} handles={:?} -> ETIMEDOUT", req.count_handles, req.timeout_nsec, handles);
-    if req.timeout_nsec == 0 {
-        return ETIMEDOUT;
-    }
-    // Park on the first unsignaled handle; the smp park path re-checks for
-    // a lost wakeup, and signal/deadline wakes resume us here for a rescan.
-    let park_handle = handles
-        .iter()
-        .find(|&&h| {
-            syncobj::SYNCOBJS
-                .lock()
-                .get(&h)
-                .map(|s| !s.lock().is_signaled())
-                .unwrap_or(false)
-        })
-        .copied()
-        .unwrap_or(handles[0]);
-    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Syncobj {
-        handle: park_handle,
-        deadline,
-        pid,
-    });
-    if satisfied(&handles, &mut first) {
-        req.first_signaled = first;
-        return 0;
-    }
-    // Woken but not satisfied: either the deadline passed (tick sweep) or
-    // the handle vanished (destroyed while parked).
-    let now2 = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
-    if now2 >= deadline {
-        return ETIMEDOUT;
-    }
-    EINVAL
+    ret
 }
 
-fn handle_syncoff_signal(argp: u64) -> u64 {
+fn handle_syncoff_signal(file_id: u64, argp: u64) -> u64 {
     crate::dprintln!("[SYNCOBJ_SIGNAL] ENTRY argp={:x}", argp);
     if !vr_read(argp, core::mem::size_of::<DrmSyncobjArray>()) {
         return EFAULT;
     }
+    // SAFETY: vr_read validated argp for a full DrmSyncobjArray.
     let req = unsafe { &*(argp as *const DrmSyncobjArray) };
     let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
         Some(h) => h,
         None => return EINVAL,
     };
-    let pid = crate::tasks::get_current_pid();
-    for &h in &handles {
-        // Clone the Arc first: a scrutinee guard would hold the
-        // SYNCOBJS map lock across signal + SCHEDULER wake.
-        let s = syncobj::SYNCOBJS.lock().get(&h).cloned();
-        if let Some(s) = s {
-            s.lock().signal();
-            crate::tasks::wake_syncoff_waiters(h, pid);
+    let objs = match syncobj_resolve(file_id, &handles) {
+        Some(o) => o,
+        None => return EINVAL,
+    };
+    // Arc clones first: a scrutinee guard would hold the table lock across
+    // signal + SCHEDULER wake (AGENTS §16.12). Signal the collected fences
+    // only after dropping the SyncObj guard: fence callbacks may take
+    // scheduler locks (see syncobj::arm_fence_wake).
+    let mut to_signal: alloc::vec::Vec<Arc<crate::drivers::linuxkpi::fence::DmaFence>> =
+        alloc::vec::Vec::new();
+    for obj in &objs {
+        if let Some(f) = obj.lock().signal_collect() {
+            to_signal.push(f);
         }
+    }
+    for f in &to_signal {
+        f.signal();
+    }
+    for &h in &handles {
+        crate::tasks::wake_syncoff_waiters(h, 0);
+        syncobj::fire_eventfds(h);
     }
     crate::dprintln!("[DRM] syncobj signal count={}", handles.len());
     0
 }
 
-fn handle_syncoff_reset(argp: u64) -> u64 {
+fn handle_syncoff_reset(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjArray>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjArray.
     let req = unsafe { &*(argp as *const DrmSyncobjArray) };
     let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
         Some(h) => h,
         None => return EINVAL,
     };
-    let mut map = syncobj::SYNCOBJS.lock();
-    let mut reset: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-    for &h in &handles {
-        if map.contains_key(&h) {
-            // Replacing the SyncObj drops the fence the waiters parked on, so
-            // they would block forever. Collect and wake them after releasing
-            // the map lock (see the data-queue/SCHEDULER ordering rule).
-            map.insert(h, Arc::new(SpinLock::new(syncobj::SyncObj::new(false))));
-            reset.push(h);
-        }
+    let objs = match syncobj_resolve(file_id, &handles) {
+        Some(o) => o,
+        None => return EINVAL,
+    };
+    // Reset the object, never the table entry: an exported fd (or a handle in
+    // another file) aliases the same object and must observe the reset
+    // (Linux drm_syncobj_replace_fence with a NULL fence).
+    for obj in &objs {
+        obj.lock().reset();
     }
-    drop(map);
-    for h in reset {
+    // Waiters parked on the old fence would never be signalled by it; wake
+    // them after releasing every lock (AGENTS §1, data-queue/SCHEDULER rule).
+    for &h in &handles {
         crate::tasks::wake_syncoff_waiters(h, 0);
+        syncobj::fire_eventfds(h);
     }
     crate::dprintln!("[DRM] syncobj reset count={}", handles.len());
     0
@@ -4527,8 +5473,26 @@ fn handle_syncoff_reset(argp: u64) -> u64 {
 // ETIMEDOUT — a pre-existing divergence left untouched).
 
 const ETIME: u64 = (-62i64) as u64;
+// drm.h: WAIT_FLAGS_WAIT_ALL = 1<<0, WAIT_FLAGS_WAIT_FOR_SUBMIT = 1<<1,
+// WAIT_FLAGS_WAIT_AVAILABLE = 1<<2, WAIT_FLAGS_WAIT_DEADLINE = 1<<3.
 const SYNCOBJ_WAIT_ALL: u32 = 1 << 0;
+const SYNCOBJ_WAIT_FOR_SUBMIT: u32 = 1 << 1;
 const SYNCOBJ_WAIT_AVAILABLE: u32 = 1 << 2;
+const SYNCOBJ_WAIT_DEADLINE: u32 = 1 << 3;
+
+/// Effective absolute-ns CLOCK_MONOTONIC deadline for a syncobj wait.
+/// With WAIT_DEADLINE the explicit `deadline_nsec` field wins over
+/// `timeout_nsec` (drm.h); u64::MAX is infinite, spelled -1.
+fn syncobj_timeout_nsec(flags: u32, timeout_nsec: i64, deadline_nsec: u64) -> i64 {
+    if flags & SYNCOBJ_WAIT_DEADLINE == 0 {
+        return timeout_nsec;
+    }
+    if deadline_nsec == u64::MAX {
+        -1
+    } else {
+        deadline_nsec.min(i64::MAX as u64) as i64
+    }
+}
 
 fn syncobj_copy_points(ptr: u64, count: u32) -> Option<alloc::vec::Vec<u64>> {
     if count == 0 || count > 64 || ptr == 0 {
@@ -4539,17 +5503,23 @@ fn syncobj_copy_points(ptr: u64, count: u32) -> Option<alloc::vec::Vec<u64>> {
         return None;
     }
     let mut out = alloc::vec![0u64; count as usize];
+    // SAFETY: validate_user_read_range checked `count` u64s at ptr above,
+    // and out is a freshly allocated buffer of exactly that size.
     unsafe {
         core::ptr::copy_nonoverlapping(ptr as *const u64, out.as_mut_ptr(), count as usize);
     }
     Some(out)
 }
 
-fn handle_syncoff_timeline_wait(argp: u64) -> u64 {
+fn handle_syncoff_timeline_wait(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjTimelineWait>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjTimelineWait.
     let req = unsafe { &mut *(argp as *mut DrmSyncobjTimelineWait) };
+    if req.flags & !(SYNCOBJ_WAIT_ALL | SYNCOBJ_WAIT_FOR_SUBMIT | SYNCOBJ_WAIT_AVAILABLE | SYNCOBJ_WAIT_DEADLINE) != 0 {
+        return EINVAL;
+    }
     if req.count_handles == 0 {
         return 0;
     }
@@ -4561,98 +5531,33 @@ fn handle_syncoff_timeline_wait(argp: u64) -> u64 {
         Some(p) => p,
         None => return EINVAL,
     };
-    let wait_all = req.flags & SYNCOBJ_WAIT_ALL != 0;
-    let wait_avail = req.flags & SYNCOBJ_WAIT_AVAILABLE != 0;
-    let pid = crate::tasks::get_current_pid();
-    let deadline = if req.timeout_nsec < 0 {
-        u64::MAX
-    } else {
-        (req.timeout_nsec as u64) / 10_000_000 // absolute CLOCK_MONOTONIC in 10ms ticks (as binary WAIT)
+    let objs = match syncobj_resolve(file_id, &handles) {
+        Some(o) => o,
+        None => return EINVAL,
     };
-
-    let satisfied = |first: &mut u32| -> bool {
-        let map = syncobj::SYNCOBJS.lock();
-        if wait_all {
-            let mut ok = true;
-            for (i, &h) in handles.iter().enumerate() {
-                match map.get(&h) {
-                    Some(s) => {
-                        let ready = {
-                            let so = s.lock();
-                            if wait_avail {
-                                so.is_point_available(points[i])
-                            } else {
-                                so.is_point_signaled(points[i])
-                            }
-                        };
-                        if !ready {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            ok
-        } else {
-            for (i, &h) in handles.iter().enumerate() {
-                if let Some(s) = map.get(&h) {
-                    let ready = {
-                        let so = s.lock();
-                        if wait_avail {
-                            so.is_point_available(points[i])
-                        } else {
-                            so.is_point_signaled(points[i])
-                        }
-                    };
-                    if ready {
-                        *first = i as u32;
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-    };
-
     let mut first = 0u32;
-    if satisfied(&mut first) {
+    let timeout_nsec = syncobj_timeout_nsec(req.flags, req.timeout_nsec, req.deadline_nsec);
+    let ret = syncobj_wait_loop(
+        file_id,
+        &handles,
+        &objs,
+        &points,
+        req.flags,
+        timeout_nsec,
+        ETIME,
+        &mut first,
+    );
+    if ret == 0 {
         req.first_signaled = first;
-        return 0;
     }
-    if req.timeout_nsec == 0 {
-        return ETIME;
-    }
-    let park_handle = handles
-        .iter()
-        .find(|&&h| {
-            syncobj::SYNCOBJS.lock().get(&h).is_some()
-        })
-        .copied()
-        .unwrap_or(handles[0]);
-    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Syncobj {
-        handle: park_handle,
-        deadline,
-        pid,
-    });
-    if satisfied(&mut first) {
-        req.first_signaled = first;
-        return 0;
-    }
-    let now2 = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
-    if now2 >= deadline {
-        return ETIME;
-    }
-    EINVAL
+    ret
 }
 
-fn handle_syncoff_timeline_signal(argp: u64) -> u64 {
+fn handle_syncoff_timeline_signal(file_id: u64, argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmSyncobjTimelineArray>()) {
         return EFAULT;
     }
+    // SAFETY: vr_read validated argp for a full DrmSyncobjTimelineArray.
     let req = unsafe { &*(argp as *const DrmSyncobjTimelineArray) };
     let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
         Some(h) => h,
@@ -4662,33 +5567,31 @@ fn handle_syncoff_timeline_signal(argp: u64) -> u64 {
         Some(p) => p,
         None => return EINVAL,
     };
-    let pid = crate::tasks::get_current_pid();
-    for (i, &h) in handles.iter().enumerate() {
+    let objs = match syncobj_resolve(file_id, &handles) {
+        Some(o) => o,
+        None => return EINVAL,
+    };
+    for (i, obj) in objs.iter().enumerate() {
         // Collect fences under the lock, signal them after dropping it
         // (fence callbacks must never re-enter the syncobj lock — see
         // SyncObj::signal_point_collect).
-        let to_signal = {
-            let map = syncobj::SYNCOBJS.lock();
-            match map.get(&h) {
-                Some(s) => {
-                    let mut so = s.lock();
-                    so.signal_point_collect(points[i])
-                }
-                None => return EINVAL,
-            }
-        };
+        let to_signal = obj.lock().signal_point_collect(points[i]);
         for f in &to_signal {
             f.signal();
         }
-        crate::tasks::wake_syncoff_waiters(h, pid);
+    }
+    for &h in &handles {
+        crate::tasks::wake_syncoff_waiters(h, 0);
+        syncobj::fire_eventfds(h);
     }
     0
 }
 
-fn handle_syncoff_query(argp: u64) -> u64 {
+fn handle_syncoff_query(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjTimelineArray>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjTimelineArray.
     let req = unsafe { &mut *(argp as *mut DrmSyncobjTimelineArray) };
     let handles = match syncobj_copy_handles(req.handles, req.count_handles) {
         Some(h) => h,
@@ -4702,18 +5605,24 @@ fn handle_syncoff_query(argp: u64) -> u64 {
     {
         return EFAULT;
     }
+    let objs = match syncobj_resolve(file_id, &handles) {
+        Some(o) => o,
+        None => return EINVAL,
+    };
     let last_submitted = req.flags & 1 != 0; // DRM_SYNCOBJ_QUERY_FLAG_LAST_SUBMITTED
     let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(handles.len());
-    {
-        let map = syncobj::SYNCOBJS.lock();
-        for &h in &handles {
-            match map.get(&h) {
-                Some(s) => out.push(s.lock().query_point(last_submitted)),
-                None => return EINVAL,
-            }
+    for obj in &objs {
+        // Linux answers QUERY on a binary syncobj with -EINVAL
+        // (drm_syncobj_query_ioctl checks syncobj->timeline).
+        match obj.lock().query_point(last_submitted) {
+            Some(p) => out.push(p),
+            None => return EINVAL,
         }
     }
     if !out.is_empty() {
+        // SAFETY: req.points was range-validated for req.count_handles u64s
+        // above, out holds exactly one u64 per input handle, and the copy
+        // writes only out.len() <= count_handles elements.
         unsafe {
             core::ptr::copy_nonoverlapping(out.as_ptr(), req.points as *mut u64, out.len());
         }
@@ -4721,54 +5630,103 @@ fn handle_syncoff_query(argp: u64) -> u64 {
     0
 }
 
-fn handle_syncoff_transfer(argp: u64) -> u64 {
+fn handle_syncoff_transfer(file_id: u64, argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmSyncobjTransfer>()) {
         return EFAULT;
     }
+    // SAFETY: vr_read validated argp for a full DrmSyncobjTransfer.
     let req = unsafe { &*(argp as *const DrmSyncobjTransfer) };
     if req.flags != 0 {
         return EINVAL;
     }
-    let fence = {
-        let map = syncobj::SYNCOBJS.lock();
-        match map.get(&req.src_handle) {
-            Some(s) => match s.lock().find_fence(req.src_point) {
-                Some(f) => f,
-                None => return EINVAL,
-            },
-            None => return EINVAL,
-        }
+    let src = match syncobj::lookup(file_id, req.src_handle) {
+        Some(s) => s,
+        None => return EINVAL,
+    };
+    let dst = match syncobj::lookup(file_id, req.dst_handle) {
+        Some(s) => s,
+        None => return EINVAL,
+    };
+    let fence = match src.lock().find_fence(req.src_point) {
+        Some(f) => f,
+        None => return EINVAL,
     };
     {
-        let map = syncobj::SYNCOBJS.lock();
-        match map.get(&req.dst_handle) {
-            Some(s) => s.lock().add_point(req.dst_point, fence),
-            None => return EINVAL,
+        let mut d = dst.lock();
+        // Linux drm_syncobj_transfer_to_timeline rejects a point that is not
+        // ahead of the destination's current point (it would rewrite
+        // history). Point 0 (binary replace) stays permissive.
+        if req.dst_point != 0 {
+            if let Some(cur) = d.query_point(false) {
+                if req.dst_point <= cur {
+                    return EINVAL;
+                }
+            }
         }
+        d.add_point(req.dst_point, fence.clone());
     }
+    // The imported fence may signal long after this ioctl: arm a wake so
+    // parked SYNCOBJ_WAIT waiters on dst are resumed by fence completion
+    // (the existing DmaFence callback machinery), not only by the poll slice.
+    syncobj::arm_fence_wake(&fence, req.dst_handle);
     crate::tasks::wake_syncoff_waiters(req.dst_handle, 0);
+    syncobj::fire_eventfds(req.dst_handle);
     0
+}
+
+/// `DRM_IOCTL_SYNCOBJ_EVENTFD` (`drm.h`: DRM_IOWR(0xCF, struct
+/// drm_syncobj_eventfd)): register an eventfd that is incremented when the
+/// syncobj point is signaled (or, with WAIT_AVAILABLE, when a fence is
+/// available). Lets a client integrate fences into its event loop instead of
+/// parking a thread in SYNCOBJ_WAIT. This is the optimization Ferrite's
+/// drm_sync.rs has and this kernel was missing.
+fn handle_syncobj_eventfd(file_id: u64, argp: u64) -> u64 {
+    if !vr_read(argp, core::mem::size_of::<DrmSyncobjEventfd>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr_read validated argp for a full DrmSyncobjEventfd and the
+    // struct is Copy/plain-old-data.
+    let req = unsafe { *(argp as *const DrmSyncobjEventfd) };
+    // flags: 0 = wait signaled, 1 = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE.
+    if req.pad != 0 || req.flags & !1 != 0 {
+        return EINVAL;
+    }
+    if !crate::arch::x86_64::syscalls::epoll::is_eventfd(req.fd) {
+        return EINVAL;
+    }
+    match syncobj::register_eventfd(file_id, req.handle, req.point, req.fd, req.flags & 1 != 0) {
+        true => 0,
+        false => ENOENT,
+    }
 }
 
 // ── DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD / FD_TO_HANDLE ─────────────────────
 //
-// ponytail: synthetic mapping identical to PRIME — syncobj handle ↔ fd
-// lives in the same registry as dumb-buffer handles (dev.syncobj_handles).
-// Not a real dma-buf, but sufficient for virpipe when only one process
-// uses the buffer (no cross-process sharing needed yet).
+// Both ends are the refcounted object, not a copy: HANDLE_TO_FD installs the
+// same `Arc<SpinLock<SyncObj>>` behind a `VNode::SyncObjFile` (or shares the
+// fence Arc for EXPORT_SYNC_FILE), and FD_TO_HANDLE either installs the fd's
+// sync_file fence into an existing handle or allocates a new handle for the
+// fd's object in the *caller's* file table.
 
-fn handle_syncoff_handle_to_fd(argp: u64) -> u64 {
+fn handle_syncoff_handle_to_fd(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjHandle>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjHandle; the struct is
+    // plain-old-data.
     let req = unsafe { &mut *(argp as *mut DrmSyncobjHandle) };
-    // flags: 1 = EXPORT_SYNC_FILE, 2 = HAS_POINT, 4 = CLOEXEC.
-    let obj_arc = match syncobj::SYNCOBJS.lock().get(&req.handle) {
-        Some(o) => o.clone(),
+    // drm.h: EXPORT_SYNC_FILE = 1, HAS_POINT = 2, CLOEXEC = 4.
+    if req.flags & !7 != 0 {
+        return EINVAL;
+    }
+    let obj_arc = match syncobj::lookup(file_id, req.handle) {
+        Some(o) => o,
         None => return ENOENT,
     };
     if req.flags & 1 != 0 {
-        // Export the fence at `point` (0 = binary) as a sync_file fd.
+        // Export the fence at `point` (0 = binary) as a sync_file fd. The
+        // fd shares the fence Arc with the syncobj, so a later syncobj
+        // signal signals the exported fence too.
         let point = if req.flags & 2 != 0 { req.point } else { 0 };
         let fence = match obj_arc.lock().find_fence(point) {
             Some(f) => f,
@@ -4779,6 +5737,8 @@ fn handle_syncoff_handle_to_fd(argp: u64) -> u64 {
             Err(e) => return e,
         }
     } else {
+        // Plain: an fd for the syncobj itself (refcounted; survives the
+        // handle being destroyed, and FD_TO_HANDLE can re-import it).
         let cloexec = req.flags & 4 != 0;
         let flags = if cloexec { 0o2000000u64 } else { 0 };
         match crate::arch::x86_64::syscalls::epoll::alloc_fd_for_vnode(
@@ -4789,16 +5749,21 @@ fn handle_syncoff_handle_to_fd(argp: u64) -> u64 {
             Err(e) => return e,
         }
     }
-    crate::dprintln!("[DRM] syncobj handle to fd: handle={} flags={} -> fd={}", req.handle, req.flags, req.fd);
+    crate::dprintln!("[DRM] syncobj handle to fd: file={} handle={} flags={} -> fd={}", file_id, req.handle, req.flags, req.fd);
     0
 }
 
-fn handle_syncoff_fd_to_handle(argp: u64) -> u64 {
+fn handle_syncoff_fd_to_handle(file_id: u64, argp: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmSyncobjHandle>()) {
         return EFAULT;
     }
+    // SAFETY: vr validated argp for a full DrmSyncobjHandle; the struct is
+    // plain-old-data.
     let req = unsafe { &mut *(argp as *mut DrmSyncobjHandle) };
-    // flags: 1 = IMPORT_SYNC_FILE, 2 = HAS_POINT.
+    // drm.h: IMPORT_SYNC_FILE = 1, HAS_POINT = 2.
+    if req.flags & !3 != 0 {
+        return EINVAL;
+    }
     if req.flags & 1 != 0 {
         // Install the fd's sync_file fence into the existing syncobj
         // named by `handle` (input), at `point` (0 = binary fence).
@@ -4806,27 +5771,32 @@ fn handle_syncoff_fd_to_handle(argp: u64) -> u64 {
             Some(f) => f,
             None => return EINVAL,
         };
-        let obj_arc = match syncobj::SYNCOBJS.lock().get(&req.handle) {
-            Some(o) => o.clone(),
+        let obj_arc = match syncobj::lookup(file_id, req.handle) {
+            Some(o) => o,
             None => return ENOENT,
         };
         let point = if req.flags & 2 != 0 { req.point } else { 0 };
-        obj_arc.lock().add_point(point, fence);
+        obj_arc.lock().add_point(point, fence.clone());
+        // Fence completion (not just an explicit syncobj signal) must
+        // resume parked waiters; arm the wake on the imported fence.
+        syncobj::arm_fence_wake(&fence, req.handle);
+        crate::tasks::wake_syncoff_waiters(req.handle, 0);
+        syncobj::fire_eventfds(req.handle);
         crate::dprintln!("[DRM] syncobj import sync_file fd={} -> handle={} point={}", req.fd, req.handle, point);
         return 0;
     }
-    // Plain: fd carries a syncobj (SyncObjFile) — register it, return
-    // the new handle. Fds from other sources are EINVAL (the previous
-    // behavior of minting a fresh signaled syncobj for any fd silently
-    // lied to callers; wlroots only round-trips HANDLE_TO_FD fds here).
+    // Plain: fd carries a syncobj (SyncObjFile) — register it in *this*
+    // file's table, return the new handle. Fds from other sources are EINVAL
+    // (the previous behavior of minting a fresh signaled syncobj for any fd
+    // silently lied to callers; wlroots only round-trips HANDLE_TO_FD fds).
     let obj = match sync_file::syncobj_from_fd(req.fd) {
         Some(o) => o,
         None => return EINVAL,
     };
     let id = syncobj::alloc_id();
-    syncobj::SYNCOBJS.lock().insert(id, obj);
+    syncobj::insert_handle(file_id, id, obj);
     req.handle = id;
-    crate::dprintln!("[DRM] syncobj fd to handle: fd={} -> handle={}", req.fd, req.handle);
+    crate::dprintln!("[DRM] syncobj fd to handle: file={} fd={} -> handle={}", file_id, req.fd, req.handle);
     0
 }
 

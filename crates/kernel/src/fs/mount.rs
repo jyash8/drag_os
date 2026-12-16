@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::fs::tmpfs::TmpFsNode;
@@ -43,6 +43,8 @@ pub const MS_PRIVATE: u64 = 1 << 18;
 pub const MS_SLAVE: u64 = 1 << 19;
 pub const MS_SHARED: u64 = 1 << 20;
 pub const MS_RELATIME: u64 = 1 << 21;
+pub const MS_STRICTATIME: u64 = 1 << 24;
+pub const MS_LAZYTIME: u64 = 1 << 25;
 pub const MS_MGC_VAL: u64 = 0xC0ED0000;
 pub const MNT_FORCE: u64 = 1;
 pub const MNT_DETACH: u64 = 2;
@@ -78,6 +80,24 @@ pub struct Mount {
     /// `umount2("/")` remove every entry the old tree contributed instead of
     /// only the topmost `/`.
     pub layer: u32,
+    /// Stable mount identity (Linux's `mnt_id`).
+    ///
+    /// Assigned by `mount_add` (or explicitly by constructors that bypass it)
+    /// from a monotonic global counter and **never reused**. It is preserved
+    /// across every rebuild of a mount entry (`set_mount_flags`,
+    /// `pivot_mounts`) and across `move_mount`, because statmount/listmount and
+    /// a client's remembered id must keep naming the same mount object even
+    /// when the flat table entry is replaced. `0` means "unassigned"; a mount
+    /// reaching the table with 0 gets a fresh id.
+    pub id: u64,
+}
+
+/// Source of `Mount::id` values: monotonic and global, never reused.
+static NEXT_MNT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a fresh mount id (see `Mount::id`).
+pub fn alloc_mount_id() -> u64 {
+    NEXT_MNT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Outcome of resolving a path under a mount.
@@ -380,6 +400,7 @@ pub fn set_mount_flags(canonical: &str, set_flags: u64, clr_flags: u64) -> Resul
         flags: new_flags,
         open_count: AtomicUsize::new(mnt.open_count.load(core::sync::atomic::Ordering::Relaxed)),
         layer: mnt.layer,
+        id: mnt.id,
     };
     mounts.remove(idx);
     mounts.push(Arc::new(new_mnt));
@@ -398,7 +419,10 @@ fn is_pseudo(fstype: &str) -> bool {
     matches!(fstype, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "cgroup2")
 }
 
-pub fn mount_add(m: Mount) -> Result<(), u64> {
+pub fn mount_add(mut m: Mount) -> Result<(), u64> {
+    if m.id == 0 {
+        m.id = alloc_mount_id();
+    }
     let ns = current_ns();
     {
         let mut mounts = ns.mounts.lock();
@@ -523,6 +547,10 @@ fn synth_root_mount(old: &[Arc<Mount>], nr: &str) -> Option<Arc<Mount>> {
         flags: m.flags,
         open_count: AtomicUsize::new(0),
         layer: 0,
+        // A freshly synthesized root is a new mount object (it has no
+        // predecessor entry to inherit an id from). Mounts rebuilt from old
+        // entries below copy their id instead.
+        id: alloc_mount_id(),
     }))
 }
 
@@ -599,6 +627,9 @@ pub fn pivot_mounts(new_root: &str, put_old: &str) {
             flags: m.flags,
             open_count: AtomicUsize::new(0),
             layer: if under { 0 } else { layer },
+            // Identity survives the pivot: statmount/listmount and clients
+            // that remembered an id must keep naming the same mount object.
+            id: m.id,
         });
         if under {
             new_tree.push(rebuilt);
@@ -806,6 +837,7 @@ pub fn register_pseudo_mounts() {
             flags: 0,
             open_count: AtomicUsize::new(0),
             layer: 0,
+            id: 0,
         };
         let _ = mount_add(m);
     }
@@ -817,7 +849,26 @@ pub fn register_pseudo_mounts() {
         flags: 0,
         open_count: AtomicUsize::new(0),
         layer: 0,
+        id: 0,
     });
+    // /run/udev: the synthetic udev database (fs/udev.rs). It needs its own
+    // mount because /run is a live tmpfs: Phase-1 mount resolution would
+    // resolve /run/udev inside that tmpfs (ENOENT) and never fall through to
+    // the synthetic lookup arm in fs/mod.rs. systemd libudev reads the
+    // device database here (USEC_INITIALIZED, ID_INPUT_*), and libinput
+    // rejects every input node without it ("udev device never initialized").
+    if let Some(udev_root) = crate::fs::udev::resolve("") {
+        let _ = mount_add(Mount {
+            mountpoint: String::from("/run/udev"),
+            root: MountRoot::Fs(udev_root),
+            fstype: "udevfs",
+            source: None,
+            flags: 0,
+            open_count: AtomicUsize::new(0),
+            layer: 0,
+            id: 0,
+        });
+    }
     let m = Mount {
         mountpoint: String::from("/proc/modules"),
         root: MountRoot::Fs(crate::module::proc_modules_node()),
@@ -826,11 +877,19 @@ pub fn register_pseudo_mounts() {
         flags: 0,
         open_count: AtomicUsize::new(0),
         layer: 0,
+        id: 0,
     };
     let _ = mount_add(m);
     ensure_root_namespace();
 }
 pub fn record_open(path: &str) {
+    // Anonymous fds (pipes, sockets, epoll, mount/fs_context fds...) carry an
+    // empty remembered path. canonicalize_path("/", "") == "/", so without
+    // this guard every anon open would be accounted against the stacked root
+    // mount and umount2 could never see it drop to zero.
+    if path.is_empty() {
+        return;
+    }
     let canonical = crate::fs::canonicalize_path("/", path);
     // Resolve through the *current* namespace's mount list. The legacy
     // `resolve_mount` reads the global `MOUNTS`, which `ensure_root_namespace`
@@ -843,6 +902,12 @@ pub fn record_open(path: &str) {
 }
 
 pub fn record_close(path: &str) {
+    // Mirror the empty-path guard in record_open: an anon fd must not
+    // decrement the root mount's open_count (which would let umount2 succeed
+    // while a real file on the mount is still open).
+    if path.is_empty() {
+        return;
+    }
     let canonical = crate::fs::canonicalize_path("/", path);
     if let Some((m, _)) = resolve_mount_current(&canonical) {
         let c = m.open_count.load(Ordering::Relaxed);
@@ -920,4 +985,115 @@ pub fn current_ns() -> Arc<crate::fs::ns::MountNamespace> {
 
 pub fn resolve_mount_current(canonical: &str) -> Option<(Arc<Mount>, String)> {
     resolve_mount_in(&current_ns(), canonical)
+}
+
+// ── Mount-table queries used by the new mount API ─────────────────────────
+//
+// The table is a flat path-keyed Vec, not a tree, so these recover the small
+// amount of tree structure statmount/listmount report.
+
+/// Index of the entry that is `i`'s parent in the flat mount table.
+///
+/// The nearest *preceding* entry whose mountpoint covers `i`'s (longest
+/// match, last on a tie — the same rule `resolve_mount_in` uses). A root
+/// entry (`/`) is its own parent, as Linux reports for the namespace root.
+pub fn parent_index(mounts: &[Arc<Mount>], i: usize) -> usize {
+    if i >= mounts.len() {
+        return 0;
+    }
+    let mp = mounts[i].mountpoint.as_str();
+    if mp == "/" {
+        return i;
+    }
+    let mut best: Option<(usize, usize)> = None; // (mountpoint len, index)
+    for j in 0..i {
+        let cand = mounts[j].mountpoint.as_str();
+        if cand == "/" || fs_core::path::covers(cand, mp) {
+            let len = cand.len();
+            if best.map_or(true, |(bl, _)| len >= bl) {
+                best = Some((len, j));
+            }
+        }
+    }
+    if best.is_none() {
+        // Root registered after this entry (boot order is not a contract):
+        // fall back to the nearest covering entry anywhere in the table.
+        for j in (0..mounts.len()).filter(|j| *j != i) {
+            let cand = mounts[j].mountpoint.as_str();
+            if cand == "/" || fs_core::path::covers(cand, mp) {
+                let len = cand.len();
+                if best.map_or(true, |(bl, _)| len >= bl) {
+                    best = Some((len, j));
+                }
+            }
+        }
+    }
+    match best {
+        Some((_, j)) => j,
+        None => i,
+    }
+}
+
+/// Index of the namespace root: the first `/` entry on the live (layer 0)
+/// tree, falling back to entry 0 for a table with no root at all.
+pub fn root_index(mounts: &[Arc<Mount>]) -> usize {
+    mounts
+        .iter()
+        .position(|m| m.mountpoint == "/" && m.layer == 0)
+        .unwrap_or(0)
+}
+
+/// Index of the mount carrying `id`, if it is still in the table.
+pub fn find_by_id(mounts: &[Arc<Mount>], id: u64) -> Option<usize> {
+    mounts.iter().position(|m| m.id == id)
+}
+
+/// The registered filesystem's canonical name, if `name` names one.
+///
+/// Returns the `&'static str` registered in `FILESYSTEMS` (so callers can
+/// store it in long-lived objects) rather than echoing the caller's string.
+pub fn filesystem_by_name(name: &str) -> Option<&'static str> {
+    let fs = FILESYSTEMS.lock();
+    fs.iter().find(|f| f.name() == name).map(|f| f.name())
+}
+
+/// Map a mount(2)-style source string to a `MountSource` for `fstype`.
+///
+/// The disk filesystems (ext4, ext2, vfat) take a source: empty selects the
+/// boot block device, a path names a block device or loopback file. Every
+/// other filesystem mounts without one. The rule is shared by all three so
+/// a filesystem cannot accidentally get a different source contract.
+pub fn mount_source_for(src: &str, fstype: &str) -> Result<MountSource, u64> {
+    let takes_source = matches!(fstype, "ext4" | "ext2" | "vfat");
+    if src.is_empty() {
+        if takes_source {
+            Ok(MountSource::Block)
+        } else {
+            Ok(MountSource::None)
+        }
+    } else if takes_source {
+        match crate::fs::lookup(src) {
+            Some(VNode::FsNode { node, .. }) => Ok(MountSource::File(node)),
+            _ => Err(crate::arch::x86_64::syscalls::ENOENT),
+        }
+    } else {
+        Ok(MountSource::None)
+    }
+}
+
+/// Root representation for a freshly mounted filesystem.
+///
+/// procfs is served by the kernel's synthetic resolver, not by the empty
+/// `TmpFsNode` that `ProcFs::mount` hands back. Wrapping that node in
+/// `MountRoot::Fs` would make the mount the longest match for `/proc/...`
+/// and then return NotFound for every entry (`/proc/self` included), because
+/// a non-root `MountRoot::Fs` mount does not fall through to the legacy
+/// synthetic arms. `MountRoot::Proc` keeps `mount -t proc` behaving like the
+/// boot-time pseudo mount instead of shadowing it with an empty directory.
+pub fn mount_root_for(fstype: &str, root: Arc<dyn FileNode>) -> MountRoot {
+    if fstype == "proc" {
+        MountRoot::Proc
+    } else {
+        MountRoot::Fs(root)
+    }
 }

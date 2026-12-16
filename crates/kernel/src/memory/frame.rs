@@ -215,6 +215,66 @@ pub fn page_refcount(frame_pfn: u64) -> u32 {
     }
 }
 
+/// TEMP-DIAG (T6 OOM snapshot): count present user-half leaves under
+/// `cr3` (4K leaf = 1 page, huge PMD = 512, huge PDPT = 512*512) and
+/// the page-table pages they hang off (every intermediate table is a
+/// buddy-owned frame too). Raw HHDM walk: the caller holds the
+/// owning Process lock, so the tables cannot be torn down under it,
+/// and HHDM maps all RAM (AGENTS 16.5). Bounded by `budget` table
+/// reads. Delete after the FF audit.
+fn count_user_present_pages(cr3: u64, budget: &mut u64) -> (u64, u64) {
+    const PRESENT: u64 = 1;
+    const HUGE: u64 = 1 << 7;
+    const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    let hhdm = shared::boot::boot_info::HHDM_BASE.0;
+    if cr3 == 0 {
+        return (0, 0);
+    }
+    let mut n = 0u64;
+    let mut tables = 0u64;
+    // SAFETY: cr3 is the live PML4 of a Process whose lock the caller
+    // holds (no teardown can free these tables); every table address is
+    // masked to a physical address and read through the HHDM direct
+    // map, which covers all RAM. Only present entries are followed, so
+    // no wild pointer is ever dereferenced.
+    unsafe {
+        let pml4 = (cr3 + hhdm) as *const u64;
+        for i in 0..256usize {
+            if *budget == 0 { return (n, tables); }
+            let e = core::ptr::read_volatile(pml4.add(i));
+            if e & PRESENT == 0 || e & HUGE != 0 {
+                continue;
+            }
+            tables += 1;
+            let pdpt = ((e & ADDR) + hhdm) as *const u64;
+            for j in 0..512usize {
+                if *budget == 0 { return (n, tables); }
+                let e2 = core::ptr::read_volatile(pdpt.add(j));
+                if e2 & PRESENT == 0 { continue; }
+                if e2 & HUGE != 0 { n += 512 * 512; continue; }
+                tables += 1;
+                let pd = ((e2 & ADDR) + hhdm) as *const u64;
+                for k in 0..512usize {
+                    if *budget == 0 { return (n, tables); }
+                    let e3 = core::ptr::read_volatile(pd.add(k));
+                    if e3 & PRESENT == 0 { continue; }
+                    if e3 & HUGE != 0 { n += 512; continue; }
+                    tables += 1;
+                    let pt = ((e3 & ADDR) + hhdm) as *const u64;
+                    for l in 0..512usize {
+                        if *budget == 0 { return (n, tables); }
+                        *budget -= 1;
+                        if core::ptr::read_volatile(pt.add(l)) & PRESENT != 0 {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (n, tables)
+}
+
 /// Mark a frame device-owned (see META_DEVICE_OWNED). Idempotent
 /// fetch-or; beyond-coverage frames have no meta and need no mark
 /// (`put_page` already ignores them).
@@ -856,6 +916,113 @@ impl BootInfoFrameAllocator {
         (self.alloc_count, self.dealloc_count)
     }
 
+    /// TEMP-DIAG (T6 OOM snapshot): at [buddy-empty], print the
+    /// components of live memory so the leak total is computable
+    /// once: buddy-live (alloc-dealloc), present user leaves summed
+    /// over every live Process, vmalloc live data pages, PageMeta
+    /// refcount histogram and slab heap bytes.
+    /// leak = buddy_live - mapped - vmalloc - slab_pages (kernel stacks,
+    /// page tables and other kernel allocs land in `leak` too; the
+    /// histogram separates no-owner from mapped-without-owner).
+    /// try_lock only -- may run with FRAME_ALLOCATOR held, so it must
+    /// never block. Delete after the FF audit.
+    fn oom_snapshot(&self) {
+        let buddy_live = self.alloc_count.saturating_sub(self.dealloc_count);
+        let mut mapped = 0u64;
+        let mut tables = 0u64;
+        let mut stacks = 0u64;
+        let mut procs = 0u64;
+        let mut busy = false;
+        let mut budget = 8_000_000u64;
+        match crate::tasks::PROCESS_TABLE.try_lock() {
+            Some(table) => {
+                for (_pid, p) in table.iter() {
+                    if budget == 0 {
+                        break;
+                    }
+                    match p.try_lock() {
+                        Some(g) => {
+                            let (m, tb) = count_user_present_pages(g.cr3.0, &mut budget);
+                            mapped += m;
+                            tables += tb;
+                            // 68 KiB kernel stack per live thread (the
+                            // stack mapping itself owns one buddy frame
+                            // per page).
+                            stacks += g.threads.len() as u64 * 17;
+                            procs += 1;
+                        }
+                        None => busy = true,
+                    }
+                }
+            }
+            None => busy = true,
+        }
+        let (vpages, vranges) = match crate::memory::vmalloc::diag_live_pages() {
+            Some((p, n)) => (p as u64, n as u64),
+            None => {
+                busy = true;
+                (0, 0)
+            }
+        };
+        let slab_bytes = crate::memory::slab::heap_used();
+        let slab_pages = slab_bytes.div_ceil(4096);
+        let (mut rc0, mut rc1, mut rc2, mut rcn) = (0u64, 0u64, 0u64, 0u64);
+        // rc1 split by PCP residency: a cached-but-free page is not a leak.
+        let (mut rc1_pcp, mut rc1_owned) = (0u64, 0u64);
+        let (mut mfree, mut mres) = (0u64, 0u64);
+        let mut pfn = 0usize;
+        while let Some(m) = meta_of(pfn) {
+            match m.state.load(core::sync::atomic::Ordering::Relaxed) {
+                META_ALLOC => {
+                    let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
+                    match rc {
+                        0 => rc0 += 1,
+                        1 => {
+                            rc1 += 1;
+                            if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                                rc1_pcp += 1;
+                            } else {
+                                rc1_owned += 1;
+                            }
+                        }
+                        2 => rc2 += 1,
+                        _ => rcn += 1,
+                    }
+                }
+                META_FREE => mfree += 1,
+                _ => mres += 1,
+            }
+            pfn += 1;
+        }
+        let leak = buddy_live.saturating_sub(mapped + vpages + slab_pages);
+        let leak2 = leak.saturating_sub(tables + stacks);
+        crate::dprintln!(
+            "[oom-snap] buddy_live={} alloc={} dealloc={} mapped={} tables={} stacks={} procs={} vmalloc_pages={} vmalloc_ranges={} slab_bytes={} slab_pages={} leak={} leak_nostacktable={} busy={} meta_alloc rc0={} rc1={} rc1_pcp={} rc1_owned={} rc2={} rcN={} meta_free={} meta_reserved={}",
+            buddy_live,
+            self.alloc_count,
+            self.dealloc_count,
+            mapped,
+            tables,
+            stacks,
+            procs,
+            vpages,
+            vranges,
+            slab_bytes,
+            slab_pages,
+            leak,
+            leak2,
+            busy,
+            rc0,
+            rc1,
+            rc1_pcp,
+            rc1_owned,
+            rc2,
+            rcn,
+            mfree,
+            mres
+        );
+    }
+
     /// Number of blocks currently on the free lists.
     pub fn free_count(&self) -> usize {
         self.free_blocks as usize
@@ -1118,7 +1285,20 @@ impl BootInfoFrameAllocator {
             return Err(AllocError::OutOfMemory);
         }
         if let Some(order) = order_for_pages(count) {
-            let addr = self.take_block(order).ok_or(AllocError::OutOfMemory)?;
+            let addr = match self.take_block(order) {
+                Some(a) => a,
+                None => {
+                    // TEMP-DIAG (chromium exec buddy-empty): dump
+                    // freelist counts at exhaustion.
+                    crate::dprintln!(
+                        "[buddy-empty] count={} alloc_count={} dealloc_count={} deferred_pages={} ndeferred={} counts={:?}",
+                        count, self.alloc_count, self.dealloc_count, self.deferred_pages, self.ndeferred, self.counts
+                    );
+                    // TEMP-DIAG (T6): name where the live pages went.
+                    self.oom_snapshot();
+                    return Err(AllocError::OutOfMemory);
+                }
+            };
             self.alloc_count += count as u64;
             self.mark_alloc_range(addr, count as u64, 1, false);
             return Ok(PhysAddr(addr));
@@ -1348,9 +1528,9 @@ fn order_for_pages(pages: usize) -> Option<usize> {
 /// ffh_v38/53 FRAME deadlocks) without tier-1 cli semantics
 /// (which wedge on PF reentry inside sections). Sections must
 /// never park or fault-demand; audited: HHDM meta touches only.
-struct FrameNoPreempt;
+pub(crate) struct FrameNoPreempt;
 impl FrameNoPreempt {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         crate::smp::with_cpu_state(|st| st.no_preempt += 1);
         FrameNoPreempt
     }
@@ -1376,13 +1556,31 @@ impl FrameAllocator for BootInfoFrameAllocator {
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
         let _np = FrameNoPreempt::new();
+        // Absurd-count guard: alloc side caps at the MAX_ORDER pair
+        // (2^(MAX_ORDER+1) pages); a larger free means a corrupt
+        // Layout/size reached us (stack smash class) -- looping over
+        // it would hold FRAME_ALLOCATOR for minutes (v100+ FF wedge
+        // shape: phase never advances, waiters deadlock-panic).
+        if pages > (1usize << (MAX_ORDER + 1)) {
+            panic!(
+                "dealloc_pages absurd pages={} addr={:#x}",
+                pages,
+                addr.as_u64()
+            );
+        }
         // TEMP-DIAG (dealloc phase): see DEALLOC_PHASE decl.
+        // Gated under `diag`: these are ~6 atomic stores per dealloc.
+        #[cfg(feature = "diag")]
         let dph = (crate::smp::current_cpu_id() as usize).min(7);
-        DEALLOC_PHASE[dph].store(1, core::sync::atomic::Ordering::Relaxed);
-        DEALLOC_IDX[dph].store(0, core::sync::atomic::Ordering::Relaxed);
-        DEALLOC_PAGES[dph].store(pages as u32, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diag")]
+        {
+            DEALLOC_PHASE[dph].store(1, core::sync::atomic::Ordering::Relaxed);
+            DEALLOC_IDX[dph].store(0, core::sync::atomic::Ordering::Relaxed);
+            DEALLOC_PAGES[dph].store(pages as u32, core::sync::atomic::Ordering::Relaxed);
+        }
         self.dealloc_count += pages as u64;
         for i in 0..pages as u64 {
+            #[cfg(feature = "diag")]
             DEALLOC_IDX[dph].store(i as u32, core::sync::atomic::Ordering::Relaxed);
             let pfn = ((addr.as_u64() >> 12) + i) as usize;
             if let Some(m) = meta_of_mut(pfn) {
@@ -1416,6 +1614,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                         i
                     );
                 }
+                #[cfg(feature = "diag")]
                 DEALLOC_PHASE[dph].store(2, core::sync::atomic::Ordering::Relaxed);
                 if m.state.load(core::sync::atomic::Ordering::Relaxed) == META_ALLOC {
                     let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
@@ -1439,6 +1638,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                         _ => panic!("BUDDY DOUBLE FREE addr={:#x} page={}", addr.as_u64(), i),
                     }
                 }
+                #[cfg(feature = "diag")]
                 DEALLOC_PHASE[dph].store(3, core::sync::atomic::Ordering::Relaxed);
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -1448,6 +1648,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
                 m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
             }
         }
+        #[cfg(feature = "diag")]
         DEALLOC_PHASE[dph].store(4, core::sync::atomic::Ordering::Relaxed);
         match order_for_pages(pages) {
             Some(order) => self.free_block_uncounted(addr.as_u64(), order),
@@ -1461,6 +1662,7 @@ impl FrameAllocator for BootInfoFrameAllocator {
             }
             None => {}
         }
+        #[cfg(feature = "diag")]
         DEALLOC_PHASE[dph].store(5, core::sync::atomic::Ordering::Relaxed);
     }
 }

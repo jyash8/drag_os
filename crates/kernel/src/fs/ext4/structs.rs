@@ -36,6 +36,7 @@ pub const EXT4_FEATURE_INCOMPAT_EXTENTS: u32     = 0x0040;
 pub const EXT4_FEATURE_INCOMPAT_64BIT: u32       = 0x0080;
 pub const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32     = 0x0200;
 pub const EXT4_FEATURE_INCOMPAT_EA_INODE: u32    = 0x0400;
+pub const EXT4_FEATURE_INCOMPAT_ORPHAN_FILE: u32 = 0x1000;
 pub const EXT4_FEATURE_INCOMPAT_CSUM_SEED: u32   = 0x2000;
 pub const EXT4_FEATURE_INCOMPAT_LARGEDIR: u32    = 0x4000;
 pub const EXT4_FEATURE_INCOMPAT_INLINE_DATA: u32 = 0x8000;
@@ -262,7 +263,78 @@ impl Superblock {
     pub fn group_count(&self) -> u32 {
         let blocks = self.blocks_count();
         let bpg = self.blocks_per_group as u64;
+        if bpg == 0 {
+            return 0;
+        }
         ((blocks + bpg - 1) / bpg) as u32
+    }
+
+    /// Validate the geometry the read path does arithmetic on.
+    ///
+    /// Every field checked here is one that `read_inode` /
+    /// `read_group_desc` / `read_block` shifts by, divides by, or uses
+    /// as a stride. An invalid value is not a clean mount failure: it
+    /// is a wrapping index or an oversized offset that makes a read
+    /// return whichever block the wrapped number happens to name, so
+    /// the mount refuses it here instead.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.magic != EXT4_SUPER_MAGIC {
+            return Err("bad magic");
+        }
+        if self.blocks_per_group == 0 {
+            return Err("blocks_per_group == 0");
+        }
+        if self.inodes_per_group == 0 {
+            return Err("inodes_per_group == 0");
+        }
+        // block_size = 1024 << log_block_size. ext4 caps a block at
+        // 64 KiB (log 6); a larger shift overflows the u32 (a panic
+        // in debug, a wrapped tiny block size in release) before any
+        // I/O happens.
+        if self.log_block_size > 6 {
+            return Err("log_block_size > 6");
+        }
+        let bs = self.block_size();
+        if self.blocks_count() == 0 {
+            return Err("zero blocks");
+        }
+        if self.first_data_block as u64 >= self.blocks_count() {
+            return Err("first_data_block past end");
+        }
+        // A group's bitmap is one block: more objects than bits cannot
+        // be represented, and alloc/test_bit would index past it.
+        if self.blocks_per_group as u64 > bs as u64 * 8 {
+            return Err("blocks_per_group > 8 * block_size");
+        }
+        if self.inodes_per_group as u64 > bs as u64 * 8 {
+            return Err("inodes_per_group > 8 * block_size");
+        }
+        if self.rev_level >= 1 {
+            let isize = self.inode_size as u32;
+            // Linux ext4 requires [GOOD_OLD_INODE_SIZE, block_size] and a
+            // power of two. A size that does not divide the block lets an
+            // inode straddle two blocks, and read_inode's per-inode copy
+            // would then overrun its block buffer.
+            if isize < EXT4_GOOD_OLD_INODE_SIZE as u32 || isize > bs || !isize.is_power_of_two() {
+                return Err("invalid inode_size");
+            }
+        }
+        if self.is_64bit() && self.desc_size < 64 {
+            return Err("64bit with desc_size < 64");
+        }
+        // Linux ext4 requires desc_size to be a power of two in
+        // [32, block_size]; read_group_desc indexes the GDT by it.
+        let dsize = self.group_desc_size();
+        if dsize < 32 || dsize > bs || !dsize.is_power_of_two() {
+            return Err("invalid desc_size");
+        }
+        // The root inode (2) must exist for mount_root to have anything
+        // to open.
+        let inodes = self.inodes_per_group as u64 * self.group_count() as u64;
+        if inodes < 2 {
+            return Err("no root inode");
+        }
+        Ok(())
     }
 }
 

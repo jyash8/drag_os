@@ -189,6 +189,47 @@ impl VirtgpuManager {
         self.next_ctx_id += 1;
         id
     }
+
+    /// Record that `res_id` is attached to `ctx_id` on the host.
+    ///
+    /// The host attach is idempotent, so this list is a set: a client that
+    /// references the same buffer on every submit attaches it repeatedly but
+    /// only has to detach once. It exists because RESOURCE_UNREF alone does not
+    /// destroy a host resource a context still holds a reference to -- the
+    /// detach has to name every context first.
+    pub fn record_attach(&mut self, ctx_id: u32, res_id: u32) {
+        if let Some(c) = self.contexts.get_mut(&ctx_id) {
+            if !c.attached_resources.contains(&res_id) {
+                c.attached_resources.push(res_id);
+            }
+        }
+    }
+
+    /// Forget one attach (the host detach succeeded, or the context is gone).
+    pub fn forget_attach(&mut self, ctx_id: u32, res_id: u32) {
+        if let Some(c) = self.contexts.get_mut(&ctx_id) {
+            c.attached_resources.retain(|r| *r != res_id);
+        }
+    }
+
+    /// Contexts that currently hold `res_id` attached.
+    ///
+    /// Read before a resource is unref'd: every holder has to be detached
+    /// first. Not drained here -- the caller detaches and `forget_attach`
+    /// removes the record only on success, so a failed detach stays visible
+    /// for the context-destroy path to retry.
+    pub fn contexts_holding(&self, res_id: u32) -> Vec<u32> {
+        self.contexts
+            .iter()
+            .filter(|(_, c)| c.attached_resources.contains(&res_id))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Remove and return a context (host teardown is the caller's job).
+    pub fn take_context(&mut self, ctx_id: u32) -> Option<VirtgpuContext> {
+        self.contexts.remove(&ctx_id)
+    }
 }
 
 pub static VIRTGPU_MANAGER: SpinLock<VirtgpuManager> = SpinLock::new(VirtgpuManager::new());
@@ -413,7 +454,7 @@ pub fn handle_virtgpu_getparam(argp: u64) -> u64 {
 // ── DRM_IOCTL_VIRTGPU_RESOURCE_CREATE ────────────────────────────────────────
 
 /// Allocate a 3D host texture, vertex buffer, or render target.
-pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
+pub fn handle_virtgpu_resource_create(argp: u64, file_id: u64) -> u64 {
     if !vr_write(argp, core::mem::size_of::<DrmVirtgpuResourceCreate>()) {
         return EFAULT;
     }
@@ -517,6 +558,12 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
         let dev = match drm.as_mut() {
             Some(d) => d,
             None => {
+                // The pages were allocated above; returning without them
+                // hands the frame allocator a permanent leak (the blob path
+                // frees at this same point).
+                unsafe {
+                    FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
+                }
                 res_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return ENOMEM;
             }
@@ -612,11 +659,11 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
     cmd3d.nr_samples = req.nr_samples;
     cmd3d.flags = usage;
 
-    let create_ok = {
+    let (created, attached) = {
         let mut gpu = GLOBAL_VIRTIO_GPU.lock();
         if let Some(g) = gpu.as_mut() {
-            let ok1 = g.resource_create_3d(&cmd3d);
-            if ok1 {
+            let created = g.resource_create_3d(&cmd3d);
+            if created {
                 // A 3D resource with no backing is unusable, so a rejected
                 // attach fails the whole create rather than leaving a
                 // Attach backing memory as a page-by-page scatterlist matching Linux
@@ -625,24 +672,44 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
                 let entries: alloc::vec::Vec<(u64, u32)> = (0..pages)
                     .map(|i| (phys.0 + (i * PAGE_SIZE as usize) as u64, PAGE_SIZE as u32))
                     .collect();
-                let ok2 = g.attach_backing(res_id, &entries);
-                ok1 && ok2
+                let attached = g.attach_backing(res_id, &entries);
+                (created, attached)
             } else {
-                false
+                (false, false)
             }
         } else {
-            false
+            (false, false)
         }
     };
 
-    if !create_ok {
-        // Do NOT register or hand back a handle: the host has no such
-        // resource, so every later submit/attach/map against it would fail
-        // with a confusing error deep in Mesa. Report the failure here, and
-        // release the frames we allocated for it (the blob path below does
-        // the same, and dumb buffers are never freed on DESTROY, so leaking
-        // here would exhaust the allocator over time).
-        crate::dprintln!("[VIRTGPU] resource_create_3d failed on host rid={}", res_id);
+    if !created || !attached {
+        // Two distinct failures, two distinct cleanups:
+        //
+        //   - create failed: the host never had this rid, so there is
+        //     nothing to unref (an unref would be INVALID_RESOURCE_ID).
+        //   - create succeeded but the attach did not: the host *does* hold
+        //     a 3D resource, and it is unusable (no backing). Nothing can
+        //     reference it -- it was never registered -- so unref it here;
+        //     leaving it live leaks host memory for the life of the guest.
+        if created {
+            crate::dprintln!(
+                "[VIRTGPU] attach_backing failed for rid={}; unref'ing the created 3D resource",
+                res_id
+            );
+            note_rid_created(res_id, RID_KIND_3D);
+            note_rid_unref(res_id, RID_KIND_3D, "create-3d-attach-fail");
+            if let Some(mut g) = GLOBAL_VIRTIO_GPU.lock().as_mut() {
+                g.unref_resource(res_id);
+            }
+        } else {
+            // Do NOT register or hand back a handle: the host has no such
+            // resource, so every later submit/attach/map against it would fail
+            // with a confusing error deep in Mesa. Report the failure here, and
+            // release the frames we allocated for it (the blob path below does
+            // the same, and dumb buffers are never freed on DESTROY, so leaking
+            // here would exhaust the allocator over time).
+            crate::dprintln!("[VIRTGPU] resource_create_3d failed on host rid={}", res_id);
+        }
         unsafe {
             crate::memory::FRAME_ALLOCATOR
                 .lock()
@@ -707,6 +774,7 @@ pub fn handle_virtgpu_resource_create(argp: u64) -> u64 {
                 owner_pid: crate::tasks::current_thread()
                     .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
                     .unwrap_or(0),
+                owner_file_id: file_id,
             });
         }
     }
@@ -915,6 +983,11 @@ fn hostmem_map(bo_handle: u32) -> Option<u64> {
             }
         };
         if !g.map_blob(ctx_id, res_id, off) {
+            // The bump cursor was advanced for an offset that is now dead.
+            // No other allocation can have intervened (this GPU lock is held
+            // across both calls), so give the window back instead of leaking
+            // it: BAR4 is finite and blob churn would exhaust it.
+            g.hostmem_next = off;
             crate::dprintln!("[VIRTGPU] hostmem_map: map_blob FAILED for res_id={} off={:#x}", res_id, off);
             return None;
         }
@@ -943,7 +1016,7 @@ fn is_host_blob(bo_handle: u32) -> bool {
 ///
 /// Both arrays are user-supplied counts, so without a bound a client could ask
 /// for a multi-gigabyte copy.
-const MAX_SYNCOBJS: u32 = 4096;
+const MAX_SYNCOBJ_ENTRIES: u32 = 4096;
 
 /// Read one in/out syncobj array from userspace.
 ///
@@ -959,8 +1032,8 @@ fn read_syncobjs(
     if count == 0 {
         return Ok(alloc::vec::Vec::new());
     }
-    if count > MAX_SYNCOBJS {
-        crate::dprintln!("[VIRTGPU] execbuffer: {} syncobjs exceeds cap {}", count, MAX_SYNCOBJS);
+    if count > MAX_SYNCOBJ_ENTRIES {
+        crate::dprintln!("[VIRTGPU] execbuffer: {} syncobjs exceeds cap {}", count, MAX_SYNCOBJ_ENTRIES);
         return Err(EINVAL);
     }
     let entry = core::mem::size_of::<DrmVirtgpuExecbufferSyncobj>() as u32;
@@ -1011,10 +1084,13 @@ fn read_syncobjs(
 /// later submit names it as an input. Refusing (rather than proceeding)
 /// matters: proceeding would let the GPU render into a buffer that is still
 /// being read, which is silent corruption instead of a diagnosable error.
-fn wait_in_syncobjs(objs: &[DrmVirtgpuExecbufferSyncobj]) -> u64 {
-    let reg = crate::drivers::drm::syncobj::SYNCOBJS.lock();
+///
+/// Handles resolve through the caller's per-file syncobj table
+/// (`syncobj::lookup`), never a global handle namespace: another open file's
+/// handle is simply "not found" (upstream returns -ENOENT there too).
+fn wait_in_syncobjs(objs: &[DrmVirtgpuExecbufferSyncobj], file_id: u64) -> u64 {
     for e in objs {
-        let Some(arc) = reg.get(&e.handle) else {
+        let Some(arc) = crate::drivers::drm::syncobj::lookup(file_id, e.handle) else {
             // Upstream: -ENOENT for a handle not in the file's object table
             // (virtgpu_submit.c:119-121 / virtio_gpu_syncobj_lookup).
             crate::dprintln!("[VIRTGPU] execbuffer: unknown in-syncobj handle={}", e.handle);
@@ -1029,33 +1105,73 @@ fn wait_in_syncobjs(objs: &[DrmVirtgpuExecbufferSyncobj]) -> u64 {
             return EBUSY;
         }
         if e.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0 {
-            *so = crate::drivers::drm::syncobj::SyncObj::new(false);
+            // In place: an fd alias (or another handle of the same object)
+            // must observe the reset. The old `*so = SyncObj::new(false)`
+            // replaced the object's whole state, wiping timeline type and
+            // points for every alias.
+            so.reset();
         }
     }
     0
 }
 
-/// Signal the out-syncobjs once the submit's fence is confirmed complete.
-fn signal_out_syncobjs(objs: &[DrmVirtgpuExecbufferSyncobj]) {
-    let reg = crate::drivers::drm::syncobj::SYNCOBJS.lock();
+/// An out-syncobj resolved to its object when the submit was parsed.
+///
+/// Upstream resolves out syncobjs in the ioctl and keeps the `drm_syncobj`
+/// reference in the submit (`virtio_gpu_process_post_deps`), so the
+/// completion path -- which runs from the tick reaper with no file context --
+/// never resolves a bare handle. The `Arc` is that reference: a handle
+/// destroyed after the submit was accepted is still signalled.
+#[derive(Clone)]
+struct OutSyncobj {
+    handle: u32,
+    point: u64,
+    obj: Arc<SpinLock<crate::drivers::drm::syncobj::SyncObj>>,
+}
+
+/// Resolve out-syncobj handles through the caller's file table. A bad handle
+/// fails the submit with ENOENT, like upstream's `drm_syncobj_array_find`.
+fn resolve_out_syncobjs(
+    objs: &[DrmVirtgpuExecbufferSyncobj],
+    file_id: u64,
+) -> Result<alloc::vec::Vec<OutSyncobj>, u64> {
+    let mut out: alloc::vec::Vec<OutSyncobj> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(objs.len()).is_err() {
+        return Err(ENOMEM);
+    }
     for e in objs {
-        if let Some(arc) = reg.get(&e.handle) {
-            if e.point == 0 {
-                arc.lock().signal();
-            } else {
-                // Timeline point: collect fences under the lock, signal
-                // after dropping it (fence callbacks may re-enter).
-                let to_signal = {
-                    let mut so = arc.lock();
-                    so.signal_point_collect(e.point)
-                };
-                for f in &to_signal {
-                    f.signal();
-                }
+        match crate::drivers::drm::syncobj::lookup(file_id, e.handle) {
+            Some(obj) => out.push(OutSyncobj { handle: e.handle, point: e.point, obj }),
+            None => {
+                crate::dprintln!(
+                    "[VIRTGPU] execbuffer: unknown out-syncobj handle={}",
+                    e.handle
+                );
+                return Err(ENOENT);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Signal the out-syncobjs once the submit's fence is confirmed complete.
+fn signal_out_syncobjs(objs: &[OutSyncobj]) {
+    for e in objs {
+        // Collect under the lock, signal after dropping it: fence callbacks
+        // may take scheduler locks (see syncobj::arm_fence_wake).
+        if e.point == 0 {
+            let f = e.obj.lock().signal_collect();
+            if let Some(f) = f {
+                f.signal();
             }
         } else {
-            crate::dprintln!("[VIRTGPU] execbuffer: unknown out-syncobj handle={}", e.handle);
+            let to_signal = e.obj.lock().signal_point_collect(e.point);
+            for f in &to_signal {
+                f.signal();
+            }
         }
+        crate::tasks::wake_syncoff_waiters(e.handle, 0);
+        crate::drivers::drm::syncobj::fire_eventfds(e.handle);
     }
 }
 
@@ -1100,7 +1216,7 @@ impl Drop for OutFence {
 }
 
 /// Submit 3D command stream (VirGL Gallium / Venus bytecode) to the host GPU.
-pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
+pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
     if !vr_write(argp, core::mem::size_of::<DrmVirtgpuExecbuffer>()) {
         return EFAULT;
     }
@@ -1205,6 +1321,13 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
     // submits to the newest Venus context. A virgl-context mix-up makes the
     // host flag the ring FATAL and Mesa aborts. Plain submits keep the
     // legacy first-context routing untouched.
+    // Lock order: the manager lock is only held to *decide*. Creating the
+    // implicit context talks to the host and therefore takes
+    // GLOBAL_VIRTIO_GPU; holding MANAGER across that would be a MANAGER -> GPU
+    // acquisition -- an ABBA cycle against every GPU -> MANAGER path
+    // (hostmem_map, attach bookkeeping, the virtio layer's unref detach). So
+    // the create is done after the manager guard is dropped.
+    let mut create_ctx: Option<(u32, String)> = None;
     let ctx_id = {
         let mut mgr = VIRTGPU_MANAGER.lock();
         if req.flags & VIRTGPU_EXECBUF_RING_IDX != 0 {
@@ -1243,34 +1366,53 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
                 // the host answers FATAL.
                 None => {
                     let id = mgr.alloc_ctx_id();
-                    let name = String::from("virgl_context");
-                    let ok = {
-                        let mut gpu = GLOBAL_VIRTIO_GPU.lock();
-                        match gpu.as_mut() {
-                            Some(g) => g.ctx_create(id, VIRTIO_GPU_CAPSET_VIRGL as u32, &name),
-                            None => false,
-                        }
-                    };
-                    if !ok {
-                        crate::dprintln!("[VIRTGPU] implicit context_create failed");
-                        return EINVAL;
-                    }
-                    mgr.contexts.insert(id, VirtgpuContext {
-                        ctx_id: id,
-                        nlen: name.len() as u32,
-                        debug_name: name,
-                        attached_resources: Vec::new(),
-                        capset_id: VIRTIO_GPU_CAPSET_VIRGL,
-                        owner_pid: me,
-                        // An implicit virgl context has one ring. A virgl
-                        // client never sets RING_IDX (upstream: the flag is
-                        // for the multi-ring Venus case), so this only has to
-                        // be large enough to accept ring 0.
-                        num_rings: 1,
-                    });
-                    crate::dprintln!("[VIRTGPU] implicit virgl context id={}", id);
+                    create_ctx = Some((id, String::from("virgl_context")));
                     id
                 }
+            }
+        }
+    };
+    let ctx_id = match create_ctx {
+        None => ctx_id,
+        Some((new_id, name)) => {
+            let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+            let Some(g) = gpu.as_mut() else {
+                crate::dprintln!("[VIRTGPU] implicit context_create failed (no GPU)");
+                return EINVAL;
+            };
+            if !g.ctx_create(new_id, VIRTIO_GPU_CAPSET_VIRGL as u32, &name) {
+                crate::dprintln!("[VIRTGPU] implicit context_create failed");
+                return EINVAL;
+            }
+            // GPU -> MANAGER: the permitted order (see the comment above).
+            let mut mgr = VIRTGPU_MANAGER.lock();
+            let raced = caller_owns_ctx(&mgr, me, false);
+            if raced.is_none() {
+                mgr.contexts.insert(new_id, VirtgpuContext {
+                    ctx_id: new_id,
+                    nlen: name.len() as u32,
+                    debug_name: name,
+                    attached_resources: Vec::new(),
+                    capset_id: VIRTIO_GPU_CAPSET_VIRGL,
+                    owner_pid: me,
+                    // An implicit virgl context has one ring. A virgl
+                    // client never sets RING_IDX (upstream: the flag is
+                    // for the multi-ring Venus case), so this only has to
+                    // be large enough to accept ring 0.
+                    num_rings: 1,
+                });
+                crate::dprintln!("[VIRTGPU] implicit virgl context id={}", new_id);
+            }
+            drop(mgr);
+            match raced {
+                // Another submit created the implicit context while the
+                // manager lock was dropped. Use theirs and destroy ours
+                // rather than leaving two contexts for one client.
+                Some(existing) => {
+                    g.ctx_destroy(new_id);
+                    existing
+                }
+                None => new_id,
             }
         }
     };
@@ -1355,55 +1497,84 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
             // reference driver is not the specification for this host; QEMU's
             // virglrenderer is. Do not remove this again without a QEMU-side
             // measurement showing it is unnecessary.
-            let mut gpu = GLOBAL_VIRTIO_GPU.lock();
-            let mgr = VIRTGPU_MANAGER.lock();
-            if let Some(g) = gpu.as_mut() {
-                for h in handles {
-                    if let Some(res) = mgr.resources.get(&h) {
-                        // A failed attach means the context does not own this
-                        // resource, so every draw referencing it is rejected
-                        // host-side while the submit still reports success.
-                        // Invisible unless logged, because the result used to be
-                        // discarded.
-                        if !g.ctx_attach_resource(ctx_id, res.res_id) {
+            // Resolve every handle under the manager lock, then DROP it
+            // before attaching: the attach talks to GLOBAL_VIRTIO_GPU, and
+            // MANAGER -> GPU is an ABBA cycle against every GPU -> MANAGER
+            // path (hostmem_map, the attach bookkeeping below, the virtio
+            // layer's unref detach). Validating every handle first also means
+            // an unknown handle cannot leave a half-attached context behind.
+            let mut resolved: Vec<(u32, VirtgpuResource3d)> = Vec::new();
+            if resolved.try_reserve_exact(num_bos).is_err() {
+                return ENOMEM;
+            }
+            {
+                let mgr = VIRTGPU_MANAGER.lock();
+                for h in handles.iter().copied() {
+                    match mgr.resources.get(&h) {
+                        Some(res) => resolved.push((h, *res)),
+                        None => {
+                            // Upstream returns -ENOENT for a handle that is not in
+                            // the file's object table (virtgpu_submit.c:319-324).
+                            // Reporting success here means every draw referencing
+                            // that BO is silently dropped -- the "every command
+                            // succeeds and the screen is stale" failure.
                             crate::dprintln!(
-                                "[VIRTGPU] ctx_attach_resource FAILED ctx={} res={} bo={}",
-                                ctx_id, res.res_id, h
+                                "[VIRTGPU] execbuffer references unknown bo={} (nbo={})",
+                                h, num_bos
                             );
+                            return ENOENT;
                         }
-                        // DIAGNOSTIC: record that this submit draws into `res_id`.
-                        //
-                        // Measured motivation: every flip is preceded by 5
-                        // submits / 21260 bytes and the work is *identical* for
-                        // both scanout rids, yet one buffer presents black. Equal
-                        // submit counts do not prove equal draw targets -- this
-                        // records which resources the command stream actually
-                        // references, which is the one thing that distinguishes
-                        // "both buffers are drawn" from "only the first one is".
-                        //
-                        // `res_is_scanout_sized` takes GLOBAL_DRM, and we already
-                        // hold GLOBAL_VIRTIO_GPU + VIRTGPU_MANAGER here. That is
-                        // the reverse of handle_set_crtc / handle_destroy_dumb,
-                        // which take GLOBAL_DRM and then GLOBAL_VIRTIO_GPU --
-                        // an ABBA cycle between two SpinLocks (whose lock() is
-                        // cli()), so the loser spins forever with interrupts
-                        // off. The flag is pure diagnostics, so the resources
-                        // are collected here and the flag computed once both
-                        // locks are released.
-                        touched.push(*res);
-                        handles_for_fence.push(h);
-                        trace.push((res.res_id, res.width, res.height, false));
-                    } else {
-                        // Upstream returns -ENOENT for a handle that is not in
-                        // the file's object table (virtgpu_submit.c:319-324).
-                        // Reporting success here means every draw referencing
-                        // that BO is silently dropped -- the "every command
-                        // succeeds and the screen is stale" failure.
+                    }
+                }
+            }
+            let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+            if let Some(g) = gpu.as_mut() {
+                let mut newly_attached: Vec<u32> = Vec::new();
+                for (h, res) in resolved.iter().copied() {
+                    // A failed attach means the context does not own this
+                    // resource, so every draw referencing it is rejected
+                    // host-side while the submit still reports success.
+                    // Invisible unless logged, because the result used to be
+                    // discarded.
+                    if !g.ctx_attach_resource(ctx_id, res.res_id) {
                         crate::dprintln!(
-                            "[VIRTGPU] execbuffer references unknown bo={} (nbo={})",
-                            h, num_bos
+                            "[VIRTGPU] ctx_attach_resource FAILED ctx={} res={} bo={}",
+                            ctx_id, res.res_id, h
                         );
-                        return ENOENT;
+                    } else {
+                        newly_attached.push(res.res_id);
+                    }
+                    // DIAGNOSTIC: record that this submit draws into `res_id`.
+                    //
+                    // Measured motivation: every flip is preceded by 5
+                    // submits / 21260 bytes and the work is *identical* for
+                    // both scanout rids, yet one buffer presents black. Equal
+                    // submit counts do not prove equal draw targets -- this
+                    // records which resources the command stream actually
+                    // references, which is the one thing that distinguishes
+                    // "both buffers are drawn" from "only the first one is".
+                    //
+                    // `res_is_scanout_sized` takes GLOBAL_DRM, so it is not
+                    // called here: that would be the reverse of
+                    // handle_set_crtc / handle_destroy_dumb (GLOBAL_DRM then
+                    // GLOBAL_VIRTIO_GPU) -- an ABBA cycle between two
+                    // SpinLocks (whose lock() is cli()), so the loser spins
+                    // forever with interrupts off. The flag is pure
+                    // diagnostics, so the resources are collected here and
+                    // the flag computed once the lock is released.
+                    touched.push(res);
+                    handles_for_fence.push(h);
+                    trace.push((res.res_id, res.width, res.height, false));
+                }
+                // Record the attaches the host now holds: a context keeps a
+                // host-side reference per attached resource, so RESOURCE_UNREF
+                // alone cannot free one. `destroy_context` and resource
+                // teardown need this list to detach first. Taken after the
+                // attach loop, manager lock only (GPU -> MANAGER, AGENTS §1).
+                if !newly_attached.is_empty() {
+                    let mut mgr = VIRTGPU_MANAGER.lock();
+                    for rid in newly_attached {
+                        mgr.record_attach(ctx_id, rid);
                     }
                 }
             }
@@ -1444,8 +1615,14 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    // Resolve out-syncobjs now, while the caller's file table is at hand: the
+    // completion path (tick reaper) keeps the object references in
+    // PendingFence and has no file context to resolve handles with later.
     let out_syncobjs = match read_syncobjs(req.out_syncobjs, req.num_out_syncobjs, stride) {
-        Ok(v) => v,
+        Ok(v) => match resolve_out_syncobjs(&v, file_id) {
+            Ok(r) => r,
+            Err(e) => return e,
+        },
         Err(e) => return e,
     };
     if !in_syncobjs.is_empty() || !out_syncobjs.is_empty() {
@@ -1457,7 +1634,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
         );
     }
     if !in_syncobjs.is_empty() {
-        let rc = wait_in_syncobjs(&in_syncobjs);
+        let rc = wait_in_syncobjs(&in_syncobjs, file_id);
         if rc != 0 {
             return rc;
         }
@@ -1638,13 +1815,22 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
     // cannot sample textures before the GPU has finished writing them (the
     // titlebar-noise failure mode). No additional wait-loop belongs here: a
     // fence only ever appears in `PENDING_FENCES` as *outstanding* work, is
-    // inserted lazily by `release_fence` (which runs below on the confirmed
-    // path), and is removed on completion — so polling for its presence is not
-    // a completion signal, and it would stall every fenced submit for the full
-    // bounded window.
+    // pre-registered before the submit (and only re-inserted while still
+    // outstanding), and is removed on completion — so polling for its presence
+    // is not a completion signal, and it would stall every fenced submit for
+    // the full bounded window.
 
     if !ok {
         crate::dprintln!("[VIRTGPU] execbuffer submit_3d failed size={}", cmd_len);
+        // The pre-registered fence will never be confirmed by this ioctl's
+        // own accounting: the submit did not complete. Move it to the
+        // unsignalled table so (a) VIRTGPU_WAIT stays truthful about work the
+        // host may still be running, and (b) a late host response cannot
+        // resurrect the entry and raise the eventfd this failing ioctl is
+        // about to close (the fd number would be free for reuse).
+        if let Some(id) = my_fence_id {
+            note_fence_unsignalled(id, out_fence.fd());
+        }
         return EINVAL;
     }
 
@@ -1660,21 +1846,20 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
         let id = my_fence_id.unwrap_or(0);
         match host_fenced {
             Some(sig) => {
+                // Raises the eventfd of this fence and every earlier pending
+                // one, and signals the out-syncobjs of that same cascade
+                // (upstream virtio_gpu_process_post_deps ->
+                // drm_syncobj_add_point, virtgpu_submit.c:260-268). Only on
+                // the confirmed-completion path: signalling on "host took the
+                // command" would tell the client the GPU is done when it is
+                // not. The cascade's out-syncobjs are signalled inside
+                // release_fence exactly once, so they are not repeated here.
                 let raised = release_fence(sig, id, out_fence.fd());
                 if crate::drivers::drm::trace() {
                     crate::dprintln!(
                         "[VIRTGPU] fence {sig} signalled by host; raised {raised} out-fence(s) for fd={}",
                         out_fence.fd()
                     );
-                }
-                // Out-syncobjs are the DRM-native form of the same signal
-                // (upstream virtio_gpu_process_post_deps ->
-                // drm_syncobj_add_point, virtgpu_submit.c:260-268). Signalled
-                // here, on the confirmed-completion path only, for the same
-                // reason the eventfd is: signalling on "host took the command"
-                // would tell the client the GPU is done when it is not.
-                if !out_syncobjs.is_empty() {
-                    signal_out_syncobjs(&out_syncobjs);
                 }
             }
             None => {
@@ -1713,8 +1898,9 @@ pub fn handle_virtgpu_execbuffer(argp: u64) -> u64 {
 struct PendingFence {
     id: u64,
     efd: i32,
-    /// Out-syncobjs to signal when this fence raises (async path).
-    out_syncobjs: alloc::vec::Vec<DrmVirtgpuExecbufferSyncobj>,
+    /// Out-syncobjs to signal when this fence raises (async path). Objects are
+    /// resolved at submit time, so completion needs no file context.
+    out_syncobjs: alloc::vec::Vec<OutSyncobj>,
     /// The BO handles this submit drew into.
     ///
     /// Upstream `VIRTGPU_WAIT` waits on *that object's* `dma_resv`
@@ -1990,8 +2176,9 @@ pub fn reap_gpu_fences() {
     // Raise outside the device lock. Each id cascades: raising it also raises
     // every earlier pending fence, exactly as virtio_gpu_fence_event_process
     // does. Ids are in retirement (FIFO) order, so the cascade covers the rest.
-    // Out-syncobjs ride along: extract them for the cascade set BEFORE
-    // release_fence removes those entries, signal after.
+    // `release_fence` signals each cascade entry's out-syncobjs itself, so they
+    // are neither collected nor signalled here -- that split is what made a
+    // double signal possible.
     for id in ids {
         // Outcomes first (before release_fence drops the pending entries):
         // every waiter in the cascade set resolves successfully.
@@ -2003,18 +2190,7 @@ pub fn reap_gpu_fences() {
             record_fence_outcome(*cid, true);
         }
         record_fence_outcome(id, true);
-        let raised_syncobjs: alloc::vec::Vec<DrmVirtgpuExecbufferSyncobj> = {
-            let pending = PENDING_FENCES.lock();
-            pending
-                .iter()
-                .filter(|p| p.id <= id)
-                .flat_map(|p| p.out_syncobjs.iter().copied())
-                .collect()
-        };
         release_fence(id, id, -1);
-        if !raised_syncobjs.is_empty() {
-            signal_out_syncobjs(&raised_syncobjs);
-        }
         crate::tasks::wake_virtgpu_fence_waiters_up_to(id);
     }
     // Accepted by the host but no fence confirmation: resolve the waiter
@@ -2055,8 +2231,14 @@ fn reap_before_submit() {
 /// completed. It is raised first so the common (synchronous) case reports one.
 fn release_fence(signalled_id: u64, own_id: u64, own_efd: i32) -> usize {
     let mut pending = PENDING_FENCES.lock();
-    // Add this submit's fence if it is not already tracked.
-    if !pending.iter().any(|p| p.id == own_id) {
+    // Add this submit's fence if it is not already tracked -- but only while it
+    // is still outstanding. When `own_id <= signalled_id` the cascade below has
+    // already raised it (possibly on another CPU, which removed the entry);
+    // re-inserting it here would signal its eventfd a second time and leave a
+    // permanent pending entry that makes every later VIRTGPU_WAIT report
+    // -EBUSY. `own > signalled` is the only case whose entry must survive, so
+    // it is the only case that may be (re)created.
+    if own_id > signalled_id && !pending.iter().any(|p| p.id == own_id) {
         pending.push(PendingFence {
             id: own_id,
             efd: own_efd,
@@ -2075,6 +2257,19 @@ fn release_fence(signalled_id: u64, own_id: u64, own_efd: i32) -> usize {
         .map(|p| crate::drivers::drm::virtgpu_fence::PendingFence { id: p.id, efd: p.efd })
         .collect();
     let raised = crate::drivers::drm::virtgpu_fence::fences_to_signal(&view, signalled_id);
+    // Every fence this cascade completes must also signal the out-syncobjs it
+    // carried -- exactly once. Collected here, under the same lock that decides
+    // the cascade, and signalled after it is dropped: the syncobj signal can
+    // wake waiters and take scheduler locks. Previously only the reaper did
+    // this, so a synchronous release that cascaded over an entry left that
+    // entry's out-syncobjs unsignalled forever (the entry is gone), and the
+    // reaper's separate collection is what made "exactly once" impossible to
+    // state in one place.
+    let raised_syncobjs: alloc::vec::Vec<OutSyncobj> = pending
+        .iter()
+        .filter(|p| p.id <= signalled_id)
+        .flat_map(|p| p.out_syncobjs.iter().cloned())
+        .collect();
     // The complement stays pending. `fences_to_signal` returns only the raised
     // set, so the retention criterion stays here -- it is the same predicate,
     // and inverting it in the module would only spread the rule across two
@@ -2089,6 +2284,9 @@ fn release_fence(signalled_id: u64, own_id: u64, own_efd: i32) -> usize {
 
     for efd in raised.iter() {
         crate::arch::x86_64::syscalls::epoll::eventfd_signal_fd(*efd);
+    }
+    if !raised_syncobjs.is_empty() {
+        signal_out_syncobjs(&raised_syncobjs);
     }
     raised.len()
 }
@@ -2449,7 +2647,7 @@ pub fn handle_virtgpu_get_caps(argp: u64) -> u64 {
 // (`cmd`/`cmd_size`) naming the blob_id; it is submitted as a SUBMIT_3D before
 // the blob is created, exactly as upstream does. Mesa's blob_id is passed
 // through unchanged.
-pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
+pub fn handle_virtgpu_resource_create_blob(argp: u64, file_id: u64) -> u64 {
     if !vr_write(argp, core::mem::size_of::<DrmVirtgpuResourceCreateBlob>()) {
         return EFAULT;
     }
@@ -2716,6 +2914,7 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64) -> u64 {
                 owner_pid: crate::tasks::current_thread()
                     .map(|t| crate::tasks::thread_process(&t).lock().pid as u32)
                     .unwrap_or(0),
+                owner_file_id: file_id,
             });
         }
     }
@@ -2856,6 +3055,62 @@ pub fn handle_virtgpu_context_init(argp: u64) -> u64 {
 
     crate::dprintln!("[VIRTGPU] context_init created id={} capset={}", ctx_id, capset_id);
     0
+}
+
+/// Tear down one host 3D context: detach every resource recorded as attached
+/// to it, send CTX_DESTROY, and drop the manager entry.
+///
+/// This is the host half of the context lifecycle. Removing the manager entry
+/// alone (what process cleanup does today) leaves the host context -- and every
+/// host resource reference it holds -- alive until QEMU exits, so an attached
+/// resource can never actually be freed.
+///
+/// Returns true only when the context existed and the host accepted the
+/// destroy. Caller must hold no `GLOBAL_VIRTIO_GPU` or `VIRTGPU_MANAGER` lock.
+pub fn destroy_context(ctx_id: u32) -> bool {
+    let ctx = {
+        let mut mgr = VIRTGPU_MANAGER.lock();
+        // Taken out first so no new submit can be routed to a context that is
+        // being torn down.
+        mgr.take_context(ctx_id)
+    };
+    let Some(ctx) = ctx else {
+        return false;
+    };
+    let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+    let Some(g) = gpu.as_mut() else {
+        // Put it back: the host still has the context, so dropping the entry
+        // here would leak it permanently.
+        VIRTGPU_MANAGER.lock().contexts.insert(ctx_id, ctx);
+        return false;
+    };
+    let mut remaining: Vec<u32> = Vec::new();
+    for res_id in ctx.attached_resources.iter().copied() {
+        if !g.ctx_detach_resource(ctx_id, res_id) {
+            crate::dprintln!(
+                "[VIRTGPU] destroy_context ctx={} detach res={} failed",
+                ctx_id,
+                res_id
+            );
+            remaining.push(res_id);
+        }
+    }
+    let ok = g.ctx_destroy(ctx_id);
+    crate::dprintln!(
+        "[VIRTGPU] destroy_context ctx={} attached={} host_ok={}",
+        ctx_id,
+        ctx.attached_resources.len(),
+        ok
+    );
+    if !ok {
+        // The host refused (or never answered) the destroy; keep the entry so
+        // a later attempt still knows the context and the resources it still
+        // holds (successfully detached ones are dropped from the list).
+        let mut ctx = ctx;
+        ctx.attached_resources = remaining;
+        VIRTGPU_MANAGER.lock().contexts.insert(ctx_id, ctx);
+    }
+    ok
 }
 
 pub fn handle_virtgpu_transfer_to_host(argp: u64) -> u64 {

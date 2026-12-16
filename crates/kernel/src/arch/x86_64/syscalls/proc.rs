@@ -14,7 +14,7 @@ pub(super) fn sys_getpid() -> u64 {
     with_current_process(|p| {
         p.namespaces
             .pidns
-            .to_local(p.pid)
+            .to_local_pid(p.pid)
             .map(|l| l as u64)
             .unwrap_or(p.pid)
     })
@@ -25,7 +25,7 @@ pub(super) fn sys_getppid() -> u64 {
         // Translate parent's global pid to local pid in our namespace.
         p.namespaces
             .pidns
-            .to_local(p.ppid)
+            .to_local_pid(p.ppid)
             .map(|l| l as u64)
             .unwrap_or(p.ppid)
     })
@@ -282,6 +282,31 @@ pub(super) fn sys_pidfd_open(pid: i64, flags: u32) -> u64 {
     }
 }
 
+/// Resolve a pidfd to its target pid: fd table -> PidFdNode. The pidfd
+/// vnode carries only a pid; liveness is the caller's job (PROCESS_TABLE
+/// at use time). All locks are dropped before returning.
+pub(super) fn pidfd_target(pidfd: i32) -> Result<u64, u64> {
+    if pidfd < 0 {
+        return Err(EBADF);
+    }
+    let t = crate::tasks::current_thread().ok_or(EBADF)?;
+    let of = {
+        let proc_tmp = t.lock().process.clone();
+        let p = proc_tmp.lock();
+        p.fd_table.get(pidfd as usize).cloned().flatten()
+    }
+    .ok_or(EBADF)?;
+    let g = of.lock();
+    match &g.vnode {
+        crate::fs::vfs::VNode::FsNode { node, .. } => node
+            .as_any()
+            .downcast_ref::<crate::fs::pidfd::PidFdNode>()
+            .map(|n| n.0)
+            .ok_or(EBADF),
+        _ => Err(EBADF),
+    }
+}
+
 /// `pidfd_send_signal(2)`: signal the process named by a pidfd.
 /// `info_ptr` must be NULL (custom siginfo delivery is not supported;
 /// documented divergence). sig==0 performs the existence/permission check.
@@ -289,32 +314,12 @@ pub(super) fn sys_pidfd_send_signal(pidfd: i32, sig: i32, info_ptr: u64, flags: 
     if flags != 0 || info_ptr != 0 {
         return EINVAL;
     }
-    if sig < 0 || sig > 31 {
+    if sig < 0 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
-    if pidfd < 0 {
-        return EBADF;
-    }
-    let thread = match crate::tasks::current_thread() {
-        Some(t) => t,
-        None => return EBADF,
-    };
-    let target_pid: u64 = {
-        let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        let slot = match p.fd_table.get(pidfd as usize).cloned().flatten() {
-            Some(f) => f,
-            None => return EBADF,
-        };
-        let g = slot.lock();
-        match &g.vnode {
-            crate::fs::vfs::VNode::FsNode { node, .. } => {
-                match node.as_any().downcast_ref::<crate::fs::pidfd::PidFdNode>() {
-                    Some(n) => n.0,
-                    None => return EBADF,
-                }
-            }
-            _ => return EBADF,
-        }
+    let target_pid: u64 = match pidfd_target(pidfd) {
+        Ok(pid) => pid,
+        Err(e) => return e,
     };
     if !crate::tasks::PROCESS_TABLE.lock().contains_key(&target_pid) {
         return ESRCH;
@@ -322,7 +327,8 @@ pub(super) fn sys_pidfd_send_signal(pidfd: i32, sig: i32, info_ptr: u64, flags: 
     if sig == 0 {
         return 0;
     }
-    sys_kill(target_pid as i64, sig)
+    // A pidfd carries a kernel-global pid: bypass the local translation.
+    kill_global(target_pid as i64, sig)
 }
 
 /// `setfsuid(2)`: set the file-system uid used for access checks. Always
@@ -477,13 +483,15 @@ pub(super) fn sys_clone(
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
     const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_PIDFD: u64 = 0x0000_1000;
+    const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 
     // clone3 (syscall 435) passes arguments via `struct clone_args` in userspace:
     //   arg1 = pointer to struct clone_args, arg2 = size of struct
     // struct clone_args (88 bytes):
     //   [0] flags, [8] pidfd, [16] child_tid, [24] parent_tid,
     //   [32] exit_signal, [40] stack, [48] stack_size, [56] tls, ...
-    let (flags, new_user_rsp, ptid_ptr, ctid_ptr, tls_val, r9_fn) =
+    let (flags, new_user_rsp, ptid_ptr, ctid_ptr, tls_val, r9_fn, pidfd_ptr) =
         if sys_no == 435 {
             let args_ptr = arg1;
             let args_size = arg2;
@@ -493,6 +501,7 @@ pub(super) fn sys_clone(
             if !validate_user_read_range(args_ptr, 88) {
                 return EFAULT;
             }
+            // SAFETY: args_ptr validated readable for 88 bytes above.
             unsafe {
                 let args = &*(args_ptr as *const [u64; 11]);
                 // Per-clone3 COM1 print (hundreds per Firefox launch):
@@ -507,8 +516,40 @@ pub(super) fn sys_clone(
                 let stack = args[5];
                 let stack_size = args[6];
                 let tls = args[7];
-                // Merge exit_signal into the low 16 bits of flags
-                let flags = (clone_flags & !0xFFFF) | exit_signal;
+                let pidfd_ptr = args[1];
+                // clone3 flag validation (Linux copy_clone_args /
+                // clone3_args_ok), pre-clone: known bits are bits
+                // 7..=31 (CLONE_NEWTIME..CLONE_IO) plus
+                // CLONE_CLEAR_SIGHAND (bit 32). Anything else --
+                // CLONE_INTO_CGROUP (bit 33, unsupported) or unknown
+                // high bits -- is EINVAL, never silently accepted.
+                // CLEAR_SIGHAND contradicts CLONE_THREAD (which
+                // requires sharing sighand) and a CLONE_PIDFD request
+                // without a pidfd out-pointer is EINVAL.
+                const CLONE3_KNOWN_FLAGS: u64 = 0x1_FFFF_FF80;
+                if clone_flags & !CLONE3_KNOWN_FLAGS != 0 {
+                    return EINVAL;
+                }
+                if clone_flags & CLONE_CLEAR_SIGHAND != 0
+                    && clone_flags & CLONE_THREAD != 0
+                {
+                    return EINVAL;
+                }
+                if clone_flags & CLONE_PIDFD != 0 {
+                    if pidfd_ptr == 0 {
+                        return EINVAL;
+                    }
+                    if !validate_user_write_range(pidfd_ptr, 4) {
+                        return EFAULT;
+                    }
+                }
+                // Merge exit_signal into the low byte of flags (the
+                // legacy-clone convention downstream code expects).
+                // Masking only the low byte preserves flag bits
+                // 8..=15 (VM/FS/FILES/SIGHAND/PIDFD/PTRACE/VFORK)
+                // and above; the old !0xFFFF mask silently stripped
+                // CLONE_PIDFD and CLONE_VFORK for every clone3 call.
+                let flags = (clone_flags & !0xFF) | (exit_signal & 0xFF);
                 // clone3: stack points to the LOWEST address; compute top
                 let user_stack = if stack != 0 && stack_size != 0 {
                     stack + stack_size
@@ -516,10 +557,10 @@ pub(super) fn sys_clone(
                     stack
                 };
                 // r9_fn unused for clone3: child continues from return point
-                (flags, user_stack, parent_tid, child_tid, tls, 0)
+                (flags, user_stack, parent_tid, child_tid, tls, 0, pidfd_ptr)
             }
         } else {
-            (arg1, arg2, arg3, arg4, arg5, arg6)
+            (arg1, arg2, arg3, arg4, arg5, arg6, 0)
         };
 
         // For clone3 the child resumes the syscall return with the parent's
@@ -613,6 +654,13 @@ pub(super) fn sys_clone(
         // Fork / posix_spawn: separate address space and new process
         let new_tid = next_tid();
         let new_pid = crate::tasks::next_pid();
+        // TEMP-DIAG (FF launcher child fate): FF-descendant forks.
+        if crate::tasks::get_current_pid() >= 6 {
+            static NFC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NFC.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
+                crate::dprintln!("[ffclone] parent=6 child_pid={} flags={:#x}", new_pid, flags);
+            }
+        }
 
         if (flags & CLONE_PARENT_SETTID) != 0 && validate_user_write_range(ptid_ptr, 4) {
             unsafe {
@@ -665,17 +713,30 @@ pub(super) fn sys_clone(
                 if (ns_flags & CLONE_NEWUSER) != 0 {
                     child.caps = crate::fs::perm::CAP_ALL;
                 }
-                // Register child as pid 1 in its new PID namespace.
-                if (flags & CLONE_NEWPID) != 0 {
-                    child.namespaces.pidns.register(new_pid);
-                }
             }
-            // Not a new PID namespace: register in parent's pidns (p is still locked).
-            if new_namespaces.is_none() {
-                p.namespaces.pidns.register(new_pid);
+            // CLONE_CLEAR_SIGHAND: reset every disposition to SIG_DFL
+            // and clear pending/queued signals on the still-local
+            // child (fork_from copied the parent's actions). The
+            // blocked mask is inherited unchanged (Linux semantics);
+            // this runs before the child is published anywhere.
+            if flags & CLONE_CLEAR_SIGHAND != 0 {
+                child.sigactions = [SigAction::default(); crate::tasks::NSIG_SLOTS];
+                child.pending = 0;
+                child.sigqueue.clear();
             }
             child
         };
+
+        // Pid-namespace membership, before the child is published: the new
+        // pid and its first thread's tid are registered in the child's
+        // namespace and every ancestor (Linux: a process is a member of the
+        // namespace it was created in and all ancestors). No process lock is
+        // held here -- namespace locks are innermost (fs/ns.rs, AGENTS.md §1).
+        {
+            let child_pidns = Arc::clone(&child_process_obj.namespaces.pidns);
+            child_pidns.register(new_pid);
+            child_pidns.register_thread(new_tid, new_pid);
+        }
 
         let child_process = Arc::new(SpinLock::new(child_process_obj));
         PROCESS_TABLE.lock().insert(new_pid, child_process.clone());
@@ -771,7 +832,25 @@ pub(super) fn sys_clone(
         } else {
             None
         };
-        tasks::SCHEDULER.lock().push_back(new_thread);
+        // CLONE_PIDFD (clone3): allocate the pidfd in the CALLER's fd
+        // table (alloc_fd_for_vnode resolves the current thread) and
+        // write the fd number to *pidfd before the child becomes
+        // runnable -- no locks held here (AGENTS.md §1). The pointer
+        // was validated writable pre-clone. O_CLOEXEC matches
+        // pidfd_open's always-cloexec fd.
+        if sys_no == 435 && flags & CLONE_PIDFD != 0 && pidfd_ptr != 0 {
+            let vnode = crate::fs::vfs::VNode::FsNode {
+                node: alloc::sync::Arc::new(crate::fs::pidfd::PidFdNode(new_pid)),
+                cursor: 0,
+            };
+            if let Ok((_pid, nfd)) = super::epoll::alloc_fd_for_vnode(vnode, 0x80000) {
+                // SAFETY: pidfd_ptr validated writable (4 bytes) pre-clone.
+                unsafe {
+                    *(pidfd_ptr as *mut u32) = nfd as u32;
+                }
+            }
+        }
+        crate::sched::rq_push(crate::smp::current_cpu_id() as usize, &new_thread, true);
         if let Some(done) = &vfork_done {
             crate::tasks::park_vfork_done(done);
         }
@@ -783,6 +862,17 @@ pub(super) fn sys_clone(
         let shared_process = parent.lock().process.clone();
         shared_process.lock().threads_count += 1;
         let new_tid = crate::tasks::next_tid();
+        // Threads are pids of their namespace too: register the tid in the
+        // process's pidns chain before the thread can run. Only where the
+        // process itself is a member (a process that unshared a pid
+        // namespace stays outside it until it forks).
+        {
+            let (shared_pidns, shared_pid) = {
+                let sp = shared_process.lock();
+                (Arc::clone(&sp.namespaces.pidns), sp.pid)
+            };
+            shared_pidns.register_thread(new_tid, shared_pid);
+        }
         let (child_stack_ptr, child_stack_top, child_syscall_stack_top) = build_child_kernel_stack(
             user_rsp,
             user_rip,
@@ -840,7 +930,37 @@ pub(super) fn sys_clone(
             let mut sp = shared_process.lock();
             sp.threads.insert(new_thread.lock().id, new_thread.clone());
         }
-        tasks::SCHEDULER.lock().push_back(new_thread);
+        // CLONE_PIDFD with CLONE_THREAD (clone3): the pidfd names the
+        // thread-group leader (Linux pidfds are group handles), so
+        // poll-readiness tracks the leader's exit. Same allocation /
+        // write-before-runnable discipline as the process branch;
+        // no locks held here. (CLEAR_SIGHAND is EINVAL with THREAD
+        // pre-clone, so no sighand reset is possible -- or needed --
+        // on this shared-sighand path.)
+        if sys_no == 435 && flags & CLONE_PIDFD != 0 && pidfd_ptr != 0 {
+            let leader_pid = shared_process.lock().pid;
+            let vnode = crate::fs::vfs::VNode::FsNode {
+                node: alloc::sync::Arc::new(crate::fs::pidfd::PidFdNode(leader_pid)),
+                cursor: 0,
+            };
+            if let Ok((_pid, nfd)) = super::epoll::alloc_fd_for_vnode(vnode, 0x80000) {
+                // SAFETY: pidfd_ptr validated writable (4 bytes) pre-clone.
+                unsafe {
+                    *(pidfd_ptr as *mut u32) = nfd as u32;
+                }
+            }
+        }
+        crate::sched::rq_push(crate::smp::current_cpu_id() as usize, &new_thread, true);
+        // TEMP-DIAG (GOAL-2): FF (pid6) thread creation -- the hung
+        // FUTEX_WAIT val=2 has no other thread in pid6 at hang time;
+        // was any signaler thread ever created? (ffclone above only
+        // traces CLONE_THREAD==0 forks.) Delete after diagnosis.
+        if crate::tasks::get_current_pid() == 6 {
+            static NFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NFT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
+                crate::dprintln!("[ffthread] pid=6 new_tid={} flags={:#x} ctid={:#x} settls={}", new_tid, flags, ctid_ptr, (flags & CLONE_SETTLS) != 0);
+            }
+        }
         new_tid
     }
 }
@@ -895,6 +1015,14 @@ pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
         let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
         p.fork_from(new_pid, child_cr3)
     };
+
+    // Pid-namespace membership before publication: new pid + first tid in
+    // the child's namespace and every ancestor. No process lock held.
+    {
+        let child_pidns = Arc::clone(&child_process_obj.namespaces.pidns);
+        child_pidns.register(new_pid);
+        child_pidns.register_thread(new_tid, new_pid);
+    }
 
     let child_process = Arc::new(SpinLock::new(child_process_obj));
     PROCESS_TABLE.lock().insert(new_pid, child_process.clone());
@@ -986,7 +1114,7 @@ pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
     } else {
         None
     };
-    SCHEDULER.lock().push_back(new_thread);
+    crate::sched::rq_push(crate::smp::current_cpu_id() as usize, &new_thread, true);
     if let Some(done) = &vfork_done {
         crate::tasks::park_vfork_done(done);
     }
@@ -995,20 +1123,63 @@ pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
     new_pid
 }
 
-// Wait options
+// Wait options (Linux uapi/linux/wait.h).
 const WNOHANG: u32 = 0x1;
-const WUNTRACED: u32 = 0x2;
+const WUNTRACED: u32 = 0x2; // == WSTOPPED for waitid
+const WEXITED: u32 = 0x4;
 const WCONTINUED: u32 = 0x8;
+const WNOWAIT: u32 = 0x0100_0000;
+const __WNOTHREAD: u32 = 0x2000_0000;
+const __WALL: u32 = 0x4000_0000;
+const __WCLONE: u32 = 0x8000_0000;
+/// Bits wait4 accepts (Linux `kernel_wait4`: `options & ~(...)` → EINVAL).
+const WAIT4_OPTIONS: u32 = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
+/// Bits waitid accepts (adds WEXITED and WNOWAIT).
+const WAITID_OPTIONS: u32 = WAIT4_OPTIONS | WEXITED | WNOWAIT;
 
-pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
+pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32, rusage_ptr: u64) -> u64 {
+    if options & !WAIT4_OPTIONS != 0 {
+        return EINVAL;
+    }
+    // pid == INT_MIN: `-pid` overflows in the group selector below.
+    // wait4(2) documents ESRCH for this case.
+    if pid == i64::MIN {
+        return ESRCH;
+    }
     if !status_ptr.is_null()
         && !validate_user_write_range(status_ptr as u64, core::mem::size_of::<i32>())
     {
         return EFAULT;
     }
+    // Validate the rusage pointer ONCE here; the write happens once, after
+    // the child is claimed. A bad pointer must not reap a child first
+    // (Linux's copy_to_user order can lose the child; this is stricter and
+    // the brief's "no TOCTOU, validate once, write once").
+    if rusage_ptr != 0 && !validate_user_write_range(rusage_ptr, core::mem::size_of::<RUsage>()) {
+        return EFAULT;
+    }
 
-    let want_stopped = (options & 0x2) != 0; // WUNTRACED
-    let want_continued = (options & 0x8) != 0; // WCONTINUED
+    let want_stopped = (options & WUNTRACED) != 0;
+    let want_continued = (options & WCONTINUED) != 0;
+
+    // TEMP-DIAG (GOAL-2): pid5 (Chromium main) wait4 trace -- which
+    // child does it wait for, and what state is that child in? The
+    // thread dump alone showed only "BLOCKED ChildWait". Gated to
+    // pid5, capped; delete after diagnosis. Snapshot helper: child
+    // locks taken ALONE one at a time (AGENTS §1, sys_wait4 Phase B
+    // discipline), parent lock only to clone the Arcs.
+    let w4_caller: Option<(u64, u64)> = crate::tasks::current_thread().map(|t| {
+        let (tid, proc) = { let g = t.lock(); (g.id, g.process.clone()) };
+        (proc.lock().pid, tid)
+    });
+    let w4_is5 = w4_caller.map_or(false, |(p, _)| p == 5);
+    if w4_is5 {
+        static NW4E: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NW4E.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+            let (cpidw, ctidw) = w4_caller.unwrap();
+            crate::dprintln!("[wait4] ENTER pid={} tid={} arg_pid={} opts={:#x}", cpidw, ctidw, pid, options);
+        }
+    }
 
     loop {
         let thread = crate::tasks::current_thread().expect("sys_wait4: no current thread");
@@ -1017,18 +1188,37 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
         // an ABBA deadlock against exit's child->parent path (observed as
         // SPIN DEADLOCK at the child lock under reap load). Lock order per
         // AGENTS.md: process.lock() is innermost, never nested outward.
-        let children = {
+        let (children, caller_pgid) = {
             let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
             if p.children.is_empty() {
+                // TEMP-DIAG (GOAL-2)
+                if w4_is5 { crate::dprintln!("[wait4] RET ECHILD(no-children) arg_pid={}", pid); }
                 return ECHILD;
             }
-            p.children.clone()
+            (p.children.clone(), p.pgid)
         };
-        if pid > 0 {
-            let has_matching_child = children.iter().any(|c| c.lock().pid as i64 == pid);
-            if !has_matching_child {
-                return ECHILD;
+        // Linux wait selector: pid>0 exact child; pid==0 children in the
+        // caller's process group; pid==-1 any child; pid<-1 children in
+        // process group -pid. (Previously every pid<=0 matched any child.)
+        let pid_matches = |child_pid: u64, child_pgid: u64| -> bool {
+            if pid > 0 {
+                child_pid as i64 == pid
+            } else if pid == 0 {
+                child_pgid == caller_pgid
+            } else if pid == -1 {
+                true
+            } else {
+                child_pgid as i64 == -pid
             }
+        };
+        let has_matching_child = children.iter().any(|c| {
+            let g = c.lock();
+            pid_matches(g.pid, g.pgid)
+        });
+        if !has_matching_child {
+            // TEMP-DIAG (GOAL-2)
+            if w4_is5 { crate::dprintln!("[wait4] RET ECHILD(no-matching) arg_pid={}", pid); }
+            return ECHILD;
         }
         // Phase B: find a zombie OR stopped/continued child with each child locked ALONE.
         let mut target = None;
@@ -1037,26 +1227,45 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
         // Signal that killed the child (0 = normal exit). Encoded into the
         // wait status below, so WIFSIGNALED matches Linux.
         let mut target_death = 0i32;
+        // CPU time snapshot of the target, taken under this child's lock in
+        // Phase B and carried into Phase C (parent lock held there: no new
+        // parent→child nesting).
+        let mut target_utime = 0u64;
+        let mut target_stime = 0u64;
+        let mut target_cutime = 0u64;
+        let mut target_cstime = 0u64;
         for child_arc in &children {
             let child = child_arc.lock();
             let status = child.status;
-            let matches_pid = pid <= 0 || child.pid as i64 == pid;
+            let matches_pid = pid_matches(child.pid, child.pgid);
             if matches_pid {
                 if status == crate::tasks::ProcessStatus::Zombie {
                     target_pid = child.pid;
                     target_code = child.exit_code;
                     target_death = child.death_signal;
+                    target_utime = child.utime;
+                    target_stime = child.stime;
+                    target_cutime = child.cutime;
+                    target_cstime = child.cstime;
                     target = Some(child_arc.clone());
                     break;
                 } else if status == crate::tasks::ProcessStatus::Stopped && want_stopped {
                     target_pid = child.pid;
                     target_code = child.stop_signal;
+                    target_utime = child.utime;
+                    target_stime = child.stime;
+                    target_cutime = child.cutime;
+                    target_cstime = child.cstime;
                     target = Some(child_arc.clone());
                     break;
                 } else if child.continued && want_continued {
                     // Child was previously stopped and has been continued
                     target_pid = child.pid;
                     target_code = crate::arch::x86_64::abi::SIGCONT;
+                    target_utime = child.utime;
+                    target_stime = child.stime;
+                    target_cutime = child.cutime;
+                    target_cstime = child.cstime;
                     target = Some(child_arc.clone());
                     break;
                 }
@@ -1073,6 +1282,16 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
                 // or PROCESS_TABLE - they're still alive. Only zombies are removed.
                 if child_status == crate::tasks::ProcessStatus::Zombie {
                     p.children.remove(pos);
+                    // Reaped: fold the child's own time plus everything IT
+                    // reaped (grandchildren) into this parent's cutime/cstime
+                    // (Linux wait_task_zombie). Only on a real reap, never a
+                    // WUNTRACED/WCONTINUED report.
+                    p.cutime = p
+                        .cutime
+                        .saturating_add(target_utime.saturating_add(target_cutime));
+                    p.cstime = p
+                        .cstime
+                        .saturating_add(target_stime.saturating_add(target_cstime));
                     // Clear pending SIGCHLD unconditionally: scans (not this bit)
                     // find zombies, so this is safe; a stale bit would busy-loop
                     // below instead of blocking.
@@ -1133,14 +1352,38 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
                         *status_ptr = encoded;
                     }
                 }
+                // rusage: the reaped child's CPU time; zeroed for a
+                // stopped/continued report (no term usage to report, and
+                // Linux's wait4 wrapper zeroes the struct). Written once,
+                // pointer validated at entry.
+                if rusage_ptr != 0 {
+                    let ru = if child_status == crate::tasks::ProcessStatus::Zombie {
+                        RUsage::from_ticks(target_utime, target_stime)
+                    } else {
+                        RUsage::zeroed()
+                    };
+                    unsafe {
+                        // User pointer: alignment is not guaranteed.
+                        core::ptr::write_unaligned(rusage_ptr as *mut RUsage, ru);
+                    }
+                }
+                // TEMP-DIAG (GOAL-2)
+                if w4_is5 {
+                    static NW4R: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if NW4R.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                        crate::dprintln!("[wait4] RET child={} code={} death={} arg_pid={}", target_pid, target_code, target_death, pid);
+                    }
+                }
                 return target_pid;
             }
             // Lost the race: rescan.
             continue;
         }
 
-        if (options & 1) != 0 {
+        if (options & WNOHANG) != 0 {
             // WNOHANG
+            // TEMP-DIAG (GOAL-2)
+            if w4_is5 { crate::dprintln!("[wait4] RET 0(WNOHANG) arg_pid={}", pid); }
             return 0;
         }
 
@@ -1152,7 +1395,40 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
             continue;
         }
 
+        // TEMP-DIAG (GOAL-2): pid5 parking in wait4 -- snapshot every
+        // child's (pid,status,exit_code) at park time, one child lock
+        // at a time (parent lock dropped after the Arc clone above is
+        // out of scope here; re-clone briefly). Names the child whose
+        // exit never wakes us, to chain to its dump line.
+        if w4_is5 {
+            static NW4P: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NW4P.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                let kids = {
+                    let proc_tmp = thread.lock().process.clone();
+                    let p = proc_tmp.lock();
+                    let arcs = p.children.clone();
+                    drop(p);
+                    arcs
+                };
+                let mut snap = alloc::string::String::new();
+                for c in &kids {
+                    let cg = c.lock();
+                    snap.push_str(&alloc::format!("{}:{:?}/ec{},", cg.pid, cg.status, cg.exit_code));
+                }
+                crate::dprintln!("[wait4] PARK arg_pid={} opts={:#x} kids=[{}]", pid, options, snap);
+            }
+        }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::ChildWait);
+        // TEMP-DIAG (GOAL-2): pid5 wait4 resumed from ChildWait park
+        // (woken by child exit / kill sweep / spurious) -- the loop
+        // rescans; a PARK without a following RET means the rescan
+        // found no zombie and re-parked.
+        if w4_is5 {
+            static NW4W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NW4W.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                crate::dprintln!("[wait4] WOKE arg_pid={} opts={:#x}", pid, options);
+            }
+        }
     }
 }
 
@@ -1160,23 +1436,46 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32) -> u64 {
 /// waitid(2) core for IORING_OP_WAITID: idtype P_ALL=0/P_PID=1/P_PGID=2.
 /// Fills the Linux x86-64 siginfo_t (128B): si_signo@0, si_errno@4,
 /// si_code@8 (CLD_*), si_pid@16, si_uid@20, si_status@24. Options use
-/// waitid bits: WNOHANG=1, WSTOPPED=2 (exited is always eligible,
-/// matching sys_wait4's default; WNOWAIT unsupported -> EINVAL).
+/// waitid bits: WNOHANG=1, WSTOPPED=2, WEXITED=4, WCONTINUED=8,
+/// WNOWAIT=0x01000000 (report without reaping). `infop` may be NULL
+/// (Linux's wrapper only writes when non-NULL).
 pub(super) fn sys_waitid(idtype: u32, id: u32, infop: u64, options: u32) -> u64 {
+    sys_waitid_rusage(idtype, id, infop, options, 0)
+}
+
+/// waitid with the 5th (rusage) argument Linux passes. Kept as a separate
+/// entry point so the io_uring WAITID op (no rusage) keeps its 4-arg shape.
+pub(super) fn sys_waitid_rusage(
+    idtype: u32,
+    id: u32,
+    infop: u64,
+    options: u32,
+    rusage_ptr: u64,
+) -> u64 {
     const P_ALL: u32 = 0;
     const P_PID: u32 = 1;
     const P_PGID: u32 = 2;
     if idtype > P_PGID {
         return EINVAL;
     }
-    if options & 0x0100_0000 != 0 {
-        return EINVAL; // WNOWAIT
+    if options & !WAITID_OPTIONS != 0 {
+        return EINVAL;
     }
-    if infop == 0 || !validate_user_write_range(infop, 128) {
+    // Linux kernel_waitid rejects an options set with no state to wait for.
+    if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+        return EINVAL;
+    }
+    // Validate every user pointer ONCE, before any child can be reaped.
+    if infop != 0 && !validate_user_write_range(infop, 128) {
         return EFAULT;
     }
-    let want_stopped = (options & 0x2) != 0;
-    let want_continued = (options & 0x8) != 0;
+    if rusage_ptr != 0 && !validate_user_write_range(rusage_ptr, core::mem::size_of::<RUsage>()) {
+        return EFAULT;
+    }
+    let want_exited = (options & WEXITED) != 0;
+    let want_stopped = (options & WUNTRACED) != 0;
+    let want_continued = (options & WCONTINUED) != 0;
+    let nowait = (options & WNOWAIT) != 0;
     loop {
         let thread = match crate::tasks::current_thread() {
             Some(t) => t,
@@ -1194,7 +1493,13 @@ pub(super) fn sys_waitid(idtype: u32, id: u32, infop: u64, options: u32) -> u64 
         let mut target_uid = 0u32;
         let mut target_code = 0i32;
         let mut target_death = 0i32;
-        let mut target_status: crate::tasks::ProcessStatus = crate::tasks::ProcessStatus::Zombie;
+        let mut target_stop = 0i32;
+        // CPU time snapshot, taken under the child's lock here so Phase C
+        // never nests parent→child.
+        let mut target_utime = 0u64;
+        let mut target_stime = 0u64;
+        let mut target_cutime = 0u64;
+        let mut target_cstime = 0u64;
         let mut has_matching = false;
         for child_arc in &children {
             let child = child_arc.lock();
@@ -1204,18 +1509,27 @@ pub(super) fn sys_waitid(idtype: u32, id: u32, infop: u64, options: u32) -> u64 
                 _ => true, // P_ALL
             };
             if !matches {
+                drop(child);
                 continue;
             }
             has_matching = true;
-            let eligible = child.status == crate::tasks::ProcessStatus::Zombie
-                || (child.status == crate::tasks::ProcessStatus::Stopped && want_stopped)
-                || (child.continued && want_continued);
+            let is_zombie = child.status == crate::tasks::ProcessStatus::Zombie;
+            let is_stopped = child.status == crate::tasks::ProcessStatus::Stopped;
+            // Exited children only with WEXITED; a zombie's stale
+            // `continued` flag must not report it as continued.
+            let eligible = (is_zombie && want_exited)
+                || (is_stopped && want_stopped)
+                || (child.continued && want_continued && !is_zombie && !is_stopped);
             if eligible {
                 target_pid = child.pid;
                 target_uid = child.uid;
                 target_code = child.exit_code;
                 target_death = child.death_signal;
-                target_status = child.status;
+                target_stop = child.stop_signal;
+                target_utime = child.utime;
+                target_stime = child.stime;
+                target_cutime = child.cutime;
+                target_cstime = child.cstime;
                 target = Some(child_arc.clone());
                 break;
             }
@@ -1227,14 +1541,24 @@ pub(super) fn sys_waitid(idtype: u32, id: u32, infop: u64, options: u32) -> u64 
         if let Some(t) = target {
             // Claim by identity under the parent lock (same shape as
             // sys_wait4 Phase C; zombies leave the table, others don't).
-            let stop_sig_code = t.lock().stop_signal;
             let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
             let pos = p.children.iter().position(|c| Arc::ptr_eq(c, &t));
             match pos {
                 Some(pos) => {
                     let child_status = t.lock().status;
-                    if child_status == crate::tasks::ProcessStatus::Zombie {
+                    if nowait {
+                        // WNOWAIT: report, leave the child waitable.
+                        drop(p);
+                    } else if child_status == crate::tasks::ProcessStatus::Zombie {
                         p.children.remove(pos);
+                        // Reap: fold the child's own time plus what it
+                        // reaped into the parent (Linux wait_task_zombie).
+                        p.cutime = p
+                            .cutime
+                            .saturating_add(target_utime.saturating_add(target_cutime));
+                        p.cstime = p
+                            .cstime
+                            .saturating_add(target_stime.saturating_add(target_cstime));
                         p.pending &= !(1u64 << 16);
                         drop(p);
                         PROCESS_TABLE.lock().remove(&target_pid);
@@ -1257,25 +1581,44 @@ pub(super) fn sys_waitid(idtype: u32, id: u32, infop: u64, options: u32) -> u64 
                                 (1, target_code)
                             }
                         }
-                        crate::tasks::ProcessStatus::Stopped => (5, stop_sig_code),
+                        crate::tasks::ProcessStatus::Stopped => (5, target_stop),
                         _ => (6, 18), // SIGCONT
                     };
-                    let _ = target_status;
-                    unsafe {
-                        core::ptr::write_bytes(infop as *mut u8, 0, 128);
-                        core::ptr::write_unaligned(infop as *mut i32, 17); // SIGCHLD
-                        core::ptr::write_unaligned((infop + 8) as *mut i32, si_code);
-                        core::ptr::write_unaligned((infop + 16) as *mut i32, target_pid as i32);
-                        core::ptr::write_unaligned((infop + 20) as *mut u32, target_uid);
-                        core::ptr::write_unaligned((infop + 24) as *mut i32, si_status);
+                    if infop != 0 {
+                        unsafe {
+                            core::ptr::write_bytes(infop as *mut u8, 0, 128);
+                            core::ptr::write_unaligned(infop as *mut i32, 17); // SIGCHLD
+                            core::ptr::write_unaligned((infop + 8) as *mut i32, si_code);
+                            core::ptr::write_unaligned((infop + 16) as *mut i32, target_pid as i32);
+                            core::ptr::write_unaligned((infop + 20) as *mut u32, target_uid);
+                            core::ptr::write_unaligned((infop + 24) as *mut i32, si_status);
+                        }
+                    }
+                    if rusage_ptr != 0 {
+                        let ru = if child_status == crate::tasks::ProcessStatus::Zombie {
+                            RUsage::from_ticks(target_utime, target_stime)
+                        } else {
+                            RUsage::zeroed()
+                        };
+                        unsafe {
+                            // User pointer: alignment is not guaranteed.
+                            core::ptr::write_unaligned(rusage_ptr as *mut RUsage, ru);
+                        }
                     }
                     return 0;
                 }
                 None => continue, // lost the race; rescan
             }
         }
-        if (options & 1) != 0 {
-            return 0; // WNOHANG: nothing to report
+        if (options & WNOHANG) != 0 {
+            // Linux's waitid wrapper still writes a zeroed siginfo_t on a
+            // successful WNOHANG return; rusage is left untouched.
+            if infop != 0 {
+                unsafe {
+                    core::ptr::write_bytes(infop as *mut u8, 0, 128);
+                }
+            }
+            return 0;
         }
         let pending = crate::tasks::current_thread()
             .map(|t| crate::tasks::thread_process(&t).lock().pending & (1u64 << 16) != 0)
@@ -1369,9 +1712,10 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // `-no-reboot`, so the resulting triple fault resets the machine and QEMU
     // exits with no message at all (docs/virgl-vs-linux.md 37). It looks like
     // the guest hung, or like a rendering fault, because no panic ever prints.
-    let (sibling_ids, sibling_handles): (
+    let (sibling_ids, sibling_handles, sibling_pidns): (
         alloc::collections::BTreeSet<u64>,
         alloc::vec::Vec<crate::tasks::ThreadHandle>,
+        Arc<crate::fs::ns::PidNamespace>,
     ) = {
         let proc_tmp = t.lock().process.clone();
         let mut old_p = proc_tmp.lock();
@@ -1388,6 +1732,9 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             .iter()
             .filter_map(|id| old_p.threads.get(id).cloned())
             .collect();
+        // The shared pidns: the purged siblings never run their own exit
+        // path, so their tid memberships are dropped by this exec below.
+        let pidns = Arc::clone(&old_p.namespaces.pidns);
         // Remove them from the process's thread list too, so nothing later
         // treats them as live members of a process whose mm is about to go.
         for id in &ids {
@@ -1396,10 +1743,16 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         if !ids.is_empty() {
             crate::print!("[execve] reaping {} sibling thread(s) first\n", ids.len());
         }
-        (ids, handles)
+        (ids, handles, pidns)
     };
     if !sibling_ids.is_empty() {
         crate::tasks::purge_threads_from_queues(&sibling_ids, &sibling_handles);
+        // Exec keeps the calling thread and the process identity; every
+        // purged sibling's tid is gone from the namespace chain here
+        // (idempotent if its own exit path also runs).
+        for id in &sibling_ids {
+            sibling_pidns.unregister_tid(*id);
+        }
     }
 
     // Exited barrier (exec W1): no sibling may execute in, fault
@@ -1527,6 +1880,14 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             return err.errno();
         }
     };
+    // Abandoned-frame leak fix: the success tail below morphs this
+    // thread into the new image and never returns, so the loader
+    // buffers would never drop -- a per-exec leak of the whole
+    // executable size (343MB for chromium; its zygote re-exec then
+    // exhausted the vmalloc window). Segments were copied during
+    // load_image, so both buffers are dead here.
+    drop(_file);
+    drop(_interp);
     // setuid/setgid bits: if the executable carries them and the caller could
     // execute it (the execute check in load_image already passed), the new
     // process takes the file's owner and/or group, exactly as on Linux. The
@@ -1629,7 +1990,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         if old_p.fd_table[0].is_none() { old_p.fd_table[0] = Some(tty_vnode()); }
         if old_p.fd_table[1].is_none() { old_p.fd_table[1] = Some(tty_vnode()); }
         if old_p.fd_table[2].is_none() { old_p.fd_table[2] = Some(tty_vnode()); }
-        old_p.sigactions = [SigAction::default(); 32];
+        old_p.sigactions = [SigAction::default(); crate::tasks::NSIG_SLOTS];
         old_p.pending = 0;
         old_p.sigqueue.clear();
     }
@@ -1753,6 +2114,8 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         cur.lock().kernel_stack_top = new_kernel_stack_top;
         cur.lock().syscall_stack_top = new_syscall_stack_top;
     }
+    // TEMP-DIAG (T2): name the morph stamp's frame writer.
+    crate::tasks::stamp_frame_writer(frame, crate::tasks::FRAME_WRITER_EXEC);
     // Linux starts the new image with FS/GS base 0 (start_thread). The
     // Thread fields were reset above (fs_base/gs_base = 0), but the MSRs
     // still hold the PRE-exec thread's bases -- switch_to_stack_and_iretq
@@ -1786,6 +2149,35 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             ctx.rip, ctx.cs, ctx.rsp, ctx.ss, ctx.rflags
         );
     }
+    // I1 abandoned-frame Arc-leak fix (morph tail): the switch below
+    // diverges off this stack without unwinding, so every heap/Arc
+    // local still owned here leaks per exec. Drop them all before
+    // the divergent switch (still under the no_preempt pin; the pin
+    // decrement below stays last-but-one). Order is borrow-driven:
+    // args_ref/envs_ref borrow argv/envp, so they drop first.
+    // _file/_interp already dropped after load_image (1543-44) --
+    // do not re-drop. `t` was consumed by set_current_thread above,
+    // so the morphing thread survives via the CPUS slot; exec_proc /
+    // sibling_handles drops only decrement refs held by the slot,
+    // the process table, and (for purged siblings, stacks idle)
+    // their Thread drops. pre_exec_mm drop is metadata-only: the old
+    // AS itself was destroyed above.
+    drop(args_ref);
+    drop(envs_ref);
+    drop(argv);
+    drop(envp);
+    drop(sibling_ids);
+    drop(sibling_handles);
+    drop(pre_exec_vmas);
+    drop(pre_exec_mm);
+    drop(exec_proc);
+    // Close the morph window: the pin kept ticks out while the new frame
+    // was stamped, but between the decrement and the divergent iretq a
+    // tick could still fire and save the OLD stack frame over the
+    // just-installed stack_ptr ([framesave-bad]/[stackgate] ff_run6:400-406).
+    // Mask interrupts for these last two steps; the iretq restores the
+    // user RFLAGS from the stamped frame (IF=1 there).
+    crate::arch::x86_64::cpu::cli();
     crate::smp::with_cpu_state(|state| state.no_preempt -= 1);
     unsafe { switch_to_stack_and_iretq(frame) }
 }
@@ -1796,7 +2188,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
 /// no locks held. Returns ESRCH when the group has no members.
 /// `sys_kill_pgrp(0, ..)` is a no-op success (no foreground group).
 pub(crate) fn sys_kill_pgrp(pgid: i64, sig: i32) -> u64 {
-    if sig < 0 || sig > 31 {
+    if sig < 0 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
     if pgid <= 0 {
@@ -1816,19 +2208,113 @@ pub(crate) fn sys_kill_pgrp(pgid: i64, sig: i32) -> u64 {
         return ESRCH;
     }
     for pid in members {
-        sys_kill(pid as i64, sig);
+        kill_global(pid as i64, sig);
     }
     0
 }
 
+// ── Pid-namespace translation of user-supplied signal ids ──────────────
+//
+// Every numeric id a signal syscall receives is local to the caller's pid
+// namespace; the kernel's tables are keyed by global ids (PROCESS_TABLE key,
+// Thread.id). Translate at the syscall boundary only: kernel-internal senders
+// (job control, pidfd, pid-namespace teardown) call kill_global with global
+// ids already.
+
+/// Local process pid -> global pid in the caller's *active* pid namespace.
+///
+/// `reader_pidns` is membership-resolved: after unshare/setns the stored
+/// namespace is the children-target slot, while the caller's own ids are
+/// interpreted in the namespace it belongs to (Linux). Root is the identity,
+/// so root-namespace behaviour is unchanged.
+fn local_pid_to_global(local: i64) -> Option<u64> {
+    let local = u32::try_from(local).ok()?;
+    match crate::fs::procfs::reader_pidns() {
+        Some(ns) => ns.to_global(local),
+        None => Some(local as u64),
+    }
+}
+
+/// Local thread tid -> global tid.
+///
+/// A tid is not a `PROCESS_TABLE` key (threads live in `Process.threads`) and
+/// `PidNamespace` has no local-tid -> global-tid map, so the table is scanned
+/// once: process pids and thread tids share one namespace id space, so at most
+/// one thread carries the local number. `try_lock` skips a busy process
+/// (callers fall back to the tgid, never block).
+fn local_tid_to_global(local: i64) -> Option<u64> {
+    let local = u32::try_from(local).ok()?;
+    let ns = match crate::fs::procfs::reader_pidns() {
+        Some(ns) => ns,
+        None => return Some(local as u64),
+    };
+    let procs: alloc::vec::Vec<Arc<SpinLock<Process>>> =
+        PROCESS_TABLE.lock().values().cloned().collect();
+    for p in procs {
+        let tids: alloc::vec::Vec<u64> = match p.try_lock() {
+            Some(g) => g.threads.keys().copied().collect(),
+            None => continue,
+        };
+        for tid in tids {
+            if ns.to_local_tid(tid) == Some(local) {
+                return Some(tid);
+            }
+        }
+    }
+    None
+}
+
+/// Owning process of global thread `tid` (`None` if the thread is gone).
+fn tid_owner(tid: u64) -> Option<u64> {
+    let procs: alloc::vec::Vec<Arc<SpinLock<Process>>> =
+        PROCESS_TABLE.lock().values().cloned().collect();
+    for p in procs {
+        if let Some(g) = p.try_lock() {
+            if g.threads.contains_key(&tid) {
+                return Some(g.pid);
+            }
+        }
+    }
+    None
+}
+
+/// `kill(2)` entry: translate the user-supplied ids, then run the global
+/// delivery path. Positive pids and process-group ids (negative) are both
+/// namespace-local pids; 0 (own group) and -1 (everything) carry no id.
+/// Local pid 1 needs no raw-global fallback: a namespace init is a member of
+/// its own namespace chain, so it translates like any other process.
 pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
-    if sig < 0 || sig > 31 {
+    // Keep the pre-existing errno precedence: an invalid signal is EINVAL
+    // even when the pid is also unknown.
+    if sig < 0 || sig > crate::tasks::NSIG {
+        return EINVAL;
+    }
+    if pid > 0 {
+        return match local_pid_to_global(pid) {
+            Some(global) => kill_global(global as i64, sig),
+            None => ESRCH,
+        };
+    }
+    if pid < -1 {
+        return match local_pid_to_global(-pid) {
+            Some(global) => kill_global(-(global as i64), sig),
+            None => ESRCH,
+        };
+    }
+    kill_global(pid, sig)
+}
+
+/// The pre-existing global-pid delivery path, shared by the syscall entry
+/// (after translation) and kernel-internal senders, which already hold
+/// global ids.
+fn kill_global(pid: i64, sig: i32) -> u64 {
+    if sig < 0 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
     if pid < 0 {
         if pid == -1 {
             // Linux: every process the caller may signal except itself
-            // (PID-1 protection inside sys_kill covers the init case).
+            // (PID-1 protection inside kill_global covers the init case).
             let me = with_current_process(|pp| pp.pid);
             let mut all = alloc::vec::Vec::new();
             {
@@ -1843,7 +2329,7 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
                 return ESRCH;
             }
             for p in all {
-                sys_kill(p as i64, sig);
+                kill_global(p as i64, sig);
             }
             return 0;
         }
@@ -1889,6 +2375,9 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
         None
     };
     if let Some(proc) = table.get(&(pid as u64)) {
+        // Arc clone for the post-unlock signalfd deposit below (the
+        // reference into `table` dies with the guard).
+        let proc_arc = proc.clone();
         // Brief zombie probe under the target lock, dropped before the
         // PID-1 predicate re-locks the target alone (non-reentrant
         // spinlock, AGENTS.md §1). PROCESS_TABLE stays held across both
@@ -1927,30 +2416,63 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
             p.stop_signal = sig;
             p.ptrace_sig = sig;
             p.pending |= 1u64 << (sig - 1);
-            p.sigqueue.push_back(crate::tasks::SigInfo {
+            let info = crate::tasks::SigInfo {
                 signo: sig,
                 code: crate::tasks::SI_USER,
                 pid: my_pid,
                 value: 0,
-            });
+            };
+            p.sigqueue.push_back(info);
             p.ptrace_thread = Some(crate::tasks::current_thread().expect("sys_kill ptrace thread"));
             let tracer = p.tracer_pid;
             let ppid = p.ppid;
             drop(p);
             drop(table);
+            // signalfd: deposit a copy into every matching signalfd of
+            // the target. No locks held (TABLE+process dropped); the
+            // deposit snapshots the fd table under the process lock
+            // alone, then wakes pipe waiters lock-free (AGENTS.md §1).
+            crate::tasks::signalfd_deposit(&proc_arc, &info);
             crate::tasks::wake_parked_for_pid(tracer);
             if ppid != 0 {
                 crate::tasks::wake_parked_for_pid(ppid);
             }
             return 0;
         }
+        // The SigInfo actually queued below, for the signalfd deposit
+        // after the locks drop. The SIGCONT-resume arm queues no pending
+        // bit/sigqueue entry (the resume consumes the signal, as before)
+        // but still deposits a signalfd record: a SIGCONT-masked
+        // signalfd in the target must become readable when SIGCONT
+        // resumes it, matching Linux signal-generation dequeue.
+        let mut queued_info: Option<crate::tasks::SigInfo> = None;
         // Handle stopped processes specially: SIGCONT resumes them immediately
         if p.status == ProcessStatus::Stopped && sig == crate::arch::x86_64::abi::SIGCONT {
+            queued_info = Some(crate::tasks::SigInfo {
+                signo: sig,
+                code: crate::tasks::SI_USER,
+                pid: my_pid,
+                value: 0,
+            });
             p.status = ProcessStatus::Running;
             p.stop_signal = 0;
+            // Linux complete_signal: SIGCONT cancels pending stop
+            // signals. Without this the SIGSTOP bit that stopped the
+            // process stays pending after the resume and re-interrupts
+            // (poll EINTR) / re-stops the process at its next delivery
+            // boundary.
+            for stop_sig in [
+                crate::arch::x86_64::abi::SIGSTOP,
+                crate::arch::x86_64::abi::SIGTSTP,
+                crate::arch::x86_64::abi::SIGTTIN,
+                crate::arch::x86_64::abi::SIGTTOU,
+            ] {
+                p.pending &= !(1u64 << (stop_sig - 1));
+                p.sigqueue.retain(|i| i.signo != stop_sig);
+            }
             p.continued = true; // Mark as continued for waitpid(WCONTINUED)
             // The run-queue entry is already there (a stopped thread keeps its
-            // place in SCHEDULER; `pick_next` skips it while the flag is set).
+            // place in RQS; `pick_next` skips it while the flag is set).
             // Clearing the flag is therefore the entire resume -- without it
             // the scheduler would keep skipping the thread and SIGCONT would
             // silently do nothing.
@@ -1965,7 +2487,9 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
             // waitpid() forever. Linux tears a stopped process down
             // immediately for any signal that would terminate it.
             p.pending |= 1u64 << (sig - 1);
-            p.sigqueue.push_back(crate::tasks::SigInfo { signo: sig, code: crate::tasks::SI_USER, pid: my_pid, value: 0 });
+            let info = crate::tasks::SigInfo { signo: sig, code: crate::tasks::SI_USER, pid: my_pid, value: 0 };
+            p.sigqueue.push_back(info);
+            queued_info = Some(info);
             // Mark it runnable so the scheduler reaches the fatal-signal check
             // and exits the group.
             p.status = ProcessStatus::Running;
@@ -1973,10 +2497,19 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
             resumed = true;
         } else {
             p.pending |= 1u64 << (sig - 1);
-            p.sigqueue.push_back(crate::tasks::SigInfo { signo: sig, code: crate::tasks::SI_USER, pid: my_pid, value: 0 });
+            let info = crate::tasks::SigInfo { signo: sig, code: crate::tasks::SI_USER, pid: my_pid, value: 0 };
+            p.sigqueue.push_back(info);
+            queued_info = Some(info);
         }
         drop(p);
         drop(table);
+        // signalfd deposit (see ptrace branch): copy into every
+        // matching signalfd of the target, no locks held. Runs before
+        // the self-directed fatal check below so a blocked signal is
+        // readable from the signalfd even when it stays pending.
+        if let Some(info) = queued_info {
+            crate::tasks::signalfd_deposit(&proc_arc, &info);
+        }
         // Wake any thread of this process that is blocked in nanosleep, so
         // it resumes promptly and delivers the signal.  Lock order respected:
         // PROCESS_TABLE is fully released before we take SCHEDULER here.
@@ -2003,7 +2536,7 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
         // a thread asleep in a tty read has to reach it too.
         //
         // Takes SCHEDULER, so it must come after PROCESS_TABLE is released
-        // (invariant 1). `enqueue_with_boost` also bumps RUNNABLE_COUNT,
+        // (invariant 1). `wake_to_local` also bumps RUNNABLE_COUNT,
         // releasing a CPU parked in the idle loop.
         let _ = resumed;
         crate::tasks::wake_parked_for_pid(pid as u64);
@@ -2054,12 +2587,13 @@ fn queue_signal_ptrace(
         p.stop_signal = sig;
         p.ptrace_sig = sig;
         p.pending |= 1u64 << (sig - 1);
-        p.sigqueue.push_back(crate::tasks::SigInfo {
+        let info = crate::tasks::SigInfo {
             signo: sig,
             code,
             pid: from,
             value,
-        });
+        };
+        p.sigqueue.push_back(info);
         // Snapshot the tracee for PTRACE_GETSIGINFO / PTRACE_GETREGSET before
         // releasing the lock and waking the tracer; the tracer can then query
         // the stop immediately. `apply_pending_signals_sync` would also set
@@ -2075,6 +2609,9 @@ fn queue_signal_ptrace(
         }
         let ppid = p.ppid;
         drop(p);
+        // signalfd deposit, no locks held (AGENTS.md §1; the deposit
+        // takes the process lock alone to snapshot the fd table).
+        crate::tasks::signalfd_deposit(proc, &info);
         crate::tasks::wake_parked_for_pid(tracer);
         if ppid != 0 && ppid != tracer {
             crate::tasks::wake_parked_for_pid(ppid);
@@ -2082,26 +2619,36 @@ fn queue_signal_ptrace(
         return true;
     }
     p.pending |= 1u64 << (sig - 1);
-    p.sigqueue.push_back(crate::tasks::SigInfo {
+    let info = crate::tasks::SigInfo {
         signo: sig,
         code,
         pid: from,
         value,
-    });
+    };
+    p.sigqueue.push_back(info);
+    drop(p);
+    // signalfd deposit, no locks held (see ptrace arm above).
+    crate::tasks::signalfd_deposit(proc, &info);
     false
 }
 
 pub(super) fn sys_sigqueue(pid: i64, sig: i32, value: i64) -> u64 {
-    if sig < 1 || sig > 31 {
+    if sig < 1 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
     if pid <= 0 {
         return EINVAL;
     }
+    // Namespace-local pid -> global (Linux interprets the argument in the
+    // caller's pid namespace).
+    let pid = match local_pid_to_global(pid) {
+        Some(global) => global,
+        None => return ESRCH,
+    };
     let my_pid = with_current_process(|pp| pp.pid);
     let proc = {
         let table = PROCESS_TABLE.lock();
-        match table.get(&(pid as u64)) {
+        match table.get(&pid) {
             Some(p) => p.clone(),
             None => return ESRCH,
         }
@@ -2117,19 +2664,24 @@ pub(super) fn sys_sigqueue(pid: i64, sig: i32, value: i64) -> u64 {
         return 0;
     }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_QUEUE, value);
-    if (pid as u64) == my_pid {
+    if pid == my_pid {
         crate::tasks::check_fatal_signal(sig);
     }
     0
 }
 
 pub(super) fn sys_rt_sigqueueinfo(pid: i64, sig: i32, uinfo: u64) -> u64 {
-    if sig < 1 || sig > 31 {
+    if sig < 1 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
     if pid <= 0 {
         return EINVAL;
     }
+    // Namespace-local pid -> global, as in sys_sigqueue.
+    let pid = match local_pid_to_global(pid) {
+        Some(global) => global,
+        None => return ESRCH,
+    };
     // Linux rt_sigqueueinfo(tgid,sig, siginfo_t *uinfo) — uinfo carries si_value at 24 (sival_int) / 32 (sival_ptr)
     let value: i64 = if uinfo != 0 && validate_user_read_range(uinfo, 128) {
         unsafe { core::ptr::read_unaligned((uinfo + 24) as *const i32) as i64 }
@@ -2139,7 +2691,7 @@ pub(super) fn sys_rt_sigqueueinfo(pid: i64, sig: i32, uinfo: u64) -> u64 {
     let my_pid = with_current_process(|pp| pp.pid);
     let proc = {
         let table = PROCESS_TABLE.lock();
-        match table.get(&(pid as u64)) {
+        match table.get(&pid) {
             Some(p) => p.clone(),
             None => return ESRCH,
         }
@@ -2155,7 +2707,7 @@ pub(super) fn sys_rt_sigqueueinfo(pid: i64, sig: i32, uinfo: u64) -> u64 {
         return 0;
     }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_QUEUE, value);
-    if (pid as u64) == my_pid {
+    if pid == my_pid {
         crate::tasks::check_fatal_signal(sig);
     }
     0
@@ -2300,6 +2852,13 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
 }
 
 pub(super) fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) -> u64 {
+    // Linux reboot magics (<linux/reboot.h>; host-verified hex in
+    // artifacts/u7f-prep/fb_sizes.c: MAGIC2* are decimal in the header).
+    const LINUX_REBOOT_MAGIC1: usize = 0xfee1_dead;
+    const LINUX_REBOOT_MAGIC2: usize = 0x2812_1969;
+    const LINUX_REBOOT_MAGIC2A: usize = 0x0512_1996;
+    const LINUX_REBOOT_MAGIC2B: usize = 0x1604_1998;
+    const LINUX_REBOOT_MAGIC2C: usize = 0x2011_2000;
     const LINUX_REBOOT_CMD_RESTART: usize = 0x01234567;
     const LINUX_REBOOT_CMD_HALT: usize = 0xCDEF0123;
     const LINUX_REBOOT_CMD_CAD_ON: usize = 0x89ABCDEF;
@@ -2314,11 +2873,35 @@ pub(super) fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) 
         return EPERM;
     }
 
+    // Linux rejects any reboot() call not carrying the magic pair
+    // (kernel/sys.c: -EINVAL) — a stray integer must never power the
+    // machine off. Applies to every cmd, CAD_ON/CAD_OFF included;
+    // EPERM above stays first, matching Linux's capability order.
+    if magic1 != LINUX_REBOOT_MAGIC1
+        || !matches!(
+            magic2,
+            LINUX_REBOOT_MAGIC2
+                | LINUX_REBOOT_MAGIC2A
+                | LINUX_REBOOT_MAGIC2B
+                | LINUX_REBOOT_MAGIC2C
+        )
+    {
+        return EINVAL;
+    }
+
     match cmd {
         LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => {
+            // Flush before the machine goes away — sync hook lives in
+            // sys_reboot ONLY. Panic poweroff (acpi::poweroff fast path)
+            // must stay alloc-/lock-free and never syncs. sync_all() is
+            // the sys_sync/fsync path (fs/mod.rs): ext4 sync_all, ext2
+            // cache.sync()+superblock update, vfat (stub today); below
+            // it sits the virtio-blk write path — no separate flush API.
+            crate::fs::sync_all();
             crate::arch::x86_64::acpi::poweroff();
         }
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
+            crate::fs::sync_all();
             crate::arch::x86_64::acpi::reboot();
         }
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => 0,
@@ -2328,17 +2911,31 @@ pub(super) fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) 
 
 pub(super) fn sys_set_tid_address(tidptr: u64) -> u64 {
     let cpu_id = crate::smp::current_cpu_id();
-    let mut cpus = crate::smp::CPUS[cpu_id as usize].lock();
-    if let Some(t) = cpus.as_mut().and_then(|c| c.current.as_mut()) {
-        t.lock().clear_child_tid = Some(tidptr);
-        t.lock().id
-    } else {
-        1
+    let me = {
+        let mut cpus = crate::smp::CPUS[cpu_id as usize].lock();
+        cpus.as_mut().and_then(|c| c.current.as_mut()).map(|t| {
+            let mut g = t.lock();
+            g.clear_child_tid = Some(tidptr);
+            (g.id, g.process.clone())
+        })
+    };
+    // Linux returns the caller's tid, which is a namespace-local pid:
+    // same translation as gettid (and the same fallback when the process
+    // has no local identity). CPUS is dropped before the process lock.
+    match me {
+        Some((tid, proc_arc)) => proc_arc
+            .lock()
+            .namespaces
+            .pidns
+            .to_local_tid(tid)
+            .map(|l| l as u64)
+            .unwrap_or(tid),
+        None => 1,
     }
 }
 
 pub(super) fn sys_rt_tgsigqueueinfo(tgid: i64, tid: i64, sig: i32, uinfo: u64) -> u64 {
-    if sig < 1 || sig > 31 {
+    if sig < 1 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
     if tgid <= 0 || tid <= 0 {
@@ -2386,9 +2983,13 @@ pub(super) fn sys_rt_tgsigqueueinfo(tgid: i64, tid: i64, sig: i32, uinfo: u64) -
         }
         // In our model, threads are processes; accept any valid tid.
         p.pending |= 1u64 << (sig - 1);
-        p.sigqueue.push_back(crate::tasks::SigInfo { signo: sig, code: crate::tasks::SI_QUEUE, pid: my_pid, value });
+        let info = crate::tasks::SigInfo { signo: sig, code: crate::tasks::SI_QUEUE, pid: my_pid, value };
+        p.sigqueue.push_back(info);
+        let proc_arc = proc.clone();
         drop(p);
         drop(table);
+        // signalfd deposit, no locks held (AGENTS.md §1).
+        crate::tasks::signalfd_deposit(&proc_arc, &info);
         if (tid as u64) == my_pid {
             crate::tasks::check_fatal_signal(sig);
         }
@@ -2398,30 +2999,54 @@ pub(super) fn sys_rt_tgsigqueueinfo(tgid: i64, tid: i64, sig: i32, uinfo: u64) -
 }
 
 pub(super) fn sys_tkill(tid: i64, sig: i32) -> u64 {
-    sys_tgkill(tid, tid, sig)
+    if sig < 1 || sig > crate::tasks::NSIG {
+        return EINVAL;
+    }
+    // tkill names a thread: resolve the local tid to its global tid and its
+    // owning process. Fall back to a process identity when the number names
+    // no thread: on Linux the leader's tid *is* its pid and programs pass
+    // getpid() here.
+    if let Some(global_tid) = local_tid_to_global(tid) {
+        if let Some(owner) = tid_owner(global_tid) {
+            return tgkill_global(owner, Some(global_tid), sig);
+        }
+    }
+    match local_pid_to_global(tid) {
+        Some(global_pid) => tgkill_global(global_pid, None, sig),
+        None => ESRCH,
+    }
 }
 
 pub(super) fn sys_tgkill(tgid: i64, tid: i64, sig: i32) -> u64 {
-    let my_pid = with_current_process(|pp| pp.pid);
-    if sig < 1 || sig > 31 {
+    if sig < 1 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
+    // Namespace-local ids -> global. A tid never names a PROCESS_TABLE key:
+    // resolve it only through the owning process's thread list (the old
+    // table.get(tid) aliased an unrelated process whose pid equaled it).
+    let tgid = match local_pid_to_global(tgid) {
+        Some(g) => g,
+        None => return ESRCH,
+    };
+    tgkill_global(tgid, local_tid_to_global(tid), sig)
+}
+
+/// Delivery core of tgkill(2), global ids only.
+fn tgkill_global(tgid: u64, tid: Option<u64>, sig: i32) -> u64 {
+    let my_pid = with_current_process(|pp| pp.pid);
     // `tid` names a thread; on Linux it must belong to `tgid`, but glibc's
     // `raise()` can hand a forked child a stale cached `tgid` (the pre-fork
     // parent pid) while `tid` is correct. Resolve the target thread by `tid`
     // first, then by `tgid`, so a self-directed signal reaches `my_pid`.
     let proc = {
         let table = PROCESS_TABLE.lock();
-        let by_tid = table
-            .get(&(tid as u64))
-            .cloned()
-            .or_else(|| {
-                table
-                    .values()
-                    .find(|p| p.lock().threads.contains_key(&(tid as u64)))
-                    .cloned()
-            });
-        match by_tid.or_else(|| table.get(&(tgid as u64)).cloned()) {
+        let by_tid = tid.and_then(|t| {
+            table
+                .values()
+                .find(|p| p.lock().threads.contains_key(&t))
+                .cloned()
+        });
+        match by_tid.or_else(|| table.get(&tgid).cloned()) {
             Some(p) => p,
             None => return ESRCH,
         }
@@ -2453,7 +3078,20 @@ pub(super) fn sys_tgkill(tgid: i64, tid: i64, sig: i32) -> u64 {
 
 pub(super) fn sys_gettid() -> u64 {
     let thread = crate::tasks::current_thread().expect("No current thread for gettid");
-    thread.lock().id
+    let (tid, proc_arc) = {
+        let g = thread.lock();
+        (g.id, g.process.clone())
+    };
+    // tids are pids of the namespace: report the local tid, like getpid.
+    // No local identity (e.g. the process has not entered its new namespace
+    // yet after unshare) falls back to the global tid, matching getpid.
+    proc_arc
+        .lock()
+        .namespaces
+        .pidns
+        .to_local_tid(tid)
+        .map(|l| l as u64)
+        .unwrap_or(tid)
 }
 
 /// `setpgid(2)`.
@@ -2513,7 +3151,7 @@ pub(super) fn sys_getpgid(pid: i64) -> u64 {
             // that differ from global ids (register() hands out 1,2,3,...).
             p.namespaces
                 .pidns
-                .to_local(p.pgid)
+                .to_local_pid(p.pgid)
                 .map(|l| l as u64)
                 .unwrap_or(p.pgid)
         });
@@ -2527,7 +3165,7 @@ pub(super) fn sys_getpgid(pid: i64) -> u64 {
             } else {
                 p.namespaces
                     .pidns
-                    .to_local(p.pgid)
+                    .to_local_pid(p.pgid)
                     .map(|l| l as u64)
                     .unwrap_or(p.pgid)
             }
@@ -2576,7 +3214,7 @@ pub(super) fn sys_getsid(pid: i64) -> u64 {
         with_current_process(|p| {
             p.namespaces
                 .pidns
-                .to_local(p.sid)
+                .to_local_pid(p.sid)
                 .map(|l| l as u64)
                 .unwrap_or(p.sid)
         })
@@ -2589,7 +3227,7 @@ pub(super) fn sys_getsid(pid: i64) -> u64 {
             }
             p.namespaces
                 .pidns
-                .to_local(p.sid)
+                .to_local_pid(p.sid)
                 .map(|l| l as u64)
                 .unwrap_or(p.sid)
         } else {
@@ -2638,12 +3276,13 @@ pub(super) fn sys_times(buf_ptr: u64) -> u64 {
     if !validate_user_write_range(buf_ptr, core::mem::size_of::<Tms>()) {
         return EFAULT;
     }
-    let (utime, stime) = with_current_process(|p| (p.utime, p.stime));
+    let (utime, stime, cutime, cstime) =
+        with_current_process(|p| (p.utime, p.stime, p.cutime, p.cstime));
     let tms = Tms {
         tms_utime: utime as i64,
         tms_stime: stime as i64,
-        tms_cutime: 0,
-        tms_cstime: 0,
+        tms_cutime: cutime as i64,
+        tms_cstime: cstime as i64,
     };
     unsafe {
         core::ptr::write(buf_ptr as *mut Tms, tms);
@@ -2651,8 +3290,9 @@ pub(super) fn sys_times(buf_ptr: u64) -> u64 {
     crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
 }
 
-/// `getrusage(who, usage)`: fills `struct rusage`. Only RUSAGE_SELF (0) is
-/// meaningfully supported; children times are not tracked.
+/// `getrusage(who, usage)`: fills `struct rusage`. RUSAGE_SELF (0) reports
+/// this process; RUSAGE_CHILDREN (-1) the reaped-children totals
+/// (`cutime`/`cstime`). rusage fields with no cheap kernel source stay 0.
 #[repr(C)]
 struct RUsage {
     ru_utime: [u64; 2], // timeval { sec, usec }
@@ -2673,6 +3313,46 @@ struct RUsage {
     ru_nivcsw: u64,
 }
 
+impl RUsage {
+    /// Timer ticks (1 ms) → `struct timeval { tv_sec, tv_usec }`.
+    fn timeval(ticks: u64) -> [u64; 2] {
+        [ticks / 1000, (ticks % 1000) * 1000]
+    }
+
+    /// All-zero usage (a stopped/continued wait report has no term usage).
+    fn zeroed() -> RUsage {
+        RUsage {
+            ru_utime: [0, 0],
+            ru_stime: [0, 0],
+            ru_maxrss: 0,
+            ru_ixrss: 0,
+            ru_idrss: 0,
+            ru_isrss: 0,
+            ru_minflt: 0,
+            ru_majflt: 0,
+            ru_nswap: 0,
+            ru_inblock: 0,
+            ru_oublock: 0,
+            ru_msgsnd: 0,
+            ru_msgrcv: 0,
+            ru_nsignals: 0,
+            ru_nvcsw: 0,
+            ru_nivcsw: 0,
+        }
+    }
+
+    /// Usage of a terminated child: its CPU time. ru_maxrss stays 0 (the
+    /// child's mm is gone at reap; the VMA-page count /proc reports is
+    /// virtual size, not RSS, so it is not a max-RSS source).
+    fn from_ticks(utime: u64, stime: u64) -> RUsage {
+        RUsage {
+            ru_utime: RUsage::timeval(utime),
+            ru_stime: RUsage::timeval(stime),
+            ..RUsage::zeroed()
+        }
+    }
+}
+
 pub(super) fn sys_getrusage(who: i32, usage_ptr: u64) -> u64 {
     if who != 0 && who != -1 {
         return EINVAL;
@@ -2680,27 +3360,23 @@ pub(super) fn sys_getrusage(who: i32, usage_ptr: u64) -> u64 {
     if !validate_user_write_range(usage_ptr, core::mem::size_of::<RUsage>()) {
         return EFAULT;
     }
-    let (utime, stime) = with_current_process(|p| (p.utime, p.stime));
+    // RUSAGE_CHILDREN reports the reaped-children accumulators; RUSAGE_SELF
+    // this process's own time.
+    let (utime, stime) = with_current_process(|p| {
+        if who == -1 {
+            (p.cutime, p.cstime)
+        } else {
+            (p.utime, p.stime)
+        }
+    });
     let r = RUsage {
-        ru_utime: [utime / 1000, (utime % 1000) * 1000],
-        ru_stime: [stime / 1000, (stime % 1000) * 1000],
-        ru_maxrss: 0,
-        ru_ixrss: 0,
-        ru_idrss: 0,
-        ru_isrss: 0,
-        ru_minflt: 0,
-        ru_majflt: 0,
-        ru_nswap: 0,
-        ru_inblock: 0,
-        ru_oublock: 0,
-        ru_msgsnd: 0,
-        ru_msgrcv: 0,
-        ru_nsignals: 0,
-        ru_nvcsw: 0,
-        ru_nivcsw: 0,
+        ru_utime: RUsage::timeval(utime),
+        ru_stime: RUsage::timeval(stime),
+        ..RUsage::zeroed()
     };
     unsafe {
-        core::ptr::write(usage_ptr as *mut RUsage, r);
+        // User pointer: alignment is not guaranteed.
+        core::ptr::write_unaligned(usage_ptr as *mut RUsage, r);
     }
     0
 }
@@ -2775,4 +3451,605 @@ pub(super) fn sys_getrlimit(resource: usize, rlim_ptr: *mut crate::tasks::RLimit
 
 pub(super) fn sys_setrlimit(resource: usize, rlim_ptr: *const crate::tasks::RLimit) -> u64 {
     sys_prlimit64(0, resource, rlim_ptr, core::ptr::null_mut())
+}
+
+// ---------------------------------------------------------------------------
+// ioprio_set (251) / ioprio_get (252)
+// ---------------------------------------------------------------------------
+//
+// Linux block/ioprio.c. This kernel has no I/O scheduler to consume the
+// priority, so the value is kept per process in a bounded table exactly so
+// that a set/get round trip reports what was set (the observable contract for
+// `ionice`); the scheduler itself does not change.
+
+const IOPRIO_WHO_PROCESS: i32 = 1;
+const IOPRIO_WHO_PGRP: i32 = 2;
+const IOPRIO_WHO_USER: i32 = 3;
+const IOPRIO_CLASS_SHIFT: u32 = 13;
+const IOPRIO_CLASS_MASK: i32 = 0x7;
+const IOPRIO_PRIO_MASK: i32 = (1 << IOPRIO_CLASS_SHIFT) - 1;
+const IOPRIO_CLASS_NONE: i32 = 0;
+const IOPRIO_CLASS_RT: i32 = 1;
+const IOPRIO_CLASS_BE: i32 = 2;
+const IOPRIO_CLASS_IDLE: i32 = 3;
+const IOPRIO_BE_NR: i32 = 8;
+
+static IOPRIO_TABLE: SpinLock<Vec<(u64, u16)>> =
+    SpinLock::named("IOPRIO_TABLE", Vec::new());
+const IOPRIO_TABLE_MAX: usize = 256;
+
+fn ioprio_lookup(pid: u64) -> u16 {
+    IOPRIO_TABLE
+        .lock()
+        .iter()
+        .find(|e| e.0 == pid)
+        .map(|e| e.1)
+        .unwrap_or(0)
+}
+
+fn ioprio_store(pid: u64, val: u16) {
+    let mut t = IOPRIO_TABLE.lock();
+    if let Some(e) = t.iter_mut().find(|e| e.0 == pid) {
+        e.1 = val;
+        return;
+    }
+    if t.len() >= IOPRIO_TABLE_MAX {
+        t.remove(0);
+    }
+    t.push((pid, val));
+}
+
+/// ioprio_best(): the higher-priority of two ioprio values (lower class
+/// value wins; within a class the lower level wins). NONE yields DEFAULT.
+fn ioprio_best(a: i32, b: i32) -> i32 {
+    let ac = (a >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
+    let bc = (b >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
+    if ac == bc {
+        if ac == IOPRIO_CLASS_NONE {
+            return 0;
+        }
+        return (ac << IOPRIO_CLASS_SHIFT) | ((a & IOPRIO_PRIO_MASK).min(b & IOPRIO_PRIO_MASK));
+    }
+    if ac < bc { a } else { b }
+}
+
+fn ioprio_check_cap(ioprio: i32, privileged: bool) -> u64 {
+    match (ioprio >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK {
+        IOPRIO_CLASS_RT => {
+            if !privileged {
+                return EPERM;
+            }
+            if ioprio & IOPRIO_PRIO_MASK >= IOPRIO_BE_NR {
+                return EINVAL;
+            }
+        }
+        IOPRIO_CLASS_BE => {
+            if ioprio & IOPRIO_PRIO_MASK >= IOPRIO_BE_NR {
+                return EINVAL;
+            }
+        }
+        IOPRIO_CLASS_IDLE => {}
+        IOPRIO_CLASS_NONE => {
+            if ioprio & IOPRIO_PRIO_MASK != 0 {
+                return EINVAL;
+            }
+        }
+        _ => return EINVAL,
+    }
+    0
+}
+
+/// Pids this `(which, who)` selector names, or an errno. `who == 0` is the
+/// caller (Linux's vpid resolution; pids here are kernel-global, the same
+/// convention wait4 uses).
+fn ioprio_targets(which: i32, who: i32) -> Result<Vec<u64>, u64> {
+    let me = match crate::tasks::current_thread() {
+        Some(t) => {
+            let g = t.lock();
+            let p = g.process.clone();
+            let p = p.lock();
+            (p.pid, p.pgid, p.uid)
+        }
+        None => return Err(ESRCH),
+    };
+    match which {
+        IOPRIO_WHO_PROCESS => {
+            let pid = if who == 0 { me.0 } else { who as u64 };
+            if crate::tasks::PROCESS_TABLE.lock().contains_key(&pid) {
+                let mut v = Vec::new();
+                v.push(pid);
+                Ok(v)
+            } else {
+                Err(ESRCH)
+            }
+        }
+        IOPRIO_WHO_PGRP => {
+            let pgid = if who == 0 { me.1 } else { who as u64 };
+            // Snapshot the table's Arcs first; process locks are only taken
+            // after the table lock is gone (process.lock() is innermost).
+            let procs: Vec<Arc<SpinLock<Process>>> =
+                crate::tasks::PROCESS_TABLE.lock().values().cloned().collect();
+            let mut pids = Vec::new();
+            for p in procs {
+                let g = p.lock();
+                if g.pgid == pgid {
+                    pids.push(g.pid);
+                }
+            }
+            if pids.is_empty() { Err(ESRCH) } else { Ok(pids) }
+        }
+        IOPRIO_WHO_USER => {
+            let uid = if who == 0 { me.2 } else { who as u32 };
+            let procs: Vec<Arc<SpinLock<Process>>> =
+                crate::tasks::PROCESS_TABLE.lock().values().cloned().collect();
+            let mut pids = Vec::new();
+            for p in procs {
+                let g = p.lock();
+                if g.uid == uid {
+                    pids.push(g.pid);
+                }
+            }
+            if pids.is_empty() { Err(ESRCH) } else { Ok(pids) }
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// `ioprio_set(2)` (251): `ioprio_set(int which, int who, int ioprio)`.
+pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> u64 {
+    let privileged = with_current_process(|p| p.euid == 0);
+    let r = ioprio_check_cap(ioprio, privileged);
+    if r != 0 {
+        return r;
+    }
+    let targets = match ioprio_targets(which, who) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let caller_euid = with_current_process(|p| p.euid);
+    for pid in targets {
+        let target = crate::tasks::PROCESS_TABLE.lock().get(&pid).cloned();
+        let Some(target) = target else { continue };
+        let allowed = {
+            let p = target.lock();
+            caller_euid == 0 || p.uid == caller_euid || p.euid == caller_euid || p.suid == caller_euid
+        };
+        if !allowed {
+            return EPERM;
+        }
+        ioprio_store(pid, ioprio as u16);
+    }
+    0
+}
+
+/// `ioprio_get(2)` (252): `ioprio_get(int which, int who)`.
+pub(super) fn sys_ioprio_get(which: i32, who: i32) -> u64 {
+    if which == IOPRIO_WHO_USER {
+        let privileged = with_current_process(|p| p.euid == 0);
+        let caller_uid = with_current_process(|p| p.uid);
+        let want_uid = if who == 0 { caller_uid } else { who as u32 };
+        if !privileged && want_uid != caller_uid {
+            return EPERM;
+        }
+    }
+    let targets = match ioprio_targets(which, who) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mut best: Option<i32> = None;
+    for pid in targets {
+        let v = ioprio_lookup(pid) as i32;
+        best = Some(match best {
+            None => v,
+            Some(b) => ioprio_best(b, v),
+        });
+    }
+    match best {
+        Some(v) => v as u64,
+        None => ESRCH,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kcmp (312)
+// ---------------------------------------------------------------------------
+//
+// Linux kernel/kcmp.c: compare two tasks' kernel objects. Pids resolve in
+// the caller's pid namespace; this kernel treats syscall pids as kernel-global
+// (as wait4 does) and resolves 0 to the caller. Only the process-level object
+// granularity exists here (PROCESS_TABLE holds processes, not tasks).
+// Return convention (kcmp_ptr): 0 same, 1 different with idx1 < idx2,
+// 2 different otherwise -- the ordering checkpoint/restore sorts on.
+
+const KCMP_FILE: i32 = 0;
+const KCMP_VM: i32 = 1;
+const KCMP_FILES: i32 = 2;
+const KCMP_FS: i32 = 3;
+const KCMP_SIGHAND: i32 = 4;
+const KCMP_IO: i32 = 5;
+const KCMP_SYSVSEM: i32 = 6;
+
+fn kcmp_ptr_eq(same: bool, idx1: u64, idx2: u64) -> u64 {
+    if same {
+        0
+    } else if idx1 < idx2 {
+        1
+    } else {
+        2
+    }
+}
+
+/// `kcmp(2)` (312): `kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1,
+/// unsigned long idx2)`. Requires ptrace access to both targets; modelled
+/// here as euid 0 or matching target uid (the tree's simplified ptrace rule).
+pub(super) fn sys_kcmp(pid1: i32, pid2: i32, typ: i32, idx1: u64, idx2: u64) -> u64 {
+    let (caller_pid, caller_euid) = with_current_process(|p| (p.pid, p.euid));
+    let resolve = |pid: i32| -> Option<u64> {
+        if pid == 0 {
+            Some(caller_pid)
+        } else if pid > 0 {
+            Some(pid as u64)
+        } else {
+            None
+        }
+    };
+    let t1 = resolve(pid1).and_then(|pid| crate::tasks::PROCESS_TABLE.lock().get(&pid).cloned());
+    let t2 = resolve(pid2).and_then(|pid| crate::tasks::PROCESS_TABLE.lock().get(&pid).cloned());
+    let (t1, t2) = match (t1, t2) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return ESRCH,
+    };
+    for t in [&t1, &t2] {
+        let uid = t.lock().euid;
+        if caller_euid != 0 && uid != caller_euid {
+            return EPERM;
+        }
+    }
+    match typ {
+        KCMP_FILE => {
+            let f1 = {
+                let p = t1.lock();
+                p.fd_table.get(idx1 as usize).cloned().flatten()
+            };
+            let f2 = {
+                let p = t2.lock();
+                p.fd_table.get(idx2 as usize).cloned().flatten()
+            };
+            let (f1, f2) = match (f1, f2) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return EBADF,
+            };
+            kcmp_ptr_eq(Arc::ptr_eq(&f1, &f2), idx1, idx2)
+        }
+        KCMP_VM => {
+            let a = { t1.lock().mm.clone() };
+            let b = { t2.lock().mm.clone() };
+            kcmp_ptr_eq(Arc::ptr_eq(&a, &b), idx1, idx2)
+        }
+        KCMP_FILES | KCMP_SIGHAND => kcmp_ptr_eq(Arc::ptr_eq(&t1, &t2), idx1, idx2),
+        KCMP_FS => {
+            let a = {
+                let p = t1.lock();
+                (p.root.clone(), p.cwd.clone())
+            };
+            let b = {
+                let p = t2.lock();
+                (p.root.clone(), p.cwd.clone())
+            };
+            kcmp_ptr_eq(a == b, idx1, idx2)
+        }
+        // No io_context / sysvsem undo list exists: both sides are NULL, so
+        // Linux's kcmp_ptr(NULL, NULL, ...) is 0.
+        KCMP_IO | KCMP_SYSVSEM => 0,
+        _ => EINVAL,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pidfd_getfd (438) / process_mrelease (448)
+// ---------------------------------------------------------------------------
+
+/// `pidfd_getfd(2)` (438): duplicate a file descriptor out of the process
+/// named by a pidfd into the caller, sharing the same open file description
+/// (Linux `get_files_struct` + `fd_install(new_fd, get_file(file))`). The new
+/// fd has FD_CLOEXEC clear, like Linux's `__alloc_fd(..., 0, ...)`.
+pub(super) fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    if target_fd < 0 {
+        return EBADF;
+    }
+    let target_pid = match pidfd_target(pidfd) {
+        Ok(pid) => pid,
+        Err(e) => return e,
+    };
+    let target = crate::tasks::PROCESS_TABLE.lock().get(&target_pid).cloned();
+    let Some(target) = target else { return ESRCH };
+    let caller_euid = with_current_process(|p| p.euid);
+    {
+        let p = target.lock();
+        if caller_euid != 0 && p.uid != caller_euid && p.euid != caller_euid && p.suid != caller_euid {
+            return EPERM;
+        }
+    }
+    let of = {
+        let p = target.lock();
+        p.fd_table.get(target_fd as usize).cloned().flatten()
+    };
+    let Some(of) = of else { return EBADF };
+    let t = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    let result = {
+        let proc_tmp = t.lock().process.clone();
+        let mut p = proc_tmp.lock();
+        let mut slot = None;
+        for (i, s) in p.fd_table.iter_mut().enumerate() {
+            if s.is_none() {
+                *s = Some(of.clone());
+                // pidfd_getfd(2): "the close-on-exec flag is set on the file
+                // descriptor returned" (man page; Linux uses O_CLOEXEC).
+                p.fd_cloexec[i] = true;
+                slot = Some(i as u64);
+                break;
+            }
+        }
+        match slot {
+            Some(fd) => fd,
+            None => {
+                p.fd_table.push(Some(of));
+                p.fd_cloexec.push(true);
+                (p.fd_table.len() - 1) as u64
+            }
+        }
+    };
+    crate::tasks::set_current_thread(Some(t));
+    result
+}
+
+/// `process_mrelease(2)` (448): release the memory of an exiting process.
+/// The address space is already torn down by this kernel's exit path when the
+/// last thread dies (exit_thread_internal -> destroy_address_space), so for a
+/// zombie the release has already happened and 0 is the truthful result.
+/// ESRCH for a live process, like Linux's `!PF_EXITING` check; EPERM follows
+/// the same simplified ptrace-access rule as pidfd_getfd.
+pub(super) fn sys_process_mrelease(pidfd: i32, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    let target_pid = match pidfd_target(pidfd) {
+        Ok(pid) => pid,
+        Err(e) => return e,
+    };
+    let target = crate::tasks::PROCESS_TABLE.lock().get(&target_pid).cloned();
+    let Some(target) = target else { return ESRCH };
+    let caller_euid = with_current_process(|p| p.euid);
+    let status = {
+        let p = target.lock();
+        if caller_euid != 0 && p.uid != caller_euid && p.euid != caller_euid && p.suid != caller_euid {
+            return EPERM;
+        }
+        p.status
+    };
+    if status != crate::tasks::ProcessStatus::Zombie {
+        // Linux requires PF_EXITING; a running/stopped process has nothing
+        // to release yet.
+        return ESRCH;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// sched_setattr (314) / sched_getattr (315)
+// ---------------------------------------------------------------------------
+
+/// `struct sched_attr` (uapi/linux/sched/types.h), 56 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SchedAttr {
+    size: u32,
+    sched_policy: u32,
+    sched_flags: u64,
+    sched_nice: i32,
+    sched_priority: u32,
+    sched_runtime: u64,
+    sched_deadline: u64,
+    sched_period: u64,
+    sched_util_min: u32,
+    sched_util_max: u32,
+}
+
+const SCHED_ATTR_SIZE_VER0: u32 = 48;
+const SCHED_OTHER: u32 = 0;
+const SCHED_FIFO: u32 = 1;
+const SCHED_RR: u32 = 2;
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+const SCHED_DEADLINE: u32 = 6;
+const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
+const SCHED_FLAG_RECLAIM: u64 = 0x02;
+const SCHED_FLAG_DL_OVERRUN: u64 = 0x04;
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
+
+/// Policy overrides recorded by sched_setattr so sched_getattr can report
+/// them (SCHED_IDLE/BATCH are not representable on Process/Thread).
+static SCHED_POLICY_TABLE: SpinLock<Vec<(u64, u32)>> =
+    SpinLock::named("SCHED_POLICY_TABLE", Vec::new());
+const SCHED_POLICY_TABLE_MAX: usize = 256;
+
+fn sched_policy_lookup(pid: u64) -> u32 {
+    SCHED_POLICY_TABLE
+        .lock()
+        .iter()
+        .find(|e| e.0 == pid)
+        .map(|e| e.1)
+        .unwrap_or(SCHED_OTHER)
+}
+
+fn sched_policy_store(pid: u64, policy: u32) {
+    let mut t = SCHED_POLICY_TABLE.lock();
+    if let Some(e) = t.iter_mut().find(|e| e.0 == pid) {
+        e.1 = policy;
+        return;
+    }
+    if t.len() >= SCHED_POLICY_TABLE_MAX {
+        t.remove(0);
+    }
+    t.push((pid, policy));
+}
+
+/// `sched_setattr(2)` (314): `sched_setattr(pid_t pid, struct sched_attr *attr,
+/// unsigned int flags)`. Realtime/deadline policies are rejected with EPERM:
+/// this kernel's scheduler has no RT or deadline classes, and reporting
+/// success while running the fair scheduler would be a lie (Linux itself
+/// returns EPERM when RT bandwidth/privilege does not admit the request).
+pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: u64, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    if attr_ptr == 0 || !validate_user_read_range(attr_ptr, 4) {
+        return EFAULT;
+    }
+    let raw_size = unsafe { core::ptr::read_unaligned(attr_ptr as *const u32) };
+    // ABI quirk: size 0 means VER0.
+    let size = if raw_size == 0 { SCHED_ATTR_SIZE_VER0 } else { raw_size };
+    if size < SCHED_ATTR_SIZE_VER0 {
+        return EINVAL;
+    }
+    if size > 4096 {
+        return E2BIG;
+    }
+    let copy = size.min(core::mem::size_of::<SchedAttr>() as u32) as usize;
+    if !validate_user_read_range(attr_ptr, copy as usize) {
+        return EFAULT;
+    }
+    let mut raw = [0u8; core::mem::size_of::<SchedAttr>()];
+    // SAFETY: `copy` bytes at attr_ptr were validated readable; `raw` is the
+    // matching kernel buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(attr_ptr as *const u8, raw.as_mut_ptr(), copy);
+    }
+    if size as usize > raw.len() {
+        // copy_struct_from_user: a larger user struct is only accepted when
+        // the tail beyond the kernel's size is all zero, else E2BIG.
+        let tail = size as usize - raw.len();
+        if !validate_user_read_range(attr_ptr + raw.len() as u64, tail as usize) {
+            return EFAULT;
+        }
+        for i in 0..tail {
+            // SAFETY: validated readable above.
+            if unsafe { (attr_ptr as *const u8).add(raw.len() + i).read() } != 0 {
+                return E2BIG;
+            }
+        }
+    }
+    // SAFETY: raw is 56 initialized bytes, exactly SchedAttr's layout.
+    let attr = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const SchedAttr) };
+    const KNOWN_FLAGS: u64 = SCHED_FLAG_RESET_ON_FORK
+        | SCHED_FLAG_RECLAIM
+        | SCHED_FLAG_DL_OVERRUN
+        | SCHED_FLAG_KEEP_POLICY
+        | SCHED_FLAG_KEEP_PARAMS
+        | SCHED_FLAG_UTIL_CLAMP_MIN
+        | SCHED_FLAG_UTIL_CLAMP_MAX;
+    if attr.sched_flags & !KNOWN_FLAGS != 0 {
+        return EINVAL;
+    }
+    // Linux resolves the target (ESRCH) before __sched_setscheduler
+    // validates the policy, so a bad pid wins over a bad policy field.
+    let (caller_pid, caller_euid) = with_current_process(|p| (p.pid, p.euid));
+    // sched_setattr(2): a negative pid is EINVAL, not ESRCH.
+    let target_pid = if pid == 0 { caller_pid } else if pid > 0 { pid as u64 } else { return EINVAL };
+    let target = crate::tasks::PROCESS_TABLE.lock().get(&target_pid).cloned();
+    let Some(target) = target else { return ESRCH };
+    match attr.sched_policy {
+        SCHED_OTHER | SCHED_BATCH => {
+            if attr.sched_priority != 0 {
+                return EINVAL;
+            }
+            if !(-20..=19).contains(&attr.sched_nice) {
+                return EINVAL;
+            }
+        }
+        SCHED_IDLE => {
+            if attr.sched_priority != 0 {
+                return EINVAL;
+            }
+        }
+        SCHED_FIFO | SCHED_RR => {
+            if !(1..=99).contains(&attr.sched_priority) {
+                return EINVAL;
+            }
+            // No RT scheduling class exists; success would be a lie.
+            return EPERM;
+        }
+        SCHED_DEADLINE => {
+            if attr.sched_runtime == 0 || attr.sched_deadline == 0 || attr.sched_period == 0 {
+                return EINVAL;
+            }
+            if attr.sched_runtime > attr.sched_deadline {
+                return EINVAL;
+            }
+            // No deadline class / admission control.
+            return EPERM;
+        }
+        _ => return EINVAL,
+    }
+    {
+        let mut p = target.lock();
+        if caller_euid != 0 && p.euid != caller_euid && p.uid != caller_euid {
+            return EPERM;
+        }
+        if attr.sched_policy == SCHED_OTHER || attr.sched_policy == SCHED_BATCH {
+            p.nice = attr.sched_nice;
+        }
+    }
+    sched_policy_store(target_pid, attr.sched_policy);
+    0
+}
+
+/// `sched_getattr(2)` (315): `sched_getattr(pid_t pid, struct sched_attr *attr,
+/// unsigned int size, unsigned int flags)`.
+pub(super) fn sys_sched_getattr(pid: i32, attr_ptr: u64, size: u32, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    // sched_getattr(2): size must be VER0..=PAGE_SIZE, and a negative pid is
+    // EINVAL (the same shared EINVAL list as sched_setattr).
+    if size < SCHED_ATTR_SIZE_VER0 || size > 4096 {
+        return EINVAL;
+    }
+    let (caller_pid, _) = with_current_process(|p| (p.pid, p.euid));
+    let target_pid = if pid == 0 { caller_pid } else if pid > 0 { pid as u64 } else { return EINVAL };
+    let target = crate::tasks::PROCESS_TABLE.lock().get(&target_pid).cloned();
+    let Some(target) = target else { return ESRCH };
+    let nice = target.lock().nice;
+    let policy = sched_policy_lookup(target_pid);
+    let attr = SchedAttr {
+        size: core::mem::size_of::<SchedAttr>() as u32,
+        sched_policy: policy,
+        sched_flags: 0,
+        sched_nice: nice,
+        sched_priority: 0,
+        sched_runtime: 0,
+        sched_deadline: 0,
+        sched_period: 0,
+        sched_util_min: 0,
+        sched_util_max: 1024,
+    };
+    let n = (size as usize).min(core::mem::size_of::<SchedAttr>());
+    if attr_ptr == 0 || !validate_user_write_range(attr_ptr, n as usize) {
+        return EFAULT;
+    }
+    // SAFETY: n bytes at attr_ptr were validated writable; the source is the
+    // fully initialized local struct.
+    unsafe {
+        core::ptr::copy_nonoverlapping(&attr as *const SchedAttr as *const u8, attr_ptr as *mut u8, n);
+    }
+    0
 }

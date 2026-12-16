@@ -81,9 +81,90 @@ impl AmlHandler for DragAcpiHandler {
 
 pub static mut ACPI_TABLES: Option<AcpiTables<DragAcpiHandler>> = None;
 
+/// Boot-cached `_S5` poweroff parameters (parsed once in `init`).
+/// `poweroff()` in panic context must not allocate (AML re-parse
+/// allocates via the global allocator, which deadlocks when the
+/// faulting context holds FRAME_ALLOCATOR -- the v91 FF double-fault
+/// wedge: CPU0 frozen in poweroff alloc, peers shootdown-spamming).
+/// Fast path is pure port writes from these atomics.
+static S5_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static S5_TYPA: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static S5_TYPB: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static PM1A_CNT_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static PM1B_CNT_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static PM1B_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Boot-cached FADT reset register (reset_reg GAS + reset_value), written
+/// once in `cache_s5` (boot, alloc-allowed) so `reboot()` needs no table
+/// walk / alloc — same panic-safety rationale as the `_S5` cache above.
+/// `RESET_SPACE` is the raw GAS AddressSpace ID (0=SystemMemory,
+/// 1=SystemIo); other spaces are not cached — `reboot()` then falls back
+/// to the legacy FADT lookup, then to its CF9/8042/triple-fault tail.
+static RESET_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RESET_SPACE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static RESET_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RESET_VALUE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn cache_s5(tables: &AcpiTables<DragAcpiHandler>) {
+    use core::sync::atomic::Ordering::Relaxed;
+    // Cache the reset register independently of PM1a/_S5 below: firmware
+    // with a reset register but no usable PM1a/_S5 must still take the
+    // reboot() fast path.
+    if let Some(fadt_mapping) = tables.find_table::<Fadt>() {
+        if let Ok(reset_reg) = fadt_mapping.reset_register() {
+            let space = match reset_reg.address_space {
+                acpi::address::AddressSpace::SystemMemory => 0,
+                acpi::address::AddressSpace::SystemIo => 1,
+                _ => u8::MAX,
+            };
+            if space != u8::MAX {
+                RESET_SPACE.store(space, Relaxed);
+                RESET_ADDR.store(reset_reg.address, Relaxed);
+                RESET_VALUE.store(fadt_mapping.reset_value, Relaxed);
+                RESET_READY.store(true, Relaxed);
+            }
+        }
+    }
+    if let Some(fadt_mapping) = tables.find_table::<Fadt>() {
+        if let Ok(pm1a) = fadt_mapping.pm1a_control_block() {
+            PM1A_CNT_PORT.store(pm1a.address as u16, Relaxed);
+            if let Ok(Some(pm1b)) = fadt_mapping.pm1b_control_block() {
+                PM1B_CNT_PORT.store(pm1b.address as u16, Relaxed);
+                PM1B_PRESENT.store(true, Relaxed);
+            }
+            if let Ok(dsdt_mapping) = tables.dsdt() {
+                let mut aml_context = AmlContext::new(
+                    alloc::boxed::Box::new(DragAcpiHandler),
+                    DebugVerbosity::None,
+                );
+                let dsdt_data = unsafe {
+                    core::slice::from_raw_parts(
+                        (dsdt_mapping.phys_address + HHDM_BASE.0 as usize) as *const u8,
+                        dsdt_mapping.length as usize,
+                    )
+                };
+                if aml_context.parse_table(dsdt_data).is_ok() {
+                    if let Ok(aml::AmlValue::Package(s5)) =
+                        aml_context.namespace.get_by_path(&AmlName::from_str("\\_S5").unwrap())
+                    {
+                        if let Some(aml::AmlValue::Integer(a)) = s5.get(0) {
+                            S5_TYPA.store((a & 7) as u16, Relaxed);
+                        }
+                        if let Some(aml::AmlValue::Integer(b)) = s5.get(1) {
+                            S5_TYPB.store((b & 7) as u16, Relaxed);
+                        }
+                        S5_READY.store(true, Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn init(rsdp: usize) {
     let handler = DragAcpiHandler;
     if let Ok(tables) = unsafe { AcpiTables::from_rsdp(handler, rsdp) } {
+        cache_s5(&tables);
         unsafe {
             ACPI_TABLES = Some(tables);
         }
@@ -92,7 +173,23 @@ pub fn init(rsdp: usize) {
 
 pub fn poweroff() -> ! {
     crate::println!("Initiating system poweroff...");
-    if let Some(tables) = unsafe { &*core::ptr::addr_of!(ACPI_TABLES) } {
+    // Fast path (panic-safe): boot-cached _S5 types/ports, pure port
+    // writes, NO allocation/AML parse (see S5_READY note).
+    if S5_READY.load(core::sync::atomic::Ordering::Relaxed) {
+        let val_a = ((S5_TYPA.load(core::sync::atomic::Ordering::Relaxed) & 7) << 10) | (1 << 13);
+        unsafe {
+            Port::<u16>::new(PM1A_CNT_PORT.load(core::sync::atomic::Ordering::Relaxed))
+                .write(val_a);
+        }
+        if PM1B_PRESENT.load(core::sync::atomic::Ordering::Relaxed) {
+            let val_b =
+                ((S5_TYPB.load(core::sync::atomic::Ordering::Relaxed) & 7) << 10) | (1 << 13);
+            unsafe {
+                Port::<u16>::new(PM1B_CNT_PORT.load(core::sync::atomic::Ordering::Relaxed))
+                    .write(val_b);
+            }
+        }
+    } else if let Some(tables) = unsafe { &*core::ptr::addr_of!(ACPI_TABLES) } {
         if let Some(fadt_mapping) = tables.find_table::<Fadt>() {
             if let Ok(fadt_pm1a_cnt_blk) = fadt_mapping.pm1a_control_block() {
                 if let Ok(dsdt_mapping) = tables.dsdt() {
@@ -164,15 +261,43 @@ pub fn poweroff() -> ! {
 
 pub fn reboot() -> ! {
     crate::println!("Initiating system reboot...");
-    // 1. ACPI reset register from FADT
-    if let Some(tables) = unsafe { &*core::ptr::addr_of!(ACPI_TABLES) } {
+    // 1. ACPI reset register, boot-cached fast path (atomics only: no
+    //    table walk, no alloc). Space-aware: SystemIo -> outb;
+    //    SystemMemory -> one volatile byte via HHDM (AGENTS.md §16.5:
+    //    a PhysAddr is never dereferenced raw).
+    if RESET_READY.load(core::sync::atomic::Ordering::Relaxed) {
+        let val = RESET_VALUE.load(core::sync::atomic::Ordering::Relaxed);
+        let addr = RESET_ADDR.load(core::sync::atomic::Ordering::Relaxed);
+        match RESET_SPACE.load(core::sync::atomic::Ordering::Relaxed) {
+            1 => unsafe {
+                // SAFETY: addr/val are the firmware FADT reset register
+                // cached once at boot (no other writers); a port write
+                // to it is side-effect-only by ACPI design.
+                let mut port: Port<u8> = Port::new(addr as u16);
+                port.write(val);
+            },
+            0 => unsafe {
+                // SAFETY: HHDM_BASE+addr validly maps all of phys RAM
+                // (§16.5), so the firmware reset register is reachable;
+                // reset_value is a u8 in the FADT/acpi crate, hence a
+                // single volatile byte (wider GAS bit_width unsupported).
+                core::ptr::write_volatile((HHDM_BASE.0 + addr) as *mut u8, val);
+            },
+            _ => {}
+        }
+    } else if let Some(tables) = unsafe { &*core::ptr::addr_of!(ACPI_TABLES) } {
+        // Legacy fallback (cache miss at init): keep its old SystemIo
+        // assumption explicit instead of truncating a memory address
+        // into a port number.
         if let Some(fadt_mapping) = tables.find_table::<Fadt>() {
             if let Ok(reset_reg) = fadt_mapping.reset_register() {
-                let reset_port = reset_reg.address as u16;
-                let val = fadt_mapping.reset_value;
-                unsafe {
-                    let mut port: Port<u8> = Port::new(reset_port);
-                    port.write(val);
+                if reset_reg.address_space == acpi::address::AddressSpace::SystemIo {
+                    let reset_port = reset_reg.address as u16;
+                    let val = fadt_mapping.reset_value;
+                    unsafe {
+                        let mut port: Port<u8> = Port::new(reset_port);
+                        port.write(val);
+                    }
                 }
             }
         }

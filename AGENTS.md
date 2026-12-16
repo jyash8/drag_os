@@ -80,7 +80,7 @@ All temporary files, scratch scripts, test binaries, and generated logs/artifact
 | `crates/kernel/src/arch/x86_64/syscalls/mod.rs` | Syscall dispatch table + `syscall_entry` ABI (IF masking, swapgs contract). |
 | `crates/kernel/src/interrupts.rs`, `arch/x86_64/time.rs` handlers | Interrupt entry, `swapgs` discipline (Section 4b), LAPIC one-shot rearm (Section 3). |
 | `crates/kernel/src/smp.rs` timer/park branches | Lock order SCHEDULER → CPUS[k] → wait queues → process.lock (Section 1); context-switch frame layout (Section 4). |
-| `crates/kernel/build.rs` + `trampoline.asm` | AP trampoline slot offsets are hand-computed constants (Section 16.1) — recompute on any `.asm` edit above the slots. |
+| `crates/kernel/build.rs` + `trampoline.asm` | AP trampoline slot offsets are build-derived from the nasm listing (Section 16.1) — build asserts alignment/in-blob/adjacency on any `.asm` edit; fix the `.asm`, never hand-edit generated offsets. |
 | `crates/kernel/src/arch/x86_64/gdt.rs`, `smp.rs` per-CPU GDT/TSS | Two GDTs (global + per-CPU); `lgdt` must pair with CS reload (Section 16.7). |
 | `crates/drm-uapi/src/lib.rs` | DRM ioctl ABI pins (Section 0); any struct/number change must re-run `scripts/verify-drm-pins.sh`. |
 | `crates/kernel/src/memory/frame.rs`, `dsocache.rs`, `space.rs` | Frame lifetime/COW/DSO-cache accounting — the 1-in-5 boot flake class lives here; see `docs/TODO.md`. |
@@ -288,17 +288,17 @@ SCHEDULER  →  CPUS[k]  →  wait-queues (KEYBOARD/CHILD/PIPE/FUTEX)  →  proc
   callers take mm-write first, then FRAME_ALLOCATOR).
   Established: `tasks/mm_lock.rs`; Epiphany-boot wedge root-cause fix
   2026-12-05 (fork-vs-fault torn PTEs / COW desync).
-- **`PAGE_TABLE_INSTALL_LOCK` (`PT_INSTALL`; `memory/space.rs`)** sits
-  inside the mm lock: order is `mm_lock` → `PAGE_TABLE_INSTALL_LOCK` →
-  `FRAME_ALLOCATOR`. It is no longer taken on the hot demand/file
-  install paths (lock-free CAS there); remaining users are the COW
-  sentinel protocol (`cow_write_fault`) and leaf-absent table creation
-  (the `map_4k` fallback, huge split/promotion — see §16.14). Never
-  take it while holding `FRAME_ALLOCATOR` or `process.lock()` (that
-  inverts PT → FRAME). Detail lives in §16.14 only; do not duplicate it
-  here.
-  Established: `memory/space.rs:PAGE_TABLE_INSTALL_LOCK` (lock-order
-  comment).
+- **Per-table page-table locks (`PT_INSTALL_LOCKS`; `memory/space.rs`)**
+  sit inside the mm lock: order is `mm_lock` → per-table PT lock →
+  `FRAME_ALLOCATOR`. The former single global `PAGE_TABLE_INSTALL_LOCK`
+  was DELETED (2026-12-14, zero `.lock()` callers remained; the
+  256-slot per-table array is kept, probed by `space::any_ptl_locked()`).
+  Hot demand/file installs are lock-free CAS; the locks remain for the
+  COW sentinel protocol (`cow_write_fault`) and leaf-absent table
+  creation (huge split/promotion — see §16.14). Never take one while
+  holding `FRAME_ALLOCATOR` or `process.lock()` (that inverts PT →
+  FRAME). Detail lives in §16.14 only; do not duplicate it here.
+  Established: `memory/space.rs` per-table lock array.
 - **Packed `sched_state` word (`Thread.sched_state: AtomicU32`, Ferrite shape):**
   `(State, on_cpu)` in one CAS word (New=0 Runnable=1 Running=2 Sleeping=3
   Dead=5 × OFF=0 ON=1 WAKE_PENDING=2) is the SINGLE truth for enqueue
@@ -756,7 +756,7 @@ ever existed. The backlog bound (`pending.len() < backlog` at connect,
 clamped `1..=128` at listen) and the head-cred install at accept are the
 payload facts; "Connected is terminal" holds only by enumeration of the
 kind-writing sites, not by a runtime transition guard. The Verus model in
-`crates/kernel/src/verus/sockets.rs` states these construction relations
+`crates/kernel-spec/src/sockets.rs` states these construction relations
 over a payload-carrying miniature (unlinked per §13/C1); buffer accounting
 and SCM_RIGHTS are not modelled there.
 
@@ -813,10 +813,10 @@ or not at all. Root appears missing after pivot.
 
 The kernel uses [Verus](https://verus.tools/) (an SMT-backed verifier for Rust)
 to formally prove kernel invariants. Verus modules live in
-`crates/kernel/src/verus/` and are compiled separately from the kernel (they do
+`crates/kernel-spec/src/` and are compiled separately from the kernel (they do
 not affect the kernel binary).
 
-**Modules:** (all twenty in `crates/kernel/src/verus/`; counts are Verus
+**Modules:** (all seventeen in `crates/kernel-spec/src/`; counts are Verus
 `verified` per module — first nine from the 2026-12-05 Task 6 run, next seven
 added 2026-12-08, `sched_rq.rs` added 2026-12-09)
 - `signals.rs` (30) — Signal delivery invariants (AGENTS.md §8): `can_deliver` user-mode
@@ -824,14 +824,8 @@ added 2026-12-08, `sched_rq.rs` added 2026-12-09)
   signal mask respected, distinct die codes for distinct fatal signals.
 - `mounts.rs` (4) — Mount namespace invariants (AGENTS.md §12): longest-match/last-on-tie
   over an abstract mount list, clone_from equivalence, pivot_root structure (C2 adjudication).
-- `mount_tree.rs` (1) — Flat-list mount namespace model: namespaces are not trees
-  (no parent pointers), so the module intentionally asserts no hierarchy invariant (I2).
 - `sockets.rs` (15) — Socket invariants (AGENTS.md §11): peer_cred construction relations
   over a payload-carrying miniature, backlog bound (C3/I4).
-- `paging.rs` (8) — PTE reserved bits 52-62 never written to hardware PTEs, single-owner
-  frame free (C5).
-- `cred_mapping.rs` (9) — User-namespace uid/gid mapping, single-extent `write_id_map`
-  semantics (C6).
 - `sysv_ipc.rs` (15) — System V IPC errno/nowait alignment with `ipc/sysv.rs` (C7).
 - `epoll.rs` (25) — epoll readiness probe and interest filter, inotify arm (I3).
 - `seccomp.rs` (12) — Seccomp filter stack, fail-closed model; LOG/USER_NOTIF
@@ -882,16 +876,18 @@ added 2026-12-08, `sched_rq.rs` added 2026-12-09)
   conservation across transitions (carve only growth, by exactly
   the chunk); double-free no-op in model (kernel panics).
 
-**Status:** 414 verified, 0 errors across all twenty modules (119 from
+**Status:** 406 verified, 0 errors across all seventeen modules (re-counted 2026-12-14; 119 from
 2026-12-05 Task 6 run + 163 added 2026-12-08: virtqueue 44, locks 21,
 fence_outcomes 18, predicates 20, slab 18, flock_range 15, demand_fault 27
 + 30 added 2026-12-09: sched_rq 30 + 102 added 2026-12-10: buddy 27,
-  timer_wheel 32, sheaf 43). The modules remain standalone hand-copied models — not compiled or linked
+  timer_wheel 32, sheaf 43 − 18 removed 2026-12-13: mount_tree 1 +
+paging 8 + cred_mapping 9 deleted as duplicates — mount_tree asserted
+nothing, cred_mapping had drifted stale vs `fs/ns.rs`, paging setters
+already covered by `shared` host tests). The modules remain standalone
+hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
-values by `scripts/verify-verus-pins.sh` (40 checked, 0 mismatched as of
-2026-12-10, including virtqueue/slab constants; the same run caught and fixed
-pre-existing paging drift — kernel bits 53/54 added to `VALID_HARDWARE_BITS`
-for SysV SHARED, model updated to match).
+values by `scripts/verify-verus-pins.sh` (44 checked, 0 mismatched as of
+2026-12-13, including virtqueue/slab constants).
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 
 **Rules:**
@@ -901,7 +897,7 @@ Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 - `Seq<char>` does not implement `Clone`, `Copy`, `PartialEq`, or `Eq` — use
   `u64` IDs or compare fields individually.
 - Run verification with:
-  `/home/jyash8/.cargo/bin/verus crates/kernel/src/verus/<module>.rs --verify-root`
+  `/home/jyash8/.cargo/bin/verus crates/kernel-spec/src/<module>.rs --verify-root`
 
 **If you break this:** a Verus proof failure means an invariant is not guaranteed
 for all inputs — not necessarily a runtime bug, but a gap in the formal guarantee.
@@ -917,49 +913,46 @@ them fails silently, or fails as an unrelated-looking fault far from the cause.
 
 ---
 
-### 16.1 AP trampoline slot offsets are hand-computed constants
+### 16.1 AP trampoline slot offsets are build-derived, not hand-computed
 
-`trampoline.rs` patches three u64 slots in the assembled trampoline blob:
+`trampoline.rs` patches three u64 slots in the assembled trampoline blob
+(`entry_slot`, `cr3_slot`, `stack_slot` in `trampoline.asm`):
 
 ```rust
-pub const BLOB_ENTRY_OFF: usize = 0xA8;
-pub const BLOB_CR3_OFF:   usize = 0xB0;
-pub const BLOB_STACK_OFF: usize = 0xB8;
+pub const BLOB_ENTRY_OFF: usize = trampoline_offsets::ENTRY;
+pub const BLOB_CR3_OFF:   usize = trampoline_offsets::CR3;
+pub const BLOB_STACK_OFF: usize = trampoline_offsets::STACK;
 ```
 
-The blob is produced by `trampoline.asm` (192 bytes as of this writing), and
-`trampoline.asm` does **not** export its symbol offsets — its own comment says
-"via symbols in an object, or just by these bytes". So the Rust constants and
-the assembler layout are two independent hand-maintained copies of the same
-fact, and **nothing checks that they agree**.
-
-Verified today: the blob is 0xC0 bytes and the three slots occupy exactly
-0xA8..0xC0, so the values are correct *now*. If a single byte is inserted in
-`trampoline.asm` above the `gdt`/slots, the kernel patches the wrong three
-bytes and the APs jump to garbage after INIT-SIPI.
+The offsets are **derived at build time**, not hand-maintained:
+`crates/kernel/build.rs` assembles `trampoline.asm` with `nasm -f bin -l`
+(emitting a listing), looks each slot label up in that listing, and
+asserts every offset is 8-aligned, wholly inside the blob, and that the
+three slots are adjacent — then writes the generated
+`trampoline_offsets.rs` (`ENTRY`/`CR3`/`STACK`) into `OUT_DIR`, which
+`trampoline.rs` `include!`s. There is a single source of truth (the `.asm`
+labels); the Rust constants and the assembler layout cannot diverge
+silently. (Values are unchanged at 0xA8/0xB0/0xB8 as of this writing,
+but that is now an output, not an edit site.)
 
 **Rules:**
-- Any edit to `trampoline.asm` above the slot block requires recomputing
-  `BLOB_ENTRY_OFF`/`BLOB_CR3_OFF`/`BLOB_STACK_OFF` by reassembling and reading
-  the offsets, in the same change.
+- Never hand-edit the generated offsets or reintroduce literal slot
+  constants in `trampoline.rs`. Any edit to `trampoline.asm` is safe to
+  make layout-wise — the build re-derives the offsets — but it must keep
+  the `entry_slot`/`cr3_slot`/`stack_slot` labels, 8-alignment,
+  in-blob bounds, and adjacency, or the build asserts fail. Fix the
+  `.asm`, not the generated file.
 - `gdt_desc` computes its own base as `gdt` with an *absolute* reference
   (`dd gdt`) and relies on the blob being linked with `ORG=0x8000`. If the
   blob is ever linked at a different ORG, the descriptor points at the wrong
   place — this is why `nasm -w+implicit-abs-deprecated` is only a warning here.
-- The fix is cheap and available: `crates/kernel/build.rs` already assembles
-  the blob with `nasm` and hands the path to the crate via
-  `cargo:rustc-env=TRAMPOLINE_BIN`. Have it *also* `include_bytes!` the blob,
-  locate the three slots (they are the trailing 24 bytes before `end:`, or
-  better, assemble with `-f elf64` and read the `entry_slot`/`cr3_slot`/
-  `stack_slot` symbols), and emit the offsets as
-  `cargo:rustc-env=TRAMPOLINE_ENTRY_OFF=…`. Then add a build-time assert that
-  the offsets lie within the blob length. The two copies then cannot diverge
-  because only one exists. **Until that is done, treat the three constants as
-  load-bearing and recompute them on any `.asm` edit.**
 
-**If you break this:** APs either triple-fault or jump into random kernel
-memory. With `smp: 2` the symptom is a hang during `boot_aps`, not a crash
-attributable to the trampoline.
+**If you break this:** a renamed/misaligned/non-adjacent slot is a build
+failure in `build.rs` (loud, at compile time) rather than APs jumping to
+garbage after INIT-SIPI. If the asserts are removed, the old failure mode
+returns: APs triple-fault or jump into random kernel memory, and with
+`smp: 2` the symptom is a hang during `boot_aps`, not a crash attributable
+to the trampoline.
 
 ### 16.2 `MAX_CPUS` bounds every per-CPU array, and QEMU must be run under it
 
@@ -1306,8 +1299,8 @@ demand path runs.
   — never file/cache/device/shm/stack/heap kinds). Empty PMD slot: CAS
   install (present HUGE = loser frees its block; never overwrite a COW
   sentinel). PT present: promote **only** if all 512 leaves are still
-  pure demand placeholders — sentinelize under
-  `PAGE_TABLE_INSTALL_LOCK`, then CAS the PMD; any present/foreign
+  pure demand placeholders — sentinelize under the per-table PT
+  lock, then CAS the PMD; any present/foreign
   leaf aborts and rolls the sentinels back exactly (a read-first-touch
   of a chunk therefore disables promotion for it). Read faults never
   install huge. Do not add promotion sites that bypass
@@ -1358,7 +1351,7 @@ demand path runs.
   spinners may still hold leaf pointers into it and there is no
   grace-period reclamation, so freeing it would be a UAF.
 - **Lock discipline.** Fault install holds mm READ; unmap/fork paths
-  hold mm WRITE. `PAGE_TABLE_INSTALL_LOCK` is taken inside that
+  hold mm WRITE. A per-table PT lock is taken inside that
   (§1 cross-ref; PT → FRAME order) — `split_huge_at` takes it itself,
   so do not hold it when calling. On split, same translation before
   and after, so the split itself needs no shootdown; callers that then

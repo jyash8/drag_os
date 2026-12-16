@@ -142,13 +142,61 @@ stage_bin_with_libs() {
 }
 
 # curl/wget/ssh/sshd staging with full runtime library dependencies
-for bin in curl wget ssh sshd ssh-keygen mpv; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl; do
     if [ -f "/usr/bin/$bin" ]; then
         stage_bin_with_libs "/usr/bin/$bin"
     elif [ -f "/usr/sbin/$bin" ]; then
         stage_bin_with_libs "/usr/sbin/$bin"
     fi
 done
+
+# MicroPython: AUR package binary (micropython 1.29.0-1) fetched to
+# artifacts/micropython_pkg/ -- host /usr/bin/micropython only exists
+# if the package was pacman -Ued. ldd closure is libc/libm/libffi
+# (mbedtls is bundled static, readline is internal).
+for mpbin in "$ROOT/artifacts/micropython_pkg/micropython" "/tmp/opencode/micropython_pkg/root/usr/bin/micropython" "/usr/bin/micropython"; do
+    if [ -f "$mpbin" ]; then
+        stage_bin_with_libs "$mpbin"
+        break
+    fi
+done
+# MicroPython HTTPS probe script (micropython_probe TestCase).
+if [ -f "$ROOT/initrd/mp_https_probe.py" ]; then
+    cp -p "$ROOT/initrd/mp_https_probe.py" "$STAGING/usr/bin/mp_https_probe.py"
+    chmod +x "$STAGING/usr/bin/mp_https_probe.py"
+fi
+if [ -f "$ROOT/initrd/mp_nb_probe.py" ]; then
+    cp -p "$ROOT/initrd/mp_nb_probe.py" "$STAGING/usr/bin/mp_nb_probe.py"
+    chmod +x "$STAGING/usr/bin/mp_nb_probe.py"
+fi
+
+# Chromium 159 (Arch package binary in artifacts/chromium_pkg/) --
+# try-once discriminator for the FF socket-transport stall. Trimmed:
+# en-US locale only, no chrome-sandbox (guest runs --no-sandbox).
+# Libs only (no stage_bin_with_libs: it would duplicate the 328MB
+# binary into /usr/bin and /bin).
+CHROME_SRC="$ROOT/artifacts/chromium_pkg/usr/lib/chromium"
+if [ -f "$CHROME_SRC/chromium" ]; then
+    mkdir -p "$STAGING/usr/lib/chromium/locales"
+    for f in chromium resources.pak icudtl.dat chrome_100_percent.pak chrome_200_percent.pak v8_context_snapshot.bin libEGL.so libGLESv2.so libvulkan.so.1 libvk_swiftshader.so vk_swiftshader_icd.json chrome_crashpad_handler; do
+        if [ -f "$CHROME_SRC/$f" ]; then
+            cp -p "$CHROME_SRC/$f" "$STAGING/usr/lib/chromium/$f"
+        fi
+    done
+    if [ -f "$CHROME_SRC/locales/en-US.pak" ]; then
+        cp -p "$CHROME_SRC/locales/en-US.pak" "$STAGING/usr/lib/chromium/locales/en-US.pak"
+    fi
+    chmod +x "$STAGING/usr/lib/chromium/chromium" "$STAGING/usr/lib/chromium/chrome_crashpad_handler" 2>/dev/null || true
+    for lib in $(ldd "$CHROME_SRC/chromium" 2>/dev/null | grep -o '/[^ ]*'); do
+        if [ -f "$lib" ]; then
+            cp -L "$lib" "$STAGING/usr/lib/$(basename "$lib")" 2>/dev/null || true
+            cp -L "$lib" "$STAGING/lib/$(basename "$lib")" 2>/dev/null || true
+        fi
+    done
+    echo "[build-fs] chromium staged (trimmed, artifacts/chromium_pkg)"
+else
+    echo "[build-fs] WARNING: artifacts/chromium_pkg missing -- chromium_probe will fail at exec" >&2
+fi
 
 # D-Bus daemon and tools, needed for the session bus that xdg-desktop-portal
 # runs on. Staged with stage_bin_with_libs so libdbus-1, libexpat, libaudit,
@@ -349,11 +397,26 @@ GTK_SETTINGS_EOF
 # SSH Configuration, host keys, and privilege separation
 mkdir -p "$STAGING/etc/ssh" "$STAGING/var/empty" "$STAGING/run/sshd" "$STAGING/usr/share/empty.sshd"
 chmod 755 "$STAGING/var/empty" "$STAGING/run/sshd" "$STAGING/usr/share/empty.sshd" 2>/dev/null || true
-if [ ! -f "$STAGING/etc/ssh/ssh_host_ed25519_key" ]; then
-    ssh-keygen -t ed25519 -f "$STAGING/etc/ssh/ssh_host_ed25519_key" -N "" -q 2>/dev/null || true
-    ssh-keygen -t rsa -b 2048 -f "$STAGING/etc/ssh/ssh_host_rsa_key" -N "" -q 2>/dev/null || true
-    ssh-keygen -t ecdsa -f "$STAGING/etc/ssh/ssh_host_ecdsa_key" -N "" -q 2>/dev/null || true
-fi
+# Host keys are CACHED, not regenerated per build: STAGING is wiped every
+# run, so unconditional generation made every image different. Reuse the
+# cached keys when present; otherwise generate once and cache them.
+SSH_KEY_CACHE="$ROOT/artifacts/build-cache/ssh-keys"
+mkdir -p "$SSH_KEY_CACHE"
+for kt in ed25519 rsa ecdsa; do
+    tgt="$STAGING/etc/ssh/ssh_host_${kt}_key"
+    if [ -f "$SSH_KEY_CACHE/ssh_host_${kt}_key" ]; then
+        cp -p "$SSH_KEY_CACHE/ssh_host_${kt}_key" "$tgt"
+        cp -p "$SSH_KEY_CACHE/ssh_host_${kt}_key.pub" "$tgt.pub" 2>/dev/null || true
+    else
+        case "$kt" in
+            ed25519) ssh-keygen -t ed25519 -f "$tgt" -N "" -q 2>/dev/null || true ;;
+            rsa) ssh-keygen -t rsa -b 2048 -f "$tgt" -N "" -q 2>/dev/null || true ;;
+            ecdsa) ssh-keygen -t ecdsa -f "$tgt" -N "" -q 2>/dev/null || true ;;
+        esac
+        cp -p "$tgt" "$SSH_KEY_CACHE/" 2>/dev/null || true
+        cp -p "$tgt.pub" "$SSH_KEY_CACHE/" 2>/dev/null || true
+    fi
+done
 chmod 600 "$STAGING"/etc/ssh/ssh_host_*_key 2>/dev/null || true
 chmod 644 "$STAGING"/etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
 
@@ -409,16 +472,24 @@ if [ -n "$DROPBEAR_BIN" ] && [ -n "$DROPBEARKEY_BIN" ]; then
     mkdir -p "$STAGING/usr/sbin" "$STAGING/etc/dropbear"
     cp "$DROPBEAR_BIN" "$STAGING/usr/sbin/dropbear"
     chmod 755 "$STAGING/usr/sbin/dropbear"
-    # Generate dropbear host keys (dropbear reads /etc/dropbear/dropbear_*_host_key).
-    if [ ! -f "$STAGING/etc/dropbear/dropbear_rsa_host_key" ]; then
-        "$DROPBEARKEY_BIN" -t rsa -s 2048 -f "$STAGING/etc/dropbear/dropbear_rsa_host_key" 2>/dev/null || true
-    fi
-    if [ ! -f "$STAGING/etc/dropbear/dropbear_ecdsa_host_key" ]; then
-        "$DROPBEARKEY_BIN" -t ecdsa -s 521 -f "$STAGING/etc/dropbear/dropbear_ecdsa_host_key" 2>/dev/null || true
-    fi
-    if [ ! -f "$STAGING/etc/dropbear/dropbear_ed25519_host_key" ]; then
-        "$DROPBEARKEY_BIN" -t ed25519 -f "$STAGING/etc/dropbear/dropbear_ed25519_host_key" 2>/dev/null || true
-    fi
+    # Host keys are CACHED, not regenerated per build (STAGING is wiped
+    # every run; regenerating made the image nondeterministic). Same
+    # pattern as the OpenSSH keys above.
+    DB_KEY_CACHE="$ROOT/artifacts/build-cache/dropbear-keys"
+    mkdir -p "$DB_KEY_CACHE"
+    for spec in "rsa:-t rsa -s 2048" "ecdsa:-t ecdsa -s 521" "ed25519:-t ed25519"; do
+        kt=${spec%%:*}
+        opts=${spec#*:}
+        tgt="$STAGING/etc/dropbear/dropbear_${kt}_host_key"
+        if [ -f "$DB_KEY_CACHE/dropbear_${kt}_host_key" ]; then
+            cp -p "$DB_KEY_CACHE/dropbear_${kt}_host_key" "$tgt"
+            cp -p "$DB_KEY_CACHE/dropbear_${kt}_host_key.pub" "$tgt.pub" 2>/dev/null || true
+        else
+            "$DROPBEARKEY_BIN" $opts -f "$tgt" 2>/dev/null || true
+            cp -p "$tgt" "$DB_KEY_CACHE/" 2>/dev/null || true
+            cp -p "$tgt.pub" "$DB_KEY_CACHE/" 2>/dev/null || true
+        fi
+    done
     chmod 600 "$STAGING"/etc/dropbear/dropbear_*_host_key 2>/dev/null || true
     # authorized_keys (dropbear reads /root/.ssh/authorized_keys by default).
     # Already copied above for sshd, but ensure it exists for dropbear too.
@@ -884,8 +955,8 @@ cat << 'EOF' > "$STAGING"/etc/draginit/20-mywima.toml
 [daemon]
 name = "mywima"
 path = "/usr/bin/mywima"
-uid = 0
-gid = 0
+uid = 1000
+gid = 1000
 need = ["dbus-daemon", "seatd"]
 delay_ms = 0
 restart = "on_failure"
@@ -1521,10 +1592,10 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe; do
+for probe in cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
-    if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
+    if gcc -O2 -D_GNU_SOURCE -pthread -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
       chmod +x "$ROOT/initrd/$probe"
       cp -p "$ROOT/initrd/$probe" "$STAGING/usr/bin/$probe" 2>/dev/null || true
       cp -p "$ROOT/initrd/$probe" "$STAGING/$probe" 2>/dev/null || true
@@ -1831,7 +1902,7 @@ if [ -f /tmp/inputtest ]; then
   chmod +x "$STAGING"/bin/inputtest 2>/dev/null || true
 fi
 # Standard tests and demo utilities into /usr/bin
-for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe tmux mounttest mntns_test bwrap_test ptrace_test; do
+for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe tmux mounttest mntns_test mountapi_test bwrap_test ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe; do
     if [ -f "/home/jyash8/Projects/drag_os/initrd/$b" ]; then
         cp -p "/home/jyash8/Projects/drag_os/initrd/$b" "$STAGING/usr/bin/$b"
         # Root compatibility alias
@@ -1927,6 +1998,50 @@ cp -p "$STAGING"/bin/sh "$STAGING"/sh
 [ -f "$STAGING"/bin/cat ] && cp -p "$STAGING"/bin/cat "$STAGING"/cat
 [ -f /home/jyash8/Projects/drag_os/initrd/hello.txt ] && cp -p /home/jyash8/Projects/drag_os/initrd/hello.txt "$STAGING"/hello.txt
 
+# ── Base userland: GNU coreutils + essential text tools ───────────────
+# Staged from the host so the guest has the standard tool set (grep and
+# friends were missing, which silently broke test pipelines that pipe
+# through them). Each tool lands once in /usr/bin (already on PATH).
+for u in arch b2sum base32 base64 basename basenc cat chgrp chmod chown \
+         cksum comm cp csplit cut date dd df dir dircolors dirname du echo \
+         env expand expr factor false fmt fold groups head hostid id install \
+         join link ln logname ls md5sum mkdir mkfifo mknod mktime mv nice nl \
+         nohup nproc numfmt od paste pathchk pr printenv printf ptx pwd \
+         readlink realpath rm rmdir seq sha1sum sha224sum sha256sum \
+         sha384sum sha512sum shred shuf sleep sort split stat stdbuf stty \
+         sum sync tac tail tee test timeout touch tr true truncate tsort \
+         tty uname unexpand uniq unlink uptime users vdir wc who whoami yes \
+         grep sed awk gawk find xargs diff cmp file which; do
+    src=$(command -v "$u" 2>/dev/null) || continue
+    [ -f "$src" ] || continue
+    [ -e "$STAGING/usr/bin/$u" ] && continue
+    cp -L "$src" "$STAGING/usr/bin/$u" 2>/dev/null && chmod +x "$STAGING/usr/bin/$u"
+done
+
+# ── Shared-library closure ────────────────────────────────────────────
+# Whatever was staged must be runnable: for every staged ELF, copy the
+# shared libraries ldd resolves that are not staged yet, repeating until
+# the set is closed (transitive dependencies included). This is what
+# keeps "the binary is there but a .so is not" from happening silently.
+for _round in 1 2 3 4 5; do
+    added=0
+    while IFS= read -r -d '' f; do
+        magic=$(od -An -N4 -tx1 "$f" 2>/dev/null | tr -d ' \n')
+        [ "$magic" = "7f454c46" ] || continue
+        while IFS= read -r lib; do
+            case "$lib" in /*) ;; *) continue ;; esac
+            [ -f "$lib" ] || continue
+            base=$(basename "$lib")
+            case "$base" in ld-linux*|linux-vdso*|ld64*) continue ;; esac
+            [ -e "$STAGING/lib/$base" ] && continue
+            [ -e "$STAGING/lib64/$base" ] && continue
+            cp -L "$lib" "$STAGING/lib/$base" && added=$((added + 1))
+        done < <(ldd "$f" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 } /^\// { print $1 }')
+    done < <(find "$STAGING/bin" "$STAGING/sbin" "$STAGING/usr/bin" "$STAGING/usr/lib" "$STAGING/lib" -type f -print0 2>/dev/null)
+    [ "$added" -eq 0 ] && break
+done
+echo "[build-fs] library closure complete"
+
 # Build differential manifest (content hash per staged file) before packaging,
 # so the tar cache below can compare against it.
 MANIFEST="$ROOT/.build-fs.manifest"
@@ -1974,11 +2089,11 @@ if [ -f "$ROOT/disk.img" ]; then
     cp -p "$STAGING"/lib/ld-linux-x86-64.so.2 "$TMP_INITRD"/lib/ 2>/dev/null || true
     # Wallace for verification even in minimal initrd
     [ -f "$STAGING/root/Pictures/Wallpapers/random_wallpaper.png" ] && cp -p "$STAGING/root/Pictures/Wallpapers/random_wallpaper.png" "$TMP_INITRD/root/Pictures/Wallpapers/" 2>/dev/null || true
-    tar -cf /home/jyash8/Projects/drag_os/esp/efi/boot/initrd.tar -C "$TMP_INITRD" .
+    tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner -cf /home/jyash8/Projects/drag_os/esp/efi/boot/initrd.tar -C "$TMP_INITRD" .
     rm -rf "$TMP_INITRD"
     echo "[build-fs] Tiny initrd (disk.img present) - fast boot"
 else
-    tar --exclude='*icudata*' -cf /home/jyash8/Projects/drag_os/esp/efi/boot/initrd.tar -C "$STAGING" .
+    tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner --exclude='*icudata*' -cf /home/jyash8/Projects/drag_os/esp/efi/boot/initrd.tar -C "$STAGING" .
 fi
 # Commit the new differential manifest now that disk.img is up to date.
 if [ -f "$ROOT/.build-fs.manifest.new" ]; then
@@ -1990,7 +2105,28 @@ echo "Filesystem image setup complete."
 ls -lh /home/jyash8/Projects/drag_os/esp/efi/boot/initrd.tar
 
 # ── Sync test binaries and libraries into the ext2/ext4 root disk (disk.img) ─
-if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
+# Idempotency fast path: the disk sync below only mirrors $STAGING onto
+# disk.img, and the manifest is its exact content hash. When the manifest
+# is unchanged there is nothing to mirror, so skip the whole (slow,
+# metadata-mutating) debugfs/e2fsck section.
+DISK_STAMP="$ROOT/.build-fs.disk-stamp"
+MANIFEST_HASH=$(sha256sum "$ROOT/.build-fs.manifest" 2>/dev/null | cut -d' ' -f1)
+# The stamp alone is not enough: the guest mounts disk.img read-write and a
+# guest crash can damage it without changing staging. Trust the stamp only
+# if a sentinel we know we staged is still present; otherwise resync.
+_manifest_sentinel_ok() {
+    [ -f "$ROOT/disk.img" ] || return 1
+    # debugfs exits 0 even for a missing file, so the presence test must
+    # inspect the output, not the exit status.
+    debugfs -R "stat /bin/sh" "$ROOT/disk.img" 2>/dev/null | grep -q "Inode:"
+}
+_sync_disk() {
+if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null \
+   && { [ "$MANIFEST_HASH" != "$(cat "$DISK_STAMP" 2>/dev/null)" ] || ! _manifest_sentinel_ok; }; then
+  # Invalidate BEFORE mutating: a run that dies mid-sync must never leave a
+  # stamp claiming disk.img is up to date (that let a damaged image - empty
+  # /bin - survive a "successful" rebuild because the manifest matched).
+  rm -f "$DISK_STAMP"
   img_size=$(stat -c%s "$ROOT/disk.img" 2>/dev/null || echo 0)
   if [ "$img_size" -lt 4294967296 ]; then
     qemu-img resize -f raw "$ROOT/disk.img" 4096M >/dev/null 2>&1 || true
@@ -2114,7 +2250,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
       # Symlinks must be created as symlinks: debugfs write materializes
       # the target content as a regular file, breaking /proc/self/exe
       # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
@@ -2230,14 +2366,14 @@ _manifest_sig_new() {
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
-           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test bwrap_test flip_test vulkansmoke ptrace_test \
+           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test mountapi_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe alsa_core_probe shebang_probe.sh nginx; do
+           timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe alsa_core_probe shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
-      _sig=$(_manifest_sig     "$_r")
-      _nsig=$(_manifest_sig_new "$_r")
+      _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
+      _nsig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new" 2>/dev/null || true)
       if [ "$_sig" = "$_nsig" ] && [ -n "$_sig" ]; then
         : # unchanged, skip
       else
@@ -2330,7 +2466,7 @@ _manifest_sig_new() {
   fi
   # Firefox libraries and data (binary itself is synced by the BATCH
   # bin list above; these are the private lib dirs and /usr/share payloads).
-  for epidir in usr/lib/firefox; do
+  for epidir in usr/lib/firefox usr/lib/chromium; do
     if [ -d "$STAGING/$epidir" ]; then
       find "$STAGING/$epidir" -type d | while read d; do
         rel="${d#$STAGING/}"
@@ -2563,6 +2699,22 @@ if [ -f "$DISK2" ] && [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null 2
   echo "[build-fs] disk2.img staged at /disk2.img"
 fi
 
+# ── fat32.img: FAT32 image for the vfat driver probe (mount loopback) ─────
+FAT32="$ROOT/fat32.img"
+if [ ! -f "$FAT32" ] && command -v mkfs.vfat >/dev/null 2>&1; then
+  rm -f "$FAT32"
+  if mkfs.vfat -F 32 -n DRAGOS -C "$FAT32" 65536 >/dev/null 2>&1; then
+    echo "[build-fs] fat32.img built (64 MiB FAT32)"
+  else
+    echo "[build-fs] WARNING: mkfs.vfat failed for fat32.img"
+  fi
+fi
+if [ -f "$FAT32" ] && [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null 2>&1; then
+  debugfs -w -R "rm /fat.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "write $FAT32 /fat.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  echo "[build-fs] fat32.img staged at /fat.img"
+fi
+
 # Add mywima compositor
 if [ -f "$STAGING/bin/mywima" ]; then
     chmod +x "$STAGING/bin/mywima" 2>/dev/null || true
@@ -2588,8 +2740,8 @@ if [ -d "$FIREFOX_SRC/usr/lib/firefox" ]; then
         done
         find "$STAGING/usr/lib/firefox" -type f | while read -r f; do
             rel="${f#$STAGING/}"
-            _sig=$(_manifest_sig     "$rel")
-            _nsig=$(_manifest_sig_new "$rel")
+            _sig=$(awk -F '\t' -v p="$rel" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
+            _nsig=$(awk -F '\t' -v p="$rel" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new" 2>/dev/null || true)
             if [ "$_sig" = "$_nsig" ] && [ -n "$_sig" ]; then
                 : # unchanged, skip this file
             else
@@ -2599,8 +2751,8 @@ if [ -d "$FIREFOX_SRC/usr/lib/firefox" ]; then
         # Launcher
         if [ -f "$STAGING/usr/bin/firefox" ]; then
             _rel="usr/bin/firefox"
-            _sig=$(_manifest_sig     "$_rel")
-            _nsig=$(_manifest_sig_new "$_rel")
+            _sig=$(awk -F '\t' -v p="$_rel" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
+            _nsig=$(awk -F '\t' -v p="$_rel" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new" 2>/dev/null || true)
             if [ "$_sig" != "$_nsig" ] || [ -z "$_sig" ]; then
                 debugfs -w -R "rm /usr/bin/firefox" "$ROOT/disk.img" >/dev/null 2>&1 || true
                 debugfs -w -R "write $STAGING/usr/bin/firefox /usr/bin/firefox" "$ROOT/disk.img" >/dev/null 2>&1 || true
@@ -2739,7 +2891,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
       # Symlinks must be created as symlinks: debugfs write materializes
       # the target content as a regular file, breaking /proc/self/exe
       # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
@@ -2827,12 +2979,12 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
-           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest flip_test vulkansmoke ptrace_test; do
+           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mountapi_test flip_test vulkansmoke ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
-      _sig=$(_manifest_sig     "$_r")
-      _nsig=$(_manifest_sig_new "$_r")
+      _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
+      _nsig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new" 2>/dev/null || true)
       if [ "$_sig" = "$_nsig" ] && [ -n "$_sig" ]; then
         : # unchanged, skip
       else
@@ -2925,7 +3077,7 @@ for bin in curl wget ssh sshd ssh-keygen mpv draginit mywima zellij foot sdl_vul
   fi
   # Firefox libraries and data (binary itself is synced by the BATCH
   # bin list above; these are the private lib dirs and /usr/share payloads).
-  for epidir in usr/lib/firefox; do
+  for epidir in usr/lib/firefox usr/lib/chromium; do
     if [ -d "$STAGING/$epidir" ]; then
       find "$STAGING/$epidir" -type d | while read d; do
         rel="${d#$STAGING/}"
@@ -3158,6 +3310,22 @@ if [ -f "$DISK2" ] && [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null 2
   echo "[build-fs] disk2.img staged at /disk2.img"
 fi
 
+# ── fat32.img: FAT32 image for the vfat driver probe (mount loopback) ─────
+FAT32="$ROOT/fat32.img"
+if [ ! -f "$FAT32" ] && command -v mkfs.vfat >/dev/null 2>&1; then
+  rm -f "$FAT32"
+  if mkfs.vfat -F 32 -n DRAGOS -C "$FAT32" 65536 >/dev/null 2>&1; then
+    echo "[build-fs] fat32.img built (64 MiB FAT32)"
+  else
+    echo "[build-fs] WARNING: mkfs.vfat failed for fat32.img"
+  fi
+fi
+if [ -f "$FAT32" ] && [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null 2>&1; then
+  debugfs -w -R "rm /fat.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "write $FAT32 /fat.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  echo "[build-fs] fat32.img staged at /fat.img"
+fi
+
 # Add mywima compositor
 if [ -f "$STAGING/bin/mywima" ]; then
     chmod +x "$STAGING/bin/mywima" 2>/dev/null || true
@@ -3183,8 +3351,8 @@ if [ -d "$FIREFOX_SRC/usr/lib/firefox" ]; then
         done
         find "$STAGING/usr/lib/firefox" -type f | while read -r f; do
             rel="${f#$STAGING/}"
-            _sig=$(_manifest_sig     "$rel")
-            _nsig=$(_manifest_sig_new "$rel")
+            _sig=$(awk -F '\t' -v p="$rel" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
+            _nsig=$(awk -F '\t' -v p="$rel" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new" 2>/dev/null || true)
             if [ "$_sig" = "$_nsig" ] && [ -n "$_sig" ]; then
                 : # unchanged, skip this file
             else
@@ -3194,8 +3362,8 @@ if [ -d "$FIREFOX_SRC/usr/lib/firefox" ]; then
         # Launcher
         if [ -f "$STAGING/usr/bin/firefox" ]; then
             _rel="usr/bin/firefox"
-            _sig=$(_manifest_sig     "$_rel")
-            _nsig=$(_manifest_sig_new "$_rel")
+            _sig=$(awk -F '\t' -v p="$_rel" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
+            _nsig=$(awk -F '\t' -v p="$_rel" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new" 2>/dev/null || true)
             if [ "$_sig" != "$_nsig" ] || [ -z "$_sig" ]; then
                 debugfs -w -R "rm /usr/bin/firefox" "$ROOT/disk.img" >/dev/null 2>&1 || true
                 debugfs -w -R "write $STAGING/usr/bin/firefox /usr/bin/firefox" "$ROOT/disk.img" >/dev/null 2>&1 || true
@@ -3285,6 +3453,25 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
   debugfs -w -f "$SYMLINK_BATCH" "$ROOT/disk.img" >/dev/null 2>&1 || true
   rm -f "$SYMLINK_BATCH"
   e2fsck -fy "$ROOT/disk.img" >/dev/null 2>&1 || true
+fi
+}
+
+# The mirror swallows every debugfs error, so a partial sync is only
+# detectable by its result. Run it, verify the sentinels, retry once
+# (a batch abort is not deterministic), then fail loudly rather than
+# stamping - or booting - a broken image.
+_sync_disk
+if [ -f "$ROOT/disk.img" ] && ! _manifest_sentinel_ok; then
+  echo "[build-fs] WARNING: disk.img sentinels missing after sync - retrying" >&2
+  _sync_disk
+fi
+if [ -f "$ROOT/disk.img" ]; then
+  if _manifest_sentinel_ok; then
+    [ -n "$MANIFEST_HASH" ] && echo "$MANIFEST_HASH" > "$DISK_STAMP"
+  else
+    echo "[build-fs] ERROR: disk.img sentinels still missing after retry" >&2
+    exit 1
+  fi
 fi
 
 MISSING=""

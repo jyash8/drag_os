@@ -9,7 +9,7 @@
 //! only after `process.lock()` has been dropped, and never take
 //! `process.lock()` while held.
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::sync::spinlock::{RawSpinLock, SpinLock};
 use crate::fs::mount::Mount;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -272,16 +272,39 @@ impl UtsNamespace {
 // PID namespace
 // ────────────────────────────────────────────────────────────────────────────
 
-/// PID namespace: maps global pids to namespace-local pids.
+/// PID namespace: maps global pids/tids to namespace-local pids.
 ///
 /// The first process in a new pid namespace is local pid 1. Internal kernel
 /// scheduling keeps global pids; translation happens only at syscall and
 /// procfs boundaries.
+///
+/// Membership follows Linux: an entity created in namespace `N` is a member
+/// of `N` and of **every ancestor** of `N`, so a reader in an ancestor sees
+/// descendants while a reader in a descendant never sees ancestors. The root
+/// namespace is the identity view (`to_local`/`to_global` short-circuit) and
+/// stores no members.
+///
+/// Processes and threads share this one id space per namespace (Linux: a
+/// thread's tid is a pid of the namespace). Process pids and thread tids come
+/// from two independent kernel counters (`tasks::next_tid`,
+/// `tasks/wait::next_pid`), so the same number can name both a process and a
+/// thread; thread entries are therefore stored under a tagged key
+/// (`tid_key`) so the two identity spaces can never collide in `members`.
 pub struct PidNamespace {
     pub id: u64,
     pub parent: Option<Arc<PidNamespace>>,
-    pub members: SpinLock<BTreeMap<u64, u32>>, // global pid -> local pid
+    /// Identity key (pid, or `tid_key(tid)`) -> local pid. Never holds
+    /// duplicate keys: registration is idempotent per key.
+    pub members: SpinLock<BTreeMap<u64, u32>>,
     pub next: AtomicU32,
+}
+
+/// Tag separating thread tids from process pids in `members` (see
+/// `PidNamespace`). Kernel pids/tids are small, so the top bit is free.
+const TID_KEY: u64 = 1 << 63;
+
+fn tid_key(global_tid: u64) -> u64 {
+    global_tid | TID_KEY
 }
 
 /// Monotonic source of unique pid-namespace IDs, in Linux's nsfs inode
@@ -308,55 +331,149 @@ impl PidNamespace {
         })
     }
 
-    /// Register a global pid → local pid mapping. Returns the local pid.
-    /// Root namespace: translation is the identity (see `to_local`), so
-    /// registration is a no-op — recording sequential locals there would
-    /// create dead, divergent state that nothing may read.
+    /// Register a process's global pid in this namespace and every ancestor.
+    /// Returns the local pid in *this* namespace. Idempotent: a pid already
+    /// registered returns its existing local pid (no duplicate member, no
+    /// counter advance). Root is the identity view, so it stores nothing.
     pub fn register(&self, global_pid: u64) -> u32 {
-        if self.parent.is_none() {
-            return global_pid as u32;
+        self.register_key(global_pid, None)
+    }
+
+    /// Register a thread's global tid in every namespace where `global_pid`
+    /// (its process) is a member. A thread is never a member of a namespace
+    /// its process is not in (a process that unshared a pid namespace stays
+    /// in its old namespace until it forks). Returns the local tid in this
+    /// namespace, or the global tid when this namespace has no membership.
+    pub fn register_thread(&self, global_tid: u64, global_pid: u64) -> u32 {
+        self.register_key(tid_key(global_tid), Some(global_pid))
+    }
+
+    fn register_key(&self, key: u64, owner_pid: Option<u64>) -> u32 {
+        let local = self.register_one(key, owner_pid);
+        let mut cur = self;
+        loop {
+            match &cur.parent {
+                Some(parent) => {
+                    parent.register_one(key, owner_pid);
+                    cur = parent;
+                }
+                None => break,
+            }
         }
-        let mut members = self.members.lock();
-        if let Some(&local) = members.get(&global_pid) {
-            return local;
-        }
-        let local = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        members.insert(global_pid, local);
         local
     }
 
-    /// Remove a global pid's registration (called when the process is
-    /// reaped, by every reap site). Without this, `to_local`/`to_global`
-    /// keep resolving dead pids in child namespaces forever.
-    pub fn unregister(&self, global_pid: u64) {
+    /// One namespace's share of `register_key`: allocate a local pid (once
+    /// per key) unless this namespace is root or a thread's process is not a
+    /// member here.
+    fn register_one(&self, key: u64, owner_pid: Option<u64>) -> u32 {
+        let identity = (key & !TID_KEY) as u32;
         if self.parent.is_none() {
-            return;
+            return identity;
         }
-        self.members.lock().remove(&global_pid);
+        let mut members = self.members.lock();
+        if let Some(pid) = owner_pid {
+            if !members.contains_key(&pid) {
+                return identity;
+            }
+        }
+        if let Some(&local) = members.get(&key) {
+            return local;
+        }
+        let local = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        members.insert(key, local);
+        local
+    }
+
+    /// Remove a process's registration from this namespace and every
+    /// ancestor (called when the process is reaped, by every reap site).
+    /// Without this, `to_local`/`to_global` keep resolving dead pids in child
+    /// namespaces forever. Idempotent and never panics on a missing entry.
+    pub fn unregister(&self, global_pid: u64) {
+        self.unregister_key(global_pid);
+    }
+
+    /// Remove a thread's tid registration from this namespace and every
+    /// ancestor (thread exit, exec sibling purge). Idempotent.
+    pub fn unregister_tid(&self, global_tid: u64) {
+        self.unregister_key(tid_key(global_tid));
+    }
+
+    fn unregister_key(&self, key: u64) {
+        let mut cur = self;
+        loop {
+            if cur.parent.is_some() {
+                cur.members.lock().remove(&key);
+            }
+            match &cur.parent {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
     }
 
     /// Translate a global pid to a namespace-local pid. Returns None if not a member.
+    ///
+    /// Falls back to thread identities so a caller holding a tid (procfs
+    /// `/proc/<pid>/task` readdir) resolves it through the same id space. A
+    /// process identity always wins over a numerically equal tid.
     pub fn to_local(&self, global_pid: u64) -> Option<u32> {
         // Root namespace (parent chain terminated): local pid == global pid,
         // exactly as Linux. The members map assigns sequential locals, which
-        // lag the global pid sequence whenever a pid was allocated without a
-        // registration (e.g. sys_fork never registers) — so root translation
-        // must NOT consult it, or getpid() disagrees with fork()'s return
-        // value and kill(leaf_local) resolves to an unrelated global pid
-        // (observed: leaf reported local 5, kill(5) hit the probe itself,
+        // lag the global pid sequence whenever an identity was allocated
+        // without a registration (kernel-thread dummy processes, or a process
+        // that unshared a pid namespace and has not forked yet) — so root
+        // translation must NOT consult it, or getpid() disagrees with fork()'s
+        // return value and kill(leaf_local) resolves to an unrelated global
+        // pid (observed: leaf reported local 5, kill(5) hit the probe itself,
         // global pid 5, in pid1_reap_probe case 2).
+        if self.parent.is_none() {
+            return Some(global_pid as u32);
+        }
+        let members = self.members.lock();
+        if let Some(&local) = members.get(&global_pid) {
+            return Some(local);
+        }
+        members.get(&tid_key(global_pid)).copied()
+    }
+
+    /// Process-only translation (no thread fallback). Kernel predicates that
+    /// ask "is this process a member?" must not be satisfied by a thread
+    /// identity that happens to share the number.
+    pub fn to_local_pid(&self, global_pid: u64) -> Option<u32> {
         if self.parent.is_none() {
             return Some(global_pid as u32);
         }
         self.members.lock().get(&global_pid).copied()
     }
 
+    /// Translate a global thread id to a namespace-local tid. Unlike
+    /// `to_local` this never falls back to a process identity: `gettid`
+    /// must report the thread's own number.
+    pub fn to_local_tid(&self, global_tid: u64) -> Option<u32> {
+        if self.parent.is_none() {
+            return Some(global_tid as u32);
+        }
+        self.members.lock().get(&tid_key(global_tid)).copied()
+    }
+
     /// Translate a namespace-local pid to a global pid. Returns None if not found.
+    ///
+    /// Process identities only: a local that belongs to a thread must never
+    /// resolve to a global tid, because callers (procfs `/proc/<n>`) look the
+    /// result up in `PROCESS_TABLE`, where a tid could alias an unrelated
+    /// process and fabricate a successful lookup.
     pub fn to_global(&self, local_pid: u32) -> Option<u64> {
         if self.parent.is_none() {
             return Some(local_pid as u64);
         }
-        self.members.lock().iter().find_map(|(g, l)| if *l == local_pid { Some(*g) } else { None })
+        self.members.lock().iter().find_map(|(g, l)| {
+            if *l == local_pid && (*g & TID_KEY) == 0 {
+                Some(*g)
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -381,7 +498,17 @@ impl IpcNamespace {
 /// Network namespace: its own smoltcp interface and socket set.
 ///
 /// The initial namespace owns the virtio-net device and the 10.0.2.15/24
-/// config. A new namespace owns a loopback stack and no external interface.
+/// config. A new namespace owns a loopback stack (127.0.0.1/8, ::1/128) and
+/// no external interface; `net::ensure_netns_stack` builds it lazily when
+/// the namespace's first socket is created.
+///
+/// Storage split (N10): the *initial* namespace's interface/socket set is
+/// the global `net::NET`/`net::SOCKETS` statics - that is what the boot
+/// path and `net::poll()` use. The fields here are the per-namespace
+/// storage for every *other* namespace; `net::iface_for`/`net::sockets_for`
+/// select between the two by `is_root`. They are `RawSpinLock` (not the
+/// IRQ-masking `SpinLock`) so both arms hand back the same guard type and
+/// so a holder stays preemptible, exactly like the global statics.
 pub struct NetNamespace {
     pub id: u64,
     /// True only for the initial namespace (owns the virtio-net device).
@@ -389,8 +516,8 @@ pub struct NetNamespace {
     /// IFF_* flags word for the loopback interface (SIOCSIFFLAGS target;
     /// fresh netns lo starts down: IFF_LOOPBACK only).
     pub lo_flags: core::sync::atomic::AtomicU32,
-    pub iface: SpinLock<Option<Interface>>,
-    pub sockets: SpinLock<Option<SocketSet<'static>>>,
+    pub iface: RawSpinLock<Option<Interface>>,
+    pub sockets: RawSpinLock<Option<SocketSet<'static>>>,
 }
 
 /// Monotonic source of unique net-namespace IDs, in Linux's nsfs inode
@@ -404,8 +531,8 @@ impl NetNamespace {
             id: NEXT_NETNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             is_root: true,
             lo_flags: core::sync::atomic::AtomicU32::new(0x8), // IFF_LOOPBACK
-            iface: SpinLock::new(None),
-            sockets: SpinLock::new(None),
+            iface: RawSpinLock::new(None),
+            sockets: RawSpinLock::new(None),
         })
     }
 
@@ -414,8 +541,8 @@ impl NetNamespace {
             id: NEXT_NETNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             is_root: false,
             lo_flags: core::sync::atomic::AtomicU32::new(0x8), // IFF_LOOPBACK
-            iface: SpinLock::new(None),
-            sockets: SpinLock::new(None),
+            iface: RawSpinLock::new(None),
+            sockets: RawSpinLock::new(None),
         })
     }
 }
@@ -495,6 +622,73 @@ mod tests {
         let child = PidNamespace::new_child(Arc::clone(&parent));
         assert_eq!(child.next.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert!(child.parent.is_some());
+    }
+
+    #[test]
+    fn pidns_registration_chains_to_ancestors_and_dedupes() {
+        let root = PidNamespace::new_root();
+        let child = PidNamespace::new_child(Arc::clone(&root));
+        let leaf = PidNamespace::new_child(Arc::clone(&child));
+        assert_eq!(leaf.register(42), 1);
+        // A process is a member of its own namespace and every ancestor.
+        assert_eq!(leaf.to_local(42), Some(1));
+        assert_eq!(child.to_local(42), Some(1));
+        // Root stays the identity view: no member is stored there.
+        assert_eq!(root.to_local(42), Some(42));
+        assert!(root.members.lock().is_empty());
+        // Idempotent: no second local, no counter advance, one member.
+        assert_eq!(leaf.register(42), 1);
+        assert_eq!(leaf.members.lock().len(), 1);
+        assert_eq!(leaf.next.load(core::sync::atomic::Ordering::Relaxed), 2);
+        // Unregistration walks the same chain and is safe to repeat.
+        leaf.unregister(42);
+        assert_eq!(leaf.to_local(42), None);
+        assert_eq!(child.to_local(42), None);
+        leaf.unregister(42);
+    }
+
+    #[test]
+    fn pidns_tid_entries_are_tagged_and_process_lookup_stays_clean() {
+        let root = PidNamespace::new_root();
+        let ns = PidNamespace::new_child(Arc::clone(&root));
+        assert_eq!(ns.register(7), 1);
+        // tid 7 numerically equals process pid 7: a distinct identity.
+        assert_eq!(ns.register_thread(7, 7), 2);
+        assert_eq!(ns.to_local_tid(7), Some(2));
+        assert_eq!(ns.to_local(7), Some(1)); // process identity wins
+        assert_eq!(ns.to_global(1), Some(7));
+        assert_eq!(ns.to_global(2), None); // a tid-local is never a process pid
+        ns.unregister_tid(7);
+        assert_eq!(ns.to_local_tid(7), None);
+        assert_eq!(ns.to_local(7), Some(1)); // process entry untouched
+    }
+
+    #[test]
+    fn pidns_thread_registers_only_where_process_is_member() {
+        let root = PidNamespace::new_root();
+        let a = PidNamespace::new_child(Arc::clone(&root));
+        let b = PidNamespace::new_child(Arc::clone(&a));
+        assert_eq!(a.register(5), 1);
+        // b does not hold process 5 (it lives in a): the thread gets no
+        // identity in b, but is registered in a alongside its process.
+        assert_eq!(b.register_thread(9, 5), 9);
+        assert_eq!(b.to_local_tid(9), None);
+        assert_eq!(a.to_local_tid(9), Some(2));
+        b.unregister_tid(9);
+        a.unregister_tid(9);
+        assert_eq!(a.to_local_tid(9), None);
+    }
+
+    #[test]
+    fn pidns_descendant_is_invisible_from_child_namespace() {
+        let root = PidNamespace::new_root();
+        let a = PidNamespace::new_child(Arc::clone(&root));
+        let b = PidNamespace::new_child(Arc::clone(&a));
+        assert_eq!(a.register(10), 1);
+        assert_eq!(a.to_local(10), Some(1));
+        // b is a child of a: a process created in a is not visible from b.
+        assert_eq!(b.to_local(10), None);
+        assert_eq!(b.to_global(1), None);
     }
 }
 

@@ -722,8 +722,8 @@ wait_timeout_ms = 3000
         r#"[daemon]
 name = "mywima"
 path = "/usr/bin/mywima"
-uid = 0
-gid = 0
+uid = 1000
+gid = 1000
 need = ["dbus-daemon", "seatd"]
 delay_ms = 0
 restart = "on_failure"

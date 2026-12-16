@@ -4,7 +4,7 @@ pub mod structs;
 use crate::arch::sync::spinlock::RawSpinLock;
 use crate::arch::x86_64::syscalls::{EIO, ENOENT, ENOTDIR, Stat};
 use crate::fs::reader::SectorReader;
-use crate::fs::vfs::FileNode;
+use crate::fs::vfs::{dirent_type, FileNode};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cache::BlockCache;
@@ -773,6 +773,42 @@ impl FileNode for Ext2Node {
             .dir_entries()?
             .into_iter()
             .map(|(_inode, name, file_type)| (name, (file_type & 2) != 0))
+            .collect())
+    }
+
+    /// `d_type` per entry.
+    ///
+    /// ext2 dirents may carry a type byte (filetype feature), in which case
+    /// map it directly. When it is 0 (an old-format entry, where byte 7 is
+    /// the high half of the 16-bit name_len and is 0 for any legal name)
+    /// resolve the type from the inode mode: one inode read, cheaper than
+    /// the VFS default's lookup (which re-walks this whole directory per
+    /// entry) followed by a stat that is a zeros stub here. On an inode
+    /// read failure keep DT_UNKNOWN honestly rather than guessing.
+    fn list_dir_types(&self) -> Result<alloc::vec::Vec<(alloc::string::String, u8)>, u64> {
+        use crate::fs::dirent::{DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN};
+        if !self.is_dir() {
+            return Err(ENOTDIR);
+        }
+        Ok(self
+            .dir_entries()?
+            .into_iter()
+            .map(|(inode_num, name, file_type)| {
+                let dt = match file_type {
+                    1 => DT_REG,
+                    2 => DT_DIR,
+                    3 => DT_CHR,
+                    4 => DT_BLK,
+                    5 => DT_FIFO,
+                    6 => DT_SOCK,
+                    7 => DT_LNK,
+                    _ => match self.fs.get_inode(inode_num) {
+                        Ok(inode) => dirent_type(inode.mode as u32),
+                        Err(()) => DT_UNKNOWN,
+                    },
+                };
+                (name, dt)
+            })
             .collect())
     }
 

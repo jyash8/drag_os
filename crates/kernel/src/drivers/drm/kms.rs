@@ -10,8 +10,6 @@
 #![allow(unused)]
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use shared::boot::boot_info::HHDM_BASE;
-use shared::memory::address::PhysAddr;
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::drivers::virtio::gpu::VirtioGpuDriver;
@@ -53,26 +51,22 @@ pub struct GopBridge {
 
 impl KmsBackend for GopBridge {
     fn set_scanout(&self, fb_phys: u64, width: u32, height: u32, pitch: u32) -> bool {
-        // Blit from dumb buffer to GOP framebuffer.
-        let blit_w  = width.min(self.width) as usize;
-        let blit_h  = height.min(self.height) as usize;
-        let dst_pitch = (self.stride * 4) as usize;
-        let src_pitch = pitch as usize;
-
-        let src = (HHDM_BASE.0 + fb_phys) as *const u8;
-        let dst = (HHDM_BASE.0 + self.phys_addr) as *mut u8;
-
-        for row in 0..blit_h {
-            // SAFETY: both pointers are in HHDM (kernel-owned physical RAM).
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.add(row * src_pitch),
-                    dst.add(row * dst_pitch),
-                    blit_w * 4,
-                );
-            }
+        // Restoring the firmware framebuffer onto itself (what the DRM-master
+        // exit path does) is not a copy: `copy_nonoverlapping` with equal
+        // pointers would be UB, and the pixels are already where they belong.
+        if fb_phys == self.phys_addr {
+            return true;
         }
-        true
+        // Blit from the dumb buffer to the GOP framebuffer, converting the
+        // dumb-buffer BGRX layout to the firmware's actual pixel format
+        // (XRGB8888 / XBGR8888 / RGB565).
+        super::simpledrm::blit_dumb_rows_to_gop(
+            shared::memory::address::PhysAddr(fb_phys),
+            width,
+            0,
+            height,
+            pitch,
+        )
     }
 
     fn page_flip(&self, fb_phys: u64) -> bool {
@@ -175,6 +169,9 @@ pub fn init_kms_backend() -> bool {
         return true;
     }
 
+    // SAFETY: FRAMEBUFFER_INFO is written once at boot by `Display::new`
+    // and only read afterwards (the same contract every other reader in the
+    // DRM core relies on); `FramebufferInfo` is Copy.
     let fb = match unsafe { crate::graphics::FRAMEBUFFER_INFO } {
         Some(f) => f,
         None    => return false,

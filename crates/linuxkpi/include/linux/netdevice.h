@@ -17,31 +17,52 @@
  * ndo_start_xmit/ndo_get_stats64) plus three appended device
  * fields (netdev_ops, mtu, flags) and one tx queue (tx_queue) are
  * now declared below. Existing M0.5 fields keep their offsets;
- * the appended fields grow the struct from 72 to 96 bytes, so the
- * kernel-side Rust mirror (crates/kernel/src/linuxkpi/
- * netdevice.rs, asserting 72 bytes today, identity-only
- * registration) must be grown by the parent before this driver
- * links - see the README oracle section for the exact offsets
- * and the dispatch/NAPI follow-ups it implies. NAPI and ethtool
- * surface remain intentionally NOT declared: they land with the
- * smoltcp-backed implementation (support-list section 9).
+ * that slice grew the struct from 72 to 96 bytes (the carrier word
+ * at offset 92 fills the last tail-pad slot).
+ *
+ * e1000 slice: the unmodified Linux v6.12 e1000 driver needs the
+ * legacy stats block, the feature masks, the address-filter lists
+ * and the full ndo_* vtable, so net_device grew to 384 bytes
+ * (stats@96, features@280, uc@336, mc@360, ...). Every offset is
+ * pinned twice: const asserts in the Rust mirror
+ * (crates/kernel/src/linuxkpi/netdevice.rs) and C _Static_asserts
+ * in artifacts/kpi-e1000-p2/layout-check.c. `ethtool_ops` is
+ * stored as an opaque pointer; the ethtool core that would
+ * dispatch it does not exist yet.
+ *
+ * NAPI (struct napi_struct + the scheduling/completion entry
+ * points) is declared below as of the gfx/net extension slice; the
+ * kernel-side implementation defers the poll onto the system
+ * workqueue (see crates/kernel/src/linuxkpi/napi.rs for the
+ * documented model).
  *
  * alloc_etherdev/register_netdev/unregister_netdev/free_netdev are
- * DECLARED ONLY (link-loud until the kernel-side implementation
- * exists). This header includes skbuff.h so a driver including
- * only netdevice.h still gets a complete struct sk_buff for its
- * own packet-handling code; struct device is forward-declared
- * only (the M0 device model has not landed - support-list
- * section 7).
+ * implemented in crates/kernel/src/linuxkpi/netdevice.rs. This
+ * header includes skbuff.h so a driver including only netdevice.h
+ * still gets a complete struct sk_buff for its own packet-handling
+ * code; struct device is forward-declared (its subset definition
+ * lives in <linux/device.h>).
  */
 #ifndef _DRAGOS_LINUXKPI_LINUX_NETDEVICE_H_
 #define _DRAGOS_LINUXKPI_LINUX_NETDEVICE_H_
 
 #include <linux/skbuff.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
+#include <linux/list.h>
 #include <stddef.h>
 
 struct device;
+struct ifreq;		/* for ndo_eth_ioctl */
+struct ethtool_ops;	/* for net_device.ethtool_ops */
+
+/*
+ * Netdevice feature bitmask (Linux netdev_features.h: u64). Defined here
+ * because struct net_device stores features/hw_features/vlan_features;
+ * the NETIF_F_* bit values are driver-facing and live where the driver
+ * build needs them.
+ */
+typedef u64 netdev_features_t;
 
 /* Size of the net_device name buffer (public Linux value). */
 #ifndef IFNAMSIZ
@@ -71,6 +92,46 @@ struct device;
 #define IFF_RUNNING	0x40	/* resource allocated / queues live */
 #endif
 
+/*
+ * Private device flags (Linux v6.12 enum netdev_priv_flags, stored in
+ * net_device.priv_flags). Full upstream set and values; drivers set the
+ * bits they support (e1000: IFF_UNICAST_FLT, IFF_SUPP_NOFCS).
+ */
+enum netdev_priv_flags {
+	IFF_802_1Q_VLAN			= 1 << 0,
+	IFF_EBRIDGE			= 1 << 1,
+	IFF_BONDING			= 1 << 2,
+	IFF_ISATAP			= 1 << 3,
+	IFF_WAN_HDLC			= 1 << 4,
+	IFF_XMIT_DST_RELEASE		= 1 << 5,
+	IFF_DONT_BRIDGE			= 1 << 6,
+	IFF_DISABLE_NETPOLL		= 1 << 7,
+	IFF_MACVLAN_PORT		= 1 << 8,
+	IFF_BRIDGE_PORT			= 1 << 9,
+	IFF_OVS_DATAPATH		= 1 << 10,
+	IFF_TX_SKB_SHARING		= 1 << 11,
+	IFF_UNICAST_FLT			= 1 << 12,
+	IFF_TEAM_PORT			= 1 << 13,
+	IFF_SUPP_NOFCS			= 1 << 14,
+	IFF_LIVE_ADDR_CHANGE		= 1 << 15,
+	IFF_MACVLAN			= 1 << 16,
+	IFF_XMIT_DST_RELEASE_PERM	= 1 << 17,
+	IFF_L3MDEV_MASTER		= 1 << 18,
+	IFF_NO_QUEUE			= 1 << 19,
+	IFF_OPENVSWITCH			= 1 << 20,
+	IFF_L3MDEV_SLAVE		= 1 << 21,
+	IFF_TEAM			= 1 << 22,
+	IFF_RXFH_CONFIGURED		= 1 << 23,
+	IFF_PHONY_HEADROOM		= 1 << 24,
+	IFF_MACSEC			= 1 << 25,
+	IFF_NO_RX_HANDLER		= 1 << 26,
+	IFF_FAILOVER			= 1 << 27,
+	IFF_FAILOVER_SLAVE		= 1 << 28,
+	IFF_L3MDEV_RX_HANDLER		= 1 << 29,
+	IFF_NO_ADDRCONF			= 1U << 30,
+	IFF_TX_SKB_NO_LINEAR		= 1U << 31,
+};
+
 /* ndo_start_xmit() return values (public Linux values): OK means
  * ownership of the skb transferred to the driver; BUSY means the
  * caller keeps the skb and will retry after the queue is woken. */
@@ -94,6 +155,65 @@ struct rtnl_link_stats64 {
 	u64 multicast;
 	u64 collisions;
 };
+
+/*
+ * Legacy per-device statistics (Linux v6.12 struct net_device_stats).
+ * Linux declares every member as a union of `unsigned long` and
+ * `atomic_long_t`; both are 8 bytes on x86_64, so the plain
+ * `unsigned long` here has the same layout and the driver's
+ * `netdev->stats.rx_packets++`-style updates are ordinary stores.
+ */
+struct net_device_stats {
+	unsigned long rx_packets;
+	unsigned long tx_packets;
+	unsigned long rx_bytes;
+	unsigned long tx_bytes;
+	unsigned long rx_errors;
+	unsigned long tx_errors;
+	unsigned long rx_dropped;
+	unsigned long tx_dropped;
+	unsigned long multicast;
+	unsigned long collisions;
+	unsigned long rx_length_errors;
+	unsigned long rx_over_errors;
+	unsigned long rx_crc_errors;
+	unsigned long rx_frame_errors;
+	unsigned long rx_fifo_errors;
+	unsigned long rx_missed_errors;
+	unsigned long tx_aborted_errors;
+	unsigned long tx_carrier_errors;
+	unsigned long tx_fifo_errors;
+	unsigned long tx_heartbeat_errors;
+	unsigned long tx_window_errors;
+	unsigned long rx_compressed;
+	unsigned long tx_compressed;
+};
+
+/* Maximum hardware address length (Linux MAX_ADDR_LEN). */
+#define MAX_ADDR_LEN	32
+
+/* One hardware address on a net_device address list (subset of Linux's
+ * struct netdev_hw_addr: list linkage + the address itself). */
+struct netdev_hw_addr {
+	struct list_head list;
+	unsigned char addr[MAX_ADDR_LEN];
+};
+
+/* Address list head (subset: list + count; Linux also keeps an rb tree
+ * for lookup, absent until a lookup path exists). */
+struct netdev_hw_addr_list {
+	struct list_head list;
+	int count;
+};
+
+/* Iterate the device's unicast filter list. list_for_each_entry is a
+ * driver-build helper (e1000_kpi_ext.h); this macro expands only at its
+ * use site, after that helper is defined. */
+#define netdev_for_each_uc_addr(ha, dev) \
+	list_for_each_entry(ha, &(dev)->uc.list, list)
+/* Same for the multicast filter list (Linux netdev_for_each_mc_addr). */
+#define netdev_for_each_mc_addr(ha, dev) \
+	list_for_each_entry(ha, &(dev)->mc.list, list)
 
 /* Transmit queue state the netif_* helpers below manipulate. */
 struct netdev_queue {
@@ -129,6 +249,23 @@ struct net_device_ops {
 	int (*ndo_start_xmit)(struct sk_buff *skb, struct net_device *dev);
 	void (*ndo_get_stats64)(struct net_device *dev,
 				struct rtnl_link_stats64 *storage);
+	/* Appended for the e1000 driver (Linux v6.12 signatures, in the
+	 * upstream declaration order where practical). */
+	void (*ndo_set_rx_mode)(struct net_device *dev);
+	int (*ndo_set_mac_address)(struct net_device *dev, void *addr);
+	int (*ndo_validate_addr)(struct net_device *dev);
+	int (*ndo_eth_ioctl)(struct net_device *dev, struct ifreq *ifr,
+			     int cmd);
+	int (*ndo_change_mtu)(struct net_device *dev, int new_mtu);
+	void (*ndo_tx_timeout)(struct net_device *dev, unsigned int txqueue);
+	int (*ndo_vlan_rx_add_vid)(struct net_device *dev, u16 proto,
+				  u16 vid);
+	int (*ndo_vlan_rx_kill_vid)(struct net_device *dev, u16 proto,
+				   u16 vid);
+	netdev_features_t (*ndo_fix_features)(struct net_device *dev,
+					     netdev_features_t features);
+	int (*ndo_set_features)(struct net_device *dev,
+				netdev_features_t features);
 };
 
 /*
@@ -138,9 +275,8 @@ struct net_device_ops {
  * until struct device exists.
  *
  * Appended oracle fields (existing offsets unchanged): netdev_ops
- * at offset 72, mtu at 80, flags at 84, tx_queue at 88; struct
- * size 96, alignment 8 (was 72 - parent mirror update listed in
- * the README oracle section).
+ * at offset 72, mtu at 80, flags at 84, tx_queue at 88, carrier
+ * at 92; struct size 96, alignment 8.
  */
 struct net_device {
 	char name[IFNAMSIZ];
@@ -156,6 +292,21 @@ struct net_device {
 	unsigned int mtu;	/* max frame size excluding Ethernet header */
 	unsigned int flags;	/* IFF_* subset above */
 	struct netdev_queue tx_queue;
+	unsigned int carrier;	/* link state: only via netif_carrier_* */
+	/* Appended e1000 fields (existing offsets unchanged; the Rust
+	 * mirror asserts the new offsets). */
+	struct net_device_stats stats;	/* legacy counters (ndo_get_stats) */
+	netdev_features_t features;	/* active feature bits */
+	netdev_features_t hw_features;	/* features the HW can do */
+	netdev_features_t vlan_features;	/* features that survive VLAN */
+	unsigned int priv_flags;	/* enum netdev_priv_flags bits */
+	const struct ethtool_ops *ethtool_ops;
+	unsigned char addr_len;		/* hardware address length */
+	int watchdog_timeo;		/* TX timeout in jiffies */
+	unsigned int min_mtu;
+	unsigned int max_mtu;
+	struct netdev_hw_addr_list uc;	/* unicast filter list */
+	struct netdev_hw_addr_list mc;	/* multicast filter list */
 };
 
 /*
@@ -182,6 +333,67 @@ void unregister_netdev(struct net_device *dev);
  * `skb` (the implementation copies the frame out and frees it);
  * returns 0. Callers must not free `skb` after the call. */
 int netif_receive_skb(struct net_device *dev, struct sk_buff *skb);
+
+/* Legacy receive entry: consumes `skb` and returns NET_RX_SUCCESS
+ * (0) or NET_RX_DROP (1). The DragOS implementation copies into the
+ * same RX queue as netif_receive_skb instead of a softirq backlog
+ * (documented divergence; see kernel netdevice.rs). */
+#define NET_RX_SUCCESS	0
+#define NET_RX_DROP	1
+int netif_rx(struct sk_buff *skb);
+
+/* Parse the Ethernet header: set skb->dev/protocol and pull the
+ * 14-byte header. Returns the on-wire ethertype word as stored in
+ * memory (Linux __be16: compare with htons(ETH_P_*)), or 0 if the
+ * skb/device is NULL or the frame is shorter than a header. */
+u16 eth_type_trans(struct sk_buff *skb, struct net_device *dev);
+
+/* Link-carrier state. netif_carrier_ok() is nonzero iff the link is
+ * up; on/off update it (idempotent). The state word is kernel-owned:
+ * drivers must use these functions, never the field. */
+int netif_carrier_ok(const struct net_device *dev);
+void netif_carrier_on(struct net_device *dev);
+void netif_carrier_off(struct net_device *dev);
+
+/*
+ * NAPI receive polling. A driver registers one napi_struct per RX
+ * context with netif_napi_add(), enables it in ndo_open, schedules it
+ * from its interrupt handler and completes it from the poll callback.
+ *
+ * DragOS model (kernel netdevice.h / crates/kernel/src/linuxkpi/
+ * napi.rs): the poll is deferred onto the system workqueue and runs in
+ * process context, instead of the Linux NET_RX softirq. `state` and
+ * `work` are kernel-owned; drivers must not touch them.
+ *
+ * Lifecycle: netif_napi_add -> napi_enable -> [napi_schedule ->
+ * poll -> napi_complete_done]* -> napi_disable -> netif_napi_del.
+ * netif_napi_add must run in probe/sleepable context (it pre-spawns
+ * the poll worker); napi_schedule may then run from the interrupt
+ * handler.
+ */
+#define NAPI_POLL_WEIGHT	64
+
+struct napi_struct {
+	struct net_device *dev;
+	int (*poll)(struct napi_struct *, int);
+	unsigned int weight;
+	unsigned int state;	/* kernel-owned */
+	struct work_struct work;	/* kernel-owned deferral item */
+	struct sk_buff *skb;	/* kernel-owned frag-chain skb (napi_get_frags) */
+};
+
+void netif_napi_add(struct net_device *dev, struct napi_struct *napi,
+		    int (*poll)(struct napi_struct *, int), int weight);
+void netif_napi_del(struct napi_struct *napi);
+void napi_enable(struct napi_struct *napi);
+void napi_disable(struct napi_struct *napi);
+void napi_schedule(struct napi_struct *napi);
+bool napi_schedule_prep(struct napi_struct *napi);
+void __napi_schedule(struct napi_struct *napi);
+void __napi_schedule_irqoff(struct napi_struct *napi);
+bool napi_reschedule(struct napi_struct *napi);
+bool napi_complete_done(struct napi_struct *napi, int work_done);
+void napi_complete(struct napi_struct *napi);
 
 /*
  * Driver-private storage for `dev`: the `sizeof_priv` bytes

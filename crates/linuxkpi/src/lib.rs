@@ -62,7 +62,7 @@ extern crate alloc;
 
 use alloc::alloc::Layout;
 use alloc::string::String;
-use core::ffi::c_int;
+use core::ffi::{c_char, c_int};
 use core::fmt;
 use core::ptr;
 
@@ -187,6 +187,49 @@ pub extern "C" fn kzalloc(size: usize, _flags: GfpFlags) -> *mut u8 {
     unsafe { alloc_block(size, true) }
 }
 
+/// Linux-shaped `kcalloc` (slab.h): allocate `n * size` bytes,
+/// zero-filled, with overflow checking. Returns NULL on product
+/// overflow or allocation failure; callers fail with `-ENOMEM`.
+/// A zero product delegates to the zero-size allocation `kzalloc(0)`
+/// makes (non-NULL, prefix-carrying, freed by `kfree`) — pinned
+/// crate-family behaviour for consistency with `kmalloc(0)`, not
+/// Linux's `ZERO_SIZE_PTR` sentinel. `flags` ignored (crate docs:
+/// the global allocator never parks).
+///
+/// # Safety
+/// Same pairing contract as [`kmalloc`]: release exactly once with
+/// [`kfree`]/[`kvfree`]; never use after release.
+#[no_mangle]
+pub extern "C" fn kcalloc(n: usize, size: usize, _flags: GfpFlags) -> *mut u8 {
+    let Some(total) = n.checked_mul(size) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: delegating to `alloc_block`, whose contract this wrapper
+    // documents and forwards unchanged. `alloc_block` re-checks
+    // `total + SIZE_PREFIX` and the layout, so a product that fits
+    // `usize` but not the prefixed allocation still returns NULL.
+    unsafe { alloc_block(total, true) }
+}
+
+/// Linux-shaped `kmalloc_array` (slab.h): allocate `n * size` bytes
+/// with overflow checking (NULL on overflow/failure). Zero-filled
+/// here — a deliberate, documented superset of upstream Linux, where
+/// `kmalloc_array` leaves contents uninitialised: zeroing cannot
+/// break a caller that initialises every element, and both array
+/// allocators then share one pinned contract (matching slab.h's
+/// `kcalloc` wording). Same zero-product rule as [`kcalloc`].
+///
+/// # Safety
+/// Same pairing contract as [`kmalloc`] (see [`kcalloc`]).
+#[no_mangle]
+pub extern "C" fn kmalloc_array(n: usize, size: usize, _flags: GfpFlags) -> *mut u8 {
+    let Some(total) = n.checked_mul(size) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: see `kcalloc`.
+    unsafe { alloc_block(total, true) }
+}
+
 /// Task-spelling alias of [`kzalloc`] (the Linux name in the C headers
 /// is `kzalloc`; both spellings are provided so early callers using
 /// either name link).
@@ -240,6 +283,96 @@ pub extern "C" fn kfree(ptr: *mut u8) {
 #[no_mangle]
 pub extern "C" fn kvfree(ptr: *mut u8) {
     kfree(ptr)
+}
+
+/// Linux-shaped `kmemdup` (slab.h): copy `len` bytes from `src` into a
+/// fresh [`kmalloc`] block. Returns NULL on allocation failure, or when
+/// `src` is NULL with `len > 0`. A zero-length duplicate returns the
+/// same non-NULL zero-size block `kmalloc(0)` makes (crate-family rule,
+/// see [`kcalloc`]) and never reads `src`.
+///
+/// # Safety
+/// When non-NULL, `src` must be valid for `len` bytes for the duration
+/// of the call. Release the result with [`kfree`]/[`kvfree`].
+#[no_mangle]
+pub extern "C" fn kmemdup(src: *const u8, len: usize, flags: GfpFlags) -> *mut u8 {
+    if len == 0 {
+        return kmalloc(0, flags);
+    }
+    if src.is_null() {
+        return ptr::null_mut();
+    }
+    let dst = kmalloc(len, flags);
+    if !dst.is_null() {
+        // SAFETY: per the caller contract, `src` is valid for `len`
+        // bytes; `dst` is a fresh `len`-byte allocation, so the regions
+        // cannot overlap.
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    dst
+}
+
+/// Linux-shaped `kstrdup` (slab.h): duplicate the NUL-terminated string
+/// `s` (including its terminator) into a fresh [`kmalloc`] block.
+/// Returns NULL for a NULL `s` or allocation failure.
+///
+/// # Safety
+/// `s` must be NULL or a valid NUL-terminated string for the call.
+/// Release the result with [`kfree`]/[`kvfree`].
+#[no_mangle]
+pub extern "C" fn kstrdup(s: *const c_char, flags: GfpFlags) -> *mut c_char {
+    if s.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: per the caller contract, `s` is NUL-terminated.
+    let bytes = unsafe { core::ffi::CStr::from_ptr(s) }.to_bytes_with_nul();
+    let dst = kmalloc(bytes.len(), flags) as *mut c_char;
+    if !dst.is_null() {
+        // SAFETY: `dst` is `bytes.len()` bytes and the source string is
+        // valid for that length; the regions cannot overlap.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, dst, bytes.len()) };
+    }
+    dst
+}
+
+/// Linux-shaped `kstrndup` (slab.h): duplicate at most `max` bytes of
+/// `s`, stopping early at its NUL, and always NUL-terminate the result.
+/// Returns NULL for a NULL `s`, allocation failure, or `max == usize::MAX`
+/// with no terminator (the size arithmetic would overflow).
+///
+/// # Safety
+/// `s` must be NULL or valid for `max` bytes (a shorter NUL-terminated
+/// string is fine: reading stops at the NUL). Release the result with
+/// [`kfree`]/[`kvfree`].
+#[no_mangle]
+pub extern "C" fn kstrndup(s: *const c_char, max: usize, flags: GfpFlags) -> *mut c_char {
+    if s.is_null() {
+        return ptr::null_mut();
+    }
+    let mut len = 0usize;
+    while len < max {
+        // SAFETY: per the caller contract, `s` is readable for up to
+        // `max` bytes or NUL-terminated earlier; `len < max` bounds the
+        // read.
+        if unsafe { (s as *const u8).add(len).read() } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let Some(total) = len.checked_add(1) else {
+        return ptr::null_mut();
+    };
+    let dst = kmalloc(total, flags) as *mut c_char;
+    if !dst.is_null() {
+        // SAFETY: the `len` bytes were validated just above and the
+        // terminating NUL fits the `len + 1` allocation; the regions
+        // cannot overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(s, dst, len);
+            dst.add(len).write(0);
+        }
+    }
+    dst
 }
 
 // ---------------------------------------------------------------------------

@@ -27,7 +27,7 @@ Namespace locks (`mounts.lock()`) are taken **after** `SCHEDULER` and **before**
 
 ## Formal verification (Verus)
 
-All mount namespace invariants are formally verified in `crates/kernel/src/verus/mounts.rs` (4 proofs, 0 errors):
+All mount namespace invariants are formally verified in `crates/kernel-spec/src/mounts.rs` (4 proofs, 0 errors):
 
 - `resolve_longest_match_wins()` — `resolve_mount_in` returns the last longest-matching mount on tie
 - `clone_from_preserves_table()` — clone produces identical mount table

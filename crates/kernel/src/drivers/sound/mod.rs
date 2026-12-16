@@ -13,6 +13,8 @@ pub mod params;
 pub mod pcm;
 pub mod ctl;
 pub mod ac97;
+pub mod hda;
+pub mod virtio_snd;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -63,6 +65,8 @@ pub struct Card {
     pub longname: alloc::string::String,
     pub mixername: alloc::string::String,
     pub components: alloc::string::String,
+    /// Mixer elements this card exposes through /dev/snd/controlC<n>.
+    pub elements: Vec<ctl::Element>,
     pub pcms: Vec<Pcm>,
 }
 
@@ -156,7 +160,11 @@ pub mod wait {
         proc.lock().pending & !mask != 0
     }
 
-    fn park_slice(deadline: Option<u64>) {
+    /// Park the caller in one bounded slice (process context only: no
+    /// spinlock held, and a current thread must exist). Drivers waiting on
+    /// a device that has no completion IRQ yet call this between polls
+    /// instead of spinning on the queue status.
+    pub fn park_slice(deadline: Option<u64>) {
         let now = now_ns();
         let mut until = now + SLICE_NS;
         if let Some(d) = deadline { until = until.min(d); }

@@ -13,10 +13,10 @@
 //! short thread guard, then the process Arc — process.lock() stays
 //! innermost per AGENTS.md §1 (the thread guard is dropped first).
 //!
-//! Wiring note: `sched::RQS` (per-CPU locks + this queue) replaces the
-//! global `SCHEDULER` BinaryHeap; `tasks::SCHEDULER` remains as the
-//! compatibility surface during migration (wake paths still funnel
-//! through it until every dispatch site moves).
+//! Wiring note: `sched::RQS` (per-CPU locks + this queue) is the only
+//! runqueue. `tasks::SCHEDULER` survives as a payload-less serialization
+//! lock for wake/park seq windows (AGENTS §1 outermost) and holds no
+//! queued threads.
 
 use crate::tasks::{thread_process, ThreadHandle};
 use crate::sched_rb::RbTree;
@@ -147,6 +147,22 @@ pub fn try_sleep(t: &ThreadHandle) -> u8 {
     }
 }
 
+
+/// Virtual prev candidate for merge-pick (see pick_next_prev):
+/// key fields snapshotted + refreshed under the Thread lock.
+struct PrevCand {
+    handle: ThreadHandle,
+    key: (u64, u64, u64),
+    vr: u64,
+    nice: i32,
+    stopped: bool,
+}
+
+enum Chosen {
+    Tree(crate::sched_rb::NodePtr),
+    PrevCand(PrevCand),
+}
+
 pub struct PerCpuRunQueue {
     tree: RbTree,
     pub min_vruntime: u64,
@@ -210,6 +226,7 @@ impl PerCpuRunQueue {
                     // thread is linked elsewhere or was never unlinked)
                     // -- the lost-runnable shape behind the mid-syscall
                     // freezes. Log tid+state to identify the thread.
+                    #[cfg(feature = "diag")]
                     if preempt && st == ST_RUNNABLE {
                         static N: core::sync::atomic::AtomicU32 =
                             core::sync::atomic::AtomicU32::new(0);
@@ -294,14 +311,216 @@ impl PerCpuRunQueue {
     /// flag — a stopped leftmost must not block runnable threads
     /// behind it. Returns the picked handle, erased from the tree.
     pub fn pick_next(&mut self) -> Option<ThreadHandle> {
-        // EEVDF-shaped scan in deadline order: first non-stopped entity
-        // that is *eligible* (vruntime within one slice above the global
+        self.pick_next_prev(None)
+    }
+
+    /// Pick with an in-place prev candidate (Ferrite compete-in-place
+    /// shape): `prev` competes WITHOUT being linked -- a virtual
+    /// candidate merged into the tree walk by (deadline, vruntime,
+    /// id) key order under the same eligibility/fallback rules.
+    /// Its key is refreshed in the snapshot (lag clamp + deadline
+    /// grant, mirror of enqueue): a stale deadline on a repeatedly
+    /// winning prev is a permanent livelock under the
+    /// deadline-primary key (v80). If `prev` is already linked in
+    /// THIS tree it competes in-tree via the prev_node path.
+    /// Other Running linked nodes are SKIPPED, never erased.
+    /// DEAD nodes erase. Caller holds the rq lock and guarantees
+    /// prev is this CPU's current with frame saved + vruntime
+    /// accounted (or None).
+    pub fn pick_next_prev(&mut self, prev: Option<&ThreadHandle>) -> Option<ThreadHandle> {
+        // TEMP-DIAG (prev-compete bisect): enter+exit for first calls.
+        // Gated under `diag`: the fetch_add runs on EVERY pick and the
+        // prints take blocking Thread locks under the RQ lock.
+        #[cfg(feature = "diag")]
+        let (diag_seq, diag_on, diag_len0) = {
+            static NP2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let seq = NP2.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            (seq, seq < 60, self.tree.len())
+        };
+        #[cfg(feature = "diag")]
+        if diag_on {
+            crate::dprintln!(
+                "[pickprev] enter seq={} prev_present={} prev_tid={} tree_len={} in_tree={}",
+                diag_seq,
+                prev.is_some(),
+                prev.map(|t| t.lock().id as i64).unwrap_or(-1),
+                self.tree.len(),
+                prev.map(|t| {
+                    let g = t.lock();
+                    g.rb.in_tree
+                })
+                .unwrap_or(false)
+            );
+        }
+        let mut prev_node: Option<crate::sched_rb::NodePtr> = None;
+        let mut virt: Option<PrevCand> = None;
+        if let Some(t) = prev {
+            let node = alloc::sync::Arc::as_ptr(t);
+            let mine = &self.tree as *const _ as u64;
+            // One Thread-hold read: membership + key fields.
+            let (in_tree_mine, in_tree_other) = {
+                let g = t.lock();
+                (
+                    g.rb.in_tree && g.rb.owner == mine,
+                    g.rb.in_tree && g.rb.owner != mine,
+                )
+            };
+            if state_of(t) == ST_RUNNING && in_tree_mine {
+                // Already linked in this tree: compete in-tree.
+                prev_node = Some(node);
+            } else if state_of(t) == ST_RUNNING && !in_tree_other {
+                // Virtual candidate: refresh key (mirror enqueue),
+                // then snapshot. Refresh is load-bearing: without
+                // the deadline grant a winning prev's stale
+                // deadline keeps it leftmost forever (v80).
+                let (key, vr, nice, proc) = {
+                    let mut g = t.lock();
+                    let slice = (4 * 1024) / crate::sched::weight(g.nice).max(1);
+                    let lag_floor = crate::sched::MIN_VRUNTIME
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        .saturating_sub(slice)
+                        .max(self.min_vruntime.saturating_sub(slice));
+                    if g.vruntime < lag_floor {
+                        g.vruntime = lag_floor;
+                    }
+                    if g.sched_deadline < g.vruntime {
+                        g.sched_deadline = g.vruntime + slice;
+                    }
+                    (
+                        (g.sched_deadline, g.vruntime, g.id),
+                        g.vruntime,
+                        g.nice,
+                        g.process.clone(),
+                    )
+                };
+                let stopped = proc.try_lock().map_or(false, |p| p.stopped.load(core::sync::atomic::Ordering::Acquire));
+                virt = Some(PrevCand {
+                    handle: t.clone(),
+                    key,
+                    vr,
+                    nice,
+                    stopped,
+                });
+            } else {
+                // Non-Running prev, or linked in another tree while
+                // running here: not a candidate in this tree.
+                #[cfg(feature = "diag")]
+                {
+                    static NVP: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if NVP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        crate::dprintln!(
+                            "[pickprev-vnone] tid={} state={} in_tree_mine={} in_tree_other={}",
+                            t.lock().id,
+                            state_of(t),
+                            in_tree_mine,
+                            in_tree_other
+                        );
+                    }
+                }
+            }
+        }
+        let out = self.pick_next_inner(virt, prev_node);
+        #[cfg(feature = "diag")]
+        if diag_on {
+            crate::dprintln!(
+                "[pickprev] exit seq={} chosen_tid={} tree_len={}",
+                diag_seq,
+                out.as_ref().map(|t| t.lock().id as i64).unwrap_or(-1),
+                self.tree.len()
+            );
+        }
+        // TEMP-DIAG: virtual prev won over a nonempty tree (livelock
+        // signature): print both keys + first tree node's state.
+        #[cfg(feature = "diag")]
+        if let Some(t) = prev {
+            let won = out.as_ref().map(|o| alloc::sync::Arc::ptr_eq(o, t)).unwrap_or(false);
+            if won && diag_len0 >= 1 && t.lock().id >= 90 {
+                static NPW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NPW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                    let pg = t.lock();
+                    let first_desc = match self.tree.first() {
+                        Some(c) => {
+                            let tp = unsafe { (*c).data_ptr() };
+                            let g = unsafe { &*tp };
+                            alloc::format!(
+                                "first=(dl{},vr{},tid{},st{})",
+                                g.sched_deadline, g.vruntime, g.id,
+                                g.sched_state.load(core::sync::atomic::Ordering::Relaxed) & 0xff
+                            )
+                        }
+                        None => alloc::string::String::from("first=None"),
+                    };
+                    crate::dprintln!(
+                        "[prevwin] tid={} len0={} prev_key=(dl{},vr{}) {}",
+                        pg.id, diag_len0, pg.sched_deadline, pg.vruntime, first_desc
+                    );
+                }
+            }
+        }
+        // TEMP-DIAG: spinner pick outcomes.
+        #[cfg(feature = "diag")]
+        if matches!(prev.map(|t| t.lock().id), Some(i) if i >= 90) && diag_len0 >= 1 {
+            static NP90: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NP90.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::dprintln!(
+                    "[pick90] len0={} chosen_tid={} prev_state={}",
+                    diag_len0,
+                    out.as_ref().map(|t| t.lock().id as i64).unwrap_or(-1),
+                    prev.map(|t| t.lock().sched_state.load(core::sync::atomic::Ordering::Relaxed) & 0xff).unwrap_or(99)
+                );
+            }
+        }
+        out
+    }
+
+    fn pick_next_inner(
+        &mut self,
+        mut virt: Option<PrevCand>,
+        prev_node: Option<crate::sched_rb::NodePtr>,
+    ) -> Option<ThreadHandle> {
+        // EEVDF-shaped merged scan in (deadline, vruntime, tid) order:
+        // first non-stopped entity (tree node or virtual prev) that is
+        // *eligible* (vruntime within one slice above the global
         // floor); if none is eligible, the first non-stopped entity.
-        // Stopped entities stay linked for SIGCONT.
-        let mut cand = self.tree.first()?;
-        let mut fallback: Option<crate::sched_rb::NodePtr> = None;
-        let chosen;
-        loop {
+        // Stopped entities stay linked for SIGCONT (virtual prev is
+        // consumed silently: it remains this CPU's current).
+        let mut cand_opt = self.tree.first();
+        let mut fallback: Option<Chosen> = None;
+        let mut chosen_opt: Option<Chosen> = None;
+        'outer: loop {
+            // Virtual prev evaluation point: whenever its key is
+            // earlier than the current tree candidate (or tree done).
+            if let Some(v) = virt.as_ref() {
+                let take_virt = match cand_opt {
+                    None => true,
+                    Some(c) => {
+                        // SAFETY: c is a live linked handle.
+                        let tp = unsafe { (*c).data_ptr() };
+                        let g = unsafe { &*tp };
+                        v.key < (g.sched_deadline, g.vruntime, g.id)
+                    }
+                };
+                if take_virt {
+                    let v = virt.take().unwrap();
+                    if !v.stopped {
+                        let floor = crate::sched::MIN_VRUNTIME
+                            .load(core::sync::atomic::Ordering::Relaxed);
+                        if v.vr <= floor + crate::sched::slice_vruntime(v.nice) {
+                            chosen_opt = Some(Chosen::PrevCand(v));
+                            break 'outer;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(Chosen::PrevCand(v));
+                        }
+                    }
+                    continue 'outer;
+                }
+            }
+            let cand = match cand_opt {
+                Some(c) => c,
+                None => break 'outer,
+            };
             // SAFETY: cand is a live linked handle; read via data_ptr
             // without taking the thread guard (rq lock excludes writers
             // of vruntime except sched_account on the owning CPU, which
@@ -310,7 +529,7 @@ impl PerCpuRunQueue {
                 let tp = unsafe { (*cand).data_ptr() };
                 let g = unsafe { &*tp };
                 let proc = g.process.clone();
-                let stopped = proc.lock().stopped.load(core::sync::atomic::Ordering::Acquire);
+                let stopped = proc.try_lock().map_or(false, |p| p.stopped.load(core::sync::atomic::Ordering::Acquire));
                 (
                     stopped,
                     g.vruntime,
@@ -318,18 +537,36 @@ impl PerCpuRunQueue {
                     g.sched_state.load(core::sync::atomic::Ordering::Relaxed) & 0xff,
                 )
             };
-            if st != ST_RUNNABLE {
-                // Terminal/broken entry: DEAD (exec purge raced the
-                // unlink), or any linked node whose state left
-                // Runnable -- a running thread must never be linked,
-                // and dispatching it here would run one kernel stack
-                // on two CPUs. Erase and move on; never dispatch it.
-                // Capture next BEFORE erase (erase invalidates cand
-                // links). Hold `h` across the erase and clear the
-                // tree self-ref only AFTER: rq_self may be the last
-                // strong ref, and clearing it first drops the Thread
-                // (freeing its kernel stack and allocation) under
-                // erase's feet.
+            // In-tree prev competes only when RUNNING (prev_node path).
+            if st != ST_RUNNABLE && !(st == ST_RUNNING && prev_node == Some(cand)) {
+                if st == ST_RUNNING {
+                    // TEMP-DIAG: name the linked+Running node (bisect).
+                    #[cfg(feature = "diag")]
+                    {
+                        static NSKIP: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if NSKIP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
+                            let tp = unsafe { (*cand).data_ptr() };
+                            let g = unsafe { &*tp };
+                            crate::dprintln!(
+                                "[skip-running] tid={} vr={} tree_len={} prev_match={}",
+                                g.id,
+                                g.vruntime,
+                                self.tree.len(),
+                                prev_node == Some(cand)
+                            );
+                        }
+                    }
+                    // A peer's linked-but-running prev (or a stale
+                    // Running link): skip WITHOUT erasing (see the
+                    // holder-starvation note; merge-pick makes this
+                    // unreachable once linked==(Runnable,OFF) holds).
+                    cand_opt = self.tree.next(cand);
+                    continue 'outer;
+                }
+                // Terminal/broken entry: erase and move on; never
+                // dispatch it. Capture next BEFORE erase; hold `h`
+                // across the erase (rq_self may be the last ref).
                 // SAFETY: cand is a live linked handle (rq_self set
                 // at enqueue); clone+forget nets zero on the count.
                 let a = unsafe { alloc::sync::Arc::from_raw(cand) };
@@ -338,61 +575,63 @@ impl PerCpuRunQueue {
                 let next = self.tree.next(cand);
                 self.tree.erase(cand);
                 h.lock().rq_self = None;
-                match next {
-                    Some(n) => {
-                        cand = n;
-                        continue;
-                    }
-                    None => {
-                        chosen = fallback?;
-                        break;
-                    }
-                }
+                cand_opt = next;
+                continue 'outer;
             }
             if !stopped {
                 if fallback.is_none() {
-                    fallback = Some(cand);
+                    fallback = Some(Chosen::Tree(cand));
                 }
                 let floor = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed);
                 if vr <= floor + crate::sched::slice_vruntime(nice) {
-                    chosen = cand;
-                    break;
+                    chosen_opt = Some(Chosen::Tree(cand));
+                    break 'outer;
                 }
             }
-            match self.tree.next(cand) {
-                Some(n) => cand = n,
-                None => {
-                    chosen = fallback?;
-                    break;
+            cand_opt = self.tree.next(cand);
+        }
+        let chosen = match chosen_opt.or(fallback) {
+            Some(c) => c,
+            None => return None,
+        };
+        match chosen {
+            Chosen::Tree(chosen_node) => {
+                let vr = {
+                    // SAFETY: chosen is live and linked (or fallback).
+                    let tp = unsafe { (*chosen_node).data_ptr() };
+                    unsafe { &*tp }.vruntime
+                };
+                if vr > self.min_vruntime {
+                    self.min_vruntime = vr;
                 }
+                crate::sched::note_min_vruntime(vr);
+                self.tree.erase(chosen_node);
+                // SAFETY: as peek() — clone from raw without disturbing count.
+                let out = unsafe {
+                    let a = alloc::sync::Arc::from_raw(chosen_node);
+                    let out = a.clone();
+                    core::mem::forget(a);
+                    out
+                };
+                // The picked task leaves the tree as RUNNING+ON.
+                // A wake racing install sets WAKE_PENDING (see
+                // enqueue), consumed at park/preempt. Tree self-ref
+                // cleared: dispatch ownership moves to the CPU slot.
+                out.lock().rq_self = None;
+                force_state(&out, ST_RUNNING, OC_ON);
+                Some(out)
+            }
+            Chosen::PrevCand(p) => {
+                // Virtual prev won: still RUNNING+ON and unlinked on
+                // this CPU -- no erase, no force_state (preserve a
+                // racing WAKE_PENDING), no rq_self churn.
+                if p.vr > self.min_vruntime {
+                    self.min_vruntime = p.vr;
+                }
+                crate::sched::note_min_vruntime(p.vr);
+                Some(p.handle)
             }
         }
-        let vr = {
-            // SAFETY: chosen is live and linked (or the recorded fallback).
-            let tp = unsafe { (*chosen).data_ptr() };
-            unsafe { &*tp }.vruntime
-        };
-        if vr > self.min_vruntime {
-            self.min_vruntime = vr;
-        }
-        crate::sched::note_min_vruntime(vr);
-        self.tree.erase(chosen);
-        // SAFETY: as peek() — clone from raw without disturbing count.
-        let out = unsafe {
-            let a = alloc::sync::Arc::from_raw(chosen);
-            let out = a.clone();
-            core::mem::forget(a);
-            out
-        };
-        // The picked task leaves the tree as RUNNING+ON: the
-        // dispatching CPU path owns it from here (install sites do
-        // not touch sched_state). A wake racing install sets
-        // WAKE_PENDING (see enqueue), consumed at park/preempt.
-        // Tree self-ref cleared: dispatch ownership moves to the
-        // CPU slot/local handles from here on.
-        out.lock().rq_self = None;
-        force_state(&out, ST_RUNNING, OC_ON);
-        Some(out)
     }
 
     /// Erase a specific linked thread and mark it Dead (exec purge /

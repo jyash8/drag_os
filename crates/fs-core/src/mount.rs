@@ -39,14 +39,16 @@ pub enum ResolveResult {
 /// Resolve `canonical` against an ordered list of mountpoints.
 ///
 /// `mountpoints` is the list of mountpoint strings in table order. If several
-/// cover the path, the longest wins. `rel` is normalized to have no leading
-/// slash.
+/// cover the path, the longest wins; on a length tie the LAST entry wins
+/// (AGENTS.md §12 last-on-tie, matching the kernel's `resolve_mount_in`).
+/// `rel` is normalized to have no leading slash.
 pub fn resolve(mountpoints: &[&str], canonical: &str) -> ResolveResult {
     let mut best: Option<(usize, usize)> = None; // (len, index)
     for (i, mp) in mountpoints.iter().enumerate() {
         if covers(mp, canonical) {
             let len = mp.len();
-            if best.as_ref().map_or(true, |(bl, _)| len > *bl) {
+            // `>=`: last-on-tie, mirroring resolve_mount_in (kernel mount.rs).
+            if best.as_ref().map_or(true, |(bl, _)| len >= *bl) {
                 best = Some((len, i));
             }
         }
@@ -153,6 +155,17 @@ mod tests {
         let mps = ["/a/b", "/a/c"];
         let r = resolve_all(&mps, "/a/c/x");
         assert_eq!(r, vec![1]); // only /a/c matches /a/c/x
+    }
+
+    #[test]
+    fn resolve_last_on_tie() {
+        // resolve() must agree with resolve_all() and the kernel:
+        // last-on-tie, not first.
+        let mps = ["/a", "/b", "/a"];
+        match resolve(&mps, "/a/x") {
+            ResolveResult::Found { index, .. } => assert_eq!(index, 2),
+            other => panic!("expected Found, got {:?}", other),
+        }
     }
 
     #[test]

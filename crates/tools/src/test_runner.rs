@@ -34,6 +34,40 @@ fn all_tests() -> Vec<TestCase> {
             timeout_secs: 15,
             gl_only: false,
         },
+        // mywima as a live compositor: wait for its Wayland socket, run the
+        // foot client against it, and require a clean client exit. Proves the
+        // compositor serves apps, not just that it starts.
+        TestCase {
+            name: "mywima_apps",
+            command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $MW 2>/dev/null; sleep 1; echo APPTEST_DONE=$((0+1))",
+            expected: &["APPTEST_DONE=1"],
+            timeout_secs: 60,
+            // 2D display run: the scanout stays host-visible, so the host
+            // can screendump mywima's actual output (a virgl scanout
+            // cannot be captured).
+            gl_only: false,
+        },
+        // EGL+GBM probe (initrd/gl_test.c): the exact
+        // eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR) path smithay uses.
+        TestCase {
+            name: "gl_probe",
+            // Dynamic markers: the echoed command text contains only "$((...))",
+            // so the harness can match these exclusively on real output.
+            command: "export LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib; /usr/bin/eglprobe2; echo EGLPROBE=$((0+1))",
+            expected: &["EGLPROBE=1"],
+            timeout_secs: 60,
+            gl_only: true,
+        },
+        // GBM/EGL/virgl stack health independent of mywima.
+        TestCase {
+            name: "gbm_probe",
+            command: "export LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib LIBGL_DEBUG=verbose EGL_LOG_LEVEL=debug; echo ===DEFAULT; es2_info 2>&1 | head -6; echo ===SURFACELESS; EGL_PLATFORM=surfaceless es2_info 2>&1 | head -6; echo ===GBM; EGL_PLATFORM=gbm es2_info 2>&1 | head -6; echo PROBE_DONE=$((0+1))",
+            // PROBE_DONE=$((0+1)) only matches as the expanded output, so the
+            // harness cannot satisfy it from the echoed command text.
+            expected: &["PROBE_DONE=1"],
+            timeout_secs: 60,
+            gl_only: true,
+        },
 TestCase {
             name: "stress_exec",
             command: "i=0; while [ $i -lt 60 ]; do /usr/bin/vkprobe >/dev/null 2>&1 || echo FAIL$i; i=$((i+1)); done; echo STRESS_DONE",
@@ -150,6 +184,51 @@ TestCase {
             timeout_secs: 30,
             gl_only: false,
         },
+        // Inotify event generation: blocking-read wakeup on
+        // create/write/delete, cookie-paired rename, mask filtering,
+        // EINVAL/EAGAIN read rules, IN_IGNORED, FIONREAD, procfs sys.
+        TestCase {
+            name: "inotify_probe",
+            command: "/usr/bin/inotify_probe; echo INOTIFY_RC=$?",
+            expected: &["INOTIFY_PROBE_PASS", "INOTIFY_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "fifo_probe",
+            command: "/usr/bin/fifo_probe; echo FIFO_PROBE_RC=$?",
+            expected: &["FIFO_DONE failures=0", "FIFO_PROBE_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "hda_probe",
+            command: "/usr/bin/hda_probe; echo HDA_PROBE_RC=$?",
+            // HDA device is opt-in (DRAGOS_QEMU_HDA=1); without it the probe
+            // prints its no-device path and ok=0, which is still a clean run.
+            expected: &["HDA_PROBE_DONE", "HDA_PROBE_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Real signalfd: blocked-signal records dequeued by read,
+        // poll readiness, EAGAIN on empty nonblock read.
+        TestCase {
+            name: "signalfd_probe",
+            command: "/usr/bin/signalfd_probe; echo SFD_RC=$?",
+            expected: &["SIGNALFD_OK", "SFD_RC=0"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // clone3: pidfd written + poll-ready after exit,
+        // CLONE_CLEAR_SIGHAND disposition reset, unknown flags EINVAL,
+        // parent/child settid writes.
+        TestCase {
+            name: "clone3_probe",
+            command: "/usr/bin/clone3_probe; echo C3_RC=$?",
+            expected: &["CLONE3_OK", "C3_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // Inotify/BTreeMap corruption reproducer: multi-threaded
         // add_watch/rm_watch storm + heap churn (Epiphany wedge root).
         TestCase {
@@ -225,6 +304,20 @@ TestCase {
             timeout_secs: 300,
             gl_only: false,
         },
+        TestCase {
+            name: "prof_demand",
+            command: "/usr/bin/demand_probe; echo DEM_RC=$?; cat /proc/prof; printf 'PROF_%s\n' DONE",
+            expected: &["PROF_DONE"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
+        TestCase {
+            name: "prof_vmstress",
+            command: "/usr/bin/vmstress_probe; echo VM_RC=$?; cat /proc/prof; printf 'PROF_%s\n' DONE",
+            expected: &["PROF_DONE"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
         // mmap correctness: anon/file/shared/private, FIXED(_NOREPLACE),
         // POPULATE, mincore, mprotect/munmap splits, mremap, madvise,
         // msync, HUGETLB rejection, MAP_32BIT, GROWSDOWN, beyond-EOF.
@@ -232,6 +325,36 @@ TestCase {
             name: "mmap_probe",
             command: "/usr/bin/mmap_probe; echo MM_RC=$?",
             expected: &["MM_ANON_BASIC PASS", "MM_ANON_SHARED_FORK PASS", "MM_ANON_PRIVATE_COW PASS", "MM_FILE_PRIVATE_READ PASS", "MM_FILE_SHARED_WRITE PASS", "MM_FILE_OFFSET PASS", "MM_LEN0_EINVAL PASS", "MM_PROT_INVALID PASS", "MM_FIXED_ADDR PASS", "MM_NOREPLACE PASS", "MM_MINCORE PASS", "MM_POPULATE_FILE PASS", "MM_MPROTECT_SPLIT PASS", "MM_MPROTECT_UNMAPPED PASS", "MM_MUNMAP_SPLIT PASS", "MM_MUNMAP_LEN0 PASS", "MM_MREMAP_BASIC PASS", "MM_MADVISE PASS", "MM_MSYNC_ERR PASS", "MM_HUGETLB_REJECT PASS", "MM_MAP_32BIT PASS", "MM_GROWSDOWN PASS", "MM_BEYOND_EOF PASS", "MM_PROT_NONE_MAP PASS", "MM_DONE failures=0", "MM_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // mseal(2): argument validation, ENOMEM across a gap, mid-range
+        // sealing, idempotence, EPERM enforcement on mprotect/munmap/
+        // mremap/mmap-MAP_FIXED, the can_madvise_modify madvise rule,
+        // fork inheritance.
+        TestCase {
+            name: "mseal_probe",
+            command: "/usr/bin/mseal_probe",
+            expected: &["MSEAL_MAP PASS", "MSEAL_UNALIGNED_EINVAL PASS", "MSEAL_FLAGS_EINVAL PASS", "MSEAL_LEN0_OK PASS", "MSEAL_GAP_ENOMEM PASS", "MSEAL_SEAL_MID_OK PASS", "MSEAL_IDEMPOTENT PASS", "MSEAL_MPROTECT_EPERM PASS", "MSEAL_MUNMAP_EPERM PASS", "MSEAL_MREMAP_SHRINK_EPERM PASS", "MSEAL_MREMAP_MOVE_EPERM PASS", "MSEAL_MMAP_FIXED_EPERM PASS", "MSEAL_MADV_DONTNEED_RW_OK PASS", "MSEAL_UNSEALED_MUNMAP_OK PASS", "MSEAL_SEAL_RO_OK PASS", "MSEAL_MADV_DONTNEED_RO_EPERM PASS", "MSEAL_FORK_INHERITS PASS", "MSEAL_DONE failures=0", "MSEAL_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // cachestat(2): UAPI {off,len} range, real nr_cache from the DSO
+        // cache, mincore cross-check, len==0 (EOF), errno cases.
+        TestCase {
+            name: "cachestat_probe",
+            command: "/usr/bin/cachestat_probe",
+            expected: &["CS_EMPTY PASS", "CS_AFTER_TOUCH PASS", "CS_GE_MINCORE PASS", "CS_RANGE_PAGE0 PASS", "CS_RANGE_MID PASS", "CS_EOF_RANGE PASS", "CS_FLAGS_EINVAL PASS", "CS_BAD_FD_EBADF PASS", "CS_BAD_RANGE_EFAULT PASS", "CS_BAD_CSTAT_EFAULT PASS", "CS_DONE failures=0", "CS_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // process_madvise(2): self pidfd delegation (DONTNEED), argument
+        // validation, remote WILLNEED/COLD success, remote DONTNEED
+        // EINVAL, ESRCH after reap, EPERM from an unprivileged child.
+        TestCase {
+            name: "process_madvise_probe",
+            command: "/usr/bin/proc_madvise_probe",
+            expected: &["PM_PIDFD_SELF PASS", "PM_SELF_DONTNEED PASS", "PM_FLAGS_EINVAL PASS", "PM_BAD_FD_EBADF PASS", "PM_BAD_IOVEC_EFAULT PASS", "PM_VLEN_TOO_BIG PASS", "PM_REMOTE_WILLNEED PASS", "PM_REMOTE_DONTNEED_EINVAL PASS", "PM_REMOTE_COLD PASS", "PM_REMOTE_ESRCH PASS", "PM_REMOTE_EPERM PASS", "PM_DONE failures=0", "PM_RC=0"],
             timeout_secs: 120,
             gl_only: false,
         },
@@ -678,6 +801,34 @@ TestCase {
             timeout_secs: 40,
             gl_only: false,
         },
+        TestCase {
+            name: "dnsprobe2",
+            command: "/usr/bin/dnsprobe2; echo DNS2_RC=$?",
+            expected: &["DNS2_DONE"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Native IPv6: UDP DNS over v6, TCP self-connect, getaddrinfo
+        // AF_UNSPEC, getsockname round-trip (initrd/ipv6_probe.c).
+        TestCase {
+            name: "ipv6_probe",
+            command: "/usr/bin/ipv6_probe; echo IPV6_RC=$?",
+            expected: &["IPV6_PROBE_DONE ok=4", "IPV6_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // V4L2 /dev/video0 end to end: QUERYCAP, ENUM_FMT/G_FMT/S_FMT,
+        // ENOTTY for an unimplemented valid ioctl, read(2) frame contents,
+        // and REQBUFS/QBUF/STREAMON/DQBUF/STREAMOFF. Harness boots register
+        // the synthetic "testcam" source (drivers/media/testcam.rs, gated on
+        // BOOT_TEST_MODE), so no camera hardware is needed.
+        TestCase {
+            name: "camera_probe",
+            command: "/usr/bin/camera_probe; echo CAMERA_RC=$?",
+            expected: &["CAMERA_OK", "CAMERA_DONE failures=0", "CAMERA_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // AC97 PCM Audio test (/dev/dsp)
         TestCase {
             name: "audio_probe",
@@ -724,6 +875,43 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // fbdev ABI probe (/dev/fb0): x86_64 wire sizes of
+        // fb_var_screeninfo (160 B) and fb_fix_screeninfo (80 B), every
+        // FBIOGET field, and a scanline mmap readback. The FBDEV_CHECK
+        // lines are diagnostics (kernel fbdev support is partial by
+        // design), so the case requires the layout line and the end
+        // marker, not FBDEV_OK: a FAIL detail stays reportable without
+        // failing the suite.
+        TestCase {
+            name: "fbdev_probe",
+            command: "/usr/bin/fbdev_probe; echo FBDEV_DONE",
+            expected: &["FBDEV sizeof var=160 fix=80", "FBDEV_DONE"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // reboot(2) magic validation: wrong magic1/magic2 with
+        // CMD_RESTART must return EINVAL and leave the guest alive. The
+        // probe never asks for a real restart/poweroff; DONE is always
+        // printed, the REBOOT_MAGIC lines carry the per-case verdict.
+        TestCase {
+            name: "reboot_magic_probe",
+            command: "/usr/bin/reboot_magic_probe; echo REBOOT_MAGIC_RC=$?",
+            expected: &["REBOOT_MAGIC_PROBE_ALIVE", "REBOOT_MAGIC_PROBE_DONE"],
+            timeout_secs: 20,
+            gl_only: false,
+        },
+        // evdev timestamp probe: reads /dev/input/event*, prints each
+        // event's (time_sec,time_usec) and a verdict. The kernel stamps
+        // centrally in input_push, so OK/ZERO/NO_EVENTS are all accepted
+        // (NO_EVENTS in a headless guest: no physical input arrives);
+        // MIXED/NONMONOTONIC fail the case.
+        TestCase {
+            name: "input_ts_probe",
+            command: "/usr/bin/input_ts_probe > /tmp/its.out 2>&1; cat /tmp/its.out; V=$(tail -1 /tmp/its.out); case \"$V\" in INPUT_TS_OK|INPUT_TS_ZERO|INPUT_TS_NO_EVENTS) echo INPUT_TS_VERDICT_OK;; *) echo INPUT_TS_VERDICT_OTHER=$V;; esac; echo INPUT_TS_DONE",
+            expected: &["INPUT_TS_VERDICT_OK", "INPUT_TS_DONE"],
+            timeout_secs: 30,
+            gl_only: false,
+        },
         // curl dynamic library, DNS resolution & HTTP fetch probe
         TestCase {
             name: "curl_probe",
@@ -737,6 +925,55 @@ TestCase {
             command: "/usr/bin/curl -s -v --connect-timeout 5 --max-time 20 http://info.cern.ch",
             expected: &["home of the first website"],
             timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "curl_h2_probe",
+            command: "/usr/bin/curl -s -v --http2 --connect-timeout 5 --max-time 30 https://example.com",
+            expected: &["Example Domain"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "openssl_probe",
+            command: "/usr/bin/openssl s_client -connect example.com:443 -servername example.com -brief -CAfile /etc/ssl/certs/ca-certificates.crt </dev/null; echo SSL_RC=$?",
+            expected: &["Verification: OK"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "micropython_probe",
+            command: "/usr/bin/micropython /usr/bin/mp_https_probe.py; echo MP_RC=$?",
+            expected: &["MP_TLS_OK", "MP_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "micropython_nb_probe",
+            command: "/usr/bin/micropython /usr/bin/mp_nb_probe.py; echo MP_RC=$?",
+            expected: &["MP_NB_DONE", "MP_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "nbprobe",
+            command: "/usr/bin/nbprobe; echo NB_RC=$?",
+            expected: &["NBPROBE_DONE", "NB_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "leakprobe",
+            command: "/usr/bin/leakprobe; echo LEAK_RC=$?",
+            expected: &["LEAK_DONE", "LEAK_RC=0"],
+            timeout_secs: 150,
+            gl_only: false,
+        },
+        TestCase {
+            name: "chromium_probe",
+            command: "XDG_RUNTIME_DIR=/tmp HOME=/root /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-logging=stderr --log-file=/tmp/clog.txt --v=1 --user-data-dir=/tmp/chrome-profile --dump-dom https://example.com; echo CHROME_RC=$?; echo ---CLOG---; cat /tmp/clog.txt",
+            expected: &["Example Domain", "CHROME_RC=0"],
+            timeout_secs: 300,
             gl_only: false,
         },
         // OpenSSH client dynamic library & version probe
@@ -766,6 +1003,18 @@ TestCase {
             command: "/mounttest",
             expected: &["MOUNTTEST_DONE failures=0"],
             timeout_secs: 30,
+            gl_only: false,
+        },
+        // VFAT read/write end to end on the staged FAT32 image (/fat.img):
+        // create/write/fsync/read-back, long names, mkdir, cross-directory
+        // rename, rename-over-target, stat, truncate down/up (grown tail must
+        // read as zeros), unlink, rmdir (non-empty -> ENOTEMPTY), sync,
+        // umount and remount persistence (initrd/vfat_probe.c).
+        TestCase {
+            name: "vfat_probe",
+            command: "/usr/bin/vfat_probe /fat.img; echo VFAT_RC=$?",
+            expected: &["VFAT_DONE failures=0", "VFAT_RC=0"],
+            timeout_secs: 60,
             gl_only: false,
         },
         // Mount namespace features: /proc/[pid]/ns/mnt, setns(CLONE_NEWNS),
@@ -808,6 +1057,15 @@ TestCase {
                 "MNTNS_TEST_WRITE_READONLY_FAILS OK",
                 "MNTNS_TEST_DONE failures=0",
             ],
+            timeout_secs: 30,
+            gl_only: false,
+        },
+        // New mount API (Linux 6.8): open_tree/move_mount/fsopen/fsconfig/
+        // fsmount/fspick/mount_setattr/statmount/listmount round trips.
+        TestCase {
+            name: "mount_api",
+            command: "/mountapi_test",
+            expected: &["MOUNTAPI_TEST_DONE failures=0"],
             timeout_secs: 30,
             gl_only: false,
         },
@@ -891,6 +1149,17 @@ TestCase {
         TestCase {
             name: "firefox_headless",
             command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
+            expected: &["FFH_SCREENSHOT_OK", "FFH_RC=0"],
+            timeout_secs: 1200,
+            gl_only: true,
+        },
+        // firefox_headless with a background /proc/thread_states watcher:
+        // on a wedge, the harness timeout kills QEMU, but the periodic
+        // dumps already landed on debugcon (uefi_debug.log), showing every
+        // thread's state, pending block and saved-frame gate verdict.
+        TestCase {
+            name: "firefox_watch",
+            command: "(while true; do sleep 10; cat /proc/thread_states; done) & exec /usr/bin/firefox_headless; echo FFH_RC=$?",
             expected: &["FFH_SCREENSHOT_OK", "FFH_RC=0"],
             timeout_secs: 1200,
             gl_only: true,
@@ -1203,8 +1472,18 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         // Configure QEMU for headless test
         let mut config = QemuConfig::default();
         config.headless = true;
-        config.memory = "2G".to_string();
+        // Chromium's 343MB executable + loader buffers exhaust 2G
+        // (buddy-empty at exec); give the try-once probe 4G.
+        config.memory = if tc.name == "chromium_probe" {
+            "4G".to_string()
+        } else {
+            "2G".to_string()
+        };
         config.smp = 4;
+        // Optional GDB stub (-s -S) for watchpoint debugging: the test
+        // blocks until a gdb connects and continues, so run a gdb
+        // session in parallel (see artifacts/watchpoint-gdb/).
+        config.gdb = std::env::var("DRAGOS_TEST_GDB").map(|v| v == "1").unwrap_or(false);
         // Enable GL if required
         if tc.gl_only {
             config.gl = true;

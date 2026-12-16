@@ -73,7 +73,7 @@ pub fn mmap_file(
     fd: u32,
     offset: u64,
 ) -> u64 {
-    use crate::arch::x86_64::syscalls::{EINVAL, EBADF, ENOMEM, EEXIST};
+    use crate::arch::x86_64::syscalls::{EINVAL, EBADF, ENOMEM, EEXIST, EPERM};
     use crate::memory::vma::{PROT_READ, PROT_WRITE, PROT_EXEC, MAP_FIXED};
 
     // ponytail: no per-mmap log (every frame/process startup spams serial).
@@ -174,6 +174,11 @@ pub fn mmap_file(
         // then (re)insert. The musl loader maps a whole DSO and then MAP_FIXEDs
         // individual segments over it, so replacement is required for POSIX.
         let need_unmap = if (flags & MAP_FIXED) != 0 {
+            // mseal: replacing a sealed mapping is EPERM (Linux
+            // can_modify_mm), checked before any removal.
+            if vg.range_sealed(vaddr, vaddr + aligned_len) {
+                return EPERM;
+            }
             let removed = vg.remove_range(vaddr, vaddr + aligned_len);
             !removed.is_empty()
         } else {
@@ -301,16 +306,21 @@ fn reverified(
     }
 }
 
-/// Size of the file behind `file` for beyond-EOF fault checks.
-/// FsNode reports via FileNode::size; InitrdFile/BlockFile from storage.
-fn file_size_of(file: &Arc<SpinLock<OpenFile>>) -> u64 {
-    let f = file.lock();
-    match &f.vnode {
+/// Size of a vnode. FsNode reports via FileNode::size; InitrdFile/
+/// BlockFile from their staged storage. Used by beyond-EOF fault checks
+/// and by cachestat's `len == 0` (to EOF) range.
+pub(crate) fn vnode_size(v: &VNode) -> u64 {
+    match v {
         VNode::FsNode { node, .. } => node.size() as u64,
         VNode::InitrdFile { data, .. } => data.len() as u64,
         VNode::BlockFile { size, .. } => *size as u64,
         _ => 0,
     }
+}
+
+/// Size of the file behind `file` for beyond-EOF fault checks.
+fn file_size_of(file: &Arc<SpinLock<OpenFile>>) -> u64 {
+    vnode_size(&file.lock().vnode)
 }
 
 /// Reads up to `buf.len()` bytes at absolute file offset `off` into `buf`,
@@ -481,35 +491,18 @@ fn read_file_range(
     read_vnode_snapshot(file, off, buf, false)
 }
 
-/// Fault-around bulk prefetch (Ferrite/Linux filemap_fault shape): one
-/// ranged read fills the whole 64KiB block's missing DSO-cache pages,
-/// so the per-neighbour installs below all take the cache-hit path
-/// instead of paying a device round-trip + ext4 walk per page.
-/// Prefetch inserts cache entries only (no PTEs); the install path
-/// owns reverification/flags/COW marking as before. Prefetched refs
-/// are dropped immediately (entries stay resident, reclaimable).
-fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
-    let (file, vma_off, page) = match snap {
-        FileSnap::File { file, vma_off, page } => (file, *vma_off, *page),
-        _ => return,
-    };
-    let Some(cache_id) = vnode_cache_id(&file.lock().vnode) else {
-        return;
-    };
-    let cache_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> =
-        match &file.lock().vnode {
-            VNode::FsNode { node, .. } => Some(node.clone()),
-            _ => None,
-        };
-    let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
-    let block_base = fault_page & !0x3FFFFu64;
-    let back = (fault_page - block_base) / PAGE_SIZE as u64;
-    let Some(first_page) = page.checked_sub(back) else { return };
-    let block_off = match vma_off.checked_add(first_page.saturating_mul(PAGE_SIZE as u64)) {
-        Some(v) => v,
-        None => return,
-    };
-    let fsize = file_size_of(file);
+/// Prefetch one 256 KiB cache block starting at file offset `block_off`
+/// (bounded by `fsize`): read the block's missing pages in one ranged
+/// read and insert them into the DSO cache. No PTEs are touched.
+/// Prefetched refs are dropped immediately (entries stay resident,
+/// reclaimable).
+fn prefetch_block(
+    file: &Arc<SpinLock<OpenFile>>,
+    cache_id: u64,
+    cache_node: Option<Arc<dyn crate::fs::vfs::FileNode>>,
+    block_off: u64,
+    fsize: u64,
+) {
     if block_off >= fsize {
         return;
     }
@@ -519,14 +512,17 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
         return;
     }
     let mask = dsocache::contains_mask(cache_id, block_off, npages);
-    if npages >= 64 && mask == u64::MAX { return; }
-    if mask == (1u64 << npages) - 1 {
+    // `1 << 64` would overflow the shift for a full block; compare the
+    // full-block case against u64::MAX explicitly.
+    let all_present = if npages >= 64 {
+        mask == u64::MAX
+    } else {
+        mask == (1u64 << npages) - 1
+    };
+    if all_present {
         return;
     }
     let first_miss = mask.trailing_ones();
-    let last_miss = npages - 1 - mask.reverse_bits().trailing_zeros().min(npages - 1);
-    // (reverse_bits trick over u32 gives highest set bit position;
-    // recompute directly for clarity/safety:)
     let mut last_miss = first_miss;
     for i in first_miss..npages {
         if mask & (1 << i) == 0 {
@@ -560,7 +556,6 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
         }
     };
     let mut slot = 0usize;
-    let mut off = block_off;
     for i in 0..npages {
         let page_off = block_off + i as u64 * PAGE_SIZE as u64;
         if page_off >= end {
@@ -595,9 +590,64 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
                 dsocache::release(cache_id, page_off);
             }
         }
-        off = page_off;
     }
-    let _ = off;
+}
+
+/// Fault-around bulk prefetch (Ferrite/Linux filemap_fault shape): one
+/// ranged read fills the whole 256 KiB block's missing DSO-cache pages,
+/// so the per-neighbour installs below all take the cache-hit path
+/// instead of paying a device round-trip + ext4 walk per page.
+fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
+    let (file, vma_off, page) = match snap {
+        FileSnap::File { file, vma_off, page } => (file, *vma_off, *page),
+        _ => return,
+    };
+    let Some(cache_id) = vnode_cache_id(&file.lock().vnode) else {
+        return;
+    };
+    let cache_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> =
+        match &file.lock().vnode {
+            VNode::FsNode { node, .. } => Some(node.clone()),
+            _ => None,
+        };
+    let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
+    let block_base = fault_page & !0x3FFFFu64;
+    let back = (fault_page - block_base) / PAGE_SIZE as u64;
+    let Some(first_page) = page.checked_sub(back) else { return };
+    let block_off = match vma_off.checked_add(first_page.saturating_mul(PAGE_SIZE as u64)) {
+        Some(v) => v,
+        None => return,
+    };
+    prefetch_block(file, cache_id, cache_node, block_off, file_size_of(file));
+}
+
+/// Prefetch the DSO-cache pages of `file` covering [offset, offset+len)
+/// without touching any page table. Shared by the demand-fault
+/// fault-around path and process_madvise(MADV_WILLNEED) on a remote
+/// process (which must never write the target's PTEs). Reads run in
+/// 256 KiB blocks; a failed read skips the block.
+pub fn prefetch_file_range(file: &Arc<SpinLock<OpenFile>>, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let Some(cache_id) = vnode_cache_id(&file.lock().vnode) else {
+        return;
+    };
+    let cache_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> =
+        match &file.lock().vnode {
+            VNode::FsNode { node, .. } => Some(node.clone()),
+            _ => None,
+        };
+    let fsize = file_size_of(file);
+    let end = offset.checked_add(len).map_or(fsize, |e| e.min(fsize));
+    if offset >= end {
+        return;
+    }
+    let mut block = offset & !0x3FFFFu64;
+    while block < end {
+        prefetch_block(file, cache_id, cache_node.clone(), block, fsize);
+        block += 0x40000;
+    }
 }
 
 /// File-backed demand fault: map the faulted page.
@@ -882,6 +932,11 @@ fn file_demand_paging_fault(
         }
 
         let new_frame = {
+            // No-preempt across acquire+alloc+copy+guard-drop: the
+            // trait guard drops at alloc_pages return, before this
+            // FRAME guard drops -- a tick in that window deschedules
+            // the holder with FRAME held (v122 FF deadlock shape).
+            let _np = crate::memory::frame::FrameNoPreempt::new();
             let f = {
                 let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
                 match alloc.alloc_pages(1, PAGE_SIZE) {
@@ -932,6 +987,7 @@ fn file_demand_paging_fault(
 
         let canonical = dsocache::retain(cache_id, page_offset, new_frame, cache_node);
         if canonical != new_frame {
+            let _np = crate::memory::frame::FrameNoPreempt::new();
             let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
             alloc.dealloc_pages(new_frame, 1);
             drop(alloc);
@@ -1021,10 +1077,17 @@ pub fn dispatch_demand_fault(
         },
     };
     let mm_arc = crate::memory::space::fault_mm_lock_arc();
-    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
-    let (snap, prot, is_private, vma_start, vma_end) = match snapshot_file_vma(mm, cr2) {
-        None => return DispatchRes::NotFile,
-        Some(found) => found,
+    // Snapshot under the read lock only. The prefetch below performs file
+    // I/O that can park on a device read, and holding the mm read across
+    // that park is the documented leak window: a thread purged while
+    // parked never unwinds, so its guard is lost forever (the [mmtrail]
+    // TO-USER-RESUME evidence). Install phases re-acquire below.
+    let (snap, prot, is_private, vma_start, vma_end) = {
+        let _g = mm_arc.as_ref().map(|l| l.read());
+        match snapshot_file_vma(mm, cr2) {
+            None => return DispatchRes::NotFile,
+            Some(found) => found,
+        }
     };
     if prot == 0 {
         // PROT_NONE file mapping: SIGSEGV, never install.
@@ -1036,17 +1099,42 @@ pub fn dispatch_demand_fault(
         prefetch_fault_block(&snap, cr2);
         drop(_pf_pre);
     }
+    // Re-acquire for the cache insert / PTE install. The VMA may have
+    // changed while unlocked: revalidate the snapshot identity and fail
+    // closed instead of installing into a different mapping.
+    let _mm_guard = mm_arc.as_ref().map(|l| l.read());
+    if !reverified(mm, cr2, &snap) {
+        crate::dprintln!("[filefault] dispatch reverify failed cr2={:#x}", cr2);
+        return DispatchRes::Failed;
+    }
     if file_demand_paging_fault(mm, &snap, prot, is_private, cr2, true) {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
         // of the 64 KiB block containing the faulting page. Sequential
         // access (the common case) turns 16 faults + driver round-trips
         // into one; each neighbour is identity-checked against the same
         // file snap and skipped if already present or outside the VMA.
+        let _pf_around = crate::prof::span(crate::prof::P::FaultAround);
         let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
         let block_base = fault_page & !0x3FFFFu64;
         for i in 0..64u64 {
             let addr = block_base + i * PAGE_SIZE as u64;
             if addr == fault_page {
+                continue;
+            }
+            // Present-probe skip (fault-around optimization): most
+            // neighbours in a sweep are already installed by earlier
+            // fault-around passes; probing the leaf (lock-free HHDM
+            // walk) avoids the full cache-retain + install-call +
+            // release round-trip per present neighbour. CR3 here is
+            // the faulting mm's by dispatch contract (PF context /
+            // fault stash), and the mm-read lock held across the
+            // whole dispatch keeps prot/presence stable.
+            if crate::memory::space::probe_leaf_pte(
+                crate::arch::x86_64::cpu::read_cr3(),
+                addr,
+            )
+            .map_or(false, |(flags, _)| flags & 1 != 0)
+            {
                 continue;
             }
             // Neighbour contention just skips this neighbour (the faulting
@@ -1121,6 +1209,7 @@ pub fn dispatch_demand_fault(
                 crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
             }
         }
+        drop(_pf_around);
         DispatchRes::Handled
     } else {
         #[cfg(feature = "dsp_verbose")]

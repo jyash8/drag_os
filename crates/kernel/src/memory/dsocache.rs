@@ -216,6 +216,43 @@ pub fn cache_len() -> usize {
     DSO_CACHE.lock().len()
 }
 
+/// cachestat(2) counters for one file's page range. Only `nr_cache` and
+/// (structurally, since nothing ever sets CachedPage.dirty) `nr_dirty`
+/// are real; the remaining fields are untracked zeros: there is no
+/// writeback-in-flight state (writes are synchronous inside
+/// `node.write_at`), and eviction keeps no shadow history.
+#[derive(Default)]
+pub struct CachestatCounts {
+    pub nr_cache: u64,
+    pub nr_dirty: u64,
+    pub nr_writeback: u64,
+    pub nr_evicted: u64,
+    pub nr_recently_evicted: u64,
+}
+
+/// Count cached pages of `inode` whose byte offsets fall in [start,end).
+/// Keys are (inode, byte offset) pairs, so the range bounds are page-
+/// aligned byte offsets (never page numbers).
+pub fn stats_for_range(inode: u64, start: u64, end: u64) -> CachestatCounts {
+    let mut c = CachestatCounts::default();
+    if end <= start {
+        return c;
+    }
+    let first = start & !(PAGE_SIZE as u64 - 1);
+    let last = (end - 1) & !(PAGE_SIZE as u64 - 1);
+    let cache = DSO_CACHE.lock();
+    for (&(ino, off), e) in cache.range((inode, first)..) {
+        if ino != inode || off > last {
+            break;
+        }
+        c.nr_cache += 1;
+        if e.dirty {
+            c.nr_dirty += 1;
+        }
+    }
+    c
+}
+
 /// Evicts up to `n` cache entries that have `refs == 0` (not currently mapped
 /// by any process), choosing the least-recently-accessed first (LRU by
 /// `access_count`). Returns the evicted frames; the caller must dealloc them

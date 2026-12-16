@@ -3,7 +3,7 @@
 
 #![allow(unused)]
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::arch::sync::spinlock::SpinLock;
 
@@ -76,9 +76,3 @@ impl Default for DmaFence {
     }
 }
 
-/// Sync file: exportable fence file descriptor handle.
-/// Mirrors Linux `sync_file` (drivers/dma-buf/sync_file.c).
-pub struct SyncFile {
-    pub fence: Arc<DmaFence>,
-    pub fd: i32,
-}

@@ -663,3 +663,11 @@ live test).
 - `cargo check`, kernel link, and any QEMU run remain owed at
   integration (steps 3–4 above); nothing in this slice was
   compiled into a kernel image.
+
+## Known source-compatibility divergences (F1)
+
+- `spin_lock_irqsave`: the DragOS KPI header accepts BOTH the Linux
+  2-arg macro form `spin_lock_irqsave(lock, flags)` and the KPI 1-arg
+  form returning the flags word (`spinlock.h` macro dispatch over
+  `kpi_spin_lock_irqsave`). Drivers written against upstream Linux
+  source compile unchanged; the 1-arg form remains for in-tree use.

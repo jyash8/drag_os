@@ -1,7 +1,16 @@
 use super::*;
 
 pub(super) fn sys_rt_sigaction(sig: i32, act: *const SigAction, oldact: *mut SigAction) -> u64 {
-    if sig < 1 || sig > 31 || sig == 9 || sig == 19 {
+    // Linux valid_signal() is 1..=_NSIG (64 on x86-64): 32/33 are glibc's
+    // SIGCANCEL/SIGSETXID and 34..=64 are RT signals. The disposition
+    // table has a slot for every one of them (indexed sig-1).
+    if sig < 1 || sig > crate::tasks::NSIG {
+        return EINVAL;
+    }
+    // Linux do_sigaction(): installing a disposition for SIGKILL/SIGSTOP is
+    // EINVAL (they can be neither caught nor ignored), but querying them
+    // (act == NULL) succeeds.
+    if act as u64 != 0 && (sig == SIGKILL || sig == SIGSTOP) {
         return EINVAL;
     }
     let t = crate::tasks::current_thread().expect("sys_rt_sigaction: no current thread");
@@ -65,6 +74,7 @@ pub(super) fn sys_rt_sigreturn() -> ! {
 
     let mc = unsafe { &(*sf).uc.uc_mcontext };
     let mask = unsafe { (*sf).uc.uc_sigmask };
+    let uc_stack = unsafe { (*sf).uc.uc_stack };
 
     if mc.rip == 0 {
         crate::println!("sys_rt_sigreturn: attempted to return to RIP = 0! Exiting thread cleanly.");
@@ -85,12 +95,22 @@ pub(super) fn sys_rt_sigreturn() -> ! {
 
     let frame = {
         let t = crate::tasks::current_thread().expect("rt_sigreturn: no thread");
-        t.lock().sigmask = mask;
-        let stack_top = t.lock().kernel_stack_top;
+        let mut g = t.lock();
+        // Linux restore_altstack(): re-apply the ucontext's saved alternate
+        // stack settings. This is what re-arms an SS_AUTODISARM stack that
+        // delivery disarmed; errors (EPERM when returning onto a stack we are
+        // still on without SS_AUTODISARM) are squashed exactly like Linux.
+        let _ = crate::tasks::do_sigaltstack(&mut *g, Some(uc_stack), rsp);
+        // Linux set_current_blocked(): KILL/STOP bits restored from a
+        // (possibly hand-crafted) sigframe are silently dropped.
+        g.sigmask = mask & !crate::tasks::SIG_KILLSTOP_MASK;
+        let stack_top = g.kernel_stack_top;
         stack_top - THREAD_FRAME_SIZE
     };
 
     let f = frame as *mut u64;
+    // TEMP-DIAG (T2): this rewrites the whole saved iretq frame.
+    crate::tasks::stamp_frame_writer(frame, crate::tasks::FRAME_WRITER_SIGRETURN);
     unsafe {
         *f.add(0) = mc.rax;
         *f.add(1) = mc.rbx;
@@ -137,7 +157,11 @@ pub(super) fn sys_rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64, si
         if !validate_user_read_range(set as u64, core::mem::size_of::<u64>()) {
                 return EFAULT;
         }
-        let new_mask = unsafe { *set };
+        // Linux sigprocmask(2): "It is not possible to block SIGKILL or
+        // SIGSTOP. Attempts to do so are silently ignored." The kernel
+        // does sigdelsetmask(&newset, sigmask(SIGKILL) | sigmask(SIGSTOP))
+        // before applying `how`.
+        let new_mask = unsafe { *set } & !crate::tasks::SIG_KILLSTOP_MASK;
         match how {
             0 => t.lock().sigmask |= new_mask,
             1 => t.lock().sigmask &= !new_mask,
@@ -156,44 +180,43 @@ pub(super) fn sys_rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64, si
 }
 
 pub(super) fn sys_sigaltstack(ss_ptr: u64, oss_ptr: u64) -> u64 {
-    const SS_DISABLE: i32 = 1;
-    const SS_ONSTACK: i32 = 2;
-
+    // Linux sigaltstack(2): copy the new settings in FIRST (EFAULT before any
+    // semantic check), apply do_sigaltstack, and copy the old settings out
+    // only when it succeeded. `sp` is the user stack pointer of this call:
+    // SS_ONSTACK is derived from it (Linux sas_ss_flags), never stored.
+    let sp = crate::smp::with_cpu_state(|state| state.user_stack);
     let t = crate::tasks::current_thread().expect("sys_sigaltstack: no current thread");
 
-    // If oss_ptr is non-null, return the current alt stack settings.
-    if oss_ptr as u64 != 0 {
-        if !validate_user_write_range(oss_ptr as u64, core::mem::size_of::<crate::arch::x86_64::abi::StackT>()) {
+    let new_ss = if ss_ptr != 0 {
+        if !validate_user_read_range(
+            ss_ptr,
+            core::mem::size_of::<crate::arch::x86_64::abi::StackT>(),
+        ) {
+            return EFAULT;
+        }
+        Some(unsafe { *(ss_ptr as *const crate::arch::x86_64::abi::StackT) })
+    } else {
+        None
+    };
+
+    let old_ss = {
+        let mut g = t.lock();
+        match crate::tasks::do_sigaltstack(&mut *g, new_ss, sp) {
+            Ok(old) => old,
+            Err(errno) => return errno,
+        }
+    };
+
+    if oss_ptr != 0 {
+        if !validate_user_write_range(
+            oss_ptr,
+            core::mem::size_of::<crate::arch::x86_64::abi::StackT>(),
+        ) {
             return EFAULT;
         }
         unsafe {
-            *(oss_ptr as *mut crate::arch::x86_64::abi::StackT) = t.lock().alt_stack;
+            *(oss_ptr as *mut crate::arch::x86_64::abi::StackT) = old_ss;
         }
-    }
-
-    // If ss_ptr is non-null, set the new alt stack.
-    if ss_ptr as u64 != 0 {
-        if !validate_user_read_range(ss_ptr as u64, core::mem::size_of::<crate::arch::x86_64::abi::StackT>()) {
-            return EFAULT;
-        }
-        let new_ss = unsafe { *(ss_ptr as *const crate::arch::x86_64::abi::StackT) };
-
-        // ss_flags must only contain SS_DISABLE (bits 0), SS_ONSTACK is read-only.
-        if new_ss.ss_flags & !(SS_DISABLE) != 0 {
-            return EINVAL;
-        }
-
-        // If currently on the alternate stack (SS_ONSTACK), cannot replace it.
-        if t.lock().alt_stack.ss_flags & SS_ONSTACK != 0 {
-            return EPERM;
-        }
-
-        // ss_size must be at least MINSIGSTKSZ (2048) if not disabling.
-        if new_ss.ss_flags & SS_DISABLE == 0 && new_ss.ss_size < 2048 {
-            return ENOMEM;
-        }
-
-        t.lock().alt_stack = new_ss;
     }
 
     crate::tasks::set_current_thread(Some(t));
@@ -239,7 +262,10 @@ pub(super) fn sys_rt_sigtimedwait(
     if info_ptr != 0 && !validate_user_write_range(info_ptr, 128) {
         return EFAULT;
     }
-    let set = unsafe { *(set_ptr as *const u64) };
+    // Linux do_sigtimedwait(): sigdelsetmask(&these, sigmask(SIGKILL) |
+    // sigmask(SIGSTOP)) before inverting the set into a temporary block set
+    // -- KILL/STOP cannot be synchronously waited for.
+    let set = unsafe { *(set_ptr as *const u64) } & !crate::tasks::SIG_KILLSTOP_MASK;
     let infinite = timeout_ptr == 0;
     let deadline: u64 = if infinite {
         u64::MAX
@@ -313,7 +339,9 @@ pub(super) fn sys_rt_sigtimedwait(
                         p.pending &= !(1u64 << (signo - 1));
                     } else {
                         let g = t.lock();
-                        let deliverable = (g.pending | p.pending) & !g.sigmask;
+                        // KILL/STOP are exempt from the mask (never blockable).
+                        let deliverable = (g.pending | p.pending)
+                            & (!g.sigmask | crate::tasks::SIG_KILLSTOP_MASK);
                         intr = deliverable & !set != 0;
                     }
                 }

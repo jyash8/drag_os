@@ -7,14 +7,39 @@ edition = "2024"
 font8x8 = { version = "0.3.1", default-features = false, features=["unicode"] }
 nerdfont-bitmap = { path = "../nerdfont-bitmap" }
 goblin = { version = "0.10.7", default-features = false, features = ["alloc", "endian_fd", "elf32", "elf64"] }
-linked_list_allocator = "0.10.6"
+drivers-net = { path = "../drivers-net" }
+hwmon = { path = "../hwmon" }
+kernel-hal = { path = "../kernel-hal" }
 shared = { path="../shared" }
 drm-uapi = { path = "../drm-uapi" }
 linuxkpi = { path = "../linuxkpi" }
 fs-core = { path = "../fs-core" }
 acpi = "6.1.1"
 aml = "0.16.4"
-smoltcp = { version = "0.11", default-features = false, features = ["alloc", "proto-ipv4", "socket-tcp", "socket-udp", "medium-ethernet"] }
+# smoltcp 0.11 feature names are exact (checked against the crate's
+# Cargo.toml): there is no `proto-icmp` (ICMP lives inside proto-ipv4 /
+# proto-ipv6) and no `multicast` (IPv4 group membership is `proto-igmp`
+# plus `socket-udp`; the iface join API is always compiled). Fragmentation
+# features are `proto-ipv4-fragmentation` / `proto-ipv6-fragmentation`.
+# socket-icmp backs raw ICMP echo sockets; socket-dhcpv4 is only used by
+# the `net-dhcp` kernel feature (see net/mod.rs), but the feature is
+# cheap and keeps the DHCP socket type available.
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "proto-ipv4",
+    "proto-ipv6",
+    "proto-ipv4-fragmentation",
+    "proto-ipv6-fragmentation",
+    # Four concurrent reassembly buffers: smoltcp's default is 1, so two
+    # interleaved fragmented datagrams would evict each other.
+    "reassembly-buffer-count-4",
+    "multicast",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dhcpv4",
+    "medium-ethernet",
+] }
 
 [features]
 default = []
@@ -23,9 +48,20 @@ dsp_verbose = []
 trace_syscalls = []
 # /proc/prof cycle-counter spans (crates/kernel/src/prof.rs); zero-cost when off
 prof = []
+# Optional DHCPv4 client on the interface (net/mod.rs). Off by default:
+# the static 10.0.2.15/24 configuration is what every test expects.
+# Enable with `DRAGOS_KERNEL_FEATURES=net-dhcp cargo run -p tools -- build`.
+net-dhcp = []
 # LinuxKPI C virtio-net oracle owns the NIC instead of the Rust driver
 # (stage-1 live bring-up; see crates/kernel/src/linuxkpi/). Off by default.
 oracle-net = []
+# TEMP-DIAG hot-path instrumentation (spinlock holder rip/file/rsp
+# stores, RAWSPIN dump, tick/sched traces). Detector inputs
+# (holder_tid/cpu/line/name) are always-on and NOT gated by this.
+# Default OFF: build with `DRAGOS_KERNEL_FEATURES=diag cargo run -p tools
+# -- build-kernel` (or `cargo build -p kernel --features diag ...`) for
+# FF/diag runs that need the hot-path traces.
+diag = []
 
 [profile.dev]
 panic = "abort"

@@ -21,6 +21,7 @@ COMMANDS:
     run / qemu          Launch QEMU (2GB RAM, SMP 2, VirtIO, Audio)
     ssh [ARGS...]       SSH into DragOS kernel over forwarded port 2222
     test [NAME]         Run automated test suite (e.g. `test all`, `test fork_test`);
+    screendump [PATH]   Capture the running QEMU's screen to a PPM (via QMP)
                         `test --fast` scales all timeouts to half
 
 OPTIONS:
@@ -52,6 +53,20 @@ fn main() {
             if let Err(e) = builder::build_all(&root) {
                 eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
                 exit(1);
+            }
+        }
+        "screendump" => {
+            // Capture the running QEMU's screen (see qemu::screendump).
+            let path = args
+                .get(1)
+                .map(|a| a.as_str())
+                .unwrap_or("/tmp/dragos-screen.ppm");
+            match qemu::screendump(path) {
+                Ok(()) => println!("screendump -> {path}"),
+                Err(e) => {
+                    eprintln!("\x1b[31m[ERROR] {e}\x1b[0m");
+                    exit(1);
+                }
             }
         }
         "build-fs" => {

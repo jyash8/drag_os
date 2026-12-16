@@ -137,6 +137,7 @@
 
 # ── Build-fs transient metadata ─────────────────────────────────────────────
 /.build-fs.manifest
+/.build-fs.disk-stamp
 /.build-fs.manifest.new
 /.build-fs.manifest.old
 /.build-fs.tar.sha256
@@ -193,3 +194,7 @@ initrd/video_probe
 initrd/*.so
 initrd/lib*.so
 initrd/ld-linux-*
+
+# ── OpenCode project config (local-only machine policy, not source) ──
+/.opencode/
+/.build-fs.disk-stamp

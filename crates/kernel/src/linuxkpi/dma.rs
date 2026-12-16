@@ -14,17 +14,21 @@
 //!   does the same frame allocation (phys-only return); this file
 //!   calls `FRAME_ALLOCATOR` directly so alloc/free stay visibly
 //!   paired and checked in one place.
-//! - `dma_map_single` returns `cpu_virt - HHDM_BASE` and **only**
-//!   accepts HHDM-addressed buffers. A heap (`kmalloc`) pointer is
-//!   rejected with `DMA_MAPPING_ERROR`: heap addresses are not
-//!   `HHDM_BASE + phys` for their true physical frame, so mapping
-//!   them under the identity model would hand the device a bogus
-//!   bus address. Drivers must map coherent allocations (or other
-//!   explicitly HHDM frames) in v1; a page-table-walk translation
-//!   for arbitrary kernel buffers is future IOMMU-model work.
-//!   This is the one deliberate divergence from Linux that the
-//!   identity model forces, and it fails loudly at probe time
-//!   instead of programming a device with a wrong address.
+//! - `dma_map_single` translates the buffer's kernel virtual address
+//!   to its physical address by walking the **current** address
+//!   space's page tables (`Mapper::translate` over `read_cr3()`): the
+//!   kernel half of every address space is shared, so this resolves
+//!   the HHDM direct map, slab/heap blocks, the vmalloc window,
+//!   module text and device MMIO alike. It validates that the whole
+//!   `[ptr, ptr + size)` range is mapped and physically **contiguous**
+//!   (the identity model hands the device one bus address for the
+//!   range, so a range spanning non-adjacent frames would make the
+//!   device read/write the wrong memory) and returns the physical
+//!   base address. Any failure returns `DMA_MAPPING_ERROR`. The old
+//!   `ptr - HHDM_BASE` shortcut was only correct for the direct map and
+//!   silently mis-mapped every other kernel VA (heap blocks included,
+//!   since the slab hands out HHDM aliases of buddy frames); the walk
+//!   is the general translation and takes no locks.
 //! - Streaming syncs validate their arguments (overflow, bogus
 //!   direction, `DMA_MAPPING_ERROR` handle) and are then true
 //!   no-ops: x86 DMA is cache-coherent and the mapping is identity,
@@ -62,7 +66,7 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::Ordering;
 
-use shared::memory::address::{PhysAddr, PAGE_SIZE};
+use shared::memory::address::{PhysAddr, VirtAddr, PAGE_SIZE};
 use shared::memory::allocator::FrameAllocator;
 
 /// Mirror of `dma_addr_t` (types.h): a physical (bus) address here.
@@ -98,6 +102,55 @@ fn pages_for(size: usize) -> Option<usize> {
 
 fn hhdm() -> u64 {
     shared::boot::boot_info::HHDM_BASE.0
+}
+
+/// Physical address backing kernel virtual address `virt`, from the
+/// current address space's page tables. The kernel half of the PML4 is
+/// shared by every address space (AGENTS.md §16.5), so this is valid in
+/// process context as well as on a kernel thread. Returns `None` for an
+/// unmapped address (or a NULL page-table entry anywhere on the walk).
+///
+/// No lock is taken: page-table walks are plain reads under the mapper
+/// contract; the caller owns the buffer being translated, so its
+/// mapping cannot be torn down concurrently.
+fn phys_of(virt: u64) -> Option<u64> {
+    if virt == 0 {
+        return None;
+    }
+    let cr3 = crate::arch::x86_64::cpu::read_cr3();
+    let mapper = crate::memory::space::mapper_for(cr3);
+    mapper.translate(VirtAddr(virt)).map(|p| p.as_u64())
+}
+
+/// Translate `[ptr, ptr + size)` for the identity DMA model: every page
+/// of the range must be mapped and the physical frames must be
+/// contiguous, in order. Returns the bus address (the physical address
+/// of `ptr`) or `None` when any page is unmapped or the range is not
+/// physically contiguous. `None` is what makes the device-visible
+/// address honest: a multi-page mapping over non-adjacent frames would
+/// hand the device an address that names the wrong memory past the
+/// first page.
+fn dma_addr_for(ptr: *mut c_void, size: usize) -> Option<DmaAddr> {
+    if ptr.is_null() || size == 0 {
+        return None;
+    }
+    let virt = ptr as usize as u64;
+    let end = virt.checked_add(size as u64)?;
+    let base = phys_of(virt)?;
+    let mut expected = base;
+    let mut va = virt;
+    let page_size = PAGE_SIZE;
+    while va < end {
+        let page_rem = page_size - (va & (page_size - 1));
+        let chunk = core::cmp::min(page_rem, end - va);
+        let phys = phys_of(va)?;
+        if phys != expected {
+            return None;
+        }
+        expected = expected.checked_add(chunk)?;
+        va += chunk;
+    }
+    Some(base)
 }
 
 /// `void *dma_alloc_coherent(struct device *dev, size_t size,
@@ -188,10 +241,10 @@ pub extern "C" fn dma_free_coherent(
 
 /// `dma_addr_t dma_map_single(struct device *dev, void *ptr,
 /// size_t size, enum dma_data_direction direction)`
-/// (dma-mapping.h) — identity-map an HHDM buffer for the device.
+/// (dma-mapping.h) — identity-map a kernel buffer for the device.
 /// Returns `DMA_MAPPING_ERROR` on NULL `ptr`, zero `size`, invalid
-/// direction, a non-HHDM pointer, or address-range overflow (see
-/// module docs for the HHDM-only restriction).
+/// direction, an unmapped page, address-range overflow, or a range
+/// whose frames are not physically contiguous (see module docs).
 ///
 /// # Safety (caller contract, per the header)
 /// A successful mapping must be released with `dma_unmap_single`
@@ -204,17 +257,13 @@ pub extern "C" fn dma_map_single(
     size: usize,
     direction: c_int,
 ) -> DmaAddr {
-    if ptr.is_null() || size == 0 || !valid_direction(direction) {
+    if !valid_direction(direction) {
         return DMA_MAPPING_ERROR;
     }
-    let virt = ptr as usize as u64;
-    let Some(phys) = virt.checked_sub(hhdm()) else {
-        return DMA_MAPPING_ERROR;
-    };
-    if phys.checked_add(size as u64).is_none() {
-        return DMA_MAPPING_ERROR;
+    match dma_addr_for(ptr, size) {
+        Some(phys) => phys,
+        None => DMA_MAPPING_ERROR,
     }
-    phys
 }
 
 /// Shared argument validation for the void streaming calls (no
@@ -283,4 +332,83 @@ pub extern "C" fn dma_sync_single_for_device(
 ) {
     validate_streaming("dma_sync_single_for_device", dma_addr, size, direction);
     core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// `dma_addr_t dma_map_page(struct device *dev, struct page *page,
+/// size_t offset, size_t size, enum dma_data_direction direction)`
+/// (dma-mapping.h) - map a page range: `page_address(page) + offset`
+/// through [`dma_map_single`] (identity model, HHDM-only - see module
+/// docs). Returns `DMA_MAPPING_ERROR` for a NULL page or when the
+/// underlying map rejects the range.
+///
+/// # Safety (caller contract, per the header)
+/// `page` must be a live page; a successful mapping is released with
+/// [`dma_unmap_page`] using the same size/direction.
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_map_page(
+    dev: *mut c_void,
+    page: *mut c_void,
+    offset: usize,
+    size: usize,
+    direction: c_int,
+) -> DmaAddr {
+    if page.is_null() {
+        return DMA_MAPPING_ERROR;
+    }
+    let virt = super::mm::page_address(page as *const super::mm::Page) as usize;
+    if virt == 0 {
+        return DMA_MAPPING_ERROR;
+    }
+    let Some(offset_virt) = virt.checked_add(offset) else {
+        return DMA_MAPPING_ERROR;
+    };
+    dma_map_single(dev, offset_virt as *mut c_void, size, direction)
+}
+
+/// `void dma_unmap_page(struct device *dev, dma_addr_t dma_address,
+/// size_t size, enum dma_data_direction direction)` (dma-mapping.h) -
+/// release a [`dma_map_page`] mapping. Identity model: validated no-op,
+/// exactly like `dma_unmap_single`.
+///
+/// # Safety (caller contract, per the header)
+/// `dma_address`/`size`/`direction` must match a successful
+/// `dma_map_page` mapping.
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_unmap_page(
+    dev: *mut c_void,
+    dma_address: DmaAddr,
+    size: usize,
+    direction: c_int,
+) {
+    dma_unmap_single(dev, dma_address, size, direction);
+}
+
+/// `int dma_mapping_error(struct device *dev, dma_addr_t dma_addr)`
+/// (dma-mapping.h) - nonzero when `dma_addr` is [`DMA_MAPPING_ERROR`].
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_mapping_error(_dev: *mut c_void, dma_addr: DmaAddr) -> c_int {
+    (dma_addr == DMA_MAPPING_ERROR) as c_int
+}
+
+/// `int dma_set_mask_and_coherent(struct device *dev, u64 mask)`
+/// (dma-mapping.h) - set both streaming and coherent DMA masks.
+/// Identity mapping with no IOMMU has no mask register to program;
+/// the only supported question is whether every DMA address fits the
+/// mask. Frames come from below the RAM top (< 4 GiB on this machine
+/// model), so a mask of at least 32 bits is satisfiable and 0 is
+/// `-EINVAL`; anything narrower fails with `-EIO` rather than silently
+/// bouncing (there are no bounce buffers).
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_set_mask_and_coherent(_dev: *mut c_void, mask: u64) -> c_int {
+    const EINVAL: c_int = 22;
+    const EIO: c_int = 5;
+    /// Smallest mask the identity mapping can honour: 32-bit addresses.
+    const MIN_SUPPORTED: u64 = u32::MAX as u64;
+    if mask == 0 {
+        return -EINVAL;
+    }
+    if mask < MIN_SUPPORTED {
+        return -EIO;
+    }
+    0
 }

@@ -73,6 +73,18 @@ pub struct Ext4Fs {
     pub desc_size: u32,
     pub is_64bit: bool,
     pub cache: Arc<BlockCache>,
+    /// The byte source this filesystem reads from. Kept alongside the
+    /// cache so a metadata read that fails its checksum can be re-read
+    /// directly (bypassing a possibly stale/corrupt cache entry) and,
+    /// when the fresh copy verifies, re-installed into the cache.
+    pub reader: Arc<dyn SectorReader>,
+    /// Total blocks in the filesystem, cached at mount. `read_block` /
+    /// `read_blocks_into` reject any request at or past it, so a bogus
+    /// block number from a corrupt inode or group descriptor fails the
+    /// read instead of being truncated to a 32-bit cache key and
+    /// returning some other object's bytes. Geometry is immutable after
+    /// mount, so the copy cannot go stale.
+    pub total_blocks: u64,
     /// An id that is unique among the mounted filesystems.
     ///
     /// The DSO cache is keyed by (cache id, page offset), and the cache id
@@ -93,34 +105,63 @@ pub struct Ext4Fs {
 impl Ext4Fs {
     /// Try to mount an ext4 filesystem from the block device.
     ///
-    /// Reads the superblock at offset 1024, validates the magic number and
+    /// Reads the superblock at offset 1024, validates the geometry and
     /// feature flags, and initialises the filesystem handle.
     ///
-    /// Returns `None` if the superblock is not ext4 or if required incompat
-    /// features are not supported.
+    /// Returns `None` if the superblock is not ext4, is invalid, or uses
+    /// incompat features we do not support.
     pub fn new() -> Option<Arc<Self>> {
+        Self::mount(Arc::new(crate::fs::reader::GlobalReader), true)
+    }
+
+    /// Open an ext4 filesystem from a `SectorReader`. Used for loopback mounts
+    /// where the filesystem lives in a file rather than on the block device.
+    pub fn open(reader: Arc<dyn SectorReader>) -> Option<Arc<Self>> {
+        Self::mount(reader, false)
+    }
+
+    /// Shared mount path for `new`/`open`: read + validate the
+    /// superblock, then hand off to `finish_mount`. `writable` selects
+    /// whether a live journal is kept for the write path.
+    fn mount(reader: Arc<dyn SectorReader>, writable: bool) -> Option<Arc<Self>> {
         // Read 2 sectors (1024 bytes) starting at byte offset 1024.
         let mut buf = alloc::vec![0u8; 1024];
-        crate::drivers::block::read_sector(2, (&mut buf[0..512]).try_into().unwrap()).ok()?;
-        crate::drivers::block::read_sector(3, (&mut buf[512..1024]).try_into().unwrap()).ok()?;
+        reader.read_sectors(2, &mut buf).ok()?;
 
         let sb = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const Superblock) };
 
-        if sb.magic != EXT4_SUPER_MAGIC {
+        // Geometry first: validate() is what makes the block/inode
+        // arithmetic below and in every later read safe (non-zero
+        // divisors, a bounded shift, an inode size that divides a block).
+        if let Err(why) = sb.validate() {
+            crate::dprintln!("[ext4] invalid superblock: {}", why);
             return None;
         }
 
-        if sb.blocks_per_group == 0 || sb.inodes_per_group == 0 {
-            crate::dprintln!("[ext4] invalid blocks/inodes per group (0)");
-            return None;
+        // Then integrity: the checksum covers s_block[0..0x3FC] and is
+        // computed with no filesystem seed mixed in. A mismatch means the
+        // 1024-byte read did not return the superblock that is on disk --
+        // every field above was then parsed from whatever bytes did come
+        // back, so the mount must not proceed on them.
+        if sb.has_metadata_csum() {
+            let stored = sb.checksum;
+            let calc = crc32c::checksum(!0u32, &buf[..0x3FC]);
+            if stored != calc {
+                crate::dprintln!(
+                    "[ext4] superblock checksum mismatch: stored={:#x} computed={:#x}",
+                    stored,
+                    calc
+                );
+                return None;
+            }
         }
 
         // Reject features we do not understand.
         //
         // The set below covers every INCOMPAT bit a stock `mkfs.ext4` turns
         // on, so a normal host-created ext4 image mounts as-is. On a 4K-block
-        // default image that is exactly 0x22C2:
-        //   FILETYPE|EXTENTS|64BIT|FLEX_BG|CSUM_SEED
+        // default image that is exactly 0x32C2:
+        //   FILETYPE|EXTENTS|64BIT|FLEX_BG|ORPHAN_FILE|CSUM_SEED
         //
         // Notes on the less obvious bits:
         //
@@ -130,6 +171,12 @@ impl Ext4Fs {
         //   RECOVER (0x0004)  — filesystem needs JBD2 replay. finish_mount
         //     replays the journal before the fs is handed out; if replay
         //     cannot complete the mount is refused.
+        //   ORPHAN_FILE (0x1000) — the orphan list lives in a dedicated
+        //     inode instead of s_last_orphan. The read path never consults
+        //     it, and our unlink frees blocks/inodes synchronously rather
+        //     than tracking orphans, so ignoring the file is safe: the only
+        //     semantics we skip are crash-time orphan cleanup, which this
+        //     driver never relied on (it writes no orphan list at all).
         //
         // Note that htree/dir_index is *not* gated here: it lives in the
         // COMPAT field (EXT4_FEATURE_COMPAT_DIR_INDEX = 0x0020) and does not
@@ -146,6 +193,7 @@ impl Ext4Fs {
             | EXT4_FEATURE_INCOMPAT_FLEX_BG
             | EXT4_FEATURE_INCOMPAT_RECOVER
             | EXT4_FEATURE_INCOMPAT_META_BG
+            | EXT4_FEATURE_INCOMPAT_ORPHAN_FILE
             | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
 
         let unsupported = sb.feature_incompat & !SUPPORTED_INCOMPAT;
@@ -162,63 +210,7 @@ impl Ext4Fs {
         let groups_count = sb.group_count();
         let desc_size = sb.group_desc_size();
         let is_64bit = sb.is_64bit();
-
-        let cache = Arc::new(BlockCache::new(block_size));
-
-        Self::finish_mount(Arc::new(Self {
-            superblock: SleepMutex::new(sb),
-            block_size,
-            inode_size,
-            groups_count,
-            desc_size,
-            is_64bit,
-            cache,
-            fs_id: crate::fs::vfs::next_dso_id(),
-            journal: SleepMutex::new(None),
-        }), true)
-    }
-
-    /// Open an ext4 filesystem from a `SectorReader`. Used for loopback mounts
-    /// where the filesystem lives in a file rather than on the block device.
-    pub fn open(reader: Arc<dyn SectorReader>) -> Option<Arc<Self>> {
-        // Read 2 sectors (1024 bytes) starting at byte offset 1024.
-        let mut buf = alloc::vec![0u8; 1024];
-        reader.read_sector(2, (&mut buf[0..512]).try_into().unwrap()).ok()?;
-        reader.read_sector(3, (&mut buf[512..1024]).try_into().unwrap()).ok()?;
-
-        let sb = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const Superblock) };
-
-        if sb.magic != EXT4_SUPER_MAGIC {
-            return None;
-        }
-
-        if sb.blocks_per_group == 0 || sb.inodes_per_group == 0 {
-            crate::dprintln!("[ext4] invalid blocks/inodes per group (0)");
-            return None;
-        }
-
-        const SUPPORTED_INCOMPAT: u32 = EXT4_FEATURE_INCOMPAT_FILETYPE
-            | EXT4_FEATURE_INCOMPAT_EXTENTS
-            | EXT4_FEATURE_INCOMPAT_64BIT
-            | EXT4_FEATURE_INCOMPAT_FLEX_BG
-            | EXT4_FEATURE_INCOMPAT_RECOVER
-            | EXT4_FEATURE_INCOMPAT_META_BG
-            | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
-
-        let unsupported = sb.feature_incompat & !SUPPORTED_INCOMPAT;
-        if unsupported != 0 {
-            crate::dprintln!(
-                "[ext4] unsupported incompat features: {:#x}",
-                unsupported
-            );
-            return None;
-        }
-
-        let block_size = sb.block_size();
-        let inode_size = if sb.rev_level >= 1 { sb.inode_size as u32 } else { 128 };
-        let groups_count = sb.group_count();
-        let desc_size = sb.group_desc_size();
-        let is_64bit = sb.is_64bit();
+        let total_blocks = sb.blocks_count();
 
         let cache = Arc::new(BlockCache::new_with_reader(block_size, reader.clone()));
 
@@ -230,9 +222,11 @@ impl Ext4Fs {
             desc_size,
             is_64bit,
             cache,
+            reader,
+            total_blocks,
             fs_id: crate::fs::vfs::next_dso_id(),
             journal: SleepMutex::new(None),
-        }), false)
+        }), writable)
     }
 
     /// Post-construction mount step shared by `new`/`open`: replay a dirty
@@ -290,19 +284,76 @@ impl Ext4Fs {
             return Err(());
         }
         let sb = unsafe { core::ptr::read_unaligned(buf[sb_offset..].as_ptr() as *const Superblock) };
+        // The replayed superblock is about to become the in-memory truth
+        // for every later read; a bad one must refuse the mount here.
+        if sb.magic != EXT4_SUPER_MAGIC || sb.validate().is_err() {
+            return Err(());
+        }
         *self.superblock.lock() = sb;
         Ok(())
     }
 
     /// Read a full block into `buf` (which must be `block_size` bytes).
+    ///
+    /// The block number is bounds-checked against the filesystem's block
+    /// count before the cast to the cache's 32-bit key: a block past the
+    /// end can only come from a corrupt inode or descriptor, and both
+    /// truncating it and reading it would return some other object's
+    /// bytes.
     pub fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() != self.block_size as usize
+            || block > u32::MAX as u64
+            || block >= self.total_blocks
+        {
+            return Err(());
+        }
         self.cache.read_block(block as u32, buf)
     }
 
-    /// Read consecutive blocks into `buf` (len multiple of block_size):
+    /// Read consecutive blocks into `buf` (len must be a block multiple):
     /// one device read per cache-miss run (see BlockCache).
     pub fn read_blocks_into(&self, first_block: u64, buf: &mut [u8]) -> Result<(), ()> {
+        let bs = self.block_size as usize;
+        if buf.len() % bs != 0 {
+            return Err(());
+        }
+        let nblocks = (buf.len() / bs) as u64;
+        if first_block > u32::MAX as u64
+            || first_block
+                .checked_add(nblocks)
+                .map_or(true, |end| end > self.total_blocks)
+        {
+            return Err(());
+        }
         self.cache.read_blocks_into(first_block as u32, buf)
+    }
+
+    /// Read a block straight from the sector reader, bypassing the block
+    /// cache. Used only to re-read a metadata block whose cached copy
+    /// failed its checksum: the cache may be the thing that is wrong, so
+    /// retrying through it would return the same bad bytes.
+    fn read_block_direct(&self, block: u64, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() != self.block_size as usize
+            || block > u32::MAX as u64
+            || block >= self.total_blocks
+        {
+            return Err(());
+        }
+        let sectors_per_block = (self.block_size / 512) as u64;
+        let sector = block.checked_mul(sectors_per_block).ok_or(())?;
+        self.reader.read_sectors(sector, buf).map_err(|_| ())
+    }
+
+    /// Re-install a verified fresh copy of `block` into the block cache
+    /// after its cached copy failed verification.
+    ///
+    /// The bytes are identical to what is on disk, so the entry being
+    /// marked dirty costs at most one redundant write-back of unchanged
+    /// data; it is the only cache write primitive the block cache
+    /// exposes. Leaving the bad entry in place would make every later
+    /// read of this block fail the same way.
+    fn repair_cached_block(&self, block: u64, buf: &[u8]) -> Result<(), ()> {
+        self.cache.write_block(block as u32, buf)
     }
 
     /// Write a full block from `buf`.
@@ -316,6 +367,10 @@ impl Ext4Fs {
         let sb_offset = if self.block_size == 1024 { 0 } else { 1024 };
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(sb_block, &mut buf)?;
+        // The write below is an unaligned 1024-byte store into `buf`.
+        if sb_offset + core::mem::size_of::<Superblock>() > buf.len() {
+            return Err(());
+        }
         unsafe {
             core::ptr::write_unaligned(
                 buf[sb_offset..].as_mut_ptr() as *mut Superblock,
@@ -407,6 +462,98 @@ impl Ext4Fs {
         crc32c::crc32c(&mut csum, &ino.to_le_bytes());
         crc32c::crc32c(&mut csum, &generation.to_le_bytes());
         csum
+    }
+
+    // ── Read-side checksum verification ─────────────────────────────────
+    //
+    // The formulas above are the write half: metadata we modify is
+    // re-checksummed so e2fsck stays happy. The functions below are the
+    // read half, and they exist because a read can be *wrong without
+    // being an error*: a stale block-cache entry or a partial device
+    // transfer returns plausible bytes, and a directory parsed from
+    // them simply stops early (one bad rec_len) -- a partial listing or
+    // a spurious ENOENT, with nothing in the log. A metadata checksum
+    // turns that into a detected mismatch: re-read the block directly
+    // from the device and, if the fresh copy verifies, repair the cache;
+    // if it does not, fail the read loudly.
+    //
+    // What this does NOT catch: a stale-but-self-consistent copy. An
+    // old version of an inode or dirent block carries a checksum that
+    // matches its own (old) bytes. Checksums detect corruption, not
+    // staleness -- for the /bin anomaly that is the right target,
+    // since /bin is never modified after mount.
+
+    /// Whether the on-disk bytes of `ino`'s inode match its stored
+    /// checksum (`ext4_inode_csum`'s layout: the two checksum fields are
+    /// hashed as zero bytes, everything else in order).
+    fn inode_csum_matches(&self, ino: u32, raw: &[u8]) -> bool {
+        if raw.len() < EXT4_GOOD_OLD_INODE_SIZE {
+            return false;
+        }
+        let generation = u32::from_le_bytes(raw[0x64..0x68].try_into().unwrap());
+        let stored_lo = u16::from_le_bytes([raw[0x7C], raw[0x7D]]) as u32;
+        // i_extra_isize only exists in the 128+ extension of the inode.
+        let extra_isize = if raw.len() > EXT4_GOOD_OLD_INODE_SIZE {
+            u16::from_le_bytes([raw[0x80], raw[0x81]]) as usize
+        } else {
+            0
+        };
+        let has_hi = raw.len() > EXT4_GOOD_OLD_INODE_SIZE && extra_isize >= 4;
+        let stored_hi = if has_hi {
+            u16::from_le_bytes([raw[0x82], raw[0x83]]) as u32
+        } else {
+            0
+        };
+        let stored = stored_lo | (stored_hi << 16);
+
+        let mut csum = self.object_csum_seed(ino, generation);
+        crc32c::crc32c(&mut csum, &raw[..0x7C]);
+        crc32c::crc32c(&mut csum, &[0u8, 0u8]);
+        if has_hi {
+            crc32c::crc32c(&mut csum, &raw[0x7E..0x82]);
+            crc32c::crc32c(&mut csum, &[0u8, 0u8]);
+            crc32c::crc32c(&mut csum, &raw[0x84..]);
+        } else {
+            crc32c::crc32c(&mut csum, &raw[0x7E..]);
+        }
+        csum == stored
+    }
+
+    /// Whether `group`'s descriptor bytes match `bg_checksum`
+    /// (`ext4_group_desc_csum` with a metadata_csum seed: group number,
+    /// then the descriptor with its checksum field hashed as zeros).
+    fn group_desc_csum_matches(&self, group: u32, raw: &[u8]) -> bool {
+        if raw.len() < 0x20 {
+            return false;
+        }
+        let stored = u16::from_le_bytes([raw[0x1E], raw[0x1F]]);
+        let mut csum = self.csum_seed();
+        crc32c::crc32c(&mut csum, &group.to_le_bytes());
+        crc32c::crc32c(&mut csum, &raw[..0x1E]);
+        crc32c::crc32c(&mut csum, &[0u8, 0u8]);
+        crc32c::crc32c(&mut csum, &raw[0x20..]);
+        stored == csum as u16
+    }
+
+    /// Checksum state of a full linear directory block: `Some(true)` /
+    /// `Some(false)` when the block ends in a `dir_entry_tail`,
+    /// `None` when it does not (an htree root/index block -- the
+    /// linear scan ignores its contents, so there is nothing to
+    /// protect).
+    fn dir_block_csum(&self, dir_ino: u32, dir: &Inode, blk: &[u8]) -> Option<bool> {
+        let bs = blk.len();
+        if bs < 12 {
+            return None;
+        }
+        let tail = bs - 12;
+        let rec_len = u16::from_le_bytes([blk[tail + 4], blk[tail + 5]]);
+        if rec_len != 12 || blk[tail + 7] != EXT4_FT_DIR_TAIL {
+            return None;
+        }
+        let stored = u32::from_le_bytes(blk[bs - 4..].try_into().unwrap());
+        let mut csum = self.object_csum_seed(dir_ino, dir.generation);
+        crc32c::crc32c(&mut csum, &blk[..bs - 12]);
+        Some(csum == stored)
     }
 
     /// Recompute the checksum of an on-disk directory block and store it in the
@@ -502,18 +649,48 @@ impl Ext4Fs {
 
     /// Read the block group descriptor for group `group`.
     pub fn read_group_desc(&self, group: u32) -> Result<BlockGroupDesc, ()> {
-        let sb = self.superblock.lock();
+        // A descriptor index past the group count can only come from a
+        // corrupt inode number; the GDT arithmetic below would happily
+        // read whatever block it lands on.
+        if group >= self.groups_count {
+            return Err(());
+        }
         let gdt_block = if self.block_size == 1024 { 2 } else { 1 };
         let offset_in_gdt = group as u64 * self.desc_size as u64;
         let block_num = gdt_block + offset_in_gdt / self.block_size as u64;
         let offset_in_block = (offset_in_gdt % self.block_size as u64) as usize;
-        drop(sb);
+        let copy_size = core::cmp::min(self.desc_size as usize, core::mem::size_of::<BlockGroupDesc>());
+        // desc_size is a power of two <= block_size (validated at mount),
+        // so the last descriptor of a block ends exactly at its end.
+        if offset_in_block + self.desc_size as usize > self.block_size as usize {
+            return Err(());
+        }
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(block_num, &mut buf)?;
 
+        if self.has_metadata_csum() {
+            let raw = &buf[offset_in_block..offset_in_block + self.desc_size as usize];
+            if !self.group_desc_csum_matches(group, raw) {
+                crate::dprintln!(
+                    "[ext4] group desc {} checksum mismatch; re-reading block {} directly",
+                    group,
+                    block_num
+                );
+                self.read_block_direct(block_num, &mut buf)?;
+                let raw = &buf[offset_in_block..offset_in_block + self.desc_size as usize];
+                if !self.group_desc_csum_matches(group, raw) {
+                    crate::dprintln!(
+                        "[ext4] group desc {} still corrupt after direct re-read",
+                        group
+                    );
+                    return Err(());
+                }
+                self.repair_cached_block(block_num, &buf)?;
+            }
+        }
+
         let mut desc = BlockGroupDesc::default();
-        let copy_size = core::cmp::min(self.desc_size as usize, core::mem::size_of::<BlockGroupDesc>());
         unsafe {
             core::ptr::copy_nonoverlapping(
                 buf[offset_in_block..].as_ptr(),
@@ -526,24 +703,20 @@ impl Ext4Fs {
 
     /// Write the block group descriptor for group `group`.
     pub fn write_group_desc(&self, group: u32, desc: &BlockGroupDesc) -> Result<(), ()> {
-        let sb = self.superblock.lock();
+        if group >= self.groups_count {
+            return Err(());
+        }
         let gdt_block = if self.block_size == 1024 { 2 } else { 1 };
         let offset_in_gdt = group as u64 * self.desc_size as u64;
         let block_num = gdt_block + offset_in_gdt / self.block_size as u64;
         let offset_in_block = (offset_in_gdt % self.block_size as u64) as usize;
-        drop(sb);
+        let copy_size = core::cmp::min(self.desc_size as usize, core::mem::size_of::<BlockGroupDesc>());
+        if offset_in_block + self.desc_size as usize > self.block_size as usize {
+            return Err(());
+        }
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(block_num, &mut buf)?;
-
-        let copy_size = core::cmp::min(self.desc_size as usize, core::mem::size_of::<BlockGroupDesc>());
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                desc as *const BlockGroupDesc as *const u8,
-                buf[offset_in_block..].as_mut_ptr(),
-                copy_size,
-            );
-        }
 
         // bg_checksum (u16 at 0x1E) covers the whole descriptor with that field
         // zeroed, chained after the filesystem seed and the group number. The
@@ -565,14 +738,17 @@ impl Ext4Fs {
         self.write_block(block_num, &buf)
     }
 
-    /// Index of the first clear (free) bit in `bitmap`, or `None` if full.
+    /// Index of the first clear (free) bit in `bitmap`, or `None` if
+    /// every one of the `valid_bits` meaningful bits is set.
     ///
-    /// Written as a single pipeline over the bitmap's bytes rather than the
-    /// nested `for byte { for bit }` scan it replaces — the same search, with
-    /// the inner loop flattened into a bit scan that only visits non-`0xFF`
-    /// bytes.
-    fn find_free_bit(bitmap: &[u8]) -> Option<usize> {
-        bitmap
+    /// Bits past `valid_bits` correspond to no object (the padding
+    /// e2fsck requires to be set). They are excluded rather than
+    /// relied on being set: handing one out would return a block or
+    /// inode past the group's -- and possibly the filesystem's -- end.
+    fn find_free_bit(bitmap: &[u8], valid_bits: u32) -> Option<usize> {
+        let max_bytes = ((valid_bits as usize) + 7) / 8;
+        let end = core::cmp::min(max_bytes, bitmap.len());
+        bitmap[..end]
             .iter()
             .position(|&byte| byte != 0xFF)
             .and_then(|byte_idx| {
@@ -580,7 +756,8 @@ impl Ext4Fs {
                 // trailing_ones on the inverted byte: the lowest clear bit of
                 // the original, i.e. the first free position in this byte.
                 let bit_idx = (free & 0xFF).trailing_zeros() as usize;
-                Some(byte_idx * 8 + bit_idx)
+                let bit = byte_idx * 8 + bit_idx;
+                if bit as u32 >= valid_bits { None } else { Some(bit) }
             })
     }
 
@@ -630,7 +807,7 @@ impl Ext4Fs {
                 blocks_per_group
             };
 
-            if let Some(bit) = Self::find_free_bit(&buf) {
+            if let Some(bit) = Self::find_free_bit(&buf, valid_bits) {
                 // Found a free block! Mark it as used.
                 Self::test_and_set_bit(&mut buf, bit);
                 // Refresh the padding + bitmap checksum in the descriptor
@@ -695,7 +872,7 @@ impl Ext4Fs {
                 inodes_per_group
             };
 
-            if let Some(bit) = Self::find_free_bit(&buf) {
+            if let Some(bit) = Self::find_free_bit(&buf, valid_bits) {
                 Self::test_and_set_bit(&mut buf, bit);
                 self.commit_bitmap(&mut desc, &mut buf, valid_bits, true);
                 self.write_block(bitmap_block, &buf)?;
@@ -830,17 +1007,64 @@ impl Ext4Fs {
         let inodes_per_group = sb.inodes_per_group;
         drop(sb);
 
+        // Inode numbers are 1-based and must lie inside the table the
+        // group descriptors describe. `ino - 1` on 0 would wrap to a
+        // group no descriptor exists for.
+        if ino == 0 || ino as u64 > self.groups_count as u64 * inodes_per_group as u64 {
+            crate::dprintln!("[ext4] read_inode({}) out of range", ino);
+            return Err(());
+        }
+
         let group = (ino - 1) / inodes_per_group;
         let index = (ino - 1) % inodes_per_group;
 
-        let desc = self.read_group_desc(group)?;
+        let desc = match self.read_group_desc(group) {
+            Ok(d) => d,
+            Err(_) => {
+                crate::dprintln!("[ext4] read_inode({}) group_desc(group={}) failed", ino, group);
+                return Err(());
+            }
+        };
         let table_block = desc.inode_table();
         let byte_offset = index as u64 * self.inode_size as u64;
         let block_num = table_block + byte_offset / self.block_size as u64;
         let offset_in_block = (byte_offset % self.block_size as u64) as usize;
 
+        // inode_size divides block_size (validated at mount), so an
+        // inode never straddles a block boundary.
+        if offset_in_block + self.inode_size as usize > self.block_size as usize {
+            return Err(());
+        }
+
         let mut buf = alloc::vec![0u8; self.block_size as usize];
-        self.read_block(block_num, &mut buf)?;
+        if self.read_block(block_num, &mut buf).is_err() {
+            crate::dprintln!(
+                "[ext4] read_inode({}) read_block({}) failed (table={} idx={})",
+                ino, block_num, table_block, index
+            );
+            return Err(());
+        }
+
+        // A stale or partially-transferred inode-table block parses as a
+        // plausible inode (wrong size, wrong block map) and surfaces far
+        // from here as a truncated directory or a bogus ENOENT. Verify.
+        if self.has_metadata_csum() {
+            let raw = &buf[offset_in_block..offset_in_block + self.inode_size as usize];
+            if !self.inode_csum_matches(ino, raw) {
+                crate::dprintln!(
+                    "[ext4] inode {} checksum mismatch; re-reading block {} directly",
+                    ino,
+                    block_num
+                );
+                self.read_block_direct(block_num, &mut buf)?;
+                let raw = &buf[offset_in_block..offset_in_block + self.inode_size as usize];
+                if !self.inode_csum_matches(ino, raw) {
+                    crate::dprintln!("[ext4] inode {} still corrupt after direct re-read", ino);
+                    return Err(());
+                }
+                self.repair_cached_block(block_num, &buf)?;
+            }
+        }
 
         let mut inode = Inode::default();
         let copy_size = core::cmp::min(self.inode_size as usize, core::mem::size_of::<Inode>());
@@ -860,6 +1084,10 @@ impl Ext4Fs {
         let inodes_per_group = sb.inodes_per_group;
         drop(sb);
 
+        if ino == 0 || ino as u64 > self.groups_count as u64 * inodes_per_group as u64 {
+            return Err(());
+        }
+
         let group = (ino - 1) / inodes_per_group;
         let index = (ino - 1) % inodes_per_group;
 
@@ -868,6 +1096,9 @@ impl Ext4Fs {
         let byte_offset = index as u64 * self.inode_size as u64;
         let block_num = table_block + byte_offset / self.block_size as u64;
         let offset_in_block = (byte_offset % self.block_size as u64) as usize;
+        if offset_in_block + self.inode_size as usize > self.block_size as usize {
+            return Err(());
+        }
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(block_num, &mut buf)?;
@@ -894,8 +1125,13 @@ impl Ext4Fs {
             if offset_in_block + isize <= buf.len() {
                 let raw = &mut buf[offset_in_block..offset_in_block + isize];
                 // i_extra_isize (u16 at 0x80) decides whether the high half of
-                // the checksum is inside this inode at all.
-                let extra_isize = u16::from_le_bytes([raw[0x80], raw[0x81]]) as usize;
+                // the checksum is inside this inode at all. It exists only
+                // when the inode is larger than the 128-byte old format.
+                let extra_isize = if isize > EXT4_GOOD_OLD_INODE_SIZE {
+                    u16::from_le_bytes([raw[0x80], raw[0x81]]) as usize
+                } else {
+                    0
+                };
                 let has_hi = isize > EXT4_GOOD_OLD_INODE_SIZE && extra_isize >= 4;
 
                 raw[0x7C] = 0;
@@ -940,10 +1176,9 @@ impl Ext4Fs {
                 core::mem::transmute(inode.block)
             };
             let bs = self.block_size;
-            let cache = self.cache.clone();
             let result = extents::lookup_extent(&root_data, logical_block, |blk| {
                 let mut buf = alloc::vec![0u8; bs as usize];
-                cache.read_block(blk as u32, &mut buf)?;
+                self.read_block(blk, &mut buf)?;
                 Ok(buf)
             })
             .ok_or(())?;
@@ -963,6 +1198,9 @@ impl Ext4Fs {
                 // A zero pointer is a hole; a failed block read is an error.
                 let read_ptr = |block: u32, index: u32| -> Result<Option<u64>, ()> {
                     if block == 0 { return Ok(None); }
+                    // index is a slot in a p-entry pointer block; a larger
+                    // one would slice past the buffer below.
+                    if index >= p { return Err(()); }
                     let mut buf = alloc::vec![0u8; self.block_size as usize];
                     self.read_block(block as u64, &mut buf)?;
                     let offset = index as usize * 4;
@@ -979,6 +1217,12 @@ impl Ext4Fs {
                         read_ptr(ind1 as u32, rel_idx % p)
                     } else {
                         rel_idx -= p * p;
+                        // Past the triple-indirect range there is no mapping
+                        // at all; without this guard the tind index below
+                        // exceeds a pointer block and read_ptr slices past it.
+                        if rel_idx as u64 >= (p as u64) * (p as u64) * (p as u64) {
+                            return Err(());
+                        }
                         let ind1 = read_ptr(inode.block[14], rel_idx / (p * p))?.ok_or(())?;
                         let ind2 = read_ptr(ind1 as u32, (rel_idx / p) % p)?.ok_or(())?;
                         read_ptr(ind2 as u32, rel_idx % p)
@@ -1039,6 +1283,9 @@ impl Ext4Fs {
     fn free_extent_node(&self, node_data: &[u8]) -> Result<(), ()> {
         let hdr = extents::read_header(node_data, 0);
         if hdr.magic != EXT4_EXT_MAGIC { return Err(()); }
+        // entries comes off the disk: bound it by what this node holds.
+        let capacity = (node_data.len().saturating_sub(extents::HEADER_SIZE)) / extents::ENTRY_SIZE;
+        if hdr.entries as usize > capacity { return Err(()); }
         
         if hdr.depth == 0 {
             // Leaf node: free all extents
@@ -1275,8 +1522,15 @@ impl Ext4Fs {
 
     /// Iterate over directory entries in `inode`, calling `callback` for each.
     ///
-    /// Returns `Ok(())` on success or `Err(())` on I/O error.
-    pub fn iter_dir<F>(&self, inode: &Inode, mut callback: F) -> Result<(), ()>
+    /// `dir_ino` is the inode number `inode` was read from; the directory
+    /// block checksum is seeded with it (and the inode's generation).
+    ///
+    /// Returns `Ok(())` on success (including a callback that asked to
+    /// stop) or `Err(())` on I/O error or an invalid directory block.
+    /// A malformed block is an error, not an early end: silently
+    /// returning the entries parsed before it is exactly how a partial
+    /// listing (or a spurious ENOENT) is produced with nothing logged.
+    pub fn iter_dir<F>(&self, dir_ino: u32, inode: &Inode, mut callback: F) -> Result<(), ()>
     where
         F: FnMut(u32, &str, u8) -> bool, // (inode_num, name, file_type) -> continue?
     {
@@ -1285,33 +1539,121 @@ impl Ext4Fs {
         }
         let size = inode.size() as usize;
         let bs = self.block_size as usize;
+        // An inode whose i_size exceeds the whole filesystem is corrupt;
+        // scanning it would walk millions of hole blocks.
+        if size as u64 > self.total_blocks.saturating_mul(self.block_size as u64) {
+            crate::dprintln!("[ext4] dir ino={} absurd size {}", dir_ino, size);
+            return Err(());
+        }
         let mut buf = alloc::vec![0u8; bs];
 
-        let mut offset = 0;
-        while offset < size {
+        for lb in 0..size.div_ceil(bs) {
+            let offset = lb * bs;
             let chunk = core::cmp::min(bs, size - offset);
-            self.read_inode_data(inode, offset, &mut buf[..chunk])?;
+            let n = self.read_inode_data(inode, offset, &mut buf[..chunk])?;
+            // read_inode_data promises all-or-error today; check it rather
+            // than trusting that: a short read would leave the previous
+            // block's tail in `buf` and parse it as this block's entries.
+            if n != chunk {
+                crate::dprintln!(
+                    "[ext4] dir ino={} block {} short read {}/{}",
+                    dir_ino,
+                    lb,
+                    n,
+                    chunk
+                );
+                return Err(());
+            }
 
-            let mut pos = 0;
+            // Verify the block before parsing it. A wrong block (stale
+            // cache entry, partial transfer) otherwise parses as a
+            // directory that simply ends early at the first bad rec_len.
+            if chunk == bs && self.has_metadata_csum() {
+                match self.dir_block_csum(dir_ino, inode, &buf[..bs]) {
+                    Some(true) | None => {}
+                    Some(false) => {
+                        let phys = self.logical_to_physical(inode, lb as u64)?;
+                        let Some(phys) = phys else {
+                            crate::dprintln!(
+                                "[ext4] dir ino={} block {} checksum mismatch in a hole",
+                                dir_ino,
+                                lb
+                            );
+                            return Err(());
+                        };
+                        crate::dprintln!(
+                            "[ext4] dir ino={} block {} checksum mismatch; re-reading block {} directly",
+                            dir_ino,
+                            lb,
+                            phys
+                        );
+                        self.read_block_direct(phys, &mut buf[..bs])?;
+                        if self.dir_block_csum(dir_ino, inode, &buf[..bs]) == Some(false) {
+                            crate::dprintln!(
+                                "[ext4] dir ino={} block {} still corrupt after direct re-read",
+                                dir_ino,
+                                lb
+                            );
+                            return Err(());
+                        }
+                        self.repair_cached_block(phys, &buf[..bs])?;
+                    }
+                }
+            }
+
+            let mut pos = 0usize;
             while pos + 8 <= chunk {
                 let entry = unsafe {
                     core::ptr::read_unaligned(buf[pos..].as_ptr() as *const DirEntry)
                 };
-                if entry.rec_len == 0 {
-                    break; // End of block or corrupt
+                let rec_len = entry.rec_len as usize;
+                // ext4_check_dir_entry's rules: a real dirent has a
+                // 4-aligned rec_len of at least 8 that stays inside the
+                // block and leaves room for its name.
+                if rec_len == 0 || rec_len < 8 || rec_len % 4 != 0 || pos + rec_len > chunk {
+                    crate::dprintln!(
+                        "[ext4] dir ino={} block {} bad dirent at pos={} rec_len={}",
+                        dir_ino,
+                        lb,
+                        pos,
+                        rec_len
+                    );
+                    return Err(());
+                }
+                if 8 + entry.name_len as usize > rec_len {
+                    crate::dprintln!(
+                        "[ext4] dir ino={} block {} dirent at pos={} name_len {} > rec_len {}",
+                        dir_ino,
+                        lb,
+                        pos,
+                        entry.name_len,
+                        rec_len
+                    );
+                    return Err(());
                 }
                 if entry.inode != 0 && entry.name_len > 0 {
                     let name_end = pos + 8 + entry.name_len as usize;
-                    if name_end <= chunk {
-                        let name = core::str::from_utf8(&buf[pos + 8..name_end]).unwrap_or("");
-                        if !callback(entry.inode, name, entry.file_type) {
-                            return Ok(());
-                        }
+                    let name = core::str::from_utf8(&buf[pos + 8..name_end]).unwrap_or("");
+                    if !callback(entry.inode, name, entry.file_type) {
+                        return Ok(());
                     }
                 }
-                pos += entry.rec_len as usize;
+                pos += rec_len;
             }
-            offset += bs;
+            // Entries tile a full block exactly (a dir_entry_tail or a dx
+            // fake dirent covers the remainder). A stream that ends short
+            // is malformed -- and for a partially-corrupt block this is
+            // the check that fires even when the checksum was skipped.
+            if chunk == bs && pos != bs {
+                crate::dprintln!(
+                    "[ext4] dir ino={} block {} entry stream ends at {} of {}",
+                    dir_ino,
+                    lb,
+                    pos,
+                    bs
+                );
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -1379,7 +1721,7 @@ impl Ext4Node {
             {
                 if self.fs.read_block(phys_block, &mut target_block_buf).is_ok() {
                     let mut block_pos = 0;
-                    while block_pos < bs {
+                    while block_pos + 8 <= bs {
                         let mut entry = unsafe { core::ptr::read_unaligned(target_block_buf[block_pos..].as_ptr() as *const DirEntry) };
                         if entry.rec_len == 0 { break; }
                         // The trailing dir_entry_tail of a checksummed
@@ -1387,6 +1729,11 @@ impl Ext4Node {
                         // the block CRC. It is always the last 12 bytes of
                         // the block, so stop here rather than reusing it.
                         if entry.file_type == EXT4_FT_DIR_TAIL { break; }
+                        // A bad rec_len would make the split below write
+                        // past the block; treat it as the end of usable space.
+                        if entry.rec_len < 8 || block_pos + entry.rec_len as usize > bs {
+                            break;
+                        }
                         let actual_len = if entry.inode == 0 { 0 } else { ((8 + entry.name_len as u16 + 3) & !3) };
                         if entry.rec_len >= actual_len + required_len {
                             if entry.inode != 0 {
@@ -1590,7 +1937,17 @@ impl FileNode for Ext4Node {
         }
 
         let mut found_ino: Option<u32> = None;
-        let _ = self.fs.iter_dir(&inode, |child_ino, child_name, _ft| {
+        // TEMP-DIAG (intermittent /bin/sh ENOENT): dump the scanned directory
+        // when the name we are looking for is "sh".
+        let mut diag_left: u32 = 40;
+        let iter = self.fs.iter_dir(self.ino, &inode, |child_ino, child_name, _ft| {
+            if name == "sh" && diag_left > 0 {
+                diag_left -= 1;
+                crate::dprintln!(
+                    "[ext4-diag] dir ino={} entry ino={} name={:?}",
+                    self.ino, child_ino, child_name
+                );
+            }
             if child_name == name {
                 found_ino = Some(child_ino);
                 false // stop iterating
@@ -1599,6 +1956,16 @@ impl FileNode for Ext4Node {
             }
         });
 
+        if name == "sh" {
+            crate::dprintln!(
+                "[ext4-diag] lookup {:?} in ino={} -> {:?} (iter={:?})",
+                name, self.ino, found_ino, iter.is_ok()
+            );
+        }
+        // A failed scan is not "the name is absent": reporting it as
+        // ENOENT is what turned an intermittent read fault into a
+        // phantom missing file. Only a completed scan can say ENOENT.
+        iter.map_err(|_| EIO)?;
         match found_ino {
             Some(child_ino) => {
                 let node = Ext4Node::new(self.fs.clone(), child_ino).map_err(|_| EIO)?;
@@ -1683,9 +2050,16 @@ impl FileNode for Ext4Node {
                     let mut prev_block_pos = None;
                     while block_pos < bs {
                         let mut entry = unsafe { core::ptr::read_unaligned(target_block_buf[block_pos..].as_ptr() as *const DirEntry) };
-                        if entry.rec_len == 0 { break; }
+                        let rec_len = entry.rec_len as usize;
+                        if rec_len == 0 { break; }
+                        if rec_len < 8 || rec_len % 4 != 0 || block_pos + rec_len > bs {
+                            break;
+                        }
                         
                         if entry.inode != 0 {
+                            if block_pos + 8 + entry.name_len as usize > bs {
+                                break;
+                            }
                             let entry_name = core::str::from_utf8(&target_block_buf[block_pos + 8..block_pos + 8 + entry.name_len as usize]).unwrap_or("");
                             if entry_name == name {
                                 let child_ino = entry.inode;
@@ -1694,7 +2068,7 @@ impl FileNode for Ext4Node {
                                 let mut child_inode = self.fs.read_inode(child_ino).map_err(|_| EIO)?;
                                 if child_is_dir {
                                     let mut has_entries = false;
-                                    let _ = self.fs.iter_dir(&child_inode, |_ino, dname, _ft| {
+                                    let scan = self.fs.iter_dir(child_ino, &child_inode, |_ino, dname, _ft| {
                                         if dname != "." && dname != ".." {
                                             has_entries = true;
                                             false
@@ -1702,6 +2076,10 @@ impl FileNode for Ext4Node {
                                             true
                                         }
                                     });
+                                    // A failed scan cannot prove emptiness:
+                                    // refuse the unlink rather than delete a
+                                    // directory that might have children.
+                                    scan.map_err(|_| EIO)?;
                                     if has_entries {
                                         return Err(crate::arch::x86_64::syscalls::ENOTEMPTY);
                                     }
@@ -1985,7 +2363,7 @@ impl FileNode for Ext4Node {
         }
 
         let mut entries = Vec::new();
-        let result = self.fs.iter_dir(&inode, |child_ino, name, file_type| {
+        let result = self.fs.iter_dir(self.ino, &inode, |child_ino, name, file_type| {
             if name == "." || name == ".." {
                 return true;
             }

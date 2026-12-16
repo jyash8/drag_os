@@ -7,7 +7,7 @@ use crate::fs::vfs::{OpenFile, VNode};
 use crate::tasks::PendingBlock;
 use crate::tasks::wake_pipe_waiters;
 pub use crate::fs::vfs::EpollEvent;
-use crate::fs::vfs::{EpollInstance, EventFdState, TimerFdState, InotifyState};
+use crate::fs::vfs::{EpollInstance, EventFdState, TimerFdState, InotifyState, SignalFdState};
 
 pub const EFD_SEMAPHORE: i32 = 1;
 pub const EFD_CLOEXEC: i32 = 0x80000;
@@ -62,22 +62,48 @@ pub fn on_close(_fd: usize) {}
 // Inotify (proper implementation, not stubs)
 // ---------------------------------------------------------------------------
 
+fn get_inotify_state(fd: i32) -> Option<Arc<SpinLock<InotifyState>>> {
+    if fd < 0 { return None; }
+    let thread = crate::tasks::current_thread()?;
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+    let vnode_arc = p.fd_table.get(fd as usize).cloned().flatten()?;
+    drop(p);
+    let open_file = vnode_arc.lock();
+    match &open_file.vnode {
+        VNode::Inotify(st) => Some(st.clone()),
+        _ => None,
+    }
+}
+
 pub fn sys_inotify_init1(flags: i32) -> u64 {
-    let (pid, thread) = match current_pid_and_thread() {
-        Some(t) => t,
-        None => return ESRCH,
-    };
-    let cloexec = (flags & 0x80000) != 0;
-    let nonblock = (flags & 0x800) != 0;
+    const IN_CLOEXEC: i32 = 0x80000;
+    const IN_NONBLOCK: i32 = 0x800;
+    // Linux rejects unknown flags instead of masking them off.
+    if flags & !(IN_CLOEXEC | IN_NONBLOCK) != 0 {
+        return EINVAL;
+    }
+    if current_pid_and_thread().is_none() {
+        return ESRCH;
+    }
+    let cloexec = (flags & IN_CLOEXEC) != 0;
+    let nonblock = (flags & IN_NONBLOCK) != 0;
 
     let state = Arc::new(SpinLock::new(InotifyState {
         watches: alloc::collections::BTreeMap::new(),
+        key_to_wd: alloc::collections::BTreeMap::new(),
         next_wd: 1,
-        events: alloc::collections::VecDeque::new(),
+        queue: alloc::collections::VecDeque::new(),
+        queued_bytes: 0,
+        in_gen: 0,
         nonblock,
     }));
 
-    let fd_flags = if cloexec { 0x80000u64 } else { 0u64 };
+    // OpenFile.flags must carry O_NONBLOCK too: read_file derives
+    // nonblocking semantics from it (state.nonblock alone only covers
+    // the VNode::read fallback).
+    let mut fd_flags = 0u64;
+    if cloexec { fd_flags |= 0x80000; }
+    if nonblock { fd_flags |= 0x800; }
     match alloc_fd_for_vnode(VNode::Inotify(state), fd_flags) {
         Ok((_pid, fd)) => fd as u64,
         Err(e) => e,
@@ -86,65 +112,37 @@ pub fn sys_inotify_init1(flags: i32) -> u64 {
 
 pub fn sys_inotify_add_watch(fd: i32, path_ptr: u64, mask: u32) -> u64 {
     if fd < 0 { return EBADF as u64; }
-    let thread = match crate::tasks::current_thread() {
-        Some(t) => t,
-        None => return ESRCH as u64,
+    if crate::tasks::current_thread().is_none() {
+        return ESRCH as u64;
+    }
+    let state = match get_inotify_state(fd) {
+        Some(s) => s,
+        None => return EBADF as u64,
     };
-    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let arc_vnode = match p.fd_table.get(fd as usize).and_then(|s| s.clone()) {
-        Some(v) => v,
-        None => {
-            drop(p);
-            return EBADF as u64;
-        }
+    // All locks dropped before touching userspace memory or resolving
+    // the path (the core takes REGISTRY/state locks itself).
+    let path = match crate::memory::space::read_user_cstring(path_ptr) {
+        Some(p) => p,
+        None => return EFAULT as u64,
     };
-    drop(p);
-
-    let vnode = arc_vnode.lock().vnode.clone();
-    match vnode {
-        VNode::Inotify(state) => {
-            let mut s = state.lock();
-            let wd = s.next_wd;
-            s.next_wd += 1;
-            // Read the path from userspace
-            let path = match crate::memory::space::read_user_cstring(path_ptr) {
-                Some(p) => p,
-                None => return EFAULT as u64,
-            };
-            s.watches.insert(wd, (path, mask));
-            wd as u64
-        }
-        _ => EBADF as u64,
+    match crate::fs::vfs::inotify::add_watch(&state, &path, mask) {
+        Ok(wd) => wd as u64,
+        Err(e) => e,
     }
 }
 
 pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> u64 {
     if fd < 0 { return EBADF as u64; }
-    let thread = match crate::tasks::current_thread() {
-        Some(t) => t,
-        None => return ESRCH as u64,
+    if crate::tasks::current_thread().is_none() {
+        return ESRCH as u64;
+    }
+    let state = match get_inotify_state(fd) {
+        Some(s) => s,
+        None => return EBADF as u64,
     };
-    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let arc_vnode = match p.fd_table.get(fd as usize).and_then(|s| s.clone()) {
-        Some(v) => v,
-        None => {
-            drop(p);
-            return EBADF as u64;
-        }
-    };
-    drop(p);
-
-    let vnode = arc_vnode.lock().vnode.clone();
-    match vnode {
-        VNode::Inotify(state) => {
-            let mut s = state.lock();
-            if s.watches.remove(&wd).is_some() {
-                0
-            } else {
-                EINVAL as u64
-            }
-        }
-        _ => EBADF as u64,
+    match crate::fs::vfs::inotify::rm_watch(&state, wd) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
 }
 
@@ -191,6 +189,19 @@ fn get_epoll_instance(epfd: i32) -> Option<Arc<SpinLock<EpollInstance>>> {
     }
 }
 
+/// The `OpenFile` behind `fd`, or None when it is not open.
+///
+/// `epoll_ctl` needs the descriptor itself (not a vnode kind) to apply the
+/// O_PATH handle contract before the fd number reaches the interest map.
+/// The process lock is released before the caller locks the OpenFile.
+fn get_open_file(fd: i32) -> Option<Arc<SpinLock<OpenFile>>> {
+    if fd < 0 { return None; }
+    let thread = crate::tasks::current_thread()?;
+    let proc_tmp = thread.lock().process.clone();
+    let p = proc_tmp.lock();
+    p.fd_table.get(fd as usize).cloned().flatten()
+}
+
 fn get_timerfd_state(fd: i32) -> Option<Arc<SpinLock<TimerFdState>>> {
     if fd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
@@ -223,6 +234,11 @@ fn get_eventfd_state(fd: i32) -> Option<Arc<SpinLock<EventFdState>>> {
 /// actually done.
 ///
 /// Returns false if `fd` is not an eventfd of the current process.
+/// True when `fd` names an eventfd (used to validate SYNCOBJ_EVENTFD's fd).
+pub fn is_eventfd(fd: i32) -> bool {
+    get_eventfd_state(fd).is_some()
+}
+
 pub fn eventfd_signal_fd(fd: i32) -> bool {
     let Some(state) = get_eventfd_state(fd) else { return false };
     let mut st = state.lock();
@@ -274,10 +290,16 @@ pub fn sys_timerfd_create(clockid: i32, flags: i32) -> u64 {
 
 pub fn sys_timerfd_settime(
     fd: i32,
-    _flags: i32,
+    flags: i32,
     new_value: *const Itimerspec,
     old_value: *mut Itimerspec,
 ) -> u64 {
+    // Linux: the only defined flag is TFD_TIMER_ABSTIME; anything else
+    // is EINVAL (checked before touching user memory beyond the
+    // pointer validation below, matching `fs/timerfd.c`).
+    if flags & !TFD_TIMER_ABSTIME != 0 {
+        return EINVAL;
+    }
     if fd < 0 {
         return EBADF;
     }
@@ -291,11 +313,12 @@ pub fn sys_timerfd_settime(
     }
 
     let new_spec = unsafe { core::ptr::read_unaligned(new_value) };
-    if new_spec.it_value.tv_nsec < 0
-        || new_spec.it_value.tv_nsec >= 1_000_000_000
-        || new_spec.it_interval.tv_nsec < 0
-        || new_spec.it_interval.tv_nsec >= 1_000_000_000
-    {
+    // SAFETY (implicit): new_spec is a plain copy of validated user
+    // memory; no pointers are dereferenced from it.
+    let bad_timespec = |ts: &Timespec| {
+        ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000
+    };
+    if bad_timespec(&new_spec.it_value) || bad_timespec(&new_spec.it_interval) {
         return EINVAL;
     }
 
@@ -328,15 +351,25 @@ pub fn sys_timerfd_settime(
         }
     }
 
-    state.interval_ns =
-        (new_spec.it_interval.tv_sec as u64) * 1_000_000_000 + (new_spec.it_interval.tv_nsec as u64);
-    let value_ns =
-        (new_spec.it_value.tv_sec as u64) * 1_000_000_000 + (new_spec.it_value.tv_nsec as u64);
+    state.interval_ns = (new_spec.it_interval.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        + (new_spec.it_interval.tv_nsec as u64);
+    let value_ns = (new_spec.it_value.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        + (new_spec.it_value.tv_nsec as u64);
 
     if value_ns == 0 {
         state.deadline_ns = 0;
+    } else if flags & TFD_TIMER_ABSTIME != 0 {
+        // Absolute expiry on the same CLOCK_MONOTONIC scale as
+        // `deadline_ns` (documented approximation: TimerFdState does
+        // not carry the create-time clockid, so a
+        // CLOCK_REALTIME timerfd's ABSTIME value is read on the
+        // monotonic scale, like every other timerfd deadline here).
+        // A value in the past expires immediately, as on Linux.
+        state.deadline_ns = value_ns;
     } else {
-        state.deadline_ns = now_ns + value_ns;
+        state.deadline_ns = now_ns.saturating_add(value_ns);
     }
     state.expirations = 0;
 
@@ -409,13 +442,38 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
         }
     }
 
-    let epoll_arc = match get_epoll_instance(epfd) {
-        Some(ep) => ep,
-        None => {
-            crate::dprintln!("sys_epoll_ctl: get_epoll_instance failed for epfd={}", epfd);
-            return EBADF;
+    // Resolve epfd exactly as Linux does: closed -> EBADF, open but not an
+    // epoll instance (an O_PATH fd included) -> EINVAL.
+    let ep_file = match get_open_file(epfd) {
+        Some(f) => f,
+        None => return EBADF,
+    };
+    let epoll_arc = {
+        let g = ep_file.lock();
+        match &g.vnode {
+            VNode::Epoll(ep) => ep.clone(),
+            _ => return EINVAL,
         }
     };
+
+    // Target descriptor contract before the interest map: it must be open
+    // (EBADF), it must not be the epoll file itself (EINVAL, dup'd fds
+    // included -- identity is the open file description, not the number),
+    // and an O_PATH handle cannot participate in epoll at all. Linux
+    // answers EBADF for ADD/MOD/DEL on O_PATH (f_mode == 0; measured on
+    // 7.3.6 -- pre-check kernels answered EPERM for ADD via the
+    // file_can_poll check).
+    let target = match get_open_file(fd) {
+        Some(f) => f,
+        None => return EBADF,
+    };
+    if Arc::ptr_eq(&ep_file, &target) {
+        return EINVAL;
+    }
+    let is_path_handle = { target.lock().is_path_handle() };
+    if is_path_handle {
+        return EBADF;
+    }
 
     let mut ep = epoll_arc.lock();
 
@@ -591,6 +649,36 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> Option<u32> {
                     st.update_expirations(monotonic_now_ns());
                     if st.expirations > 0 { EPOLLIN } else { 0 }
                 }
+                VNode::SignalFd(s) => {
+                    if s.lock().queue.is_empty() { 0 } else { EPOLLIN }
+                }
+                VNode::FsNode { node, .. } => {
+                    // V4L2 /dev/video*: readable iff a frame is queued.
+                    if let Some(video) = node
+                        .as_any()
+                        .downcast_ref::<crate::drivers::media::videodev::VideoNode>()
+                    {
+                        if crate::drivers::media::videodev::video_poll(video.file()) & 0x1 != 0 {
+                            EPOLLIN
+                        } else {
+                            0
+                        }
+                    } else {
+                    // pidfd: readable iff the target has exited (Linux
+                    // poll semantics on pidfds). try_lock inside the
+                    // helper keeps this probe non-blocking: contention
+                    // reads as not-exited and the next activity gen
+                    // rescans.
+                    match node.as_any().downcast_ref::<crate::fs::pidfd::PidFdNode>() {
+                        Some(pfd) => {
+                            if pidfd_exited(pfd.0) { EPOLLIN } else { 0 }
+                        }
+                        // Regular FsNodes keep the historical
+                        // always-ready default of the `_` arm below.
+                        None => EPOLLIN | EPOLLOUT,
+                    }
+                    }
+                }
                 VNode::UnixSocket(sock) => {
                     crate::arch::x86_64::syscalls::net::sock_readiness(sock)
                 }
@@ -701,7 +789,7 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> Option<u32> {
                 }
                 VNode::Inotify(state) => {
                     let s = state.lock();
-                    if !s.events.is_empty() {
+                    if !s.queue.is_empty() {
                         EPOLLIN
                     } else {
                         0
@@ -741,6 +829,8 @@ fn fd_edge_gens(fd: i32) -> Option<(u64, u64)> {
         Inet(Arc<SpinLock<crate::arch::x86_64::syscalls::net::InetInner>>),
         EventFd(Arc<SpinLock<EventFdState>>),
         TimerFd(Arc<SpinLock<TimerFdState>>),
+        Inotify(Arc<SpinLock<InotifyState>>),
+        SignalFd(Arc<SpinLock<SignalFdState>>),
     }
     // Clone the shared Arc out, then drop the OpenFile guard before
     // locking the inner object (same discipline as the probe arms).
@@ -752,6 +842,8 @@ fn fd_edge_gens(fd: i32) -> Option<(u64, u64)> {
             VNode::InetSocket(inet) => G::Inet(inet.clone()),
             VNode::EventFd(e) => G::EventFd(e.clone()),
             VNode::TimerFd(t) => G::TimerFd(t.clone()),
+            VNode::SignalFd(s) => G::SignalFd(s.clone()),
+            VNode::Inotify(st) => G::Inotify(st.clone()),
             _ => return None,
         }
     };
@@ -762,6 +854,8 @@ fn fd_edge_gens(fd: i32) -> Option<(u64, u64)> {
         }
         G::EventFd(e) => Some((e.lock().edge_gen, 0)),
         G::TimerFd(t) => Some((t.lock().edge_gen, 0)),
+        G::SignalFd(s) => Some((s.lock().edge_gen, 0)),
+        G::Inotify(st) => Some((crate::fs::vfs::inotify::in_gen(&st), 0)),
         G::Inet(inet) => {
             let g = inet.lock();
             Some((g.in_gen, g.out_gen))
@@ -862,7 +956,10 @@ fn epoll_wait_with_mask(
     let saved = match crate::tasks::current_thread() {
         Some(mut t) => {
             let saved = t.lock().sigmask;
-            t.lock().sigmask = new_mask;
+            // Linux set_user_sigmask(): SIGKILL/SIGSTOP can never be blocked,
+            // so a temporary mask carrying their bits is silently filtered.
+            // The caller's mask is restored verbatim below on every path.
+            t.lock().sigmask = new_mask & !crate::tasks::SIG_KILLSTOP_MASK;
             crate::tasks::set_current_thread(Some(t));
             saved
         }
@@ -928,15 +1025,26 @@ pub fn sys_epoll_pwait2(
     epoll_wait_with_mask(epfd, events, maxevents, timeout_ms, mask_ptr, sigsetsize)
 }
 
+// Mask-aware EINTR discipline: `epoll_pwait` swaps the temporary mask
+// into `sigmask` before calling `sys_epoll_wait`, so `Thread.sigmask`
+// IS the effective mask for both plain and pwait forms. The canonical
+// `crate::tasks::signal_ready()` ((thread|process pending) & !sigmask,
+// locks taken one at a time per AGENTS §1/§16.12) replaces the former
+// local `epoll_pending_deliverable` helper — identical semantics,
+// one implementation (GOAL dedupe).
+
 pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> u64 {
     if maxevents <= 0 {
         return EINVAL;
     }
-    let total_bytes = match (maxevents as usize).checked_mul(core::mem::size_of::<EpollEvent>()) {
-        Some(b) => b,
-        None => return EINVAL,
-    };
-    if !validate_user_write_range(events as u64, total_bytes) {
+    // Linux (ep_send_events) copies events one slot at a time: only the
+    // slots actually returned must be writable. Validating the whole
+    // maxevents array up front turned a valid short result into EFAULT
+    // whenever the tail page of the caller's buffer was unbacked
+    // (mywima's calloop event array hit exactly this and its event loop
+    // died with EFAULT). The first slot is still checked now: a fault
+    // there is a real EFAULT.
+    if !validate_user_write_range(events as u64, core::mem::size_of::<EpollEvent>()) {
         return EFAULT;
     }
 
@@ -945,9 +1053,21 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         None => return ESRCH,
     };
 
+    // TEMP-DIAG (GOAL/Chromium): pid5 epoll_wait entries.
+    if pid == 5 {
+        static NEP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NEP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+            crate::dprintln!("[ep5-enter] pid={} epfd={} max={} timeout={}", pid, epfd, maxevents, timeout);
+        }
+    }
+
     let epoll_arc = match get_epoll_instance(epfd) {
         Some(ep) => ep,
-        None => return EBADF,
+        None => {
+            // Linux: a closed epfd is EBADF; an open non-epoll fd -- an
+            // O_PATH handle included -- is EINVAL.
+            return if get_open_file(epfd).is_some() { EINVAL } else { EBADF };
+        }
     };
 
     // Deadline computed ONCE (tick units, ~1ms): the resume loop below must
@@ -1148,8 +1268,13 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                     events: effective_ready,
                     data: interest_data,
                 };
+                let slot = unsafe { events.add(count) };
+                if !validate_user_write_range(slot as u64, core::mem::size_of::<EpollEvent>()) {
+                    // Linux returns the events already copied.
+                    break;
+                }
                 unsafe {
-                    core::ptr::write_unaligned(events.add(count), out_ev);
+                    core::ptr::write_unaligned(slot, out_ev);
                 }
                 count += 1;
                 if oneshot {
@@ -1177,6 +1302,12 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
 
         } // end generation-gated scan
         if count > 0 {
+            if pid == 5 {
+                static NEPR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NEPR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                    crate::dprintln!("[ep5-ret] pid={} count={} ready={:#x}", pid, count, crate::tasks::signal_ready());
+                }
+            }
             return count as u64;
         }
         if timeout == 0 {
@@ -1211,17 +1342,40 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                 return 0;
             }
         }
+        // Pending-but-deliverable signals interrupt the wait instead
+        // of parking (poll.rs ppoll discipline); a pending-but-blocked
+        // signal must NOT return EINTR — it stays pending and the wait
+        // continues, or the caller spins on instant EINTRs forever.
+        if crate::tasks::signal_ready() != 0 {
+            if pid == 5 {
+                static NEPE1: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NEPE1.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                    crate::dprintln!("[ep5-eintr-pre] pid={}", pid);
+                }
+            }
+            return (-4i64) as u64; // EINTR
+        }
+        if pid == 5 {
+            static NEPP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NEPP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                crate::dprintln!("[ep5-park] pid={} deadline={} ready={:#x}", pid, park_deadline, crate::tasks::signal_ready());
+            }
+        }
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::EpollWait { deadline: park_deadline });
         // After being woken (e.g. by SIGCHLD from a session child exit),
         // check for pending signals and return EINTR so userspace can
         // handle them (dropbear's main loop needs this to reap the child
-        // and close the SSH channel).
-        {
-            let t = crate::tasks::current_thread().expect("epoll_wait: no current thread");
-            let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-            if (t.lock().pending | p.pending) != 0 {
-                return (-4i64) as u64; // EINTR
+        // and close the SSH channel). Mask-filtered like the pre-park
+        // check above: only a signal that would actually be delivered
+        // under the effective (possibly pwait-temporary) mask counts.
+        if crate::tasks::signal_ready() != 0 {
+            if pid == 5 {
+                static NEPE2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NEPE2.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
+                    crate::dprintln!("[ep5-eintr] pid={}", pid);
+                }
             }
+            return (-4i64) as u64; // EINTR
         }
     }
 }
@@ -1250,6 +1404,39 @@ pub fn try_read(fd: usize, buf_ptr: *mut u8, count: usize) -> Option<u64> {
         }
     }
     
+    if let Some(sfd) = get_signalfd_state(fd as i32) {
+        // Linux: the buffer must hold a whole number of 128-byte
+        // signalfd_siginfo records, else EINVAL.
+        if count % 128 != 0 { return Some(EINVAL); }
+        if count == 0 { return Some(0); }
+        if !validate_user_write_range(buf_ptr as u64, count) { return Some(EFAULT); }
+        loop {
+            let mut st = sfd.lock();
+            if st.queue.is_empty() {
+                if st.nonblock { return Some(EAGAIN); }
+                drop(st);
+                crate::tasks::block_current_thread(PendingBlock::PipeWait);
+                continue;
+            }
+            let nrec = st.queue.len().min(count / 128);
+            let mut recs = alloc::vec::Vec::with_capacity(nrec);
+            for _ in 0..nrec {
+                recs.push(st.queue.pop_front().expect("queue len checked"));
+            }
+            drop(st);
+            // SAFETY: buf/range validated writable above for `count`
+            // bytes and nrec*128 <= count; records are plain Copy data.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    recs.as_ptr() as *const u8,
+                    buf_ptr,
+                    nrec * 128,
+                );
+            }
+            return Some((nrec * 128) as u64);
+        }
+    }
+
     if let Some(tfd) = get_timerfd_state(fd as i32) {
         if count < 8 { return Some(EINVAL); }
         if !validate_user_write_range(buf_ptr as u64, 8) { return Some(EFAULT); }
@@ -1315,39 +1502,119 @@ pub fn check_poll_fd(_pid: u64, fd: i32, events: i16) -> Option<i16> {
         if (events & 0x001) != 0 && st.expirations > 0 { rev |= 0x001; }
         return Some(rev);
     }
+    if let Some(ist) = get_inotify_state(fd) {
+        let mut rev = 0i16;
+        if (events & 0x001) != 0 && !ist.lock().queue.is_empty() { rev |= 0x001; }
+        return Some(rev);
+    }
+    if let Some(sfd) = get_signalfd_state(fd) {
+        let st = sfd.lock();
+        let mut rev = 0i16;
+        if (events & 0x001) != 0 && !st.queue.is_empty() { rev |= 0x001; }
+        return Some(rev);
+    }
     None
+}
+
+/// pidfd poll contract (Linux): readable iff the target process has
+/// exited. "Exited" = absent from PROCESS_TABLE (reaped) or Zombie.
+/// try_lock throughout: this runs inside readiness probes with an
+/// OpenFile guard held, so contention reads as not-exited (the next
+/// FD_ACTIVITY_GEN / pipe-waiter wake rescans; child exit bumps both).
+/// Lives here rather than in fs/pidfd.rs because epoll.rs is this
+/// unit's owned glob; the pidfd.rs header still claims poll is
+/// unimplemented — stale doc, noted for its owner.
+pub(crate) fn pidfd_exited(pid: u64) -> bool {
+    let Some(table) = crate::tasks::PROCESS_TABLE.try_lock() else {
+        return false;
+    };
+    match table.get(&pid) {
+        None => true,
+        Some(p) => match p.try_lock() {
+            Some(g) => g.status == crate::tasks::ProcessStatus::Zombie,
+            None => false,
+        },
+    }
 }
 
 pub fn is_timer_fd(fd: i32) -> bool {
     get_timerfd_state(fd).is_some()
 }
 
-/// Signalfd — creates a file descriptor for reading pending signals.
-/// Returns a valid fd; signal delivery is no-op in DragOS (signals are
-/// still delivered via sigreturn path, signalfd only acknowledges fd exists).
-pub fn sys_signalfd(fd: i32, mask_ptr: u64, flags: i32) -> u64 {
+pub const SFD_NONBLOCK: i32 = 0x800;
+pub const SFD_CLOEXEC: i32 = 0x80000;
+
+/// `signalfd(2)`/`signalfd4(2)`: create (fd == -1) or re-mask an
+/// existing signalfd. `sigsetsize` must be the kernel sigset size (8)
+/// or Linux returns EINVAL. Records are deposited at signal-generation
+/// time by `tasks::signalfd_deposit` into every signalfd of the target
+/// process whose mask includes the signo; `try_read` dequeues them.
+///
+/// Re-masking an existing fd (fd >= 0) follows Linux: the fd must be a
+/// signalfd (else EINVAL), the new mask replaces the old one, pending
+/// records are kept, and the same fd is returned. `flags` are ignored
+/// on the update form (Linux only honors them at creation via
+/// `signalfd4`; the fd's nonblock state is unchanged).
+pub fn sys_signalfd(fd: i32, mask_ptr: u64, sigsetsize: usize, flags: i32) -> u64 {
+    if sigsetsize != 8 {
+        return EINVAL;
+    }
+    if flags & !(SFD_NONBLOCK | SFD_CLOEXEC) != 0 {
+        return EINVAL;
+    }
     if mask_ptr == 0 {
         return super::EFAULT;
     }
     if !validate_user_read_range(mask_ptr, 8) {
         return super::EFAULT;
     }
+    // SAFETY: 8-byte kernel sigset at a validated-readable user range.
+    // Linux do_signalfd4(): sigdelsetmask(&mask, sigmask(SIGKILL) |
+    // sigmask(SIGSTOP)) -- KILL/STOP can never be reported through a
+    // signalfd, so they are dropped at store time (create and re-mask alike).
+    let mask = unsafe { core::ptr::read_unaligned(mask_ptr as *const u64) }
+        & !crate::tasks::SIG_KILLSTOP_MASK;
     if fd == -1 {
-        let state = Arc::new(SpinLock::new(EventFdState {
-            counter: 0,
-            semaphore: (flags & 0x1) != 0,
-            nonblock: (flags & 0x800) != 0,
+        let state = Arc::new(SpinLock::new(SignalFdState {
+            mask,
+            queue: alloc::collections::VecDeque::new(),
+            nonblock: (flags & SFD_NONBLOCK) != 0,
             edge_gen: 0,
         }));
-        let (_pid, new_fd) = match alloc_fd_for_vnode(VNode::EventFd(state), flags as u64) {
+        // flags as u64 carries O_NONBLOCK (0x800, == SFD_NONBLOCK) and
+        // O_CLOEXEC (0x80000, == SFD_CLOEXEC) into OpenFile.flags, so
+        // the fcntl-visible status flags stay in sync with the state.
+        let (_pid, new_fd) = match alloc_fd_for_vnode(VNode::SignalFd(state), flags as u64) {
             Ok(res) => res,
             Err(e) => return e,
         };
         new_fd as u64
-    } else {
-        if fd < 0 {
-            return super::EBADF;
+    } else if fd >= 0 {
+        match get_signalfd_state(fd) {
+            Some(state) => {
+                state.lock().mask = mask;
+                fd as u64
+            }
+            None => EINVAL,
         }
-        fd as u64
+    } else {
+        EBADF
+    }
+}
+
+fn get_signalfd_state(fd: i32) -> Option<Arc<SpinLock<SignalFdState>>> {
+    if fd < 0 {
+        return None;
+    }
+    let thread = crate::tasks::current_thread()?;
+    let vnode_arc = {
+        let proc_tmp = thread.lock().process.clone();
+        let p = proc_tmp.lock();
+        p.fd_table.get(fd as usize).cloned().flatten()?
+    };
+    let open_file = vnode_arc.try_lock()?;
+    match &open_file.vnode {
+        VNode::SignalFd(s) => Some(s.clone()),
+        _ => None,
     }
 }

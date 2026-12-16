@@ -62,11 +62,12 @@ use self::io_uring::{sys_io_uring_enter, sys_io_uring_register, sys_io_uring_set
 use crate::ipc::sysv::{sys_msgctl, sys_msgget, sys_msgsnd, sys_msgrcv, sys_shmctl, sys_shmat, sys_shmdt, sys_shmget, sys_semctl, sys_semget, sys_semop, sys_semtimedop};
 use crate::ipc::mqueue::{sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink};
 use self::fsio::{sys_access, sys_chdir, sys_fchdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_faccessat2, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_umask,
-        sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_openat2, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_sendfile, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_lstat_path, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs};
-use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_execveat, sys_fork, sys_pidfd_open, sys_pidfd_send_signal, sys_setfsuid, sys_setfsgid, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4, sys_waitid};
-use self::mem::{mmap_device, sys_brk, sys_madvise, sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munmap};
+        sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_openat2, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_sendfile, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_lstat_path, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs,
+        sys_open_tree, sys_move_mount, sys_fsopen, sys_fsconfig, sys_fsmount, sys_fspick, sys_statmount, sys_listmount};
+use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_execveat, sys_fork, sys_pidfd_open, sys_pidfd_send_signal, sys_setfsuid, sys_setfsgid, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4, sys_waitid_rusage};
+use self::mem::{mmap_device, sys_brk, sys_cachestat, sys_madvise, sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_mseal, sys_msync, sys_munmap, sys_process_madvise};
 use self::sig::{sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigtimedwait, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
-use self::time::{sys_alarm, sys_clock_getres, sys_clock_settime, sys_clock_gettime, sys_getitimer, sys_gettimeofday, sys_setitimer, sys_settimeofday, sys_time, sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime};
+use self::time::{sys_adjtimex, sys_alarm, sys_clock_adjtime, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_clock_settime, sys_getitimer, sys_gettimeofday, sys_nanosleep, sys_setitimer, sys_settimeofday, sys_time, sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime};
 use self::misc::{sys_beep, sys_capget, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
 
 pub const EPERM: u64 = (-1i64) as u64;
@@ -74,6 +75,7 @@ pub const ENOENT: u64 = (-2i64) as u64;
 pub const ESRCH: u64 = (-3i64) as u64;
 pub const EINTR: u64 = (-4i64) as u64;
 pub const EIO: u64 = (-5i64) as u64;
+pub const E2BIG: u64 = (-7i64) as u64;
 pub const ENOEXEC: u64 = (-8i64) as u64;
 pub const EBADF: u64 = (-9i64) as u64;
 pub const ECHILD: u64 = (-10i64) as u64;
@@ -93,6 +95,8 @@ pub const ENOTTY: u64 = (-25i64) as u64;
 pub const EPIPE: u64 = (-32i64) as u64;
 pub const ESPIPE: u64 = (-29i64) as u64;
 pub const ERANGE: u64 = (-34i64) as u64;
+pub const ENODATA: u64 = (-61i64) as u64;
+pub const EOVERFLOW: u64 = (-75i64) as u64;
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const ENOTEMPTY: u64 = (-39i64) as u64;
 pub const EXDEV: u64 = (-18i64) as u64;
@@ -555,6 +559,21 @@ fn ptrace_syscall_boundary(entry: bool, sys_no: u64, args: [u64; 6], rip: u64, s
     });
 }
 
+/// Linux `pos_from_hilo()` (fs/read_write.c): preadv2/pwritev2 receive a
+/// 64-bit file offset split across two argument registers (`pos_l`,
+/// `pos_h`). glibc's `LO_HI_LONG` passes the whole value in `pos_l` and
+/// its high half in `pos_h`, so OR-ing the halves is exact for both that
+/// shape and a raw caller that splits at 32 bits.
+/// `(pos_l, pos_h) == (u64::MAX, u64::MAX)` (offset -1) reconstructs to -1,
+/// which the handlers read as "use and advance the file cursor".
+///
+/// The plain preadv/pwritev arms (295/296) deliberately do not use this:
+/// upstream's pos_from_hilo() double-shifts, so on 64-bit `pos_h` is
+/// ignored entirely and raw 4-argument callers leave it undefined.
+fn pos_from_hilo(pos_l: u64, pos_h: u64) -> i64 {
+    ((pos_h << 32) | pos_l) as i64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn syscall_rust_handler(
     sys_no: u64,
@@ -690,14 +709,21 @@ pub extern "C" fn syscall_rust_handler(
             // synchronous boundary — DFL dies via exit_signal, a handler
             // is delivered on the tick path. The trapped syscall itself
             // does not run; return -ENOSYS if a handler catches it.
-            p.pending |= 1u64 << (31 - 1);
-            p.sigqueue.push_back(crate::tasks::SigInfo {
+            let info = crate::tasks::SigInfo {
                 signo: 31,
                 code: 1, // SYS_SECCOMP
                 pid: 0,
                 value: 0,
-            });
+            };
+            p.pending |= 1u64 << (31 - 1);
+            p.sigqueue.push_back(info);
             drop(p);
+            // signalfd: deposit a copy into every matching signalfd of
+            // this process, no locks held (AGENTS.md §1; `proc` here is
+            // the Arc cloned at filter evaluation above). Runs before
+            // the synchronous boundary so a blocked SIGSYS is readable
+            // from the signalfd even though it stays pending.
+            crate::tasks::signalfd_deposit(&proc, &info);
             crate::tasks::apply_pending_signals_sync();
             // Handler case: deliver now (tick-only delivery starves
             // parked/syscall-looping threads). No-op without a
@@ -756,6 +782,15 @@ pub extern "C" fn syscall_rust_handler(
         drop(p);
     }
 
+    // TEMP-DIAG (FF launcher child fate): pid7 syscall entries --
+    // the launcher child exits 0 before execve; its last syscalls
+    // name the failing step (launch-pipe read / close_range / poll).
+    if crate::tasks::get_current_pid() == 7 {
+        static NF7: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NF7.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 300 {
+            crate::dprintln!("[ff7sys] nr={} a1={:#x} a2={:#x} a3={:#x}", sys_no, arg1, arg2, arg3);
+        }
+    }
     let result = match sys_no {
         82 => fsio::sys_rename(arg1, arg2),
         86 => fsio::sys_link(arg1, arg2),
@@ -793,11 +828,58 @@ pub extern "C" fn syscall_rust_handler(
         7 => {
             let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
             crate::trace!(TraceId::Syscall, "poll tid={} nfds={} timeout={}", tid, arg2, arg3 as i32);
-            sys_poll(arg1 as *mut PollFd, arg2 as usize, arg3 as i32)
+            let r = sys_poll(arg1 as *mut PollFd, arg2 as usize, arg3 as i32, None);
+            if crate::tasks::get_current_pid() == 6 {
+                static NFP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 250 {
+                    crate::dprintln!("[ffpoll6] tid={} nfds={} timeout={} -> {}", tid, arg2, arg3 as i32, r as i64);
+                }
+            }
+            r
         }
         23 => fsio::sys_select(arg1 as usize, arg2, arg3, arg4, arg5),
-        270 => fsio::sys_pselect6(arg1 as usize, arg2, arg3, arg4, arg5, arg6),
-        271 => sys_ppoll(arg1 as *mut PollFd, arg2 as usize, arg3, arg4),
+        270 => {
+            // pselect6's sixth argument is NOT the sigset: Linux x86-64
+            // passes a packed `struct { sigset_t *p; size_t size; }`
+            // (fs/select.c `sigset_argpack`). set_user_sigmask() ignores
+            // `size` when `p` is NULL and returns EINVAL when `p` is non-NULL
+            // and `size != sizeof(sigset_t)` (8 on x86-64). Both glibc and
+            // musl pass { mask, 8 }. Unpack here so the handler sees the
+            // mask itself, exactly like the kernel's do_pselect().
+            let mut mask_ptr = 0u64;
+            if arg6 != 0 {
+                if !validate_user_read_range(arg6, 16) {
+                    return EFAULT;
+                }
+                // SAFETY: the 16-byte packed struct was validated readable.
+                let p = unsafe { *(arg6 as *const u64) };
+                let size = unsafe { *((arg6 + 8) as *const u64) };
+                if p != 0 && size != core::mem::size_of::<u64>() as u64 {
+                    return EINVAL;
+                }
+                mask_ptr = p;
+            }
+            fsio::sys_pselect6(arg1 as usize, arg2, arg3, arg4, arg5, mask_ptr)
+        }
+        271 => {
+            // ppoll(2): set_user_sigmask() validates sigsetsize (arg5) only
+            // when a mask (arg4) is supplied -- a NULL mask ignores it,
+            // otherwise it must equal sizeof(sigset_t) = 8 on x86-64.
+            // sys_ppoll carries only the mask pointer, so the size is
+            // checked here at the ABI boundary.
+            let r = if arg4 != 0 && arg5 as usize != core::mem::size_of::<u64>() {
+                EINVAL
+            } else {
+                sys_ppoll(arg1 as *mut PollFd, arg2 as usize, arg3, arg4)
+            };
+            if crate::tasks::get_current_pid() == 6 {
+                static NFPP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFPP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 250 {
+                    crate::dprintln!("[ffppoll6] nfds={} -> {}", arg2, r as i64);
+                }
+            }
+            r
+        }
         8 => sys_lseek(arg1 as usize, arg2 as isize, arg3 as usize),
          9 => {
             let fd = arg5 as u32;
@@ -811,7 +893,8 @@ pub extern "C" fn syscall_rust_handler(
             // validation below (DRM/PRIME/file/io_uring) nor leak into
             // a VMA's flags. The validated device paths below re-add
             // it themselves when calling mmap_device() directly.
-            let user_flags = arg4 & !MAP_DEVICE;
+            // VM_SEALED is kernel-internal (mseal): never accepted from userspace.
+            let user_flags = arg4 & !(MAP_DEVICE | crate::memory::vma::VM_SEALED);
             let is_anonymous_map = (user_flags & MAP_ANONYMOUS) != 0 && (fd == (AT_FDCWD as u32) || (fd as i32) == -1);
             if is_anonymous_map {
                 sys_mmap(arg1, arg2 as usize, arg3, user_flags)
@@ -958,15 +1041,28 @@ pub extern "C" fn syscall_rust_handler(
         325 => misc::sys_mlock2(arg1, arg2 as usize, arg3 as i32),
         322 => sys_execveat(arg1 as i32, arg2, arg3, arg4, arg5 as i32),
         326 => fsio::sys_copy_file_range(arg1 as usize, arg2, arg3 as usize, arg4, arg5 as usize, arg6 as u32),
-        327 => fsio::sys_preadv2(arg1 as usize, arg2 as *const [u64; 2], arg3, arg4 as i64, arg5 as u32),
-        328 => fsio::sys_pwritev2(arg1 as usize, arg2 as *const [u64; 2], arg3, arg4 as i64, arg5 as u32),
+        // preadv2/pwritev2: preadv2(fd, vec, vlen, pos_l, pos_h, flags) --
+        // the offset is split across arg4/arg5 and the RWF_* flags are arg6.
+        // Reading flags from arg5 (pos_h) dropped real flags and turned
+        // every offset above 4 GiB into a bogus flag word.
+        327 => fsio::sys_preadv2(arg1 as usize, arg2 as *const [u64; 2], arg3, pos_from_hilo(arg4, arg5), arg6 as i32),
+        328 => fsio::sys_pwritev2(arg1 as usize, arg2 as *const [u64; 2], arg3, pos_from_hilo(arg4, arg5), arg6 as i32),
         11 => sys_munmap(arg1, arg2 as usize),
         12 => sys_brk(arg1),
-        13 => sys_rt_sigaction(
-            arg1 as i32,
-            arg2 as *const SigAction,
-            arg3 as *mut SigAction,
-        ),
+        13 => {
+            // Linux kernel/signal.c rt_sigaction: sigsetsize must be
+            // sizeof(sigset_t) -- 8 bytes on x86-64 -- checked before the
+            // signal number or either pointer.
+            if arg4 != 8 {
+                EINVAL
+            } else {
+                sys_rt_sigaction(
+                    arg1 as i32,
+                    arg2 as *const SigAction,
+                    arg3 as *mut SigAction,
+                )
+            }
+        }
         14 => sys_rt_sigprocmask(
             arg1 as i32,
             arg2 as *const u64,
@@ -1010,7 +1106,7 @@ pub extern "C" fn syscall_rust_handler(
         47 => net::sys_recvmsg(arg1, arg2, arg3 as u64),
         48 => net::sys_shutdown(arg1, arg2),
         49 => net::sys_bind(arg1, arg2, arg3),
-        50 => net::sys_listen(arg1, arg3 as i32),
+        50 => net::sys_listen(arg1, arg2 as i32), // backlog is arg2, not arg3
         51 => net::sys_getsockname(arg1, arg2, arg3),
         52 => net::sys_getpeername(arg1, arg2, arg3),
         84 => sys_rmdir(arg1),
@@ -1028,13 +1124,13 @@ pub extern "C" fn syscall_rust_handler(
         39 => sys_getpid(),
         56 => sys_clone(56, arg1, arg2, arg3, arg4, arg5, arg6, regs),
         435 => sys_clone(435, arg1, arg2, arg3, arg4, arg5, arg6, regs),
-        247 => sys_waitid(arg1 as u32, arg2 as u32, arg3, arg4 as u32),
+        247 => sys_waitid_rusage(arg1 as u32, arg2 as u32, arg3, arg4 as u32, arg5),
         57 => sys_fork(regs, false),
         58 => sys_fork(regs, true), // vfork(2): parent parks until child exec/exit
         59 => sys_execve(arg1, arg2, arg3),
         60 => sys_exit(arg1 as i32),
         231 => sys_exit_group(arg1 as i32),
-        61 => sys_wait4(arg1 as i64, arg2 as *mut i32, arg3 as u32),
+        61 => sys_wait4(arg1 as i64, arg2 as *mut i32, arg3 as u32, arg4),
         62 => sys_kill(arg1 as i64, arg2 as i32),
         63 => sys_uname(arg1 as *mut u8),
         64 => sys_semget(arg1 as i32, arg2 as i32, arg3 as i32),
@@ -1073,7 +1169,7 @@ pub extern "C" fn syscall_rust_handler(
         89 => sys_readlink(arg1, arg2 as *mut u8, arg3 as usize),
         259 => sys_mknodat(arg1 as i32, arg2, arg3 as u32, arg4),
         266 => sys_symlinkat(arg1, arg2 as i32, arg3),
-        96 => sys_gettimeofday(arg1),
+        96 => sys_gettimeofday(arg1, arg2),
         97 => sys_getrlimit(arg1 as usize, arg2 as *mut crate::tasks::RLimit),
         98 => sys_getrusage(arg1 as i32, arg2),
         // 95 = umask. Read returns the current mask, set returns the PREVIOUS
@@ -1083,6 +1179,9 @@ pub extern "C" fn syscall_rust_handler(
         // which nix rejects ("umask returned invalid Mode").
         95 => sys_umask(arg1 as u32),
         99 => sys_sysinfo(arg1 as *mut u8),
+        // 103 = syslog(2): printk ring read/control (misc.rs). The ring is
+        // the same one /dev/kmsg and /proc/kmsg expose.
+        103 => misc::sys_syslog(arg1 as i32, arg2, arg3 as i32),
         100 => sys_times(arg1),
         102 => sys_getuid(),
         104 => sys_getgid(),
@@ -1095,6 +1194,10 @@ pub extern "C" fn syscall_rust_handler(
         // capget (capget is 125). Dispatching the wrong handler under a real
         // number is worse than ENOSYS: the caller gets success for something
         // it never asked for.
+        // 172 iopl / 173 ioperm need an I/O permission bitmap in the TSS
+        // (tss.rs has no bitmap storage) and, for iopl, an IOPL change on the
+        // return frame; neither is reachable from a syscall handler, so the
+        // privileged legacy port-I/O calls stay ENOSYS instead of faking 0.
         172 => ENOSYS,
         175 => module::sys_init_module(arg1, arg2 as usize, arg3),
         178 => ENOSYS,
@@ -1107,6 +1210,27 @@ pub extern "C" fn syscall_rust_handler(
         313 => module::sys_finit_module(arg1 as i32, arg2, arg3 as i32),
         173 => ENOSYS, // 173 = ioperm; 172 (iopl) also ENOSYS. Both are legacy port-I/O privileges.
         174 => ENOSYS, // create_module (obsolete) — stub any others in this range explicitly.
+        251 => proc::sys_ioprio_set(arg1 as i32, arg2 as i32, arg3 as i32),
+        252 => proc::sys_ioprio_get(arg1 as i32, arg2 as i32),
+        312 => proc::sys_kcmp(arg1 as i32, arg2 as i32, arg3 as i32, arg4, arg5),
+        314 => proc::sys_sched_setattr(arg1 as i32, arg2, arg3 as u32),
+        315 => proc::sys_sched_getattr(arg1 as i32, arg2, arg3 as u32, arg4 as u32),
+        // Legacy numbers with nothing to implement them against. Each is
+        // either sys_ni_syscall in Linux itself (ENOSYS is then the exact
+        // answer) or needs a subsystem this tree does not have; the report
+        // (artifacts/abi-missing-syscalls/REPORT.md) carries the details.
+        134 => ENOSYS, // uselib: CONFIG_USELIB=n analogue (no a.out shared-library loader)
+        153 => ENOSYS, // vhangup: no tty hangup operation reachable from the syscall layer
+        154 => ENOSYS, // modify_ldt: no LDT descriptor in the GDT
+        163 => ENOSYS, // acct: no exit-path accounting hook (CONFIG_BSD_PROCESS_ACCT=n analogue)
+        205 => ENOSYS, // set_thread_area: no TLS GDT entries (arch_prctl is the 64-bit path)
+        211 => ENOSYS, // get_thread_area: ditto
+        470 => ENOSYS, // listns: nsfs id listing (statns/listns) is not implemented
+        472 => ENOSYS, // fchroot: Process.root is a path String; no fd->path resolution exists
+        // Numbers Linux itself routes to sys_ni_syscall (obsolete/never-merged
+        // interfaces): _sysctl (removed in 5.5), nfsservctl, afs_syscall,
+        // tuxcall, security, vserver. ENOSYS is the exact Linux answer.
+        156 | 180 | 183 | 184 | 185 | 236 => ENOSYS,
         110 => sys_getppid(),
         // 111 = getpgrp; returns the group id, not the pid.
         111 => sys_getpgrp(),
@@ -1149,6 +1273,8 @@ pub extern "C" fn syscall_rust_handler(
                 arg6 as u32,
             )
         }
+        // futex_waitv(2): waiters_ptr, nr_futexes, flags, timeout_ptr, clockid.
+        449 => misc::sys_futex_waitv(arg1, arg2 as u32, arg3 as u32, arg4, arg5 as i32),
         78 => sys_getdents(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         217 => sys_getdents64(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         101 => misc::sys_ptrace(arg1 as i32, arg2 as i64, arg3, arg4),
@@ -1185,6 +1311,10 @@ pub extern "C" fn syscall_rust_handler(
         228 => sys_clock_gettime(arg1 as i32, arg2),
         229 => sys_clock_getres(arg1 as i32, arg2),
         230 => sys_clock_nanosleep(arg1 as i32, arg2 as i32, arg3, arg4),
+        // Clock discipline. adjtimex(159) is the legacy form; clock_adjtime
+        // (305) is the clockid-addressed form (only CLOCK_REALTIME here).
+        159 => sys_adjtimex(arg1),
+        305 => sys_clock_adjtime(arg1 as i32, arg2),
         234 => sys_tgkill(arg1 as i64, arg2 as i64, arg3 as i32),
         235 => fsio::sys_utimes(arg1, arg2),
         297 => sys_rt_tgsigqueueinfo(arg1 as i64, arg2 as i64, arg3 as i32, arg4),
@@ -1212,7 +1342,7 @@ pub extern "C" fn syscall_rust_handler(
         262 => sys_fstatat(arg1 as i32, arg2, arg3 as *mut Stat, arg4 as u32),
         263 => sys_unlinkat(arg1 as i32, arg2, arg3 as u32),
         267 => sys_readlinkat(arg1 as i32, arg2, arg3 as *mut u8, arg4 as usize),
-        269 => sys_faccessat(arg1 as i32, arg2, arg3 as u32, arg4 as u32),
+        269 => sys_faccessat(arg1 as i32, arg2, arg3 as u32, 0),
         280 => fsio::sys_utimensat(arg1 as i32, arg2, arg3, arg4 as u32),
         272 => misc::sys_unshare(arg1 as i32),
         273 => sys_set_robust_list(arg1, arg2 as usize),
@@ -1245,10 +1375,14 @@ pub extern "C" fn syscall_rust_handler(
             arg6 as usize,
         ),
         283 => sys_timerfd_create(arg1 as i32, arg2 as i32),
-        284 => sys_eventfd(arg1 as u32, arg2 as i32),
-        // 282/289 = signalfd/signalfd4. 287 is timerfd_gettime, which was
-        // being serviced by the signalfd handler (silently doing nothing).
-        282 | 289 => epoll::sys_signalfd(arg1 as i32, arg2, arg3 as i32),
+        284 => sys_eventfd(arg1 as u32, 0),
+        // 282 = signalfd (flags implicitly 0), 289 = signalfd4 (flags
+        // in arg4). arg3 is sigsetsize in both forms — the old code
+        // passed it as `flags`, dropping signalfd4's real flags.
+        // 287 is timerfd_gettime, which was being serviced by the
+        // signalfd handler (silently doing nothing).
+        282 => epoll::sys_signalfd(arg1 as i32, arg2, arg3 as usize, 0),
+        289 => epoll::sys_signalfd(arg1 as i32, arg2, arg3 as usize, arg4 as i32),
         287 => epoll::sys_timerfd_gettime(arg1 as i32, arg2 as *mut epoll::Itimerspec),
         277 => misc::sys_sync_file_range(arg1 as i32, arg2, arg3, arg4 as u32),
         285 => sys_fallocate(arg1 as usize, arg2 as i32, arg3, arg4),
@@ -1288,31 +1422,60 @@ pub extern "C" fn syscall_rust_handler(
         324 => sys_membarrier(arg1 as i32, arg2 as u32),
         253 => epoll::sys_inotify_init1(0),
         294 => epoll::sys_inotify_init1(arg1 as i32),
+        // preadv/pwritev are the 5-argument forms preadv(fd, vec, vlen,
+        // pos_l, pos_h). On x86-64 the whole 64-bit offset already arrives
+        // in pos_l (arg4): glibc's LO_HI_LONG passes the full value there,
+        // and Linux's own pos_from_hilo() double-shifts pos_h to zero on
+        // 64-bit, so combining pos_h would only misread the undefined
+        // register of raw 4-argument callers (e.g. initrd/ferrite_probe.c).
         295 => fsio::sys_preadv(arg1 as usize, arg2 as *const [u64; 2], arg3, arg4 as i64),
         296 => fsio::sys_pwritev(arg1 as usize, arg2 as *const [u64; 2], arg3, arg4 as i64),
-        299 => ENOSYS, // 299 = recvmmsg (unimplemented); setns is 308
+        299 => net::sys_recvmmsg(arg1, arg2, arg3 as u32, arg4, arg5),
         307 => net::sys_sendmmsg(arg1, arg2, arg3 as u32, arg4),
+        // 181/182 = getpmsg/putpmsg: STREAMS-era calls that Linux itself wires
+        // to sys_ni_syscall on every architecture (no STREAMS subsystem), so
+        // ENOSYS is the exact Linux answer, not a missing implementation.
+        181 | 182 => ENOSYS,
         254 => epoll::sys_inotify_add_watch(arg1 as i32, arg2, arg3 as u32),
         255 => epoll::sys_inotify_rm_watch(arg1 as i32, arg2 as i32),
         308 => misc::sys_setns(arg1 as i32, arg2 as i32),
         330 => ENOSYS, // 330 = pkey_alloc; MPK is not supported by this CPU/QEMU
         452 => ENOSYS, // 452 = fchmodat2
         453 => ENOSYS, // 453 = map_shadow_stack
-        454 => ENOSYS, // 454 = futex_wake
+        454 => misc::sys_futex_wake(arg1, arg2, arg3 as i32, arg4 as u32),
+        455 => misc::sys_futex_wait(arg1, arg2, arg3, arg4 as u32, arg5, arg6 as i32),
+        456 => misc::sys_futex_requeue(arg1, arg2, arg3 as i32, arg4 as i32, arg5 as i32, arg6 as u32),
+        // 471 = rseq_slice_yield: part of the rseq subsystem, which this
+        // kernel does not implement (334 rseq is ENOSYS -- the CONFIG_RSEQ=n
+        // analogue). Without a registered rseq area there is nothing to yield.
+        471 => ENOSYS,
         // Landlock (444-446): not implemented. ENOSYS is the Linux answer
         // when CONFIG_SECURITY_LANDLOCK=n; probing clients (WebKit,
         // bwrap-style loaders) degrade or fail cleanly on it.
         444 | 445 | 446 => ENOSYS,
         // pidfd_open(434) + pidfd_send_signal(424) implemented (fs/pidfd.rs);
-        // pidfd_getfd(438) and pidfd_waitid(443) remain explicit stubs.
+        // pidfd_getfd(438) is implemented in proc.rs; pidfd_waitid(443)
+        // remains an explicit stub.
         434 => sys_pidfd_open(arg1 as i64, arg2 as u32),
         424 => sys_pidfd_send_signal(arg1 as i32, arg2 as i32, arg3, arg4 as u32),
-        438 | 443 => ENOSYS,
-        // New mount API (428 open_tree, 429 move_mount, 430 fsopen,
-        // 431 fsconfig, 432 fsmount, 433 fspick): not implemented;
-        // clients probe and fall back to mount(2) on ENOSYS.
-        428 | 429 | 430 | 431 | 432 | 433 => ENOSYS,
+        438 => proc::sys_pidfd_getfd(arg1 as i32, arg2 as i32, arg3 as u32),
+        448 => proc::sys_process_mrelease(arg1 as i32, arg2 as u32),
+        443 => ENOSYS,
+        // New mount API (Linux 6.8): open_tree/move_mount/fsopen/fsconfig/
+        // fsmount/fspick + statmount/listmount. Objects and constants live in
+        // fs/mount_api.rs; handlers in fsio/mount.rs.
+        428 => fsio::sys_open_tree(arg1 as i32, arg2, arg3 as u32),
+        429 => fsio::sys_move_mount(arg1 as i32, arg2, arg3 as i32, arg4, arg5 as u32),
+        430 => fsio::sys_fsopen(arg1, arg2 as u32),
+        431 => fsio::sys_fsconfig(arg1 as i32, arg2 as u32, arg3, arg4, arg5 as i32),
+        432 => fsio::sys_fsmount(arg1 as i32, arg2 as u32, arg3 as u32),
+        433 => fsio::sys_fspick(arg1 as i32, arg2, arg3 as u32),
+        457 => fsio::sys_statmount(arg1, arg2, arg3 as usize, arg4 as u32),
+        458 => fsio::sys_listmount(arg1, arg2, arg3 as usize, arg4 as u32),
         439 => sys_faccessat2(arg1 as i32, arg2, arg3 as u32, arg4 as u32),
+        440 => sys_process_madvise(arg1 as i32, arg2, arg3 as usize, arg4 as i32, arg5 as u32),
+        451 => sys_cachestat(arg1 as u32, arg2, arg3, arg4 as u32),
+        462 => sys_mseal(arg1, arg2 as usize, arg3),
         332 => sys_statx(arg1 as i32, arg2, arg3 as u32, arg4 as u32, arg5 as *mut fsio::Statx),
         // 333 = io_pgetevents. The private fb-info call used to squat on this
         // real number; it now lives at 501, next to beep (500).
@@ -1326,6 +1489,7 @@ pub extern "C" fn syscall_rust_handler(
             arg3 as u32,
             arg4 as u32,
             arg5,
+            arg6,
         ),
         427 => sys_io_uring_register(
             arg1 as u64,
@@ -1392,6 +1556,20 @@ pub extern "C" fn syscall_rust_handler(
     // ponytail: sc-exit is debug spam (slows --gl by 3x); gate behind trace feature
     #[cfg(feature = "trace_syscalls")]
     crate::println!("[sc-exit] {} -> {:#x} ({})", sys_no, result as i64, result as i64);
+    // TEMP-DIAG (mm read leak hunt): a thread must never return to user
+    // mode while it still owns an mm read hold -- the guard would outlive
+    // its Rust frame, leak the hold, and wedge every later writer (or trip
+    // the upgrade panic when the tid is recycled).
+    {
+        let mm_arc = with_current_process(|p| p.mm_lock.clone());
+        if mm_arc.self_holds_read() {
+            crate::dprintln!(
+                "[mmtrail] TO-USER with mm read held tid={} nr={}",
+                crate::tasks::fault_tid(),
+                sys_no
+            );
+        }
+    }
     crate::arch::x86_64::cpu::cli();
     result
 }
@@ -1450,7 +1628,10 @@ fn sys_rt_sigsuspend(mask_ptr: u64, sigsetsize: usize) -> u64 {
     if !validate_user_read_range(mask_ptr, core::mem::size_of::<u64>()) {
         return EFAULT;
     }
-    let new_mask = unsafe { *(mask_ptr as *const u64) };
+    // Linux set_current_blocked(): SIGKILL/SIGSTOP cannot be blocked, so a
+    // temporary mask carrying them is silently filtered (same rule as
+    // rt_sigprocmask / rt_sigreturn).
+    let new_mask = unsafe { *(mask_ptr as *const u64) } & !crate::tasks::SIG_KILLSTOP_MASK;
 
     let saved = match crate::tasks::current_thread() {
         Some(t) => {
@@ -1504,53 +1685,6 @@ fn sys_personality(arg: i64) -> u64 {
     }
 }
 
-fn sys_nanosleep(req_ptr: u64, _rem_ptr: u64) -> u64 {
-    if !validate_user_read_range(req_ptr, 16) {
-        return EFAULT;
-    }
-    let req = unsafe { *(req_ptr as *const [u64; 2]) };
-    let sec = req[0];
-    let nsec = req[1];
-    let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
-
-    if ms > 0 {
-        // Check for pending signal before sleeping (POSIX interruptible sleep).
-        if let Some(t) = crate::tasks::current_thread() {
-            let (tpend, tmask, proc) = {
-                let g = t.lock();
-                (g.pending, g.sigmask, g.process.clone())
-            };
-            let p = proc.lock();
-            let ready = (tpend | p.pending) & !tmask;
-            if ready != 0 {
-                return (-4i64) as u64; // EINTR
-            }
-        }
-        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
-        let deadline = now.saturating_add(ms);
-        // Park the thread until the tick sweep expires the deadline.
-        // Never busy-spin: that starves the timer IRQ that would end the sleep.
-        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline });
-        // On resume: check if we were interrupted by a signal.
-        if let Some(t) = crate::tasks::current_thread() {
-            let (tpend, tmask, proc) = {
-                let g = t.lock();
-                (g.pending, g.sigmask, g.process.clone())
-            };
-            let p = proc.lock();
-            let ready = (tpend | p.pending) & !tmask;
-            if ready != 0 {
-                return (-4i64) as u64; // EINTR
-            }
-        }
-    }
-    0
-}
-
-fn sys_clock_nanosleep(_clockid: i32, _flags: i32, req_ptr: u64, rem_ptr: u64) -> u64 {
-    sys_nanosleep(req_ptr, rem_ptr)
-}
-
 fn sys_exit(code: i32) -> ! {
     crate::dprintln!("User program exited with code {}.", code);
     crate::tasks::exit_current_thread(code)
@@ -1568,11 +1702,12 @@ fn handle_sigpipe() -> u64 {
     // any exit path — exit_group re-locks process (tasks.rs) and a held
     // guard here panics as SAME-CPU REENTRY (sshd died on first closed-fd
     // write because of this).
+    let proc_arc = t.lock().process.clone();
     let handler = {
-        let proc = t.lock().process.clone();
-        let p = proc.lock();
+        let p = proc_arc.lock();
         p.sigactions[12].sa_handler
     };
+    let mut sigpipe_info: Option<crate::tasks::SigInfo> = None;
     match handler {
         0 => {
             // SIG_DFL: terminate with signal death
@@ -1580,9 +1715,21 @@ fn handle_sigpipe() -> u64 {
         }
         1 => {} // SIG_IGN: just EPIPE
         _ => {
-            t.lock().pending |= 1 << 12;
-            t.lock().sigqueue.push_back(crate::tasks::SigInfo { signo: 13, code: crate::tasks::SI_USER, pid: 0, value: 0 });
+            let info = crate::tasks::SigInfo { signo: 13, code: crate::tasks::SI_USER, pid: 0, value: 0 };
+            {
+                let mut g = t.lock();
+                g.pending |= 1 << 12;
+                g.sigqueue.push_back(info);
+            }
+            sigpipe_info = Some(info);
         }
+    }
+    // signalfd: deposit a copy for a handler-caught SIGPIPE (the DFL
+    // death above never returns, and SIG_IGN generates no record).
+    // No locks held: the thread guard dropped above and the deposit
+    // snapshots the fd table under the process lock alone (§1).
+    if let Some(info) = &sigpipe_info {
+        crate::tasks::signalfd_deposit(&proc_arc, info);
     }
     crate::tasks::set_current_thread(Some(t));
     EPIPE

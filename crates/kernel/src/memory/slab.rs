@@ -2,7 +2,7 @@
 //! per-CPU slab over a global depot (Ferrite mm/heap.rs shape).
 //!
 //! The previous design serialized every allocation system-wide on
-//! one IRQ-masking SpinLock (depot free lists + fallback Heap).
+//! one IRQ-masking SpinLock (depot free lists + a fixed heap carve).
 //! Now the fast path is the owning CPU's magazine: lock-free of
 //! depot contention, taken under a per-CPU SpinLock (IRQs masked
 //! for the magazine critical section, nanoseconds). Each CPU/class
@@ -21,14 +21,15 @@
 //! magazines hold raw block pointers, any block can live anywhere.
 //!
 //! Large layouts (`list_index` == None, i.e. max(size, align) >
-//! 2048) with align <= PAGE_SIZE go straight to the buddy frame
-//! allocator (pages = ceil(max(size, align) / PAGE_SIZE), same
-//! count recomputed on dealloc — never through the depot/Heap).
-//! The fallback Heap is retained for exactly two things, neither
-//! provably unreachable: (a) align > PAGE_SIZE, which buddy
-//! allocation cannot honor (`alloc_pages` ignores its align arg;
-//! buddy block alignment is only its order size), and (b) the
-//! chunk carve source for slab classes (`Depot::carve_chunk`).
+//! 2048) route by Ferrite tier: align <= PAGE_SIZE and size >= 4 MiB
+//! go straight to eager vmalloc (order >= 10); everything else goes
+//! to the buddy frame allocator with pages =
+//! ceil(max(size, align) / PAGE_SIZE), the same count recomputed on
+//! dealloc. align > PAGE_SIZE is buddy-servable: a pow2 buddy block
+//! is aligned to its own size and 2^order*4096 >= max(size,align)
+//! >= align (AGENTS.md §16.4). Dealloc range-checks vmalloc first.
+//! Slab-class chunks are carved from the buddy as single pages
+//! (`Depot::carve_chunk`) and never returned (§16.10 lifetime).
 //!
 //! Invariants preserved from the previous allocator:
 //! - FREE_MAGIC double-free guard (offset 8 of free blocks).
@@ -37,8 +38,7 @@
 //!   depot, no carve, no buddy).
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::ptr::{self, NonNull};
-use linked_list_allocator::Heap;
+use core::ptr;
 use shared::memory::{
     address::{PhysAddr, PAGE_SIZE},
     allocator::FrameAllocator,
@@ -110,9 +110,18 @@ const EMPTY_SHEAVES: [Sheaf; NCLASS] = [Sheaf::new(); NCLASS];
 /// # Safety
 /// `ptr` must point to a free block of >= 16 bytes owned by the
 /// allocator (offset 8 in-bounds).
-unsafe fn mark_free_magic(ptr: *mut u8) {
+#[track_caller]
+unsafe fn mark_free_magic(ptr: *mut u8, index: usize) {
     unsafe {
         (ptr.add(8) as *mut u64).write_unaligned(FREE_MAGIC);
+        // First-free stamp (offset 16, classes >= 32B): the
+        // double-free detector prints it to name BOTH free sites
+        // (mag/depot path that parked the chunk first vs now).
+        if BLOCK_SIZES[index] >= 32 {
+            let stamp = (crate::tasks::fault_tid() << 32)
+                | (core::panic::Location::caller().line() as u64);
+            (ptr.add(16) as *mut u64).write_unaligned(stamp);
+        }
     }
 }
 
@@ -127,14 +136,12 @@ unsafe fn clear_free_magic(ptr: *mut u8) {
 }
 
 /// Global depot: per-class barn of full sheaves + overflow free
-/// list, and the fallback heap (carve source; over-aligned large
-/// allocations). Sheaves parked in the barn are whole-sheaf
-/// exchanges with the per-CPU magazines.
+/// list. Sheaves parked in the barn are whole-sheaf exchanges with
+/// the per-CPU magazines.
 pub struct Depot {
     list_heads: [Option<&'static mut ListNode>; NCLASS],
     barn: [[Sheaf; BARN_MAX_SHEAVES]; NCLASS],
     barn_len: [u8; NCLASS],
-    fallback_allocator: Heap,
 }
 
 impl Depot {
@@ -145,27 +152,6 @@ impl Depot {
             list_heads: [EMPTY; NCLASS],
             barn: [EMPTY_BARN; NCLASS],
             barn_len: [0; NCLASS],
-            fallback_allocator: Heap::empty(),
-        }
-    }
-
-    unsafe fn init(&mut self, heap_start: *mut u8, heap_size: usize) {
-        unsafe {
-            self.fallback_allocator.init(heap_start, heap_size);
-        }
-    }
-
-    fn fallback_alloc(&mut self, layout: Layout) -> *mut u8 {
-        match self.fallback_allocator.allocate_first_fit(layout) {
-            Ok(ptr) => ptr.as_ptr(),
-            Err(_) => ptr::null_mut(),
-        }
-    }
-
-    fn fallback_dealloc(&mut self, ptr: *mut u8, layout: Layout) {
-        unsafe {
-            self.fallback_allocator
-                .deallocate(NonNull::new(ptr).unwrap(), layout);
         }
     }
 
@@ -184,6 +170,7 @@ impl Depot {
 
     /// Push one block onto the depot list (node + magic written).
     /// Caller must have verified the block is not already free.
+    #[track_caller]
     fn push_block(&mut self, index: usize, ptr: *mut u8) {
         let new_node = ListNode {
             next: self.list_heads[index].take(),
@@ -194,6 +181,11 @@ impl Depot {
         unsafe {
             new_node_ptr.write(new_node);
             (ptr.add(8) as *mut u64).write_unaligned(FREE_MAGIC);
+            if BLOCK_SIZES[index] >= 32 {
+                let stamp = (crate::tasks::fault_tid() << 32)
+                    | (core::panic::Location::caller().line() as u64);
+                (ptr.add(16) as *mut u64).write_unaligned(stamp);
+            }
             self.list_heads[index] = Some(&mut *new_node_ptr);
         }
     }
@@ -208,7 +200,7 @@ impl Depot {
             // SAFETY: first is a fresh carved block of this class
             // (>= 16 B); parking it in a sheaf marks it free.
             unsafe {
-                mark_free_magic(p);
+                mark_free_magic(p, index);
             }
             s.push(p);
         }
@@ -218,7 +210,7 @@ impl Depot {
                     // SAFETY: p is a free block of this class;
                     // re-mark FREE_MAGIC while parked in the sheaf.
                     unsafe {
-                        mark_free_magic(p);
+                        mark_free_magic(p, index);
                     }
                     s.push(p);
                 }
@@ -266,17 +258,27 @@ impl Depot {
         }
     }
 
-    /// Carve a fresh chunk from the fallback heap into the depot
-    /// list; returns the first block (clean, caller owns it).
+    /// Carve a fresh chunk from the buddy frame allocator into the
+    /// depot list; returns the first block (clean, caller owns it).
+    ///
+    /// Lifetime: the carve takes the buddy owner reference (rc=1)
+    /// and NEVER returns it -- there is no carve-free path (blocks
+    /// recycle magazine -> depot forever), exactly the lifetime of
+    /// the old fixed-heap carve pages (AGENTS.md §16.10: buddy
+    /// owner ref with no PTE side). A future reclaim path could
+    /// `LockedFrameAllocator::dealloc_pages(phys, pages)`.
     fn carve_chunk(&mut self, index: usize) -> Option<*mut u8> {
         let block_size = BLOCK_SIZES[index];
         let alloc_size = if block_size > 4096 { block_size } else { 4096 };
-        let alloc_align = alloc_size;
-        let chunk_layout = Layout::from_size_align(alloc_size, alloc_align).unwrap();
-        let chunk_ptr = self.fallback_alloc(chunk_layout);
-        if chunk_ptr.is_null() {
-            return None;
-        }
+        let pages = alloc_size / PAGE_SIZE as usize;
+        let mut alloc = crate::memory::LockedFrameAllocator;
+        // PCP-pop on the common one-page carve (lock order
+        // magazine -> depot -> PCP -> FRAME, AGENTS.md §1).
+        let phys = alloc.alloc_pages(pages, PAGE_SIZE).ok()?;
+        // SAFETY: fresh buddy pages; all RAM is HHDM-mapped
+        // (AGENTS.md §16.5), and HHDM_BASE preserves page alignment.
+        let chunk_ptr =
+            (shared::boot::boot_info::HHDM_BASE.0 + phys.as_u64()) as *mut u8;
         let num_blocks = alloc_size / block_size;
         let mut current_node = None;
         for i in (1..num_blocks).rev() {
@@ -337,6 +339,11 @@ pub struct PerCpuSlab {
     mags: [SpinLock<Magazine>; crate::smp::MAX_CPUS],
 }
 
+/// The crate's global allocator (moved here with the heap-carve
+/// deletion; the slab is self-contained now -- no init step).
+#[global_allocator]
+pub static ALLOCATOR: PerCpuSlab = PerCpuSlab::new();
+
 /// Live heap bytes (for leak-vs-fragmentation triage; printed periodically).
 static HEAP_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -365,13 +372,18 @@ fn large_pages(layout: &Layout) -> usize {
 /// `alloc_pages` by page count (the buddy rounds up to its
 /// power-of-two order block internally); physical frames are
 /// handed out through their HHDM alias (all RAM is HHDM-mapped,
-/// AGENTS 16.5) — note HHDM addresses lie BELOW HEAP_START, so
-/// callers must not range-check heap pointers against the heap
-/// carve. Page/order alignment covers any
-/// `align <= PAGE_SIZE`. Null on OOM (including requests beyond
-/// the buddy's MAX_ORDER, which `alloc_pages` rejects).
+/// AGENTS 16.5). Page/order alignment covers every `align`: a pow2
+/// block is aligned to its own size and its size >= count*4096 >=
+/// max(size, align) >= align (AGENTS.md §16.4; pair path covers the
+/// 128..256 MiB tail). Null on OOM (including requests beyond the
+/// buddy's MAX_ORDER, which `alloc_pages` rejects).
 /// No slab lock is held here: the buddy lock is taken standalone.
 fn buddy_alloc(layout: &Layout) -> *mut u8 {
+    // No-preempt across lock acquire + guard drop (epilogue window:
+    // inner FrameNoPreempt drops at alloc_pages return, before the
+    // FRAME guard drops -- a tick there deschedules the holder with
+    // FRAME held, v100 FF deadlock shape).
+    let _np = crate::memory::frame::FrameNoPreempt::new();
     let pages = large_pages(layout);
     match crate::memory::FRAME_ALLOCATOR
         .lock()
@@ -385,6 +397,8 @@ fn buddy_alloc(layout: &Layout) -> *mut u8 {
 /// Matching buddy free: HHDM virt -> phys, same page count
 /// `buddy_alloc` computed from this layout.
 fn buddy_dealloc(ptr: *mut u8, layout: &Layout) {
+    // No-preempt across lock acquire + guard drop (see buddy_alloc).
+    let _np = crate::memory::frame::FrameNoPreempt::new();
     let pages = large_pages(layout);
     let phys = (ptr as u64).wrapping_sub(shared::boot::boot_info::HHDM_BASE.0);
     crate::memory::FRAME_ALLOCATOR
@@ -402,14 +416,6 @@ impl PerCpuSlab {
                 SpinLock::new(Magazine::new()),
                 SpinLock::new(Magazine::new()),
             ],
-        }
-    }
-
-    /// SAFETY: `heap_start..heap_start+heap_size` must be valid,
-    /// unused memory (the kernel heap carve from init_heap).
-    pub unsafe fn init(&self, heap_start: *mut u8, heap_size: usize) {
-        unsafe {
-            self.depot.lock().init(heap_start, heap_size);
         }
     }
 
@@ -531,16 +537,21 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                 let mut d = self.depot.lock();
                 d.alloc_block(index)
             }
-            // Large layout: direct buddy allocation. The fallback
-            // Heap is kept ONLY for align > PAGE_SIZE (buddy cannot
-            // honor it: `alloc_pages` ignores align, block alignment
-            // is merely its order size); it also remains the carve
-            // source for the slab classes above.
+            // Large layout: Ferrite tier routing. Multi-MB
+            // page-aligned requests go straight to vmalloc (order
+            // >= 10: no buddy order can serve a request that large
+            // better than the virtual window); everything else --
+            // including align > PAGE_SIZE, which the buddy serves
+            // because a pow2 block >= count*4096 >= align is
+            // naturally block-aligned -- uses the buddy.
             None => {
-                if layout.align() <= PAGE_SIZE as usize {
-                    buddy_alloc(&layout)
+                if layout.align() <= PAGE_SIZE as usize
+                    && layout.size() >= 4 * 1024 * 1024
+                {
+                    crate::memory::vmalloc::vmalloc(layout.size())
+                        .unwrap_or(ptr::null_mut())
                 } else {
-                    self.depot.lock().fallback_alloc(layout)
+                    buddy_alloc(&layout)
                 }
             }
         };
@@ -552,6 +563,13 @@ unsafe impl GlobalAlloc for PerCpuSlab {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         HEAP_USED.fetch_sub(layout.size() as u64, core::sync::atomic::Ordering::Relaxed);
+        // Ferrite mirror: vmalloc-window pointers free via vfree
+        // (the range check is authoritative; layout recompute
+        // cannot distinguish buddy-rescued allocations).
+        if crate::memory::vmalloc::is_vmalloc(ptr as u64) {
+            crate::memory::vmalloc::vfree(ptr);
+            return;
+        }
         match list_index(&layout) {
             Some(index) => {
                 debug_assert!(core::mem::size_of::<ListNode>() <= BLOCK_SIZES[index]);
@@ -571,6 +589,13 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                         let w = unsafe { ((rsp + i * 8) as *const u64).read_volatile() };
                         crate::dprintln!("  [dblfree stk+{:#x}] = {:#x}", i * 8, w);
                     }
+                    if BLOCK_SIZES[index] >= 32 {
+                        let ds = unsafe { (ptr.add(16) as *const u64).read_unaligned() };
+                        crate::dprintln!(
+                            "  [dblfree] first_free_tid={} line={} (stamp={:#x})",
+                            ds >> 32, ds & 0xffff_ffff, ds
+                        );
+                    }
                     panic!("SLAB DOUBLE FREE ptr={:#x} class={}", ptr as usize, BLOCK_SIZES[index]);
                 }
                 let mut pushed = false;
@@ -580,7 +605,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                         // SAFETY: ptr is a live block of this class
                         // (>= 16 B); mark it free as it parks.
                         unsafe {
-                            mark_free_magic(ptr);
+                            mark_free_magic(ptr, index);
                         }
                         g.main[index].push(ptr);
                         pushed = true;
@@ -589,7 +614,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                         g.swap_main_spare(index);
                         // SAFETY: as above.
                         unsafe {
-                            mark_free_magic(ptr);
+                            mark_free_magic(ptr, index);
                         }
                         g.main[index].push(ptr);
                         pushed = true;
@@ -610,7 +635,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                         }
                         // SAFETY: as above.
                         unsafe {
-                            mark_free_magic(ptr);
+                            mark_free_magic(ptr, index);
                         }
                         g.main[index].push(ptr);
                         pushed = true;
@@ -621,14 +646,10 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                 }
             }
             // Large layout: mirror of alloc's routing, recomputed
-            // from the same layout (buddy iff align <= PAGE_SIZE,
-            // else the fallback Heap arm alloc came from).
+            // from the same layout (vmalloc pointers were range-
+            // checked above; the rest are buddy blocks).
             None => {
-                if layout.align() <= PAGE_SIZE as usize {
-                    buddy_dealloc(ptr, &layout);
-                } else {
-                    self.depot.lock().fallback_dealloc(ptr, layout);
-                }
+                buddy_dealloc(ptr, &layout);
             }
         }
     }

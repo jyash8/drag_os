@@ -17,7 +17,11 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // the call). Legitimate device mappings (DRM dumb/hostmem, PRIME
     // dma-buf) call mmap_device() directly from the dispatcher after
     // validating the fd/offset range; they never come through here.
-    let flags = flags & !MAP_DEVICE;
+    // VM_SEALED is likewise kernel-internal (mseal state): a user must
+    // never be able to pre-seal a mapping by passing bit 32. The main
+    // choke point is the dispatcher's mmap arm; this is the defensive
+    // second strip.
+    let flags = flags & !(MAP_DEVICE | VM_SEALED);
     if len == 0 {
         return EINVAL;
     }
@@ -63,9 +67,14 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // MAP_POPULATE prefaulting (its faults take mm-read).
     let mm_arc = with_current_process(|p| p.mm_lock.clone());
     let _mm_guard = mm_arc.write();
-    let (vaddr, need_unmap, cr3) = match with_current_process(|p| {
+    let (vaddr, need_unmap, cr3) = match with_current_process(|p| -> Result<(u64, bool, shared::memory::address::PhysAddr), u64> {
         let mut vg = p.mm.vmas.lock();
         let (vaddr, need_unmap) = if (flags & MAP_FIXED) != 0 {
+            // mseal: MAP_FIXED replaces the range; a sealed VMA in it is
+            // EPERM (Linux can_modify_mm), checked before any removal.
+            if vg.range_sealed(addr, addr + aligned_len) {
+                return Err(EPERM);
+            }
             let removed = vg.remove_range(addr, addr + aligned_len);
             (addr, !removed.is_empty())
         } else if (flags & MAP_32BIT_MMAP) != 0 {
@@ -91,7 +100,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
             }
             let cand = match chosen {
                 Some(c) => c,
-                None => return Err(()),
+                None => return Err(ENOMEM),
             };
             // VMA already inserted by the probe above.
             return Ok((cand, false, p.cr3));
@@ -104,7 +113,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
                 .unwrap_or(p.mmap_base.0);
             match base.checked_add(aligned_len) {
                 Some(nb) => p.mmap_base = VirtAddr(nb),
-                None => return Err(()),
+                None => return Err(ENOMEM),
             }
             (base, false)
         };
@@ -118,12 +127,12 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
         };
 
         if vg.insert(vma).is_err() {
-            return Err(());
+            return Err(ENOMEM);
         }
         Ok((vaddr, need_unmap, p.cr3))
     }) {
         Ok(x) => x,
-        Err(_) => return ENOMEM,
+        Err(e) => return e,
     };
 
     if need_unmap {
@@ -151,6 +160,17 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // widens the critical section for no reason.
     #[cfg(feature = "dsp_verbose")]
     crate::dprintln!("[mmap anon] addr={:#x} len={:#x} prot={:#x} flags={:#x} -> ret={:#x}", addr, len, prot, flags, vaddr);
+    // TEMP-DIAG (wild user pointer hunt): mapping history so a fault address
+    // can be attributed - was it ever mapped, and did the owner free it?
+    {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
+            crate::dprintln!(
+                "[vmap] pid={} mmap {:#x}+{:#x} prot={:#x} flags={:#x}",
+                crate::tasks::get_current_pid(), vaddr, aligned_len, prot, flags
+            );
+        }
+    }
     vaddr
 }
 
@@ -206,22 +226,10 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
 }
 
 /// True iff [start,end) is fully covered by the VMA list (sorted by
-/// start). Shared by mprotect/msync/madvise coverage checks.
+/// start). Shared by mprotect/msync/madvise coverage checks. Thin
+/// delegate: the loop lives on `VmaList::covers`.
 fn range_covered(p: &crate::tasks::Process, start: u64, end: u64) -> bool {
-    let mut cur = start;
-    for v in &p.mm.vmas.lock().vmas {
-        if v.end <= cur {
-            continue;
-        }
-        if v.start > cur {
-            return false;
-        }
-        cur = cur.max(v.end);
-        if cur >= end {
-            return true;
-        }
-    }
-    cur >= end
+    p.mm.vmas.lock().covers(start, end)
 }
 
 pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
@@ -257,6 +265,12 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
         // the VMA table a concurrent fault would snapshot.
         crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, ENOMEM);
         return ENOMEM;
+    }
+    // mseal: a sealed VMA's protection cannot be changed (Linux EPERM,
+    // checked before any PTE split/update below).
+    if with_current_process(|p| p.mm.vmas.lock().range_sealed(start, end)) {
+        crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, EPERM);
+        return EPERM;
     }
 
     let cr3 = with_current_process(|p| p.mm.vmas.lock().mprotect_range(start, end, prot).then_some(p.cr3));
@@ -347,7 +361,22 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     // frames in changed mappings. Held through the teardown below.
     let mm_arc = with_current_process(|p| p.mm_lock.clone());
     let _mm_guard = mm_arc.write();
+    // mseal: atomic over the whole range -- any sealed overlap is EPERM
+    // and nothing is unmapped (Linux can_modify_mm before do_vmi_munmap).
+    if with_current_process(|p| p.mm.vmas.lock().range_sealed(start, end)) {
+        return EPERM;
+    }
     let removed = with_current_process(|p| p.mm.vmas.lock().remove_range(start, end));
+    // TEMP-DIAG (wild user pointer hunt): record what was actually removed.
+    {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
+            crate::dprintln!(
+                "[vmap] pid={} munmap {:#x}+{:#x} removed={}",
+                crate::tasks::get_current_pid(), start, end - start, removed.len()
+            );
+        }
+    }
     if removed.is_empty() {
         return 0;
     }
@@ -455,7 +484,14 @@ pub(super) fn sys_mremap(
     if new_aligned_size < old_aligned_size {
         let shrink_start = old_addr + new_aligned_size;
         let shrink_len = (old_aligned_size - new_aligned_size) as usize;
-        let _ = sys_munmap(shrink_start, shrink_len);
+        // Propagate the unmap result: a sealed VMA in the shrink range
+        // makes sys_munmap return EPERM, and silently returning
+        // old_addr would claim the shrink succeeded while nothing was
+        // unmapped (mseal must be enforceable through mremap).
+        let r = sys_munmap(shrink_start, shrink_len);
+        if r != 0 {
+            return r;
+        }
         return old_addr;
     }
 
@@ -467,17 +503,22 @@ pub(super) fn sys_mremap(
     let mm_arc = with_current_process(|p| p.mm_lock.clone());
     let _mm_guard = mm_arc.write();
 
-    let (vma_prot, vma_flags, vma_kind, cr3) = match with_current_process(|p| {
+    let (vma_prot, vma_flags, vma_kind, cr3, vma_sealed) = match with_current_process(|p| {
         let vg = p.mm.vmas.lock();
         let vma = vg.find(old_addr)?;
         if vma.start != old_addr {
             return None;
         }
-        Some((vma.prot, vma.flags, vma.kind.clone(), p.cr3))
+        Some((vma.prot, vma.flags, vma.kind.clone(), p.cr3, vma.is_sealed()))
     }) {
         Some(x) => x,
         None => return EINVAL,
     };
+    // mseal: resize/move of a sealed VMA is EPERM (Linux can_modify_mm
+    // in do_mremap), checked before the expand/split/move mutations.
+    if vma_sealed {
+        return EPERM;
+    }
 
     // Check if we can expand in place:
     let can_expand_in_place = with_current_process(|p| {
@@ -635,6 +676,12 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             if end_page > start_page {
                 {
                     let mut vg = p.mm.vmas.lock();
+                    // mseal: brk has no errno channel -- a sealed overlap
+                    // leaves the break unchanged and nothing unmapped
+                    // (Linux do_vmi_munmap failure returns the old brk).
+                    if vg.range_sealed(start_page, end_page) {
+                        return (current_brk, Vec::new());
+                    }
                     vg.remove_range(start_page, end_page);
                     let _ = vg.insert(Vma {
                         start: start_page,
@@ -644,20 +691,22 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
                         kind: VmaKind::Heap,
                     });
                 }
-                let mut alloc = FRAME_ALLOCATOR.lock();
-                map_demand_range(
-                    p.cr3,
-                    start_page,
-                    end_page,
-                    PageTableFlags::USER | PageTableFlags::WRITABLE,
-                    &mut *alloc,
-                );
-                drop(alloc);
+                // No eager mapping here. Mapping the whole delta while
+                // holding FRAME_ALLOCATOR made an unbounded brk (glibc
+                // malloc growth) hold the frame allocator for minutes
+                // (RAW SPIN DEADLOCK at slab.rs:405, holder mem.rs:673).
+                // The VMA is installed above; demand faults fill it page
+                // by page at ~2us each (faultbench), taking FRAME only
+                // per page.
             }
         } else if addr < current_brk {
             let start_page = align_up(addr, PAGE_SIZE);
             let end_page = align_up(current_brk, PAGE_SIZE);
             let mut vg = p.mm.vmas.lock();
+            // mseal: same no-errno rule for the shrink direction.
+            if vg.range_sealed(start_page, end_page) {
+                return (current_brk, Vec::new());
+            }
             let removed = vg.remove_range(start_page, end_page);
             shrink_ranges = removed.iter().map(|v| (v.start, v.end)).collect();
             if let Some(v) = vg.heap_mut() {
@@ -679,6 +728,40 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
         }
     }
     ret
+}
+
+/// mseal's `can_madvise_modify` rule (Linux mm/madvise.c): a sealed VMA
+/// blocks only DISCARD behaviours, and only for anonymous mappings that
+/// are not writable. File-backed and writable anon mappings are allowed.
+fn madvise_seal_denied(v: &Vma, advice: i32) -> bool {
+    const MADV_DONTNEED: i32 = 4;
+    const MADV_FREE: i32 = 8;
+    const MADV_DONTFORK: i32 = 10;
+    const MADV_WIPEONFORK: i32 = 18;
+    const MADV_DONTNEED_LOCKED: i32 = 24;
+    let discard = matches!(
+        advice,
+        MADV_DONTNEED | MADV_FREE | MADV_DONTFORK | MADV_WIPEONFORK | MADV_DONTNEED_LOCKED
+    );
+    if !v.is_sealed() || !discard {
+        return false;
+    }
+    if !matches!(v.kind, VmaKind::Anonymous) {
+        return false;
+    }
+    if (v.prot & PROT_WRITE) != 0 {
+        return false;
+    }
+    true // -> EPERM
+}
+
+fn range_madvise_seal_denied(p: &crate::tasks::Process, start: u64, end: u64, advice: i32) -> bool {
+    p.mm
+        .vmas
+        .lock()
+        .vmas
+        .iter()
+        .any(|v| v.start < end && start < v.end && madvise_seal_denied(v, advice))
 }
 
 pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
@@ -704,9 +787,22 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
     if start >= end {
         return EINVAL;
     }
-    let (covered, cr3) = with_current_process(|p| (range_covered(p, start, end), p.cr3));
+    let (covered, cr3, seal_denied) = with_current_process(|p| {
+        (
+            range_covered(p, start, end),
+            p.cr3,
+            range_madvise_seal_denied(p, start, end, advice),
+        )
+    });
     if !covered {
         return ENOMEM;
+    }
+    // mseal can_madvise_modify rule (Linux): EPERM for discard advice on
+    // a sealed, non-writable anonymous VMA. DONTNEED re-checks under
+    // mm-write below (TOCTOU); all other advices are no-ops here and
+    // this snapshot check is their ABI-parity gate.
+    if seal_denied {
+        return EPERM;
     }
     match advice {
         MADV_DONTNEED | MADV_DONTNEED_LOCKED => {
@@ -727,6 +823,12 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
             });
             let mm_arc = with_current_process(|p| p.mm_lock.clone());
             let _mm_guard = mm_arc.write();
+            // TOCTOU: the seal state may have changed between the snapshot
+            // and this mm-write; the authoritative check runs now, before
+            // any unmap.
+            if with_current_process(|p| range_madvise_seal_denied(p, start, end, advice)) {
+                return EPERM;
+            }
             for (s, e, prot) in pieces {
                 let to_free = crate::memory::space::unmap_user_range(s, e, HHDM_BASE.0);
                 match crate::memory::space::current_proc_arc() {
@@ -745,6 +847,46 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
         }
         _ => 0,
     }
+}
+
+/// `mseal(2)`: seal [addr, addr+len) so VMA-attribute changes
+/// (mprotect, munmap, mremap, MAP_FIXED mmap, destructive madvise) fail
+/// with EPERM. Idempotent; there is no unseal. exec/exit/fork are not
+/// blocked (Linux mseal.rst).
+pub(super) fn sys_mseal(addr: u64, len: usize, flags: u64) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    if addr % PAGE_SIZE != 0 {
+        return EINVAL;
+    }
+    let aligned = align_up(len as u64, PAGE_SIZE);
+    // align_up wraps to exactly 0 when len's page-rounding overflows.
+    if len != 0 && aligned == 0 {
+        return EINVAL;
+    }
+    let end = match addr.checked_add(aligned) {
+        Some(e) => e,
+        None => return EINVAL,
+    };
+    if end == addr {
+        return 0;
+    }
+    // mm-write first: seal_range mutates the VMA list (AGENTS §1 order
+    // mm_lock -> process.lock -> vmas). Metadata only, no page-table
+    // change, so no huge-PMD split hook is needed.
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
+    with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
+        // Any unmapped byte -> ENOMEM, no partial update (Linux mseal.c
+        // checks can_modify_mm over the range before sealing).
+        if !vg.covers(addr, end) {
+            return ENOMEM;
+        }
+        vg.seal_range(addr, end);
+        0
+    })
 }
 
 pub(super) fn sys_mincore(addr: u64, length: usize, vec_ptr: u64) -> u64 {
@@ -839,4 +981,254 @@ pub(super) fn sys_msync(addr: u64, length: usize, flags: i32) -> u64 {
         }
     }
     0
+}
+
+/// `struct cachestat_range` (Linux uapi/linux/mman.h): `{ off, len }`;
+/// `len == 0` means "to EOF".
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CachestatRange {
+    pub off: u64,
+    pub len: u64,
+}
+
+/// `struct cachestat` (Linux uapi/linux/mman.h): five u64 counters.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Cachestat {
+    pub nr_cache: u64,
+    pub nr_dirty: u64,
+    pub nr_writeback: u64,
+    pub nr_evicted: u64,
+    pub nr_recently_evicted: u64,
+}
+
+/// `cachestat(2)`: page-cache statistics for an fd's file over
+/// [off, off+len) (`len == 0` means to EOF). Only DSO_CACHE-backed pages
+/// (mmap'd file pages) are reported; plain read()/write() does not
+/// populate that cache. nr_dirty/nr_writeback/nr_evicted/
+/// nr_recently_evicted are documented untracked zeros
+/// (see `dsocache::CachestatCounts`), never presented as clean-file facts.
+pub(super) fn sys_cachestat(fd: u32, range_ptr: u64, cstat_ptr: u64, flags: u32) -> u64 {
+    use crate::memory::uaccess;
+    if flags != 0 {
+        return EINVAL;
+    }
+    let r: CachestatRange = match uaccess::read(range_ptr) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if r.len != 0 && r.off.checked_add(r.len).is_none() {
+        return EINVAL;
+    }
+    // Resolve the fd under process.lock, then inspect the vnode only after
+    // dropping it (no OpenFile lock nested inside process.lock here).
+    let of = match with_current_process(|p| p.fd_table.get(fd as usize).cloned().flatten()) {
+        Some(f) => f,
+        None => return EBADF,
+    };
+    let (cache_id, size) = {
+        let g = of.lock();
+        (
+            crate::fs::vfs::vnode_cache_id(&g.vnode),
+            crate::memory::filemmap::vnode_size(&g.vnode),
+        )
+    };
+    let inode = match cache_id {
+        Some(i) => i,
+        None => return EOPNOTSUPP,
+    };
+    let end = if r.len == 0 { size } else { r.off + r.len };
+    let counts = crate::memory::dsocache::stats_for_range(inode, r.off, end);
+    let out = Cachestat {
+        nr_cache: counts.nr_cache,
+        nr_dirty: counts.nr_dirty,
+        nr_writeback: counts.nr_writeback,
+        nr_evicted: counts.nr_evicted,
+        nr_recently_evicted: counts.nr_recently_evicted,
+    };
+    match uaccess::write(cstat_ptr, &out) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// Caller identity snapshot (pid, uid, gid, euid) for target-credential
+/// checks. Taken before any target/mmo lock is held.
+fn current_identity() -> Option<(u64, u32, u32, u32)> {
+    let t = crate::tasks::current_thread()?;
+    let proc_tmp = t.lock().process.clone();
+    let p = proc_tmp.lock();
+    Some((p.pid, p.uid, p.gid, p.euid))
+}
+
+/// process_madvise(MADV_WILLNEED) on a remote target: warm the DSO cache
+/// for the target's file-backed pages in [start,end) WITHOUT touching its
+/// page tables (a remote PTE write would need a TLB shootdown and could
+/// deadlock on the target's mm lock). MappedFile VMAs have no backing fd
+/// here, so they are skipped; anon ranges are a documented no-op.
+fn prefetch_target_file_range(
+    mm: &alloc::sync::Arc<crate::memory::vma::Mm>,
+    start: u64,
+    end: u64,
+) {
+    let targets: Vec<(alloc::sync::Arc<SpinLock<OpenFile>>, u64, u64)> = {
+        let g = mm.vmas.lock();
+        let mut out = Vec::new();
+        for v in &g.vmas {
+            if v.end <= start || v.start >= end {
+                continue;
+            }
+            if let VmaKind::File { file, offset } = &v.kind {
+                let s = v.start.max(start);
+                let e = v.end.min(end);
+                out.push((file.clone(), offset.saturating_add(s - v.start), e - s));
+            }
+        }
+        out
+    }; // vmas lock dropped before file I/O
+    for (file, off, len) in targets {
+        crate::memory::filemmap::prefetch_file_range(&file, off, len);
+    }
+}
+
+/// `process_madvise(2)`: apply `advice` to each iovec range of the
+/// process named by `pidfd`.
+///
+/// * Self target (pidfd names the caller): fully delegate each iovec to
+///   `sys_madvise`, inheriting all real advice semantics.
+/// * Remote target: read-only mm access under the target's mm READ lock.
+///   Linux's remote-valid set is {COLD, PAGEOUT, WILLNEED, COLLAPSE};
+///   DONTNEED/DONTNEED_LOCKED are EINVAL exactly as upstream (remote
+///   DONTNEED would need a cr3-parameterized unmap + TLB shootdown).
+///   WILLNEED prefetches file pages into DSO_CACHE; COLD/PAGEOUT/COLLAPSE
+///   are documented no-ops (no LRU/swap, THP collapse off).
+/// * Credentials: the process_vm ptrace-read rule plus euid 0 as the
+///   CAP_SYS_NICE stand-in (DragOS has no Linux capability bits).
+pub(super) fn sys_process_madvise(
+    pidfd: i32,
+    vec: u64,
+    vlen: usize,
+    advice: i32,
+    flags: u32,
+) -> u64 {
+    const IOV_MAX: usize = 1024;
+    const MADV_WILLNEED: i32 = 3;
+    const MADV_COLD: i32 = 20;
+    const MADV_PAGEOUT: i32 = 21;
+    const MADV_COLLAPSE: i32 = 25;
+    use crate::memory::uaccess;
+
+    if flags != 0 {
+        return EINVAL;
+    }
+    if vlen > IOV_MAX {
+        return EINVAL;
+    }
+    if vlen == 0 {
+        return 0;
+    }
+    // Snapshot the iovec array first: Linux validates the whole array
+    // before doing any advice and stops at the first bad element.
+    let mut iov: Vec<(u64, u64)> = Vec::with_capacity(vlen);
+    let mut sum: u64 = 0;
+    for i in 0..vlen {
+        let el_addr = match vec.checked_add((i * 16) as u64) {
+            Some(a) => a,
+            None => return EFAULT,
+        };
+        let pair: [u64; 2] = match uaccess::read(el_addr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        sum = match sum.checked_add(pair[1]) {
+            Some(t) if t <= i64::MAX as u64 => t,
+            _ => return EINVAL,
+        };
+        iov.push((pair[0], pair[1]));
+    }
+    let _total = sum;
+
+    let (me_pid, me_uid, me_gid, me_euid) = match current_identity() {
+        Some(x) => x,
+        None => return ESRCH,
+    };
+    let target_pid = match super::proc::pidfd_target(pidfd) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+
+    // Self target: delegate to the real madvise implementation.
+    if target_pid == me_pid {
+        let mut done = 0u64;
+        for (base, len) in iov {
+            if len == 0 {
+                continue;
+            }
+            let r = sys_madvise(base, len as usize, advice);
+            if r != 0 {
+                return if done == 0 { r } else { done };
+            }
+            done += len;
+        }
+        return done;
+    }
+
+    // Remote target.
+    let target = match super::misc::process_for_vm(
+        target_pid as i64,
+        me_pid,
+        me_uid,
+        me_gid,
+        me_euid,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // CAP_SYS_NICE stand-in: DragOS has no Linux capability bits, so a
+    // non-root caller is refused even if the ptrace-read creds matched.
+    if me_euid != 0 {
+        return EPERM;
+    }
+    if !matches!(advice, MADV_WILLNEED | MADV_COLD | MADV_PAGEOUT | MADV_COLLAPSE) {
+        return EINVAL;
+    }
+    // Capture everything under ONE target lock, then drop it.
+    let (mm, mm_lock, dead) = {
+        let p = target.lock();
+        (
+            p.mm.clone(),
+            p.mm_lock.clone(),
+            p.status == crate::tasks::ProcessStatus::Zombie,
+        )
+    };
+    if dead {
+        return ESRCH;
+    }
+    // Read-only mm access: shared read lock; the Arc above keeps the Mm
+    // alive even if the target execs or exits (teardown needs mm-write).
+    let _mm_guard = mm_lock.read();
+    let mut done = 0u64;
+    for (base, len) in iov {
+        if len == 0 {
+            continue;
+        }
+        let end = match base.checked_add(len) {
+            Some(e) => e,
+            None => return if done == 0 { EINVAL } else { done },
+        };
+        let s = align_down(base, PAGE_SIZE);
+        let e = match end.checked_add(PAGE_SIZE - 1) {
+            Some(x) => x & !(PAGE_SIZE - 1),
+            None => return if done == 0 { EINVAL } else { done },
+        };
+        if !mm.vmas.lock().covers(s, e) {
+            return if done == 0 { ENOMEM } else { done };
+        }
+        if advice == MADV_WILLNEED {
+            prefetch_target_file_range(&mm, base, end);
+        }
+        done += len;
+    }
+    done
 }

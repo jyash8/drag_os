@@ -60,7 +60,7 @@ present in code is marked TBD.
   symlink-aware sync.
 - QEMU (`qemu-system-x86_64`), KVM optional but used when present.
 - Python 3 — harness scripts (`scripts/*.py`), syscall-doc regenerator.
-- Verus (`~/.cargo/bin/verus`) — optional, for `crates/kernel/src/verus/`
+- Verus (`~/.cargo/bin/verus`) — optional, for `crates/kernel-spec/src/`
   proofs only (AGENTS.md §13); not part of normal builds.
 - Host GPU + virglrenderer — only for `--gl` runs (Venus/Vulkan tests).
 

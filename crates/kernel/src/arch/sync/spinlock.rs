@@ -19,7 +19,6 @@ pub static SPIN_WAIT_ON: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16]
 
 pub struct SpinLock<T> {
     is_locked: AtomicBool,
-    release_seq: AtomicU32,
     holder_cpu: AtomicU8,
     holder_tid: AtomicU64,
     holder_rip: AtomicU64,
@@ -37,7 +36,6 @@ impl<T> SpinLock<T> {
     pub const fn new(data: T) -> Self {
         Self {
             is_locked: AtomicBool::new(false),
-            release_seq: AtomicU32::new(0),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_tid: AtomicU64::new(0),
             holder_rip: AtomicU64::new(0),
@@ -63,7 +61,6 @@ impl<T> SpinLock<T> {
     pub const fn named(name: &'static str, data: T) -> Self {
         Self {
             is_locked: AtomicBool::new(false),
-            release_seq: AtomicU32::new(0),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_tid: AtomicU64::new(0),
             holder_rip: AtomicU64::new(0),
@@ -102,8 +99,14 @@ impl<T> SpinLock<T> {
                 if my_cpu == u8::MAX {
                     my_cpu = crate::smp::current_cpu_id() as u8;
                     unsafe { core::arch::asm!("mov {}, [rsp]", out(reg) my_rip) };
-                    // Same-CPU re-entry is ALWAYS a bug — fail fast with full
-                    // context rather than spinning 200M times.
+                }
+                // Same-CPU re-entry is ALWAYS a bug — fail fast with full
+                // context rather than spinning 200M times. Checked every
+                // iteration, not just the first: a holder that appears on
+                // this CPU after we started spinning (release+reacquire by
+                // an outer frame of this same thread) is the same deadlock
+                // and must not degrade into a late generic RAW SPIN panic.
+                {
                     let holder = self.holder_cpu.load(Ordering::Relaxed);
                     if holder == my_cpu {
                         let mut end = 0;
@@ -282,20 +285,24 @@ impl<T> SpinLock<T> {
             }
         }
 
-        let mut caller_rip: u64 = 0;
-        unsafe {
-            core::arch::asm!("mov {}, [rsp]", out(reg) caller_rip, options(nomem, nostack, preserves_flags));
-        }
         self.holder_cpu
             .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
         self.holder_tid
             .store(crate::tasks::fault_tid(), Ordering::Relaxed);
-        self.holder_rip.store(caller_rip, Ordering::Relaxed);
         self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
-        self.holder_file
-            .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
-        self.holder_file_len
-            .store(caller_loc.file().len() as u32, Ordering::Relaxed);
+        // Diagnostic-only holder detail (fields stay; zeroed when off).
+        #[cfg(feature = "diag")]
+        {
+            let mut caller_rip: u64 = 0;
+            unsafe {
+                core::arch::asm!("mov {}, [rsp]", out(reg) caller_rip, options(nomem, nostack, preserves_flags));
+            }
+            self.holder_rip.store(caller_rip, Ordering::Relaxed);
+            self.holder_file
+                .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
+            self.holder_file_len
+                .store(caller_loc.file().len() as u32, Ordering::Relaxed);
+        }
         let acquired_cpu = crate::smp::current_cpu_id() as usize;
         if acquired_cpu < SPIN_WAIT_ON.len() {
             SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
@@ -352,19 +359,28 @@ impl<T> SpinLock<T> {
         {
             // ponytail: track holder so deadlock diagnostics stay accurate;
             // previously try_lock left stale holder_cpu/holder_rip.
-            let mut caller_rip: u64 = 0;
-            unsafe {
-                core::arch::asm!("mov {}, [rsp]", out(reg) caller_rip, options(nomem, nostack, preserves_flags));
-            }
             self.holder_cpu
                 .store(crate::smp::current_cpu_id() as u8, Ordering::Relaxed);
-            self.holder_rip.store(caller_rip, Ordering::Relaxed);
+            // Same order as lock(): cpu, tid, rip, line, file. Without the
+            // tid every tick-path try-acquired hold reports a stale/0 tid
+            // to the RAWSPIN dump and deadlock panics (DESIGN §2.4).
+            self.holder_tid
+                .store(crate::tasks::fault_tid(), Ordering::Relaxed);
             let tloc = core::panic::Location::caller();
             self.holder_line.store(tloc.line(), Ordering::Relaxed);
-            self.holder_file
-                .store(tloc.file().as_ptr() as u64, Ordering::Relaxed);
-            self.holder_file_len
-                .store(tloc.file().len() as u32, Ordering::Relaxed);
+            // Diagnostic-only holder detail (fields stay; zeroed when off).
+            #[cfg(feature = "diag")]
+            {
+                let mut caller_rip: u64 = 0;
+                unsafe {
+                    core::arch::asm!("mov {}, [rsp]", out(reg) caller_rip, options(nomem, nostack, preserves_flags));
+                }
+                self.holder_rip.store(caller_rip, Ordering::Relaxed);
+                self.holder_file
+                    .store(tloc.file().as_ptr() as u64, Ordering::Relaxed);
+                self.holder_file_len
+                    .store(tloc.file().len() as u32, Ordering::Relaxed);
+            }
             let acquired_cpu = crate::smp::current_cpu_id() as usize;
             if acquired_cpu < SPIN_WAIT_ON.len() {
                 SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
@@ -417,8 +433,11 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
     fn drop(&mut self) {
         // Clear holder metadata before releasing the lock so that any check by
         // this CPU (or any other CPU once unlocked) sees holder as MAX.
-        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        // holder_tid FIRST: a re-acquire racing this drop (holder
+        // preempted mid-drop, rescheduled, re-locks) must not read a
+        // stale tid==me and false-fire the reentry panic (v104dem).
         self.lock.holder_tid.store(0, Ordering::Relaxed);
+        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.lock.holder_rip.store(0, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
         self.lock.holder_file.store(0, Ordering::Relaxed);
@@ -430,6 +449,37 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
         if self.saved_interrupt_state {
             enable_interrupts();
         }
+    }
+}
+
+/// Cache-line padding wrapper for statics whose elements are hammered by
+/// different CPUs (false-sharing guard). Ferrite shape
+/// (`kernel/src/sync.rs` CachePadded): `#[repr(C, align(64))]` tuple
+/// struct, transparent `Deref`/`DerefMut`, no `into_inner` (` .0` is the
+/// escape hatch). Used for `sched::RQS`: without it adjacent per-CPU
+/// run-queue locks share a line, so one CPU's acquire invalidates a
+/// peer's line on every pick/enqueue.
+#[repr(C, align(64))]
+pub struct CachePadded<T>(pub T);
+
+impl<T> CachePadded<T> {
+    pub const fn new(v: T) -> Self {
+        Self(v)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
@@ -543,17 +593,19 @@ impl<T> RawSpinLock<T> {
                 self.holder_tid
                     .store(crate::tasks::fault_tid(), Ordering::Relaxed);
                 self.holder_line.store(caller_loc.line(), Ordering::Relaxed);
+                // Diagnostic-only holder detail (fields stay; zeroed when off).
+                #[cfg(feature = "diag")]
                 {
                     let rsp: u64;
                     unsafe {
                         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
                     }
                     self.holder_rsp.store(rsp, Ordering::Relaxed);
+                    self.holder_file
+                        .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
+                    self.holder_file_len
+                        .store(caller_loc.file().len() as u32, Ordering::Relaxed);
                 }
-                self.holder_file
-                    .store(caller_loc.file().as_ptr() as u64, Ordering::Relaxed);
-                self.holder_file_len
-                    .store(caller_loc.file().len() as u32, Ordering::Relaxed);
                 if was_enabled {
                     enable_interrupts();
                 }
@@ -634,10 +686,12 @@ impl<T> RawSpinLock<T> {
                         core::arch::asm!("sti", "int 0x81");
                     }
                 }
+                // TEMP-DIAG dump block: entire 50M-spin RAWSPIN-DIAG dump
+                // (holder scan, CPUS/RQ/WQ snapshots, pb_tag) gated as ONE
+                // block under `diag` -- it does allocs + try_locks in a
+                // spin tail. Fields it reads stay in the structs.
+                #[cfg(feature = "diag")]
                 if spins == 50_000_000 {
-                    // TEMP-DIAG: dump holder + currents so a stuck holder
-                    // is identifiable (parked? running elsewhere? dead?)
-                    // instead of guessing from holder_cpu alone.
                     // TEMP-DIAG: static pending_block tag (no Debug/alloc).
                     fn pb_tag(pb: Option<crate::tasks::PendingBlock>) -> &'static str {
                         match pb {
@@ -660,6 +714,7 @@ impl<T> RawSpinLock<T> {
                             }
                             Some(crate::tasks::PendingBlock::IoWait { .. }) => "IoWait",
                             Some(crate::tasks::PendingBlock::VforkWait) => "VforkWait",
+                            Some(crate::tasks::PendingBlock::KpiMutex { .. }) => "KpiMutex",
                         }
                     }
                     crate::dprintln!(
@@ -870,17 +925,19 @@ impl<T> RawSpinLock<T> {
                 .store(crate::tasks::fault_tid(), Ordering::Relaxed);
             self.holder_line
                 .store(core::panic::Location::caller().line(), Ordering::Relaxed);
+            // Diagnostic-only holder detail (fields stay; zeroed when off).
+            #[cfg(feature = "diag")]
             {
                 let rsp: u64;
                 unsafe {
                     core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
                 }
                 self.holder_rsp.store(rsp, Ordering::Relaxed);
+                self.holder_file
+                    .store(core::panic::Location::caller().file().as_ptr() as u64, Ordering::Relaxed);
+                self.holder_file_len
+                    .store(core::panic::Location::caller().file().len() as u32, Ordering::Relaxed);
             }
-            self.holder_file
-                .store(core::panic::Location::caller().file().as_ptr() as u64, Ordering::Relaxed);
-            self.holder_file_len
-                .store(core::panic::Location::caller().file().len() as u32, Ordering::Relaxed);
             if was_enabled {
                 enable_interrupts();
             }
@@ -944,8 +1001,8 @@ impl<'a, T> DerefMut for RawSpinLockGuard<'a, T> {
 
 impl<'a, T> Drop for RawSpinLockGuard<'a, T> {
     fn drop(&mut self) {
-        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.lock.holder_tid.store(0, Ordering::Relaxed);
+        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
         self.lock.holder_rsp.store(0, Ordering::Relaxed);
         self.lock.is_locked.store(false, Ordering::Release);
@@ -1056,7 +1113,7 @@ impl<T> SleepMutex<T> {
         // Unknown-tid holders (0) skip the panic rather than false-fire.
         let me_tid = crate::tasks::fault_tid();
         let holder_tid = self.holder_tid.load(Ordering::Relaxed);
-        if me_tid != 0 && holder_tid == me_tid {
+        if me_tid != 0 && holder_tid == me_tid && self.holder_cpu.load(Ordering::Relaxed) != u8::MAX {
             let mut end = 0;
             while end < self.name.len() && self.name[end] != 0 {
                 end += 1;
@@ -1089,6 +1146,19 @@ impl<T> SleepMutex<T> {
             } else {
                 spin_loop();
             }
+        }
+    }
+
+    /// Force-release when `tid` is the recorded holder (thread-exit
+    /// teardown: guards in abandoned syscall frames never drop, so
+    /// a holder dying mid-transfer would wedge the lock forever).
+    /// Atomic stores only -- safe from any context.
+    pub fn release_if_holder(&self, tid: u64) {
+        if tid != 0 && self.holder_tid.load(Ordering::Relaxed) == tid {
+            self.holder_tid.store(0, Ordering::Relaxed);
+            self.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+            self.holder_line.store(0, Ordering::Relaxed);
+            self.is_locked.store(false, Ordering::Release);
         }
     }
 
@@ -1129,8 +1199,11 @@ impl<'a, T> DerefMut for SleepMutexGuard<'a, T> {
 
 impl<'a, T> Drop for SleepMutexGuard<'a, T> {
     fn drop(&mut self) {
-        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
+        // holder_tid FIRST (see SpinLockGuard drop): avoids the
+        // stale-tid false reentry panic when the holder is
+        // preempted mid-drop and re-acquires on another CPU.
         self.lock.holder_tid.store(0, Ordering::Relaxed);
+        self.lock.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.lock.holder_line.store(0, Ordering::Relaxed);
         self.lock.is_locked.store(false, Ordering::Release);
     }

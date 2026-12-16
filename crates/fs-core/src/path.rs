@@ -123,13 +123,17 @@ pub fn covers(dir: &str, path: &str) -> bool {
 ///
 /// Returns the index of the matching mountpoint with the greatest length, or
 /// `None` if none cover. This is the "longest prefix wins" rule: a mount at
-/// `/a/b` shadows a mount at `/a` for lookups under `/a/b/...`.
+/// `/a/b` shadows a mount at `/a` for lookups under `/a/b/...`. On a tie (same
+/// mountpoint length) the LAST entry wins, matching the kernel's
+/// `resolve_mount_in` (AGENTS.md §12: mount_add appends, and Linux stacks a
+/// new mount on top of an old one at the same point) and `resolve_all`.
 pub fn longest_prefix_index(mountpoints: &[&str], canonical: &str) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None; // (len, index)
     for (i, mp) in mountpoints.iter().enumerate() {
         if covers(mp, canonical) {
             let len = mp.len();
-            if best.as_ref().map_or(true, |(bl, _)| len > *bl) {
+            // `>=`: last-on-tie, mirroring resolve_mount_in (mount.rs).
+            if best.as_ref().map_or(true, |(bl, _)| len >= *bl) {
                 best = Some((len, i));
             }
         }
@@ -140,6 +144,18 @@ pub fn longest_prefix_index(mountpoints: &[&str], canonical: &str) -> Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn longest_prefix_last_on_tie() {
+        // Same-length mountpoints: the LAST entry wins (AGENTS.md §12
+        // last-on-tie, matching the kernel's resolve_mount_in).
+        let mps = ["/a", "/b", "/a"];
+        assert_eq!(longest_prefix_index(&mps, "/a/x"), Some(2));
+        // Distinct lengths: the longest still wins regardless of order.
+        let mps2 = ["/a/b", "/a"];
+        assert_eq!(longest_prefix_index(&mps2, "/a/b/c"), Some(0));
+        assert_eq!(longest_prefix_index(&["/z"], "/a"), None);
+    }
 
     #[test]
     fn absolute_is_preserved() {

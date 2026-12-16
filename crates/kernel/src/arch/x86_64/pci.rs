@@ -246,6 +246,15 @@ pub fn find_device(vendor: u16, device: u16) -> Option<PciAddress> {
 }
 
 pub fn scan() {
+    // LinuxKPI e1000: register the C driver before enumeration so the
+    // per-function probe dispatch below can match it. Feature-gated: the C
+    // driver is only compiled and linked under `oracle-net`
+    // (crates/kernel/build.rs `build_e1000`), same as its Rust glue.
+    #[cfg(feature = "oracle-net")]
+    {
+        let rc = crate::linuxkpi::e1000::register();
+        crate::tprintln!("[linuxkpi] e1000 register rc={rc}");
+    }
     for bus in 0..=MAX_BUSES {
         for device in 0..MAX_DEVICES {
             let addr = PciAddress::new(bus, device, 0);
@@ -343,7 +352,16 @@ pub fn scan() {
                         );
                         if claimed {
                             // dev_open equivalent: DRIVER_OK + RX posts in C.
-                            let dev = crate::linuxkpi::netdevice::lookup_registered("eth0");
+                            // Look the netdev up by PCI function first; the C
+                            // virtio oracle predates the device-model link
+                            // (it never calls SET_NETDEV_DEV), so its netdev
+                            // has no PciDev to match and keeps the legacy
+                            // "eth0" name fallback.
+                            let mut dev =
+                                crate::linuxkpi::netdevice::lookup_registered_pci(bdf);
+                            if dev.is_null() {
+                                dev = crate::linuxkpi::netdevice::lookup_registered("eth0");
+                            }
                             if !dev.is_null() {
                                 let rc = crate::linuxkpi::netdevice::ndo_open(dev);
                                 crate::tprintln!("[linuxkpi] ndo_open eth0 rc={rc}");
@@ -354,6 +372,54 @@ pub fn scan() {
                     }
                     #[cfg(not(feature = "oracle-net"))]
                     crate::drivers::virtio::net::init();
+                }
+
+                // Intel PRO/1000 (e1000/e1000e): VirtualBox's default NIC
+                // and QEMU's `-device e1000`/`e1000e`. Class-gated so a
+                // same-id non-NIC function can never match; the e1000
+                // driver takes precedence over virtio-net in net's dispatch.
+                if base == 0x02 && crate::drivers::e1000::is_nic(f.vendor_id(), f.device_id()) {
+                    // Claim rule - one owner per PCI function. The KPI C
+                    // e1000 driver is dispatched FIRST; the in-tree Rust
+                    // e1000 runs only when no KPI driver claimed the
+                    // function. Both bind 8086:100E/100F and exactly one
+                    // may reset and programme the NIC (see
+                    // linuxkpi/e1000/mod.rs).
+                    #[cfg(feature = "oracle-net")]
+                    let kpi_claimed = {
+                        let (cb, cs, cp) = f.class_code();
+                        let class_code =
+                            ((cb as u32) << 16) | ((cs as u32) << 8) | cp as u32;
+                        let bdf = ((f.bus as u32) << 16)
+                            | ((f.device as u32) << 8)
+                            | f.function as u32;
+                        let claimed = crate::linuxkpi::pci::probe_registered_drivers(
+                            f.vendor_id(),
+                            f.device_id(),
+                            class_code,
+                            bdf,
+                        );
+                        crate::tprintln!("[linuxkpi] e1000 probe dispatch claimed={claimed}");
+                        claimed
+                    };
+                    #[cfg(not(feature = "oracle-net"))]
+                    let kpi_claimed = false;
+                    if !kpi_claimed && !crate::drivers::e1000::present() {
+                        if crate::drivers::e1000::init(f.bus, f.device, f.function) {
+                            crate::tprintln!("Intel PRO/1000 (e1000) initialised");
+                        }
+                    }
+                }
+
+                // Intel I225 (igc): 2.5GbE. Compile-only for now (no QEMU
+                // model); same class gate and poller surface as e1000.
+                if base == 0x02
+                    && crate::drivers::igc::is_nic(f.vendor_id(), f.device_id())
+                    && !crate::drivers::igc::present()
+                {
+                    if crate::drivers::igc::init(f.bus, f.device, f.function) {
+                        crate::tprintln!("Intel I225 (igc) initialised");
+                    }
                 }
 
                 // Detect VirtIO-blk (transitional 0x1001 / modern 0x1042).

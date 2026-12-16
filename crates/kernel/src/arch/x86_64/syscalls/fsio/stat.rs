@@ -168,7 +168,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
         }
-        crate::fs::vfs::VNode::PcSpeakerDevice | crate::fs::vfs::VNode::DspAudioDevice | crate::fs::vfs::VNode::FbDevice { .. } | crate::fs::vfs::VNode::Epoll(..) | crate::fs::vfs::VNode::EventFd(..) | crate::fs::vfs::VNode::TimerFd(..) | crate::fs::vfs::VNode::Inotify(..) | crate::fs::vfs::VNode::FuseDevice | crate::fs::vfs::VNode::SerialDevice => {
+        crate::fs::vfs::VNode::PcSpeakerDevice | crate::fs::vfs::VNode::DspAudioDevice | crate::fs::vfs::VNode::FbDevice { .. } | crate::fs::vfs::VNode::Epoll(..) | crate::fs::vfs::VNode::EventFd(..) | crate::fs::vfs::VNode::TimerFd(..) | crate::fs::vfs::VNode::SignalFd(..) | crate::fs::vfs::VNode::Inotify(..) | crate::fs::vfs::VNode::FuseDevice | crate::fs::vfs::VNode::SerialDevice => {
             // Character device
             st.st_mode = 0o020000 | 0o666;
             st.st_nlink = 1;
@@ -198,6 +198,15 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
                 crate::drivers::sound::MINOR_PCM_CAPTURE
             };
             st.st_rdev = (116 << 8) | ((sub.meta.card as u64) * 32 + base + sub.meta.device as u64);
+        }
+        // Mount-API object fds (fsopen/fspick/fsmount/open_tree): anonymous
+        // kernel objects, stat as a char-like node with no backing file.
+        crate::fs::vfs::VNode::FsContext(_) | crate::fs::vfs::VNode::MountFd(_) => {
+            st.st_mode = 0o140000 | 0o600; // S_IFCHR | 0600
+            st.st_nlink = 1;
+            st.st_size = 0;
+            st.st_blksize = 4096;
+            st.st_blocks = 0;
         }
         crate::fs::vfs::VNode::Namespace(_) => {
             // Namespace file descriptors have no meaningful stat; report as
@@ -300,15 +309,14 @@ pub(crate) fn stat_internal_nofollow(path: &str, st: &mut Stat) -> u64 {
     stat_internal(path, st)
 }
 
+/// `fstat(fd)`: stat the open file description behind `fd`.
+///
+/// The descriptor table is authoritative for every fd, 0-2 included. A
+/// console fd reports the tty because the table holds a `TtyDevice` for it
+/// (`fill_stat_from_vnode`); a redirected `prog < file` reports the file; a
+/// closed fd is EBADF. There is no fd-number special case -- fabricating a
+/// tty stat for fd<=2 made `fstat(0)` lie about a redirected stdin.
 pub(crate) fn fstat_internal(fd: usize, st: &mut Stat) -> u64 {
-    if fd <= 2 {
-        st.st_mode = 0o020000 | 0o666;
-        st.st_rdev = (4 << 8) | 0; // makedev(4, 0)
-        st.st_nlink = 1;
-        st.st_ino = 40;
-        st.st_dev = 1;
-        return 0;
-    }
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return EBADF,
@@ -382,7 +390,19 @@ pub(crate) fn sys_fstat_fd(fd: usize, statbuf: *mut Stat) -> u64 {
     ret
 }
 
-pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statxbuf: *mut Statx) -> u64 {
+/// Decode a Linux `dev_t` (see `encode_dev`/`makedev` in
+/// `linux/kdev_t.h`: major in bits 8..20 and 32.., minor in bits
+/// 0..8 and 12..) into (major, minor). Our in-kernel st_dev/st_rdev
+/// values are stored in this same encoding (see the `(maj << 8) |
+/// minor` sites in `fill_stat_from_vnode`), so decoding here is the
+/// exact inverse for every value this kernel produces.
+fn decode_dev(dev: u64) -> (u32, u32) {
+    let major = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+    let minor = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
+    (major, minor)
+}
+
+pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, mask: u32, statxbuf: *mut Statx) -> u64 {
     const AT_FDCWD: i32 = -100;
     const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const AT_NO_AUTOMOUNT: u32 = 0x800;
@@ -424,8 +444,20 @@ pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statx
         return ret;
     }
 
+    // Honor the caller's mask: we fill every field below, so the
+    // reported stx_mask is (fields filled) & (fields requested).
+    // A zero mask means STATX_BASIC_STATS on Linux (the path glibc's
+    // stat() wrapper takes is 0x7ff explicitly; 0 is what raw callers
+    // that only want the basics pass). Unknown request bits are
+    // dropped by the AND, matching Linux's `mask &= STATX_ALL_VALID`.
+    const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+    const STATX_MNT_ID: u32 = 0x0000_1000;
+    const STATX_MNT_ID_UNIQUE: u32 = 0x0000_4000;
+    const STATX_ALL_VALID: u32 = 0x0000_0fff | STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
+    let request = if mask == 0 { STATX_BASIC_STATS } else { mask & STATX_ALL_VALID };
+    let filled = STATX_BASIC_STATS | STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
     let mut sx = Statx::default();
-    sx.stx_mask = 0x7ff | 0x1000 | 0x4000; // STATX_BASIC_STATS | STATX_MNT_ID | STATX_MNT_ID_UNIQUE
+    sx.stx_mask = filled & request;
     sx.stx_blksize = if st.st_blksize > 0 { st.st_blksize as u32 } else { 4096 };
     sx.stx_nlink = st.st_nlink as u32;
     sx.stx_uid = st.st_uid;
@@ -434,13 +466,22 @@ pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, _mask: u32, statx
     sx.stx_ino = if st.st_ino != 0 { st.st_ino } else { 1 };
     sx.stx_size = if st.st_size >= 0 { st.st_size as u64 } else { 0 };
     sx.stx_blocks = if st.st_blocks >= 0 { st.st_blocks as u64 } else { 0 };
-    sx.stx_atime = StatxTimestamp { tv_sec: st.st_atime as i64, tv_nsec: 0, __reserved: 0 };
-    sx.stx_mtime = StatxTimestamp { tv_sec: st.st_mtime as i64, tv_nsec: 0, __reserved: 0 };
-    sx.stx_ctime = StatxTimestamp { tv_sec: st.st_ctime as i64, tv_nsec: 0, __reserved: 0 };
-    sx.stx_rdev_major = (st.st_rdev >> 8) as u32;
-    sx.stx_rdev_minor = (st.st_rdev & 0xff) as u32;
-    sx.stx_dev_major = 0;
-    sx.stx_dev_minor = 1;
+    // tv_nsec comes from the Stat nsec halves (tmpfs/ext4 populate
+    // them); clamp defensively into [0, 1e9) for Stat sources that
+    // only fill whole seconds.
+    let nsec = |n: u64| -> u32 { (n.min(999_999_999)) as u32 };
+    sx.stx_atime = StatxTimestamp { tv_sec: st.st_atime as i64, tv_nsec: nsec(st.st_atime_nsec), __reserved: 0 };
+    sx.stx_mtime = StatxTimestamp { tv_sec: st.st_mtime as i64, tv_nsec: nsec(st.st_mtime_nsec), __reserved: 0 };
+    sx.stx_ctime = StatxTimestamp { tv_sec: st.st_ctime as i64, tv_nsec: nsec(st.st_ctime_nsec), __reserved: 0 };
+    let (rdev_major, rdev_minor) = decode_dev(st.st_rdev);
+    sx.stx_rdev_major = rdev_major;
+    sx.stx_rdev_minor = rdev_minor;
+    // Real st_dev decoded with the Linux dev_t encoding — not the
+    // old hardcoded (0, 1), which lied for every filesystem whose
+    // Stat carries a different st_dev.
+    let (dev_major, dev_minor) = decode_dev(st.st_dev);
+    sx.stx_dev_major = dev_major;
+    sx.stx_dev_minor = dev_minor;
     sx.stx_mnt_id = 1;
 
     unsafe {

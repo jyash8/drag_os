@@ -14,8 +14,10 @@ pub mod dirent;
 pub mod ext2;
 pub mod ext4;
 pub mod firmware;
+pub mod inotify;
 pub mod kmsg;
 pub mod mount;
+pub mod mount_api;
 pub mod ns;
 pub mod perm;
 pub mod pidfd;
@@ -118,9 +120,14 @@ pub fn mount_root() -> bool {
     // Try Ext4 first (handles ext2/ext3/ext4 depending on features).
     if let Some(fs) = ext4::Ext4Fs::new() {
         crate::dprintln!("[mount] ext4 sb ok");
-        if let Ok(root) = ext4::Ext4Node::new(fs.clone(), ext4::structs::EXT4_INODE_ROOT) {
+        let root_res = ext4::Ext4Node::new(fs.clone(), ext4::structs::EXT4_INODE_ROOT);
+        if root_res.is_err() {
+            crate::dprintln!("[mount] ext4 root inode {} unreadable", ext4::structs::EXT4_INODE_ROOT);
+        }
+        if let Ok(root) = root_res {
             let root_arc = Arc::new(root);
             crate::tprintln!("Mounted Ext4 filesystem");
+            crate::dprintln!("[mount] ROOT=ext4");
             *ROOT_NODE.lock() = Some(root_arc.clone());
             *MOUNTED_EXT4.lock() = Some(fs);
             crate::fs::mount::mount_add(crate::fs::mount::Mount {
@@ -131,6 +138,7 @@ pub fn mount_root() -> bool {
                 flags: 0,
                 open_count: core::sync::atomic::AtomicUsize::new(0),
                 layer: 0,
+                id: 0,
             }).ok();
             dentry_clear();
             return true;
@@ -141,6 +149,7 @@ pub fn mount_root() -> bool {
         if let Ok(root) = ext2::Ext2Node::new(fs.clone(), ext2::structs::EXT2_INODE_ROOT) {
             let root_arc = Arc::new(root);
             crate::tprintln!("Mounted Ext2 filesystem");
+            crate::dprintln!("[mount] ROOT=ext2");
             *ROOT_NODE.lock() = Some(root_arc.clone());
             *MOUNTED_EXT2.lock() = Some(fs);
             crate::fs::mount::mount_add(crate::fs::mount::Mount {
@@ -151,12 +160,14 @@ pub fn mount_root() -> bool {
                 flags: 0,
                 open_count: core::sync::atomic::AtomicUsize::new(0),
                 layer: 0,
+                id: 0,
             }).ok();
             dentry_clear();
             return true;
         }
     }
     crate::tprintln!("WARNING: ext2/ext4 mount failed; falling back to TAR initrd");
+    crate::dprintln!("[mount] ROOT=initrd (ext2/ext4 mount failed)");
     false
 }
 
@@ -425,6 +436,13 @@ fn lookup_relative_to_checked_inner(
                     clean_owned = Some(alloc::format!("dev/pts/{}", rel));
                 } else if mnt.fstype == "sysfs" {
                     clean_owned = Some(alloc::format!("sys/{}", rel));
+                } else if mnt.fstype == "udevfs" {
+                    // The udev mount's root is a boot-time snapshot; anything
+                    // registered later (USB hotplug input devices) is only in
+                    // the live registry. Re-enter the synthetic lookup arm so
+                    // every lookup sees the current device set, not the set
+                    // that existed when the mount was created.
+                    clean_owned = Some(alloc::format!("run/udev/{}", rel));
                 } else if !matches!(mnt.root, crate::fs::mount::MountRoot::Proc) {
                     // The boot root filesystem mount ("/", ext4/ext2) covers
                     // every path. When it returns NotFound the kernel's
@@ -624,6 +642,18 @@ fn lookup_relative_to_checked_inner(
     if clean == "dev/dri/renderD128" || clean == "dev/dri/render" {
         return Ok(VNode::DrmDevice { minor: 128, file_id: crate::drivers::drm::next_drm_file_id() });
     }
+    // V4L2 camera nodes (/dev/video0..): resolved against the media registry
+    // (evdev pattern: gated on live sources, unknown minor -> ENOENT at open,
+    // never an alias). The node is a VNode::FsNode wrapper (videodev::
+    // VideoNode) so the central VNode enum needs no new variant; stat reports
+    // char major 81 from the node itself.
+    if let Some(rest) = clean.strip_prefix("dev/") {
+        if let Some(minor) = crate::drivers::media::videodev::parse_video_minor(rest) {
+            return crate::drivers::media::videodev::open_video_node(minor)
+                .map(|node| VNode::FsNode { node, cursor: 0 })
+                .map_err(|_| LookupError::NotFound);
+        }
+    }
     // ALSA nodes (/dev/snd/controlC<n>[D0], pcmC<n>D<d>{p,c}), resolved
     // against the sound-core registry (evdev pattern: gated on live cards).
     if let Some(rest) = clean.strip_prefix("dev/snd/") {
@@ -679,24 +709,40 @@ fn lookup_relative_to_checked_inner(
         return Ok(VNode::InitrdFile {
             data: PROC_ASOUND_CARDS,
             cursor: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
         });
     }
     if clean == "proc/asound/devices" {
         return Ok(VNode::InitrdFile {
             data: PROC_ASOUND_DEVICES,
             cursor: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
         });
     }
     if clean == "proc/asound/pcm" {
         return Ok(VNode::InitrdFile {
             data: PROC_ASOUND_PCM,
             cursor: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
         });
     }
     if clean == "proc/asound/version" {
         return Ok(VNode::InitrdFile {
             data: PROC_ASOUND_VERSION,
             cursor: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
         });
     }
     if clean.starts_with("proc/") {

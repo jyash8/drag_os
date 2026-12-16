@@ -57,4 +57,17 @@ void *kvzalloc(size_t size, gfp_t flags);
 /* Free memory from the kmalloc family above. kfree(NULL) is a no-op. */
 void kfree(const void *ptr);
 
+/* Pairing free for kvzalloc (same allocation family). */
+void kvfree(const void *ptr);
+
+/*
+ * Duplicate helpers (upstream declares these in <linux/string.h>; this
+ * shim has no string.h yet, so the allocator header carries them next
+ * to the family they allocate from). All return NULL on failure and
+ * release with kfree().
+ */
+void *kmemdup(const void *src, size_t len, gfp_t flags);
+char *kstrdup(const char *s, gfp_t flags);
+char *kstrndup(const char *s, size_t max, gfp_t flags);
+
 #endif /* _DRAGOS_LINUXKPI_LINUX_SLAB_H_ */

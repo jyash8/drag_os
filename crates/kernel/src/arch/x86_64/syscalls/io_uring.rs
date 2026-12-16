@@ -838,16 +838,19 @@ pub(super) fn ring_cq_pending_slot(slot: u32) -> Option<(u32, u64)> {
 }
 
 fn ring_cq_pending_ctx(ctx: &RingContext) -> Option<(u32, u64)> {
-    let pending = {
-        let inner = ctx.inner.lock();
-        if inner.cq_ring_uaddr == 0 {
-            0
-        } else {
-            let head = unsafe { core::ptr::read_volatile((inner.cq_ring_uaddr + CQ_HEAD) as *const u32) };
-            inner.cq_tail.wrapping_sub(head) & (ctx.cq_entries - 1)
-        }
-    };
-    Some((pending, ctx.ring_id()))
+    Some((cq_pending(ctx), ctx.ring_id()))
+}
+
+/// Pending CQEs (published tail - user head) on a ring; 0 before the CQ
+/// pages are mapped. One snapshot under `inner`.
+fn cq_pending(ctx: &RingContext) -> u32 {
+    let inner = ctx.inner.lock();
+    if inner.cq_ring_uaddr == 0 {
+        0
+    } else {
+        let head = unsafe { core::ptr::read_volatile((inner.cq_ring_uaddr + CQ_HEAD) as *const u32) };
+        inner.cq_tail.wrapping_sub(head) & (ctx.cq_entries - 1)
+    }
 }
 
 /// True if `fd` is an io_uring ring descriptor.
@@ -960,23 +963,146 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
     if phys_list.len() * (PAGE_SIZE as usize) < aligned_len {
         return EINVAL;
     }
+    // The range actually installed below is one page per phys_list entry,
+    // which can be larger than the user's aligned_len (region-size checks
+    // above only bound it from below). Validate/reserve THIS length.
+    let map_len = phys_list.len() as u64 * PAGE_SIZE;
 
-    // Choose the userspace address.
-    let uaddr = if (flags & MAP_FIXED) != 0 {
-        if addr % PAGE_SIZE != 0 {
-            return EINVAL;
-        }
-        addr
+    let fixed = (flags & MAP_FIXED) != 0;
+    // Ring backing frames are ctx-owned (setup allocates them and
+    // RingInner keeps them alive): a MAP_FIXED replace over a previous
+    // ring mapping must never free them. Snapshot before taking mm-write
+    // so no mm -> ctx.inner nesting is introduced.
+    let ring_frames = if fixed {
+        ctx.inner.lock().frames.clone()
     } else {
-        let base = with_current_process(|p| {
-            let b = p.mmap_base.0;
-            p.mmap_base = VirtAddr(b + aligned_len as u64);
-            b
-        });
-        base
+        alloc::vec::Vec::new()
     };
 
-    // Map the pages and record the VMA.
+    // mm-write BEFORE choosing the address, checking overlap/seal, recording
+    // VMAs and installing PTEs: the old code mutated the VMA list under
+    // process.lock() only and installed PTEs before the VMA existed, so a
+    // concurrent fault could snapshot a half-updated list (AGENTS §1) and a
+    // failed insert left a live PTE mapping no VMA described.
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    let _mm_guard = mm_arc.write();
+
+    // Choose the userspace address and validate the whole target range.
+    let uaddr = match with_current_process(|p| -> Result<u64, u64> {
+        let mut vg = p.mm.vmas.lock();
+        let uaddr = if fixed {
+            if addr % PAGE_SIZE != 0 {
+                return Err(EINVAL);
+            }
+            // The fixed branch below splits, unmaps and remaps this range;
+            // a kernel-half address would clear kernel PTEs shared into
+            // every user table. Linux rejects addr > TASK_SIZE (EINVAL).
+            if !crate::memory::space::is_user_range(addr, map_len as usize) {
+                return Err(EINVAL);
+            }
+            addr
+        } else {
+            // Gap search from mmap_base (wrap once), not a blind bump:
+            // the bump could march into an existing mapping.
+            let base = vg
+                .find_range(p.mmap_base.0, map_len)
+                .unwrap_or(p.mmap_base.0);
+            // Exhausted address space can leave mmap_base past the user
+            // limit; never map into the kernel half.
+            if !crate::memory::space::is_user_range(base, map_len as usize) {
+                return Err(ENOMEM);
+            }
+            match base.checked_add(map_len) {
+                Some(nb) => p.mmap_base = VirtAddr(nb),
+                None => return Err(ENOMEM),
+            }
+            base
+        };
+        // mseal first: replacing a sealed mapping is EPERM (Linux
+        // can_modify_mm), which must beat any replacement/overlap work.
+        if vg.range_sealed(uaddr, uaddr + map_len) {
+            return Err(EPERM);
+        }
+        // A non-fixed address comes from the gap search and must be
+        // empty; MAP_FIXED replaces whatever is there (handled below).
+        if !fixed && vg.vmas.iter().any(|v| v.start < uaddr + map_len && uaddr < v.end) {
+            return Err(ENOMEM);
+        }
+        Ok(uaddr)
+    }) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+
+    if fixed {
+        // Full MAP_FIXED replace semantics (Linux: the old range is torn
+        // down, not rejected). Split-or-fail FIRST: a surviving huge PMD
+        // (PT-alloc OOM) must fail the call before anything is torn down.
+        // split_huge_range takes the ptl itself; the caller holds only
+        // mm-write (AGENTS §16.14 lock discipline).
+        if !crate::memory::space::split_huge_range(PhysAddr(cr3), uaddr, uaddr + map_len, HHDM_BASE.0)
+        {
+            return ENOMEM;
+        }
+        // Unmap while the OLD VMAs are still listed: unmap_user_range
+        // classifies Device ranges from the live list, so removing them
+        // first would let it put device-owned frames (see its header).
+        let to_free = crate::memory::space::unmap_user_range(uaddr, uaddr + map_len, HHDM_BASE.0);
+        // Ring frames: their PTEs never took a ref of their own, so the
+        // unmap's put_page dropped the ctx's owner ref -- restore it and
+        // never free them (the ring still uses them via HHDM). Only
+        // foreign frames go to the free batch.
+        let mut free_list = alloc::vec::Vec::with_capacity(to_free.len());
+        for f in to_free {
+            if ring_frames.contains(&f.as_u64()) {
+                crate::memory::frame::page_ref_add(f.as_u64() >> 12, 1);
+            } else {
+                free_list.push(f);
+            }
+        }
+        // Flush-before-free (see unmap_user_range): remote stale entries
+        // must be gone before collected frames become reusable.
+        match crate::memory::space::current_proc_arc() {
+            Some(p) => crate::memory::space::flush_then_free(&p, &free_list),
+            None => crate::memory::space::free_frame_batch(&free_list),
+        }
+        // Drop the replaced VMAs now that their PTEs are gone.
+        let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(uaddr, uaddr + map_len));
+    }
+
+    // Record the VMAs first (gap lemma): mm-write excludes faults, and
+    // the range is empty at this point (gap search, or a MAP_FIXED range
+    // torn down above), so the inserts cannot fail; if they somehow do,
+    // roll the whole range back.
+    if with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
+        let mut va = uaddr;
+        for _ in 0..phys_list.len() {
+            let vma = Vma {
+                start: va,
+                end: va + PAGE_SIZE,
+                prot: 3,
+                flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                kind: VmaKind::Anonymous,
+            };
+            if vg.insert(vma).is_err() {
+                return Err(());
+            }
+            va += PAGE_SIZE;
+        }
+        Ok(())
+    })
+    .is_err()
+    {
+        let _ = with_current_process(|p| {
+            p.mm.vmas
+                .lock()
+                .remove_range(uaddr, uaddr + phys_list.len() as u64 * PAGE_SIZE)
+        });
+        return ENOMEM;
+    }
+
+    // Map the pages into the page tables.
     {
         let mut mapper = mapper_for(PhysAddr(cr3));
         let mut alloc = FRAME_ALLOCATOR.lock();
@@ -992,35 +1118,27 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
                 )
                 .is_err()
             {
+                drop(alloc);
+                // Roll back the PTEs mapped so far and the VMAs.
+                let mut m2 = mapper_for(PhysAddr(cr3));
+                let mut p2 = uaddr;
+                while p2 < va {
+                    let _ = m2.unmap_4k(VirtAddr(p2));
+                    crate::memory::space::invlpg(p2);
+                    p2 += PAGE_SIZE;
+                }
+                let _ = with_current_process(|p| {
+                    p.mm.vmas
+                        .lock()
+                        .remove_range(uaddr, uaddr + phys_list.len() as u64 * PAGE_SIZE)
+                });
                 return ENOMEM;
             }
             va += PAGE_SIZE;
         }
     }
-
-    // Record the VMA.
-    if with_current_process(|p| {
-        let mut vg = p.mm.vmas.lock();
-        let mut va = uaddr;
-        for _ in 0..phys_list.len() {
-            let vma = Vma {
-                start: va,
-                end: va + PAGE_SIZE,
-                prot: 3,
-                flags: MAP_PRIVATE | MAP_ANONYMOUS,
-                kind: VmaKind::Anonymous,
-            };
-            if vg.insert(vma).is_err() {
-                return Err(ENOMEM);
-            }
-            va += PAGE_SIZE;
-        }
-        Ok(())
-    })
-    .is_err()
-    {
-        return ENOMEM;
-    }
+    // Address-space work done: release mm-write before touching ring state.
+    drop(_mm_guard);
 
     // Record the mapping in the ring context.
     {
@@ -2701,15 +2819,118 @@ pub(crate) fn release_ring(slot: u32) {
     crate::tasks::wake_io_waiters(ctx.ring_id());
 }
 
-/// sys_io_uring_enter(fd, to_submit, min_complete, flags, sig) -> submitted
+/// `struct io_uring_getevents_arg` (include/uapi/linux/io_uring.h): the
+/// IORING_ENTER_EXT_ARG payload `{u64 sigmask; u32 sigmask_sz; u32
+/// min_wait_usec; u64 ts}`. 24 bytes; field order and offsets are ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct IoUringGeteventsArg {
+    sigmask: u64,
+    sigmask_sz: u32,
+    min_wait_usec: u32,
+    ts: u64,
+}
+
+/// Longest park slice while a CQ-wait timeout is armed. `IoWait` has no
+/// deadline expiry (`wake_expired_waiters` sweeps Sleep/EpollWait/Futex
+/// only), so a timed wait parks in bounded Sleep slices and re-checks the
+/// CQ on each wake -- the same shape as the timed io_uring poll park in
+/// fsio/poll.rs. Slices are clipped to the deadline, so this bounds the
+/// added CQE wake latency (<= 5 ms); it never extends the wait.
+const CQ_WAIT_SLICE_MS: u64 = 5;
+
+/// Read a user `struct timespec` as non-negative nanoseconds: EFAULT when
+/// unreadable, EINVAL for negative fields or `tv_nsec` outside [0, 1e9)
+/// (the same validation ppoll/pselect6 do here).
+fn read_wait_timespec_ns(ptr: u64) -> Result<u64, u64> {
+    if !validate_user_read_range(ptr, 16) {
+        return Err(EFAULT);
+    }
+    // SAFETY: 16 readable user bytes validated; unaligned user pointer.
+    let (sec, nsec) = unsafe {
+        (
+            core::ptr::read_unaligned(ptr as *const i64),
+            core::ptr::read_unaligned((ptr + 8) as *const i64),
+        )
+    };
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
+}
+
+/// Nanoseconds -> TICKS (ms) rounding up: TICKS counts milliseconds
+/// (`monotonic_nanos(t) == t * 1e6`), and a sub-tick remainder still has to
+/// wait a whole tick to be observed.
+fn wait_ticks_from_ns(ns: u64) -> u64 {
+    ns.saturating_add(999_999) / 1_000_000
+}
+
+/// Linux `set_user_sigmask()` (kernel/signal.c): swap the caller-supplied
+/// temporary mask in for the duration of the wait. SIGKILL/SIGSTOP can never
+/// be blocked, so their bits are silently dropped. Returns the saved mask.
+fn install_user_sigmask(temp: u64) -> Option<u64> {
+    let t = crate::tasks::current_thread()?;
+    let mut g = t.lock();
+    let saved = g.sigmask;
+    g.sigmask = temp & !crate::tasks::SIG_KILLSTOP_MASK;
+    Some(saved)
+}
+
+/// Linux `restore_saved_sigmask()`: put the caller's mask back on every exit
+/// path, then let a signal released by the restore run -- the same rule as
+/// rt_sigprocmask / epoll_pwait here.
+fn restore_user_sigmask(saved: u64) {
+    if let Some(t) = crate::tasks::current_thread() {
+        t.lock().sigmask = saved;
+    }
+    crate::tasks::check_any_fatal();
+}
+
+/// sys_io_uring_enter(fd, to_submit, min_complete, flags, argp, argsz) -> submitted
+///
+/// Linux shape (io_uring/io_uring.c, v6.12): the 6th argument is `argsz`.
+/// With IORING_ENTER_EXT_ARG, `argp` is a `struct io_uring_getevents_arg` and
+/// `argsz` must be its size (24) when waiting. The payload is decoded on the
+/// waiting path: `sigmask`/`sigmask_sz` is a temporary sigset (size 8,
+/// examined only for a non-NULL sigmask, exactly like set_user_sigmask),
+/// `min_wait_usec` floors the wait, and `ts` is a CLOCK_MONOTONIC timeout
+/// (absolute with IORING_ENTER_ABS_TIMER, relative otherwise; 0 = none).
+/// Without EXT_ARG, `argp` is a plain sigset_t and a non-NULL one is
+/// size-checked (8) only when the call can wait (GETEVENTS). The temporary
+/// mask is installed only around the park and the caller's mask is restored
+/// on every exit path. See artifacts/abi-misc2/REPORT.md §4 and
+/// artifacts/abi-uring-extarg/REPORT.md.
 pub(super) fn sys_io_uring_enter(
     fd: u64,
     to_submit: u32,
     min_complete: u32,
     flags: u32,
-    _sig: u64,
+    sig: u64,
+    argsz: u64,
 ) -> u64 {
-    const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+    // IORING_ENTER_ABS_TIMER (1 << 5) is part of the v6.12 accepted set even
+    // though this file only names the flags it uses.
+    const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
+    const ACCEPTED_FLAGS: u32 = IORING_ENTER_GETEVENTS
+        | IORING_ENTER_SQ_WAKEUP
+        | IORING_ENTER_SQ_WAIT
+        | IORING_ENTER_EXT_ARG
+        | IORING_ENTER_REGISTERED_RING
+        | IORING_ENTER_ABS_TIMER;
+    // Linux -ETIME from io_cqring_wait: the timeout expired with an empty CQ.
+    const ETIME_RET: u64 = (-62i64) as u64;
+    if flags & !ACCEPTED_FLAGS != 0 {
+        return EINVAL;
+    }
+    // Registered ring fds (IORING_REGISTER_RING_FDS) are not implemented, so
+    // an fd passed with this flag is not a ring index. Refuse rather than
+    // look the index up as an ordinary fd (which could name a different ring).
+    if flags & IORING_ENTER_REGISTERED_RING != 0 {
+        return EINVAL;
+    }
     let ctx = match ring_from_fd(fd as usize) {
         Some(c) => c,
         None => return EBADF,
@@ -2720,9 +2941,74 @@ pub(super) fn sys_io_uring_enter(
     if !ctx.inner.lock().rings_enabled {
         return EBADF;
     }
+    // Wait arguments. Linux decodes these only on the GETEVENTS path
+    // (io_get_ext_arg / set_user_sigmask live in the waiting branch), and
+    // EXT_ARG without GETEVENTS never examines argsz:
+    //  - EXT_ARG: argsz must be sizeof(struct io_uring_getevents_arg) = 24
+    //    (EINVAL), then the struct is copied (EFAULT). `sigmask_sz` is the
+    //    sigset size handed to set_user_sigmask (8 when a sigmask is given),
+    //    `ts` is the timeout, `min_wait_usec` the minimum wait.
+    //  - classic form: set_user_sigmask checks sigsetsize ==
+    //    sizeof(sigset_t) = 8 (EINVAL) before copying the sigset (EFAULT).
+    //    sig == NULL means argsz is never examined.
+    let mut user_sigmask: Option<u64> = None;
+    // Wait bounds still in ns: `ts` as (ns, absolute) and the min-wait floor.
+    // TICKS deadlines are computed when the first park actually starts (see
+    // the loop), because a relative ts measures from the start of the wait.
+    let mut ts_wait: Option<(u64, bool)> = None;
+    let mut min_wait_ns: Option<u64> = None;
+    let mut wait_deadline: Option<u64> = None; // absolute TICKS (ms)
+    if flags & IORING_ENTER_GETEVENTS != 0 {
+        if flags & IORING_ENTER_EXT_ARG != 0 {
+            if argsz != 24 {
+                return EINVAL;
+            }
+            if !validate_user_read_range(sig, core::mem::size_of::<IoUringGeteventsArg>()) {
+                return EFAULT;
+            }
+            // SAFETY: 24 readable user bytes validated; unaligned pointer.
+            let arg = unsafe { core::ptr::read_unaligned(sig as *const IoUringGeteventsArg) };
+            if arg.sigmask != 0 {
+                if arg.sigmask_sz != 8 {
+                    return EINVAL;
+                }
+                if !validate_user_read_range(arg.sigmask, 8) {
+                    return EFAULT;
+                }
+                // SAFETY: 8 readable user bytes validated above.
+                user_sigmask = Some(unsafe {
+                    core::ptr::read_unaligned(arg.sigmask as *const u64)
+                });
+            }
+            if arg.min_wait_usec != 0 {
+                // Linux: min_time = min_wait_usec * NSEC_PER_USEC; converted
+                // to TICKS when the wait starts.
+                min_wait_ns = Some((arg.min_wait_usec as u64).saturating_mul(1_000));
+            }
+            if arg.ts != 0 {
+                let ns = match read_wait_timespec_ns(arg.ts) {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                };
+                // v6.12 io_cqring_wait: absolute CLOCK_MONOTONIC with
+                // IORING_ENTER_ABS_TIMER, otherwise relative to now.
+                ts_wait = Some((ns, flags & IORING_ENTER_ABS_TIMER != 0));
+            }
+        } else if sig != 0 {
+            if argsz != 8 {
+                return EINVAL;
+            }
+            if !validate_user_read_range(sig, 8) {
+                return EFAULT;
+            }
+            // SAFETY: 8 readable user bytes validated above.
+            user_sigmask = Some(unsafe { core::ptr::read_unaligned(sig as *const u64) });
+        }
+    }
 
     let mut submitted_total: u64 = 0;
-    loop {
+    let mut saved_mask: Option<u64> = None;
+    let ret = loop {
         if ctx.sqpoll {
             // The SQPOLL poller consumes the SQ ring; enter(source)
             // only wakes it and (with GETEVENTS) waits below.
@@ -2733,27 +3019,33 @@ pub(super) fn sys_io_uring_enter(
                 (inner.sq_ring_uaddr, inner.cq_ring_uaddr, inner.sqes_uaddr)
             };
             if sq_ring_uaddr == 0 || cq_ring_uaddr == 0 || sqes_uaddr == 0 {
-                return submitted_total;
+                break submitted_total;
             }
             match consume_sq(&ctx, sq_ring_uaddr, sqes_uaddr, to_submit) {
                 Ok(n) => submitted_total += n as u64,
                 Err(()) => {
-                    return if submitted_total == 0 {
+                    break if submitted_total == 0 {
                         EFAULT
                     } else {
                         submitted_total
-                    }
+                    };
                 }
             }
         }
 
         if flags & IORING_ENTER_GETEVENTS == 0 {
-            return submitted_total;
+            break submitted_total;
         }
         // GETEVENTS: wait until min_complete CQEs are pending (or a
         // signal is pending -> EINTR semantics: -EINTR if nothing was
-        // submitted this call, else the submitted count).
-        let need = if min_complete == 0 { 1 } else { min_complete };
+        // submitted this call, else the submitted count). min_complete is
+        // clamped to the CQ size as in Linux; 0 keeps the historical
+        // "wait for one" behaviour of this kernel.
+        let need = if min_complete == 0 {
+            1
+        } else {
+            min_complete.min(ctx.cq_entries)
+        };
         // Park baseline BEFORE the pending check (lost-wakeup closure):
         // capturing it after the check let a post_cqe wake land in
         // between, get absorbed into the baseline, and the park-arm
@@ -2765,31 +3057,81 @@ pub(super) fn sys_io_uring_enter(
             t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
             crate::tasks::set_current_thread(Some(t));
         }
-        let pending_cq = {
-            let inner = ctx.inner.lock();
-            if inner.cq_ring_uaddr == 0 {
-                0
-            } else {
-                let head = unsafe { core::ptr::read_volatile((inner.cq_ring_uaddr + CQ_HEAD) as *const u32) };
-                inner.cq_tail.wrapping_sub(head) & (ctx.cq_entries - 1)
-            }
-        };
+        let pending_cq = cq_pending(&ctx);
         if pending_cq >= need {
-            return submitted_total;
+            break submitted_total;
+        }
+        // Arm the timeout at the first real park, not at decode time: Linux
+        // takes start_time inside io_cqring_wait, after submission, so a
+        // relative ts measures from the start of the wait. The min-wait
+        // hrtimer only switches to the ts timer once the floor elapsed, so a
+        // timeout return is observed at max(ts, min_wait); events (or a
+        // signal) end the wait earlier.
+        if wait_deadline.is_none() && (ts_wait.is_some() || min_wait_ns.is_some()) {
+            let now = now_ticks();
+            let ts_deadline = ts_wait.map(|(ns, absolute)| {
+                let abs_ns = if absolute {
+                    ns
+                } else {
+                    (crate::time::monotonic_nanos(now as usize) as u64)
+                        .saturating_add(ns)
+                };
+                wait_ticks_from_ns(abs_ns)
+            });
+            let min_deadline =
+                min_wait_ns.map(|ns| now.saturating_add(wait_ticks_from_ns(ns)));
+            wait_deadline = match (ts_deadline, min_deadline) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        // Install the temporary mask once, right before the first real park
+        // (Linux installs it inside io_cqring_wait, after its pending check).
+        // It is restored after the loop on every exit path.
+        if saved_mask.is_none() {
+            if let Some(m) = user_sigmask {
+                match install_user_sigmask(m) {
+                    Some(saved) => saved_mask = Some(saved),
+                    None => break ESRCH,
+                }
+            }
         }
         // Signal check (mirrors block_current_thread's pre-park check):
-        // a pending unblocked signal aborts the wait.
+        // a pending unblocked signal aborts the wait. Reads the installed
+        // temporary mask, like Linux's task_sigpending().
         let sig_pending = crate::tasks::current_thread().map(|t| {
             let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
             let g = t.lock();
             (g.pending | p.pending) & !g.sigmask != 0
         }).unwrap_or(false);
         if sig_pending {
-            return if submitted_total == 0 { EINTR } else { submitted_total };
+            break if submitted_total == 0 { EINTR } else { submitted_total };
         }
-        crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id: ctx.ring_id() });
+        if let Some(dl) = wait_deadline {
+            let now = now_ticks();
+            if now >= dl {
+                // Linux returns -ETIME only when the CQ is empty and nothing
+                // was submitted; a non-empty CQ or a successful submission
+                // masks it.
+                break if submitted_total > 0 || cq_pending(&ctx) > 0 {
+                    submitted_total
+                } else {
+                    ETIME_RET
+                };
+            }
+            // IoWait has no deadline expiry, so a timed wait parks in a
+            // bounded Sleep slice (clipped to the deadline) and re-checks.
+            let wake = now.saturating_add(CQ_WAIT_SLICE_MS).min(dl);
+            crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline: wake });
+        } else {
+            crate::tasks::block_current_thread(crate::tasks::PendingBlock::IoWait { ring_id: ctx.ring_id() });
+        }
         // Loop: re-submit any new SQEs, then re-check completions.
+    };
+    if let Some(saved) = saved_mask {
+        restore_user_sigmask(saved);
     }
+    ret
 }
 
 /// Read `len` bytes via a resolved OpenFile into the userspace buffer
@@ -2940,5 +3282,17 @@ mod tests {
         assert_eq!(core::mem::size_of::<IoUringParams>(), 120);
         assert_eq!(core::mem::size_of::<IoSqringOffsets>(), 40);
         assert_eq!(core::mem::size_of::<IoCqringOffsets>(), 40);
+    }
+
+    #[test]
+    fn getevents_arg_layout_matches_linux() {
+        // struct io_uring_getevents_arg {u64 sigmask; u32 sigmask_sz;
+        // u32 min_wait_usec; u64 ts} -- 24 bytes, and the offsets are the
+        // ABI the enter decode reads.
+        assert_eq!(core::mem::size_of::<IoUringGeteventsArg>(), 24);
+        assert_eq!(core::mem::offset_of!(IoUringGeteventsArg, sigmask), 0);
+        assert_eq!(core::mem::offset_of!(IoUringGeteventsArg, sigmask_sz), 8);
+        assert_eq!(core::mem::offset_of!(IoUringGeteventsArg, min_wait_usec), 12);
+        assert_eq!(core::mem::offset_of!(IoUringGeteventsArg, ts), 16);
     }
 }

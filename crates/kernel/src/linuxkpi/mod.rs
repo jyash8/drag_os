@@ -38,10 +38,18 @@
 
 pub mod anchors;
 pub mod dma;
+pub mod e1000;
+pub mod genalloc;
 pub mod hooks;
+pub mod idr;
+pub mod io;
 pub mod irq;
+pub mod kref;
+pub mod mm;
+pub mod napi;
 pub mod netdevice;
 pub mod pci;
 pub mod timer;
 pub mod virtio;
+pub mod wait;
 pub mod workqueue;

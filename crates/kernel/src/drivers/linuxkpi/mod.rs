@@ -6,6 +6,3 @@
 #![allow(unused)]
 
 pub mod fence;
-pub mod gem;
-pub mod mutex;
-pub mod workqueue;

@@ -125,54 +125,161 @@ pub(super) fn sys_rseq(_rseq_ptr: u64, _rseq_len: u32, _flags: i32, _sig: u32) -
     ENOSYS
 }
 
-/// `membarrier(cmd, fd)`: memory barrier for multithreaded programs.
-///
-/// On x86-64 with TSO (Total Store Order), hardware memory ordering is
-/// strong, so most membarrier commands are no-ops at the hardware level.
-/// We still implement the query and barrier commands so that multithreaded
-/// programs (e.g. those using glibc's atomic operations) don't fail.
-///
-/// Supported commands:
-///   MEMBARRIER_CMD_QUERY (0) — returns bitmask of supported commands
-///   MEMBARRIER_CMD_GLOBAL (1) — global memory barrier (no-op on x86 TSO)
-///   MEMBARRIER_CMD_GLOBAL_EXPEDITED (2) — expedited global barrier (no-op)
-///   MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED (3) — register for expedited (no-op)
-///   MEMBARRIER_CMD_PRIVATE_EXPEDITED (4) — private expedited barrier (no-op)
-///   MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED (5) — register for private (no-op)
-///   MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ (6) — private with rseq (no-op)
-pub(super) fn sys_membarrier(cmd: i32, _fd: u32) -> u64 {
-    const MEMBARRIER_CMD_QUERY: i32 = 0;
-    const MEMBARRIER_CMD_GLOBAL: i32 = 1;
-    const MEMBARRIER_CMD_GLOBAL_EXPEDITED: i32 = 2;
-    const MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 3;
-    const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 4;
-    const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 5;
-    const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 6;
+// ---------------------------------------------------------------------------
+// membarrier (324) -- Linux v6.12 kernel/sched/membarrier.c semantics
+// ---------------------------------------------------------------------------
+//
+// Command values are BIT VALUES from <linux/membarrier.h>, not sequential
+// numbers: MEMBARRIER_CMD_PRIVATE_EXPEDITED is (1 << 3) = 8. Treating them as
+// 1..6 made the real private-expedited command fall through to EINVAL while
+// QUERY advertised it as supported (and the register command collided with
+// the barrier command of the same sequential number).
+const MEMBARRIER_CMD_QUERY: i32 = 0;
+const MEMBARRIER_CMD_GLOBAL: i32 = 1 << 0;
+const MEMBARRIER_CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
+const MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 8;
+const MEMBARRIER_CMD_GET_REGISTRATIONS: i32 = 1 << 9;
+const MEMBARRIER_CMD_FLAG_CPU: u32 = 1 << 0;
 
-    // Bitmask of commands we support: QUERY (bit 0), plus all barrier commands
-    // (bits 1-6). x86 TSO makes these all correct no-ops.
-    const SUPPORTED_CMDS: u32 = (1 << MEMBARRIER_CMD_QUERY)
-        | (1 << MEMBARRIER_CMD_GLOBAL)
-        | (1 << MEMBARRIER_CMD_GLOBAL_EXPEDITED)
-        | (1 << MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED)
-        | (1 << MEMBARRIER_CMD_PRIVATE_EXPEDITED)
-        | (1 << MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)
-        | (1 << MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ);
+// Per-address-space registration bits (Linux mm->membarrier_state).
+const MB_STATE_GLOBAL_EXPEDITED: u32 = 1 << 0;
+const MB_STATE_PRIVATE_EXPEDITED: u32 = 1 << 1;
+const MB_STATE_PRIVATE_EXPEDITED_SYNC_CORE: u32 = 1 << 2;
 
+// What MEMBARRIER_CMD_QUERY advertises. RSEQ is absent: rseq(334) is ENOSYS
+// here -- the CONFIG_RSEQ=n analogue -- and Linux does not advertise (nor
+// accept) its commands in that configuration.
+const MEMBARRIER_SUPPORTED: i32 = MEMBARRIER_CMD_GLOBAL
+    | MEMBARRIER_CMD_GLOBAL_EXPEDITED
+    | MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+    | MEMBARRIER_CMD_PRIVATE_EXPEDITED
+    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+    | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+    | MEMBARRIER_CMD_GET_REGISTRATIONS;
+
+/// Bounded per-address-space registration table: the stand-in for Linux's
+/// `mm->membarrier_state` (a field cannot be added to `Process` from this
+/// file). Keyed by (pid, cr3): exec installs a new cr3, so registrations
+/// reset like Linux's membarrier_exec_mmap; entries are evicted oldest-first
+/// and a recycled key can only ever grant a no-op barrier permission.
+static MB_REGISTRATIONS: crate::arch::sync::spinlock::SpinLock<alloc::vec::Vec<(u64, u64, u32)>> =
+    crate::arch::sync::spinlock::SpinLock::named("MB_REGISTRATIONS", alloc::vec::Vec::new());
+const MB_REGISTRATIONS_MAX: usize = 64;
+
+fn mb_key() -> (u64, u64) {
+    match crate::tasks::current_thread() {
+        Some(t) => {
+            let proc_tmp = t.lock().process.clone();
+            let p = proc_tmp.lock();
+            (p.pid, p.cr3.0)
+        }
+        None => (0, 0),
+    }
+}
+
+fn mb_state(key: (u64, u64)) -> u32 {
+    MB_REGISTRATIONS
+        .lock()
+        .iter()
+        .find(|e| e.0 == key.0 && e.1 == key.1)
+        .map(|e| e.2)
+        .unwrap_or(0)
+}
+
+fn mb_register(key: (u64, u64), bit: u32) {
+    let mut reg = MB_REGISTRATIONS.lock();
+    if let Some(e) = reg.iter_mut().find(|e| e.0 == key.0 && e.1 == key.1) {
+        e.2 |= bit;
+        return;
+    }
+    if reg.len() >= MB_REGISTRATIONS_MAX {
+        reg.remove(0);
+    }
+    reg.push((key.0, key.1, bit));
+}
+
+/// `membarrier(cmd, flags, cpu_id)`: memory barrier for multithreaded programs.
+///
+/// x86-64 is TSO: the barrier commands need no extra fence (the syscall
+/// boundary orders the caller, stores are not reordered with stores, loads are
+/// not reordered with loads, and stores are not reordered with earlier loads).
+/// What matters for the ABI is the command/flag/registration shape, which
+/// follows Linux exactly:
+///   - flags must be 0 except for MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ, the
+///     only command that accepts MEMBARRIER_CMD_FLAG_CPU (cpu_id then selects
+///     the CPU); everything else is EINVAL.
+///   - the private expedited commands require their REGISTER_* command to
+///     have run first on this address space, else EPERM.
+///   - RSEQ commands are EINVAL (no rseq), and QUERY does not advertise them.
+///   - unknown commands are EINVAL.
+pub(super) fn sys_membarrier(cmd: i32, flags: u32) -> u64 {
+    if cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ {
+        if flags != 0 && flags != MEMBARRIER_CMD_FLAG_CPU {
+            return EINVAL;
+        }
+    } else if flags != 0 {
+        return EINVAL;
+    }
+    // cpu_id (arg3) is only read for PRIVATE_EXPEDITED_RSEQ with FLAG_CPU, and
+    // that command is EINVAL below, so cpu_id never changes the result. The
+    // dispatcher (mod.rs:1388) does not forward arg3 yet; if it is wired up,
+    // Linux treats an offline/out-of-range cpu_id as "nothing to do" (0).
+
+    let key = mb_key();
+    let state = mb_state(key);
     match cmd {
-        MEMBARRIER_CMD_QUERY => SUPPORTED_CMDS as u64,
-        MEMBARRIER_CMD_GLOBAL
-        | MEMBARRIER_CMD_GLOBAL_EXPEDITED
-        | MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
-        | MEMBARRIER_CMD_PRIVATE_EXPEDITED
-        | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
-        | MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ => {
-            // x86 TSO guarantees that loads are not reordered with other loads,
-            // stores are not reordered with other stores, and stores are not
-            // reordered with earlier loads. A full memory barrier is implicit
-            // for most operations; MFENCE/LFENCE/SFENCE are only needed for
-            // non-temporal stores and write-combining memory. Return success.
+        MEMBARRIER_CMD_QUERY => MEMBARRIER_SUPPORTED as u64,
+        // MEMBARRIER_CMD_GLOBAL is incompatible with nohz_full in Linux; no
+        // nohz_full mode exists here.
+        MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_GLOBAL_EXPEDITED => 0,
+        MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED => {
+            mb_register(key, MB_STATE_GLOBAL_EXPEDITED);
             0
+        }
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED => {
+            if state & MB_STATE_PRIVATE_EXPEDITED != 0 {
+                0
+            } else {
+                EPERM
+            }
+        }
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED => {
+            mb_register(key, MB_STATE_PRIVATE_EXPEDITED);
+            0
+        }
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+            if state & MB_STATE_PRIVATE_EXPEDITED_SYNC_CORE != 0 {
+                0
+            } else {
+                EPERM
+            }
+        }
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+            mb_register(key, MB_STATE_PRIVATE_EXPEDITED_SYNC_CORE);
+            0
+        }
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ => {
+            EINVAL
+        }
+        MEMBARRIER_CMD_GET_REGISTRATIONS => {
+            let mut mask = 0;
+            if state & MB_STATE_GLOBAL_EXPEDITED != 0 {
+                mask |= MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED;
+            }
+            if state & MB_STATE_PRIVATE_EXPEDITED != 0 {
+                mask |= MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+            }
+            if state & MB_STATE_PRIVATE_EXPEDITED_SYNC_CORE != 0 {
+                mask |= MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+            }
+            mask as u64
         }
         _ => EINVAL,
     }
@@ -183,11 +290,14 @@ const FUTEX_WAKE: i32 = 1;
 const FUTEX_REQUEUE: i32 = 3;
 const FUTEX_CMP_REQUEUE: i32 = 4;
 const FUTEX_WAKE_OP: i32 = 5;
-// PI ops (6 LOCK_PI, 7 UNLOCK_PI, 8 TRYLOCK_PI, 11 WAIT_REQUEUE_PI,
-// 12 CMP_REQUEUE_PI, 13 LOCK_PI2) are intentionally NOT implemented:
-// DragOS has no rtmutex/pi_state/boost machinery. They fall to the
-// ENOSYS catch-all below -- never fake success, which told contended
-// PI waiters they owned a lock still held by another thread.
+// PI ops: 6 LOCK_PI, 7 UNLOCK_PI, 8 TRYLOCK_PI and 13 LOCK_PI2 are implemented
+// in `futex_lock_pi`/`futex_unlock_pi` below (owner tracking, WAITERS,
+// OWNER_DIED, bounded waits -- but no priority boosting: DragOS has no
+// rtmutex/pi_state machinery, see the section comment). 11 WAIT_REQUEUE_PI
+// and 12 CMP_REQUEUE_PI are implemented on the same word protocol in
+// `futex_wait_requeue_pi` (park on uaddr1, requeue onto uaddr2's waiter
+// chain, return only owning uaddr2). Unknown ops still fall to the ENOSYS
+// catch-all -- never fake success.
 #[allow(dead_code)]
 const FUTEX_LOCK_PI: i32 = 6;
 #[allow(dead_code)]
@@ -197,7 +307,6 @@ const FUTEX_TRYLOCK_PI: i32 = 8;
 const FUTEX_WAIT_BITSET: i32 = 9;
 const FUTEX_WAKE_BITSET: i32 = 10;
 const FUTEX_WAIT_REQUEUE_PI: i32 = 11;
-#[allow(dead_code)]
 const FUTEX_CMP_REQUEUE_PI: i32 = 12;
 const FUTEX_LOCK_PI2: i32 = 13;
 const FUTEX_PRIVATE_FLAG: i32 = 128;
@@ -248,6 +357,449 @@ fn enosys_futex_pi_trace(cmd: i32, futex_op: i32) {
     }
 }
 
+// TEMP-DIAG (GOAL-2 resume): the FF hang word + its noisy neighbor
+// from the stage-1 run (tid6 FUTEX_WAIT uaddr=...9dc8 val=2; neighbor
+// ...9e18 woken=0 x49). Wake ops on these words are logged from ANY
+// caller pid so a cross-process signaler cannot hide behind the
+// pid5/pid6 gates.
+const FUTEX_HUNG_UADDR: u64 = 0x7000_12bf_9dc8;
+const FUTEX_NEIGHBOR_UADDR: u64 = 0x7000_12bf_9e18;
+
+fn futex_is_target(u: u64) -> bool {
+    u == FUTEX_HUNG_UADDR || u == FUTEX_NEIGHBOR_UADDR
+}
+
+/// TEMP-DIAG (GOAL-2 resume): snapshot FUTEX_WAIT_QUEUE waiter tuples
+/// (tid:pid/uaddr/exp/dl/priv/bs). try_lock only (queue guard held
+/// while try-locking threads -- non-blocking, cannot deadlock);
+/// caller context holds no locks.
+fn futex_queue_snapshot(filter_uaddr: Option<u64>, filter_pid: Option<u64>) -> alloc::string::String {
+    let Some(wq) = crate::tasks::FUTEX_WAIT_QUEUE.try_lock() else {
+        return alloc::string::String::from("<busy>");
+    };
+    let mut s = alloc::string::String::new();
+    for t in wq.iter() {
+        let Some(g) = t.try_lock() else { continue };
+        if let Some(crate::tasks::PendingBlock::Futex { uaddr, expected, deadline, pid, private, bitset }) = g.pending_block {
+            if filter_uaddr.map_or(false, |u| u != uaddr) {
+                continue;
+            }
+            if filter_pid.map_or(false, |p| p != pid) {
+                continue;
+            }
+            s.push_str(&alloc::format!(
+                "tid{}:pid{}/u{:#x}/exp{}/dl{}/priv{}/bs{:#x},",
+                g.id, pid, uaddr, expected, deadline, private as u8, bitset
+            ));
+            if s.len() > 400 {
+                break;
+            }
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Priority-inheritance futexes: LOCK_PI (6), UNLOCK_PI (7), TRYLOCK_PI (8),
+// LOCK_PI2 (13).
+// ---------------------------------------------------------------------------
+//
+// The futex word is the whole state, in Linux's layout (linux/futex.h):
+//   bits 0..29  owner TID            (FUTEX_TID_MASK)
+//   bit 30      FUTEX_OWNER_DIED     (robust owner died; kept for userspace)
+//   bit 31      FUTEX_WAITERS        (a waiter may be parked on the word)
+//
+// This kernel has no rtmutex and no scheduling priorities, so the blocking
+// half is implemented without priority boosting:
+//   - LOCK_PI acquires atomically when the word is free, detects recursion
+//     (EDEADLK), sets WAITERS before parking, and retries on every wake.
+//   - UNLOCK_PI verifies ownership (EPERM), hands the word over as
+//     FUTEX_WAITERS (owner 0) and wakes one waiter; the woken waiter CASes
+//     itself in. WAITERS is kept while waiters may exist (the word is the
+//     only record that parked waiters exist) and retired when an unlock's
+//     wake finds none.
+//   - TRYLOCK_PI is the non-blocking form (EAGAIN == EWOULDBLOCK if owned).
+//   - A waiter whose owner TID no longer exists does not sleep forever: with
+//     OWNER_DIED set it takes the word over (userspace turns the preserved bit
+//     into EOWNERDEAD), otherwise it returns ESRCH, like Linux.
+//   - Every park is bounded: waits are chunked (PI_WAIT_CHUNK_TICKS) and the
+//     caller's absolute timeout is honoured.
+//
+// What remains unimplemented:
+//   - Actual priority inheritance/boosting: the owner's priority is not
+//     raised to the top waiter's (needs scheduler support, smp.rs/sched_rq).
+//     Correct wait/wake and owner tracking is what this provides.
+//   - WAIT_REQUEUE_PI / CMP_REQUEUE_PI are implemented on this same word
+//     protocol (`futex_wait_requeue_pi`): the waiter parks on uaddr1,
+//     CMP_REQUEUE_PI moves it onto uaddr2's waiter chain (handing it the lock
+//     when the word is free), and the waiter returns 0 only once it owns
+//     uaddr2. Per-waiter "was I requeued" state lives in tasks/wait.rs
+//     PI_REQUEUE because every wake clears pending_block.
+
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+const EDEADLK: u64 = (-35i64) as u64;
+
+/// Longest single park for a PI wait, in ticks (~1 ms each). The waiter
+/// re-evaluates the word and its owner after each chunk, so an owner that
+/// died without a robust-list cleanup cannot park it forever.
+/// Defined in tasks/wait.rs: the PI-requeue machinery there shares it.
+const PI_WAIT_CHUNK_TICKS: u64 = crate::tasks::PI_WAIT_CHUNK_TICKS;
+
+fn ticks_now() -> u64 {
+    crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
+}
+
+/// Is `tid` still a live thread? The futex-owner analogue of Linux
+/// `find_get_task_by_vpid`: a TID that no longer exists means its owner died.
+/// Snapshot PROCESS_TABLE first and lock each process alone (tasks.rs
+/// `find_subreaper` discipline), so no process lock is held across the table.
+fn pi_owner_alive(tid: u64) -> bool {
+    // Explicit element type (same shape as tasks.rs:find_subreaper): the
+    // table guard is dropped at the end of this statement, then each
+    // process is locked alone.
+    let snapshot: alloc::vec::Vec<
+        Arc<crate::arch::sync::spinlock::SpinLock<crate::tasks::Process>>,
+    > = crate::tasks::PROCESS_TABLE
+        .lock()
+        .values()
+        .cloned()
+        .collect();
+    snapshot.iter().any(|p| p.lock().threads.contains_key(&tid))
+}
+
+/// Absolute timeout of LOCK_PI/LOCK_PI2 as a tick deadline (`None` = no
+/// timeout). LOCK_PI has historically used CLOCK_REALTIME; LOCK_PI2 uses
+/// CLOCK_MONOTONIC unless FUTEX_CLOCK_REALTIME is set (Linux futex_setup_timer).
+fn pi_timeout_deadline(futex_op: i32, cmd: i32, timeout_ptr: u64) -> Result<Option<u64>, u64> {
+    if timeout_ptr == 0 {
+        return Ok(None);
+    }
+    if !validate_user_read_range(timeout_ptr, 16) {
+        return Err(super::EFAULT);
+    }
+    let mut tsb = [0u8; 16];
+    if crate::memory::uaccess::copy_from_user(&mut tsb, timeout_ptr).is_err() {
+        return Err(super::EFAULT);
+    }
+    let sec = i64::from_ne_bytes(tsb[0..8].try_into().unwrap());
+    let nsec = i64::from_ne_bytes(tsb[8..16].try_into().unwrap());
+    // Linux timespec64_valid: tv_sec >= 0 and tv_nsec in [0, 1e9).
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(super::EINVAL);
+    }
+    let target_ns = (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64);
+    let now_ticks = ticks_now();
+    let now_ns = if cmd == FUTEX_LOCK_PI || (futex_op & FUTEX_CLOCK_REALTIME) != 0 {
+        crate::time::realtime_nanos().max(0) as u64
+    } else {
+        crate::time::monotonic_nanos(now_ticks as usize) as u64
+    };
+    if target_ns <= now_ns {
+        // Already expired: ETIMEDOUT unless the lock is acquired first.
+        return Ok(Some(now_ticks));
+    }
+    Ok(Some(now_ticks.saturating_add(
+        (target_ns - now_ns).saturating_add(999_999) / 1_000_000,
+    )))
+}
+
+/// LOCK_PI / LOCK_PI2 / TRYLOCK_PI. Returns 0 when the lock was acquired,
+/// EDEADLK on recursive lock, EPERM-class owner anomalies as Linux reports
+/// them (ESRCH for a dead owner), EAGAIN for trylock contention, EINTR on a
+/// signal, ETIMEDOUT at the caller's absolute deadline.
+fn futex_lock_pi(
+    uaddr: u64,
+    futex_op: i32,
+    cmd: i32,
+    timeout_ptr: u64,
+    caller_pid: u64,
+    private: bool,
+    trylock: bool,
+) -> u64 {
+    let tid = match crate::tasks::current_thread() {
+        Some(t) => (t.lock().id & FUTEX_TID_MASK as u64) as u32,
+        None => return super::ESRCH,
+    };
+    // TRYLOCK_PI never blocks, so Linux never parses its timeout.
+    let deadline = if trylock {
+        None
+    } else {
+        match pi_timeout_deadline(futex_op, cmd, timeout_ptr) {
+            Ok(d) => d,
+            Err(e) => return e,
+        }
+    };
+    loop {
+        let uval = match crate::memory::uaccess::read::<u32>(uaddr) {
+            Ok(v) => v,
+            Err(_) => return super::EFAULT,
+        };
+        let owner = uval & FUTEX_TID_MASK;
+        if owner == tid {
+            // Recursive PI lock: futex_lock_pi reports EDEADLK.
+            return EDEADLK;
+        }
+        if owner == 0 {
+            // Free (possibly with stale WAITERS and/or OWNER_DIED). Keep both
+            // bits: OWNER_DIED is what userspace turns into EOWNERDEAD, and
+            // WAITERS must survive because the word is the only record that
+            // parked waiters exist (a later unlock has to wake them).
+            let newval = (uval & (FUTEX_OWNER_DIED | FUTEX_WAITERS)) | tid;
+            match crate::memory::uaccess::cmpxchg32(uaddr, uval, newval) {
+                Ok(prev) if prev == uval => return 0,
+                Ok(_) => continue,
+                Err(_) => return super::EFAULT,
+            }
+        }
+        // Owned by another thread.
+        if !pi_owner_alive(owner as u64) {
+            if uval & FUTEX_OWNER_DIED != 0 {
+                // Owner died and a robust cleanup marked the word: take it
+                // over but keep OWNER_DIED so userspace reports EOWNERDEAD
+                // (Linux leaves the bit in the word for exactly this).
+                let newval = (uval & (FUTEX_OWNER_DIED | FUTEX_WAITERS)) | tid;
+                match crate::memory::uaccess::cmpxchg32(uaddr, uval, newval) {
+                    Ok(prev) if prev == uval => return 0,
+                    Ok(_) => continue,
+                    Err(_) => return super::EFAULT,
+                }
+            }
+            // Owner gone without a robust cleanup: Linux returns ESRCH.
+            return super::ESRCH;
+        }
+        if trylock {
+            // Linux futex_lock_pi(trylock): EWOULDBLOCK == EAGAIN.
+            return super::EAGAIN;
+        }
+        // Publish WAITERS before parking so the owner's unlock sees us.
+        let mut expected = uval;
+        if uval & FUTEX_WAITERS == 0 {
+            match crate::memory::uaccess::cmpxchg32(uaddr, uval, uval | FUTEX_WAITERS) {
+                Ok(prev) if prev == uval => expected = uval | FUTEX_WAITERS,
+                Ok(_) => continue,
+                Err(_) => return super::EFAULT,
+            }
+        }
+        let now = ticks_now();
+        if let Some(dl) = deadline {
+            if now >= dl {
+                return super::ETIMEDOUT;
+            }
+        }
+        // Chunk the park so a dead owner / a clock jump is re-evaluated even
+        // without a wakeup; the park's expected-value recheck closes the
+        // lost-wakeup window against the owner's unlock.
+        let chunk_end = now.saturating_add(PI_WAIT_CHUNK_TICKS);
+        let park_deadline = match deadline {
+            Some(dl) => dl.min(chunk_end),
+            None => chunk_end,
+        };
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Futex {
+            uaddr,
+            expected,
+            deadline: park_deadline,
+            pid: caller_pid,
+            private,
+            bitset: FUTEX_BITSET_MATCH_ANY,
+        });
+        if crate::tasks::signal_ready() != 0 {
+            return super::EINTR;
+        }
+    }
+}
+
+/// UNLOCK_PI: only the recorded owner may unlock (EPERM otherwise). With no
+/// waiter the word goes to 0; with waiters it becomes FUTEX_WAITERS and one
+/// waiter is woken to take the lock.
+fn futex_unlock_pi(uaddr: u64, caller_pid: u64, private: bool) -> u64 {
+    let tid = match crate::tasks::current_thread() {
+        Some(t) => (t.lock().id & FUTEX_TID_MASK as u64) as u32,
+        None => return super::ESRCH,
+    };
+    loop {
+        let uval = match crate::memory::uaccess::read::<u32>(uaddr) {
+            Ok(v) => v,
+            Err(_) => return super::EFAULT,
+        };
+        if uval & FUTEX_TID_MASK != tid {
+            // Linux futex_unlock_pi: "We release only a lock we actually own".
+            return super::EPERM;
+        }
+        if uval & FUTEX_WAITERS == 0 {
+            match crate::memory::uaccess::cmpxchg32(uaddr, uval, 0) {
+                Ok(prev) if prev == uval => return 0,
+                Ok(_) => continue,
+                Err(_) => return super::EFAULT,
+            }
+        }
+        // Waiters may exist: leave the word unlocked but keep WAITERS (the
+        // next unlock must still wake the rest), clear OWNER_DIED (this owner
+        // is alive and unlocking), then wake one waiter.
+        match crate::memory::uaccess::cmpxchg32(uaddr, uval, FUTEX_WAITERS) {
+            Ok(prev) if prev == uval => {
+                // A waiter requeued from a condvar sits on this word's PI
+                // chain and may only return to userspace holding the lock,
+                // so hand off to it first. Plain/LOCK_PI waiters come next.
+                let pi_woken = crate::tasks::wake_pi_requeue_waiter(uaddr, caller_pid, private);
+                let woken = if pi_woken == 0 {
+                    crate::tasks::wake_futex_waiters(uaddr, 1, caller_pid, private)
+                } else {
+                    0
+                };
+                if pi_woken + woken == 0 {
+                    // Nobody was waiting after all: retire the WAITERS hint
+                    // so the next lock can use userspace's 0 -> tid fast path
+                    // (glibc only CASes from exactly 0). A thread that is
+                    // parking concurrently must have observed a non-zero
+                    // owner; its park re-check sees this change, retries and
+                    // acquires the now-free word -- no wakeup is lost.
+                    let _ = crate::memory::uaccess::cmpxchg32(uaddr, FUTEX_WAITERS, 0);
+                }
+                return 0;
+            }
+            Ok(_) => continue,
+            Err(_) => return super::EFAULT,
+        }
+    }
+}
+
+/// FUTEX_WAIT_REQUEUE_PI: wait on `uaddr` (a plain futex) until a
+/// FUTEX_CMP_REQUEUE_PI moves this waiter onto the PI futex at `uaddr2`; on
+/// success the caller returns owning `uaddr2`'s lock.
+///
+/// Linux `futex_wait_requeue_pi` semantics:
+///   - EINVAL if uaddr == uaddr2 (also for an unaligned uaddr2), EFAULT for a
+///     bad uaddr2, EAGAIN if *uaddr != val;
+///   - a plain wakeup before the requeue returns EWOULDBLOCK (EAGAIN),
+///     ETIMEDOUT at the deadline, or EINTR (Linux ERESTARTNOINTR: DragOS has
+///     no restart machinery);
+///   - after the requeue the waiter blocks on the PI chain and returns 0
+///     only once it owns uaddr2; a signal after the requeue is EWOULDBLOCK
+///     (EAGAIN, exactly like Linux: it cannot restart a condvar wait) and a
+///     timeout is ETIMEDOUT.
+///
+/// The waiter's durable state (was I requeued?) lives in PI_REQUEUE
+/// (tasks/wait.rs), because every wake clears pending_block. Every park is
+/// bounded: min(caller deadline, PI_WAIT_CHUNK_TICKS).
+fn futex_wait_requeue_pi(
+    uaddr: u64,
+    futex_op: i32,
+    val: u32,
+    timeout_ptr: u64,
+    uaddr2: u64,
+    caller_pid: u64,
+    private: bool,
+) -> u64 {
+    if uaddr2 & 3 != 0 {
+        return EINVAL;
+    }
+    if uaddr2 == 0 || !validate_user_read_range(uaddr2, 4) {
+        return EFAULT;
+    }
+    if uaddr == uaddr2 {
+        return EINVAL;
+    }
+    let deadline = match pi_timeout_deadline(futex_op, FUTEX_WAIT_REQUEUE_PI, timeout_ptr) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let tid = match crate::tasks::current_thread() {
+        Some(t) => t.lock().id,
+        None => return super::ESRCH,
+    };
+    let my_tid = (tid as u32) & FUTEX_TID_MASK;
+    // Self-deadlock: the target PI futex is already owned by this thread.
+    match crate::memory::uaccess::read::<u32>(uaddr2) {
+        Ok(w) if w & FUTEX_TID_MASK == my_tid => return EDEADLK,
+        Ok(_) => {}
+        Err(_) => return super::EFAULT,
+    }
+    crate::tasks::pi_requeue_register(tid, uaddr2);
+    let ret = loop {
+        // Already handed the uaddr2 lock?
+        let w2 = match crate::memory::uaccess::read::<u32>(uaddr2) {
+            Ok(v) => v,
+            Err(_) => break super::EFAULT,
+        };
+        if w2 & FUTEX_TID_MASK == my_tid {
+            break 0;
+        }
+        let requeued = matches!(crate::tasks::pi_requeue_state(tid), Some((u2, true)) if u2 == uaddr2);
+        if requeued {
+            let owner = w2 & FUTEX_TID_MASK;
+            if owner == 0 {
+                let newval = (w2 & (FUTEX_OWNER_DIED | FUTEX_WAITERS)) | my_tid;
+                match crate::memory::uaccess::cmpxchg32(uaddr2, w2, newval) {
+                    Ok(prev) if prev == w2 => break 0,
+                    Ok(_) => continue,
+                    Err(_) => break super::EFAULT,
+                }
+            }
+            if !pi_owner_alive(owner as u64) {
+                if w2 & FUTEX_OWNER_DIED != 0 {
+                    // Robust owner death: take over but keep OWNER_DIED so
+                    // userspace reports EOWNERDEAD (same as futex_lock_pi).
+                    let newval = (w2 & (FUTEX_OWNER_DIED | FUTEX_WAITERS)) | my_tid;
+                    match crate::memory::uaccess::cmpxchg32(uaddr2, w2, newval) {
+                        Ok(prev) if prev == w2 => break 0,
+                        Ok(_) => continue,
+                        Err(_) => break super::EFAULT,
+                    }
+                }
+                break super::ESRCH;
+            }
+        } else {
+            // Still queued on uaddr1: classic wait semantics.
+            let w1 = match crate::memory::uaccess::read::<u32>(uaddr) {
+                Ok(v) => v,
+                Err(_) => break super::EFAULT,
+            };
+            if w1 != val {
+                // Re-read the registry: a requeue may have completed between
+                // the wake and this check.
+                if matches!(crate::tasks::pi_requeue_state(tid), Some((u2, true)) if u2 == uaddr2) {
+                    continue;
+                }
+                break EAGAIN;
+            }
+        }
+        let now = ticks_now();
+        if let Some(dl) = deadline {
+            if now >= dl {
+                break super::ETIMEDOUT;
+            }
+        }
+        if crate::tasks::signal_ready() != 0 {
+            // Before the requeue this is an interruptible wait (EINTR; no
+            // restart machinery). After it, Linux returns EWOULDBLOCK.
+            break if requeued { EAGAIN } else { EINTR };
+        }
+        let park_deadline = match deadline {
+            Some(dl) => dl.min(now.saturating_add(PI_WAIT_CHUNK_TICKS)),
+            None => now.saturating_add(PI_WAIT_CHUNK_TICKS),
+        };
+        let (park_uaddr, expected, bitset) = if requeued {
+            (uaddr2, w2, 0u32)
+        } else {
+            (uaddr, val, FUTEX_BITSET_MATCH_ANY)
+        };
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Futex {
+            uaddr: park_uaddr,
+            expected,
+            deadline: park_deadline,
+            pid: caller_pid,
+            private,
+            bitset,
+        });
+    };
+    crate::tasks::pi_requeue_unregister(tid);
+    ret
+}
+
 pub(super) fn sys_futex(
     uaddr: *mut u32,
     futex_op: i32,
@@ -267,6 +819,9 @@ pub(super) fn sys_futex(
     let caller_pid = crate::tasks::current_thread()
         .map(|t| crate::tasks::thread_process(&t).lock().pid)
         .unwrap_or(0);
+    let caller_tid = crate::tasks::current_thread()
+        .map(|t| t.lock().id)
+        .unwrap_or(0);
     let cmd = futex_op & FUTEX_CMD_MASK;
     // A shared futex (no FUTEX_PRIVATE_FLAG) is backed by MAP_SHARED memory and
     // can be woken by any process; a private futex is per-process. This flag is
@@ -274,8 +829,8 @@ pub(super) fn sys_futex(
     // wakes match regardless of pid.
     let private = (futex_op & FUTEX_PRIVATE_FLAG) != 0;
     // Linux do_futex: CLOCK_REALTIME outside WAIT_BITSET /
-    // WAIT_REQUEUE_PI / LOCK_PI2 is ENOSYS (LOCK_PI forces CLOCKRT
-    // internally for its absolute timeout; unimplemented here anyway).
+    // WAIT_REQUEUE_PI / LOCK_PI2 is ENOSYS (LOCK_PI has an implicit
+    // CLOCK_REALTIME timeout, see pi_timeout_deadline).
     if (futex_op & FUTEX_CLOCK_REALTIME) != 0
         && !matches!(cmd, FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI | FUTEX_LOCK_PI2)
     {
@@ -338,6 +893,30 @@ pub(super) fn sys_futex(
             } else {
                 u64::MAX
             };
+            // TEMP-DIAG (GOAL): futex WAIT entries (was pid6-only, no
+            // tid/op/private/bitset — could not attribute spins).
+            // GOAL-2 resume: pid6 gets its own budget + a waiter-tuple
+            // snapshot of the queue at park time (self not yet queued;
+            // the [futex-wait] line itself is this waiter's tuple).
+            if caller_pid == 6 {
+                static NFW6: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFW6.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!("[futex-wait] pid={} tid={} op={:#x} cmd={} priv={} bitset={:#x} uaddr={:#x} val={} tmo={:#x} dl={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8,
+                        if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY },
+                        uaddr as u64, val, _timeout_ptr, deadline);
+                    crate::dprintln!("[futex-wait] queue(pid6) at park: [{}]",
+                        futex_queue_snapshot(None, Some(6)));
+                }
+            } else if caller_pid == 5 {
+                static NFW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-wait] pid={} tid={} op={:#x} cmd={} priv={} bitset={:#x} uaddr={:#x} val={} tmo={:#x} dl={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8,
+                        if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY },
+                        uaddr as u64, val, _timeout_ptr, deadline);
+                }
+            }
             crate::tasks::block_current_thread(crate::tasks::PendingBlock::Futex {
                 uaddr: uaddr as u64,
                 expected: val,
@@ -346,10 +925,25 @@ pub(super) fn sys_futex(
                 private,
                 bitset: if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY },
             });
+            // TEMP-DIAG (GOAL): wake cause discriminator inputs.
+            if caller_pid == 6 || caller_pid == 5 {
+                static NFR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-woke] pid={} tid={} uaddr={:#x} ready={:#x} now={} dl={}",
+                        caller_pid, caller_tid, uaddr as u64,
+                        crate::tasks::signal_ready(),
+                        crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64, deadline);
+                }
+            }
             // Woken: value changed (WAKE or racing store) -> success; past
             // deadline with value unchanged -> the tick sweep expired us.
-            // A WAKE with unchanged value (pthread_cond_signal) is success —
-            // the waiter re-checks its own predicate, not the futex word.
+            // Otherwise we were woken without a value change (cond_signal
+            // seq bump is handled by userspace) or by a signal: if an
+            // unmasked signal is pending, report EINTR like Linux
+            // futex_wait (no SA_RESTART restart exists in DragOS), never
+            // fake success. A genuine WAKE racing a pending signal may
+            // EINTR instead of 0 — safe, condvar waiters re-check their
+            // predicate (spurious wakeups are permitted).
             let cv = match crate::memory::uaccess::read::<u32>(uaddr as u64) {
                 Ok(v) => v,
                 Err(_) => return EFAULT,
@@ -360,6 +954,9 @@ pub(super) fn sys_futex(
             let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
             if now >= deadline {
                 return super::ETIMEDOUT;
+            }
+            if crate::tasks::signal_ready() != 0 {
+                return EINTR;
             }
             0
         }
@@ -372,6 +969,45 @@ pub(super) fn sys_futex(
             // Linux: plain WAKE forces MATCH_ANY; WAKE_BITSET uses val3.
             let wake_bitset = if cmd == FUTEX_WAKE_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
             let woken = crate::tasks::wake_futex_waiters_bitset(uaddr as u64, count, caller_pid, private, wake_bitset);
+            // TEMP-DIAG (GOAL/GOAL-2): futex WAKEs incl. zero-wake
+            // misses. GOAL-2: pid6 gets its own larger budget so
+            // pid5's Chromium wake flood cannot exhaust the cap
+            // before pid6's (sparse) wakes are recorded.
+            if caller_pid == 6 {
+                static NFK6: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFK6.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!("[futex-wake] pid={} tid={} op={:#x} cmd={} priv={} bitset={:#x} uaddr={:#x} nr={} woken={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8, wake_bitset,
+                        uaddr as u64, count, woken);
+                }
+            } else if caller_pid == 5 {
+                static NFK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-wake] pid={} tid={} op={:#x} cmd={} priv={} bitset={:#x} uaddr={:#x} nr={} woken={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8, wake_bitset,
+                        uaddr as u64, count, woken);
+                }
+            }
+            // GOAL-2 resume: target/neighbor word from ANY pid (a
+            // cross-process signaler must not hide), and a queue
+            // snapshot on pid6 zero-wakes (mismatched waiter visible).
+            if futex_is_target(uaddr as u64) && caller_pid != 6 && caller_pid != 5 {
+                static NFKX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFKX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!("[futex-wake] pid={} tid={} op={:#x} cmd={} priv={} bitset={:#x} uaddr={:#x} nr={} woken={} queue=[{}]",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8, wake_bitset,
+                        uaddr as u64, count, woken,
+                        futex_queue_snapshot(Some(uaddr as u64), None));
+                }
+            }
+            if woken == 0 && caller_pid == 6 {
+                static NFKZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFKZ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-wake] pid={} tid={} ZERO uaddr={:#x} queue(uaddr)=[{}]",
+                        caller_pid, caller_tid, uaddr as u64,
+                        futex_queue_snapshot(Some(uaddr as u64), None));
+                }
+            }
             woken as u64
         }
         FUTEX_CMP_REQUEUE => {
@@ -402,6 +1038,28 @@ pub(super) fn sys_futex(
                 caller_pid,
                 private,
             );
+            // TEMP-DIAG (GOAL-2): requeue wakes were untraced -- a
+            // signaler using CMP_REQUEUE on the hung word was invisible.
+            // GOAL-2 resume: also any-pid when either word is the
+            // target/neighbor; queue snapshot on pid6 total-zero.
+            if caller_pid == 6 || caller_pid == 5
+                || futex_is_target(uaddr as u64) || futex_is_target(_uaddr2 as u64)
+            {
+                static NFRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFRQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!("[futex-requeue] pid={} tid={} op={:#x} cmd={} priv={} uaddr={:#x} uaddr2={:#x} nr_wake={} nr_requeue={} woken={} requeued={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8,
+                        uaddr as u64, _uaddr2 as u64, max_wake, max_requeue, woken, requeued);
+                }
+            }
+            if woken + requeued == 0 && caller_pid == 6 {
+                static NFRQZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFRQZ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-requeue] pid={} tid={} ZERO uaddr={:#x} queue(uaddr)=[{}]",
+                        caller_pid, caller_tid, uaddr as u64,
+                        futex_queue_snapshot(Some(uaddr as u64), None));
+                }
+            }
             (woken + requeued) as u64
         }
         FUTEX_REQUEUE => {
@@ -424,6 +1082,28 @@ pub(super) fn sys_futex(
                 caller_pid,
                 private,
             );
+            // TEMP-DIAG (GOAL-2): requeue wakes were untraced -- a
+            // signaler using CMP_REQUEUE on the hung word was invisible.
+            // GOAL-2 resume: also any-pid when either word is the
+            // target/neighbor; queue snapshot on pid6 total-zero.
+            if caller_pid == 6 || caller_pid == 5
+                || futex_is_target(uaddr as u64) || futex_is_target(_uaddr2 as u64)
+            {
+                static NFRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFRQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!("[futex-requeue] pid={} tid={} op={:#x} cmd={} priv={} uaddr={:#x} uaddr2={:#x} nr_wake={} nr_requeue={} woken={} requeued={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8,
+                        uaddr as u64, _uaddr2 as u64, max_wake, max_requeue, woken, requeued);
+                }
+            }
+            if woken + requeued == 0 && caller_pid == 6 {
+                static NFRQZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFRQZ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-requeue] pid={} tid={} ZERO uaddr={:#x} queue(uaddr)=[{}]",
+                        caller_pid, caller_tid, uaddr as u64,
+                        futex_queue_snapshot(Some(uaddr as u64), None));
+                }
+            }
             (woken + requeued) as u64
         }
         FUTEX_WAKE_OP => {
@@ -493,34 +1173,474 @@ pub(super) fn sys_futex(
                 4 => oldval > cmparg,
                 _ => oldval >= cmparg,
             };
-            let mut woken = crate::tasks::wake_futex_waiters(
+            let woken1 = crate::tasks::wake_futex_waiters(
                 uaddr as u64,
                 val as usize,
                 caller_pid,
                 private,
             );
+            let mut woken = woken1;
+            let mut woken2 = 0usize;
             if cmp_true {
-                woken += crate::tasks::wake_futex_waiters(
+                woken2 = crate::tasks::wake_futex_waiters(
                     addr2,
                     _timeout_ptr as u32 as usize,
                     caller_pid,
                     private,
                 );
+                woken += woken2;
+            }
+            // TEMP-DIAG (GOAL-2): WAKE_OP was untraced -- glibc
+            // cond_signal uses FUTEX_WAKE_OP on some paths; a
+            // signaler only visible here was previously invisible.
+            // GOAL-2 resume: any-pid on target words + queue snapshot
+            // on pid6 total-zero (either word).
+            if caller_pid == 6 || caller_pid == 5
+                || futex_is_target(uaddr as u64) || futex_is_target(addr2)
+            {
+                static NFWO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFWO.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!("[futex-wakeop] pid={} tid={} op={:#x} cmd={} priv={} uaddr={:#x} nr={} uaddr2={:#x} nr2={} cmp={} old2={} woken1={} woken2={}",
+                        caller_pid, caller_tid, futex_op, cmd, private as u8,
+                        uaddr as u64, val, addr2, _timeout_ptr as u32, cmp_true as u8,
+                        oldval, woken1, woken2);
+                }
+            }
+            if woken == 0 && caller_pid == 6 {
+                static NFWOZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NFWOZ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
+                    crate::dprintln!("[futex-wakeop] pid={} tid={} ZERO uaddr={:#x} queue(uaddr)=[{}] queue(addr2)=[{}]",
+                        caller_pid, caller_tid, uaddr as u64,
+                        futex_queue_snapshot(Some(uaddr as u64), None),
+                        futex_queue_snapshot(Some(addr2), None));
+                }
             }
             woken as u64
         }
-        // Valid-but-unimplemented PI ops, FUTEX_FD, and invalid ops:
-        // Linux returns -ENOSYS. The old `_ => 0` stub reported success
-        // for all of them -- including contended FUTEX_LOCK_PI, which
-        // told the waiter it owned a lock another thread still held.
-        // TEMP-DIAG: log PI hits once per op (see helper above); still
-        // -ENOSYS, no behaviour change.
-        FUTEX_LOCK_PI | FUTEX_UNLOCK_PI | FUTEX_TRYLOCK_PI
-        | FUTEX_WAIT_REQUEUE_PI | FUTEX_CMP_REQUEUE_PI | FUTEX_LOCK_PI2 => {
-            enosys_futex_pi_trace(cmd, futex_op);
-            ENOSYS
+        // PI futexes: LOCK_PI/UNLOCK_PI/TRYLOCK_PI/LOCK_PI2 and the
+        // condvar pair WAIT_REQUEUE_PI/CMP_REQUEUE_PI are implemented
+        // above (non-boosting; see the section comment).
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            futex_lock_pi(uaddr as u64, futex_op, cmd, _timeout_ptr, caller_pid, private, false)
+        }
+        FUTEX_TRYLOCK_PI => {
+            futex_lock_pi(uaddr as u64, futex_op, cmd, _timeout_ptr, caller_pid, private, true)
+        }
+        FUTEX_UNLOCK_PI => futex_unlock_pi(uaddr as u64, caller_pid, private),
+        // WAIT_REQUEUE_PI pairs with CMP_REQUEUE_PI: park on uaddr1, get moved
+        // onto uaddr2's PI chain, return holding uaddr2. `do_futex` forces
+        // val3 = MATCH_ANY for the wait half, so the bitset argument is not
+        // read here (Linux does the same).
+        FUTEX_WAIT_REQUEUE_PI => futex_wait_requeue_pi(
+            uaddr as u64,
+            futex_op,
+            val,
+            _timeout_ptr,
+            _uaddr2 as u64,
+            caller_pid,
+            private,
+        ),
+        FUTEX_CMP_REQUEUE_PI => {
+            // Linux futex_requeue(requeue_pi = 1): nr_wake must be 1 (all
+            // requeue_pi users -- condvar signal/broadcast -- pass 1), the
+            // nr_requeue count is the 4th argument, and val3 is the expected
+            // value of uaddr1.
+            if val != 1 {
+                return EINVAL;
+            }
+            if (_timeout_ptr as u32 as i32) < 0 {
+                return EINVAL;
+            }
+            if uaddr as u64 == _uaddr2 as u64 {
+                return EINVAL;
+            }
+            if (_uaddr2 as u64) & 3 != 0 {
+                return EINVAL;
+            }
+            if _uaddr2.is_null() || !validate_user_read_range(_uaddr2 as u64, 4) {
+                return EFAULT;
+            }
+            let current_val = match crate::memory::uaccess::read::<u32>(uaddr as u64) {
+                Ok(v) => v,
+                Err(_) => return EFAULT,
+            };
+            if current_val != val3 {
+                return EAGAIN;
+            }
+            match crate::tasks::requeue_pi_futex_waiters(
+                uaddr as u64,
+                _uaddr2 as u64,
+                _timeout_ptr as u32 as usize,
+                caller_pid,
+                private,
+            ) {
+                Ok((woken, requeued)) => (woken + requeued) as u64,
+                Err(e) => e,
+            }
         }
         _ => ENOSYS,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split futex API: futex_wake (454), futex_wait (455), futex_requeue (456)
+// ---------------------------------------------------------------------------
+//
+// The futex2 interface merged in Linux 6.7. Signatures from
+// kernel/futex/syscalls.c:
+//   futex_wake(void *uaddr, unsigned long mask, int nr_wake, unsigned int flags)
+//   futex_wait(void *uaddr, unsigned long val, unsigned long mask,
+//              unsigned int flags, struct timespec *timeout, clockid_t clockid)
+//   futex_requeue(void *uaddr1, void *uaddr2, int nr_wake, int nr_requeue,
+//                 int cmpval, unsigned int flags)
+// `flags` carries FUTEX2_SIZE_* (bits 0-1), FUTEX2_NUMA (0x04), FUTEX2_MPOL
+// (0x08) and FUTEX2_PRIVATE (0x80). Only 32-bit words exist here (the same
+// restriction the 202 implementation has), and no NUMA/MPOL futexes.
+
+const FUTEX2_SIZE_MASK: u32 = 0x03;
+const FUTEX2_SIZE_U32: u32 = 0x02;
+const FUTEX2_NUMA: u32 = 0x04;
+const FUTEX2_MPOL: u32 = 0x08;
+const FUTEX2_PRIVATE: u32 = 0x80;
+const FUTEX2_VALID_MASK: u32 =
+    FUTEX2_SIZE_MASK | FUTEX2_NUMA | FUTEX2_MPOL | FUTEX2_PRIVATE;
+
+/// Common flag validation: valid bits, exactly the 32-bit size, no
+/// NUMA/MPOL words. Returns the 202 private-flag bit on success.
+fn futex2_flags(flags: u32) -> Result<i32, u64> {
+    if flags & !FUTEX2_VALID_MASK != 0 {
+        return Err(EINVAL);
+    }
+    if flags & FUTEX2_SIZE_MASK != FUTEX2_SIZE_U32 {
+        return Err(EINVAL);
+    }
+    if flags & (FUTEX2_NUMA | FUTEX2_MPOL) != 0 {
+        return Err(EINVAL);
+    }
+    Ok(if flags & FUTEX2_PRIVATE != 0 {
+        FUTEX_PRIVATE_FLAG
+    } else {
+        0
+    })
+}
+
+/// futex_wake(2) (454): wake up to `nr_wake` waiters whose bitset intersects
+/// `mask`. Linux futex_wake rejects a zero bitset with EINVAL.
+pub(super) fn sys_futex_wake(uaddr: u64, mask: u64, nr_wake: i32, flags: u32) -> u64 {
+    let private = match futex2_flags(flags) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    sys_futex(
+        uaddr as *mut u32,
+        FUTEX_WAKE_BITSET | private,
+        nr_wake as u32,
+        0,
+        core::ptr::null_mut(),
+        mask as u32,
+    )
+}
+
+/// futex_wait(2) (455): wait while `*uaddr == val`, waking only for bitset
+/// `mask`. The timeout is RELATIVE, interpreted on `clockid` (CLOCK_MONOTONIC
+/// or CLOCK_REALTIME -- validated only when a timeout is supplied, like
+/// futex_waitv above). This body mirrors the FUTEX_WAIT_BITSET arm of
+/// `sys_futex` so the relative realtime form can be supported (202's
+/// relative WAIT cannot carry a clock, and its WAIT_BITSET timeout is
+/// absolute on a user pointer we cannot synthesize).
+///
+/// Documented divergence: CLOCK_REALTIME timeouts are honoured as a
+/// duration on the monotonic tick clock; a wall-clock jump during the wait
+/// is not re-evaluated the way Linux's hrtimer-on-realtime would.
+pub(super) fn sys_futex_wait(
+    uaddr: u64,
+    val: u64,
+    mask: u64,
+    flags: u32,
+    timeout_ptr: u64,
+    clockid: i32,
+) -> u64 {
+    let private = match futex2_flags(flags) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let bitset = mask as u32;
+    if bitset == 0 {
+        return EINVAL;
+    }
+    if uaddr & 3 != 0 {
+        return EINVAL;
+    }
+    if !validate_user_read_range(uaddr, 4) {
+        return EFAULT;
+    }
+    let caller_pid = match crate::tasks::current_thread() {
+        Some(t) => crate::tasks::thread_process(&t).lock().pid,
+        None => return ESRCH,
+    };
+    let expected = val as u32;
+    let deadline = if timeout_ptr != 0 {
+        if clockid != 0 && clockid != 1 {
+            return EINVAL;
+        }
+        if !validate_user_read_range(timeout_ptr, 16) {
+            return EFAULT;
+        }
+        let mut tsb = [0u8; 16];
+        if crate::memory::uaccess::copy_from_user(&mut tsb, timeout_ptr).is_err() {
+            return EFAULT;
+        }
+        let sec = i64::from_ne_bytes(tsb[0..8].try_into().unwrap());
+        let nsec = i64::from_ne_bytes(tsb[8..16].try_into().unwrap());
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL;
+        }
+        let rel_ns = (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64);
+        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        now.saturating_add(rel_ns.saturating_add(999_999) / 1_000_000)
+    } else {
+        u64::MAX
+    };
+    match crate::memory::uaccess::read::<u32>(uaddr) {
+        Ok(v) if v == expected => {}
+        Ok(_) => return EAGAIN,
+        Err(_) => return EFAULT,
+    }
+    let private = private != 0;
+    crate::tasks::block_current_thread(crate::tasks::PendingBlock::Futex {
+        uaddr,
+        expected,
+        deadline,
+        pid: caller_pid,
+        private,
+        bitset,
+    });
+    let cv = match crate::memory::uaccess::read::<u32>(uaddr) {
+        Ok(v) => v,
+        Err(_) => return EFAULT,
+    };
+    if cv != expected {
+        return 0;
+    }
+    let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    if now >= deadline {
+        return ETIMEDOUT;
+    }
+    if crate::tasks::signal_ready() != 0 {
+        return EINTR;
+    }
+    0
+}
+
+/// futex_requeue(2) (456): wake `nr_wake` waiters on uaddr1 and move
+/// `nr_requeue` more onto uaddr2. A non-zero `cmpval` makes it the
+/// compare-and-requeue form (EAGAIN unless `*uaddr1 == cmpval`), exactly the
+/// FUTEX_CMP_REQUEUE vs FUTEX_REQUEUE split of the 202 interface.
+pub(super) fn sys_futex_requeue(
+    uaddr1: u64,
+    uaddr2: u64,
+    nr_wake: i32,
+    nr_requeue: i32,
+    cmpval: i32,
+    flags: u32,
+) -> u64 {
+    let private = match futex2_flags(flags) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let op = if cmpval != 0 {
+        FUTEX_CMP_REQUEUE
+    } else {
+        FUTEX_REQUEUE
+    };
+    sys_futex(
+        uaddr1 as *mut u32,
+        op | private,
+        nr_wake as u32,
+        nr_requeue as u32 as u64,
+        uaddr2 as *mut u32,
+        cmpval as u32,
+    )
+}
+
+/// `struct futex_waitv` (linux/futex.h): 24 bytes, `val` FIRST.
+/// Field order is ABI: a probe or kernel that declares `uaddr` first reads
+/// the value as a pointer and silently validates the wrong thing.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FutexWaitv {
+    val: u64,
+    uaddr: u64,
+    flags: u32,
+    __reserved: u32,
+}
+
+/// futex_waitv(2) (nr 449): wait on up to FUTEX_WAITV_MAX (128) futex words,
+/// returning the index of a woken one. Linux semantics implemented here:
+///   - syscall `flags` must be 0 (EINVAL); per-entry flags carry size/private;
+///   - 1..=128 entries, non-null array (EINVAL);
+///   - each entry: __reserved == 0 and no unknown flags (EINVAL), exactly the
+///     32-bit size flag (EINVAL otherwise -- no 8/16/64-bit or NUMA words),
+///     val must fit in 32 bits, uaddr 4-byte aligned and readable;
+///   - timeout, when non-NULL, is an ABSOLUTE deadline on `clockid`
+///     (CLOCK_MONOTONIC or CLOCK_REALTIME; any other clock or a malformed
+///     timespec is EINVAL). Linux futex2_setup_timeout uses
+///     FUTEX_WAIT_BITSET semantics, i.e. absolute, not relative;
+///   - any *uaddr != val fails the whole call with EAGAIN;
+///   - the returned index is the last woken futex
+///     (futex_unqueue_multiple).
+///
+/// The wait itself parks on FUTEX_WAIT_QUEUE as PendingBlock::Futex with the
+/// bitset-0 marker and a WAITV_SETS registry entry (tasks/wait.rs), so a
+/// wake on ANY of the words finds it. Every park is bounded by the caller's
+/// absolute deadline (or the PI-style chunk when none was given).
+pub(super) fn sys_futex_waitv(
+    waiters_ptr: u64,
+    nr_futexes: u32,
+    flags: u32,
+    timeout_ptr: u64,
+    clockid: i32,
+) -> u64 {
+    const FUTEX_WAITV_MAX: u32 = 128;
+    const FUTEX2_SIZE_MASK: u32 = 0x3;
+    const FUTEX2_SIZE_U32: u32 = 0x2;
+    const FUTEX2_PRIVATE: u32 = 0x80;
+    if flags != 0 {
+        return EINVAL;
+    }
+    if nr_futexes == 0 || nr_futexes > FUTEX_WAITV_MAX || waiters_ptr == 0 {
+        return EINVAL;
+    }
+    let (tid, caller_pid) = match crate::tasks::current_thread() {
+        Some(t) => {
+            let tid = t.lock().id;
+            let pid = crate::tasks::thread_process(&t).lock().pid;
+            (tid, pid)
+        }
+        None => return ESRCH,
+    };
+    // Timeout is an absolute deadline in the clockid domain; the clock is
+    // only validated when a timeout is supplied (Linux futex2_setup_timeout).
+    let deadline = if timeout_ptr != 0 {
+        if clockid != 0 && clockid != 1 {
+            // CLOCK_REALTIME / CLOCK_MONOTONIC only.
+            return EINVAL;
+        }
+        if !validate_user_read_range(timeout_ptr, 16) {
+            return EFAULT;
+        }
+        let mut tsb = [0u8; 16];
+        if crate::memory::uaccess::copy_from_user(&mut tsb, timeout_ptr).is_err() {
+            return EFAULT;
+        }
+        let sec = i64::from_ne_bytes(tsb[0..8].try_into().unwrap());
+        let nsec = i64::from_ne_bytes(tsb[8..16].try_into().unwrap());
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL;
+        }
+        let target_ns = (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64);
+        let now_ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        let now_ns = if clockid == 0 {
+            crate::time::realtime_nanos().max(0) as u64
+        } else {
+            crate::time::monotonic_nanos(now_ticks as usize) as u64
+        };
+        if target_ns <= now_ns {
+            now_ticks
+        } else {
+            now_ticks.saturating_add((target_ns - now_ns).saturating_add(999_999) / 1_000_000)
+        }
+    } else {
+        u64::MAX
+    };
+    // Copy in + validate every waiter, in order (Linux futex_parse_waitv).
+    let mut entries: Vec<(u64, u32, bool)> = Vec::with_capacity(nr_futexes as usize);
+    for i in 0..nr_futexes as u64 {
+        let mut raw = [0u8; 24];
+        if crate::memory::uaccess::copy_from_user(&mut raw, waiters_ptr.saturating_add(i * 24))
+            .is_err()
+        {
+            return EFAULT;
+        }
+        let entry = FutexWaitv {
+            val: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+            uaddr: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+            flags: u32::from_ne_bytes(raw[16..20].try_into().unwrap()),
+            __reserved: u32::from_ne_bytes(raw[20..24].try_into().unwrap()),
+        };
+        if entry.__reserved != 0 || entry.flags & !(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE) != 0 {
+            return EINVAL;
+        }
+        if entry.flags & FUTEX2_SIZE_MASK != FUTEX2_SIZE_U32 {
+            // Exactly one size flag; only 32-bit words exist here.
+            return EINVAL;
+        }
+        if entry.val > u32::MAX as u64 {
+            return EINVAL;
+        }
+        if entry.uaddr & 3 != 0 {
+            return EINVAL;
+        }
+        if !validate_user_read_range(entry.uaddr, 4) {
+            return EFAULT;
+        }
+        entries.push((entry.uaddr, entry.val as u32, entry.flags & FUTEX2_PRIVATE != 0));
+    }
+    let private = entries[0].2;
+    loop {
+        // Linux futex_wait_multiple_setup: every word must still hold its
+        // expected value, checked in order; any mismatch is EAGAIN.
+        for (uaddr, val, _) in &entries {
+            match crate::memory::uaccess::read::<u32>(*uaddr) {
+                Ok(v) if v == *val => {}
+                Ok(_) => return EAGAIN,
+                Err(_) => return EFAULT,
+            }
+        }
+        crate::tasks::waitv_register(tid, caller_pid, entries.iter().map(|e| e.0).collect());
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Futex {
+            uaddr: entries[0].0,
+            expected: entries[0].1,
+            deadline,
+            pid: caller_pid,
+            private,
+            bitset: 0,
+        });
+        let woken = crate::tasks::waitv_unregister(tid);
+        if woken != 0 {
+            if let Some(i) = entries.iter().position(|e| e.0 == woken) {
+                return i as u64;
+            }
+        }
+        // No recorded wake: the park arm may have resumed us on entry 0's
+        // value change, or this was a timeout/signal/spurious wake. Return
+        // the last word whose value changed (Linux returns the last unqueued
+        // futex index), else honour the deadline and signals.
+        let mut last = None;
+        for (i, (uaddr, val, _)) in entries.iter().enumerate() {
+            match crate::memory::uaccess::read::<u32>(*uaddr) {
+                Ok(v) => {
+                    if v != *val {
+                        last = Some(i);
+                    }
+                }
+                Err(_) => return EFAULT,
+            }
+        }
+        if let Some(i) = last {
+            return i as u64;
+        }
+        let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        if now >= deadline {
+            return ETIMEDOUT;
+        }
+        if crate::tasks::signal_ready() != 0 {
+            return EINTR;
+        }
     }
 }
 
@@ -898,19 +2018,44 @@ pub(super) fn sys_capset(header_ptr: *const u64, data_ptr: usize) -> u64 {
 }
 
 pub(super) fn sys_sched_getaffinity(_pid: i32, cpusetsize: usize, mask_ptr: u64) -> u64 {
-    if mask_ptr == 0 || !validate_user_write_range(mask_ptr, cpusetsize) {
+    // Linux sched_getaffinity(2) (kernel/sched/syscalls.c):
+    //   if ((len * BITS_PER_BYTE) < nr_cpu_ids) return -EINVAL;
+    //   if (len & (sizeof(unsigned long) - 1)) return -EINVAL;
+    //   retlen = min(len, cpumask_size());
+    //   copy_to_user(mask_ptr, current_mask, retlen); return retlen;
+    // `len` is an unsigned int in the kernel, so the register's upper half
+    // is ignored. nr_cpu_ids is capped at 64 here because this kernel's
+    // affinity mask is a single u64 (MAX_CPUS is 4), making cpumask_size()
+    // 8 bytes.
+    let len = cpusetsize as u32 as usize;
+    let ncpus = crate::smp::detect_cpu_count();
+    let nr_cpu_ids = ncpus.min(64);
+    const CPU_MASK_BYTES: usize = core::mem::size_of::<u64>();
+    if len * 8 < nr_cpu_ids || len & (core::mem::size_of::<usize>() - 1) != 0 {
+        return super::EINVAL;
+    }
+    let retlen = len.min(CPU_MASK_BYTES);
+    if mask_ptr == 0 || !validate_user_write_range(mask_ptr, retlen) {
         return super::EFAULT;
     }
-    unsafe {
-        core::ptr::write_bytes(mask_ptr as *mut u8, 0, cpusetsize);
-        let ncpus = crate::smp::detect_cpu_count();
-        let mut mask: u64 = 0;
-        for i in 0..ncpus {
-            mask |= 1 << i;
+    let mut mask: u64 = 0;
+    for i in 0..ncpus {
+        // The u64 mask covers at most 64 CPUs: never shift by 64+.
+        if i < 64 {
+            mask |= 1u64 << i;
         }
-        core::ptr::write(mask_ptr as *mut u64, mask);
     }
-    cpusetsize as u64
+    // SAFETY: `mask_ptr..mask_ptr+retlen` was validated writable above and
+    // retlen <= 8, so the u64 source `mask` is within bounds of the copy.
+    unsafe {
+        core::ptr::write_bytes(mask_ptr as *mut u8, 0, retlen);
+        core::ptr::copy_nonoverlapping(
+            &mask as *const u64 as *const u8,
+            mask_ptr as *mut u8,
+            retlen,
+        );
+    }
+    retlen as u64
 }
 
 pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask_ptr: u64) -> u64 {
@@ -1025,6 +2170,20 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
         None => return crate::arch::x86_64::syscalls::ESRCH,
     };
 
+    // Linux rejects unshare(CLONE_NEWPID) from a multithreaded process
+    // (EINVAL): a pid namespace is per-thread-group, and only children can
+    // enter it. Checked before any namespace object is created, like
+    // ksys_unshare.
+    if (ns_flags & CLONE_NEWPID) != 0 {
+        let multithreaded = {
+            let proc = thread.lock().process.clone(); let p = proc.lock();
+            p.threads.len() > 1
+        };
+        if multithreaded {
+            return EINVAL;
+        }
+    }
+
     // CAP_SYS_ADMIN required for every new namespace except when CLONE_NEWUSER
     // is also requested: the process gains full capabilities in the new user
     // namespace, so the other namespace creations are permitted without
@@ -1055,6 +2214,11 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
             ns.mntns = crate::fs::ns::MountNamespace::clone_from(&ns.mntns, Arc::clone(&ns.userns));
         }
         if (ns_flags & CLONE_NEWPID) != 0 {
+            // Children-only, like Linux: the caller is not moved into it and
+            // is not registered here. This field is the namespace future
+            // children are created in; /proc resolves the caller's own view
+            // by membership (fs::procfs::reader_pidns), so /proc/self keeps
+            // resolving in the caller's old namespace.
             ns.pidns = crate::fs::ns::PidNamespace::new_child(Arc::clone(&ns.pidns));
         }
         if (ns_flags & CLONE_NEWUTS) != 0 {
@@ -1098,11 +2262,10 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
         None => return ESRCH,
     };
 
-    // Look up the fd and capture the current pid before dropping the process
-    // lock. We need current_pid later (for pid-namespace registration) but
-    // get_current_pid() locks CPUS[cpu_id], which must not be taken while
-    // holding process.lock() (lock-order inversion: AGENTS.md §1).
-    let (target_kind, current_pid) = {
+    // Look up the fd and resolve which namespace object it carries, then
+    // drop the process lock: the pid-namespace checks below take namespace
+    // and process locks in the documented order (AGENTS.md §1).
+    let target_kind = {
         let proc = thread.lock().process.clone(); let p = proc.lock();
         if fd < 0 || fd as usize >= p.fd_table.len() {
             return EBADF;
@@ -1118,8 +2281,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
             crate::fs::vfs::VNode::Namespace(kind) => kind.clone(),
             _ => return EINVAL,
         };
-        let pid = p.pid;
-        (kind, pid)
+        kind
     };
 
     // Validate nstype matches the fd's namespace kind when nstype != 0.
@@ -1132,6 +2294,44 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
             crate::fs::ns::NamespaceKind::Net(_) => CLONE_NEWNET,
         };
         if nstype != expected {
+            return EINVAL;
+        }
+    }
+
+    // PID namespaces follow Linux's children-only rule: setns never moves the
+    // caller into the target namespace, so nothing is registered for it here.
+    // Registering the caller in the target chain (the old code) corrupted
+    // membership: the caller's entries in its own chain survived a later
+    // unregister that walked the target chain, and the process appeared as a
+    // member of a namespace it had never been in. Two pidns_install()
+    // requirements are enforced: the caller must be single-threaded, and the
+    // target must be the caller's *active* namespace or a descendant of it
+    // (otherwise fork could not return a usable pid). The active namespace is
+    // resolved by membership, because `namespaces.pidns` may already hold a
+    // children-target namespace from an earlier unshare/setns.
+    if let crate::fs::ns::NamespaceKind::Pid(target) = &target_kind {
+        let active = match crate::fs::procfs::reader_pidns() {
+            Some(n) => n,
+            None => return ESRCH,
+        };
+        let mut cur = Some(Arc::clone(target));
+        let mut reachable = false;
+        loop {
+            let Some(ns) = cur else { break };
+            if ns.id == active.id {
+                reachable = true;
+                break;
+            }
+            cur = ns.parent.clone();
+        }
+        if !reachable {
+            return EINVAL;
+        }
+        let multithreaded = {
+            let proc = thread.lock().process.clone(); let p = proc.lock();
+            p.threads.len() > 1
+        };
+        if multithreaded {
             return EINVAL;
         }
     }
@@ -1173,9 +2373,13 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
                 p.namespaces.userns = userns;
             }
             crate::fs::ns::NamespaceKind::Pid(pidns) => {
-                // Register the current process's global pid in the new
-                // pid namespace so pid translation works (to_local/to_global).
-                pidns.register(current_pid);
+                // Children-only, exactly like Linux `pidns_install`: the
+                // caller keeps its own pid namespace and membership chain,
+                // and this field is the namespace future children are
+                // created in (the analogue of `pid_ns_for_children`).
+                // `/proc` resolves the caller's own view by membership
+                // (fs::procfs::reader_pidns), so storing the target here does
+                // not flip `/proc/self` out of the caller's namespace.
                 p.namespaces.pidns = pidns;
             }
             crate::fs::ns::NamespaceKind::Net(netns) => {
@@ -1316,6 +2520,13 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                     return 0;
                 }
             }
+            // Linux ptrace_resume()/ptrace_detach(): valid_signal(data) --
+            // 0 (no signal) through NSIG is accepted; anything larger is
+            // EIO, never a silent success. Checked on the full u64 so a
+            // value that would truncate into range is still rejected.
+            if data > crate::tasks::NSIG as u64 {
+                return EIO;
+            }
             ptrace_resume(&target, data as i32, request == PTRACE_DETACH, me, false);
             0
         }
@@ -1441,6 +2652,8 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
             ctx.rdx = buf[12];
             ctx.rsi = buf[13];
             ctx.rdi = buf[14];
+            // TEMP-DIAG (T2): name this saved-frame writer.
+            crate::tasks::stamp_frame_writer(sp, crate::tasks::FRAME_WRITER_PTRACE_SETREGS);
             ctx.rip = buf[16];
             ctx.rflags = buf[18];
             ctx.rsp = buf[19];
@@ -1561,6 +2774,8 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                 if buf.len() >= 15 {
                     ctx.rdi = buf[14];
                 }
+                // TEMP-DIAG (T2): name this saved-frame writer.
+                crate::tasks::stamp_frame_writer(sp, crate::tasks::FRAME_WRITER_PTRACE_SETREGSET);
                 if buf.len() >= 17 {
                     ctx.rip = buf[16];
                 }
@@ -1657,7 +2872,10 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
                         Some(t) => t.clone(),
                         None => return ESRCH,
                     };
-                    tp.lock().sigmask = mask;
+                    // Linux ptrace_setsigmask(): sigdelsetmask() drops
+                    // SIGKILL/SIGSTOP (never blockable) and stores the
+                    // filtered mask -- silently, not as an error.
+                    tp.lock().sigmask = mask & !crate::tasks::SIG_KILLSTOP_MASK;
                 }
                 0
             }
@@ -1830,6 +3048,10 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
             }
             // Resume; the syscall entry/exit stops in the handler
             // (syscalls/mod.rs) re-stop at the next syscall boundary.
+            // valid_signal(data) first, exactly like ptrace_resume().
+            if data > crate::tasks::NSIG as u64 {
+                return EIO;
+            }
             ptrace_resume(&target, data as i32, false, me, true);
             0
         }
@@ -1897,9 +3119,19 @@ pub(crate) fn ptrace_stop(target: &Arc<SpinLock<Process>>, sig: i32) {
         }
         p.stop_signal = sig;
         p.ptrace_sig = sig;
-        p.pending |= 1u64 << (sig - 1);
+        // Trap signals are 1..=NSIG by construction (pending-bitmap scans or
+        // the SIGTRAP/SIGSTOP constants), but guard the shift so an
+        // out-of-range caller can never shift a u64 by 64.
+        if (1..=crate::tasks::NSIG).contains(&sig) {
+            p.pending |= 1u64 << (sig - 1);
+        }
         p.sigqueue.retain(|i| i.signo != sig);
         let tracer_pid = p.tracer_pid;
+        // Deliberately NO signalfd deposit here: this queued entry is a
+        // synthetic trap marker (code SI_USER, pid=tracer) consumed by
+        // `ptrace_trap` at the tracee's next delivery boundary, not a
+        // signal generation. Real generations deposit at their queue
+        // sites (sys_kill, ptrace_resume re-delivery below, timers).
         p.sigqueue.push_back(crate::tasks::SigInfo {
             signo: sig,
             code: crate::tasks::SI_USER,
@@ -1925,19 +3157,28 @@ fn ptrace_resume(
     syscall_mode: bool,
 ) {
     let pid = target.lock().pid;
+    // Tracer-injected signal (sig != 0) for the signalfd deposit after
+    // the locks drop: re-delivery is a real signal generation for the
+    // tracee (e.g. PTRACE_CONT with SIGUSR1 to a blocked tracee that
+    // dequeues it from its signalfd).
+    let mut injected: Option<crate::tasks::SigInfo> = None;
     {
         let mut p = target.lock();
-        if (1..=31).contains(&sig) {
+        // 1..=NSIG (64): RT signals 32..=64 are injectable like any other;
+        // the shift below is in range for exactly this bound.
+        if (1..=crate::tasks::NSIG).contains(&sig) {
             // Idempotent: the consumed trap signal may already be queued if
             // the tracer continues before the delivery boundary consumed it.
             p.sigqueue.retain(|i| i.signo != sig);
             p.pending |= 1u64 << (sig - 1);
-            p.sigqueue.push_back(crate::tasks::SigInfo {
+            let info = crate::tasks::SigInfo {
                 signo: sig,
                 code: crate::tasks::SI_USER,
                 pid: tracer_pid,
                 value: 0,
-            });
+            };
+            p.sigqueue.push_back(info);
+            injected = Some(info);
         }
         // Synthetic event stops (FORK/VFORK/EXEC/EXIT) queue a SIGTRAP
         // via ptrace_stop that is normally consumed by ptrace_trap at the
@@ -1966,6 +3207,10 @@ fn ptrace_resume(
             p.tracer_pid = 0;
         }
     }
+    // signalfd deposit (see `injected` above): no locks held.
+    if let Some(info) = &injected {
+        crate::tasks::signalfd_deposit(target, info);
+    }
     crate::tasks::wake_sleep_waiters_for_pid(pid);
     crate::tasks::wake_blocked_for_pid(pid);
     crate::tasks::wake_parked_for_pid(pid);
@@ -1975,21 +3220,26 @@ fn ptrace_resume(
 /// force the process runnable so the scheduler reaches the fatal-signal check.
 fn ptrace_kill(target: &Arc<SpinLock<Process>>, tracer_pid: u64) {
     let pid = target.lock().pid;
+    let info = crate::tasks::SigInfo {
+        signo: crate::arch::x86_64::abi::SIGKILL,
+        code: crate::tasks::SI_USER,
+        pid: tracer_pid,
+        value: 0,
+    };
     {
         let mut p = target.lock();
         p.pending |= 1u64 << (crate::arch::x86_64::abi::SIGKILL - 1);
-        p.sigqueue.push_back(crate::tasks::SigInfo {
-            signo: crate::arch::x86_64::abi::SIGKILL,
-            code: crate::tasks::SI_USER,
-            pid: tracer_pid,
-            value: 0,
-        });
+        p.sigqueue.push_back(info);
         p.ptrace_thread = None;
         p.status = ProcessStatus::Running;
         p.stopped.store(false, core::sync::atomic::Ordering::Release);
         p.stop_signal = 0;
         p.ptrace_sig = 0;
     }
+    // signalfd deposit, no locks held — same generation-site invariant
+    // as sys_kill's SIGKILL arms (record is moot once SIGKILL lands,
+    // but the site stays uniform).
+    crate::tasks::signalfd_deposit(target, &info);
     crate::tasks::wake_sleep_waiters_for_pid(pid);
     crate::tasks::wake_blocked_for_pid(pid);
     crate::tasks::wake_parked_for_pid(pid);
@@ -2011,11 +3261,19 @@ fn ptrace_tracee_cr3(pid_arg: i64, me: u64) -> Result<PhysAddr, u64> {
     Ok(p.cr3)
 }
 
-/// Resolve a process_vm target's CR3 with Linux's PTRACE_MODE_ATTACH
-/// credibility rule (simplified): caller is euid 0, shares the target's
-/// real uid+gid, or is an ancestor of the target. No ptrace-attach state
-/// is required (process_vm never had that requirement).
-fn process_vm_target_cr3(pid: i64, me_pid: u64, me_uid: u32, me_gid: u32, me_euid: u32) -> Result<PhysAddr, u64> {
+/// Resolve a process_vm/process_madvise target with Linux's
+/// PTRACE_MODE_ATTACH credibility rule (simplified): caller is euid 0,
+/// shares the target's real uid+gid, or is an ancestor of the target.
+/// Reaped/zombie targets are ESRCH. No ptrace-attach state is required
+/// (process_vm/process_madvise never had that requirement). The returned
+/// Arc keeps the Process alive for the caller.
+pub(super) fn process_for_vm(
+    pid: i64,
+    me_pid: u64,
+    me_uid: u32,
+    me_gid: u32,
+    me_euid: u32,
+) -> Result<crate::smp::ProcArc, u64> {
     if pid <= 0 {
         return Err(ESRCH);
     }
@@ -2023,21 +3281,21 @@ fn process_vm_target_cr3(pid: i64, me_pid: u64, me_uid: u32, me_gid: u32, me_eui
         Some(t) => t,
         None => return Err(ESRCH),
     };
-    let (cr3, allowed, mut ppid) = {
+    let (allowed, mut ppid) = {
         let p = target.lock();
         if p.status == crate::tasks::ProcessStatus::Zombie {
             return Err(ESRCH);
         }
         let cred_ok = me_euid == 0 || (me_uid == p.uid && me_gid == p.gid);
-        (p.cr3, cred_ok, p.ppid)
+        (cred_ok, p.ppid)
     };
     if allowed {
-        return Ok(cr3);
+        return Ok(target);
     }
     // Ancestor walk (bounded): any ancestor == caller?
     for _ in 0..64 {
         if ppid == me_pid {
-            return Ok(cr3);
+            return Ok(target);
         }
         if ppid == 0 || ppid == 1 && me_pid != 1 {
             // ppid 1 is init; only init itself (handled by me_pid==1 check
@@ -2056,9 +3314,15 @@ fn process_vm_target_cr3(pid: i64, me_pid: u64, me_uid: u32, me_gid: u32, me_eui
         }
     }
     if ppid == me_pid {
-        return Ok(cr3);
+        return Ok(target);
     }
     Err(EPERM)
+}
+
+/// Resolve a process_vm target's CR3 with the `process_for_vm`
+/// credential rule.
+fn process_vm_target_cr3(pid: i64, me_pid: u64, me_uid: u32, me_gid: u32, me_euid: u32) -> Result<PhysAddr, u64> {
+    process_for_vm(pid, me_pid, me_uid, me_gid, me_euid).map(|p| p.lock().cr3)
 }
 
 fn process_vm_access(pid: i64, lvec: u64, liovcnt: i32, rvec: u64, riovcnt: i32, write: bool) -> u64 {
@@ -2233,5 +3497,132 @@ pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
         core::ptr::write_volatile(d.add(5), ((inh as u64) >> 32) as u32);  // data[1].inheritable
         drop(p);
         0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// syslog(103) -- kernel log ring control (kernel/printk/printk.c do_syslog)
+// ---------------------------------------------------------------------------
+//
+// The ring itself lives in fs/kmsg.rs (the /dev/kmsg store). Actions that
+// only read it or query its size are served from the public snapshot API;
+// CLEAR/READ_CLEAR would need a clear() entry point that fs/kmsg.rs does not
+// expose (and that file is outside this track's ownership), so they stay
+// ENOSYS rather than pretending to clear. Console-level state is kept here;
+// the print paths do not consult it yet (they live outside this track), so
+// setting it changes what syslog(9) reports, not what is printed -- noted in
+// the report, not hidden.
+
+const SYSLOG_ACTION_CLOSE: i32 = 0;
+const SYSLOG_ACTION_OPEN: i32 = 1;
+const SYSLOG_ACTION_READ: i32 = 2;
+const SYSLOG_ACTION_READ_ALL: i32 = 3;
+const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+const SYSLOG_ACTION_CLEAR: i32 = 5;
+const SYSLOG_ACTION_CONSOLE_OFF: i32 = 6;
+const SYSLOG_ACTION_CONSOLE_ON: i32 = 7;
+const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+
+/// `fs/kmsg.rs`'s RING_CAP. Not exported by that module; keep in sync.
+const KMSG_RING_CAP: u64 = 65_536;
+/// Linux CONFIG_CONSOLE_LOGLEVEL_DEFAULT.
+const DEFAULT_CONSOLE_LOGLEVEL: i32 = 7;
+const MIN_CONSOLE_LOGLEVEL: i32 = 1;
+/// syslog(2): CONSOLE_LEVEL accepts 1..=8.
+const MAX_CONSOLE_LOGLEVEL: i32 = 8;
+
+static CONSOLE_LOGLEVEL: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(DEFAULT_CONSOLE_LOGLEVEL);
+/// Saved by CONSOLE_OFF, restored by CONSOLE_ON (Linux 2.6.32+ semantics).
+static SAVED_CONSOLE_LOGLEVEL: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(DEFAULT_CONSOLE_LOGLEVEL);
+
+fn syslog_privileged() -> bool {
+    crate::fs::perm::current_creds().map(|c| c.uid == 0).unwrap_or(false)
+}
+
+/// Copy up to `len` bytes of the ring snapshot to `buf_ptr`. `tail` selects
+/// the most recent bytes (READ_ALL: "the call reads the last len bytes")
+/// instead of the oldest (READ: a cursor read, approximated from the start
+/// because the ring exposes no consumer cursor). Returns the byte count, or
+/// EFAULT/EINVAL exactly like the do_syslog read arms.
+fn syslog_copy_out(buf_ptr: u64, len: i32, tail: bool) -> u64 {
+    if buf_ptr == 0 || len < 0 {
+        return EINVAL;
+    }
+    let len = len as usize;
+    if len == 0 {
+        return 0;
+    }
+    let snap = crate::fs::kmsg::snapshot_string();
+    let n = snap.len().min(len);
+    let src = if tail && snap.len() > n {
+        &snap.as_bytes()[snap.len() - n..]
+    } else {
+        &snap.as_bytes()[..n]
+    };
+    if !validate_user_write_range(buf_ptr, n) {
+        return EFAULT;
+    }
+    // SAFETY: the destination range was validated writable above; the source
+    // is the kernel ring snapshot.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), buf_ptr as *mut u8, n);
+    }
+    n as u64
+}
+
+/// `syslog(2)` (103): `syslog(int type, char *bufp, int len)`.
+/// Returns the action's result or a negative errno (the ABI returns negatives
+/// directly, e.g. -EPERM, like Linux).
+pub(super) fn sys_syslog(typ: i32, buf_ptr: u64, len: i32) -> u64 {
+    // syslog(2): all commands except READ_ALL (3) and SIZE_BUFFER (10) need
+    // CAP_SYSLOG/CAP_SYS_ADMIN; OPEN/CLOSE are NOPs that Linux exempts too.
+    // Modelled as euid 0 (the tree has no CAP_SYSLOG bit in its cap set).
+    let needs_priv = !matches!(
+        typ,
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_SIZE_BUFFER
+    );
+    if needs_priv && !syslog_privileged() {
+        return EPERM;
+    }
+    match typ {
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => 0,
+        SYSLOG_ACTION_READ => syslog_copy_out(buf_ptr, len, false),
+        SYSLOG_ACTION_READ_ALL => syslog_copy_out(buf_ptr, len, true),
+        // No clear() API in fs/kmsg.rs (not owned here): report honestly
+        // instead of returning the data without clearing or clearing nothing
+        // with success.
+        SYSLOG_ACTION_READ_CLEAR | SYSLOG_ACTION_CLEAR => ENOSYS,
+        SYSLOG_ACTION_CONSOLE_OFF => {
+            SAVED_CONSOLE_LOGLEVEL.store(
+                CONSOLE_LOGLEVEL.load(core::sync::atomic::Ordering::Relaxed),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            CONSOLE_LOGLEVEL.store(
+                MIN_CONSOLE_LOGLEVEL,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            0
+        }
+        SYSLOG_ACTION_CONSOLE_ON => {
+            CONSOLE_LOGLEVEL.store(
+                SAVED_CONSOLE_LOGLEVEL.load(core::sync::atomic::Ordering::Relaxed),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            0
+        }
+        SYSLOG_ACTION_CONSOLE_LEVEL => {
+            if !(MIN_CONSOLE_LOGLEVEL..=MAX_CONSOLE_LOGLEVEL).contains(&len) {
+                return EINVAL;
+            }
+            CONSOLE_LOGLEVEL.store(len, core::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        SYSLOG_ACTION_SIZE_UNREAD => crate::fs::kmsg::snapshot_string().len() as u64,
+        SYSLOG_ACTION_SIZE_BUFFER => KMSG_RING_CAP,
+        _ => EINVAL,
     }
 }

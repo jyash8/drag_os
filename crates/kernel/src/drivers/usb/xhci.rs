@@ -16,6 +16,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use alloc::collections::VecDeque;
+
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::pci::{self, PciAddress};
 use crate::drivers::virtio::DmaBuf;
@@ -110,9 +112,58 @@ const F_CH: u32 = 1 << 4;
 const F_IOC: u32 = 1 << 5;
 const F_IDT: u32 = 1 << 6;
 const F_DIR_IN: u32 = 1 << 16;
+/// Start Isoch ASAP: the controller may begin the isoch TD at the next
+/// service opportunity instead of waiting for the Frame ID written in the
+/// TRB status dword. We never schedule against absolute frame numbers.
+const F_SIA: u32 = 1 << 31;
+
+// ── Endpoint types (EP context DW1 bits 5:3, xHCI Table 6-8) ─────────────────
+const EP_TYPE_ISOC_OUT: u32 = 1;
+const EP_TYPE_ISOC_IN: u32 = 5;
+
+/// Isochronous packets kept in flight per endpoint. Eight microframes is
+/// ~1 ms of bus time at high speed: enough to survive one idle-loop pass
+/// without stalling, small enough that a stopped stream drains quickly.
+const MAX_ISOC_INFLIGHT: usize = 8;
+/// Isochronous IN staging packets (each `packet_bytes` long) and the
+/// completed-packet queue the class driver drains.
+const MAX_ISOC_IN_PACKETS: usize = 16;
+const MAX_ISOC_DONE: usize = 32;
 
 const CC_SUCCESS: u8 = 1;
 const CC_SHORT_PACKET: u8 = 13;
+
+/// Human name for an xHCI completion code (spec Table 6-90), for traces.
+fn cc_name(cc: u8) -> &'static str {
+    match cc {
+        1 => "success",
+        2 => "data buffer error",
+        3 => "babble",
+        4 => "usb transaction error",
+        5 => "trb error",
+        6 => "stall",
+        7 => "resource error",
+        8 => "bandwidth error",
+        9 => "no slots",
+        11 => "slot not enabled",
+        12 => "ep not enabled",
+        13 => "short packet",
+        14 => "ring underrun",
+        15 => "ring overrun",
+        17 => "parameter error",
+        19 => "context state error",
+        20 => "no ping response",
+        21 => "event ring full",
+        23 => "missed service",
+        24 => "cmd ring stopped",
+        25 => "cmd aborted",
+        26 => "stopped",
+        27 => "stopped length invalid",
+        31 => "event lost",
+        36 => "split transaction error",
+        _ => "unknown cc",
+    }
+}
 
 const TRBS_PER_RING: usize = 256;
 const MAX_SLOTS: usize = 8;
@@ -123,6 +174,8 @@ enum DevKind {
     Mouse,
     Tablet,
     MassStorage,
+    Audio,
+    Video,
     Unknown,
 }
 
@@ -415,9 +468,74 @@ impl Ring {
     }
 
 
+    /// Dequeue pointer for a Set TR Dequeue Pointer command after a halt:
+    /// the next TRB to execute (`enq`), not the ring base. Pointing at the
+    /// base made the controller re-execute every stale TRB of the current
+    /// cycle (re-sending old CBWs / control SETUPs) instead of skipping the
+    /// failed TD. DCS must match the cycle bit at that slot: a slot not yet
+    /// written this cycle still holds the previous cycle's bit, so a
+    /// mismatch reads as an empty ring until the next push rewrites it.
     fn deq_with_cycle(&self) -> u64 {
-        self.phys() | self.cycle as u64
+        (self.phys() + (self.enq * 16) as u64) | self.cycle as u64
     }
+}
+
+/// Isochronous OUT (playback) engine state for one endpoint.
+///
+/// The PCM backend hands us the ALSA ring's physical span; NORMAL isoch
+/// TRBs are submitted straight out of it (no bounce copy: the ring is
+/// physically contiguous DMA memory owned by the sound core). Completion
+/// events advance [`ISOC_OUT_CONSUMES`], which is the only thing the PCM
+/// `pointer()` callback reads, so that callback never takes the XHCI lock.
+struct IsocOutState {
+    dci: u32,
+    /// Transfer ring. Kept for the lifetime of the device: after a stop the
+    /// controller's dequeue pointer may still name a slot in it, and there is
+    /// no safe way to prove otherwise, so it is never freed (same trade-off
+    /// as the MSC bulk rings on probe failure).
+    ring: Ring,
+    /// ALSA data ring physical base/size and frame size (0 until configured).
+    data_pa: u64,
+    data_bytes: usize,
+    frame_bytes: usize,
+    /// Bytes per isochronous packet (wMaxPacketSize * mult).
+    packet_bytes: usize,
+    started: bool,
+    /// Ring byte offset of the next packet to submit.
+    next_off: usize,
+    /// Total bytes submitted since configure (monotonic).
+    submitted: u64,
+    /// (TRB address, transfer length) of packets the controller owns.
+    inflight: VecDeque<(u64, u32)>,
+}
+
+/// Isochronous IN (capture) engine state for one endpoint.
+struct IsocInState {
+    dci: u32,
+    ring: Ring,
+    /// Staging buffer: `MAX_ISOC_IN_PACKETS` packets of `packet_bytes`.
+    buf: DmaBuf,
+    packet_bytes: usize,
+    started: bool,
+    /// (TRB address, buffer offset, transfer length) in flight.
+    inflight: VecDeque<(u64, usize, u32)>,
+    /// (buffer offset, received length) completed packets, oldest first.
+    done: VecDeque<(usize, usize)>,
+}
+
+/// Bytes the isochronous OUT device has consumed, per slot. Written only by
+/// the event drain (under the XHCI lock), read lock-free by the PCM pointer.
+pub static ISOC_OUT_CONSUMES: [core::sync::atomic::AtomicU64; MAX_SLOTS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_SLOTS];
+
+/// Ring one endpoint doorbell without borrowing the controller.
+#[inline]
+fn ring_doorbell(db_base: usize, target: u32, task: u32) {
+    // SAFETY: db_base is the controller's doorbell array (MMIO mapped in
+    // init_controller); target is a slot index < MAX_SLOTS (or 0 for the
+    // command ring) and every doorbell is one 32-bit register, so the write
+    // stays inside the array.
+    unsafe { core::ptr::write_volatile((db_base + 4 * target as usize) as *mut u32, task) };
 }
 
 /// Context sizes: 32 or 64 bytes depending on HCCPARAMS1.CSZ.
@@ -448,6 +566,15 @@ struct UsbDevice {
     bulk_in_addr: u8,
     bulk_out_addr: u8,
     msc: Option<MscParams>,
+    /// Audio-class parameters captured during enumeration, registered with
+    /// the sound core after the XHCI lock is dropped.
+    uac: Option<super::uaudio::UacParams>,
+    /// Video-class parameters captured during enumeration, registered with
+    /// the media registry after the XHCI lock is dropped.
+    uvc: Option<super::uvc::UvcParams>,
+    /// Isochronous playback (OUT) and capture (IN) engines.
+    isoc_out: Option<IsocOutState>,
+    isoc_in: Option<IsocInState>,
     /// Root-hub port index (0-based) this device is attached to.
     port: usize,
     /// This device's own evdev minor (2+); decode_* push only here, never to
@@ -557,7 +684,7 @@ impl Xhci {
     fn doorbell(&self, target: u32, task: u32) {
         // Doorbell 0 must be rung with value 0 (QEMU: val==0 → process cmds).
         // EP doorbells carry the endpoint ID (nonzero).
-        unsafe { core::ptr::write_volatile((self.db_base + 4 * target as usize) as *mut u32, task) };
+        ring_doorbell(self.db_base, target, task);
     }
 
     // ── Input-context helpers ────────────────────────────────────────────
@@ -622,17 +749,28 @@ impl Xhci {
                 // the endpoint: no re-arm, no log, tablet dead while kernel
                 // queues stayed perfect. Recover like EP0, then re-arm so
                 // traffic resumes; the dprintln names future offenders.
-                crate::dprintln!("[XHCI] int_xfer cc={} slot={} ep={}", cc, slot, ep_id);
-                // Only interrupt-IN endpoints are owned by drain_events:
-                // bulk completions belong to synchronous bulk_xfer callers.
-                let has_int = self.devices.get(slot).and_then(|d| d.as_ref())
-                    .map(|d| d.int_ring.is_some())
-                    .unwrap_or(false);
-                if has_int {
-                    let deq = self.devices.get(slot).and_then(|d| d.as_ref())
-                        .and_then(|d| d.int_ring.as_ref())
-                        .map(|r| r.deq_with_cycle())
-                        .unwrap_or(0);
+                crate::dprintln!("[XHCI] int_xfer cc={} ({}) slot={} ep={}", cc, cc_name(cc), slot, ep_id);
+                // Endpoints owned by drain_events (interrupt IN, isoc IN/OUT)
+                // are recovered here; bulk completions belong to synchronous
+                // bulk_xfer callers and EP0 is polled synchronously.
+                let isoc_deq = self.devices.get(slot).and_then(|d| d.as_ref()).and_then(|d| {
+                    if d.isoc_out.as_ref().map(|s| s.dci == ep_id as u32).unwrap_or(false) {
+                        d.isoc_out.as_ref().map(|s| s.ring.deq_with_cycle())
+                    } else if d.isoc_in.as_ref().map(|s| s.dci == ep_id as u32).unwrap_or(false) {
+                        d.isoc_in.as_ref().map(|s| s.ring.deq_with_cycle())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(deq) = isoc_deq {
+                    self.recover_ep(slot as u8, ep_id as u32, deq);
+                    self.isoc_recover(slot);
+                    continue;
+                }
+                let int_deq = self.devices.get(slot).and_then(|d| d.as_ref())
+                    .and_then(|d| d.int_ring.as_ref())
+                    .map(|r| r.deq_with_cycle());
+                if let Some(deq) = int_deq {
                     self.recover_ep(slot as u8, ep_id as u32, deq);
                     self.refill_int_ring(slot as u8);
                 }
@@ -649,12 +787,74 @@ impl Xhci {
             if is_bulk {
                 continue;
             }
+            // Isochronous completions belong to the isoc engines: OUT
+            // advances the consumed counter, IN re-arms and queues the
+            // packet. Never let them fall through to the HID delivery arm.
+            let (is_isoc_out, is_isoc_in) = self.devices.get(slot)
+                .and_then(|d| d.as_ref())
+                .map(|d| (
+                    d.isoc_out.as_ref().map(|s| s.dci == ep_id as u32).unwrap_or(false),
+                    d.isoc_in.as_ref().map(|s| s.dci == ep_id as u32).unwrap_or(false),
+                ))
+                .unwrap_or((false, false));
+            if is_isoc_out {
+                self.isoc_out_complete(slot, param, status);
+                continue;
+            }
+            if is_isoc_in {
+                self.isoc_in_complete(slot, param, status);
+                continue;
+            }
             XHCI_OK_TICK.store(crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
             // Deliver report, then refill the ring.
             if let Some(Some(dev)) = self.devices.get_mut(slot) {
                 dev.deliver_report();
                 self.refill_int_ring(slot as u8);
             }
+        }
+    }
+
+    /// Route a transfer event that a synchronous waiter did not claim to the
+    /// asynchronous engine that owns it (isoc IN/OUT, HID interrupt IN).
+    /// Errors are only traced: recovery calls `submit_cmd`, and doing that
+    /// from inside another waiter's event loop could recurse; the next
+    /// `drain_events` pass owns recovery.
+    fn route_async_event(&mut self, param: u64, status: u32, control: u32) {
+        let cc = (status >> 24) as u8;
+        let ep_id = ((control >> 16) & 0x1F) as usize;
+        let slot = ((control >> 24) & 0xFF) as usize;
+        if slot >= MAX_SLOTS || ep_id == 1 {
+            return;
+        }
+        let (is_bulk, is_isoc_out, is_isoc_in, has_int) = self
+            .devices
+            .get(slot)
+            .and_then(|d| d.as_ref())
+            .map(|d| {
+                (
+                    Some(ep_id as u32) == d.bulk_in_dci() || Some(ep_id as u32) == d.bulk_out_dci(),
+                    d.isoc_out.as_ref().map(|s| s.dci == ep_id as u32).unwrap_or(false),
+                    d.isoc_in.as_ref().map(|s| s.dci == ep_id as u32).unwrap_or(false),
+                    d.int_ring.is_some(),
+                )
+            })
+            .unwrap_or((false, false, false, false));
+        if is_bulk {
+            return;
+        }
+        if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+            crate::dprintln!("[XHCI] async cc={} ({}) slot={} ep={}", cc, cc_name(cc), slot, ep_id);
+            return;
+        }
+        if is_isoc_out {
+            self.isoc_out_complete(slot, param, status);
+        } else if is_isoc_in {
+            self.isoc_in_complete(slot, param, status);
+        } else if has_int {
+            if let Some(Some(dev)) = self.devices.get_mut(slot) {
+                dev.deliver_report();
+            }
+            self.refill_int_ring(slot as u8);
         }
     }
 
@@ -687,6 +887,257 @@ impl Xhci {
         crate::dprintln!("[XHCI] set_deq -> {:?}", r2.map(|(_, c)| c));
     }
 
+    // ── Isochronous engines ─────────────────────────────────────────────
+
+    /// Completion for an isoc OUT packet: account the bytes the device
+    /// consumed. The TRB address identifies the packet; a completion whose
+    /// address is not in flight is logged and dropped (never credited).
+    fn isoc_out_complete(&mut self, slot: usize, trb: u64, status: u32) {
+        let Some(dev) = self.devices[slot].as_mut() else { return };
+        let Some(st) = dev.isoc_out.as_mut() else { return };
+        let Some(pos) = st.inflight.iter().position(|(a, _)| *a == trb) else {
+            crate::dprintln!("[XHCI] isoc OUT completion for unknown TRB {:#x}", trb);
+            return;
+        };
+        let Some((_, len)) = st.inflight.remove(pos) else { return };
+        let residual = status & 0x00FF_FFFF;
+        let done = len.saturating_sub(residual.min(len));
+        ISOC_OUT_CONSUMES[slot].fetch_add(done as u64, Ordering::AcqRel);
+    }
+
+    /// Completion for an isoc IN packet: queue the received bytes and
+    /// immediately re-arm the same staging slot, so capture never gaps while
+    /// user space is slow (the bounded queue drops the oldest packet instead).
+    ///
+    /// Runs in event-drain context (possibly the MSI-X IRQ): every container
+    /// was pre-sized at open, so nothing here allocates.
+    fn isoc_in_complete(&mut self, slot: usize, trb: u64, status: u32) {
+        let db_base = self.db_base;
+        let Some(dev) = self.devices[slot].as_mut() else { return };
+        let Some(st) = dev.isoc_in.as_mut() else { return };
+        let Some(pos) = st.inflight.iter().position(|(a, _, _)| *a == trb) else {
+            crate::dprintln!("[XHCI] isoc IN completion for unknown TRB {:#x}", trb);
+            return;
+        };
+        let Some((_, off, len)) = st.inflight.remove(pos) else { return };
+        let residual = status & 0x00FF_FFFF;
+        let got = len.saturating_sub(residual.min(len)) as usize;
+        if got > 0 {
+            if st.done.len() >= MAX_ISOC_DONE {
+                st.done.pop_front();
+            }
+            st.done.push_back((off, got));
+        }
+        if st.started {
+            let pa = st.buf.phys().0 + off as u64;
+            let new_trb = st.ring.push_trb(pa, len, (TRB_NORMAL << 10) | F_IOC | F_SIA);
+            st.inflight.push_back((new_trb, off, len));
+            ring_doorbell(db_base, slot as u32, st.dci);
+        }
+    }
+
+    /// Re-arm the isoc engines after a halt: the controller discarded their
+    /// queued TRBs, so the bookkeeping must be rebuilt from scratch.
+    fn isoc_recover(&mut self, slot: usize) {
+        let db_base = self.db_base;
+        let Some(dev) = self.devices[slot].as_mut() else { return };
+        let mut in_db: Option<u32> = None;
+        if let Some(st) = dev.isoc_in.as_mut() {
+            st.inflight.clear();
+            st.done.clear();
+            if st.started {
+                for i in 0..MAX_ISOC_IN_PACKETS {
+                    let off = i * st.packet_bytes;
+                    let pa = st.buf.phys().0 + off as u64;
+                    let trb = st.ring.push_trb(pa, st.packet_bytes as u32, (TRB_NORMAL << 10) | F_IOC | F_SIA);
+                    st.inflight.push_back((trb, off, st.packet_bytes as u32));
+                }
+                in_db = Some(st.dci);
+            }
+        }
+        if let Some(st) = dev.isoc_out.as_mut() {
+            st.inflight.clear();
+            let consumed = ISOC_OUT_CONSUMES[slot].load(Ordering::Acquire);
+            st.submitted = consumed;
+            st.next_off = if st.data_bytes > 0 { (consumed as usize) % st.data_bytes } else { 0 };
+        }
+        if let Some(dci) = in_db {
+            ring_doorbell(db_base, slot as u32, dci);
+        }
+    }
+
+    /// Refill isoc OUT packets from the ALSA ring. Runs from `poll()` in the
+    /// idle loop (XHCI held): it only touches DMA memory and atomics.
+    fn service_isoc_out(&mut self) {
+        let db_base = self.db_base;
+        for slot in 0..MAX_SLOTS {
+            let Some(dev) = self.devices[slot].as_mut() else { continue };
+            let Some(st) = dev.isoc_out.as_mut() else { continue };
+            if !st.started || st.data_bytes == 0 || st.frame_bytes == 0 || st.packet_bytes == 0 {
+                continue;
+            }
+            let consumed = ISOC_OUT_CONSUMES[slot].load(Ordering::Acquire);
+            let mut rang = false;
+            while st.inflight.len() < MAX_ISOC_INFLIGHT {
+                // Keep at most MAX_ISOC_INFLIGHT packets ahead of the device.
+                if st.submitted.saturating_sub(consumed) as usize >= MAX_ISOC_INFLIGHT * st.packet_bytes {
+                    break;
+                }
+                if st.next_off >= st.data_bytes {
+                    st.next_off = 0;
+                }
+                let len = st.packet_bytes.min(st.data_bytes - st.next_off);
+                if len == 0 {
+                    break;
+                }
+                let pa = st.data_pa + st.next_off as u64;
+                let trb = st.ring.push_trb(pa, len as u32, (TRB_NORMAL << 10) | F_IOC | F_SIA);
+                st.inflight.push_back((trb, len as u32));
+                st.submitted += len as u64;
+                st.next_off += len;
+                rang = true;
+            }
+            if rang {
+                ring_doorbell(db_base, slot as u32, st.dci);
+            }
+        }
+    }
+
+    /// Program one isochronous endpoint context and commit it. `ring` must
+    /// outlive the endpoint (the controller keeps its dequeue pointer).
+    fn config_isoc_ep(
+        &mut self,
+        slot: u8,
+        speed: u32,
+        ep_addr: u8,
+        mps: u16,
+        interval: u8,
+        mult: u8,
+        dir_in: bool,
+        ring: &Ring,
+    ) -> bool {
+        let ep_index = 2 * (ep_addr & 0x0F) as usize + if dir_in { 1 } else { 0 };
+        let deq = ring.deq_with_cycle();
+        self.clear_input_ctx();
+        {
+            let ctx = self.input_ctx();
+            // Same interval encoding as the interrupt path: HS descriptors
+            // already encode 2^(bInterval-1) microframes, so the context
+            // exponent is bInterval-1; FS/LS are plain 1 ms frames.
+            let ivf = match speed {
+                3 => interval.saturating_sub(1) as u32,
+                _ => interval.max(1) as u32,
+            };
+            let etype = if dir_in { EP_TYPE_ISOC_IN } else { EP_TYPE_ISOC_OUT };
+            let mps = mps as u32 & 0x7FF;
+            let mult = (mult as u32) & 3;
+            // High-speed isoc may carry several transactions per microframe
+            // (wMaxPacketSize bits 12:11); DW4 Max ESIT Payload is the total.
+            let esit = if speed == 3 { mps * (mult + 1) } else { mps };
+            // SAFETY: `input_ctx` is a 4096-byte DMA block (allocated in
+            // init_controller); ep_index is 2*ep_number+direction <= 31, so
+            // the highest context index written (ep_index + 1 = 32) starts at
+            // 32*ctx_size <= 2048 and every wr32 stays inside 4096 bytes,
+            // 4-byte aligned as the volatile u32 writes require.
+            unsafe {
+                ctx.wr32(ctx.off(0) + 4, (1 << ep_index) | 1);
+                ctx.wr32(ctx.off(1) + 8, (speed << 20) | (((ep_index + 1) as u32) << 27));
+                let o = ctx.off(ep_index + 1);
+                ctx.wr32(o + 0, (ivf << 16) | (mult << 8));
+                ctx.wr32(o + 4, (etype << 3) | (mps << 16));
+                ctx.wr32(o + 8, ((deq & !0xF) as u32) | (deq & 1) as u32);
+                ctx.wr32(o + 12, (deq >> 32) as u32);
+                ctx.wr32(o + 16, (esit << 16) | 8);
+            }
+        }
+        let ip = self.input_ctx.phys().0;
+        match self.submit_cmd(ip, 0, (TRB_CONFIG_EP << 10) | (slot as u32) << 24) {
+            Some((_, CC_SUCCESS)) => true,
+            Some((_, cc)) => {
+                crate::dprintln!("[XHCI] isoc config_ep cc={} ({})", cc, cc_name(cc));
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Configure an isochronous OUT endpoint and create its transfer ring.
+    /// Called from the class attach paths during enumeration (`&mut Xhci`).
+    pub(crate) fn open_isoc_out(
+        &mut self,
+        slot: u8,
+        speed: u32,
+        ep_addr: u8,
+        mps: u16,
+        interval: u8,
+        mult: u8,
+    ) -> bool {
+        let ring = match Ring::new() {
+            Some(r) => r,
+            None => return false,
+        };
+        if !self.config_isoc_ep(slot, speed, ep_addr, mps, interval, mult, false, &ring) {
+            return false;
+        }
+        let dci = 2 * (ep_addr & 0x0F) as u32;
+        let packet_bytes = (mps as usize & 0x7FF) * ((mult as usize & 3) + 1);
+        let Some(dev) = self.devices[slot as usize].as_mut() else { return false };
+        dev.isoc_out = Some(IsocOutState {
+            dci,
+            ring,
+            data_pa: 0,
+            data_bytes: 0,
+            frame_bytes: 0,
+            packet_bytes,
+            started: false,
+            next_off: 0,
+            submitted: 0,
+            inflight: VecDeque::with_capacity(MAX_ISOC_INFLIGHT),
+        });
+        ISOC_OUT_CONSUMES[slot as usize].store(0, Ordering::Release);
+        true
+    }
+
+    /// Configure an isochronous IN endpoint, its transfer ring and staging
+    /// buffer. Packets are captured continuously once started.
+    pub(crate) fn open_isoc_in(
+        &mut self,
+        slot: u8,
+        speed: u32,
+        ep_addr: u8,
+        mps: u16,
+        interval: u8,
+        mult: u8,
+    ) -> bool {
+        let ring = match Ring::new() {
+            Some(r) => r,
+            None => return false,
+        };
+        let packet_bytes = (mps as usize & 0x7FF) * ((mult as usize & 3) + 1);
+        if packet_bytes == 0 {
+            return false;
+        }
+        let buf = match DmaBuf::new(MAX_ISOC_IN_PACKETS * packet_bytes) {
+            Some(b) => b,
+            None => return false,
+        };
+        if !self.config_isoc_ep(slot, speed, ep_addr, mps, interval, mult, true, &ring) {
+            return false;
+        }
+        let dci = 2 * (ep_addr & 0x0F) as u32 + 1;
+        let Some(dev) = self.devices[slot as usize].as_mut() else { return false };
+        dev.isoc_in = Some(IsocInState {
+            dci,
+            ring,
+            buf,
+            packet_bytes,
+            started: false,
+            inflight: VecDeque::with_capacity(MAX_ISOC_IN_PACKETS),
+            done: VecDeque::with_capacity(MAX_ISOC_DONE),
+        });
+        true
+    }
+
     // ── Commands ─────────────────────────────────────────────────────────
 
     fn submit_cmd(&mut self, param: u64, status: u32, control: u32) -> Option<(u8, u8)> {
@@ -696,8 +1147,15 @@ impl Xhci {
         let deadline = 50_000_000usize;
         for _ in 0..deadline {
             if let Some((p, s, c)) = self.next_event() {
-                if (c >> 10) & 0x3F == TRB_CMD_COMPLETION && p == trb_addr {
+                let ty = (c >> 10) & 0x3F;
+                if ty == TRB_CMD_COMPLETION && p == trb_addr {
                     return Some(((c >> 24) as u8, (s >> 24) as u8));
+                }
+                if ty == TRB_TRANSFER_EVENT {
+                    // Not ours: hand it to the async engine owner instead of
+                    // dropping a completion (isoc bookkeeping would leak an
+                    // in-flight slot forever; HID would lose a report).
+                    self.route_async_event(p, s, c);
                 }
             }
         }
@@ -720,7 +1178,7 @@ impl Xhci {
     }
 
     /// Synchronous control transfer on EP0 of `slot`. `data` is in/out.
-    fn ctrl_xfer(
+    pub(crate) fn ctrl_xfer(
         &mut self,
         slot: u8,
         bm_request_type: u8,
@@ -774,13 +1232,22 @@ impl Xhci {
 
         let deadline = 50_000_000usize;
         for _ in 0..deadline {
-            if let Some((_p, s, c)) = self.next_event() {
+            if let Some((p, s, c)) = self.next_event() {
                 if (c >> 10) & 0x3F != TRB_TRANSFER_EVENT {
+                    continue;
+                }
+                let ev_slot = ((c >> 24) & 0xFF) as usize;
+                let ev_ep = ((c >> 16) & 0x1F) as usize;
+                if ev_slot != slot as usize || ev_ep != 1 {
+                    // A completion for another endpoint (isoc/HID/bulk):
+                    // route it instead of stealing it. Losing an isoc event
+                    // strands an in-flight slot forever.
+                    self.route_async_event(p, s, c);
                     continue;
                 }
                 let cc = (s >> 24) as u8;
                 if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-                    crate::dprintln!("[XHCI] ctrl_xfer cc={} req={:#x}", cc, b_request);
+                    crate::dprintln!("[XHCI] ctrl_xfer cc={} ({}) req={:#x}", cc, cc_name(cc), b_request);
                     // A STALL halts EP0 and rewinds its ring; point it past
                     // the dead transfer so later transfers work.
                     let deq = self
@@ -824,6 +1291,11 @@ impl Xhci {
         if buf.is_empty() {
             return Ok(0);
         }
+        // One NORMAL TRB carries one TD: cap at 64 KiB (Linux
+        // TRB_MAX_BUFF_SIZE). MSC chunks its transfers to this bound.
+        if buf.len() > 65_536 {
+            return Err("bulk buffer exceeds one TRB");
+        }
         let stage = DmaBuf::new(buf.len().max(64)).ok_or("bulk dma alloc")?;
         if !dir_in {
             unsafe {
@@ -851,27 +1323,20 @@ impl Xhci {
                     continue;
                 }
                 if p != trb {
-                    // Not ours: don't lose a HID report consumed here
-                    // (drain_events owns these normally).
-                    let eslot = (c >> 24) as usize;
-                    let ep_id = (c >> 16) & 0x1F;
-                    let is_int = self
-                        .devices
-                        .get(eslot)
-                        .and_then(|d| d.as_ref())
-                        .map(|d| d.int_ring.is_some())
-                        .unwrap_or(false);
-                    if ep_id != 1 && is_int {
-                        if let Some(Some(dev)) = self.devices.get_mut(eslot) {
-                            dev.deliver_report();
-                        }
-                        self.refill_int_ring(eslot as u8);
-                    }
+                    // Not ours: route it to the async engine owner (isoc
+                    // bookkeeping / HID delivery) instead of losing it.
+                    self.route_async_event(p, s, c);
                     continue;
                 }
                 let cc = (s >> 24) as u8;
                 if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-                    crate::dprintln!("[XHCI] bulk_xfer cc={} slot={} ep={}", cc, slot, dci);
+                    crate::dprintln!(
+                        "[XHCI] bulk_xfer cc={} ({}) slot={} ep={}",
+                        cc,
+                        cc_name(cc),
+                        slot,
+                        dci
+                    );
                     let deq = self
                         .devices
                         .get(slot as usize)
@@ -891,12 +1356,13 @@ impl Xhci {
                 let residual = (s & 0x00FF_FFFF) as usize;
                 let done = buf.len().saturating_sub(residual.min(buf.len()));
                 if dir_in {
+                    // Copy only what arrived; the tail is stale DMA.
+                    // SAFETY: `done <= buf.len() <= stage.len()` (stage was
+                    // sized from buf), and stage/buf are distinct
+                    // allocations, so a `done`-byte non-overlapping copy is
+                    // in bounds for both.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            stage.as_mut_ptr(),
-                            buf.as_mut_ptr(),
-                            buf.len(),
-                        )
+                        core::ptr::copy_nonoverlapping(stage.as_mut_ptr(), buf.as_mut_ptr(), done)
                     };
                 }
                 return Ok(done);
@@ -927,12 +1393,18 @@ pub fn reset_ep_sync(slot: u8, dci: u32) {
                 Some(d.ep0.deq_with_cycle())
             } else if Some(dci) == d.bulk_in_dci() {
                 d.bulk_in_ring.as_ref().map(|r| r.deq_with_cycle())
-            } else {
+            } else if Some(dci) == d.bulk_out_dci() {
                 d.bulk_out_ring.as_ref().map(|r| r.deq_with_cycle())
+            } else if d.isoc_out.as_ref().map(|s| s.dci == dci).unwrap_or(false) {
+                d.isoc_out.as_ref().map(|s| s.ring.deq_with_cycle())
+            } else {
+                d.isoc_in.as_ref().filter(|s| s.dci == dci).map(|s| s.ring.deq_with_cycle())
             }
         })
         .unwrap_or(0);
-    hc.recover_ep(slot, dci, deq);
+    if deq != 0 {
+        hc.recover_ep(slot, dci, deq);
+    }
 }
 
 /// Copy out (slot, params) for every enumerated mass-storage device and
@@ -953,6 +1425,222 @@ pub fn take_msc_params() -> alloc::vec::Vec<(u8, MscParams)> {
         }
     }
     out
+}
+
+/// Control transfer from a runtime class driver (audio volume/mute, UVC
+/// probe/commit/SET_INTERFACE). Caller must not hold XHCI.
+pub fn ctrl_xfer_sync(
+    slot: u8,
+    bm_request_type: u8,
+    b_request: u8,
+    w_value: u16,
+    w_index: u16,
+    w_length: u16,
+    data: &mut [u8],
+) -> bool {
+    let mut g = XHCI.lock();
+    match g.as_mut() {
+        Some(hc) => hc.ctrl_xfer(slot, bm_request_type, b_request, w_value, w_index, w_length, data),
+        None => false,
+    }
+}
+
+/// Copy out the audio-class parameters captured during enumeration and clear
+/// their pending slots. Called with no locks held by
+/// `uaudio::register_pending_from_xhci`, so the sound-core registry lock is
+/// never taken under XHCI (lock order SND_CARDS -> XHCI at runtime).
+pub fn take_uac_params() -> alloc::vec::Vec<(u8, super::uaudio::UacParams)> {
+    let mut g = XHCI.lock();
+    let mut out = alloc::vec::Vec::new();
+    if let Some(hc) = g.as_mut() {
+        for (i, d) in hc.devices.iter_mut().enumerate() {
+            if let Some(dev) = d.as_mut() {
+                if let Some(p) = dev.uac.take() {
+                    out.push((i as u8, p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Video-class counterpart of [`take_uac_params`], drained by
+/// `uvc::register_pending_from_xhci`.
+pub fn take_uvc_params() -> alloc::vec::Vec<(u8, super::uvc::UvcParams)> {
+    let mut g = XHCI.lock();
+    let mut out = alloc::vec::Vec::new();
+    if let Some(hc) = g.as_mut() {
+        for (i, d) in hc.devices.iter_mut().enumerate() {
+            if let Some(dev) = d.as_mut() {
+                if let Some(p) = dev.uvc.take() {
+                    out.push((i as u8, p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Point the isoc OUT engine at the ALSA ring. The ring is physically
+/// contiguous DMA memory owned by the sound core; the controller reads it
+/// directly. Must be called with the stream stopped and drained.
+pub fn isoc_out_configure(
+    slot: u8,
+    dci: u32,
+    data_pa: u64,
+    data_bytes: usize,
+    frame_bytes: usize,
+    packet_bytes: usize,
+) -> Result<(), &'static str> {
+    if data_bytes == 0 || frame_bytes == 0 || packet_bytes == 0 {
+        return Err("isoc out bad params");
+    }
+    let mut g = XHCI.lock();
+    let hc = g.as_mut().ok_or("no xhci")?;
+    let dev = hc.devices.get_mut(slot as usize).and_then(|d| d.as_mut()).ok_or("isoc out no slot")?;
+    let st = dev.isoc_out.as_mut().ok_or("isoc out no ep")?;
+    if st.started {
+        return Err("isoc out busy");
+    }
+    if st.dci != dci {
+        return Err("isoc out dci mismatch");
+    }
+    if !st.inflight.is_empty() {
+        return Err("isoc out still draining");
+    }
+    st.data_pa = data_pa;
+    st.data_bytes = data_bytes;
+    st.frame_bytes = frame_bytes;
+    st.packet_bytes = packet_bytes;
+    st.next_off = 0;
+    st.submitted = 0;
+    ISOC_OUT_CONSUMES[slot as usize].store(0, Ordering::Release);
+    Ok(())
+}
+
+/// Let `poll()` start feeding the isoc OUT ring.
+pub fn isoc_out_start(slot: u8) {
+    let mut g = XHCI.lock();
+    let Some(hc) = g.as_mut() else { return };
+    if let Some(st) = hc.devices.get_mut(slot as usize).and_then(|d| d.as_mut()).and_then(|d| d.isoc_out.as_mut()) {
+        st.started = true;
+    }
+}
+
+/// Stop feeding the isoc OUT ring (packets already submitted still complete).
+pub fn isoc_out_stop(slot: u8) {
+    let mut g = XHCI.lock();
+    let Some(hc) = g.as_mut() else { return };
+    if let Some(st) = hc.devices.get_mut(slot as usize).and_then(|d| d.as_mut()).and_then(|d| d.isoc_out.as_mut()) {
+        st.started = false;
+    }
+}
+
+/// Bytes consumed by the isoc OUT device so far (lock-free: the PCM
+/// `pointer()` callback may run under the PCM runtime spinlock).
+pub fn isoc_out_consumed_bytes(slot: u8) -> u64 {
+    ISOC_OUT_CONSUMES
+        .get(slot as usize)
+        .map(|a| a.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Stop isoc OUT and wait (bounded by a TICKS deadline) for the packets the
+/// controller already owns to complete, before the caller's ALSA ring may be
+/// freed. The XHCI lock is released while parked, so a TICKS deadline can
+/// actually advance.
+pub fn isoc_out_close(slot: u8, timeout_ticks: u64) -> Result<(), &'static str> {
+    isoc_out_stop(slot);
+    let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+    let deadline = now.saturating_add(timeout_ticks);
+    loop {
+        let pending = {
+            let mut g = XHCI.lock();
+            let hc = g.as_mut().ok_or("no xhci")?;
+            hc.drain_events();
+            match hc
+                .devices
+                .get_mut(slot as usize)
+                .and_then(|d| d.as_mut())
+                .and_then(|d| d.isoc_out.as_mut())
+            {
+                Some(st) if st.inflight.is_empty() => {
+                    // The caller's ALSA ring may be freed now: forget its
+                    // span so a later start without configure cannot submit
+                    // into freed memory.
+                    st.data_pa = 0;
+                    st.data_bytes = 0;
+                    0
+                }
+                Some(st) => st.inflight.len(),
+                None => 0,
+            }
+        };
+        if pending == 0 {
+            return Ok(());
+        }
+        let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+        if now >= deadline {
+            return Err("isoc out drain timeout");
+        }
+        // One-tick sleep slice; the tick sweep wakes Sleep waiters. No lock
+        // is held here (the XHCI guard was scoped and dropped above).
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline: now + 1 });
+    }
+}
+
+/// Arm isoc IN capture: queue `MAX_ISOC_IN_PACKETS` staging packets.
+pub fn isoc_in_start(slot: u8) {
+    let mut g = XHCI.lock();
+    let Some(hc) = g.as_mut() else { return };
+    let db_base = hc.db_base;
+    let Some(st) = hc.devices.get_mut(slot as usize).and_then(|d| d.as_mut()).and_then(|d| d.isoc_in.as_mut()) else {
+        return;
+    };
+    if st.started {
+        return;
+    }
+    st.started = true;
+    for i in 0..MAX_ISOC_IN_PACKETS {
+        let off = i * st.packet_bytes;
+        let pa = st.buf.phys().0 + off as u64;
+        let trb = st.ring.push_trb(pa, st.packet_bytes as u32, (TRB_NORMAL << 10) | F_IOC | F_SIA);
+        st.inflight.push_back((trb, off, st.packet_bytes as u32));
+    }
+    let dci = st.dci;
+    ring_doorbell(db_base, slot as u32, dci);
+}
+
+/// Stop isoc IN capture. Queued completions stay readable.
+pub fn isoc_in_stop(slot: u8) {
+    let mut g = XHCI.lock();
+    let Some(hc) = g.as_mut() else { return };
+    let Some(st) = hc.devices.get_mut(slot as usize).and_then(|d| d.as_mut()).and_then(|d| d.isoc_in.as_mut()) else {
+        return;
+    };
+    st.started = false;
+}
+
+/// Pop one completed isoc IN packet into `out`. Returns the copied length.
+/// Process context only (takes the XHCI lock).
+pub fn isoc_in_recv(slot: u8, out: &mut [u8]) -> Option<usize> {
+    let mut g = XHCI.lock();
+    let hc = g.as_mut()?;
+    let dev = hc.devices.get_mut(slot as usize)?.as_mut()?;
+    let st = dev.isoc_in.as_mut()?;
+    let (off, len) = st.done.pop_front()?;
+    let n = len.min(out.len());
+    if n == 0 {
+        return Some(0);
+    }
+    // SAFETY: `off + len` lies inside the staging DmaBuf (armed packets use
+    // offsets `i * packet_bytes` for i < MAX_ISOC_IN_PACKETS, and the buffer
+    // is exactly MAX_ISOC_IN_PACKETS * packet_bytes). `n <= len`, and `out`
+    // is a distinct caller buffer with at least `n` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(st.buf.as_mut_ptr().add(off), out.as_mut_ptr(), n);
+    }
+    Some(n)
 }
 
 // ── Init & enumeration ───────────────────────────────────────────────────────
@@ -1194,7 +1882,7 @@ fn init_controller(addr: PciAddress) -> bool {
             if enumerate_port(&mut hc, i) {
                 finish_attach(&mut hc, i);
                 any = true;
-                crate::dprintln!("[XHCI] port {}: HID device online", i + 1);
+                crate::dprintln!("[XHCI] port {}: device online", i + 1);
             }
         }
 
@@ -1202,9 +1890,11 @@ fn init_controller(addr: PciAddress) -> bool {
             crate::dprintln!("[XHCI] no devices attached");
         }
         *XHCI.lock() = Some(hc);
-        // Register any mass-storage devices found during enumeration
-        // (XHCI guard above is a dropped statement temporary here).
+        // Register any mass-storage/audio/video devices found during
+        // enumeration (XHCI guard above is a dropped statement temporary).
         crate::drivers::usb::msc::register_pending_from_xhci();
+        crate::drivers::usb::uaudio::register_pending_from_xhci();
+        crate::drivers::usb::uvc::register_pending_from_xhci();
         true
     }
 }
@@ -1310,6 +2000,10 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
         bulk_in_addr: 0,
         bulk_out_addr: 0,
         msc: None,
+        uac: None,
+        uvc: None,
+        isoc_out: None,
+        isoc_in: None,
         port,
         evdev_minor: usize::MAX,
         ep0: ep0_ring,
@@ -1366,7 +2060,9 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
         return false;
     }
     let total = u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]) as usize;
-    let total = total.clamp(9, 512);
+    // 4 KiB cap: UVC/audio config descriptor sets (class-specific VC/VS/AC/AS
+    // descriptors plus every alt setting) routinely exceed the old 512.
+    let total = total.clamp(9, 4096);
     let mut cfg = alloc::vec![0u8; total];
     if !hc.ctrl_xfer(slot, 0x80, 0x06, 0x0200, 0, total as u16, &mut cfg) {
         return false;
@@ -1379,6 +2075,8 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
     let mut hid_iface = false;
     let mut msc_iface = false;
     let mut msc_iface_num: u8 = 0;
+    let mut audio_iface = false;
+    let mut video_iface = false;
     let mut bulk_in: Option<(u8, u16)> = None;
     let mut bulk_out: Option<(u8, u16)> = None;
     let mut ep_addr: u8 = 0;
@@ -1395,6 +2093,14 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
             0x04 => {
                 // Interface descriptor
                 hid_iface = cfg[i + 5] == 0x03; // bInterfaceClass == HID
+                // Audio (0x01) and Video (0x0E) class interfaces: the class
+                // drivers parse the whole config blob themselves.
+                if cfg[i + 5] == 0x01 {
+                    audio_iface = true;
+                }
+                if cfg[i + 5] == 0x0E {
+                    video_iface = true;
+                }
                 // Mass storage, SCSI transparent (proto 0x50) or unspecified (0x00).
                 msc_iface = cfg[i + 5] == 0x08 && (cfg[i + 7] == 0x50 || cfg[i + 7] == 0x00);
                 if msc_iface {
@@ -1432,6 +2138,41 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
         }
         i += dlen;
     }
+    // Audio and video devices own their whole configuration (multiple
+    // interfaces, class-specific descriptors, isochronous endpoints); the
+    // class drivers parse `cfg` and configure their endpoints. Checked
+    // before the MSC bulk heuristic so a camera/audio device with bulk
+    // pipes is never misclassified as storage.
+    if audio_iface {
+        return match super::uaudio::attach(hc, slot, speed, &cfg) {
+            Some(p) => {
+                if let Some(dev) = hc.devices[slot as usize].as_mut() {
+                    dev.kind = DevKind::Audio;
+                    dev.uac = Some(p);
+                }
+                true
+            }
+            None => {
+                crate::dprintln!("[USB-AUDIO] slot {}: attach failed", slot);
+                false
+            }
+        };
+    }
+    if video_iface {
+        return match super::uvc::attach(hc, slot, speed, &cfg) {
+            Some(p) => {
+                if let Some(dev) = hc.devices[slot as usize].as_mut() {
+                    dev.kind = DevKind::Video;
+                    dev.uvc = Some(p);
+                }
+                true
+            }
+            None => {
+                crate::dprintln!("[USB-UVC] slot {}: attach failed", slot);
+                false
+            }
+        };
+    }
     // Mass-storage devices have no HID endpoint: attach via bulk pipes.
     if let (Some((in_addr, in_mps)), Some((out_addr, out_mps))) = (bulk_in, bulk_out) {
         return attach_msc(hc, slot, port, speed, msc_iface_num, in_addr, in_mps, out_addr, out_mps);
@@ -1454,7 +2195,7 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
         DevKind::Keyboard => 8,
         DevKind::Mouse => 4,
         DevKind::Tablet => 8,
-        DevKind::MassStorage | DevKind::Unknown => 8,
+        DevKind::MassStorage | DevKind::Audio | DevKind::Video | DevKind::Unknown => 8,
     };
 
     // SET_CONFIGURATION(1).
@@ -1635,14 +2376,33 @@ fn attach_msc(
     match hc.submit_cmd(ip, 0, (TRB_CONFIG_EP << 10) | (slot as u32) << 24) {
         Some((_, CC_SUCCESS)) => {}
         Some((_, cc)) => {
-            crate::dprintln!("[XHCI] slot {}: MSC config_ep cc={}", slot, cc);
+            crate::dprintln!("[XHCI] slot {}: MSC config_ep cc={} ({})", slot, cc, cc_name(cc));
             return false;
         }
         None => return false,
     }
+    // Install the bulk rings on the device BEFORE the SCSI probe: probe's
+    // transfers go through `bulk_xfer`, which looks the rings up on the
+    // device record. With the rings only stored after a successful probe
+    // every probe transfer failed with "bulk no ep" and no MSC device was
+    // ever registered.
+    if let Some(dev) = hc.devices[slot as usize].as_mut() {
+        dev.iface_num = iface;
+        dev.bulk_in_ring = Some(in_ring);
+        dev.bulk_out_ring = Some(out_ring);
+        dev.bulk_in_addr = in_addr;
+        dev.bulk_out_addr = out_addr;
+    }
     let params = match super::msc::probe(hc, slot, in_dci as u32, out_dci as u32) {
         Some(p) => p,
-        None => return false,
+        None => {
+            crate::dprintln!("[USB-MSC] slot {}: SCSI probe failed", slot);
+            // Keep the rings on the record: a timed-out TRB may still hold
+            // the controller's dequeue pointer into them, so freeing the
+            // DMA now would be a use-after-free. The slot is disabled on
+            // disconnect/teardown, which stops the pipes.
+            return false;
+        }
     };
     let (vid, pid) = {
         let d = hc.devices[slot as usize].as_ref().unwrap();
@@ -1650,11 +2410,6 @@ fn attach_msc(
     };
     if let Some(dev) = hc.devices[slot as usize].as_mut() {
         dev.kind = DevKind::MassStorage;
-        dev.iface_num = iface;
-        dev.bulk_in_ring = Some(in_ring);
-        dev.bulk_out_ring = Some(out_ring);
-        dev.bulk_in_addr = in_addr;
-        dev.bulk_out_addr = out_addr;
         dev.msc = Some(params);
     }
     crate::dprintln!(
@@ -1704,6 +2459,18 @@ fn finish_attach(hc: &mut Xhci, port: usize) {
             // Registration deferred to drivers::usb::msc (never take the
             // MSC registry lock under XHCI; see msc::register_pending).
             crate::dprintln!("[USB-MSC] port {}: mass-storage attached (registration deferred)", port + 1);
+            return;
+        }
+        DevKind::Audio => {
+            // Registration deferred to drivers::usb::uaudio (sound-core
+            // registry lock must never be taken under XHCI).
+            crate::dprintln!("[USB-AUDIO] port {}: audio device attached (registration deferred)", port + 1);
+            return;
+        }
+        DevKind::Video => {
+            // Registration deferred to drivers::usb::uvc (media registry
+            // lock must never be taken under XHCI).
+            crate::dprintln!("[USB-UVC] port {}: video device attached (registration deferred)", port + 1);
             return;
         }
         DevKind::Unknown => return,
@@ -1820,7 +2587,7 @@ impl UsbDevice {
             DevKind::Keyboard => decode_keyboard(self, &report[..n]),
             DevKind::Mouse => decode_mouse(self, &report[..n]),
             DevKind::Tablet => decode_tablet(self, &report[..n]),
-            DevKind::MassStorage | DevKind::Unknown => {}
+            DevKind::MassStorage | DevKind::Audio | DevKind::Video | DevKind::Unknown => {}
         }
     }
 }
@@ -2401,6 +3168,10 @@ pub fn handle_interrupt() {
     let mut guard = XHCI.lock();
     if let Some(hc) = guard.as_mut() {
         hc.drain_events();
+        // Refill isoc OUT from completions while we are here: at high-speed
+        // microframe cadence the 1 ms idle-loop pass would be too coarse.
+        // IRQ-safe: only DMA memory, pre-sized queues and MMIO doorbells.
+        hc.service_isoc_out();
         // Ack pending interrupt in IMAN
         let ir = hc.rt_base + RT_IR0;
         let iman = hc.rd(ir + IR_IMAN);
@@ -2420,6 +3191,9 @@ pub fn poll() {
     let Some(mut guard) = XHCI.try_lock() else { return; };
     if let Some(hc) = guard.as_mut() {
         hc.drain_events();
+        // Feed isoc OUT packets from the ALSA ring (no-op unless a USB
+        // audio stream is running). Only DMA memory and atomics here.
+        hc.service_isoc_out();
         hc.scan_hotplug();
     }
 }
@@ -2464,13 +3238,24 @@ pub fn service_hotplug() {
         match (connected, slot) {
             (false, Some(s)) => {
                 crate::dprintln!("[XHCI] port {}: disconnected (slot {})", port + 1, s);
+                // Quiesce isochronous submission and disable the slot BEFORE
+                // dropping the device: its transfer rings are the
+                // controller's dequeue targets while the endpoints run.
+                if let Some(d) = hc.devices[s].as_mut() {
+                    if let Some(st) = d.isoc_out.as_mut() {
+                        st.started = false;
+                    }
+                    if let Some(st) = d.isoc_in.as_mut() {
+                        st.started = false;
+                    }
+                }
+                let _ = hc.submit_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | (s as u32) << 24);
                 if let Some(d) = hc.devices[s].take() {
                     if d.evdev_minor != usize::MAX {
                         crate::drivers::keyboard::input_free_node(d.evdev_minor);
                         crate::fs::sysfs::sysfs_unregister(13, 64 + d.evdev_minor as u32);
                     }
                 }
-                let _ = hc.submit_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | (s as u32) << 24);
                 unsafe {
                     core::ptr::write_volatile(
                         (hc.dcbaa.as_mut_ptr() as *mut u64).add(s),
@@ -2482,7 +3267,7 @@ pub fn service_hotplug() {
                 crate::dprintln!("[XHCI] port {}: connect detected", port + 1);
                 if enumerate_port(&mut *hc, port) {
                     finish_attach(&mut *hc, port);
-                    crate::dprintln!("[XHCI] port {}: HID device online", port + 1);
+                    crate::dprintln!("[XHCI] port {}: device online", port + 1);
                 }
             }
             _ => {}
@@ -2490,5 +3275,7 @@ pub fn service_hotplug() {
     }
     drop(guard);
     crate::drivers::usb::msc::register_pending_from_xhci();
+    crate::drivers::usb::uaudio::register_pending_from_xhci();
+    crate::drivers::usb::uvc::register_pending_from_xhci();
 }
 

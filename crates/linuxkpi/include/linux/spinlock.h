@@ -36,5 +36,20 @@ int spin_trylock(spinlock_t *lock);
 /* Returns an opaque flags word consumed by spin_unlock_irqrestore. */
 unsigned long spin_lock_irqsave(spinlock_t *lock);
 void spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags);
+unsigned long kpi_spin_lock_irqsave(spinlock_t *lock);
+void kpi_spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags);
+
+/*
+ * Linux-form source compatibility: upstream drivers write the 2-arg
+ * `spin_lock_irqsave(lock, flags)` (a macro over the flags lvalue),
+ * while the DragOS KPI form above is 1-arg returning the word. Accept
+ * both arities: the 2-arg form stores into flags and is consumed by the
+ * existing 2-arg unlock. The 1-arg form keeps working unchanged.
+ */
+#define _KPI_SLIS_1(lock) kpi_spin_lock_irqsave(lock)
+#define _KPI_SLIS_2(lock, flags) ((flags) = kpi_spin_lock_irqsave(lock))
+#define _KPI_SLIS_PICK(_1, _2, NAME, ...) NAME
+#define spin_lock_irqsave(...) \
+	_KPI_SLIS_PICK(__VA_ARGS__, _KPI_SLIS_2, _KPI_SLIS_1)(__VA_ARGS__)
 
 #endif /* _DRAGOS_LINUXKPI_LINUX_SPINLOCK_H_ */

@@ -305,6 +305,16 @@ pub fn primary_plane_update(
                 height: new_state.src_h,
             },
         );
+        // The host is no longer scanning anything out. Record that: the packed
+        // key names the current scanout for `unref_resource`'s deferral and for
+        // the plane-change gate, so leaving a stale rid there defers a later
+        // unref against a scanout that no longer exists.
+        // Only after the command succeeded: clearing it first would let a
+        // concurrent unref destroy a buffer the host is still displaying.
+        if ok {
+            crate::drivers::drm::HOST_SCANOUT
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         return ok;
     }
 

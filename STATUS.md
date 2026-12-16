@@ -1,56 +1,54 @@
 # STATUS — DragOS (living snapshot, ≤50 lines; detail in docs/TODO.md)
 
 ## Current Focus
-- Firefox: boots, DNS/TLS/HTTP2 all work, OnDataAvailable fires;
-  load never completes in 150s (telemetry now disabled in wrapper
-  user.js). Remaining killers are intermittent kernel corruptions
-  under exec churn, see Blockers. Screenshot never yet captured.
-- Chain per merge: build → demand → correctness → vmstress → FF
-  (150s, --screenshot oracle + [enosys] trace) → niri pixels.
+- mywima (KMS compositor) render: DRM init now PASSES (the
+  `DRM_IOCTL_MODE_GETFB` catch-all dispatcher regression is fixed), the KMS
+  loop runs and frames render (renders=1..15), but no capture is yet a
+  complete correct frame: wallpaper pixels appear, yet a full-width black
+  band (rows 0-35), all-black captures (c_13/c_17) and black client
+  textures were seen. Intermittent: no-VMA user segv in llvmpipe JIT code
+  and `[mm-lock] READ->WRITE UPGRADE` (mem.rs:69, read held since
+  filemmap.rs:1080). Fixes in tree, unproven: Process::Drop defers
+  teardown when `MmLock::self_holds_read`, exit_thread_internal releases an
+  abandoned mm read hold, upgrade panic prints the read's acquire site +
+  holder liveness. hv reproduction loop pending.
+- Firefox bring-up: FF runs unmodified but has NOT completed a page load
+  + --screenshot. Blocked by the frame/corruption class (kernel resumes
+  with rip=0/1, user registers corrupt in libxul), alternating crash and
+  early wedge (FRAME_ALLOCATOR deadlock, unnamed-lock spin, wild PF).
+- Native IPv6 landed (fec0::15/64, ::1, fe80::15, AF_INET6 TCP+UDP).
+  ipv6_probe ok=3. Open: AF_UNSPEC (replies reach the socket; resolver
+  closes/retries).
 
-## Working / Verified (main)
-- Boot → SMP → draginit → shell; ~264/386 syscalls.
-- vmstress FULL PASS incl EXECBURST (repeated); demand PASS (flake).
-- Landed 2026-12-11/12: cli-before-CAS acquires; purge classification;
-  park-arm identity pops; framegate + exit/morph shape checks; exec
-  device-frame ownership + VMA-snapshot destroy; CAS COW installs incl
-  copy-form sentinel; blk Sleep-slice parks; MAP_DEVICE hole closed;
-  exec FS/GS zero + arch_prctl store-then-wrmsr; MADV_DONTNEED device
-  skip; epoll ONESHOT + edge gens; unix-stream partial writes/EPIPE;
-  TLS staging; FP target snapshot; SleepMutex tid reentry; RawSpinLock
-  charge + yield-pick (§16.15); sticky shootdown ack bits; sendmmsg +
-  renameat2 + ext4 rename; claim-first in_pcp CAS; DF=0 invariant
-  (FMASK 0x600 + cld on all handler entries -- killed the rip=0
-  framezero class); unix fd-only plain-read wedge fix;
-  SO_RCVTIMEO/SNDTIMEO + MSG_WAITALL; FpuBuf deep-copy on clone (was
-  Arc-shared parent<->child: cross-thread XMM corruption); sigframe FP
-  image written to user stack (restore bisect-off); clone child
-  ST_NEW sched_state (was parent's Running copy: never linked);
-  GS_BASE normalize by CpuState identity; FrameNoPreempt buddy
-  sections; holder_tid tags + reentry detector; prof spans wired
-  (park histogram, inet/unix/futex/fork/exec/mmap/shootdown).
-- Verus: 414 verified, 0 errors / 20 modules; DRM pins 40/40.
+## Working / Verified
+- Swarm sw_6f12245c complete, verifier PASS: abi-rwf-append, abi-wiring
+  (gettimeofday tz, futex_waitv, io_uring argsz, CLOSEFB), vfat-runtime,
+  abi-unreachable (zero unreachable-pattern warnings left), abi-uring-extarg,
+  abi-procfs2 (+proc.rs pid translation), drm-prime (PRIME refcount
+  underflow), kpi-e1000-rx (VLAN, build_skb RX).
+- Gates PASS: net_probe, dns_probe, ferrite_probe (flock), kms_fault,
+  usb_storage_probe, hda_probe, camera_probe (diag build).
+- Disk staging hardened: QEMU runs with snapshot=on (guest writes never
+  touch disk.img), the disk sync verifies /bin sentinels, retries once and
+  refuses to stamp a broken image; /bin mirrors a curated 16-file set.
 
-## Broken / Blockers
-- **FRAME guard leak** (~1/3 runs): dealloc phase=5 (returned) yet lock
-held; holder_rsp outside holder stack; morph/exit asserts + holder_tid
-tags armed, not yet fired. Tier-1 lock conversion REVERTED (wedges
-demand: PF reentry in sections). Chunked batch-free (256/FRAME hold) in
-place.
-- **Fork-child silent hang** (mostly fixed by ST_NEW clone;
-  occasional silent stalls remain under study).
-- **FF user-pointer corruption**: tid6/tid35 GPF/NULL-DEREF on garbage
-pointers mid-load; sigframe-FP bisect inconclusive.
-- Intermittent early PFs (cs=0 frames, rip=0 cascades on FF-main
-  stack; GS=0 syscall_entry fixed by GS normalize).
-- THP flip NOT READY: 3 must-fixes in docs/thp-maprange-audit.md.
-- blk pipelining gate OFF; PI futexes ENOSYS (plan in
-docs/futex-pi-audit-addendum.md); fbtest.c broke (MAP_DEVICE).
-- ALSA capture hangs; mywima --no-gl loops; ~119 syscalls ENOSYS (FF hits
-only rseq=334); no overlayfs/eBPF.
+## Open corruption investigation (framezero / register corruption)
+- Disproved: signal handler 0/1 into RIP; resume-tail mismatch; XSAVE
+  overflow. H1 structurally excluded. H5a now runtime-detected.
+- fz-id save-ring instrument (diag; artifacts/framezero-instrument/):
+  first hit was an ancient entry, rip/cs intact, rsp overwritten by a
+  reused stack - classified MUTATED vs STALE-REUSE by kernel_stack_top.
+- FF run 2 (diag) reproduced framezero as a kernel instruction fetch at
+  rip=0 (cs=8, rflags RF) plus PF-RECs at rip=1 and an HHDM rip writing
+  cr2=1 - and NO [fz-id] print: corruption outside the checked funnels or
+  after the resume check (post-check writer still the lead).
 
 ## Next Step
-1. Watchpoint (QEMU gdb DR) on victim frame rip slot -> name writer.
-2. Catch guard-leak assert fire -> fix abandoning site.
-3. 600s FF run (slow-vs-stuck) -> load completion -> screenshot.
-4. THP 3 must-fixes -> flip gate. Niri pixel proof last.
+0. mywima: read the hv loop verdict (holder_alive/holder_state), then
+   rebuild and re-capture (DRAGOS_QEMU_NO_GPU=1 + vnc display + tools
+   screendump), requiring a complete frame with real client content.
+1. Runtime gates after the swarm: vfat_probe, mounttest, kms_fault,
+   net_probe with oracle-net + e1000.
+2. Firefox: read the latest fz run (MUTATED with same_stack=true and a
+   recent age is the writer; STALE-REUSE is the documented false positive).
+3. Fix the AF_UNSPEC dual-query DNS timeout.

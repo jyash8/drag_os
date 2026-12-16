@@ -43,13 +43,46 @@ pub fn read_extent(data: &[u8], offset: usize) -> Extent {
 pub const HEADER_SIZE: usize = core::mem::size_of::<ExtentHeader>();
 pub const ENTRY_SIZE: usize = 12; // both ExtentIdx and Extent are 12 bytes
 
+/// Bounds-checked header read: `None` when `offset + 12` is outside `data`.
+///
+/// The unchecked `read_header` above is fine for the write path, which
+/// owns the node it built; the read path walks nodes whose `entries`
+/// and `max` fields come straight off the disk, so every offset it
+/// derives from them must be checked against the node length before the
+/// unaligned read.
+fn checked_header(data: &[u8], offset: usize) -> Option<ExtentHeader> {
+    if offset.checked_add(HEADER_SIZE)? > data.len() {
+        return None;
+    }
+    Some(read_header(data, offset))
+}
+
+/// Bounds-checked index-entry read.
+fn checked_idx(data: &[u8], offset: usize) -> Option<ExtentIdx> {
+    if offset.checked_add(ENTRY_SIZE)? > data.len() {
+        return None;
+    }
+    Some(read_idx(data, offset))
+}
+
+/// Bounds-checked leaf-extent read.
+fn checked_extent(data: &[u8], offset: usize) -> Option<Extent> {
+    if offset.checked_add(ENTRY_SIZE)? > data.len() {
+        return None;
+    }
+    Some(read_extent(data, offset))
+}
+
 /// Walk the extent tree rooted in `inode_block_data` (the 60-byte `block`
 /// field of the inode) to find the physical block for `logical_block`.
 ///
 /// `read_block_fn` is called when the tree depth > 0 and we need to read
 /// an interior/leaf node from disk.
 ///
-/// Returns `None` if the extent tree is corrupt.
+/// Returns `None` if the extent tree is corrupt or a node cannot be read.
+/// `Some(Hole)` is reserved for a block that the tree legitimately does
+/// not map -- never for a failed read, which the caller must be able to
+/// distinguish (a hole reads as zeros; a failed lookup must not).
 pub fn lookup_extent<F>(
     inode_block_data: &[u8; 60],
     logical_block: u64,
@@ -58,8 +91,16 @@ pub fn lookup_extent<F>(
 where
     F: FnMut(u64) -> Result<alloc::vec::Vec<u8>, ()>,
 {
-    let hdr = read_header(inode_block_data, 0);
-    if hdr.magic != EXT4_EXT_MAGIC || hdr.entries > hdr.max {
+    // Extent logical block numbers are 32-bit on disk; a larger request
+    // cannot be represented and must not be truncated into a match.
+    let logical_u32 = u32::try_from(logical_block).ok()?;
+
+    let hdr = checked_header(inode_block_data, 0)?;
+    if hdr.magic != EXT4_EXT_MAGIC || hdr.entries > hdr.max || hdr.depth > EXT4_EXT_MAX_DEPTH {
+        return None;
+    }
+    // The embedded root holds at most 4 entries in the 60-byte inode field.
+    if HEADER_SIZE + hdr.max as usize * ENTRY_SIZE > inode_block_data.len() {
         return None;
     }
 
@@ -68,8 +109,14 @@ where
     let mut node_data: Vec<u8> = inode_block_data.to_vec();
 
     loop {
-        let hdr = read_header(&node_data, 0);
+        let hdr = checked_header(&node_data, 0)?;
         if hdr.magic != EXT4_EXT_MAGIC || hdr.entries > hdr.max {
+            return None;
+        }
+        // `max` is the node's capacity as the on-disk header claims it;
+        // it must not exceed what the node actually holds, or the entry
+        // loop below reads past the end of the buffer.
+        if HEADER_SIZE + hdr.max as usize * ENTRY_SIZE > node_data.len() {
             return None;
         }
         let entries = hdr.entries as usize;
@@ -77,11 +124,27 @@ where
         if depth == 0 {
             // Leaf level: search for the extent covering `logical_block`.
             for i in 0..entries {
-                let ext = read_extent(&node_data, HEADER_SIZE + i * ENTRY_SIZE);
+                let ext = checked_extent(&node_data, HEADER_SIZE + i * ENTRY_SIZE)?;
                 let start = ext.block as u64;
                 let count = ext.block_count() as u64;
-                if logical_block >= start && logical_block < start + count {
+                if count == 0 {
+                    continue;
+                }
+                // `logical_block - start < count` instead of
+                // `logical_block < start + count`: no overflow on a corrupt
+                // start value.
+                if logical_block >= start && logical_block - start < count {
                     let offset = logical_block - start;
+                    if ext.is_uninit() {
+                        // An uninitialized (preallocated) extent has no data
+                        // on disk yet; reading its blocks returns whatever
+                        // was there before, so it must read as zeros -- the
+                        // same as a hole. (Linux: ext4_ext_map_blocks marks
+                        // uninit extents as unmapped unless writing.)
+                        return Some(ExtentLookup::Hole {
+                            len: (count - offset) as u32,
+                        });
+                    }
                     return Some(ExtentLookup::Mapped {
                         phys_block: ext.start() + offset,
                         len: (count - offset) as u32,
@@ -93,21 +156,30 @@ where
         }
 
         // Internal level: binary-search for the child covering `logical_block`.
+        if entries == 0 {
+            // An index node with no children is corrupt, not a hole: a hole
+            // is "logical block below the first index", which needs at
+            // least one index to be meaningful.
+            return None;
+        }
         let mut child_phys: Option<u64> = None;
         for i in (0..entries).rev() {
-            let idx = read_idx(&node_data, HEADER_SIZE + i * ENTRY_SIZE);
-            if (logical_block as u32) >= idx.block {
+            let idx = checked_idx(&node_data, HEADER_SIZE + i * ENTRY_SIZE)?;
+            if logical_u32 >= idx.block {
                 child_phys = Some(idx.leaf());
                 break;
             }
         }
-        
+
         let child = match child_phys {
             Some(c) => c,
             None => return Some(ExtentLookup::Hole { len: 1 }), // It's a hole!
         };
 
         node_data = read_block_fn(child).ok()?;
+        if node_data.len() < HEADER_SIZE {
+            return None;
+        }
         depth -= 1;
     }
 }
@@ -133,6 +205,9 @@ where
     if hdr.magic != EXT4_EXT_MAGIC || hdr.entries > hdr.max {
         return Err(()); // Corrupt or uninitialized
     }
+    if HEADER_SIZE + hdr.max as usize * ENTRY_SIZE > inode_block_data.len() {
+        return Err(()); // Header claims more entries than the inode field holds
+    }
 
     let mut depth = hdr.depth;
     let mut node_data: Vec<u8> = inode_block_data.to_vec();
@@ -141,7 +216,13 @@ where
     // Traverse down to the leaf node
     while depth > 0 {
         let hdr = read_header(&node_data, 0);
+        if hdr.magic != EXT4_EXT_MAGIC || hdr.entries == 0 {
+            return Err(());
+        }
         let entries = hdr.entries as usize;
+        if HEADER_SIZE + entries * ENTRY_SIZE > node_data.len() {
+            return Err(());
+        }
         let mut child_phys = None;
         for i in (0..entries).rev() {
             let idx = read_idx(&node_data, HEADER_SIZE + i * ENTRY_SIZE);
@@ -164,6 +245,11 @@ where
     // Now we are at the leaf node (`node_data` is either inode block or a physical block)
     let mut leaf_hdr = read_header(&node_data, 0);
     let entries = leaf_hdr.entries as usize;
+    if entries > leaf_hdr.max as usize
+        || HEADER_SIZE + entries * ENTRY_SIZE > node_data.len()
+    {
+        return Err(());
+    }
 
     // Check if we can merge with the last extent
     if entries > 0 {
@@ -300,6 +386,10 @@ where
     {
         let hdr = read_header(node_data, 0);
         if hdr.magic != EXT4_EXT_MAGIC {
+            return;
+        }
+        let capacity = (node_data.len().saturating_sub(HEADER_SIZE)) / ENTRY_SIZE;
+        if hdr.entries as usize > capacity {
             return;
         }
         if depth > 0 {

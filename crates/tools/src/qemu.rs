@@ -1,7 +1,37 @@
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
+pub fn screendump(path: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let sock = "/tmp/dragos-qmp.sock";
+    let mut s = UnixStream::connect(sock).map_err(|e| format!("connect {sock}: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    let mut buf = [0u8; 4096];
+    let _ = s.read(&mut buf); // QMP greeting
+    s.write_all(b"{\"execute\":\"qmp_capabilities\"}")
+        .map_err(|e| e.to_string())?;
+    let _ = s.read(&mut buf);
+    let cmd = format!(
+        "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{}\"}}}}",
+        path
+    );
+    s.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    let n = s.read(&mut buf).map_err(|e| e.to_string())?;
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    if resp.contains("\"error\"") {
+        return Err(format!("screendump failed: {resp}"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
+/// Capture the current guest screen through QMP (`screendump`) on the
+/// monitor socket of a RUNNING QEMU. In headless GL mode the harness
+/// already selects `egl-headless,gl=on`, which gives QEMU a graphic
+/// console surface, so this works for the 2D console and the virgl
+/// scanout alike (a plain `-display none` has no surface to read).
+
 pub struct QemuConfig {
     pub memory: String,
     pub smp: u32,
@@ -11,6 +41,10 @@ pub struct QemuConfig {
     pub headless: bool,
     pub gl: bool,
     pub sdl: bool,
+    /// Attach an Intel HDA controller + duplex codec in addition to the
+    /// default AC97 device. Opt-in (also via `DRAGOS_QEMU_HDA=1`), so the
+    /// default AC97-only configuration and its tests are untouched.
+    pub hda: bool,
     pub extra_args: Vec<String>,
 }
 
@@ -46,6 +80,7 @@ impl Default for QemuConfig {
             // rendering (llvmpipe) is too slow for video/compositing.
             gl: true,
             sdl: false,
+            hda: false,
             extra_args: Vec::new(),
         }
     }
@@ -131,11 +166,32 @@ impl QemuConfig {
                 "-device",
                 "AC97,audiodev=snd0",
             ]);
+
+            // Opt-in Intel HDA (ich9) controller + duplex codec, sharing the
+            // same audio backend. Default off: the AC97-only configuration is
+            // what every existing audio test boots. Enable with
+            // DRAGOS_QEMU_HDA=1 (or the `hda` config field).
+            if self.hda || std::env::var("DRAGOS_QEMU_HDA").ok().as_deref() == Some("1") {
+                cmd.args([
+                    "-device",
+                    "ich9-intel-hda",
+                    "-device",
+                    "hda-duplex,audiodev=snd0",
+                ]);
+            }
         }
 
-        // DRAGOS_ORACLE_NET=1: modern-only virtio-net (0x1041) for the
-        // LinuxKPI C oracle, which rejects the transitional device.
-        let net_device = if std::env::var_os("DRAGOS_ORACLE_NET").is_some() {
+        // DRAGOS_QEMU_NIC=e1000 (or e1000e): Intel PRO/1000 instead of the
+        // default virtio-net, for the Rust e1000 driver
+        // (crates/kernel/src/drivers/e1000.rs). Unset = unchanged.
+        let nic_override = std::env::var("DRAGOS_QEMU_NIC").unwrap_or_default();
+        let net_device = if nic_override == "e1000" {
+            "e1000,netdev=n0"
+        } else if nic_override == "e1000e" {
+            "e1000e,netdev=n0"
+        } else if std::env::var_os("DRAGOS_ORACLE_NET").is_some() {
+            // DRAGOS_ORACLE_NET=1: modern-only virtio-net (0x1041) for the
+            // LinuxKPI C oracle, which rejects the transitional device.
             "virtio-net-pci,netdev=n0,disable-legacy=on"
         } else {
             "virtio-net-pci,netdev=n0"
@@ -146,6 +202,17 @@ impl QemuConfig {
             "-device",
             net_device,
         ]);
+        // DRAGOS_NET_DUMP=<path>: capture the virtual NIC wire into a pcap
+        // (QEMU filter-dump). Host-side ground truth for DNS/TCP debugging
+        // without any guest or kernel instrumentation.
+        if let Ok(dump) = std::env::var("DRAGOS_NET_DUMP") {
+            if !dump.is_empty() {
+                cmd.args([
+                    "-object",
+                    &format!("filter-dump,id=f0,netdev=n0,file={dump}"),
+                ]);
+            }
+        }
 
         // VirGL flag: create/remove esp/efi/boot/virgl for guest auto-detect
         let virgl_flag = root.join("esp/efi/boot/virgl");
@@ -181,7 +248,17 @@ impl QemuConfig {
             "-drive",
             &format!("format=raw,file={}", esp_fat32.display()),
             "-drive",
-            &format!("file={},format=raw,if=none,id=vd0", disk_img.display()),
+            // snapshot=on: the guest mounts this ext4 read-write, so a guest
+                // crash can corrupt it (it has emptied /bin several times).
+                // Writes go to a throwaway qcow2 overlay instead, keeping
+                // disk.img pristine; harness-side debugfs edits still apply
+                // because they happen before boot on the base image.
+                // snapshot=on: the guest mounts this ext4 read-write, so a guest
+                // crash can corrupt it (it has emptied /bin several times).
+                // Writes go to a throwaway qcow2 overlay instead, keeping
+                // disk.img pristine; harness-side debugfs edits still apply
+                // because they happen before boot on the base image.
+                &format!("file={},format=raw,if=none,id=vd0,snapshot=on", disk_img.display()),
             "-device",
             "virtio-blk-pci,drive=vd0",
             "-device",
@@ -194,25 +271,21 @@ impl QemuConfig {
             "mon:stdio",
         ]);
 
-        // DRAGOS_USB_STORAGE=1: attach a raw usb-storage image (MSC test rig).
-        // Gate off => argv unchanged.
-        if std::env::var("DRAGOS_USB_STORAGE").ok().as_deref() == Some("1") {
-            let usb_img = root.join("usb_storage.img");
-            ensure_usb_storage_image(&usb_img);
-            cmd.args([
-                "-drive",
-                &format!("file={},format=raw,if=none,id=usbst0", usb_img.display()),
-                "-device",
-                "usb-storage,drive=usbst0",
-            ]);
-        }
 
+        // DRAGOS_QEMU_NO_GPU=1 boots with NO virtio-gpu device: the firmware
+        // GOP framebuffer is then the only display, simpledrm registers on
+        // it, and a compositor's scanout is the plain console surface -
+        // which `screendump` can capture (a virgl scanout cannot). Used to
+        // obtain pixel proof of mywima.
+        let no_gpu = std::env::var("DRAGOS_QEMU_NO_GPU").ok().as_deref() == Some("1");
         if self.gl {
             // virgl host GPU: requires host virglrenderer + GL display.
             // ponytail: venus=true enables the Venus Vulkan capset (guest
             // Vulkan via virgl); blob+hostmem are its prerequisites.
             // Harmless when the guest doesn't use Vulkan.
-            cmd.args(["-device", "virtio-vga-gl,edid=on,xres=1280,yres=800,venus=true,blob=true,hostmem=256M"]);
+            if !no_gpu {
+                cmd.args(["-device", "virtio-vga-gl,edid=on,xres=1280,yres=800,venus=true,blob=true,hostmem=256M"]);
+            }
             // DRAGOS_TEST_GTK=1 runs a *test* with a real on-screen window even
             // though the harness drives QEMU headlessly. Needed whenever the
             // thing under test is a picture: a virtio-gpu scanout cannot be
@@ -266,8 +339,12 @@ impl QemuConfig {
                 cmd.args(["-display", "egl-headless,gl=on"]);
             }
         } else {
-            cmd.args(["-device", "virtio-vga,xres=1280,yres=800"]);
-            if !self.headless {
+            if !no_gpu {
+                cmd.args(["-device", "virtio-vga,xres=1280,yres=800"]);
+            }
+            if let Ok(spec) = std::env::var("DRAGOS_QEMU_DISPLAY") {
+                cmd.args(["-display", &spec]);
+            } else if !self.headless {
                 if self.sdl {
                     cmd.args(["-display", "sdl"]);
                 } else {
@@ -324,6 +401,18 @@ impl QemuConfig {
             "usb-tablet",
             "-no-reboot",
         ]);
+        // DRAGOS_USB_STORAGE=1: attach a raw usb-storage image (MSC test rig).
+        // Gate off => argv unchanged.
+        if std::env::var("DRAGOS_USB_STORAGE").ok().as_deref() == Some("1") {
+            let usb_img = root.join("usb_storage.img");
+            ensure_usb_storage_image(&usb_img);
+            cmd.args([
+                "-drive",
+                &format!("file={},format=raw,if=none,id=usbst0", usb_img.display()),
+                "-device",
+                "usb-storage,drive=usbst0",
+            ]);
+        }
 
         // `-d int,cpu_reset` writes QEMU's own view of every interrupt and,
         // critically, every CPU reset, to a separate log. This exists because

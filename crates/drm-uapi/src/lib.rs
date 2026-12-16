@@ -118,6 +118,7 @@ pub const DRM_IOCTL_MODE_DESTROYPROPBLOB: u64 =
 // Removed rather than redefined.
 pub const DRM_IOCTL_SYNCOBJ_RESET: u64 = drm_ioctl_t::<DrmSyncobjArray>(IOC_RW, 0xC4);
 pub const DRM_IOCTL_SYNCOBJ_SIGNAL: u64 = drm_ioctl_t::<DrmSyncobjArray>(IOC_RW, 0xC5);
+pub const DRM_IOCTL_SYNCOBJ_EVENTFD: u64 = drm_ioctl_t::<DrmSyncobjEventfd>(IOC_RW, 0xCF);
 pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u64 =
     drm_ioctl_t::<DrmSyncobjTimelineWait>(IOC_RW, 0xCA);
 pub const DRM_IOCTL_SYNCOBJ_QUERY: u64 = drm_ioctl_t::<DrmSyncobjTimelineArray>(IOC_RW, 0xCB);
@@ -213,6 +214,7 @@ abi_pin! {
     DRM_IOCTL_SYNCOBJ_QUERY = 0xC01864CB;
     DRM_IOCTL_SYNCOBJ_TRANSFER = 0xC02064CC;
     DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL = 0xC01864CD;
+    DRM_IOCTL_SYNCOBJ_EVENTFD = 0xC01864CF;
     DRM_IOCTL_VIRTGPU_MAP = 0xC0106441;
     DRM_IOCTL_VIRTGPU_EXECBUFFER = 0xC0406442;
     DRM_IOCTL_VIRTGPU_GETPARAM = 0xC0106443;
@@ -989,6 +991,16 @@ pub struct DrmGemCreate {
     pub size: u64,
     pub handle: u32,
     pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmSyncobjEventfd {
+    pub handle: u32,
+    pub flags: u32,
+    pub point: u64,
+    pub fd: i32,
+    pub pad: u32,
 }
 
 #[repr(C)]

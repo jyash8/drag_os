@@ -156,6 +156,129 @@ fn main() {
         ),
     )
     .expect("failed to write trampoline_offsets.rs");
+
+    // Separate from the trampoline derivation above: the e1000 C driver is
+    // an independent link input and never touches the nasm offsets.
+    build_e1000();
+}
+
+/// Compile the vendored, unmodified Linux e1000 driver
+/// (`src/linuxkpi/e1000/linux-src/`) against the DragOS KPI headers and
+/// archive it as `libe1000_kpi.a` for the kernel link.
+///
+/// Only runs when the `oracle-net` feature is enabled (cargo exports
+/// `CARGO_FEATURE_ORACLE_NET`): that is the same feature that gates the Rust
+/// glue referencing the driver's `module_init` wrapper
+/// (`src/linuxkpi/e1000/mod.rs`), so a default build neither compiles nor
+/// links the C driver. Uses plain `gcc`/`ar` through `Command` - the same
+/// toolchain access as the nasm/rustc/ld steps above, no new Cargo
+/// dependency.
+fn build_e1000() {
+    if std::env::var_os("CARGO_FEATURE_ORACLE_NET").is_none() {
+        return;
+    }
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let kpi = manifest.join("src/linuxkpi/e1000");
+    let src = kpi.join("linux-src");
+    let include = kpi.join("include");
+    let canonical = manifest.join("../linuxkpi/include");
+
+    // Rerun triggers: the directory watches catch file creation/deletion
+    // (the first oracle source, a renamed header); editing any watched file
+    // reruns this script. The driver sources and both include roots are
+    // inputs to the objects below.
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", canonical.display());
+    for f in ["e1000_main", "e1000_hw", "e1000_ethtool", "e1000_param"] {
+        println!("cargo:rerun-if-changed={}", src.join(format!("{f}.c")).display());
+    }
+
+    // Same target classification as crates/linuxkpi/build.rs: the real
+    // kernel build applies kernel codegen flags; a host `cargo check` only
+    // syntax-checks with portable flags.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_os_none = std::env::var("CARGO_CFG_TARGET_OS")
+        .map(|value| value == "none")
+        .unwrap_or(false);
+    let kernel_target =
+        target.starts_with("x86_64") && (target.ends_with("-unknown-none") || target_os_none);
+
+    // -nostdinc (as in artifacts/e1000-kpi/compile-check.sh) makes a missing
+    // KPI header a hard error instead of silently resolving to a host uapi
+    // header; the compiler's own freestanding include dir provides
+    // <stddef.h>/<stdarg.h>.
+    let gcc_include = String::from_utf8(
+        Command::new("gcc")
+            .arg("-print-file-name=include")
+            .output()
+            .expect("failed to run gcc for its include dir")
+            .stdout,
+    )
+    .expect("gcc include dir is not UTF-8");
+    let gcc_include = gcc_include.trim();
+    assert!(!gcc_include.is_empty(), "gcc reported an empty include dir");
+
+    let mut objects = Vec::new();
+    for f in ["e1000_main", "e1000_hw", "e1000_ethtool", "e1000_param"] {
+        let obj = out.join(format!("{f}.o"));
+        let mut cmd = Command::new("gcc");
+        cmd.args([
+            "-std=gnu11",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-common",
+            "-fno-strict-aliasing",
+            "-O2",
+            "-nostdinc",
+        ])
+        .arg("-isystem")
+        .arg(gcc_include)
+        .arg("-I")
+        .arg(&include)
+        .arg("-I")
+        .arg(&canonical)
+        .arg("-I")
+        .arg(&src)
+        .arg("-include")
+        .arg("linux/e1000_kpi_ext.h");
+        if kernel_target {
+            // Mirrors the linuxkpi crate's KERNEL_FLAGS: static relocation,
+            // kernel code model (kernel.ld links high), no red zone (an
+            // interrupt can land on this stack), scalar codegen only.
+            cmd.args([
+                "-m64",
+                "-mcmodel=kernel",
+                "-fno-pic",
+                "-mno-red-zone",
+                "-mno-sse",
+                "-mno-mmx",
+                "-mno-avx",
+                "-fno-unwind-tables",
+                "-fno-asynchronous-unwind-tables",
+            ]);
+        }
+        cmd.arg("-c").arg("-o").arg(&obj).arg(src.join(format!("{f}.c")));
+        let status = cmd.status().expect("failed to run gcc for e1000");
+        assert!(status.success(), "e1000 C compilation failed for {f}.c");
+        objects.push(obj);
+    }
+
+    // `D` = deterministic archive (stable member metadata): the archive is a
+    // pure function of the objects, so a rebuild of unchanged sources keeps
+    // the same bytes.
+    let lib = out.join("libe1000_kpi.a");
+    let status = Command::new("ar")
+        .arg("crsD")
+        .arg(&lib)
+        .args(&objects)
+        .status()
+        .expect("failed to run ar for e1000");
+    assert!(status.success(), "e1000 archive failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=e1000_kpi");
 }
 
 /// Build the vDSO shared object (src/vdso_blob.rs) with the host

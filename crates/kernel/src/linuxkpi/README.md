@@ -15,6 +15,14 @@ Companion docs: `crates/linuxkpi/README.md` (the foundation crate),
 
 - `mod.rs` — module root (`pub mod hooks;`) + invariant summary.
 - `hooks.rs` — all hook definitions, C-name wrappers, side tables.
+- `netdevice.rs` / `napi.rs` / `dma.rs` / `timer.rs` / `workqueue.rs` /
+  `wait.rs` / `pci.rs` / `irq.rs` / `virtio.rs` — the driver-facing
+  subsystems described below.
+- `kref.rs` / `idr.rs` — graphics-object cores (reference counting,
+  integer-id tables).
+- `io.rs` / `genalloc.rs` — MMIO/port-I/O accessors and the generic
+  memory pool (vboxvideo-priority driver dependencies).
+- `anchors.rs` — symbol-retention registry (every C-visible entry point).
 - `README.md` — this file.
 
 ## Hook-by-hook mapping
@@ -382,7 +390,12 @@ rustc target defaults plus `#[used]`: `kernel.ld` has no `KEEP()`
 and `.cargo/config.toml` passes no `--gc-sections` /
 `--whole-archive` flags of its own.
 
-### Anchored symbols (45 = 43 functions + 2 statics)
+### Anchored symbols (152 = 150 functions + 2 statics)
+
+(The inventory below is the original 45-symbol anchor slice. It has since grown
+with the KPI-conformance entries in `anchors.rs`: the 8-symbol crate allocator
+family, `netif_receive_skb`, `init_waitqueue_head`, the PCI enable/master/iomap/
+iounmap quartet and the C `udelay`/`mdelay` wrappers.)
 
 Inventory method: `grep '#[unsafe(no_mangle)]'` over the five
 frozen sibling files (re-run immediately before writing the
@@ -411,23 +424,22 @@ table; counts identical to the full reads: `hooks.rs` 772 lines,
 
 ### Intentionally unanchored (not referenced — do not add)
 
-- **`printk`** (`kernel.h:60`): declared, deliberately undefined
-  (variadic needs `#![feature(c_variadic)]` in parent-owned
-  `lib.rs`; see the mapping notes above). No defined symbol
-  exists to anchor.
-- **Declared in headers, defined nowhere in this kernel tree:**
-  `pci_register_driver`/`pci_unregister_driver` (`pci.h:50,52`,
-  skeleton only), `request_irq`/`free_irq`
-  (`interrupt.h:39,44`, declarations only), `init_waitqueue_head`
-  (`wait.h:27`, skeleton only), `kcalloc`/`kmalloc_array`
-  (`slab.h:48,52`; grep over `crates/` finds only the header).
-  Anchoring them would reference undefined symbols.
-- **Defined in the companion crate, out of this module's scope:**
-  `kmalloc`/`kzalloc`/`kvzalloc`/`kfree` (plus `kzmalloc`/`kvfree`
-  aliases) in `crates/linuxkpi/src/lib.rs`. The kernel crate does
-  not depend on that crate yet (integration step 3 above);
-  retention for those symbols is a property of wiring that
-  crate in, not of this in-kernel registry.
+- **Macros/inlines only:** `module_init`/`module_exit` are
+  intentionally not defined as macros (`module.h:11-14`), and
+  `THIS_MODULE`/`MODULE_*`, `container_of`, `INIT_WORK` and
+  friends, `netdev_priv`, list macros, etc. are macros/inlines
+  expanded at the driver call site.
+- **Rust-only helpers (not `#[no_mangle]` C ABI, excluded by the
+  inventory definition):** `timer::tick_update_cpu0` (already
+  rooted by the `vdso.rs` tick call), `workqueue::ensure_started`,
+  `netdevice::lookup_registered`. Private statics/side tables are
+  retained transitively through the anchored entry points.
+
+  (Updated at I6: `printk`, `pci_register_driver`/
+  `pci_unregister_driver`, `request_irq`/`free_irq`,
+  `init_waitqueue_head`, `kcalloc`/`kmalloc_array` and the companion
+  crate's allocator family are all defined and anchored now; the
+  older text claiming they were undefined was stale.)
 - **No symbol exists:** `module_init`/`module_exit` are
   intentionally not defined as macros (`module.h:11-14`), and
   `THIS_MODULE`/`MODULE_*`, `container_of`, `INIT_WORK` and
@@ -453,7 +465,7 @@ touched here). The first real compile is the parent's:
    casts, split the two statics into typed pointer anchors,
    e.g. `pub static JIFFIES_ANCHOR: *const u64 =
    core::ptr::addr_of!(super::timer::jiffies);`, and drop
-   `KPI_ANCHOR_COUNT` to 43.)
+   `KPI_ANCHOR_COUNT` to 68.)
 2. `nm` the built kernel (`target/x86_64-unknown-none/release/kernel`,
    per `crates/tools/src/builder.rs`): the anchor table itself
    must appear (`nm … | grep -i anchors`, `nm -C` demangles
@@ -496,3 +508,76 @@ Then rebuild (`build-kernel`) and re-run the `nm` loop above.
 A broader `KEEP(*(.text*))` was considered and rejected as the
 draft: it would retain all dead kernel text, not just the KPI
 surface.
+
+## Gfx/net driver-surface extension (kref/idr/NAPI/skb receive path)
+
+Appended by the gfx/net extension slice. New modules `kref.rs`, `idr.rs`,
+`napi.rs`; additions to `hooks.rs` and `netdevice.rs`; new headers
+`include/linux/kref.h` and `include/linux/idr.h`, plus growth in
+`kernel.h`, `slab.h`, `netdevice.h` and `skbuff.h`. Every new
+`#[unsafe(no_mangle)]` item is anchored (`KPI_ANCHOR_COUNT` 70 -> 152)
+and exported by name (`module/exports.rs`, phase-3 block) so a loadable
+module can resolve it.
+
+| Symbol(s) | Defined in | Semantics / documented divergence |
+|---|---|---|
+| `kref_init/get/get_unless_zero/put/read` | `kref.rs` | Real atomic refcount (Release/Acquire pairing; last put runs the release callback exactly once). Panics on zero-count get/put (use-after-free / underflow) and NULL. |
+| `idr_init/destroy/alloc/alloc_u32/find/get_next/remove/is_empty` | `idr.rs` | Real lowest-free-first id allocator over a heap `BTreeMap<u32, void*>` under a leaf lock. Caller serializes one idr (Linux contract). `end <= 0` = INT_MAX cap; ids above `u32::MAX` cannot be stored. |
+| `netif_napi_add/del`, `napi_enable/disable`, `napi_schedule(_prep)`, `napi_reschedule`, `napi_complete(_done)` | `napi.rs` | Poll is deferred onto the `system_wq` worker (process context) instead of the NET_RX softirq; SCHED/DISABLE/MISSED state machine closes the schedule-vs-complete race. No per-CPU softnet, GRO, RPS, busy-poll or threaded NAPI. `netif_napi_add` pre-spawns the worker so a later IRQ-context schedule never spawns a thread from IRQ. |
+| `eth_type_trans` | `netdevice.rs` | Parses the 14-byte Ethernet header, sets the appended `skb->protocol`/`skb->dev`, pulls the header and records the pulled length so the RX bridge can restore it. No mac/network-header tracking, pkt_type or RX checksum (fields do not exist); in-band VLAN untagging happens in the bridge (`rx_enqueue_skb`), where Linux's receive core does it, and the tag is stored kernel-side (`skb_vlan_tag_present`/`_get`). |
+| `netif_rx` | `netdevice.rs` | `NET_RX_SUCCESS`/`NET_RX_DROP`; copies into the kernel RX queue and frees the skb synchronously (no backlog/softirq), same model as `netif_receive_skb`. |
+| `netif_carrier_on/off/ok` | `netdevice.rs` | `carrier` word appended at offset 92 (struct stays 96 bytes); atomic on the Rust side, so `ok` is a symbol rather than a plain-read inline. |
+| `msleep` | `hooks.rs` | Parks on `PendingBlock::Sleep` in one-tick slices; warns and busy-waits instead of BUGging when called with IF masked or no thread (early-boot probe divergence). |
+| `usleep_range` | `hooks.rs` | Always busy-waits at least `min` via `kpi_udelay` (atomic-context legal); `max` accepted and ignored. |
+| `kmemdup`, `kstrdup`, `kstrndup` | `crates/linuxkpi/src/lib.rs` | Real copies over the kmalloc family (`checked_add` guard; NULL and zero-length rules documented there). Declared in `slab.h` since the shim has no `string.h`. |
+| `ioremap`, `ioremap_wc`, `read[bwlq]`, `write[bwlq]`, relaxed variants, `memcpy_fromio/toio`, `memset_io`, `in[bwl]`, `out[bwl]` | `io.rs` | HHDM mapping (`HHDM_BASE + phys`, permanent, `iounmap` no-op; cacheable limitation documented). MMIO = volatile natural-width loads/stores, NULL panics; port I/O forwards to the arch primitives. |
+| `pci_set_drvdata`, `pci_get_drvdata`, `pci_resource_start/len/flags` | `pci.rs` | Driver data stored in a fixed lock-free side table keyed by the `pci_dev` address (the pinned skeleton struct has no drvdata field; slots never recycle, documented). BAR resource queries decode the packed bdf on demand: start/len from the arch BAR read, flags `IORESOURCE_MEM`/`IORESOURCE_IO`/0. |
+| `gen_pool_create/add_virt/alloc/dma_alloc/free/virt_to_phys/destroy/size/avail` | `genalloc.rs` | Real first-fit pool with per-region phys tracking and coalescing that never crosses a region (DMA contiguity). Fixed tables; foreign/double free panic. `devm_gen_pool_create` remains (devres). |
+| `skb_push`, `skb_reserve`, `skb_headlen`, `skb_is_nonlinear` | `skbuff.h` (inline) | Fail-closed bounds checks against the head/cap invariant; no paged data exists, so `skb_is_nonlinear` is 0. |
+
+Layout changes (Rust const asserts in `netdevice.rs` are the pin):
+`sk_buff` 32 -> 40 bytes (`protocol`@28, `dev`@32), `net_device`
+stays 96 with `carrier`@92 filling the former tail padding.
+
+Still absent (deliberately, no silent stubs): the C-ABI `dma_fence`
+surface (`dma_fence_init/signal/wait/add_callback`, `dma_fence_ops`),
+`drm_gem`/`drm_mm`/dma-buf object cores, `sg_alloc_table`/scatterlist
+DMA, `ethtool_ops`, `skb_queue_*`/frag lists, `pci_alloc_irq_vectors`
+(MSI-X vector allocation generalised beyond the xHCI hand-programmed
+pattern), `napi_alloc_skb`, and `ida_*`. Each needs header growth plus
+kernel-side dispatch/state (not a one-line alias), and a fake success
+would violate the crate's fail-loudly rule; they are listed in
+`artifacts/kpi-gfx-net/REPORT.md` with the same plan.
+
+## vboxvideo-first priority (scope change, 2026-12-14)
+
+Graphics KPI work is prioritized for the stock Linux `vboxvideo` DRM driver
+(VirtualBox VBoxVGA/VBoxSVGA, PCI `80EE:BEEF`). Reading the public driver
+source shows its *KPI-visible* (non-DRM) needs are:
+
+- MMIO: `readl`/`writel` on the VRAM/guest-heap mapping (`vbox_irq.c`
+  host flags), `memcpy_fromio`/`memcpy_toio`/`memset_io` on HGSMI buffers.
+- Port I/O: `inl`/`inw`/`outw`/`outl` (VRAM size, VBE index/data,
+  HGSMI guest/host ports), plus `mb()`.
+- PCI: `pci_set_drvdata`/`pci_get_drvdata`, `pci_resource_start/len`,
+  `pcim_enable_device`, `pcim_request_region`, `pcim_iomap_range`,
+  `pcim_iounmap`.
+- Memory: `gen_pool_create`/`gen_pool_add_virt`/`gen_pool_dma_alloc`/
+  `gen_pool_virt_to_phys`/`gen_pool_free`/`gen_pool_destroy` for the HGSMI
+  guest heap (created by `devm_gen_pool_create`, which needs devres).
+- Sleeping/locking: `mutex_*` (already present), `msleep`/`usleep_range`,
+  `request_irq`/`free_irq` (present), `schedule_work`/`flush_work`/`INIT_WORK`
+  (present), `kref`/`idr` (used by the DRM core it links against).
+- Header macros: `clamp_t`, `U32_MAX`, `BIT`, `GENMASK`, `ALIGN`,
+  `DIV_ROUND_UP`, `__iomem`, `__force`, `__must_check`, `ERR_PTR`/`IS_ERR`.
+
+All of the above now exist (`io.rs`, `genalloc.rs`, `pci.rs`, `hooks.rs`,
+`kref.rs`, `idr.rs`, and the matching headers). **vboxvideo still cannot
+actually run**: the dominant remaining dependency is the Linux DRM core
+itself (`drm_dev_alloc`/`drm_dev_register`, `drm_gem_vram_helper` + TTM,
+atomic modeset helpers, fbdev client setup, `devm_drm_dev_alloc`), which does
+not exist in this kernel -- DragOS has its own Rust DRM/KMS implementation
+under `drivers/drm`, not a Linux DRM core. That is a separate, large
+milestone (`docs/superpowers/plans/2026-12-05-linuxkpi-drm-plan.md` items 4-6),
+not a symbol slice. vmwgfx (VMSVGA) would additionally need the whole TTM
+submission path and is *less* realistic than vboxvideo, not more.

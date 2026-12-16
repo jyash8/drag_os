@@ -26,6 +26,10 @@ typedef long long	s64;
  * hard-code that assumption. */
 typedef u64		dma_addr_t;
 
+/* Physical address / resource size (x86_64: both 64-bit). */
+typedef u64		phys_addr_t;
+typedef u64		resource_size_t;
+
 /* Allocation flags word (see slab.h for the GFP_* constants). */
 typedef unsigned int	gfp_t;
 
@@ -39,6 +43,86 @@ typedef unsigned int	gfp_t;
 typedef unsigned char	bool;
 #define true	1
 #define false	0
+#endif
+
+/*
+ * Compiler annotations stock Linux sources assume are already defined
+ * (public Linux API surface; upstream splits these over
+ * compiler_types.h / compiler_attributes.h). They are all empty or
+ * plain GCC/Clang attributes here: the address-space and lifetime
+ * annotations (__iomem, __user, __init, ...) carry no code-generation
+ * meaning on this kernel, and the attribute ones expand to the
+ * standard attribute syntax the KPI driver build's compiler accepts.
+ * Guarded individually so a driver that defines its own keeps it.
+ */
+#ifndef __iomem
+#define __iomem
+#endif
+#ifndef __user
+#define __user
+#endif
+#ifndef __kernel
+#define __kernel
+#endif
+#ifndef __force
+#define __force
+#endif
+#ifndef __init
+#define __init
+#endif
+#ifndef __exit
+#define __exit
+#endif
+#ifndef __initdata
+#define __initdata
+#endif
+#ifndef __must_check
+#define __must_check
+#endif
+#ifndef __maybe_unused
+#define __maybe_unused	__attribute__((unused))
+#endif
+#ifndef __always_inline
+#define __always_inline	inline __attribute__((always_inline))
+#endif
+#ifndef __packed
+#define __packed	__attribute__((packed))
+#endif
+#ifndef __aligned
+#define __aligned(x)	__attribute__((aligned(x)))
+#endif
+#ifndef __printf
+#define __printf(a, b)	__attribute__((format(printf, a, b)))
+#endif
+#ifndef __scanf
+#define __scanf(a, b)	__attribute__((format(scanf, a, b)))
+#endif
+#ifndef __attribute_const__
+#define __attribute_const__	__attribute__((const))
+#endif
+#ifndef __noreturn
+#define __noreturn	__attribute__((noreturn))
+#endif
+#ifndef __weak
+#define __weak		__attribute__((weak))
+#endif
+#ifndef noinline
+#define noinline	__attribute__((noinline))
+#endif
+#ifndef __acquires
+#define __acquires(x)
+#endif
+#ifndef __releases
+#define __releases(x)
+#endif
+#ifndef __cond_lock
+#define __cond_lock(x, c)	(c)
+#endif
+#ifndef __rcu
+#define __rcu
+#endif
+#ifndef __private
+#define __private
 #endif
 
 #endif /* _DRAGOS_LINUXKPI_LINUX_TYPES_H_ */

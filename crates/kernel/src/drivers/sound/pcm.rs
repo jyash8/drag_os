@@ -100,10 +100,22 @@ const ESTRPIPE: Errno = Errno(86);
 const O_NONBLOCK: u32 = 0o4000;
 const PROT_READ: u32 = 1;
 const PROT_WRITE: u32 = 2;
-/// mmap offsets of the status and control records: refused (ENXIO), so
-/// alsa-lib falls back to SYNC_PTR for every pointer update.
-pub const MMAP_OFFSET_STATUS: u64 = 0x8000_0000;
-pub const MMAP_OFFSET_CONTROL: u64 = 0x8100_0000;
+/// mmap(2) offsets (there is no MMAP ioctl in <sound/asound.h>: user space
+/// calls mmap(2), so none is invented here -- AGENTS.md §0).
+///
+/// The PCM data area is offset 0. The status and control records are refused
+/// with ENXIO: this runtime keeps them in kernel memory (`Rt`) and alsa-lib
+/// falls back to SYNC_PTR when their mmap fails, which is also why
+/// `INFO_MMAP` stays clear in the advertised info. Both the old and the new
+/// offset values are listed so the refusal is explicit for either alsa-lib
+/// vintage (asound.h picks old vs new by __KERNEL__).
+pub const MMAP_OFFSET_DATA: u64 = 0;
+pub const MMAP_OFFSET_STATUS_OLD: u64 = 0x8000_0000;
+pub const MMAP_OFFSET_CONTROL_OLD: u64 = 0x8100_0000;
+pub const MMAP_OFFSET_STATUS: u64 = 0x8200_0000;
+pub const MMAP_OFFSET_CONTROL: u64 = 0x8300_0000;
+/// Page granularity of mmap offsets and lengths (x86_64 4 KiB pages).
+const MMAP_PAGE: u64 = 4096;
 
 /// User address `arg + off`, or EFAULT when it would wrap.
 fn uaddr(arg: u64, off: u64) -> KResult<u64> { arg.checked_add(off).ok_or(EFAULT) }
@@ -161,6 +173,12 @@ pub trait Backend: Send + Sync {
     fn pointer(&self) -> usize;
     /// Extra delay in frames beyond the ring (FIFOs, host buffering).
     fn delay(&self) -> usize { 0 }
+    /// The application has `bytes` bytes queued ahead of the hardware
+    /// pointer (playback only; clamped to one ring buffer). Drivers that
+    /// consume the ring asynchronously (virtio-snd tx) use it to never
+    /// read frames the application has not written yet. Called with the
+    /// runtime spinlock held: implementations must not block or take it.
+    fn queued(&self, _bytes: u64) {}
 }
 
 /// Fixed facts about a substream (snd_pcm_info).
@@ -182,10 +200,9 @@ pub struct Meta {
 pub struct Ring { pfn: usize, npages: usize, bytes: usize }
 impl Ring {
     fn alloc(bytes: usize) -> Option<Ring> {
-        // DragOS: contiguous frames from the boot frame allocator, owned
-        // outright (no per-frame refcount — slice 0 has no mmap path, so
-        // nothing outlives the ring except in-flight transfers holding
-        // their own Arc<Ring>).
+        // DragOS: contiguous frames from the boot frame allocator. Every
+        // in-flight transfer and every data mapping holds its own
+        // Arc<Ring>, so the frames outlive the runtime's reference.
         let npages = bytes.div_ceil(4096).max(1);
         let phys = FRAME_ALLOCATOR.lock().alloc_pages(npages, 4096).ok()?;
         let va = (HHDM_BASE.0 + phys.0) as *mut u8;
@@ -200,12 +217,19 @@ impl Ring {
         if off.checked_add(len)? > self.bytes { return None }
         Some(unsafe { core::slice::from_raw_parts_mut((self.va() + off as u64) as *mut u8, len) })
     }
-    /// Page `idx` frame number (no reference taken: slice 0 exposes no
-    /// ring mmap path, so this is unreachable in practice).
+    /// Page `idx` frame number (no reference taken here). A data mapping
+    /// installs these frames into the user VMA; it holds its own
+    /// `Arc<Ring>`, so the frames stay allocated for the mapping's lifetime.
     fn page(&self, idx: u64) -> KResult<usize> {
         if idx >= self.npages as u64 { return Err(EFAULT) }
         Ok(self.pfn + idx as usize)
     }
+    /// Physical frame number of ring page `idx`, for the VMA installer.
+    /// Taking a PTE reference for each installed page is the installer's
+    /// job (AGENTS.md §16.10): the ring's own reference is one per frame.
+    pub fn page_pfn(&self, idx: u64) -> KResult<usize> { self.page(idx) }
+    /// Number of pages a data mapping covers at most.
+    pub fn npages(&self) -> usize { self.npages }
 }
 impl Drop for Ring {
     fn drop(&mut self) {
@@ -422,6 +446,7 @@ impl Substream {
             rt.audio_tstamp_ns = ((rt.hw_ptr_wrap + rt.hw_ptr) as u128 * 1_000_000_000 / rt.rate.max(1) as u128) as u64;
         }
         rt.delay = self.backend.delay() as u64;
+        self.notify_queued(rt);
         self.update_state(rt)
     }
     fn update_hw_ptr(&self, rt: &mut Rt) -> KResult<()> { self.update_hw_ptr0(rt, false) }
@@ -495,6 +520,7 @@ impl Substream {
         let mut rt = self.lock();
         self.do_reset(&mut rt);
         rt.appl_ptr = rt.hw_ptr;
+        self.notify_queued(&rt);
         rt.state = PREPARED; // like Linux's post_prepare: no wakeup
         Ok(0)
     }
@@ -653,7 +679,18 @@ impl Substream {
             else if (rt.boundary as i64 + diff) as u64 > rt.buffer_size { return Err(EINVAL) }
         }
         rt.appl_ptr = appl;
+        self.notify_queued(rt);
         Ok(())
+    }
+
+    /// Publish how much the application has queued ahead of the hardware
+    /// pointer to backends that DMA from the ring out-of-band.
+    fn notify_queued(&self, rt: &Rt) {
+        if !self.is_playback() || rt.boundary == 0 || rt.buffer_size == 0 { return }
+        let mut q = rt.appl_ptr as i64 - rt.hw_ptr as i64;
+        if q < 0 { q += rt.boundary as i64; }
+        let bytes = (q as u64).min(rt.buffer_size) * rt.frame_bytes() as u64;
+        self.backend.queued(bytes);
     }
 
     // ---------------- hw/sw params ----------------
@@ -739,6 +776,7 @@ impl Substream {
             while rt.boundary * 2 <= i64::MAX as u64 - rt.buffer_size { rt.boundary *= 2; }
             rt.ring = Some(ring);
             rt.state = SETUP;
+            self.notify_queued(&rt);
         }
         uaccess::copy_to_user(arg, &p.to_bytes())?;
         Ok(0)
@@ -1088,6 +1126,56 @@ impl Substream {
             let had = self.lock().state != OPEN;
             if had { let _ = self.backend.hw_free(); }
             *self.lock() = Rt::new();
+        }
+        self.put_user();
+    }
+
+    // ---------------- data mmap ----------------
+
+    /// snd_pcm_mmap_data, the kernel half: validate a data mapping of `len`
+    /// bytes at `offset` and hand back the ring it maps.
+    ///
+    /// The caller (the fd mmap dispatcher / VFS) installs
+    /// `Ring::page_pfn(0..npages)` into the user VMA, keeps this
+    /// `Arc<Ring>` for the mapping lifetime, and calls
+    /// [`Substream::mmap_release`] when the VMA is closed. `maps` gates
+    /// HW_PARAMS/HW_FREE (Linux's mmap_count) and the `users` reference
+    /// keeps the substream busy until the mapping is gone, so a mapped
+    /// buffer can neither be re-described nor its substream reopened.
+    pub fn mmap(&self, offset: u64, len: u64) -> KResult<(Arc<Ring>, u64)> {
+        if offset % MMAP_PAGE != 0 || len == 0 || len % MMAP_PAGE != 0 {
+            return Err(EINVAL);
+        }
+        if offset != MMAP_OFFSET_DATA {
+            // Status/control records (old and new offsets) are not mapped.
+            return Err(ENXIO);
+        }
+        let _op = self.op.lock();
+        let ring = {
+            let rt = self.lock();
+            if rt.state == OPEN {
+                return Err(EBADFD);
+            }
+            rt.ring.clone().ok_or(EBADFD)?
+        };
+        if len > ring.bytes() as u64 {
+            return Err(EINVAL);
+        }
+        self.maps.fetch_add(1, Ordering::AcqRel);
+        self.users.fetch_add(1, Ordering::AcqRel);
+        Ok((ring, len))
+    }
+
+    /// Drop one data mapping (the VMA close half of [`Substream::mmap`]).
+    /// The VFS must call it exactly once per successful mapping, after the
+    /// mapping's PTEs are gone, so the ring's frames are back to their
+    /// single owner reference before the mapping's `Arc<Ring>` drops.
+    /// Unbalanced calls are ignored rather than wrapping the counter: a
+    /// wrap would silently disable the HW_PARAMS/HW_FREE gate.
+    pub fn mmap_release(&self) {
+        if self.maps.fetch_sub(1, Ordering::AcqRel) == 0 {
+            self.maps.fetch_add(1, Ordering::AcqRel);
+            return;
         }
         self.put_user();
     }
