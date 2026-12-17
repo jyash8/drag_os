@@ -79,16 +79,30 @@ impl SyncObj {
         SyncObj { fence, points: BTreeMap::new(), signaled_point: 0, timeline }
     }
 
-    /// Binary SIGNAL (`drm_syncobj_assign_null_handle`): point 0 becomes
-    /// signaled. Any exported fd sharing this fence observes it.
-    pub fn signal(&self) {
+    /// Binary SIGNAL, in place: signals the binary fence.
+    ///
+    /// Same chain-dropping rule as [`SyncObj::signal_collect`] (prefer that
+    /// one when the caller holds the object lock: it defers fence callbacks
+    /// until the guard is dropped).
+    pub fn signal(&mut self) {
+        self.points.clear();
+        self.signaled_point = 0;
+        self.timeline = false;
         self.fence.signal();
     }
 
-    /// Binary SIGNAL without running fence callbacks under the syncobj lock:
-    /// returns the fence to signal once the caller has dropped the guard
+    /// Binary SIGNAL (`drm_syncobj_assign_null_handle`): point 0 becomes
+    /// signaled. Any exported fd sharing this fence observes it.
+    ///
+    /// `drm_syncobj_assign_null_handle` is `drm_syncobj_replace_fence(stub)`:
+    /// it destroys a `dma_fence_chain` like any binary replace, so the
+    /// timeline state goes too (same rule as [`SyncObj::add_point`] point 0).
+    /// Returns the fence to signal once the caller has dropped the guard
     /// (callbacks may take scheduler locks; see `arm_fence_wake`).
-    pub fn signal_collect(&self) -> Option<Arc<DmaFence>> {
+    pub fn signal_collect(&mut self) -> Option<Arc<DmaFence>> {
+        self.points.clear();
+        self.signaled_point = 0;
+        self.timeline = false;
         if self.fence.is_signaled() {
             None
         } else {
@@ -158,7 +172,16 @@ impl SyncObj {
     /// watermark.
     pub fn add_point(&mut self, point: u64, fence: Arc<DmaFence>) {
         if point == 0 {
+            // Linux `drm_syncobj_replace_fence`: the object's fence becomes
+            // `fence`, replacing any `dma_fence_chain` wholesale. "Timeline"
+            // is not a field upstream -- it is exactly "my fence is a
+            // chain" -- so a binary replace drops the timeline state with
+            // it. Keeping the old points would answer QUERY/TRANSFER from a
+            // timeline the object no longer has.
             self.fence = fence;
+            self.points.clear();
+            self.signaled_point = 0;
+            self.timeline = false;
             return;
         }
         self.timeline = true;
@@ -218,11 +241,21 @@ impl SyncObj {
     }
 
     /// Last signaled point (or last submitted point with `last_submitted`,
-    /// DRM_SYNCOBJ_QUERY_FLAG_LAST_SUBMITTED). `None` = binary object,
-    /// which Linux answers with `-EINVAL` for QUERY.
+    /// DRM_SYNCOBJ_QUERY_FLAG_LAST_SUBMITTED).
+    ///
+    /// Linux (`drm_syncobj_query_ioctl`) reports **0** for any syncobj whose
+    /// fence is not a `dma_fence_chain` -- a binary object, or a timeline
+    /// object after a binary replace (`drm_syncobj_replace_fence`). It does
+    /// not reject a binary handle: the old `None` here made the ioctl return
+    /// EINVAL for a query Linux serves.
+    ///
+    /// `None` is kept in the signature for the ioctl's EINVAL arm (a fence
+    /// that cannot be resolved), but is never returned today: this kernel
+    /// always carries a fence (see the field docs).
     pub fn query_point(&self, last_submitted: bool) -> Option<u64> {
         if !self.timeline {
-            return None;
+            // Non-chain fence: point 0, exactly like Linux's `else` branch.
+            return Some(0);
         }
         if last_submitted {
             return Some(
@@ -623,4 +656,58 @@ pub fn park_deadline(deadline: u64) -> u64 {
 /// Current TICKS in milliseconds.
 pub fn now_ticks() -> u64 {
     crate::time::TICKS.load(Ordering::Relaxed) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_on_binary_object_is_zero_not_einval() {
+        // drm_syncobj_query_ioctl: a non-chain fence answers point 0.
+        let so = SyncObj::new(false);
+        assert_eq!(so.query_point(false), Some(0));
+        assert_eq!(so.query_point(true), Some(0));
+        let signaled = SyncObj::new(true);
+        assert_eq!(signaled.query_point(false), Some(0));
+    }
+
+    #[test]
+    fn binary_replace_drops_timeline_state() {
+        // add_point(0, ..) is drm_syncobj_replace_fence: any chain is gone,
+        // so points the old timeline carried must not answer afterwards.
+        let mut so = SyncObj::new(false);
+        let f5 = Arc::new(DmaFence::new());
+        f5.signal();
+        so.add_point(5, f5);
+        assert_eq!(so.query_point(false), Some(5));
+        so.add_point(0, Arc::new(DmaFence::new()));
+        assert!(!so.timeline, "a binary replace leaves no chain");
+        assert_eq!(so.query_point(false), Some(0));
+        assert_eq!(so.find_fence(5), None, "old timeline point is gone");
+    }
+
+    #[test]
+    fn binary_signal_drops_timeline_state() {
+        // drm_syncobj_assign_null_handle is replace_fence(stub) too: a binary
+        // SIGNAL on a timeline object destroys the chain.
+        let mut so = SyncObj::new(false);
+        so.signal_point_collect(7);
+        assert_eq!(so.query_point(false), Some(7));
+        let to_signal = so.signal_collect().expect("binary fence not yet signaled");
+        to_signal.signal();
+        assert!(!so.timeline, "binary SIGNAL leaves no chain");
+        assert_eq!(so.query_point(false), Some(0), "no timeline point survives");
+        assert!(so.is_signaled());
+    }
+
+    #[test]
+    fn timeline_point_beyond_head_has_no_fence() {
+        // dma_fence_chain_find_seqno returns -EINVAL when the head seqno is
+        // below the requested point; the model answers with None.
+        let mut so = SyncObj::new(false);
+        so.signal_point_collect(3);
+        assert!(so.find_fence(3).is_some());
+        assert!(so.find_fence(4).is_none());
+    }
 }

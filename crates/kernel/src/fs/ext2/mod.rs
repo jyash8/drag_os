@@ -81,6 +81,18 @@ impl Ext2Fs {
     }
 
     pub fn update_superblock(&self) -> Result<(), ()> {
+        let sb = *self.superblock.lock();
+        self.update_superblock_locked(&sb)
+    }
+
+    /// Write `sb` into the on-disk superblock block.
+    ///
+    /// Callers that already hold the in-memory superblock lock (the
+    /// allocators) must use this variant, not `update_superblock`: the
+    /// read-modify-write of the superblock block then cannot interleave
+    /// with another allocation's, so two allocators cannot each write a
+    /// count derived from the same stale snapshot.
+    fn update_superblock_locked(&self, sb: &Superblock) -> Result<(), ()> {
         let sb_block = if self.block_size == 1024 { 1 } else { 0 };
         let sb_offset = if self.block_size == 1024 { 0 } else { 1024 };
 
@@ -91,7 +103,7 @@ impl Ext2Fs {
         unsafe {
             core::ptr::write_unaligned(
                 buf[sb_offset..].as_mut_ptr() as *mut Superblock,
-                *self.superblock.lock(),
+                *sb,
             );
         }
         self.write_block(sb_block, &buf)?;
@@ -140,14 +152,19 @@ impl Ext2Fs {
                                 }
                                 self.write_block(bg_desc_block, &bg_buf)?;
 
+                                // Keep the superblock guard: the bitmap
+                                // read-modify-write above, the descriptor
+                                // update and this count update form one
+                                // critical section, so two allocators can
+                                // never pick the same bit or write counts
+                                // from the same stale snapshot.
                                 sb.free_blocks_count -= 1;
-                                drop(sb);
-                                self.update_superblock()?;
+                                self.update_superblock_locked(&sb)?;
 
                                 let block = group * blocks_per_group
                                     + (byte_idx as u32 * 8)
                                     + bit_idx
-                                    + self.superblock.lock().first_data_block;
+                                    + sb.first_data_block;
 
                                 let mut zero_buf = Vec::new();
                                 zero_buf.resize(self.block_size as usize, 0);
@@ -205,9 +222,11 @@ impl Ext2Fs {
                                 }
                                 self.write_block(bg_desc_block, &bg_buf)?;
 
+                                // Same critical section as alloc_block: the
+                                // inode bitmap RMW and the count updates
+                                // stay under one superblock guard.
                                 sb.free_inodes_count -= 1;
-                                drop(sb);
-                                self.update_superblock()?;
+                                self.update_superblock_locked(&sb)?;
 
                                 // Inodes are 1-indexed
                                 let inode_num =

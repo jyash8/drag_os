@@ -2403,20 +2403,13 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     | crate::fs::vfs::VNode::InputMiceDevice { .. } => {
                         crate::drivers::keyboard::input_unregister(alloc::sync::Arc::as_ptr(&v) as usize);
                     }
-                    crate::fs::vfs::VNode::DmaBuf(dma_buf) => {
-                        // Copy rid out and drop the DmaBufFile guard
-                        // BEFORE the GPU lock: unref_resource takes
-                        // PENDING_UNREF (gpu.rs:1562) or spins in
-                        // send_command_raw (:1628) -- neither may run
-                        // under the dma-buf lock. GPU -> PENDING_UNREF
-                        // order matches reap_deferred_unrefs (:1579).
-                        let rid = { dma_buf.lock().res_id };
-                        if let Some(rid) = rid {
-                            if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
-                                g.unref_resource(rid);
-                            }
-                        }
-                    }
+                    // VNode::DmaBuf deliberately has no arm here: the fd
+                    // carries no res_id snapshot (always None) and its
+                    // DmaBufFile::Drop owns the fd's reference -- map pin,
+                    // manager refcount and deferred-close retry. The old arm
+                    // unref'd a host resource unconditionally, regardless of
+                    // framebuffer/import references, which could destroy a
+                    // live scanout; see artifacts/drm-prime/REPORT.md §5 M1.
                     _ => {}
                 }
                 crate::arch::x86_64::syscalls::fsio::release_ofd_flock_for_openfile(&v, &vnode_kind);
@@ -4192,10 +4185,19 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
                     )
                 };
                 if cs & 3 == 3 {
+                    // SAFETY: reads the stack pointer only.
+                    let rsp_at_check: u64 = unsafe {
+                        let r: u64;
+                        core::arch::asm!("mov {}, rsp", out(reg) r);
+                        r
+                    };
+                    let (guard_rsp, site, line) = mm_arc.read_acquire_info();
                     crate::dprintln!(
-                        "[mmtrail] TO-USER-RESUME with mm read held tid={} cs={:#x} user_rip={:#x}",
-                        tid, cs, rip
+                        "[mmtrail] TO-USER-RESUME with mm read held tid={} cs={:#x} user_rip={:#x} cur_rsp={:#x} guard_rsp={:#x} unwound={} acquired_at={}:{} purge_killed={}",
+                        tid, cs, rip, rsp_at_check, guard_rsp, rsp_at_check > guard_rsp,
+                        site, line, t.purge_killed
                     );
+                    let _ = ();
                     // Dump the current kernel stack upward (older frames):
                     // the return addresses reveal the non-unwinding path
                     // that leaked the guard. Symbolized offline.

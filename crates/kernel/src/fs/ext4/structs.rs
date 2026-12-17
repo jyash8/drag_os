@@ -334,6 +334,19 @@ impl Superblock {
         if inodes < 2 {
             return Err("no root inode");
         }
+        // The group descriptor table must fit inside the filesystem.
+        // read_group_desc addresses descriptor `g` as
+        // gdt_start + g * desc_size / block_size for every g < group_count;
+        // without this bound a corrupt block count keeps group_count huge
+        // and the last descriptors point past the end of the volume (every
+        // inode read in those groups then fails as EIO) -- or, before
+        // read_block's block-count check, into a data block that would be
+        // parsed as a descriptor.
+        let gdt_start = if bs == 1024 { 2u64 } else { 1u64 };
+        let gdt_blocks = (self.group_count() as u64 * dsize as u64).div_ceil(bs as u64);
+        if gdt_start + gdt_blocks > self.blocks_count() {
+            return Err("group descriptor table past end of filesystem");
+        }
         Ok(())
     }
 }
@@ -501,8 +514,15 @@ pub struct Inode {
 
 impl Inode {
     /// File size in bytes (64-bit combined).
+    ///
+    /// `i_size_high` overlays `i_dir_acl` for directories, and Linux only
+    /// honours it there when the filesystem advertises LARGEDIR
+    /// (`ext4_isize`: `S_ISDIR && ext4_has_feature_largedir`). LARGEDIR is
+    /// rejected at mount, so for a directory the high word is not part of
+    /// the size -- combining it turns a stray `i_dir_acl` value into an
+    /// absurd size that fails the directory scan.
     pub fn size(&self) -> u64 {
-        if self.is_regular() || self.is_dir() {
+        if self.is_regular() {
             (self.size_hi as u64) << 32 | self.size_lo as u64
         } else {
             self.size_lo as u64

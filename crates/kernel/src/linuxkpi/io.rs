@@ -1,20 +1,33 @@
-//! Kernel-side definitions for `include/linux/io.h`: `ioremap` over the
-//! HHDM, the MMIO accessor family, the C port-I/O names, and the I/O
-//! memory copy helpers. This is the low-level bus-access layer every
-//! hosted driver needs (vboxvideo uses `readl`/`writel` on its VRAM
-//! mapping, `inl`/`inw`/`outw`/`outl` for the VBE and HGSMI ports, and
+//! Kernel-side definitions for `include/linux/io.h`: `ioremap`, the
+//! MMIO accessor family, the C port-I/O names, and the I/O memory copy
+//! helpers. This is the low-level bus-access layer every hosted driver
+//! needs (vboxvideo uses `readl`/`writel` on its VRAM mapping,
+//! `inl`/`inw`/`outw`/`outl` for the VBE and HGSMI ports, and
 //! `memcpy_fromio`/`memcpy_toio`/`memset_io` on guest-heap buffers).
 //!
 //! # Mapping model (pinned)
 //!
-//! `ioremap(phys, size)` is `HHDM_BASE + phys` (AGENTS.md §16.5: all
-//! physical memory is already mapped). Nothing is allocated per mapping,
-//! so `iounmap` (defined in `pci.rs`, shared with `pci_iomap`) is a true
-//! no-op and `size` is accepted but unused. Documented limitation, same
-//! as `pci_iomap`: the HHDM mapping is cacheable, whereas MMIO normally
-//! wants uncached access. `ioremap_wc` is therefore identical (no PAT
-//! reprogramming); drivers observe correct *values* through volatile
-//! accesses, only performance/ordering hints are lost.
+//! `ioremap(phys, size)` installs a real uncached device mapping of
+//! `[phys, phys + size)` in the kernel device window
+//! (`memory::mmio::map_device_memory`; `KERNEL_MMIO_BASE =
+//! 0xFFFF_A000_0000_0000`) and returns its CPU address. It must never
+//! return an HHDM alias for a device range: HHDM is the direct map of
+//! the *RAM* memory map, and PCI MMIO BARs are not RAM, so
+//! `HHDM_BASE + bar_phys` is a non-present address whose first
+//! `readl` is a supervisor page fault (AGENTS.md §16.5 covers physical
+//! *memory*, not device windows). Physical address ranges that really
+//! are RAM remain available through `phys_to_virt`.
+//!
+//! Every mapping is recorded in a side table `(base, length)` so
+//! `iounmap` - whose C signature carries no length - can unmap exactly
+//! what was mapped. `iounmap` stays defined in `pci.rs` (it is a pinned
+//! exported symbol) and delegates here.
+//!
+//! PTEs are PRESENT | WRITABLE | NO_EXECUTE | MMIO | CACHE_DISABLE:
+//! strongly-ordered uncached access, which is what MMIO requires.
+//! `ioremap_wc` is identical because the kernel has no PAT window
+//! plumbing to express write-combining; that is a performance hint, not
+//! a correctness difference, and is documented rather than faked.
 //!
 //! # MMIO accessors
 //!
@@ -34,12 +47,23 @@
 //! existing `arch::x86_64::io` primitives. Value-first argument order,
 //! as in Linux's `<asm/io.h>` (`outb(value, port)`).
 //!
-//! No kernel lock is taken anywhere in this module (MMIO is caller
-//! serialized, as in Linux), so it adds no lock-order edge (§1).
+//! The only lock in this module is the `ioremap` side-table `SpinLock`,
+//! taken alone for a brief push/remove and never across the MMIO mapping
+//! calls or an accessor; MMIO itself is caller-serialized, as in Linux,
+//! so the module adds no lock-order edge (§1).
 
 use core::ffi::{c_int, c_void};
 
-/// Physical-to-HHDM translation shared by `ioremap` and the copy helpers.
+use alloc::vec::Vec;
+
+use shared::memory::address::{PAGE_SIZE, PhysAddr, VirtAddr};
+
+use crate::arch::sync::spinlock::SpinLock;
+use crate::memory::mmio::{map_device_memory, unmap_device_memory};
+
+/// Physical-to-HHDM translation for `phys_to_virt` (and only that): it is
+/// correct for addresses that belong to the RAM memory map, which HHDM
+/// maps. Device windows are not in that map - use `ioremap` for them.
 fn hhdm_ptr(phys: u64) -> *mut c_void {
     let hhdm = shared::boot::boot_info::HHDM_BASE.0;
     match hhdm.checked_add(phys) {
@@ -47,6 +71,24 @@ fn hhdm_ptr(phys: u64) -> *mut c_void {
         None => core::ptr::null_mut(),
     }
 }
+
+/// One live `ioremap` mapping: page-aligned base in the kernel MMIO
+/// window and its page-rounded length.
+#[derive(Clone, Copy)]
+struct MmioMapping {
+    base: u64,
+    len: usize,
+}
+
+/// Maximum simultaneously live `ioremap` mappings. Exhaustion is a NULL
+/// return (the C API has no other failure channel), never a silent alias.
+const MAX_MMIO_MAPPINGS: usize = 64;
+
+/// Side table for `iounmap`'s length recovery (see module docs). A leaf
+/// `SpinLock` taken alone: `map_device_memory`/`unmap_device_memory`
+/// (which may take `FRAME_ALLOCATOR`) are always called *outside* it, so
+/// it adds no lock-order edge (§1).
+static MMIO_MAPPINGS: SpinLock<Vec<MmioMapping>> = SpinLock::named("KPI_IOREMAP", Vec::new());
 
 /// Volatile MMIO read of `T`.
 ///
@@ -72,29 +114,84 @@ unsafe fn mmio_write<T>(addr: *mut c_void, value: T, who: &str) {
 }
 
 /// `void *ioremap(unsigned long phys_addr, unsigned long size)`
-/// (io.h) — map a physical range for CPU access. HHDM model (module
-/// docs): returns `HHDM_BASE + phys_addr`, or NULL on address overflow.
-/// Never fails otherwise; `size` is unused.
+/// (io.h) - map a physical device range for CPU access. Installs a fresh
+/// uncached device mapping in the kernel MMIO window (module docs) and
+/// returns its CPU address; never an HHDM alias of a device range.
+/// Handles an unaligned `phys_addr` by mapping the containing page(s)
+/// and returning `mapping + offset`. Returns NULL for `size == 0`,
+/// address overflow, a full mapping table, or a page-table allocation
+/// failure - every failure is honest, so a driver's `if (!addr)` error
+/// path runs instead of a later fault.
 ///
 /// # Safety (caller contract, per the header)
 /// `phys_addr` must name a device/memory range the caller is allowed to
 /// touch, and the returned pointer must only be used within `size`
-/// bytes (`iounmap` accepts it but frees nothing).
+/// bytes. Release it with `iounmap` when done.
 #[unsafe(no_mangle)]
-pub extern "C" fn ioremap(phys_addr: u64, _size: usize) -> *mut c_void {
-    hhdm_ptr(phys_addr)
+pub extern "C" fn ioremap(phys_addr: u64, size: usize) -> *mut c_void {
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
+    let page_mask = PAGE_SIZE - 1;
+    let base_phys = phys_addr & !page_mask;
+    let delta = phys_addr - base_phys;
+    let Some(span) = delta.checked_add(size as u64) else {
+        return core::ptr::null_mut();
+    };
+    let Some(map_len) = span.checked_add(page_mask).map(|end| end & !page_mask) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(virt) = map_device_memory(PhysAddr(base_phys), map_len as usize) else {
+        return core::ptr::null_mut();
+    };
+    let mut entries = MMIO_MAPPINGS.lock();
+    if entries.len() >= MAX_MMIO_MAPPINGS {
+        drop(entries);
+        unmap_device_memory(virt, map_len as usize);
+        return core::ptr::null_mut();
+    }
+    entries.push(MmioMapping {
+        base: virt.0,
+        len: map_len as usize,
+    });
+    drop(entries);
+    (virt.0 + delta) as *mut c_void
 }
 
 /// `void *ioremap_wc(unsigned long phys_addr, unsigned long size)`
-/// (io.h) — write-combining `ioremap`. In this KPI it is exactly
-/// `ioremap`: the HHDM mapping's cache attributes cannot be changed
-/// per-range without PAT window plumbing (documented limitation).
+/// (io.h) - write-combining `ioremap`. Identical to [`ioremap`] here:
+/// the kernel has no PAT plumbing to change a range's cache attribute,
+/// so the mapping is uncached (correct, just not write-combined).
 ///
 /// # Safety (caller contract)
 /// As `ioremap`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ioremap_wc(phys_addr: u64, size: usize) -> *mut c_void {
     ioremap(phys_addr, size)
+}
+
+/// Release a mapping made by [`ioremap`] (called from `pci.rs:iounmap`,
+/// which is the exported C symbol). The length is recovered from the
+/// side table; a pointer that is not inside a live mapping is ignored
+/// (Linux makes that UB - ignoring it is the safe direction and keeps
+/// the old "any value accepted" contract). The virtual range and its
+/// page-table frames are not recycled; the MMIO window only grows.
+pub(crate) fn release_mapping(addr: *mut c_void) {
+    if addr.is_null() {
+        return;
+    }
+    let target = addr as u64;
+    let mapping = {
+        let mut entries = MMIO_MAPPINGS.lock();
+        let Some(index) = entries
+            .iter()
+            .position(|m| target >= m.base && target < m.base + m.len as u64)
+        else {
+            return;
+        };
+        entries.remove(index)
+    };
+    unmap_device_memory(VirtAddr(mapping.base), mapping.len);
 }
 
 /// `u8 readb(const void *addr)` (io.h) — volatile 1-byte MMIO read.
@@ -381,10 +478,10 @@ pub extern "C" fn iowrite16_rep(addr: *mut c_void, buf: *const c_void, count: us
     }
 }
 
-/// `void *phys_to_virt(unsigned long address)` (io.h) - the CPU address of
-/// a physical address. Same HHDM model as [`ioremap`] (AGENTS.md §16.5:
-/// all physical memory is mapped), which is exactly what this forwards
-/// to; NULL only on address overflow.
+/// `void *phys_to_virt(unsigned long address)` (io.h) - the CPU address
+/// of a physical address in the direct map. Valid for RAM addresses
+/// (HHDM, AGENTS.md §16.5); a device BAR is not RAM, so drivers must
+/// `ioremap` it instead. NULL only on address overflow.
 #[unsafe(no_mangle)]
 pub extern "C" fn phys_to_virt(phys_addr: u64) -> *mut c_void {
     hhdm_ptr(phys_addr)

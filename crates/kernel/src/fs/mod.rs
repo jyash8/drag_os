@@ -31,12 +31,6 @@ pub mod udev;
 pub mod vfat;
 pub mod vfs;
 
-/// Static /proc/asound/cards content for ALSA card detection.
-static PROC_ASOUND_CARDS: &[u8] = b" 0 [AC97          ]: AC97 - Intel 82801AA-ICH\n                      Intel 82801AA-ICH with ALC203 at irq 5\n";
-static PROC_ASOUND_DEVICES: &[u8] = b"  0: [0- 0]: digital audio playback\n  1: [0- 0]: digital audio capture\n  3: [0- 0]: timer\n";
-static PROC_ASOUND_PCM: &[u8] = b"00-00: AC97 HiFi : AC97 HiFi : playback 1 : capture 1\n";
-static PROC_ASOUND_VERSION: &[u8] = b"Advanced Linux Sound Architecture Driver Version k6.1.0.\n";
-
 /// Runtime-loaded initrd (tar archive) placed in physical memory by the
 /// bootloader and exposed through HHDM. Set once during boot from
 /// `BootInfo.initrd`; `None` when the bootloader found no archive.
@@ -701,49 +695,22 @@ fn lookup_relative_to_checked_inner(
     if clean == "proc/self" {
         return Ok(VNode::Directory { name: "self".into(), cursor: 0 });
     }
-    // /proc/asound/* — minimal ALSA procfs for card detection
-    if clean == "proc/asound" || clean == "proc/asound/" {
-        return Ok(VNode::Directory { name: "asound".into(), cursor: 0 });
-    }
-    if clean == "proc/asound/cards" {
-        return Ok(VNode::InitrdFile {
-            data: PROC_ASOUND_CARDS,
-            cursor: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            mtime_sec: 0,
-        });
-    }
-    if clean == "proc/asound/devices" {
-        return Ok(VNode::InitrdFile {
-            data: PROC_ASOUND_DEVICES,
-            cursor: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            mtime_sec: 0,
-        });
-    }
-    if clean == "proc/asound/pcm" {
-        return Ok(VNode::InitrdFile {
-            data: PROC_ASOUND_PCM,
-            cursor: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            mtime_sec: 0,
-        });
-    }
-    if clean == "proc/asound/version" {
-        return Ok(VNode::InitrdFile {
-            data: PROC_ASOUND_VERSION,
-            cursor: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            mtime_sec: 0,
-        });
+    // /proc/asound/* - the same live sound-core registry view the mount-table
+    // procfs serves (fs/procfs.rs asound arm). This legacy arm is reached only
+    // when /proc is not mounted through the mount table (early boot, an
+    // unmounted /proc, or a bind mount shadowing it), so it must not keep a
+    // second, stale copy of the card list: delegate to the one procfs
+    // resolver. A card that is not registered has no entry, so a stale path
+    // is ENOENT rather than an invented device.
+    if clean == "proc/asound" || clean.starts_with("proc/asound/") {
+        let rel = clean.trim_start_matches("proc/");
+        return match procfs::resolve_proc(rel.trim_end_matches('/')) {
+            Some(pf) => Ok(VNode::FsNode {
+                node: Arc::new(pf),
+                cursor: 0,
+            }),
+            None => Err(LookupError::NotFound),
+        };
     }
     if clean.starts_with("proc/") {
         return Err(LookupError::NotFound);

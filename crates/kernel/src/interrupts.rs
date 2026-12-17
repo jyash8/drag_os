@@ -888,7 +888,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 // a mapping (heap/mmap region) or is a wild pointer.
                 let mut m = 0;
                 for v in vmas_dump.iter() {
-                    if m >= 64 {
+                    if m >= 120 {
                         break;
                     }
                     m += 1;
@@ -908,7 +908,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 ),
                 None => crate::println!("[ffsegvdiag]  rip {:#x} in no vma\n", rip),
             }
-            for v in vmas_dump.iter().filter(|v| v.start >= 0x7000_0000_0000).take(24) {
+            for v in vmas_dump.iter().filter(|v| v.start >= 0x7000_0000_0000).take(120) {
                 crate::println!(
                     "[ffsegvdiag]  lib {:#x}-{:#x} prot={} kind={:?}\n",
                     v.start, v.end, v.prot, v.kind

@@ -298,6 +298,17 @@ pub fn scan() {
                     }
                 }
 
+                // VirtIO-Sound (vendor 0x1AF4, modern device 0x1059).
+                // Registers its own ALSA card; the HDA ALSA card is already
+                // registered inside the HDA init above (sound::hda::register_card
+                // is called by HdaDriver::init_pci), so this is the only sound
+                // driver that needs a PCI-scan hook of its own.
+                if f.vendor_id() == 0x1AF4 && f.device_id() == 0x1059 {
+                    if crate::drivers::sound::virtio_snd::init_pci(bus, device, function) {
+                        crate::tprintln!("VirtIO-Sound detected via PCI");
+                    }
+                }
+
                 if base == 0x01 && sub == 0x06 {
                     if let Some(mut ahci) = crate::drivers::ahci::AhciDriver::init_pci(&f) {
                         if !ahci.ports.is_empty() {

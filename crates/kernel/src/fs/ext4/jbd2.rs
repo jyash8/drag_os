@@ -21,6 +21,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::Ext4Fs;
+use crate::fs::ext2::cache::HomeWrite;
 
 const JBD2_MAGIC: u32 = 0xC03B_3998;
 const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
@@ -151,7 +152,11 @@ pub struct Journal {
     start: u32,
     uuid: [u8; 16],
     uncheckpointed: u32,
-    uncheckpointed_home: BTreeMap<u64, alloc::vec::Vec<u8>>,
+    /// Home images of committed transactions, keyed by home block, with the
+    /// generation of the cache copy each was drained from. A late commit of
+    /// an older drain never replaces a newer pending image, and `checkpoint`
+    /// consults the cache's durable generation before writing one home.
+    uncheckpointed_home: BTreeMap<u64, (u64, alloc::vec::Vec<u8>)>,
 }
 
 /// Open `fs`'s journal, replaying committed transactions if dirty.
@@ -385,7 +390,7 @@ impl Journal {
     pub fn commit_tx(
         &mut self,
         fs: &Ext4Fs,
-        dirty: &BTreeMap<u64, Vec<u8>>,
+        dirty: &BTreeMap<u64, (u64, Vec<u8>)>,
         revokes: &[u64],
     ) -> Result<bool, ()> {
         if dirty.is_empty() && revokes.is_empty() {
@@ -418,15 +423,23 @@ impl Journal {
         if self.uncheckpointed + needed >= ring_cap / 4 {
             self.checkpoint(fs)?;
         }
-        // Transition clean -> active (`s_start = head`).
+        // Transition clean -> active (`s_start = head`). The activation
+        // superblock must be durable before the first ring block is
+        // overwritten, and the in-memory state must not get ahead of it: if
+        // the write fails and `start` stays non-zero in memory, every later
+        // commit skips the activation write while the on-disk journal still
+        // says clean -- the ring could then be reused under a clean journal
+        // and a crash would lose committed transactions silently.
         if self.start == 0 {
             self.start = self.head;
-            self.write_sb(fs)?;
-            fs.cache.flush_direct()?;
+            if self.write_sb(fs).is_err() || fs.cache.flush_direct().is_err() {
+                self.start = 0;
+                return Err(());
+            }
         }
         let seq = self.sequence;
         let mut cursor = self.head;
-        let entries: Vec<(u64, &Vec<u8>)> = dirty.iter().map(|(&k, v)| (k, v)).collect();
+        let entries: Vec<(u64, &(u64, Vec<u8>))> = dirty.iter().map(|(&k, v)| (k, v)).collect();
         let mut desc_buf = alloc::vec![0u8; bs];
         // 1. Descriptor block(s) + payload copies into the ring.
         for chunk in entries.chunks(max_tags_per_desc) {
@@ -436,11 +449,11 @@ impl Journal {
             put_be32(&mut desc_buf, 8, seq);
             let mut off = 12usize;
             for (idx, &(fs_blk, data)) in chunk.iter().enumerate() {
-                if data.len() != bs {
+                if data.1.len() != bs {
                     return Err(());
                 }
                 let mut flags = 0u16;
-                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
+                if data.1.len() >= 4 && be32(&data.1, 0) == JBD2_MAGIC {
                     flags |= JBD2_FLAG_ESCAPE;
                 }
                 if idx > 0 {
@@ -466,12 +479,12 @@ impl Journal {
             cursor = self.map.next_jblk(cursor);
             for &(_, data) in chunk {
                 let p = self.map.map_jblk(cursor)?;
-                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
-                    let mut copy = data.clone();
+                if data.1.len() >= 4 && be32(&data.1, 0) == JBD2_MAGIC {
+                    let mut copy = data.1.clone();
                     copy[0..4].fill(0);
                     fs.cache.write_direct(p as u32, &copy)?;
                 } else {
-                    fs.cache.write_direct(p as u32, data)?;
+                    fs.cache.write_direct(p as u32, &data.1)?;
                 }
                 cursor = self.map.next_jblk(cursor);
             }
@@ -517,7 +530,14 @@ impl Journal {
         self.head = cursor;
         self.uncheckpointed += needed;
         for &(fs_blk, data) in &entries {
-            self.uncheckpointed_home.insert(fs_blk, data.clone());
+            // A late commit of an older drain must not overwrite a newer
+            // pending image for the same home block.
+            match self.uncheckpointed_home.get(&fs_blk) {
+                Some((existing, _)) if *existing >= data.0 => {}
+                _ => {
+                    self.uncheckpointed_home.insert(fs_blk, (data.0, data.1.clone()));
+                }
+            }
         }
         if emit_revokes {
             for &fs_blk in revokes {
@@ -533,22 +553,65 @@ impl Journal {
 
     /// Write all checkpoint-pending blocks to their home locations and
     /// mark the journal clean (`s_start = 0`).
+    ///
+    /// Failure discipline: a home write that fails stays pending (the
+    /// transaction is still uncheckpointed) and the journal is not marked
+    /// clean. The journal superblock that publishes the clean state is
+    /// written before the in-memory state is cleared, and the clear is
+    /// rolled back if that write fails -- otherwise memory would say clean
+    /// while the disk still points into the ring, and the next commit would
+    /// skip the activation write and overwrite unreplayed transactions.
+    /// Home writes are idempotent, so a retry after a partial run is safe.
+    ///
+    /// Ordering with `BlockCache` writeback: each home image carries the
+    /// generation of the cache copy it was drained from, and
+    /// `BlockCache::checkpoint_write` takes the writeback mutex before
+    /// deciding. A cache copy newer than the image keeps it pending
+    /// (`HeldByCache`) and the journal active; an image already superseded
+    /// on the device is dropped (`AlreadyNewer`). Lock order:
+    /// `fs.journal` (held by the caller) -> `BlockCache` writeback ->
+    /// `BlockCache` inner -> limbo.
     pub fn checkpoint(&mut self, fs: &Ext4Fs) -> Result<(), ()> {
-        if !self.uncheckpointed_home.is_empty() {
-            let home = core::mem::take(&mut self.uncheckpointed_home);
-            for (blk, data) in &home {
-                fs.cache.write_direct(*blk as u32, data)?;
+        // Home writes first, entry by entry: an entry is removed only once
+        // its image is on the device or provably superseded, so a failure
+        // leaves the rest pending.
+        let mut held_by_cache = false;
+        while let Some((blk, (generation, data))) = self.uncheckpointed_home.pop_first() {
+            match fs.cache.checkpoint_write(blk as u32, generation, &data) {
+                Ok(HomeWrite::Written) | Ok(HomeWrite::AlreadyNewer) => {}
+                Ok(HomeWrite::HeldByCache) => {
+                    self.uncheckpointed_home.insert(blk, (generation, data));
+                    held_by_cache = true;
+                }
+                Err(()) => {
+                    self.uncheckpointed_home.insert(blk, (generation, data));
+                    return Err(());
+                }
             }
+        }
+        if held_by_cache {
+            // A newer cached version of a pending home block is not durable
+            // yet: keep the journal active so a retry resolves it.
+            return Ok(());
         }
         if self.start == 0 {
             self.uncheckpointed = 0;
             return Ok(());
         }
+        // All home blocks are on the device; make the clean superblock
+        // durable before forgetting the ring position in memory.
         fs.cache.flush_direct()?;
+        let (old_start, old_head, old_uncheckpointed) =
+            (self.start, self.head, self.uncheckpointed);
         self.start = 0;
         self.head = self.map.first;
         self.uncheckpointed = 0;
-        self.write_sb(fs)?;
+        if self.write_sb(fs).is_err() {
+            self.start = old_start;
+            self.head = old_head;
+            self.uncheckpointed = old_uncheckpointed;
+            return Err(());
+        }
         fs.cache.flush_direct()?;
         Ok(())
     }

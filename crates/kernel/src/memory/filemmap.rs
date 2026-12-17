@@ -476,7 +476,7 @@ fn read_vnode_snapshot(
 fn read_file_page(
     file: &alloc::sync::Arc<SpinLock<OpenFile>>,
     off: usize,
-    buf: &mut [u8; 4096],
+    buf: &mut [u8],
 ) -> Option<usize> {
     read_vnode_snapshot(file, off, buf, true)
 }
@@ -762,6 +762,165 @@ fn try_file_huge_promotion(
     crate::memory::space::try_huge_file_install(mm, cr2, cache_id, chunk_off, cow, HHDM_BASE.0)
 }
 
+/// Page content prepared for one file fault WITHOUT the mm lock held.
+///
+/// AGENTS.md §16.16: the mm READ guard must not be held across a
+/// block-device read that can park. [`preload_file_page`] runs before the
+/// install phase takes the read; [`file_demand_paging_fault`] then only
+/// installs.
+enum Preloaded {
+    /// Cacheable vnode: the preload holds ONE retained reference on
+    /// `(cache_id, page_offset)`. Holding it across the install is what
+    /// closes the eviction window (an evicted entry failed the fault, and an
+    /// instruction-fetch fault is fatal). The successful PTE install
+    /// consumes it; every other exit releases it.
+    Cached {
+        cache_id: u64,
+        page_offset: u64,
+        frame: shared::memory::address::PhysAddr,
+    },
+    /// Non-cacheable vnode: page bytes were read into `data[..len]`.
+    Direct { data: alloc::vec::Vec<u8>, len: usize },
+    /// Nothing preloaded (Mapped arm, or a fault-around neighbour
+    /// install): the install phase may only take the cache-hit path.
+    None,
+    /// Preload failed (beyond EOF, read error, OOM): the fault must fail.
+    Failed,
+}
+
+/// Loads the faulting page into the DSO cache (cacheable vnode) or into
+/// [`Preloaded::Direct`] (non-cacheable vnode) with NO mm lock held.
+///
+/// This is where the file / block-device I/O happens, so it may park
+/// (`read_file_page` → `BLK_DEV` → blk park); the caller installs
+/// afterwards under a re-acquired mm READ with identity revalidation.
+/// The only locks taken here are spinlocks (`OpenFile`, `DSO_CACHE`,
+/// `FRAME_ALLOCATOR`), never held across a park.
+fn preload_file_page(snap: &FileSnap, cr2: u64) -> Preloaded {
+    let FileSnap::File { file, vma_off, page } = snap else {
+        return Preloaded::None;
+    };
+    // Overflow-checked file offset: vma_off + page * PAGE_SIZE.
+    let page_byte_off = match page.checked_mul(PAGE_SIZE) {
+        Some(v) => v,
+        None => return Preloaded::Failed,
+    };
+    let file_off = match vma_off.checked_add(page_byte_off) {
+        Some(v) => v as usize,
+        None => return Preloaded::Failed,
+    };
+
+    let Some(cache_id) = vnode_cache_id(&file.lock().vnode) else {
+        // Non-cacheable vnode: read the page directly, outside the guard.
+        if (file_off as u64) >= file_size_of(file) {
+            return Preloaded::Failed;
+        }
+        let mut data = alloc::vec![0u8; 4096];
+        return match read_file_page(file, file_off, &mut data) {
+            Some(len) => Preloaded::Direct { data, len },
+            None => Preloaded::Failed,
+        };
+    };
+    let page_offset = align_down(file_off as u64, PAGE_SIZE);
+    // Already resident (the fault-around prefetch normally filled it): no
+    // I/O at all.
+    if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_offset) {
+        return Preloaded::Cached { cache_id, page_offset, frame };
+    }
+    // Beyond-EOF fault: Linux delivers SIGBUS; we fail the fault
+    // (handler delivers SIGSEGV — closest available signal). A
+    // page starting at/after EOF must not become a zero page.
+    // Partial last pages still zero-fill via read_file_page.
+    let fsize = file_size_of(file);
+    if (file_off as u64) >= fsize {
+        crate::dprintln!("[filefault] beyond-eof cr2={:#x} off={:#x} fsize={:#x}", cr2, file_off, fsize);
+        return Preloaded::Failed;
+    }
+
+    // Miss: read the block (may park here, no mm lock held), allocate a
+    // fresh frame, and insert it into the cache. `retain` returns the
+    // canonical frame; if a concurrent fault inserted the same
+    // (inode, offset) first, free ours.
+    let mut buf = [0u8; 4096];
+    if read_file_page(file, file_off, &mut buf).is_none() {
+        // The read failed. Mapping the (zeroed) buffer as if it were the
+        // file's content hands the program silent garbage: the dynamic
+        // loader, for one, parses the zeros and dereferences a null
+        // pointer. Fail the fault instead, so the program sees the error.
+        crate::dprintln!("[filefault] read failed cr2={:#x} off={:#x}", cr2, file_off);
+        return Preloaded::Failed;
+    }
+    // FileNode used for dirty write-back; None for Initrd/BlockFile (static).
+    let cache_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> =
+        match &file.lock().vnode {
+            VNode::FsNode { node, .. } => Some(node.clone()),
+            _ => None,
+        };
+
+    let new_frame = {
+        // No-preempt across acquire+alloc+copy+guard-drop: the
+        // trait guard drops at alloc_pages return, before this
+        // FRAME guard drops -- a tick in that window deschedules
+        // the holder with FRAME held (v122 FF deadlock shape).
+        let _np = crate::memory::frame::FrameNoPreempt::new();
+        let f = {
+            let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
+            match alloc.alloc_pages(1, PAGE_SIZE) {
+                Ok(f) => f,
+                Err(_) => {
+                    // OOM: evict cold DSO cache entries (refs == 0) and
+                    // return their frames to the allocator, then retry.
+                    // Drop FRAME_ALLOCATOR first to avoid holding it across
+                    // the DSO_CACHE lock (lock ordering).
+                    drop(alloc);
+                    let evicted = dsocache::evict_lru(256);
+                    crate::dprintln!(
+                        "[filemmap] OOM evicted {} DSO cache frames",
+                        evicted.len()
+                    );
+                    let mut alloc2 = crate::memory::FRAME_ALLOCATOR.lock();
+                    for fr in &evicted {
+                        alloc2.dealloc_pages(*fr, 1);
+                    }
+                    match alloc2.alloc_pages(1, PAGE_SIZE) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            let (total, usable) = alloc2.memory_stats();
+                            let (allocs, deallocs) = alloc2.alloc_stats();
+                            crate::println!(
+                                "[filemmap] FATAL OOM: total_bytes={} usable_bytes={} allocs={} deallocs={} dso_cache_len={} free_frames={} mmap_regions={}",
+                                total, usable, allocs, deallocs,
+                                dsocache::cache_len(),
+                                alloc2.free_frames(),
+                                alloc2.memory_map().len()
+                            );
+                            // Graceful (Ferrite shape): fail the
+                            // fault -> SIGSEGV to the guest thread
+                            // instead of panicking the kernel on
+                            // guest memory pressure.
+                            return Preloaded::Failed;
+                        }
+                    }
+                }
+            }
+        };
+        let dst = (f + HHDM_BASE.0).as_mut_ptr::<u8>();
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, PAGE_SIZE as usize);
+        }
+        f
+    };
+
+    let canonical = dsocache::retain(cache_id, page_offset, new_frame, cache_node);
+    if canonical != new_frame {
+        let _np = crate::memory::frame::FrameNoPreempt::new();
+        let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
+        alloc.dealloc_pages(new_frame, 1);
+        drop(alloc);
+    }
+    Preloaded::Cached { cache_id, page_offset, frame: canonical }
+}
+
 fn file_demand_paging_fault(
     mm: &Arc<crate::memory::vma::Mm>,
     snap: &FileSnap,
@@ -769,6 +928,7 @@ fn file_demand_paging_fault(
     is_private: bool,
     cr2: u64,
     verify: bool,
+    pre: &Preloaded,
 ) -> bool {
     // File-THP v1 (gated identically to anon THP inside
     // `space::try_huge_file_install`, which checks THP_ENABLED
@@ -777,6 +937,9 @@ fn file_demand_paging_fault(
     // before the single-page install so a win takes no per-page
     // refs here; any decline runs the unchanged path below.
     if is_private && try_file_huge_promotion(mm, snap, prot, cr2, verify) {
+        if let Preloaded::Cached { cache_id, page_offset, .. } = pre {
+            drop_cache_ref(*cache_id, *page_offset);
+        }
         return true;
     }
     if let FileSnap::Mapped { inode, vma_off, page } = snap {
@@ -853,12 +1016,6 @@ fn file_demand_paging_fault(
     };
 
     let cache_id = vnode_cache_id(&file.lock().vnode);
-    // FileNode used for dirty write-back; None for Initrd/BlockFile (static).
-    let cache_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> =
-        match &file.lock().vnode {
-            VNode::FsNode { node, .. } => Some(node.clone()),
-            _ => None,
-        };
     let page_offset = align_down(file_off as u64, PAGE_SIZE);
     // See the Mapped arm above: never install MAP_PRIVATE writable on the
     // shared cache frame, even briefly.
@@ -868,8 +1025,14 @@ fn file_demand_paging_fault(
     if let Some(cache_id) = cache_id {
         let is_cow = is_private && (prot & crate::memory::vma::PROT_WRITE) != 0;
 
-        // Hit: map the cached frame; the DSO cache owns its lifecycle.
-        if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_offset) {
+        // Hit: map the cached frame. A preload reference for exactly this
+        // identity is used as-is (no lookup window); otherwise look up.
+        let preloaded_frame = match pre {
+            Preloaded::Cached { cache_id: cid, page_offset: off, frame } if *cid == cache_id && *off == page_offset => Some(*frame),
+            _ => None,
+        };
+        let hit = preloaded_frame.or_else(|| dsocache::lookup_and_retain(cache_id, page_offset));
+        if let Some(frame) = hit {
             if verify && !reverified(mm, cr2, snap) {
                 crate::dprintln!("[filefault] hit reverify failed cr2={:#x} off={:#x}", cr2, file_off);
                 drop_cache_ref(cache_id, page_offset);
@@ -911,125 +1074,29 @@ fn file_demand_paging_fault(
             }
         }
 
-        // Miss: read the block, allocate a fresh frame, insert it into the
-        // cache, then map it. `retain` returns the canonical frame; if a
-        // concurrent fault inserted the same (inode, offset) first, free ours.
-        let mut frame = [0u8; 4096];
-        if read_file_page(file, file_off, &mut frame).is_none() {
-            // The read failed. Mapping the (zeroed) buffer as if it were the
-            // file's content hands the program silent garbage: the dynamic
-            // loader, for one, parses the zeros and dereferences a null
-            // pointer. Fail the fault instead, so the program sees the error.
-            crate::dprintln!("[filefault] read failed cr2={:#x} off={:#x}", cr2, file_off);
-            return false;
+        // Miss: never read the file here. The mm READ is held and a
+        // device read would park under it (AGENTS.md §16.16); the read
+        // happened in `preload_file_page` before the guard was
+        // re-acquired. A miss now means the preloaded entry was evicted
+        // in between, or this is a fault-around neighbour install
+        // (best-effort: a later touch faults again as a primary).
+        if let Preloaded::Cached { cache_id: cid, page_offset: off, .. } = pre {
+            crate::dprintln!("[filefault] preload identity mismatch before install cr2={:#x} off={:#x}", cr2, file_off);
+            drop_cache_ref(*cid, *off);
         }
-        // Re-verify VMA identity after I/O (Ferrite same_file/same_idx):
-        // if the mapping changed under us, fail the fault rather than
-        // installing this page into a different file/offset.
-        if verify && !reverified(mm, cr2, snap) {
-            crate::dprintln!("[filefault] reverify failed cr2={:#x} off={:#x}", cr2, file_off);
-            return false;
-        }
-
-        let new_frame = {
-            // No-preempt across acquire+alloc+copy+guard-drop: the
-            // trait guard drops at alloc_pages return, before this
-            // FRAME guard drops -- a tick in that window deschedules
-            // the holder with FRAME held (v122 FF deadlock shape).
-            let _np = crate::memory::frame::FrameNoPreempt::new();
-            let f = {
-                let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-                match alloc.alloc_pages(1, PAGE_SIZE) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        // OOM: evict cold DSO cache entries (refs == 0) and
-                        // return their frames to the allocator, then retry.
-                        // Drop FRAME_ALLOCATOR first to avoid holding it across
-                        // the DSO_CACHE lock (lock ordering).
-                        drop(alloc);
-                        let evicted = dsocache::evict_lru(256);
-                        crate::dprintln!(
-                            "[filemmap] OOM evicted {} DSO cache frames",
-                            evicted.len()
-                        );
-                        let mut alloc2 = crate::memory::FRAME_ALLOCATOR.lock();
-                        for fr in &evicted {
-                            alloc2.dealloc_pages(*fr, 1);
-                        }
-                        match alloc2.alloc_pages(1, PAGE_SIZE) {
-                            Ok(f) => f,
-                            Err(_) => {
-                                let (total, usable) = alloc2.memory_stats();
-                                let (allocs, deallocs) = alloc2.alloc_stats();
-                                crate::println!(
-                                    "[filemmap] FATAL OOM: total_bytes={} usable_bytes={} allocs={} deallocs={} dso_cache_len={} free_frames={} mmap_regions={}",
-                                    total, usable, allocs, deallocs,
-                                    dsocache::cache_len(),
-                                    alloc2.free_frames(),
-                                    alloc2.memory_map().len()
-                                );
-                                // Graceful (Ferrite shape): fail the
-                                // fault -> SIGSEGV to the guest thread
-                                // instead of panicking the kernel on
-                                // guest memory pressure.
-                                return false;
-                            }
-                        }
-                    }
-                }
-            };
-            let dst = (f + HHDM_BASE.0).as_mut_ptr::<u8>();
-            unsafe {
-                core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, PAGE_SIZE as usize);
-            }
-            f
-        };
-
-        let canonical = dsocache::retain(cache_id, page_offset, new_frame, cache_node);
-        if canonical != new_frame {
-            let _np = crate::memory::frame::FrameNoPreempt::new();
-            let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
-            alloc.dealloc_pages(new_frame, 1);
-            drop(alloc);
-        }
-
-        match demand_paging_fault_use_frame(cr2, canonical, flags, HHDM_BASE.0) {
-            1 => {
-                if !is_private {
-                    dsocache::mark_shared(cache_id, page_offset);
-                }
-                if is_cow {
-                    mark_cow(cr2, HHDM_BASE.0);
-                }
-                return true;
-            }
-            // Resident private/COW frame already correct: undo the
-            // retain ref (the PTE does not hold our canonical frame).
-            2 => {
-                drop_cache_ref(cache_id, page_offset);
-                return true;
-            }
-            _ => {}
-        }
-
-        // PTE install failed; undo the ref we just took.
-        drop_cache_ref(cache_id, page_offset);
         return false;
     }
 
-    // Non-cacheable vnode: per-process fresh frame, zero-fill tail beyond EOF.
-    if (file_off as u64) >= file_size_of(file) {
+    // Non-cacheable vnode: the page bytes were read by
+    // `preload_file_page` outside the guard; install them here under the
+    // read. A neighbour install (Preloaded::None) has nothing to install.
+    let Preloaded::Direct { data, len } = pre else {
         return false;
-    }
-    let mut frame = [0u8; 4096];
-    let read = match read_file_page(file, file_off, &mut frame) {
-        Some(n) => n,
-        None => return false,
     };
     if verify && !reverified(mm, cr2, snap) {
         return false;
     }
-    let ok = demand_paging_fault_with_source(Some(mm), cr2, HHDM_BASE.0, Some(&frame[..read]));
+    let ok = demand_paging_fault_with_source(Some(mm), cr2, HHDM_BASE.0, Some(&data[..*len]));
 
     if !ok {
         return false;
@@ -1057,9 +1124,11 @@ pub enum DispatchRes {
 /// `Mm` has a file VMA covering `cr2`. `mm` is captured ONCE by the
 /// caller (page-fault handler) and threaded through; when None
 /// (validate_user_range contexts) it is resolved via the fault stash
-/// (`fault_mm_arc`). The mm-read lock taken here excludes every VMA
-/// mutator, so snapshots/reverification read the table under only the
-/// brief `Mm.vmas` spinlock — no `process.lock()` on the fault path.
+/// (`fault_mm_arc`). The mm-read lock is taken only around the VMA
+/// snapshot and the install phase (never across the page I/O, see
+/// `preload_file_page`); while held it excludes every VMA mutator, so
+/// snapshots/reverification read the table under only the brief
+/// `Mm.vmas` spinlock — no `process.lock()` on the fault path.
 pub fn dispatch_demand_fault(
     mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,
@@ -1099,15 +1168,21 @@ pub fn dispatch_demand_fault(
         prefetch_fault_block(&snap, cr2);
         drop(_pf_pre);
     }
-    // Re-acquire for the cache insert / PTE install. The VMA may have
-    // changed while unlocked: revalidate the snapshot identity and fail
-    // closed instead of installing into a different mapping.
+    // Load the faulting page into the DSO cache (or a direct buffer) with
+    // NO mm lock held: this read can park on the block device, and a
+    // parked reader that gets purged never unwinds its guard (AGENTS.md
+    // §16.16). The install phase below re-acquires the read and
+    // revalidates the snapshot identity before touching the PTE.
+    let pre = preload_file_page(&snap, cr2);
+    // Re-acquire for the PTE install. The VMA may have changed while
+    // unlocked: revalidate the snapshot identity and fail closed instead
+    // of installing into a different mapping.
     let _mm_guard = mm_arc.as_ref().map(|l| l.read());
     if !reverified(mm, cr2, &snap) {
         crate::dprintln!("[filefault] dispatch reverify failed cr2={:#x}", cr2);
         return DispatchRes::Failed;
     }
-    if file_demand_paging_fault(mm, &snap, prot, is_private, cr2, true) {
+    if file_demand_paging_fault(mm, &snap, prot, is_private, cr2, true, &pre) {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
         // of the 64 KiB block containing the faulting page. Sequential
         // access (the common case) turns 16 faults + driver round-trips
@@ -1127,8 +1202,8 @@ pub fn dispatch_demand_fault(
             // walk) avoids the full cache-retain + install-call +
             // release round-trip per present neighbour. CR3 here is
             // the faulting mm's by dispatch contract (PF context /
-            // fault stash), and the mm-read lock held across the
-            // whole dispatch keeps prot/presence stable.
+            // fault stash), and the mm-read lock held across this
+            // install phase keeps prot/presence stable.
             if crate::memory::space::probe_leaf_pte(
                 crate::arch::x86_64::cpu::read_cr3(),
                 addr,
@@ -1140,7 +1215,7 @@ pub fn dispatch_demand_fault(
             // Neighbour contention just skips this neighbour (the faulting
             // page itself was already handled above).
             // Derived snapshot (fast path): the mm-read lock is held
-            // across the whole dispatch, so the primary VMA cannot
+            // across this install phase, so the primary VMA cannot
             // change under us; neighbours inside its bounds reuse its
             // snap with an adjusted page index and skip both the VMA
             // rescan and the per-install reverify. Out-of-bounds
@@ -1203,7 +1278,18 @@ pub fn dispatch_demand_fault(
                 FileSnap::Mapped { .. } => false,
             };
             if !past_eof
-                && !file_demand_paging_fault(mm, use_snap, prot2, is_private2, addr, use_verify)
+                && !file_demand_paging_fault(
+                    mm,
+                    use_snap,
+                    prot2,
+                    is_private2,
+                    addr,
+                    use_verify,
+                    // Neighbours never preload: the mm READ is held here, so a
+                    // cache miss must skip (best-effort) rather than read
+                    // (AGENTS.md §16.16).
+                    &Preloaded::None,
+                )
             {
                 #[cfg(feature = "dsp_verbose")]
                 crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
@@ -1226,6 +1312,13 @@ pub fn dispatch_demand_fault(
 /// Frame-based FILE_CACHE writeback (shared-dirty only; see the
 /// poisoning note in the body). Drops NO reference: callers
 /// put_page the PTE reference separately (unified PageMeta refcount).
+///
+/// NOTE (AGENTS.md §16.16): `node.write_at` below can park on the
+/// journal, so callers must not hold the mm lock across this call.
+/// Outstanding violations outside this file: `space.rs:2565`
+/// (`cow_write_fault` holds mm READ) and `space.rs:582` /
+/// `space.rs:4039` (mm WRITE held in teardown / unmap). Tracked in
+/// `artifacts/mm-hold-fix/REPORT.md`.
 pub fn writeback_file_page(frame: u64, dirty: bool) {
     let Some((inode, page_offset)) = crate::memory::dsocache::FRAME_TO_KEY.lock().get(&frame).copied()
     else {

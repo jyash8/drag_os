@@ -1676,7 +1676,7 @@ pub(super) fn sys_execveat(dirfd: i32, path_ptr: u64, argv_ptr: u64, envp_ptr: u
 
 fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     let _span = crate::prof::span(crate::prof::P::Execve);
-    crate::print!("[execve] starting path={}\n", path);
+    crate::print!("[execve] starting pid={} tid={} path={}\n", crate::tasks::get_current_pid(), crate::tasks::fault_tid(), path);
     let argv = if arg2 == 0 {
         Vec::new()
     } else {
@@ -2024,7 +2024,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     crate::tasks::fault_stash_set(&t);
     crate::tasks::set_current_thread(Some(t));
 
-    crate::print!("[execve] destroying old cr3={:?}...\n", old_cr3_to_destroy);
+    crate::print!("[execve] pid={} destroying old cr3={:?}...\n", crate::tasks::get_current_pid(), old_cr3_to_destroy);
     if old_cr3_to_destroy != shared::memory::address::PhysAddr(0) {
         // Belt-and-suspenders (exec W1): flush every core's TLB for
         // the OLD cr3 BEFORE freeing its frames. The barrier above
@@ -2041,7 +2041,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             crate::memory::space::destroy_address_space_with_vmas(old_cr3_to_destroy, pre_exec_vmas.as_ref());
         }
     }
-    crate::print!("[execve] destroyed old cr3, jumping to user\n");
+    crate::print!("[execve] pid={} destroyed old cr3, jumping to user\n", crate::tasks::get_current_pid());
 
     // CLONE_VFORK: the child has a new image — release the suspended
     // parent now (audit C1): after cloexec teardown and old-CR3 free,

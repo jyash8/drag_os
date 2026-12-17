@@ -158,15 +158,23 @@ pub fn blk_drain_orphans() {
     let Some(dev) = guard.as_mut() else {
         return;
     };
+    // Quarantined requests first: consuming their completion here is what
+    // returns the slot to service (`drain_quarantine` drops the entry and
+    // clears the outstanding bit), so the drains below cannot consume that
+    // completion first and leave the quarantine unobservable.
+    dev.drain_quarantine();
     let bits = BLK_OUTSTANDING_HEADS.load(Ordering::Relaxed);
     for head in 1..32u16 {
         if (bits >> head) & 1 == 1 {
-            let _ = dev.queue.try_wait_for(head);
+            if dev.queue.try_wait_for(head).is_some() {
+                clear_blk_outstanding(head);
+            }
         }
     }
     for _ in 0..128 {
         match dev.queue.try_wait() {
-            Some(_) => continue,
+            Some(Ok(_)) => clear_blk_outstanding(0),
+            Some(Err(_)) => continue,
             None => break,
         }
     }
@@ -315,6 +323,25 @@ struct InFlight {
     chunk_len: usize,
 }
 
+/// One timed-out request whose completion has not been observed yet.
+///
+/// A timeout means the device may still own the descriptor chain rooted
+/// at `head` and may still DMA into the slot's header/bounce buffers.
+/// Releasing the head (or reusing the slot) would let a later request
+/// overwrite that memory while the device writes into it, and the late
+/// completion would then corrupt an unrelated request. Instead the pair
+/// is recorded here: the head stays `in_flight` (so `alloc_head` skips
+/// it), the outstanding bit stays set (the INTx peek uses it), and the
+/// slot is skipped by every submit path until `drain_quarantine` observes
+/// the head's completion -- `try_wait_for`/`try_wait` release the head as
+/// part of that consume -- or the device is reset. `head == 0` is the
+/// legacy single-flight chain; its slot is always 0.
+#[derive(Clone, Copy)]
+struct Quarantine {
+    head: u16,
+    slot: usize,
+}
+
 pub struct VirtioBlk {
     queue: VirtQueue,
     /// `slots[0]` doubles as the legacy single-flight buffers;
@@ -323,6 +350,12 @@ pub struct VirtioBlk {
     /// best-effort past the first): depth degrades gracefully and
     /// a single slot is exactly the pre-pipelining device.
     slots: Vec<BlkSlot>,
+    /// Timed-out requests awaiting their (possibly late) completion,
+    /// keyed by slot: a quarantined slot is never resubmitted, so at most
+    /// one entry per slot can exist. Entries are dropped only when the
+    /// completion is consumed (which releases the head) -- a device reset
+    /// would be the only other legitimate clear.
+    quarantined: [Option<Quarantine>; BLK_PIPELINE_DEPTH],
     capacity: u64,
 }
 
@@ -441,12 +474,103 @@ impl VirtioBlk {
         Some(Self {
             queue,
             slots,
+            quarantined: [None; BLK_PIPELINE_DEPTH],
             capacity,
         })
     }
 
     pub fn capacity(&self) -> u64 {
         self.capacity
+    }
+
+    /// True when `slot` timed out and its late completion has not been
+    /// observed: the device may still DMA into it, so it is out of service.
+    fn slot_quarantined(&self, slot: usize) -> bool {
+        self.quarantined.iter().flatten().any(|q| q.slot == slot)
+    }
+
+    /// Slots usable right now (quarantined slots are out of service).
+    fn free_slot_count(&self) -> usize {
+        (0..self.slots.len())
+            .filter(|&s| !self.slot_quarantined(s))
+            .count()
+    }
+
+    /// The `nth` usable slot in index order, if any.
+    fn nth_free_slot(&self, nth: usize) -> Option<usize> {
+        (0..self.slots.len())
+            .filter(|&s| !self.slot_quarantined(s))
+            .nth(nth)
+    }
+
+    /// Record that `slot`'s request on `head` timed out. The head is left
+    /// `in_flight` and the outstanding bit set; only `drain_quarantine`
+    /// (on completion) may put the pair back into service.
+    fn quarantine_slot(&mut self, slot: usize, head: u16) {
+        let entry = Quarantine { head, slot };
+        for i in 0..self.quarantined.len() {
+            if let Some(q) = self.quarantined[i] {
+                if q.slot == slot {
+                    self.quarantined[i] = Some(entry);
+                    return;
+                }
+            }
+        }
+        for i in 0..self.quarantined.len() {
+            if self.quarantined[i].is_none() {
+                self.quarantined[i] = Some(entry);
+                return;
+            }
+        }
+    }
+
+    /// Harvest completions for quarantined requests and return how many
+    /// slots are still quarantined. Called at the top of every `transfer` /
+    /// `io_legacy_chunk` (under `&mut self`, i.e. under `BLK_DEV`) and from
+    /// the IRQ orphan drain when it owns the device. Never parks.
+    ///
+    /// A quarantine is dropped exactly when its head's used-ring entry is
+    /// consumed: `try_wait_for` (head > 0) / `try_wait` (head 0) release
+    /// the head as part of that consume, so the slot and head only return
+    /// to service after the device is provably done with them. The late
+    /// completion's payload is discarded -- the original request already
+    /// returned a timeout error, and delivering its data now would be a
+    /// fake success. Non-matching completions met on the way stay in the
+    /// retired FIFO for the pipelined heads (head-0 entries are dropped by
+    /// `record_retired`), so a legacy completion consumed while draining a
+    /// pipelined head can leave the legacy quarantine unobservable -- it
+    /// then stays quarantined forever: a depth leak, never a reuse.
+    fn drain_quarantine(&mut self) -> usize {
+        // Pipelined heads first: their consume preserves other entries.
+        for i in 0..self.quarantined.len() {
+            let Some(q) = self.quarantined[i] else {
+                continue;
+            };
+            if q.head == 0 {
+                continue;
+            }
+            if self.queue.try_wait_for(q.head).is_some() {
+                clear_blk_outstanding(q.head);
+                self.quarantined[i] = None;
+            }
+        }
+        // Legacy head 0 last: `try_wait` recognises only id 0 and consumes
+        // whatever entry is next (a foreign id is reported as Err after
+        // being consumed), so give the pipelined entries the first chance.
+        for i in 0..self.quarantined.len() {
+            let Some(q) = self.quarantined[i] else {
+                continue;
+            };
+            if q.head != 0 {
+                continue;
+            }
+            if matches!(self.queue.try_wait(), Some(Ok(_))) {
+                clear_blk_outstanding(0);
+                self.quarantined[i] = None;
+            }
+        }
+        publish_blk_last_used(&self.queue);
+        self.quarantined.iter().flatten().count()
     }
 
     pub fn read_sector(&mut self, sector: u64, out: &mut [u8]) -> Result<(), &'static str> {
@@ -522,12 +646,12 @@ impl VirtioBlk {
     /// budget passed; a wedged device fails 5 s after last progress
     /// with the same "virtio device timeout"). On error no new
     /// chunks are submitted; already-submitted chunks are drained
-    /// (harvested, or on timeout head-released -- mirroring
-    /// `wait_for_budget`'s timeout release, with the residual
-    /// hazard the legacy path always had: a device that later
-    /// completes a timed-out head still DMAs into its slot) and
-    /// the first error is returned. Reads copy out only after the
-    /// slot's status byte checks OK, exactly as before.
+    /// (harvested, or on timeout quarantined: the head is NOT
+    /// released and its slot is NOT reused until the late
+    /// completion is observed by `drain_quarantine` or the device
+    /// is reset -- a late completion is discarded, never delivered)
+    /// and the first error is returned. Reads copy out only after
+    /// the slot's status byte checks OK, exactly as before.
     ///
     /// SAFETY (`buf`): valid for `total_len` bytes for the call
     /// (wrappers pass their slice's pointer/len); reads write
@@ -542,17 +666,25 @@ impl VirtioBlk {
         if total_len == 0 {
             return Ok(());
         }
+        // Return timed-out slots to service first: a slot stays unusable
+        // until its late completion is observed, so this also shrinks the
+        // batch depth below by however many remain quarantined.
+        self.drain_quarantine();
         let sec_sz = SECTOR_SIZE as usize;
         let max_chunk = self.slots[0].data_dma.len();
         // Effective depth: each chain takes 3 descriptors from the
         // in-flight bitmap (`MAX_INFLIGHT`), whose allocatable indices
         // are 1..min(queue_size, MAX_INFLIGHT) (head 0 is the legacy
         // chain, never allocated). Depth < 2 is not worth pipelining.
+        // Quarantined slots are out of service, so they reduce the depth
+        // (and are skipped by `nth_free_slot` below).
         let queue_depth = (self.queue.queue_size() as usize)
             .min(MAX_INFLIGHT)
             .saturating_sub(1)
             / 3;
-        let depth = BLK_PIPELINE_DEPTH.min(self.slots.len()).min(queue_depth);
+        let depth = BLK_PIPELINE_DEPTH
+            .min(self.free_slot_count())
+            .min(queue_depth);
         let mut pipeline = BLK_PIPELINE_ENABLED && depth >= 2;
         let mut next_off = 0usize;
         while next_off < total_len {
@@ -569,10 +701,13 @@ impl VirtioBlk {
             while batch_len < depth && next_off < total_len {
                 let chunk_len = max_chunk.min(total_len - next_off);
                 let sector = start_sector + (next_off / sec_sz) as u64;
-                match self.submit_chunk(batch_len, read, sector, buf, next_off, chunk_len) {
+                let Some(slot) = self.nth_free_slot(batch_len) else {
+                    break;
+                };
+                match self.submit_chunk(slot, read, sector, buf, next_off, chunk_len) {
                     Ok(head) => {
                         batch[batch_len] = Some(InFlight {
-                            slot: batch_len,
+                            slot,
                             head,
                             buf_offset: next_off,
                             chunk_len,
@@ -598,12 +733,13 @@ impl VirtioBlk {
             for i in 0..batch_len {
                 let inf = batch[i].take().expect("batch slot filled");
                 if first_err.is_some() {
-                    // Drain so the head/slot are released before the
-                    // caller regains `BLK_DEV`; keep the first error.
-                    let _ = self.wait_head(inf.head, &mut deadline);
+                    // Drain so the head/slot are released or quarantined
+                    // before the caller regains `BLK_DEV`; keep the first
+                    // error.
+                    let _ = self.wait_head(inf.head, inf.slot, &mut deadline);
                     continue;
                 }
-                match self.wait_head(inf.head, &mut deadline) {
+                match self.wait_head(inf.head, inf.slot, &mut deadline) {
                     Ok(()) => {
                         let status = unsafe {
                             read_volatile(
@@ -705,10 +841,17 @@ impl VirtioBlk {
     }
 
     /// Wait for one pipelined `head` (fast spin, then the same parks
-    /// as `io_legacy`). Owns the head's lifecycle: on completion and
-    /// on timeout the descriptors are released and the outstanding
-    /// bit cleared before returning, so callers never double-release.
-    fn wait_head(&mut self, head: u16, deadline: &mut u64) -> Result<(), &'static str> {
+    /// as `io_legacy`). Owns the head's lifecycle: on completion the
+    /// descriptors are released and the outstanding bit cleared; on
+    /// timeout the (slot, head) pair is quarantined instead -- the head
+    /// stays allocated and the slot out of service until the late
+    /// completion is observed or the device is reset.
+    fn wait_head(
+        &mut self,
+        head: u16,
+        slot: usize,
+        deadline: &mut u64,
+    ) -> Result<(), &'static str> {
         for _ in 0..FAST_SPINS {
             match self.queue.try_wait_for(head) {
                 Some(r) => {
@@ -756,21 +899,27 @@ impl VirtioBlk {
                 }
                 let now = blk_now_ticks();
                 if now >= *deadline {
-                    // Drain-or-orphan guard: consume any late
-                    // completion now so the used ring never carries
-                    // an entry nobody will consume (level-triggered
-                    // INTx storm pinning a CPU in the handler --
-                    // v147 FF freeze). try_wait_for consumes all
-                    // pending entries into the retired FIFO.
-                    let _ = self.queue.try_wait_for(head);
-                    for _ in 0..128 {
-                        if self.queue.try_wait().is_none() {
-                            break;
-                        }
+                    // Last-chance harvest: if the completion is
+                    // already in the ring, consume it now
+                    // (`try_wait_for` releases the head) and leave
+                    // nothing quarantined.
+                    if self.queue.try_wait_for(head).is_some() {
+                        publish_blk_last_used(&self.queue);
+                        clear_blk_outstanding(head);
+                        return Err("virtio device timeout");
                     }
                     publish_blk_last_used(&self.queue);
-                    clear_blk_outstanding(head);
-                    self.queue.release_head(head);
+                    // Quarantine, never release: the device may
+                    // still DMA into this head's chain and the
+                    // slot's bounce buffer, so neither is reused
+                    // until `drain_quarantine` observes the
+                    // completion (or the device is reset). The
+                    // outstanding bit stays set for the INTx peek;
+                    // the IRQ orphan drain and the next transfer's
+                    // quarantine drain consume the late completion
+                    // and return the slot to service. A late
+                    // completion is discarded, never delivered.
+                    self.quarantine_slot(slot, head);
                     return Err("virtio device timeout");
                 }
                 let wake = now.saturating_add(PARK_SLICE_TICKS).min(*deadline);
@@ -792,16 +941,15 @@ impl VirtioBlk {
             }
             core::hint::spin_loop();
         }
-        // Drain-or-orphan guard (see park-path timeout above).
-        let _ = self.queue.try_wait_for(head);
-        for _ in 0..128 {
-            if self.queue.try_wait().is_none() {
-                break;
-            }
+        // Last-chance harvest, then quarantine (see park-path timeout
+        // above): a timed-out head is never released without a completion.
+        if self.queue.try_wait_for(head).is_some() {
+            publish_blk_last_used(&self.queue);
+            clear_blk_outstanding(head);
+            return Err("virtio device timeout");
         }
         publish_blk_last_used(&self.queue);
-        clear_blk_outstanding(head);
-        self.queue.release_head(head);
+        self.quarantine_slot(slot, head);
         Err("virtio device timeout")
     }
 
@@ -815,6 +963,13 @@ impl VirtioBlk {
         off: usize,
         chunk_len: usize,
     ) -> Result<(), &'static str> {
+        // Slot 0 doubles as the legacy chain: if a previous chunk timed
+        // out, the device may still DMA into its header/bounce buffer, so
+        // do not rewrite either until the completion is observed.
+        self.drain_quarantine();
+        if self.slot_quarantined(0) {
+            return Err("virtio-blk slot quarantined after timeout");
+        }
         let (header_ptr, data_ptr, data_phys) = {
             let slot = &self.slots[0];
             (
@@ -854,6 +1009,13 @@ impl VirtioBlk {
     /// head-0 outstanding bit for the generalized INTx peek, and
     /// slot-0 buffer references.
     fn io_legacy(&mut self, data: (u64, u32), read: bool) -> Result<(), &'static str> {
+        // Belt-and-suspenders over io_legacy_chunk's gate: never push a
+        // second chain over slot 0 / head 0 while the previous one is
+        // quarantined (the device may still DMA into it).
+        self.drain_quarantine();
+        if self.slot_quarantined(0) {
+            return Err("virtio-blk slot quarantined after timeout");
+        }
         let (header_ptr, header_phys) = {
             let slot = &self.slots[0];
             (slot.header_dma.as_mut_ptr(), slot.header_dma.phys().0)
@@ -916,9 +1078,20 @@ impl VirtioBlk {
         for _ in 0..FAST_SPINS {
             if let Some(r) = self.queue.try_wait() {
                 publish_blk_last_used(&self.queue);
-                clear_blk_outstanding(0);
-                r?;
-                completed = true;
+                match r {
+                    Ok(_) => {
+                        clear_blk_outstanding(0);
+                        completed = true;
+                    }
+                    // A foreign used-ring id was consumed: head 0 is
+                    // still owned by the device. Quarantine slot 0 /
+                    // head 0 instead of reusing them for the next
+                    // chunk (the reuse would race the device's DMA).
+                    Err(e) => {
+                        self.quarantine_slot(0, 0);
+                        return Err(e);
+                    }
+                }
                 break;
             }
             core::hint::spin_loop();
@@ -945,14 +1118,33 @@ impl VirtioBlk {
             loop {
                 if let Some(r) = self.queue.try_wait() {
                     publish_blk_last_used(&self.queue);
-                    clear_blk_outstanding(0);
-                    r?;
-                    completed = true;
-                    break;
+                    match r {
+                        Ok(_) => {
+                            clear_blk_outstanding(0);
+                            completed = true;
+                            break;
+                        }
+                        Err(e) => {
+                            self.quarantine_slot(0, 0);
+                            return Err(e);
+                        }
+                    }
                 }
                 let now = blk_now_ticks();
                 if now >= deadline {
-                    clear_blk_outstanding(0);
+                    // Last-chance harvest: leave nothing quarantined
+                    // if head 0's completion is already visible.
+                    if matches!(self.queue.try_wait(), Some(Ok(_))) {
+                        publish_blk_last_used(&self.queue);
+                        clear_blk_outstanding(0);
+                        return Err("virtio device timeout");
+                    }
+                    publish_blk_last_used(&self.queue);
+                    // Quarantine, never reuse: the device may still
+                    // DMA into slot 0 / head 0 (see `Quarantine`). The
+                    // outstanding bit stays set; `drain_quarantine`
+                    // consumes and discards the late completion.
+                    self.quarantine_slot(0, 0);
                     return Err("virtio device timeout");
                 }
                 let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
@@ -966,8 +1158,15 @@ impl VirtioBlk {
             // original bounded spin, unchanged budget and error string.
             let res = self.queue.wait();
             publish_blk_last_used(&self.queue);
-            clear_blk_outstanding(0);
-            res?;
+            match res {
+                Ok(_) => clear_blk_outstanding(0),
+                // Timed out (or a foreign id was consumed) with head 0
+                // still owned by the device: quarantine, never reuse.
+                Err(e) => {
+                    self.quarantine_slot(0, 0);
+                    return Err(e);
+                }
+            }
         }
         let status = unsafe { read_volatile((header_ptr.add(16)) as *const u8) };
         if status != 0 {

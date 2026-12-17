@@ -578,12 +578,28 @@ pub struct VirtioGpuDriver {
     /// Host negotiated VIRTIO_GPU_F_RESOURCE_UUID (cross-device resource
     /// sharing); exposed via VIRTGPU_PARAM_CROSS_DEVICE.
     pub has_resource_assign_uuid: bool,
-    /// Venus hostmem window (PCI BAR 4) for HOST3D blob mappings.
-    /// Recorded, never ioremapped here — mmap_device maps on demand.
+    /// Venus hostmem window for HOST3D blob mappings, located through the
+    /// virtio shared-memory PCI capability (BAR + offset + length), with the
+    /// legacy BAR-4 assumption only as a fallback when the capability is
+    /// absent. Recorded, never ioremapped here — mmap_device maps on demand.
     pub hostmem_base: Option<shared::memory::address::PhysAddr>,
     pub hostmem_len: usize,
     /// Bump allocator cursor (guest-chosen offsets) into the hostmem window.
     pub hostmem_next: u64,
+    /// Freed hostmem ranges `(offset, len)`, sorted by offset and coalesced.
+    ///
+    /// A HOST3D blob's window range is returned here when its resource is
+    /// unref'd: QEMU unmaps the blob inside RESOURCE_UNREF
+    /// (`virtio_gpu_virgl_resource_unref` -> `virtio_gpu_virgl_unmap_resource_blob`),
+    /// so the guest-side range is free once that command is queued. Without
+    /// this list `hostmem_next` only ever grew and blob churn exhausted BAR4
+    /// (gfx-parity §5 B1).
+    hostmem_free_list: Vec<(u64, u64)>,
+    /// Window ranges currently owned by a resource id: `(rid, offset, len)`.
+    /// An entry exists exactly once per successful allocation and is removed
+    /// exactly once by `hostmem_free`, which is what makes the window
+    /// accounting balance rather than double-free.
+    hostmem_owners: Vec<(u32, u64, u64)>,
     /// Control virtqueue for submitting GPU commands
     ctrl_queue: Option<VirtQueue>,
     /// Cursor virtqueue (queue 1) for the hardware cursor plane
@@ -626,6 +642,43 @@ pub struct VirtioGpuDriver {
 /// Reaped from `set_scanout` once the scanout moves elsewhere.
 static PENDING_UNREF: SpinLock<alloc::vec::Vec<u32>> =
     SpinLock::named("PENDING_UNREF", alloc::vec::Vec::new());
+
+/// `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (virtio 1.0 §4.1.4.3): the vendor
+/// capability describing the shared-memory region host-visible blobs live in.
+const CAP_SHARED_MEMORY_CFG: u8 = 8;
+
+/// Locate the virtio shared-memory capability: `(bar, offset, length)`.
+///
+/// The BAR is whatever the capability names -- not necessarily 4 -- and the
+/// region starts at `offset` inside it with the capability's `length`. This is
+/// the same capability Linux reads in `virtio_gpu_init` to find the hostmem
+/// window (`virtgpu_kms.c:177-195`).
+fn find_shared_memory_cap(addr: &PciAddress) -> Option<(u8, u32, u32)> {
+    // SAFETY: PCI config-space reads on a device the caller has already
+    // probed and enabled. `off` is a capability-list pointer from the device's
+    // own config space; the loop is bounded so a malformed chain cannot spin.
+    unsafe {
+        if addr.read_config_u16(0x06) & (1 << 4) == 0 {
+            return None; // no capability list
+        }
+        let mut off = u32::from(addr.read_config_u8(0x34));
+        let mut steps = 0;
+        while off != 0 && steps < 128 {
+            steps += 1;
+            if addr.read_config_u8(off) == super::CAP_ID_VNDR
+                && addr.read_config_u8(off + 3) == CAP_SHARED_MEMORY_CFG
+            {
+                return Some((
+                    addr.read_config_u8(off + 4),
+                    addr.read_config_u32(off + 8),
+                    addr.read_config_u32(off + 12),
+                ));
+            }
+            off = u32::from(addr.read_config_u8(off + 1));
+        }
+    }
+    None
+}
 
 impl VirtioGpuDriver {
     /// Probes and initializes a VirtIO-GPU device at the given PCI address.
@@ -766,6 +819,8 @@ impl VirtioGpuDriver {
             hostmem_base: None,
             hostmem_len: 0,
             hostmem_next: 0,
+            hostmem_free_list: Vec::new(),
+            hostmem_owners: Vec::new(),
             ctrl_queue: Some(queue),
             cursor_queue,
             slot_bufs: [const { None }; crate::drivers::virtio::MAX_INFLIGHT],
@@ -778,12 +833,25 @@ impl VirtioGpuDriver {
             probe_buf: None,
         };
 
-        // ponytail: Venus HOST3D blobs live in the hostmem window (BAR 4);
-        // record it for MAP_BLOB offset allocation. Absent without hostmem=.
-        if let Some((base, len)) = pci_addr.read_bar(4) {
-            if len > 0 {
-                driver.hostmem_base = Some(base);
-                driver.hostmem_len = len;
+        // Venus HOST3D blobs live in the hostmem window. Locate it through the
+        // virtio shared-memory PCI capability (cfg_type 8) rather than assuming
+        // BAR 4: the capability names the BAR, the offset inside it and the
+        // region length. Assuming BAR 4 was only right for QEMU's default
+        // layout -- if the region is placed elsewhere, MAP_BLOB hands out
+        // offsets into memory that is not the hostmem region and every host
+        // blob map fails (gfx-parity §5 B13). The capability walk falls back to
+        // the old BAR-4 read when no shared-memory capability exists.
+        let (shm_bar, shm_off, shm_len) = find_shared_memory_cap(&pci_addr).unwrap_or((4, 0, 0));
+        if let Some((bar_base, bar_len)) = pci_addr.read_bar(u32::from(shm_bar)) {
+            let off = shm_off as usize;
+            if off < bar_len {
+                // Prefer the capability's length; clamp to the BAR so a bad
+                // capability can never describe memory past the mapping.
+                let cap_len = if shm_len > 0 { (shm_len as usize).min(bar_len - off) } else { bar_len - off };
+                if cap_len > 0 {
+                    driver.hostmem_base = Some(shared::memory::address::PhysAddr::new(bar_base.0 + off as u64));
+                    driver.hostmem_len = cap_len;
+                }
             }
         }
 
@@ -1187,18 +1255,91 @@ impl VirtioGpuDriver {
     /// Suballocates `size` (page-aligned) from the hostmem window for HOST3D
     /// blobs. The guest chooses offsets; the host maps the blob there on
     /// RESOURCE_MAP_BLOB. Returns the window offset, or None when exhausted.
-    pub fn hostmem_alloc(&mut self, size: u64) -> Option<u64> {
+    ///
+    /// Reuses a freed range (first fit) before advancing the bump cursor.
+    /// Ranges are returned by `hostmem_free` when the owning resource is
+    /// unref'd, so repeated blob create/map/destroy cycles do not exhaust the
+    /// finite BAR4 window (gfx-parity §5 B1).
+    pub fn hostmem_alloc(&mut self, resource_id: u32, size: u64) -> Option<u64> {
         if self.hostmem_base.is_none() || self.hostmem_len == 0 {
             return None;
         }
         let aligned = size.div_ceil(4096) * 4096;
-        let off = self.hostmem_next;
-        let end = off.checked_add(aligned)?;
-        if end > self.hostmem_len as u64 {
+        if aligned == 0 {
             return None;
         }
-        self.hostmem_next = end;
+        // An owner entry at alloc time is what makes the later free
+        // exactly-once: `hostmem_free` removes it, a second free finds
+        // nothing. A resource maps at most once (`hostmem_map` is idempotent
+        // on hostmem_offset), so one entry per rid is also sufficient.
+        if self.hostmem_owners.iter().any(|(r, _, _)| *r == resource_id) {
+            return None;
+        }
+        let off = match self
+            .hostmem_free_list
+            .iter()
+            .position(|(_, len)| *len >= aligned)
+        {
+            Some(i) => {
+                let (start, len) = self.hostmem_free_list[i];
+                if len == aligned {
+                    self.hostmem_free_list.remove(i);
+                } else {
+                    self.hostmem_free_list[i] = (start + aligned, len - aligned);
+                }
+                start
+            }
+            None => {
+                let off = self.hostmem_next;
+                let end = off.checked_add(aligned)?;
+                if end > self.hostmem_len as u64 {
+                    return None;
+                }
+                self.hostmem_next = end;
+                off
+            }
+        };
+        self.hostmem_owners.push((resource_id, off, aligned));
         Some(off)
+    }
+
+    /// Return `resource_id`'s hostmem range to the window free list.
+    ///
+    /// Called from `unref_now` (object destroy) and from the failed-MAP_BLOB
+    /// rollback. Returns true iff the resource actually owned a range, so a
+    /// second call for the same rid is a no-op -- the exactly-once half of the
+    /// B1 accounting. The range is coalesced with adjacent free ranges so the
+    /// window cannot fragment into unusable slivers.
+    pub fn hostmem_free(&mut self, resource_id: u32) -> bool {
+        let Some(pos) = self
+            .hostmem_owners
+            .iter()
+            .position(|(r, _, _)| *r == resource_id)
+        else {
+            return false;
+        };
+        let (_, off, len) = self.hostmem_owners.remove(pos);
+        // Insert keeping the list sorted by offset.
+        let mut i = 0;
+        while i < self.hostmem_free_list.len() && self.hostmem_free_list[i].0 < off {
+            i += 1;
+        }
+        self.hostmem_free_list.insert(i, (off, len));
+        // Merge with the following neighbour...
+        if i + 1 < self.hostmem_free_list.len()
+            && self.hostmem_free_list[i].0 + self.hostmem_free_list[i].1 == self.hostmem_free_list[i + 1].0
+        {
+            let (_, next_len) = self.hostmem_free_list[i + 1];
+            self.hostmem_free_list[i].1 += next_len;
+            self.hostmem_free_list.remove(i + 1);
+        }
+        // ...and with the preceding one.
+        if i > 0 && self.hostmem_free_list[i - 1].0 + self.hostmem_free_list[i - 1].1 == self.hostmem_free_list[i].0 {
+            let (_, cur_len) = self.hostmem_free_list[i];
+            self.hostmem_free_list[i - 1].1 += cur_len;
+            self.hostmem_free_list.remove(i);
+        }
+        true
     }
 
     /// Maps a host blob into the hostmem window at `offset` (RESOURCE_MAP_BLOB).
@@ -1242,7 +1383,7 @@ impl VirtioGpuDriver {
     }
 
     /// Sets scanout from a blob resource with explicit framebuffer metadata.
-    pub fn set_scanout_blob(&mut self, scanout_id: u32, resource_id: u32, rect: VirtioGpuRect, width: u32, height: u32, format: u32, pitch: u32) {
+    pub fn set_scanout_blob(&mut self, scanout_id: u32, resource_id: u32, rect: VirtioGpuRect, width: u32, height: u32, format: u32, pitch: u32) -> bool {
         self.ensure_bufs(256, 64);
 
         let mut cmd = VirtioGpuSetScanoutBlob::default();
@@ -1265,16 +1406,30 @@ impl VirtioGpuDriver {
             );
         }
 
-        if let Some(resp) = self.send_command_raw() {
-            if classify_response(resp.hdr_type) != RespClass::OkNoData {
+        let ok = match self.send_command_raw() {
+            Some(resp) if classify_response(resp.hdr_type) == RespClass::OkNoData => true,
+            Some(resp) => {
                 crate::dprintln!(
                     "[VGPU] set_scanout_blob({},{}) resp={:#x}",
                     scanout_id, resource_id, resp.hdr_type
                 );
+                false
             }
-        } else {
-            crate::dprintln!("[VGPU] set_scanout_blob: queue push/wait failed");
+            None => {
+                crate::dprintln!("[VGPU] set_scanout_blob: queue push/wait failed");
+                false
+            }
+        };
+        // Same rule as `set_scanout`: switch first, reap second. This path used
+        // to never reap at all, so a resource deferred while it was the 2D
+        // scanout stayed pending forever after a blob took the display. The
+        // scanout table is single-entry (`HOST_SCANOUT`), which is what makes
+        // "everything but the new rid is free" sound; a second simultaneous
+        // output would need a per-scanout key before either reap is safe.
+        if ok {
+            self.reap_deferred_unrefs(resource_id);
         }
+        ok
     }
 
     /// Associates a resource with a scanout output for display.
@@ -1283,9 +1438,6 @@ impl VirtioGpuDriver {
     /// completed). Callers on the dumb-buffer path use this to avoid reporting
     /// a successful page flip for a scanout the host refused.
     pub fn set_scanout(&mut self, scanout_id: u32, resource_id: u32, rect: VirtioGpuRect) -> bool {
-        // The scanout is moving to `resource_id`, so anything that was only
-        // being held back because it *was* the scanout can be released now.
-        self.reap_deferred_unrefs(resource_id);
         self.ensure_bufs(64, 64);
 
         let mut cmd = VirtioGpuSetScanout::default();
@@ -1304,7 +1456,7 @@ impl VirtioGpuDriver {
             );
         }
 
-        match self.send_command_raw() {
+        let ok = match self.send_command_raw() {
             Some(resp) if classify_response(resp.hdr_type) == RespClass::OkNoData => true,
             Some(resp) => {
                 crate::dprintln!(
@@ -1317,7 +1469,16 @@ impl VirtioGpuDriver {
                 crate::dprintln!("[VGPU] set_scanout: queue push/wait failed");
                 false
             }
+        };
+        // Reap only AFTER the host has actually switched the scanout. Reaping
+        // first (the old order) sent RESOURCE_UNREF for the resource still
+        // being displayed whenever this SET_SCANOUT failed -- a host
+        // use-after-free of the scanout buffer. On failure the old scanout is
+        // still live, so its deferred unrefs must stay deferred.
+        if ok {
+            self.reap_deferred_unrefs(resource_id);
         }
+        ok
     }
 
     /// Flushes modified rectangular regions of a resource to the host display.
@@ -1413,6 +1574,16 @@ impl VirtioGpuDriver {
     ///
     /// The context list is what unblocks deferred submits: a context is only
     /// safe to submit to again once its previous submit has actually retired.
+    ///
+    /// The ids reported here are consumed by `virtgpu::release_fence`, whose
+    /// cascade is GLOBAL, not per context/ring: fence ids come from one
+    /// process-wide counter (`virtgpu.rs` `NEXT_FENCE_ID`, allocated in
+    /// `handle_virtgpu_execbuffer`) and the cascade releases every pending id
+    /// `<= signalled_id` from one `PENDING_FENCES` list. A completion on one
+    /// ring therefore also raises earlier fences queued on another ring. That
+    /// is a pre-existing architectural limit, documented with file:line in
+    /// artifacts/virtgpu-scan2/REPORT.md -- this reporting is not per-ring
+    /// completion and must not be read as such.
     pub fn reap_all_completions(
         &mut self,
         confirmed: &mut alloc::vec::Vec<u64>,
@@ -1450,15 +1621,28 @@ impl VirtioGpuDriver {
                 None => VirtioGpuCtrlHdr::default(),
             };
             if classify_response(resp.hdr_type) == RespClass::OkNoData {
-                if resp.flags & VIRTIO_GPU_FLAG_FENCE != 0 && resp.fence_id != 0 {
+                // Only the id WE asked for may enter the cascade. The host
+                // echoes the command header's fence id; a mismatch (or an echo
+                // for a command that requested none) would let a foreign or
+                // late id raise another submit's fence early -- the
+                // resurrection shape the fence invariants are about. A
+                // mismatch is "accepted but unconfirmed", never confirmed.
+                if requested != 0
+                    && resp.flags & VIRTIO_GPU_FLAG_FENCE != 0
+                    && resp.fence_id == requested
+                {
                     confirmed.push(resp.fence_id);
                 } else if requested != 0 {
+                    if resp.fence_id != 0 && resp.fence_id != requested {
+                        crate::dprintln!(
+                            "[reap] head={} fence echo mismatch requested={} got={}",
+                            i, requested, resp.fence_id
+                        );
+                    }
                     unconfirmed_ok.push(requested);
                 }
             } else if requested != 0 {
                 failed.push(requested);
-            } else if resp.fence_id != 0 {
-                failed.push(resp.fence_id);
             }
             // Retired either way: a host error still consumed the descriptor, so
             // leaving it counted would strand the counter above zero forever and
@@ -1552,7 +1736,10 @@ impl VirtioGpuDriver {
     ///
     /// Deferred while the resource is still the one being scanned out: freeing
     /// a resource the host is currently sampling leaves QEMU holding a texture
-    /// id that no longer exists. Linux does the same in
+    /// id that no longer exists. The actual release (`unref_now`) first
+    /// detaches the resource from every context recorded as holding it -- a
+    /// context's host reference would otherwise keep it alive past the unref.
+    /// Linux does the same in
     /// `virtio_gpu_free_object` via `virtio_gpu_cmd_unref_resource`, which
     /// queues a RESOURCE_UNREF and frees the GEM object only from the
     /// response callback (`virtio_gpu_cmd_unref_cb`).
@@ -1574,6 +1761,10 @@ impl VirtioGpuDriver {
     }
 
     /// Reap resources whose unref was deferred while they were scanned out.
+    ///
+    /// Callers invoke this only after a scanout switch has succeeded, passing
+    /// the rid now on screen: every other pending rid is no longer displayed,
+    /// so its unref (which first detaches it from every context) can run.
     fn reap_deferred_unrefs(&mut self, new_scanout_rid: u32) {
         let ready: alloc::vec::Vec<u32> = {
             let mut q = PENDING_UNREF.lock();
@@ -1591,7 +1782,8 @@ impl VirtioGpuDriver {
         }
     }
 
-    /// Send RESOURCE_UNREF, and nothing else.
+    /// Release the host resource: detach it from every context that still
+    /// holds it, then send RESOURCE_UNREF.
     ///
     /// We used to send an explicit RESOURCE_DETACH_BACKING first. That is not
     /// what Linux does: `virtio_gpu_free_object` -> `virtio_gpu_cmd_unref_resource`
@@ -1607,6 +1799,39 @@ impl VirtioGpuDriver {
     /// unaffected. Removing the extra command fixes that without changing the
     /// wire protocol: the host still detaches the iovec as part of UNREF.
     fn unref_now(&mut self, resource_id: u32) {
+        // Detach from every context that still holds this resource BEFORE the
+        // host unref. A virgl context keeps its own host reference to an
+        // attached resource, so RESOURCE_UNREF alone does not destroy it: the
+        // resource stays alive (and drawable) for as long as any context has
+        // it attached. The attach set is recorded by the DRM manager
+        // (`record_attach`), and this is the single place every host unref
+        // funnels through (direct, reaped, cleanup, dma-buf exit).
+        //
+        // Lock order: GLOBAL_VIRTIO_GPU is already held by our caller (we are
+        // `&mut self`), and VIRTGPU_MANAGER is taken under it -- the same
+        // GPU -> MANAGER order the attach bookkeeping and `destroy_context`
+        // use. The manager lock is dropped before the detach commands so a
+        // host round-trip does not hold it.
+        let holders = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
+            .lock()
+            .contexts_holding(resource_id);
+        for ctx_id in holders {
+            if self.ctx_detach_resource(ctx_id, resource_id) {
+                crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
+                    .lock()
+                    .forget_attach(ctx_id, resource_id);
+            } else {
+                // Keep the record on failure: the context still holds the
+                // resource, so `destroy_context` must retry the detach. The
+                // unref below still runs -- skipping it would leak the guest's
+                // reference with no owner left to release it.
+                crate::dprintln!(
+                    "[unref] rid={} ctx={} detach FAILED (attach record kept for ctx destroy)",
+                    resource_id,
+                    ctx_id
+                );
+            }
+        }
         let mut cmd = VirtioGpuResourceUnref {
             hdr: VirtioGpuCtrlHdr {
                 hdr_type: VIRTIO_GPU_CMD_RESOURCE_UNREF,
@@ -1626,6 +1851,16 @@ impl VirtioGpuDriver {
             );
         }
         let _ = self.send_command_raw();
+        // Return the hostmem range this resource owned, exactly once. QEMU
+        // unmaps the blob as part of the unref
+        // (`virtio_gpu_virgl_resource_unref` -> `virtio_gpu_virgl_unmap_resource_blob`),
+        // so no separate RESOURCE_UNMAP_BLOB is needed -- and none is sent,
+        // because the host's unmap is already idempotent and doing it twice
+        // would only add a failure mode. `hostmem_free` is keyed on the owner
+        // entry, so a second unref of the same rid cannot free the range again.
+        if self.hostmem_free(resource_id) {
+            crate::dprintln!("[VGPU] hostmem freed rid={}", resource_id);
+        }
     }
 }
 
@@ -2248,12 +2483,30 @@ pub fn probe_rows(
         cmd.size = cmd_len as u32;
 
         let (cmd_phys, resp_phys, resp_len) = {
-            let slot = self.slot_bufs[head as usize].as_ref()?;
+            let slot = match self.slot_bufs[head as usize].as_ref() {
+                Some(s) => s,
+                None => {
+                    // Unreachable after the slot_bufs() check above, but a
+                    // `?` here would leak the reserved head forever.
+                    if let Some(q) = self.ctrl_queue.as_mut() {
+                        q.release_head(head);
+                    }
+                    return None;
+                }
+            };
             (slot.cmd.phys().0, slot.resp.phys().0, slot.resp.len())
         };
 
         unsafe {
-            let slot = self.slot_bufs[head as usize].as_ref()?;
+            let slot = match self.slot_bufs[head as usize].as_ref() {
+                Some(s) => s,
+                None => {
+                    if let Some(q) = self.ctrl_queue.as_mut() {
+                        q.release_head(head);
+                    }
+                    return None;
+                }
+            };
             let cmd_buf = &slot.cmd;
             if cmd_buf.len() < total_out {
                 if let Some(q) = self.ctrl_queue.as_mut() {
@@ -2281,13 +2534,21 @@ pub fn probe_rows(
             (resp_phys, resp_len as u32, 2),
         ];
         let queue = self.ctrl_queue.as_mut()?;
-        if queue.push_at(head, &parts).is_err() {
-            queue.release_head(head);
-            return None;
-        }
-        INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // Publish head bookkeeping BEFORE the notify inside push_at: the
+        // reaper reads it the moment the completion lands, and the
+        // GLOBAL_VIRTIO_GPU serialisation that makes the old order safe is an
+        // implicit invariant this code should not depend on. Rolled back if
+        // the push fails.
         self.head_ctx[head as usize] = ctx_id;
         self.head_fence[head as usize] = fence_id.unwrap_or(0);
+        INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if queue.push_at(head, &parts).is_err() {
+            queue.release_head(head);
+            INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            self.head_ctx[head as usize] = 0;
+            self.head_fence[head as usize] = 0;
+            return None;
+        }
         Some(head)
     }
 
@@ -2308,7 +2569,7 @@ pub fn probe_rows(
         cmd.hdr.ctx_id = ctx_id;
         cmd.hdr.ring_idx = ring_idx;
         if let Some(fid) = fence_id {
-            cmd.hdr.flags = 1; // VIRTIO_GPU_FLAG_FENCE
+            cmd.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
             cmd.hdr.fence_id = fid;
         }
         // SUPERSEDED: the old note here said a per-submission fence "made
@@ -2394,32 +2655,60 @@ pub fn probe_rows(
             Some(q) => q,
             None => return (false, None),
         };
-        // Submit on the head we already reserved. `wait_for(head)` retires only
-        // this command's completion; others arriving first are consumed and
-        // their slots released.
+        // Publish head bookkeeping BEFORE the notify inside push_at (the
+        // reaper reads it the moment a completion lands); roll back on a
+        // failed push.
+        self.head_ctx[head as usize] = ctx_id;
+        self.head_fence[head as usize] = fence_id.unwrap_or(0);
+        INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if queue.push_at(head, &parts).is_err() {
             crate::dprintln!("[submit3d] push_at failed head={} len={}", head, cmd_len);
             queue.release_head(head);
+            INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            self.head_ctx[head as usize] = 0;
+            self.head_fence[head as usize] = 0;
             return (false, None);
         }
-        INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.head_ctx[head as usize] = ctx_id;
-        self.head_fence[head as usize] = fence_id.unwrap_or(0);
+        // Bounded completion poll on the reserved head. This is the
+        // synchronous fallback's wait; the async path (submit_3d_async +
+        // reap_gpu_fences + a parked waiter) is the one that does not burn a
+        // core. It cannot park here: the caller holds GLOBAL_VIRTIO_GPU and the
+        // reaper that would complete us needs that same lock (AGENTS §1).
+        //
         // Generous budget: host-side processing of a large virgl submit
-        // (full-frame render + transfers, shader compiles) under
-        // emulation far exceeds the block/network default. Timing out
-        // here orphans the completion, which then poisons the next
-        // command reusing this head (resp=0x0 reads before the fix).
-        let wait_res = queue.wait_for_budget(head, 300_000_000);
-        if wait_res.is_err() {
-            crate::dprintln!("[submit3d] wait_for failed head={} len={}", head, cmd_len);
+        // (full-frame render + transfers, shader compiles) under emulation far
+        // exceeds the block/network default. The budget only bounds how long
+        // this fallback spins; on expiry the reaper owns the head.
+        const SUBMIT_SPIN_BUDGET: u32 = 300_000_000;
+        let mut completed = false;
+        for _ in 0..SUBMIT_SPIN_BUDGET {
+            if queue.try_retire(head) {
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
         }
-        let ok = wait_res.is_ok();
+        if !completed {
+            // Do NOT release the head and do NOT clear the fence bookkeeping:
+            // a late completion would then be popped on a recycled head and
+            // attributed to the next command's fence (the reaper trusts
+            // head_fence[head]), raising a fence for work that has not run.
+            // Leaving it allocated lets the tick reaper retire it when it
+            // arrives; a wedged host costs one of MAX_INFLIGHT slots, not a
+            // wrong fence. INFLIGHT stays incremented for the reaper's
+            // decrement.
+            crate::dprintln!(
+                "[submit3d] wait_for timed out head={} len={}; left for the reaper",
+                head,
+                cmd_len
+            );
+            return (false, None);
+        }
+        // The head retired: `try_retire` released it, so the counter follows
+        // the queue's own bookkeeping, not ours. Bookkeeping is cleared while
+        // we still hold the device lock, so no reaper can observe the gap.
         self.head_ctx[head as usize] = 0;
         self.head_fence[head as usize] = 0;
-        // `wait_for` retires this head (and records any it consumed on the
-        // way for the reaper), so the counter has to follow the queue's own
-        // bookkeeping, not ours.
         INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         let resp = unsafe { read_volatile(resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr) };
 
@@ -2474,12 +2763,28 @@ pub fn probe_rows(
             }
         }
 
+        // Only an echo of the id we requested may enter the cascade: a host
+        // returning a different id would otherwise raise another fence early
+        // (the same rule the reaper applies in reap_all_completions).
         let signalled = if resp.flags & VIRTIO_GPU_FLAG_FENCE != 0 {
-            Some(resp.fence_id)
+            match fence_id {
+                Some(req_id) if resp.fence_id == req_id => Some(resp.fence_id),
+                Some(req_id) => {
+                    crate::dprintln!(
+                        "[fence3d] WARN: fence echo mismatch requested={} got={}; not cascading",
+                        req_id,
+                        resp.fence_id
+                    );
+                    None
+                }
+                // Nothing was requested from this command: an echo is not
+                // ours to cascade.
+                None => None,
+            }
         } else {
             None
         };
-        if fence_id.is_some() && signalled.is_none() {
+        if fence_id.is_some() && resp.flags & VIRTIO_GPU_FLAG_FENCE == 0 {
             // Requested but not returned. That is a host that ignored the
             // request; report it rather than pretending a fence exists.
             crate::dprintln!(
@@ -2488,7 +2793,7 @@ pub fn probe_rows(
             );
         }
 
-        (ok && classify_response(resp.hdr_type) == RespClass::OkNoData, signalled)
+        (classify_response(resp.hdr_type) == RespClass::OkNoData, signalled)
     }
 
     /// Copies a region from src_res to dst_res via virgl CCMD 17 (RESOURCE_COPY_REGION) on host GPU.

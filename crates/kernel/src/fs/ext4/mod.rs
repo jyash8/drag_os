@@ -67,6 +67,24 @@ use structs::*;
 
 pub struct Ext4Fs {
     pub superblock: SleepMutex<Superblock>,
+    /// Serialises the allocator's bitmap/descriptor/superblock
+    /// read-modify-write sequences (`alloc_block`, `alloc_inode`,
+    /// `free_block`, `free_inode`).
+    ///
+    /// Each of those reads a bitmap block, flips one bit, stores the bitmap
+    /// back, and then updates the group descriptor and superblock counts.
+    /// Without one guard spanning the whole sequence two allocators read the
+    /// same bitmap, both see the same bit free, and both hand out the same
+    /// block/inode (the second bitmap store also erases the first one's bit);
+    /// two frees can double-count the same bit.
+    ///
+    /// It must be a *separate* lock from `superblock`: `commit_bitmap`
+    /// re-locks the superblock through `has_metadata_csum`/`csum_seed`, so
+    /// extending the superblock guard over the RMW would self-deadlock.
+    /// Lock order: node inode mutex -> alloc_lock -> superblock. It is never
+    /// taken while the superblock is held, and nothing takes an inode mutex
+    /// while holding it.
+    alloc_lock: SleepMutex<()>,
     pub block_size: u32,
     pub inode_size: u32,
     pub groups_count: u32,
@@ -185,14 +203,21 @@ impl Ext4Fs {
         // skips the `inode == 0` fake dirent an htree root block begins with.
         //
         // Deliberately still rejected: INLINE_DATA (0x8000), EA_INODE
-        // (0x0400) and LARGEDIR (0x4000). These move file data or metadata
-        // out of the inode's extent tree and need real support, not a flag.
+        // (0x0400), LARGEDIR (0x4000) and META_BG (0x0010). The first three
+        // move file data or metadata out of the inode's extent tree and need
+        // real support, not a flag. META_BG relocates the group descriptor
+        // table into per-meta-group blocks; read_group_desc addresses a
+        // single contiguous primary GDT (gdt_block + g * desc_size /
+        // block_size), which is only correct for the first meta group --
+        // beyond it every descriptor read would target the wrong block.
+        // Mounting such a filesystem would either fail every inode read in
+        // the later groups (metadata_csum mismatch) or, without checksums,
+        // parse data blocks as descriptors.
         const SUPPORTED_INCOMPAT: u32 = EXT4_FEATURE_INCOMPAT_FILETYPE
             | EXT4_FEATURE_INCOMPAT_EXTENTS
             | EXT4_FEATURE_INCOMPAT_64BIT
             | EXT4_FEATURE_INCOMPAT_FLEX_BG
             | EXT4_FEATURE_INCOMPAT_RECOVER
-            | EXT4_FEATURE_INCOMPAT_META_BG
             | EXT4_FEATURE_INCOMPAT_ORPHAN_FILE
             | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
 
@@ -216,6 +241,7 @@ impl Ext4Fs {
 
         Self::finish_mount(Arc::new(Self {
             superblock: SleepMutex::new(sb),
+            alloc_lock: SleepMutex::named("ext4_alloc", ()),
             block_size,
             inode_size,
             groups_count,
@@ -318,10 +344,15 @@ impl Ext4Fs {
             return Err(());
         }
         let nblocks = (buf.len() / bs) as u64;
+        // The block cache keys blocks by u32, so the whole run -- not just
+        // its first block -- has to be representable. Checking only
+        // `first_block` let a run that straddles the 2^32 boundary wrap
+        // inside the cache (`first + i` in u32) and silently return the
+        // bytes of a low block for a high one.
         if first_block > u32::MAX as u64
-            || first_block
-                .checked_add(nblocks)
-                .map_or(true, |end| end > self.total_blocks)
+            || first_block.checked_add(nblocks).map_or(true, |end| {
+                end > self.total_blocks || end > (u32::MAX as u64) + 1
+            })
         {
             return Err(());
         }
@@ -357,7 +388,18 @@ impl Ext4Fs {
     }
 
     /// Write a full block from `buf`.
+    ///
+    /// Bounds-checked exactly like `read_block`: the block number is
+    /// truncated to the cache's 32-bit key otherwise, so a bogus number
+    /// from a corrupt inode/descriptor would write over an unrelated low
+    /// block instead of failing.
     pub fn write_block(&self, block: u64, buf: &[u8]) -> Result<(), ()> {
+        if buf.len() != self.block_size as usize
+            || block > u32::MAX as u64
+            || block >= self.total_blocks
+        {
+            return Err(());
+        }
         self.cache.write_block(block as u32, buf)
     }
 
@@ -390,8 +432,12 @@ impl Ext4Fs {
         // cache's defer mode (set at mount when a journal is live) keeps
         // evictions from bypassing the journal to home locations.
         if self.journal.lock().is_some() {
-            let pending: alloc::collections::BTreeMap<u64, Vec<u8>> =
-                self.cache.drain_dirty().into_iter().map(|(k, v)| (k as u64, v)).collect();
+            // Versioned drain: each block carries the generation it was
+            // dirtied at, so the journal checkpoint can skip/flush against
+            // the cache's durable `written` generation instead of
+            // overwriting a newer home copy with an older one.
+            let pending: alloc::collections::BTreeMap<u64, (u64, Vec<u8>)> =
+                self.cache.drain_dirty_versioned().into_iter().map(|(k, v)| (k as u64, v)).collect();
             {
                 let mut jguard = self.journal.lock();
                 let j = jguard.as_mut().unwrap();
@@ -400,10 +446,12 @@ impl Ext4Fs {
                 }
                 j.checkpoint(self)?;
             }
-            self.cache.set_defer_dirty(false);
-            let r = self.cache.sync();
-            self.cache.set_defer_dirty(true);
-            return r;
+            // Flush what the cache still holds with deferred home writes
+            // temporarily off. The toggle and the flush are one critical
+            // section against every other writeback (this sync, a journal
+            // checkpoint, an eviction flush), so no home write can slip
+            // between the checkpoint above and this flush.
+            return self.cache.sync_deferred_exclusive();
         }
         self.cache.sync()
     }
@@ -516,7 +564,18 @@ impl Ext4Fs {
         } else {
             crc32c::crc32c(&mut csum, &raw[0x7E..]);
         }
-        csum == stored
+        // Only the low 16 bits are stored when i_checksum_hi does not fit in
+        // the inode (i_extra_isize < 4). Comparing the full 32-bit CRC there
+        // rejects a valid inode whenever the high half is non-zero -- i.e.
+        // almost every inode -- and the caller then treats a perfectly good
+        // inode as corrupt. Linux masks the calculated value:
+        //   if (!FITS_IN_INODE(raw, i_checksum_hi)) calculated &= 0xFFFF;
+        // (ext4_inode_csum_verify).
+        if has_hi {
+            csum == stored
+        } else {
+            (csum & 0xFFFF) == stored
+        }
     }
 
     /// Whether `group`'s descriptor bytes match `bg_checksum`
@@ -655,9 +714,15 @@ impl Ext4Fs {
         if group >= self.groups_count {
             return Err(());
         }
-        let gdt_block = if self.block_size == 1024 { 2 } else { 1 };
+        let gdt_block: u64 = if self.block_size == 1024 { 2 } else { 1 };
         let offset_in_gdt = group as u64 * self.desc_size as u64;
-        let block_num = gdt_block + offset_in_gdt / self.block_size as u64;
+        // group < groups_count and desc_size <= block_size (both validated at
+        // mount), so this cannot overflow in practice; checked anyway so a
+        // future geometry change cannot wrap the block number into a valid
+        // low block and read the wrong object as a descriptor.
+        let block_num = gdt_block
+            .checked_add(offset_in_gdt / self.block_size as u64)
+            .ok_or(())?;
         let offset_in_block = (offset_in_gdt % self.block_size as u64) as usize;
         let copy_size = core::cmp::min(self.desc_size as usize, core::mem::size_of::<BlockGroupDesc>());
         // desc_size is a power of two <= block_size (validated at mount),
@@ -706,9 +771,11 @@ impl Ext4Fs {
         if group >= self.groups_count {
             return Err(());
         }
-        let gdt_block = if self.block_size == 1024 { 2 } else { 1 };
+        let gdt_block: u64 = if self.block_size == 1024 { 2 } else { 1 };
         let offset_in_gdt = group as u64 * self.desc_size as u64;
-        let block_num = gdt_block + offset_in_gdt / self.block_size as u64;
+        let block_num = gdt_block
+            .checked_add(offset_in_gdt / self.block_size as u64)
+            .ok_or(())?;
         let offset_in_block = (offset_in_gdt % self.block_size as u64) as usize;
         let copy_size = core::cmp::min(self.desc_size as usize, core::mem::size_of::<BlockGroupDesc>());
         if offset_in_block + self.desc_size as usize > self.block_size as usize {
@@ -717,6 +784,26 @@ impl Ext4Fs {
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(block_num, &mut buf)?;
+
+        // Copy the descriptor's fields into the block before checksumming.
+        // The bg_checksum below covers the bytes that are about to be
+        // written, and without this copy the caller's count/bitmap-csum
+        // updates were hashed but never stored: the write persisted only a
+        // fresh checksum over the *unchanged* descriptor, so allocation and
+        // free counts silently never reached the disk.
+        //
+        // SAFETY: `offset_in_block + copy_size <= offset_in_block +
+        // desc_size <= block_size == buf.len()` (checked above), and `desc`
+        // is a valid `BlockGroupDesc` reference. This is a plain byte copy
+        // into the block buffer; when `desc_size` is larger than our struct,
+        // the bytes past it are left exactly as read from disk.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                desc as *const BlockGroupDesc as *const u8,
+                buf[offset_in_block..].as_mut_ptr(),
+                copy_size,
+            );
+        }
 
         // bg_checksum (u16 at 0x1E) covers the whole descriptor with that field
         // zeroed, chained after the filesystem seed and the group number. The
@@ -780,12 +867,23 @@ impl Ext4Fs {
     }
 
     /// Allocate a new physical block. Very basic linear scan of block bitmaps.
+    ///
+    /// The whole read-modify-write -- load the bitmap, pick the first free
+    /// bit, set it, store the bitmap, update the group descriptor (free
+    /// count + bitmap checksum) and the superblock free count -- runs under
+    /// `alloc_lock`, so two allocators cannot pick the same free bit or
+    /// clobber each other's count update.
     pub fn alloc_block(&self) -> Result<u64, ()> {
-        let sb = self.superblock.lock();
-        let groups = self.groups_count;
-        let blocks_per_group = sb.blocks_per_group;
-        let mut first_data_block = sb.first_data_block;
-        drop(sb);
+        // One guard spans the entire RMW below. It is the outermost ext4
+        // lock of this sequence: the superblock is only ever taken inside
+        // it (commit_bitmap re-locks it through has_metadata_csum), never
+        // the other way round.
+        let _alloc = self.alloc_lock.lock();
+
+        let (groups, blocks_per_group, first_data_block) = {
+            let sb = self.superblock.lock();
+            (self.groups_count, sb.blocks_per_group, sb.first_data_block)
+        };
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
 
@@ -794,62 +892,113 @@ impl Ext4Fs {
             if desc.free_blocks_count() == 0 {
                 continue;
             }
+            // A BLOCK_UNINIT group's on-disk block bitmap is not
+            // initialised: it reads as zeros, i.e. "every block free",
+            // including the group's own metadata (and with flex_bg, the
+            // metadata of sibling groups). Allocating from it would hand
+            // out -- and zero -- a live metadata block. Skip it instead;
+            // the complete fix is to reconstruct the bitmap exactly as
+            // ext4_init_block_bitmap does (mark the group's metadata used,
+            // treat the rest as free), which needs sparse_super/meta_bg
+            // knowledge and is deliberately not attempted here.
+            if desc.block_bitmap_uninit() {
+                continue;
+            }
 
             let bitmap_block = desc.block_bitmap();
             self.read_block(bitmap_block, &mut buf)?;
 
             // How many bits of this group's block bitmap are meaningful. Only
-            // the final group can be short (a partial block group).
+            // the final group can be short (a partial block group). Group
+            // `group` starts at absolute block `first_data_block +
+            // group * blocks_per_group`, so the first_data_block offset must
+            // be subtracted before comparing with the filesystem's block
+            // count -- otherwise a 1 KiB filesystem's last group looks one
+            // block longer than it is and the allocator can pick a block past
+            // the end.
             let valid_bits = if group + 1 == groups {
-                let used = self.blocks_count().saturating_sub(group as u64 * blocks_per_group as u64) as u32;
+                let used = self.blocks_count().saturating_sub(
+                    first_data_block as u64 + group as u64 * blocks_per_group as u64,
+                ) as u32;
                 core::cmp::min(used, blocks_per_group)
             } else {
                 blocks_per_group
             };
 
-            if let Some(bit) = Self::find_free_bit(&buf, valid_bits) {
-                // Found a free block! Mark it as used.
-                Self::test_and_set_bit(&mut buf, bit);
-                // Refresh the padding + bitmap checksum in the descriptor
-                // before it is written back.
-                self.commit_bitmap(&mut desc, &mut buf, valid_bits, false);
-                self.write_block(bitmap_block, &buf)?;
-                desc.clear_block_bitmap_uninit();
-                self.write_group_desc(group, &desc)?;
+            let bit = match Self::find_free_bit(&buf, valid_bits) {
+                Some(bit) => bit,
+                None => continue,
+            };
 
-                let free_bg = desc.free_blocks_count().saturating_sub(1);
-                desc.free_blocks_count_lo = free_bg as u16;
-                desc.free_blocks_count_hi = (free_bg >> 16) as u16;
-                self.write_group_desc(group, &desc)?;
+            // Snapshot before any mutation: if a later store fails, the
+            // descriptor (bitmap checksum, counts, bg checksum) is restored
+            // from this copy.
+            let orig_desc = desc;
 
+            // The bit set here is exactly the one the returned block number
+            // is derived from below -- they cannot disagree.
+            Self::test_and_set_bit(&mut buf, bit);
+            // Refresh the padding + bitmap checksum in the descriptor.
+            self.commit_bitmap(&mut desc, &mut buf, valid_bits, false);
+            desc.clear_block_bitmap_uninit();
+            let free_bg = desc.free_blocks_count().saturating_sub(1);
+            desc.free_blocks_count_lo = free_bg as u16;
+            desc.free_blocks_count_hi = (free_bg >> 16) as u16;
+
+            // `bit` is relative to the start of the group.
+            let absolute_block = first_data_block as u64
+                + group as u64 * blocks_per_group as u64
+                + bit as u64;
+
+            // Zero the new block before it is published as allocated. A
+            // failure here has nothing to roll back (the contents of a
+            // still-free block are irrelevant), whereas zeroing after the
+            // bitmap store would have to undo an already-published
+            // allocation.
+            let zero_buf = alloc::vec![0u8; self.block_size as usize];
+            self.write_block(absolute_block, &zero_buf)?;
+
+            // Store order: descriptor first, bitmap last (the bitmap store
+            // is the commit point). If the descriptor store fails nothing
+            // changed on disk. If the bitmap store fails the descriptor is
+            // restored from `orig_desc`, so the block stays free and no
+            // free count is lost.
+            self.write_group_desc(group, &desc)?;
+            if self.write_block(bitmap_block, &buf).is_err() {
+                if self.write_group_desc(group, &orig_desc).is_err() {
+                    crate::dprintln!(
+                        "[ext4-inv] alloc_block: bitmap store failed and descriptor rollback failed (group {}, block {})",
+                        group,
+                        absolute_block
+                    );
+                }
+                return Err(());
+            }
+
+            {
                 let mut sb = self.superblock.lock();
                 let free_sb = sb.free_blocks_count().saturating_sub(1);
                 sb.free_blocks_count_lo = free_sb as u32;
                 sb.free_blocks_count_hi = (free_sb >> 32) as u32;
-                drop(sb);
-
-                // The block number is relative to the start of the group.
-                let relative_block = bit as u64;
-                let absolute_block =
-                    first_data_block as u64 + (group as u64 * blocks_per_group as u64) + relative_block;
-
-                // Zero the new block
-                let zero_buf = alloc::vec![0u8; self.block_size as usize];
-                self.write_block(absolute_block, &zero_buf)?;
-
-                return Ok(absolute_block);
             }
+
+            return Ok(absolute_block);
         }
         crate::println!("ext4: alloc_block failed (no space)");
         Err(())
     }
 
     /// Allocate a new inode.
+    ///
+    /// Like `alloc_block`, the whole bitmap/descriptor/superblock
+    /// read-modify-write runs under `alloc_lock`.
     pub fn alloc_inode(&self, is_dir: bool) -> Result<u32, ()> {
-        let sb = self.superblock.lock();
-        let groups = self.groups_count;
-        let inodes_per_group = sb.inodes_per_group;
-        drop(sb);
+        let _alloc = self.alloc_lock.lock();
+
+        let (groups, inodes_per_group) = {
+            let sb = self.superblock.lock();
+            (self.groups_count, sb.inodes_per_group)
+        };
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
 
@@ -872,45 +1021,72 @@ impl Ext4Fs {
                 inodes_per_group
             };
 
-            if let Some(bit) = Self::find_free_bit(&buf, valid_bits) {
-                Self::test_and_set_bit(&mut buf, bit);
-                self.commit_bitmap(&mut desc, &mut buf, valid_bits, true);
-                self.write_block(bitmap_block, &buf)?;
-                desc.clear_inode_bitmap_uninit();
-                self.write_group_desc(group, &desc)?;
+            let bit = match Self::find_free_bit(&buf, valid_bits) {
+                Some(bit) => bit,
+                None => continue,
+            };
 
-                let free_ino = desc.free_inodes_count().saturating_sub(1);
-                desc.free_inodes_count_lo = free_ino as u16;
-                desc.free_inodes_count_hi = (free_ino >> 16) as u16;
-                if is_dir {
-                    let used_dirs = desc.used_dirs_count().saturating_add(1);
-                    desc.used_dirs_count_lo = used_dirs as u16;
-                    desc.used_dirs_count_hi = (used_dirs >> 16) as u16;
+            // Snapshot before any mutation, for the rollback below.
+            let orig_desc = desc;
+
+            // The bit set here is exactly the one the returned inode number
+            // is derived from below -- they cannot disagree.
+            Self::test_and_set_bit(&mut buf, bit);
+            self.commit_bitmap(&mut desc, &mut buf, valid_bits, true);
+            desc.clear_inode_bitmap_uninit();
+            let free_ino = desc.free_inodes_count().saturating_sub(1);
+            desc.free_inodes_count_lo = free_ino as u16;
+            desc.free_inodes_count_hi = (free_ino >> 16) as u16;
+            if is_dir {
+                let used_dirs = desc.used_dirs_count().saturating_add(1);
+                desc.used_dirs_count_lo = used_dirs as u16;
+                desc.used_dirs_count_hi = (used_dirs >> 16) as u16;
+            }
+
+            // Inodes are 1-based.
+            let absolute_inode = group * inodes_per_group + bit as u32 + 1;
+
+            // Same store order and rollback as alloc_block: descriptor
+            // first, bitmap last (the commit point).
+            self.write_group_desc(group, &desc)?;
+            if self.write_block(bitmap_block, &buf).is_err() {
+                if self.write_group_desc(group, &orig_desc).is_err() {
+                    crate::dprintln!(
+                        "[ext4-inv] alloc_inode: bitmap store failed and descriptor rollback failed (group {}, inode {})",
+                        group,
+                        absolute_inode
+                    );
                 }
-                self.write_group_desc(group, &desc)?;
+                return Err(());
+            }
 
+            {
                 let mut sb = self.superblock.lock();
                 sb.free_inodes_count = sb.free_inodes_count.saturating_sub(1);
-                drop(sb);
-
-                // Inodes are 1-based.
-                let absolute_inode = (group * inodes_per_group) + bit as u32 + 1;
-                return Ok(absolute_inode);
             }
+
+            return Ok(absolute_inode);
         }
         crate::println!("ext4: alloc_inode failed (no space)");
         Err(())
     }
 
     /// Free a physical block by clearing its bit in the block bitmap.
+    ///
+    /// The whole bitmap/descriptor/superblock read-modify-write runs under
+    /// `alloc_lock` (see `alloc_block`).
     pub fn free_block(&self, absolute_block: u64) -> Result<(), ()> {
-        let sb = self.superblock.lock();
-        let blocks_per_group = sb.blocks_per_group;
-        let first_data_block = sb.first_data_block;
-        let groups = self.groups_count;
-        drop(sb);
+        let _alloc = self.alloc_lock.lock();
 
-        if absolute_block < first_data_block as u64 {
+        let (blocks_per_group, first_data_block, blocks_count) = {
+            let sb = self.superblock.lock();
+            (sb.blocks_per_group, sb.first_data_block, sb.blocks_count())
+        };
+
+        // Bounds, so the bit index below is a real object bit and never a
+        // padding bit: clearing padding would inflate the free count for a
+        // block that does not exist.
+        if absolute_block < first_data_block as u64 || absolute_block >= blocks_count {
             return Err(());
         }
 
@@ -919,82 +1095,147 @@ impl Ext4Fs {
         let bit_idx = (relative % blocks_per_group as u64) as usize;
 
         let mut desc = self.read_group_desc(group)?;
+        // Never write an uninitialised bitmap: clearing one bit in a
+        // zeroed bitmap and writing it back would publish "every other
+        // block in this group is free".
+        if desc.block_bitmap_uninit() {
+            return Err(());
+        }
         let bitmap_block = desc.block_bitmap();
-        
+
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(bitmap_block, &mut buf)?;
-        
-        let byte = bit_idx / 8;
-        let bit = bit_idx % 8;
-        
-        if Self::test_and_clear_bit(&mut buf, byte * 8 + bit) {
-            let valid_bits = if group + 1 == groups {
-                let used = self.blocks_count().saturating_sub(group as u64 * blocks_per_group as u64) as u32;
-                core::cmp::min(used, blocks_per_group)
-            } else {
-                blocks_per_group
-            };
-            self.commit_bitmap(&mut desc, &mut buf, valid_bits, false);
-            self.write_block(bitmap_block, &buf)?;
-            
-            let free_bg = desc.free_blocks_count().saturating_add(1);
-            desc.free_blocks_count_lo = free_bg as u16;
-            desc.free_blocks_count_hi = (free_bg >> 16) as u16;
-            self.write_group_desc(group, &desc)?;
-            
+
+        // The bit must actually be set. An already-clear bit means this is
+        // a double free; bumping the count anyway would be a fake success
+        // (the block was never allocated, or was already freed).
+        if !Self::test_and_clear_bit(&mut buf, bit_idx) {
+            crate::dprintln!(
+                "[ext4-inv] free_block: block {} already free (group {}, bit {})",
+                absolute_block,
+                group,
+                bit_idx
+            );
+            return Err(());
+        }
+
+        let orig_desc = desc;
+        let valid_bits = if group + 1 == self.groups_count {
+            let used = blocks_count.saturating_sub(
+                first_data_block as u64 + group as u64 * blocks_per_group as u64,
+            ) as u32;
+            core::cmp::min(used, blocks_per_group)
+        } else {
+            blocks_per_group
+        };
+        self.commit_bitmap(&mut desc, &mut buf, valid_bits, false);
+        let free_bg = desc.free_blocks_count().saturating_add(1);
+        desc.free_blocks_count_lo = free_bg as u16;
+        desc.free_blocks_count_hi = (free_bg >> 16) as u16;
+
+        // Same store order and rollback as alloc_block: descriptor first,
+        // bitmap last (the commit point). A failed bitmap store restores the
+        // descriptor, so the block stays marked used and no count is gained.
+        self.write_group_desc(group, &desc)?;
+        if self.write_block(bitmap_block, &buf).is_err() {
+            if self.write_group_desc(group, &orig_desc).is_err() {
+                crate::dprintln!(
+                    "[ext4-inv] free_block: bitmap store failed and descriptor rollback failed (group {}, block {})",
+                    group,
+                    absolute_block
+                );
+            }
+            return Err(());
+        }
+
+        {
             let mut sb = self.superblock.lock();
             let free_sb = sb.free_blocks_count().saturating_add(1);
             sb.free_blocks_count_lo = free_sb as u32;
             sb.free_blocks_count_hi = (free_sb >> 32) as u32;
-            drop(sb);
         }
         Ok(())
     }
 
     /// Free an inode by clearing its bit in the inode bitmap.
+    ///
+    /// The whole bitmap/descriptor/superblock read-modify-write runs under
+    /// `alloc_lock` (see `alloc_block`).
     pub fn free_inode(&self, absolute_inode: u32, is_dir: bool) -> Result<(), ()> {
-        let sb = self.superblock.lock();
-        let inodes_per_group = sb.inodes_per_group;
-        let groups = self.groups_count;
-        drop(sb);
+        let _alloc = self.alloc_lock.lock();
 
-        if absolute_inode == 0 { return Err(()); }
+        let inodes_per_group = { self.superblock.lock().inodes_per_group };
+
+        if absolute_inode == 0 {
+            return Err(());
+        }
+        // Same bound as read_inode: an inode number past the table can only
+        // come from corruption, and its group index would address the wrong
+        // bitmap (possibly a padding bit).
+        if absolute_inode as u64 > self.groups_count as u64 * inodes_per_group as u64 {
+            return Err(());
+        }
         let relative = absolute_inode - 1;
         let group = relative / inodes_per_group;
         let bit_idx = (relative % inodes_per_group) as usize;
 
         let mut desc = self.read_group_desc(group)?;
+        // Same guard as free_block: an uninitialised inode bitmap must not
+        // be written back after clearing a single bit.
+        if desc.inode_bitmap_uninit() {
+            return Err(());
+        }
         let bitmap_block = desc.inode_bitmap();
-        
+
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(bitmap_block, &mut buf)?;
-        
-        let byte = bit_idx / 8;
-        let bit = bit_idx % 8;
-        
-        if Self::test_and_clear_bit(&mut buf, byte * 8 + bit) {
-            let valid_bits = if group + 1 == groups {
-                let used = self.inodes_count().saturating_sub(group as u64 * inodes_per_group as u64) as u32;
-                core::cmp::min(used, inodes_per_group)
-            } else {
-                inodes_per_group
-            };
-            self.commit_bitmap(&mut desc, &mut buf, valid_bits, true);
-            self.write_block(bitmap_block, &buf)?;
-            
-            let free_ino = desc.free_inodes_count().saturating_add(1);
-            desc.free_inodes_count_lo = free_ino as u16;
-            desc.free_inodes_count_hi = (free_ino >> 16) as u16;
-            if is_dir {
-                let used_dirs = desc.used_dirs_count().saturating_sub(1);
-                desc.used_dirs_count_lo = used_dirs as u16;
-                desc.used_dirs_count_hi = (used_dirs >> 16) as u16;
+
+        // The bit must actually be set: clearing an already-clear bit and
+        // bumping the count anyway would be a fake success (double free).
+        if !Self::test_and_clear_bit(&mut buf, bit_idx) {
+            crate::dprintln!(
+                "[ext4-inv] free_inode: inode {} already free (group {}, bit {})",
+                absolute_inode,
+                group,
+                bit_idx
+            );
+            return Err(());
+        }
+
+        let orig_desc = desc;
+        let valid_bits = if group + 1 == self.groups_count {
+            let used = self.inodes_count().saturating_sub(group as u64 * inodes_per_group as u64) as u32;
+            core::cmp::min(used, inodes_per_group)
+        } else {
+            inodes_per_group
+        };
+        self.commit_bitmap(&mut desc, &mut buf, valid_bits, true);
+        let free_ino = desc.free_inodes_count().saturating_add(1);
+        desc.free_inodes_count_lo = free_ino as u16;
+        desc.free_inodes_count_hi = (free_ino >> 16) as u16;
+        if is_dir {
+            let used_dirs = desc.used_dirs_count().saturating_sub(1);
+            desc.used_dirs_count_lo = used_dirs as u16;
+            desc.used_dirs_count_hi = (used_dirs >> 16) as u16;
+        }
+
+        // Same store order and rollback as alloc_block: descriptor first,
+        // bitmap last (the commit point).
+        self.write_group_desc(group, &desc)?;
+        if self.write_block(bitmap_block, &buf).is_err() {
+            if self.write_group_desc(group, &orig_desc).is_err() {
+                crate::dprintln!(
+                    "[ext4-inv] free_inode: bitmap store failed and descriptor rollback failed (group {}, inode {})",
+                    group,
+                    absolute_inode
+                );
             }
-            self.write_group_desc(group, &desc)?;
-            
+            return Err(());
+        }
+
+        {
             let mut sb = self.superblock.lock();
             sb.free_inodes_count = sb.free_inodes_count.saturating_add(1);
-            drop(sb);
         }
         Ok(())
     }
@@ -1027,7 +1268,13 @@ impl Ext4Fs {
         };
         let table_block = desc.inode_table();
         let byte_offset = index as u64 * self.inode_size as u64;
-        let block_num = table_block + byte_offset / self.block_size as u64;
+        // Checked: a corrupt descriptor's 64-bit inode-table start could
+        // wrap this addition past the filesystem's block count and back
+        // into a valid low block, which read_block would then happily
+        // return as an inode block.
+        let block_num = table_block
+            .checked_add(byte_offset / self.block_size as u64)
+            .ok_or(())?;
         let offset_in_block = (byte_offset % self.block_size as u64) as usize;
 
         // inode_size divides block_size (validated at mount), so an
@@ -1094,7 +1341,13 @@ impl Ext4Fs {
         let desc = self.read_group_desc(group)?;
         let table_block = desc.inode_table();
         let byte_offset = index as u64 * self.inode_size as u64;
-        let block_num = table_block + byte_offset / self.block_size as u64;
+        // Checked: a corrupt descriptor's 64-bit inode-table start could
+        // wrap this addition past the filesystem's block count and back
+        // into a valid low block, which read_block would then happily
+        // return as an inode block.
+        let block_num = table_block
+            .checked_add(byte_offset / self.block_size as u64)
+            .ok_or(())?;
         let offset_in_block = (byte_offset % self.block_size as u64) as usize;
         if offset_in_block + self.inode_size as usize > self.block_size as usize {
             return Err(());
@@ -1539,6 +1792,13 @@ impl Ext4Fs {
         }
         let size = inode.size() as usize;
         let bs = self.block_size as usize;
+        // A directory always holds at least "." and "..": a zero size is a
+        // corrupt inode, and returning an empty listing for it would make
+        // every lookup inside it a silent ENOENT.
+        if size == 0 {
+            crate::dprintln!("[ext4] dir ino={} zero size", dir_ino);
+            return Err(());
+        }
         // An inode whose i_size exceeds the whole filesystem is corrupt;
         // scanning it would walk millions of hole blocks.
         if size as u64 > self.total_blocks.saturating_mul(self.block_size as u64) {
@@ -1568,8 +1828,16 @@ impl Ext4Fs {
             // Verify the block before parsing it. A wrong block (stale
             // cache entry, partial transfer) otherwise parses as a
             // directory that simply ends early at the first bad rec_len.
+            //
+            // `csum_state` is kept so the parser below can tell a block that
+            // *verified* from one that carries no checksum at all: `None`
+            // (no dir_entry_tail) is only legitimate for htree root/index
+            // blocks, and must not silently cover a linear block whose tail
+            // was lost.
+            let mut csum_state: Option<bool> = None;
             if chunk == bs && self.has_metadata_csum() {
-                match self.dir_block_csum(dir_ino, inode, &buf[..bs]) {
+                csum_state = self.dir_block_csum(dir_ino, inode, &buf[..bs]);
+                match csum_state {
                     Some(true) | None => {}
                     Some(false) => {
                         let phys = self.logical_to_physical(inode, lb as u64)?;
@@ -1597,11 +1865,13 @@ impl Ext4Fs {
                             return Err(());
                         }
                         self.repair_cached_block(phys, &buf[..bs])?;
+                        csum_state = Some(true);
                     }
                 }
             }
 
             let mut pos = 0usize;
+            let mut saw_real = false;
             while pos + 8 <= chunk {
                 let entry = unsafe {
                     core::ptr::read_unaligned(buf[pos..].as_ptr() as *const DirEntry)
@@ -1632,8 +1902,25 @@ impl Ext4Fs {
                     return Err(());
                 }
                 if entry.inode != 0 && entry.name_len > 0 {
+                    saw_real = true;
                     let name_end = pos + 8 + entry.name_len as usize;
-                    let name = core::str::from_utf8(&buf[pos + 8..name_end]).unwrap_or("");
+                    // ext4 names are arbitrary bytes; the VFS compares
+                    // UTF-8 strings. An invalid name must not silently
+                    // become "" (it then can never match a lookup and the
+                    // entry looks absent) -- keep the old fallback, but say
+                    // so.
+                    let name = match core::str::from_utf8(&buf[pos + 8..name_end]) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            crate::dprintln!(
+                                "[ext4-inv] dir ino={} block {} non-UTF-8 name at pos={}",
+                                dir_ino,
+                                lb,
+                                pos
+                            );
+                            ""
+                        }
+                    };
                     if !callback(entry.inode, name, entry.file_type) {
                         return Ok(());
                     }
@@ -1653,6 +1940,22 @@ impl Ext4Fs {
                     bs
                 );
                 return Err(());
+            }
+            // A full block on a checksummed filesystem ends in a
+            // dir_entry_tail -- except the htree root block (lb 0, holds
+            // "." and "..") and htree index blocks (a single fake dirent
+            // with inode 0 covering the block). No tail *and* real entries
+            // means the tail was lost and this block was parsed with no
+            // integrity check at all: exactly the silent-truncation path
+            // this function exists to close. Diagnostic only for now --
+            // upgrade to Err once a boot confirms no legitimate block hits
+            // it.
+            if csum_state.is_none() && chunk == bs && lb > 0 && saw_real {
+                crate::dprintln!(
+                    "[ext4-inv] dir ino={} block {}: real entries but no dir_entry_tail; parsed unverified",
+                    dir_ino,
+                    lb
+                );
             }
         }
         Ok(())

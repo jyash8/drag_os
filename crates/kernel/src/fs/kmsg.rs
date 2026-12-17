@@ -54,6 +54,14 @@ pub fn kmsg_write(bytes: &[u8]) {
     RING.lock().push(bytes);
 }
 
+/// Discard the whole ring (`SYSLOG_ACTION_CLEAR`, and the clear half of
+/// `SYSLOG_ACTION_READ_CLEAR`).
+pub fn kmsg_clear() {
+    let mut ring = RING.lock();
+    ring.start = 0;
+    ring.len = 0;
+}
+
 /// Non-blocking variant for the print-capture path: returns false
 /// (entry dropped) when the ring lock is contended — capture runs in
 /// print/fault contexts where blocking could deadlock.

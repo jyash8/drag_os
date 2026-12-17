@@ -64,8 +64,11 @@ pub const KNOWN_RATES: [u32; 20] = [5512, 8000, 11025, 16000, 22050, 32000, 4410
     96000, 176400, 192000, 352800, 384000, 705600, 768000, 12000, 24000, 128000];
 
 // ---- sample formats (pcm_misc.c) ----
+pub const FORMAT_U8: u32 = 1;
 pub const FORMAT_S16_LE: u32 = 2;
+pub const FORMAT_S24_LE: u32 = 6;
 pub const FORMAT_S32_LE: u32 = 10;
+pub const FORMAT_S24_3LE: u32 = 32;
 pub const FORMAT_LAST: u32 = 52;
 
 /// (width, physical width, signedness: 1 signed, 0 unsigned, -1 other, silence pattern)

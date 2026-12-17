@@ -1,7 +1,12 @@
 //! Formal verification of three pure kernel predicates.
 //!
-//! Standalone models (AGENTS.md §13: hand-copied models, not compiled or
-//! linked against the kernel binary) of:
+//! Section 4 is the C1 pilot: the REAL `crates/kernel/src/fs/dirent.rs` is
+//! included as a Verus module and the functional specs of
+//! `pack_dirent`/`pack_dirent64` are attached to the real function paths,
+//! then bridged to the reclen models below (see the section-4 header for
+//! the trust boundary). Sections 1-3 remain standalone models
+//! (AGENTS.md §13: hand-copied models, not compiled or linked against the
+//! kernel binary) of:
 //! 1. `sys_faccessat` permission check
 //!    (`crates/kernel/src/arch/x86_64/syscalls/fsio.rs:2574-2640`; the
 //!    permission check proper is at :2611-2639).
@@ -17,7 +22,10 @@
 //! the module's verified-theorem count stays in the intended range;
 //! each clause below is nevertheless an independently checked claim.
 
+extern crate alloc;
+
 use vstd::prelude::*;
+use vstd::utf8::encode_utf8;
 
 verus! {
 
@@ -417,6 +425,156 @@ pub proof fn pci_match_implies_class_mask_and_wildcard_fields(
             && (e.subvendor == PCI_ANY_ID || e.subvendor == 0)
             && (e.subclass == PCI_ANY_ID || e.subclass == 0)
             && (e.class == 0 || (class_code & e.class) == e.class)));
+}
+
+// ---------------------------------------------------------------------------
+// 4. C1 pilot: the REAL dirent.rs, included and specified
+// ---------------------------------------------------------------------------
+//
+// Audit C1: the models above are unlinked hand-copies. This section links
+// the dirent half to the actual source: the real `crates/kernel/src/fs/
+// dirent.rs` is included here (no function under proof is redefined in this
+// module) and functional specifications are attached to the real function
+// paths. The attached specs are then bridged to the models above, and the
+// specifications are validated against the real code at run time by
+// `artifacts/verus-link/dirent_host_model.rs`.
+//
+// Trust boundary (stated, not hidden): `assume_specification` makes the two
+// attached specs assumptions. Everything else in the chain is checked: the
+// signature match against the real functions (compile time), the bridge to
+// the models, the model theorems, and the runtime differential harness.
+
+/// The real kernel source file, included verbatim as an external Verus
+/// module. Its bodies are compiled by rustc as usual; the two functions
+/// below get their specifications attached at their real paths.
+#[verifier::external]
+#[path = "../../../crates/kernel/src/fs/dirent.rs"]
+mod dirent;
+
+/// Independent functional spec of `pack_dirent64`'s return value
+/// (dirent.rs:36-51): `0` when the record does not fit in the buffer,
+/// otherwise the 8-aligned record length covering the 19-byte header, the
+/// name bytes and the NUL terminator.
+///
+/// `name_len` is the UTF-8 **byte** length (`encode_utf8(name@).len()` in
+/// the attached specs below), matching `name.len()` at dirent.rs:36.
+pub open spec fn packed_dirent64_len(name_len: int, buf_len: int) -> int {
+    let needed = 19 + name_len + 1;
+    let reclen = ((needed + 7) / 8) * 8;
+    if reclen > buf_len { 0 } else { reclen }
+}
+
+/// Independent functional spec of `pack_dirent`'s return value
+/// (dirent.rs:67-79): `0` when the record does not fit, otherwise the
+/// 8-aligned record length covering the 18-byte header, the name bytes,
+/// the NUL terminator and the trailing `d_type` byte.
+pub open spec fn packed_dirent_len(name_len: int, buf_len: int) -> int {
+    let needed = 18 + name_len + 1;
+    let reclen = ((needed + 1 + 7) / 8) * 8;
+    if reclen > buf_len { 0 } else { reclen }
+}
+
+/// Functional specification attached to the REAL `dirent::pack_dirent64`.
+pub assume_specification[ dirent::pack_dirent64 ](
+    buf: &mut [u8], d_ino: u64, d_off: i64, d_type: u8, name: &str,
+) -> (r: usize)
+    ensures
+        r as int == packed_dirent64_len(
+            encode_utf8(name@).len() as int, old(buf)@.len() as int),
+;
+
+/// Functional specification attached to the REAL `dirent::pack_dirent`.
+pub assume_specification[ dirent::pack_dirent ](
+    buf: &mut [u8], d_ino: u64, d_off: i64, d_type: u8, name: &str,
+) -> (r: usize)
+    ensures
+        r as int == packed_dirent_len(
+            encode_utf8(name@).len() as int, old(buf)@.len() as int),
+;
+
+/// The two attached specs agree with the models of section 2 whenever a
+/// record is produced, and are `0` exactly when the model's record does not
+/// fit. This is the model <-> real-function-spec bridge.
+pub proof fn packed_dirent64_len_matches_model(name_len: int, buf_len: int)
+    requires
+        0 <= name_len,
+    ensures
+        packed_dirent64_len(name_len, buf_len)
+            == if dirent64_reclen(name_len) > buf_len { 0 } else { dirent64_reclen(name_len) },
+        packed_dirent_len(name_len, buf_len)
+            == if legacy_reclen(name_len) > buf_len { 0 } else { legacy_reclen(name_len) },
+{
+}
+
+/// Property transfer for `pack_dirent64`: when the record fits, its length
+/// is 8-aligned, covers header + name + NUL with overshoot < 8, and the
+/// `d_type`/NUL indices lie inside the record.
+pub proof fn packed_dirent64_len_properties(name_len: int, buf_len: int)
+    requires
+        0 <= name_len,
+        dirent64_reclen(name_len) <= buf_len,
+    ensures
+        packed_dirent64_len(name_len, buf_len) % 8 == 0,
+        packed_dirent64_len(name_len, buf_len) >= 19 + name_len + 1,
+        packed_dirent64_len(name_len, buf_len) < (19 + name_len + 1) + 8,
+        18 < packed_dirent64_len(name_len, buf_len),
+        19 + name_len < packed_dirent64_len(name_len, buf_len),
+{
+    dirent64_reclen_aligned_covers_and_layout_inside(name_len);
+    packed_dirent64_len_matches_model(name_len, buf_len);
+}
+
+/// Property transfer for `pack_dirent`: when the record fits, its length is
+/// 8-aligned, covers header + name + NUL + type byte with overshoot < 8, and
+/// the type-byte index `len - 1` lies strictly past the NUL index
+/// `18 + name_len`.
+pub proof fn packed_dirent_len_properties(name_len: int, buf_len: int)
+    requires
+        0 <= name_len,
+        legacy_reclen(name_len) <= buf_len,
+    ensures
+        packed_dirent_len(name_len, buf_len) % 8 == 0,
+        packed_dirent_len(name_len, buf_len) >= 19 + name_len + 1,
+        packed_dirent_len(name_len, buf_len) < (19 + name_len + 1) + 8,
+        packed_dirent_len(name_len, buf_len) - 1 > 18 + name_len,
+        packed_dirent_len(name_len, buf_len) > 0,
+{
+    legacy_reclen_aligned_covers_and_type_index_safe(name_len);
+    packed_dirent64_len_matches_model(name_len, buf_len);
+}
+
+/// Executable bridge: with a buffer large enough for the real record, the
+/// REAL `pack_dirent64` returns exactly the model's `dirent64_reclen`.
+fn pack_dirent64_returns_modeled_len(buf: &mut [u8], name: &str)
+    requires
+        buf@.len() >= dirent64_reclen(encode_utf8(name@).len() as int),
+{
+    proof {
+        let name_len = encode_utf8(name@).len() as int;
+        let buf_len = buf@.len() as int;
+        dirent64_reclen_aligned_covers_and_layout_inside(name_len);
+        packed_dirent64_len_properties(name_len, buf_len);
+        packed_dirent64_len_matches_model(name_len, buf_len);
+    }
+    let r = dirent::pack_dirent64(buf, 1, 2, 3, name);
+    assert(r as int == dirent64_reclen(encode_utf8(name@).len() as int));
+}
+
+/// Executable bridge: with a buffer large enough for the real record, the
+/// REAL `pack_dirent` returns exactly the model's `legacy_reclen`.
+fn pack_dirent_returns_modeled_len(buf: &mut [u8], name: &str)
+    requires
+        buf@.len() >= legacy_reclen(encode_utf8(name@).len() as int),
+{
+    proof {
+        let name_len = encode_utf8(name@).len() as int;
+        let buf_len = buf@.len() as int;
+        legacy_reclen_aligned_covers_and_type_index_safe(name_len);
+        packed_dirent_len_properties(name_len, buf_len);
+        packed_dirent64_len_matches_model(name_len, buf_len);
+    }
+    let r = dirent::pack_dirent(buf, 1, 2, 3, name);
+    assert(r as int == legacy_reclen(encode_utf8(name@).len() as int));
 }
 
 fn main() {

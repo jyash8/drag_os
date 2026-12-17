@@ -6,6 +6,36 @@ const MAP_HUGETLB_MMAP: u64 = 0x40000;
 const MAP_FIXED_NOREPLACE_MMAP: u64 = 0x100000;
 static LOW_MMAP_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x4000_0000);
 
+/// Overflow-checked page rounding (`align_up` wraps: `x + PAGE_SIZE - 1`
+/// is done in wrapping u64 arithmetic). Every user-supplied
+/// `addr + len` goes through this before it becomes a half-open range: a
+/// wrapped end inverts the range, and an inverted range makes the range
+/// mutators silently no-op (the guards in `memory/vma.rs`) or, at the
+/// callers that write VMA fields directly, corrupts the table.
+fn checked_page_up(x: u64) -> Option<u64> {
+    x.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1))
+}
+
+/// Advance a backing kind's offset by `delta` when mremap moves a range
+/// that starts inside its VMA (Linux `move_vma`'s `new_pgoff`). Mirrors the
+/// private `shifted_kind` in `memory/vma.rs`.
+fn shifted_kind(kind: &VmaKind, delta: u64) -> VmaKind {
+    match kind {
+        VmaKind::File { file, offset } => VmaKind::File {
+            file: file.clone(),
+            offset: offset.saturating_add(delta),
+        },
+        VmaKind::MappedFile { inode, offset } => VmaKind::MappedFile {
+            inode: *inode,
+            offset: offset.saturating_add(delta),
+        },
+        VmaKind::Device { phys } => VmaKind::Device {
+            phys: phys.saturating_add(delta),
+        },
+        other => other.clone(),
+    }
+}
+
 pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     let _span = crate::prof::span(crate::prof::P::Mmap);
     // MAP_DEVICE is a DragOS-internal VMA flag (memory/vma.rs), never a
@@ -38,7 +68,26 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     if (flags & MAP_FIXED) != 0 && addr & PAGE_SIZE - 1 != 0 {
         return EINVAL;
     }
-    let aligned_len = align_up(len as u64, PAGE_SIZE);
+    // Page-rounded length must not wrap (Linux answers ENOMEM for an
+    // unrepresentable length); a wrapped length would make every
+    // `addr + aligned_len` below an inverted range.
+    let aligned_len = match checked_page_up(len as u64) {
+        Some(v) if v != 0 => v,
+        _ => return ENOMEM,
+    };
+    // Checked end of the requested range. The fixed-address paths below
+    // (sealed/remove/overlap checks) must never see `[addr, addr_end)` with
+    // addr_end <= addr: the sealed check would return false and remove_range
+    // would remove nothing while the insert then rejects the wrapped VMA.
+    let addr_end = addr.checked_add(aligned_len);
+    let fixed_end = if (flags & MAP_FIXED) != 0 {
+        match addr_end {
+            Some(e) => Some(e),
+            None => return ENOMEM,
+        }
+    } else {
+        None
+    };
 
     // cgroup v2 memory controller: anonymous charge against the
     // caller's cgroup chain (ENOMEM at the limit, Linux-style).
@@ -52,8 +101,12 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // MAP_FIXED_NOREPLACE with an aligned nonzero hint: fail EEXIST
     // if any existing VMA overlaps the requested range.
     if (flags & MAP_FIXED_NOREPLACE_MMAP) != 0 && addr != 0 && addr & PAGE_SIZE - 1 == 0 {
+        let check_end = match addr_end {
+            Some(e) => e,
+            None => return ENOMEM,
+        };
         let overlaps = with_current_process(|p| {
-            p.mm.vmas.lock().vmas.iter().any(|v| v.start < addr + aligned_len && addr < v.end)
+            p.mm.vmas.lock().vmas.iter().any(|v| v.start < check_end && addr < v.end)
         });
         if overlaps {
             return EEXIST;
@@ -67,15 +120,49 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     // MAP_POPULATE prefaulting (its faults take mm-read).
     let mm_arc = with_current_process(|p| p.mm_lock.clone());
     let _mm_guard = mm_arc.write();
-    let (vaddr, need_unmap, cr3) = match with_current_process(|p| -> Result<(u64, bool, shared::memory::address::PhysAddr), u64> {
+    // mseal: MAP_FIXED replaces the range; a sealed VMA in it is EPERM
+    // (Linux can_modify_mm), checked before any removal -- and before the
+    // huge-PMD split below so a rejected mmap leaves the tables untouched.
+    // mm-write is held and seals cannot be cleared, so this read is
+    // authoritative (the closure below re-checks under the VMA lock).
+    if let Some(fixed_end) = fixed_end {
+        if with_current_process(|p| p.mm.vmas.lock().range_sealed(addr, fixed_end)) {
+            return EPERM;
+        }
+    }
+    // MAP_FIXED replaces a user-chosen range and the install below is a 4K
+    // demand walk (huge-blind by construction): split every huge PMD over
+    // the range FIRST, while failure can still return ENOMEM with nothing
+    // mutated (AGENTS §16.14). If the split is deferred to
+    // unmap_user_range, a PT-frame OOM there can keep the PMD on a partial
+    // cover, map_demand_range then skips that chunk, and mmap reports
+    // success with no mapping installed.
+    if let Some(fixed_end) = fixed_end {
+        // Never walk the kernel half (AGENTS §16.5): a fixed address at or
+        // above USER_TOP cannot get a VMA (insert rejects it -> ENOMEM
+        // below), and splitting there would touch the shared kernel tables.
+        if addr >= crate::memory::vma::USER_TOP {
+            return ENOMEM;
+        }
+        let cr3 = with_current_process(|p| p.cr3);
+        let split_end = fixed_end.min(crate::memory::vma::USER_TOP);
+        if !crate::memory::space::split_huge_range(cr3, addr, split_end, HHDM_BASE.0) {
+            return ENOMEM;
+        }
+    }
+    let (vaddr, end, need_unmap, cr3) = match with_current_process(|p| -> Result<(u64, u64, bool, shared::memory::address::PhysAddr), u64> {
         let mut vg = p.mm.vmas.lock();
         let (vaddr, need_unmap) = if (flags & MAP_FIXED) != 0 {
+            let fixed_end = match fixed_end {
+                Some(e) => e,
+                None => return Err(ENOMEM),
+            };
             // mseal: MAP_FIXED replaces the range; a sealed VMA in it is
             // EPERM (Linux can_modify_mm), checked before any removal.
-            if vg.range_sealed(addr, addr + aligned_len) {
+            if vg.range_sealed(addr, fixed_end) {
                 return Err(EPERM);
             }
-            let removed = vg.remove_range(addr, addr + aligned_len);
+            let removed = vg.remove_range(addr, fixed_end);
             (addr, !removed.is_empty())
         } else if (flags & MAP_32BIT_MMAP) != 0 {
             // Low (<4GiB) bump range in 64MiB steps from 0x40000000;
@@ -83,27 +170,28 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
             let mut chosen = None;
             for _ in 0..64 {
                 let cand = LOW_MMAP_BASE.fetch_add(aligned_len, core::sync::atomic::Ordering::Relaxed);
-                if cand + aligned_len > 0x1_0000_0000 {
-                    break;
-                }
+                let cand_end = match cand.checked_add(aligned_len) {
+                    Some(e) if e <= 0x1_0000_0000 => e,
+                    _ => break,
+                };
                 let probe = Vma {
                     start: cand,
-                    end: cand + aligned_len,
+                    end: cand_end,
                     prot,
                     flags,
                     kind: VmaKind::Anonymous,
                 };
                 if vg.insert(probe).is_ok() {
-                    chosen = Some(cand);
+                    chosen = Some((cand, cand_end));
                     break;
                 }
             }
-            let cand = match chosen {
+            let (cand, cand_end) = match chosen {
                 Some(c) => c,
                 None => return Err(ENOMEM),
             };
             // VMA already inserted by the probe above.
-            return Ok((cand, false, p.cr3));
+            return Ok((cand, cand_end, false, p.cr3));
         } else {
             // Gap allocation (Linux get_unmapped_area shape): search
             // from mmap_base, wrap once. vg is held across find+insert
@@ -118,9 +206,13 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
             (base, false)
         };
 
+        let end = match vaddr.checked_add(aligned_len) {
+            Some(e) => e,
+            None => return Err(ENOMEM),
+        };
         let vma = Vma {
             start: vaddr,
-            end: vaddr + aligned_len,
+            end,
             prot,
             flags,
             kind: VmaKind::Anonymous,
@@ -129,7 +221,12 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
         if vg.insert(vma).is_err() {
             return Err(ENOMEM);
         }
-        Ok((vaddr, need_unmap, p.cr3))
+        // Direct VMA-table mutations in this file bypass VmaList's own
+        // post-mutation check (vma.rs validates only inside its methods):
+        // validate the whole table before the lock is dropped. No-op in a
+        // plain release build; panics at the mutation that corrupted it.
+        vg.validate();
+        Ok((vaddr, end, need_unmap, p.cr3))
     }) {
         Ok(x) => x,
         Err(e) => return e,
@@ -140,7 +237,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
         // mutation); unmap_user_range's contract is mm-write first.
         // Flush-before-free: remote stale entries must be gone before
         // the collected frames become reusable.
-        let to_free = unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
+        let to_free = unmap_user_range(vaddr, end, HHDM_BASE.0);
         match crate::memory::space::current_proc_arc() {
             Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
             None => crate::memory::space::free_frame_batch(&to_free),
@@ -148,7 +245,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     }
 
     let mut alloc = FRAME_ALLOCATOR.lock();
-    map_demand_range(cr3, vaddr, vaddr + aligned_len, prot_to_flags(prot), &mut *alloc);
+    map_demand_range(cr3, vaddr, end, prot_to_flags(prot), &mut *alloc);
     drop(alloc);
     drop(_mm_guard);
     if (flags & MAP_POPULATE_MMAP) != 0 {
@@ -180,20 +277,25 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
 /// userspace sys_mmap path strips MAP_DEVICE and never routes here.
 pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
     let start = align_down(phys, PAGE_SIZE);
-    let aligned_len = align_up(len as u64, PAGE_SIZE);
+    // Checked rounding: a wrapped length would alias a zero-length range.
+    let aligned_len = match checked_page_up(len as u64) {
+        Some(v) if v != 0 => v,
+        _ => return ENOMEM,
+    };
 
     let (vaddr, cr3) = match with_current_process(|p| {
         let mut vg = p.mm.vmas.lock();
         let vaddr = vg
             .find_range(p.mmap_base.0, aligned_len)
             .unwrap_or(p.mmap_base.0);
-        match vaddr.checked_add(aligned_len) {
-            Some(nb) => p.mmap_base = VirtAddr(nb),
+        let end = match vaddr.checked_add(aligned_len) {
+            Some(nb) => nb,
             None => return Err(()),
-        }
+        };
+        p.mmap_base = VirtAddr(end);
         let vma = Vma {
             start: vaddr,
-            end: vaddr + aligned_len,
+            end,
             prot,
             flags,
             kind: VmaKind::Device { phys: start },
@@ -201,6 +303,9 @@ pub(super) fn mmap_device(phys: u64, len: usize, prot: u64, flags: u64) -> u64 {
         if vg.insert(vma).is_err() {
             return Err(());
         }
+        // Validate under the same lock: direct table use in this file
+        // bypasses VmaList's internal post-mutation check.
+        vg.validate();
         Ok((vaddr, p.cr3))
     }) {
         Ok(x) => x,
@@ -234,7 +339,6 @@ fn range_covered(p: &crate::tasks::Process, start: u64, end: u64) -> bool {
 
 pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     let start = align_down(addr, PAGE_SIZE);
-    let end = align_up(addr + len as u64, PAGE_SIZE);
     // `[cowfail] vma-ro` diagnostic ring key: this address space's
     // `Mm*`. Captured once (one brief `process.lock()` via
     // `with_current_process`, before any other lock is held) so EVERY
@@ -243,6 +347,16 @@ pub(super) fn sys_mprotect(addr: u64, len: usize, prot: u64) -> u64 {
     // `mprotect_ring_record` in `memory/space.rs` for storage/locking.
     let mm_key = with_current_process(|p| alloc::sync::Arc::as_ptr(&p.mm) as u64);
     let tid = crate::tasks::fault_tid();
+    // Checked end (Linux: an overflowing `start + len` is ENOMEM): a
+    // wrapped sum would invert the range, and an inverted range makes
+    // every walk below silently no-op.
+    let end = match addr.checked_add(len as u64).and_then(checked_page_up) {
+        Some(e) => e,
+        None => {
+            crate::memory::space::mprotect_ring_record(mm_key, tid, start, addr.wrapping_add(len as u64), prot, ENOMEM);
+            return ENOMEM;
+        }
+    };
     if start >= end {
         crate::memory::space::mprotect_ring_record(mm_key, tid, start, end, prot, EINVAL);
         return EINVAL;
@@ -352,7 +466,14 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
         return EINVAL;
     }
     let start = align_down(addr, PAGE_SIZE);
-    let end = align_up(addr + len as u64, PAGE_SIZE);
+    // Overflow-checked end (Linux do_munmap: `start + len <= start` is
+    // EINVAL). Before the vma.rs guards, a wrapped sum inverted the range
+    // and remove_range split a VMA into overlapping kept pieces; even with
+    // them, munmap would return success while unmapping nothing.
+    let end = match addr.checked_add(len as u64).and_then(checked_page_up) {
+        Some(e) => e,
+        None => return EINVAL,
+    };
 
     // mm-write BEFORE remove_range mutates the VMA list: doing the list
     // mutation under process.lock() first (the old order) let a
@@ -406,6 +527,18 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
             // sibling mappings, and reclaiming them safely needs the same
             // revalidation work as `destroy_address_space`. Leaking a table is
             // bounded and harmless; freeing a live one is not.
+            //
+            // Split any huge PMD first (docs/thp-maprange-audit.md row 15,
+            // sketch 5): `map_range` coalesces aligned >=2MiB device spans
+            // into 2M leaves, and `unmap_4k` below silently no-ops over a
+            // huge PMD -- the VMA would be gone while the device PTEs stayed
+            // mapped (later teardown then walks them with no VMA to classify
+            // them). Frames are not freed either way: they belong to the
+            // device. `split_huge_range` locks FRAME_ALLOCATOR internally,
+            // so drop ours across it.
+            drop(alloc);
+            crate::memory::space::split_huge_range(cr3, v.start, v.end, HHDM_BASE.0);
+            alloc = FRAME_ALLOCATOR.lock();
             let mut mapper = mapper_for(cr3);
             let mut page = v.start;
             while page < v.end {
@@ -457,91 +590,250 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     0
 }
 
+/// Source-VMA snapshot for `sys_mremap` (the `vma_lookup` result fields
+/// this kernel needs). Taken and re-taken under the mm lock.
+struct MremapVma {
+    prot: u64,
+    flags: u64,
+    kind: VmaKind,
+    cr3: shared::memory::address::PhysAddr,
+    sealed: bool,
+    start: u64,
+    end: u64,
+}
+
+/// `vma_lookup` shape: the VMA containing `addr`, mid-VMA accepted.
+fn mremap_vma_lookup(addr: u64) -> Option<MremapVma> {
+    with_current_process(|p| {
+        let vg = p.mm.vmas.lock();
+        let vma = vg.find(addr)?;
+        Some(MremapVma {
+            prot: vma.prot,
+            flags: vma.flags,
+            kind: vma.kind.clone(),
+            cr3: p.cr3,
+            sealed: vma.is_sealed(),
+            start: vma.start,
+            end: vma.end,
+        })
+    })
+}
+
 pub(super) fn sys_mremap(
     old_addr: u64,
     old_size: usize,
     new_size: usize,
     flags: u64,
-    _new_addr: u64,
+    new_addr: u64,
 ) -> u64 {
     const MREMAP_MAYMOVE: u64 = 1;
+    const MREMAP_FIXED: u64 = 2;
+    const MREMAP_DONTUNMAP: u64 = 4;
 
-    if old_size == 0 || new_size == 0 {
+    // Flag rules, Linux v6.12 mm/mremap.c SYSCALL_DEFINE5: unknown bits,
+    // FIXED without MAYMOVE, and DONTUNMAP that resizes or cannot move are
+    // all EINVAL.
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        return EINVAL;
+    }
+    if (flags & MREMAP_FIXED) != 0 && (flags & MREMAP_MAYMOVE) == 0 {
+        return EINVAL;
+    }
+    if (flags & MREMAP_DONTUNMAP) != 0
+        && ((flags & MREMAP_MAYMOVE) == 0 || old_size != new_size)
+    {
         return EINVAL;
     }
     if old_addr % PAGE_SIZE != 0 {
         return EINVAL;
     }
-
-    let old_aligned_size = align_up(old_size as u64, PAGE_SIZE);
-    let new_aligned_size = align_up(new_size as u64, PAGE_SIZE);
-
-    if old_aligned_size == new_aligned_size {
-        return old_addr;
+    // `old_size == 0` is Linux's shared-mapping "duplicate" special case;
+    // this kernel has no equivalent path (documented gap).
+    if old_size == 0 || new_size == 0 {
+        return EINVAL;
     }
 
-    // Shrinking in place:
-    if new_aligned_size < old_aligned_size {
-        let shrink_start = old_addr + new_aligned_size;
-        let shrink_len = (old_aligned_size - new_aligned_size) as usize;
-        // Propagate the unmap result: a sealed VMA in the shrink range
-        // makes sys_munmap return EPERM, and silently returning
-        // old_addr would claim the shrink succeeded while nothing was
-        // unmapped (mseal must be enforceable through mremap).
-        let r = sys_munmap(shrink_start, shrink_len);
+    // Page-rounded sizes must not wrap (a wrapped size aliases 0).
+    let old_aligned_size = match checked_page_up(old_size as u64) {
+        Some(v) if v != 0 => v,
+        _ => return EINVAL,
+    };
+    let new_aligned_size = match checked_page_up(new_size as u64) {
+        Some(v) if v != 0 => v,
+        _ => return EINVAL,
+    };
+    // The old range bounds the split, the copy and the unmap, and it must
+    // stay in the user half (past USER_TOP are the shared kernel tables:
+    // the move path's `unmap_4k` would clear live kernel PTEs).
+    let old_end = match old_addr.checked_add(old_aligned_size) {
+        Some(e) if e <= crate::memory::vma::USER_TOP => e,
+        _ => return EINVAL,
+    };
+    let fixed = (flags & MREMAP_FIXED) != 0;
+    let dontunmap = (flags & MREMAP_DONTUNMAP) != 0;
+    // Bytes actually moved: a FIXED remap first shrinks the source tail to
+    // new_len when new_len is smaller (Linux mremap_to), so the VMA-backed
+    // range is min(old, new). `move_end <= old_end`: no overflow.
+    let move_len = old_aligned_size.min(new_aligned_size);
+    let move_end = old_addr + move_len;
+    // FIXED destination: page-aligned, representable, user half, and not
+    // overlapping the source (Linux mremap_to rejects overlap with EINVAL).
+    let fixed_end = if fixed {
+        if new_addr % PAGE_SIZE != 0 {
+            return EINVAL;
+        }
+        match new_addr.checked_add(new_aligned_size) {
+            Some(e) if e <= crate::memory::vma::USER_TOP => {
+                if old_end > new_addr && e > old_addr {
+                    return EINVAL;
+                }
+                Some(e)
+            }
+            _ => return EINVAL,
+        }
+    } else {
+        None
+    };
+
+    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+
+    // Phase 1: validate the source BEFORE any destructive FIXED teardown.
+    // Linux's syscall does vma_lookup + can_modify_vma first (no VMA ->
+    // EFAULT, sealed -> EPERM) and mremap_to only then unmaps the
+    // destination; the moved range is also bounded here so an invalid
+    // source cannot destroy the destination.
+    let (shrink_end, vma_end) = {
+        let _mm_guard = mm_arc.write();
+        let Some(vma) = mremap_vma_lookup(old_addr) else {
+            return EFAULT;
+        };
+        // mseal: any modification of a sealed VMA is EPERM (Linux can_modify_vma).
+        if vma.sealed {
+            return EPERM;
+        }
+        // Linux's DONTUNMAP zero-refault semantics are private-anon only
+        // here: no other kind has a safe demand-install (documented subset).
+        if dontunmap
+            && (!matches!(&vma.kind, VmaKind::Anonymous)
+                || (vma.flags & crate::memory::vma::MAP_SHARED) != 0)
+        {
+            return EINVAL;
+        }
+        // Same length: the lookup above (plus the mseal check) is the whole
+        // validation, as in Linux.
+        if !fixed && !dontunmap && old_aligned_size == new_aligned_size {
+            return old_addr;
+        }
+        let shrink = !fixed && !dontunmap && new_aligned_size < old_aligned_size;
+        // The range to move must be VMA-backed (Linux vma_to_resize:
+        // beyond vm_end - addr is EFAULT).
+        if !shrink && move_end > vma.end {
+            return EFAULT;
+        }
+        // A shrink unmaps the source tail [old+new, old_end). Clamp it to
+        // the VMA end exactly like Linux vma_to_resize clamps old_len to
+        // vm_end - addr: an over-long old_size must never unmap the VMA
+        // that follows the source. `None` means the shrink target already
+        // reaches the VMA end; fall through to the move path, which bounds
+        // it (move_end > vm_end -> EFAULT) instead of unmapping past it.
+        let shrink_end = if shrink {
+            let e = vma.end.min(old_end);
+            if e > old_addr + new_aligned_size {
+                Some(e)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (shrink_end, vma.end)
+    };
+    if let Some(shrink_end) = shrink_end {
+        let tail_start = old_addr + new_aligned_size;
+        let r = sys_munmap(tail_start, (shrink_end - tail_start) as usize);
+        return if r != 0 { r } else { old_addr };
+    }
+
+    // Phase 2: FIXED teardown, only after the source validated. sys_munmap
+    // takes the mm lock itself and owns the device-frame teardown, so no
+    // guard is held here. The destination was checked not to overlap the
+    // source above; the source tail is clamped to the source VMA so an
+    // over-long old_size can never unmap the VMA that follows it.
+    if fixed_end.is_some() {
+        let r = sys_munmap(new_addr, new_aligned_size as usize);
         if r != 0 {
             return r;
         }
-        return old_addr;
+        if old_aligned_size > new_aligned_size && vma_end > move_end {
+            let tail_end = vma_end.min(old_end);
+            if tail_end > move_end {
+                let r = sys_munmap(move_end, (tail_end - move_end) as usize);
+                if r != 0 {
+                    return r;
+                }
+            }
+        }
     }
 
-    // Growing/moving: mm-write BEFORE any VMA-list mutation below
-    // (expand-in-place end adjustment, new-range insert, page moves).
-    // Without it a concurrent demand fault could snapshot a VMA list
-    // mid-mutation and install against stale leaves (the shrink path
-    // above delegates to sys_munmap, which takes mm-write itself).
-    let mm_arc = with_current_process(|p| p.mm_lock.clone());
+    // Phase 3: retake mm-write and revalidate the snapshot before any
+    // insert/copy (phase 2 released the lock). A concurrent change between
+    // the phases fails here; the FIXED teardown is then already done, the
+    // same window Linux has between its do_munmap and vma_to_resize.
     let _mm_guard = mm_arc.write();
-
-    let (vma_prot, vma_flags, vma_kind, cr3, vma_sealed) = match with_current_process(|p| {
-        let vg = p.mm.vmas.lock();
-        let vma = vg.find(old_addr)?;
-        if vma.start != old_addr {
-            return None;
-        }
-        Some((vma.prot, vma.flags, vma.kind.clone(), p.cr3, vma.is_sealed()))
-    }) {
-        Some(x) => x,
-        None => return EINVAL,
+    let vma = match mremap_vma_lookup(old_addr) {
+        Some(v) => v,
+        None => return EFAULT,
     };
-    // mseal: resize/move of a sealed VMA is EPERM (Linux can_modify_mm
-    // in do_mremap), checked before the expand/split/move mutations.
-    if vma_sealed {
+    if vma.sealed {
         return EPERM;
     }
+    if dontunmap
+        && (!matches!(&vma.kind, VmaKind::Anonymous)
+            || (vma.flags & crate::memory::vma::MAP_SHARED) != 0)
+    {
+        return EINVAL;
+    }
+    if move_end > vma.end {
+        return EFAULT;
+    }
+    let (vma_prot, vma_flags, vma_kind, cr3, vma_start) =
+        (vma.prot, vma.flags, vma.kind, vma.cr3, vma.start);
 
-    // Check if we can expand in place:
-    let can_expand_in_place = with_current_process(|p| {
-        let expand_start = old_addr + old_aligned_size;
-        let expand_end = old_addr + new_aligned_size;
-        !p.mm.vmas.lock().vmas.iter().any(|v| v.start < expand_end && v.end > expand_start)
-    });
-
-    if can_expand_in_place {
-        let expand_start = old_addr + old_aligned_size;
-        let expand_end = old_addr + new_aligned_size;
-        let inserted = with_current_process(|p| {
-            if let Some(vma) = p.mm.vmas.lock().vmas.iter_mut().find(|v| v.start == old_addr) {
-                vma.end = expand_end;
-                true
-            } else {
-                false
+    // Expand in place when the range ends at the VMA end and the grown
+    // range is free (Linux vma_expandable + vma_merge_extend). The VMA end
+    // is written directly below, so the range must end at/below USER_TOP.
+    if !fixed && !dontunmap {
+        if let Some(expand_end) = old_addr
+            .checked_add(new_aligned_size)
+            .filter(|&e| e <= crate::memory::vma::USER_TOP)
+        {
+            let can_expand_in_place = vma.end == move_end
+                && with_current_process(|p| {
+                    !p.mm.vmas.lock().vmas.iter().any(|v| v.start < expand_end && v.end > move_end)
+                });
+            if can_expand_in_place {
+                let inserted = with_current_process(|p| {
+                    let mut vg = p.mm.vmas.lock();
+                    let found = match vg.vmas.iter_mut().find(|v| v.contains(old_addr)) {
+                        Some(vma) => {
+                            vma.end = expand_end;
+                            true
+                        }
+                        None => false,
+                    };
+                    // Direct field write: VmaList validates only inside its
+                    // own methods, so validate here under the same lock.
+                    if found {
+                        vg.validate();
+                    }
+                    found
+                });
+                if inserted {
+                    let mut alloc = FRAME_ALLOCATOR.lock();
+                    map_demand_range(cr3, move_end, expand_end, prot_to_flags(vma_prot), &mut *alloc);
+                    return old_addr;
+                }
             }
-        });
-        if inserted {
-            let mut alloc = FRAME_ALLOCATOR.lock();
-            map_demand_range(cr3, expand_start, expand_end, prot_to_flags(vma_prot), &mut *alloc);
-            return old_addr;
         }
     }
 
@@ -549,87 +841,158 @@ pub(super) fn sys_mremap(
         return ENOMEM;
     }
 
-    // Split any 2MiB huge PMDs in the old range BEFORE allocating the
-    // new range (mm-write held; needs only cr3 + old range): probe_
-    // leaf_pte then reports real 4K leaves for the copy loop, and the
-    // unmap_4k loop below can actually clear the old range. Split
-    // failure (PT-frame OOM) would strand a stale huge PMD at
-    // old_addr now also mapped at new_base — fail ENOMEM here,
-    // before the new_base VMA insert, so no fault-visible hole leaks.
-    if !crate::memory::space::split_huge_range(
-        cr3,
-        old_addr,
-        old_addr + old_aligned_size,
-        HHDM_BASE.0,
-    ) {
+    // Split any 2MiB huge PMDs in the moved range BEFORE probing/copying/
+    // unmapping (mm-write held): probe_leaf_pte then reports real 4K
+    // leaves and the unmap loop can actually clear the source. Split
+    // failure (PT-frame OOM) would strand a stale huge PMD at old_addr
+    // now also mapped at new_base -- fail ENOMEM before any mutation.
+    if !crate::memory::space::split_huge_range(cr3, old_addr, move_end, HHDM_BASE.0) {
         return ENOMEM;
     }
 
-    // Allocate a new range via gap search from mmap_base.
-    let new_base = match with_current_process(|p| {
-        let mut vg = p.mm.vmas.lock();
-        let base = vg
-            .find_range(p.mmap_base.0, new_aligned_size)
-            .unwrap_or(p.mmap_base.0);
-        let new_base = match base.checked_add(new_aligned_size) {
-            Some(v) => v,
-            None => return Err(()),
-        };
-        p.mmap_base = VirtAddr(new_base);
-
-        let new_vma = Vma {
-            start: base,
-            end: base + new_aligned_size,
-            prot: vma_prot,
-            flags: vma_flags,
-            kind: vma_kind,
-        };
-        if vg.insert(new_vma).is_err() {
-            return Err(());
-        }
-        Ok(base)
-    }) {
-        Ok(x) => x,
-        Err(_) => return ENOMEM,
+    // Destination base and end: the FIXED address (already unmapped
+    // above), or a gap-search range from mmap_base.
+    let (new_base, new_vma_end) = match fixed_end {
+        Some(end) => (new_addr, end),
+        None => match with_current_process(|p| {
+            let mut vg = p.mm.vmas.lock();
+            let base = vg
+                .find_range(p.mmap_base.0, new_aligned_size)
+                .unwrap_or(p.mmap_base.0);
+            match base.checked_add(new_aligned_size) {
+                Some(end) => {
+                    p.mmap_base = VirtAddr(end);
+                    Ok((base, end))
+                }
+                None => Err(()),
+            }
+        }) {
+            Ok(x) => x,
+            Err(_) => return ENOMEM,
+        },
     };
 
-    // Move existing populated pages from old_addr to new_base
-    for page_idx in 0..(old_aligned_size / PAGE_SIZE) {
+    // The moved range keeps its backing identity, shifted by how far into
+    // the old VMA it started (Linux move_vma's new_pgoff).
+    let new_kind = shifted_kind(&vma_kind, old_addr - vma_start);
+    let inserted = with_current_process(|p| {
+        let mut vg = p.mm.vmas.lock();
+        let ok = vg
+            .insert(Vma {
+                start: new_base,
+                end: new_vma_end,
+                prot: vma_prot,
+                flags: vma_flags,
+                kind: new_kind,
+            })
+            .is_ok();
+        if ok {
+            vg.validate();
+        }
+        ok
+    });
+    if !inserted {
+        return ENOMEM;
+    }
+
+    // Destination huge-PMD guard (§16.14): the destination is VMA-free, but
+    // a huge PMD can outlive its VMA (the documented device-munmap /
+    // fixed-shmat exceptions). Split before the 4K copy so map_range never
+    // walks a huge entry; on OOM drop the new VMA and fail without touching
+    // the old range.
+    if !crate::memory::space::split_huge_range(cr3, new_base, new_base + move_len, HHDM_BASE.0) {
+        let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(new_base, new_vma_end));
+        return ENOMEM;
+    }
+
+    // Move existing populated pages from old_addr to new_base. On failure
+    // roll the destination back and fail with the old range fully intact:
+    // `unmap_4k` only clears PTEs (it drops no frame reference), and every
+    // reference still belongs to the old range, so clearing the new PTEs
+    // restores the pre-mremap state exactly (never unmap source pages whose
+    // destination copy failed).
+    let mut copy_failed_at = None;
+    for page_idx in 0..(move_len / PAGE_SIZE) {
         let src_va = old_addr + page_idx * PAGE_SIZE;
         let dst_va = new_base + page_idx * PAGE_SIZE;
 
         if let Some((pte_flags, phys_addr)) = crate::memory::space::probe_leaf_pte(cr3, src_va) {
+            let page_flags = PageTableFlags::from_bits(pte_flags);
+            // Only a present leaf or a demand placeholder carries state.
+            // An all-zero (never faulted) entry must not be copied:
+            // map_range(phys 0, flags 0) would install a PRESENT supervisor
+            // mapping to physical 0 instead of leaving the page
+            // demand-fillable. Other non-present words (COW sentinel) are
+            // transient under mm-write and left to the unmap below.
+            if !page_flags.contains(PageTableFlags::PRESENT)
+                && !page_flags.contains(PageTableFlags::DEMAND_PAGING)
+            {
+                continue;
+            }
             let mut mapper = mapper_for(cr3);
             let mut alloc = FRAME_ALLOCATOR.lock();
-            let page_flags = PageTableFlags::from_bits(pte_flags);
-            let _ = mapper.map_range(
-                &mut *alloc,
-                VirtAddr(dst_va),
-                PhysAddr(phys_addr),
-                PAGE_SIZE as usize,
-                page_flags,
-            );
+            if mapper
+                .map_range(
+                    &mut *alloc,
+                    VirtAddr(dst_va),
+                    PhysAddr(phys_addr),
+                    PAGE_SIZE as usize,
+                    page_flags,
+                )
+                .is_err()
+            {
+                copy_failed_at = Some(dst_va);
+                break;
+            }
+            // The destination can be a reused gap: drop any stale TLB
+            // translation for the page just installed.
+            invlpg(dst_va);
         }
     }
+    if let Some(failed_at) = copy_failed_at {
+        let mut mapper = mapper_for(cr3);
+        let mut va = new_base;
+        while va < failed_at {
+            let _ = mapper.unmap_4k(VirtAddr(va));
+            invlpg(va);
+            va += PAGE_SIZE;
+        }
+        let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(new_base, new_vma_end));
+        return ENOMEM;
+    }
 
-    // Demand map remaining space in new region
-    if new_aligned_size > old_aligned_size {
-        let rem_start = new_base + old_aligned_size;
-        let rem_end = new_base + new_aligned_size;
+    // Demand map remaining space in new region.
+    if new_aligned_size > move_len {
+        let rem_start = new_base + move_len;
+        let rem_end = new_vma_end;
         let mut alloc = FRAME_ALLOCATOR.lock();
         map_demand_range(cr3, rem_start, rem_end, prot_to_flags(vma_prot), &mut *alloc);
     }
 
-    // Unmap the old range without releasing physical frames that were moved
-    let mut mapper = mapper_for(cr3);
-    for page_idx in 0..(old_aligned_size / PAGE_SIZE) {
-        let src_va = old_addr + page_idx * PAGE_SIZE;
-        let _ = mapper.unmap_4k(VirtAddr(src_va));
-        invlpg(src_va);
+    // Unmap the old range without releasing physical frames that were
+    // moved: `unmap_4k` clears the PTE and drops no reference; the
+    // destination PTE now owns it.
+    {
+        // Scoped so the Mapper's `&mut` view of the root is gone before
+        // the demand reinstall below creates its own.
+        let mut mapper = mapper_for(cr3);
+        for page_idx in 0..(move_len / PAGE_SIZE) {
+            let src_va = old_addr + page_idx * PAGE_SIZE;
+            let _ = mapper.unmap_4k(VirtAddr(src_va));
+            invlpg(src_va);
+        }
     }
 
-    // Remove the old VMA
-    let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(old_addr, old_addr + old_aligned_size));
+    if dontunmap {
+        // Linux MREMAP_DONTUNMAP: the old VMA stays; its moved pages are
+        // gone, so accesses fault fresh zero pages. Reinstall demand
+        // placeholders (private anon only, checked above).
+        let mut alloc = FRAME_ALLOCATOR.lock();
+        map_demand_range(cr3, old_addr, move_end, prot_to_flags(vma_prot), &mut *alloc);
+    } else {
+        // Remove the moved range from the old VMA(s).
+        let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(old_addr, move_end));
+    }
 
     new_base
 }
@@ -640,7 +1003,12 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
     if addr != 0 {
         let (cur, cg) = with_current_process(|p| (p.heap_brk.0, p.cgroup.clone()));
         if cur != 0 && addr > cur {
-            let add = align_up(addr, PAGE_SIZE).saturating_sub(align_up(cur, PAGE_SIZE));
+            // `addr` may still be past USER_TOP here (rejected below):
+            // checked rounding so a huge value cannot overflow-panic a
+            // debug build inside `align_up`.
+            let add = checked_page_up(addr)
+                .unwrap_or(0)
+                .saturating_sub(align_up(cur, PAGE_SIZE));
             if add > 0 && !crate::fs::cgroup::check_memory_charge(&cg, add) {
                 return cur;
             }
@@ -669,8 +1037,19 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
         let current_brk = p.heap_brk.0;
         let _has_heap_vma = p.mm.vmas.lock().has_heap();
 
+        // Linux returns the current brk for brk > TASK_SIZE. Here it also
+        // keeps every `align_up(addr)` below from wrapping: a wrapped
+        // end_page used to store an unrepresentable brk, and the next shrink
+        // then aligned that back to 0, removed nothing, and wrote
+        // `heap.end = addr` -- an inverted heap VMA (debug validate panic;
+        // corrupt scans in release).
+        if addr > crate::memory::vma::USER_TOP {
+            return (current_brk, Vec::new());
+        }
+
         let mut shrink_ranges = Vec::new();
         if addr > current_brk {
+            // `addr <= USER_TOP` here, so neither rounding can wrap.
             let start_page = align_down(current_brk, PAGE_SIZE);
             let end_page = align_up(addr, PAGE_SIZE);
             if end_page > start_page {
@@ -690,6 +1069,9 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
                         flags: 0,
                         kind: VmaKind::Heap,
                     });
+                    // Validate under the same lock: the table is mutated
+                    // directly here, outside VmaList's own methods.
+                    vg.validate();
                 }
                 // No eager mapping here. Mapping the whole delta while
                 // holding FRAME_ALLOCATOR made an unbounded brk (glibc
@@ -709,9 +1091,20 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             }
             let removed = vg.remove_range(start_page, end_page);
             shrink_ranges = removed.iter().map(|v| (v.start, v.end)).collect();
+            // Direct field write (bypasses VmaList's own validate): the
+            // removal above already dropped everything at/below `addr`'s
+            // page, so `addr > v.start` here; clamp anyway so no path can
+            // write an empty/inverted heap VMA.
             if let Some(v) = vg.heap_mut() {
-                v.end = addr;
+                // Shrink-only: `addr > v.start` alone let this EXTEND a heap
+                // VMA over a later one when the heap is split across several
+                // VMAs (observed live: VmaList overlap panic). Never write an
+                // end beyond the current one here.
+                if addr > v.start && addr < v.end {
+                    v.end = addr;
+                }
             }
+            vg.validate();
         }
         p.heap_brk = VirtAddr(addr);
         (addr, shrink_ranges)
@@ -783,7 +1176,12 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
         return EINVAL;
     }
     let start = align_down(addr, PAGE_SIZE);
-    let end = align_up(addr + length as u64, PAGE_SIZE);
+    // Checked end (Linux madvise: an overflowing `addr + len` is EINVAL);
+    // a wrapped sum could otherwise turn a huge request into a one-page one.
+    let end = match addr.checked_add(length as u64).and_then(checked_page_up) {
+        Some(e) => e,
+        None => return EINVAL,
+    };
     if start >= end {
         return EINVAL;
     }
@@ -860,8 +1258,13 @@ pub(super) fn sys_mseal(addr: u64, len: usize, flags: u64) -> u64 {
     if addr % PAGE_SIZE != 0 {
         return EINVAL;
     }
-    let aligned = align_up(len as u64, PAGE_SIZE);
-    // align_up wraps to exactly 0 when len's page-rounding overflows.
+    // Checked rounding: `align_up` itself overflow-panics in a debug
+    // build for len near u64::MAX (release wraps to 0 and the check
+    // below would catch it).
+    let aligned = match checked_page_up(len as u64) {
+        Some(v) => v,
+        None => return EINVAL,
+    };
     if len != 0 && aligned == 0 {
         return EINVAL;
     }
@@ -896,9 +1299,17 @@ pub(super) fn sys_mincore(addr: u64, length: usize, vec_ptr: u64) -> u64 {
     if length == 0 {
         return EINVAL;
     }
-    let end = align_up(addr + length as u64, PAGE_SIZE);
+    // Checked end: a wrapped sum underflows `end - addr` into a huge
+    // npages (capacity-overflow panic or bogus EFAULT). Linux answers
+    // ENOMEM for a range it cannot represent.
+    let end = match addr.checked_add(length as u64).and_then(checked_page_up) {
+        Some(e) => e,
+        None => return ENOMEM,
+    };
     let npages = ((end - addr) / PAGE_SIZE) as usize;
-    if !validate_user_write_range(vec_ptr, npages) {
+    // `is_user_range` alone accepts a null pointer (0 < USER_ADDR_LIMIT);
+    // the destination must be non-null for the slice construction below.
+    if vec_ptr == 0 || !validate_user_write_range(vec_ptr, npages) {
         return EFAULT;
     }
     // Collect residency under the process lock; ENOMEM if any page
@@ -921,6 +1332,11 @@ pub(super) fn sys_mincore(addr: u64, length: usize, vec_ptr: u64) -> u64 {
     match resident {
         None => ENOMEM,
         Some(bytes) => {
+            // SAFETY: vec_ptr is non-null (checked above) and u8 has
+            // alignment 1; validate_user_write_range confirmed every page
+            // covering [vec_ptr, vec_ptr + npages) is PRESENT, USER and
+            // WRITABLE in the current address space, so the npages-byte
+            // slice lies entirely inside a valid user mapping.
             let user_buf = unsafe { core::slice::from_raw_parts_mut(vec_ptr as *mut u8, bytes.len()) };
             user_buf.copy_from_slice(&bytes);
             0
@@ -947,7 +1363,12 @@ pub(super) fn sys_msync(addr: u64, length: usize, flags: i32) -> u64 {
         return EINVAL;
     }
     let start = align_down(addr, PAGE_SIZE);
-    let end = align_up(addr + length as u64, PAGE_SIZE);
+    // Checked end (Linux msync: an overflowing range is ENOMEM): a wrapped
+    // sum could round to `start` and make msync succeed without syncing.
+    let end = match addr.checked_add(length as u64).and_then(checked_page_up) {
+        Some(e) => e,
+        None => return ENOMEM,
+    };
     // Collect file infos for overlapping VMAs, then write back their
     // cached frames in range (shared dirty pages persist to the file).
     let targets: alloc::vec::Vec<(alloc::sync::Arc<SpinLock<crate::fs::vfs::OpenFile>>, u64, u64, u64)> =
@@ -1205,9 +1626,11 @@ pub(super) fn sys_process_madvise(
     if dead {
         return ESRCH;
     }
-    // Read-only mm access: shared read lock; the Arc above keeps the Mm
-    // alive even if the target execs or exits (teardown needs mm-write).
-    let _mm_guard = mm_lock.read();
+    // Read-only mm access, scoped to the VMA check only: the Arc above
+    // keeps the Mm alive even if the target execs or exits (teardown needs
+    // mm-write), and MADV_WILLNEED's prefetch does file I/O that can PARK -
+    // holding the mm read across that park is the documented leak window
+    // (AGENTS §16.16, mm-hold-fix §6.1).
     let mut done = 0u64;
     for (base, len) in iov {
         if len == 0 {
@@ -1222,7 +1645,11 @@ pub(super) fn sys_process_madvise(
             Some(x) => x & !(PAGE_SIZE - 1),
             None => return if done == 0 { EINVAL } else { done },
         };
-        if !mm.vmas.lock().covers(s, e) {
+        let covered = {
+            let _g = mm_lock.read();
+            mm.vmas.lock().covers(s, e)
+        };
+        if !covered {
             return if done == 0 { ENOMEM } else { done };
         }
         if advice == MADV_WILLNEED {

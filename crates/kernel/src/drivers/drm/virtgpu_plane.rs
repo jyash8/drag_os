@@ -52,7 +52,10 @@ impl PlaneBo {
         Self {
             res_id: res.res_id,
             is_3d: true,
-            is_blob: res.is_host_blob,
+            // Linux: `if (bo->host3d_blob || bo->guest_blob)` -> blob scanout
+            // (virtgpu_plane.c). HOST3D_GUEST is both, and a guest blob is a
+            // blob too -- `is_host_blob` alone missed the guest half.
+            is_blob: res.blob_mem != 0,
             stride: res.stride,
             pitch: res.stride,
             phys_addr: res.phys.0 as u64,
@@ -265,12 +268,70 @@ fn offset_rect(src_x: u32, src_y: u32, width: u32, height: u32) -> VirtioGpuRect
     }
 }
 
+/// Translate a DRM fourcc to the virtio-gpu format code for scanout.
+///
+/// Linux `virtio_gpu_translate_format` (virtgpu_vq.c) is the full table; the
+/// three formats this driver registers fbs with (ADDFB/ADDFB2 accept the
+/// 32-bpp fourccs and RGB565 is rejected as 16-bpp on this path) map to the
+/// two host formats QEMU's virgl scanout supports. Unknown fourccs fall back
+/// to B8G8R8X8, the format the previous hardcoded call always sent.
+pub fn virtio_gpu_format_from_fourcc(fourcc: u32) -> u32 {
+    use crate::drivers::virtio::gpu::{
+        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+    };
+    use drm_uapi::{
+        DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    };
+    match fourcc {
+        // Memory layout B,G,R,A / B,G,R,X is what XRGB8888/ARGB8888 name in
+        // DRM (little-endian), so those are the B8G8R8* host formats.
+        DRM_FORMAT_ARGB8888 => VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+        DRM_FORMAT_XRGB8888 => VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+        DRM_FORMAT_ABGR8888 => VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+        DRM_FORMAT_XBGR8888 => VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+        _ => VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+    }
+}
+
+/// Framebuffer metadata the scanout path needs: exactly the fields Linux's
+/// `virtio_gpu_cmd_set_scanout_blob` reads from `plane->state->fb`
+/// (`width/height`, `pitches[0]`, translated format; virtgpu_vq.c:1270-1304).
+///
+/// Kept as one value rather than loose scalars so every call site passes the
+/// framebuffer it actually resolved -- the blob dumb mirror is only an
+/// allocation record (`width=size, height=1, bpp=8, pitch=size`), never fb
+/// metadata.
+#[derive(Clone, Copy, Default)]
+pub struct FbMeta {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    /// virtio-gpu format code, `virtio_gpu_format_from_fourcc(fb.pixel_format)`.
+    pub format: u32,
+}
+
+impl FbMeta {
+    pub fn from_framebuffer(fb: &crate::drivers::drm::types::DrmFramebuffer) -> Self {
+        Self {
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            format: virtio_gpu_format_from_fourcc(fb.pixel_format),
+        }
+    }
+}
+
 pub fn primary_plane_update(
     new_state: &PlaneState,
     old_state: &PlaneState,
     output: &mut OutputState,
     damage: DamageRect,
     bo: Option<PlaneBo>,
+    // Framebuffer metadata for the blob scanout command, from the fb the
+    // plane resolved (Linux takes every field from `fb`, never from the GEM
+    // object). Passed explicitly so a new call site cannot forget it: the
+    // compile fails instead.
+    fb_meta: FbMeta,
     // Fence to request on the RESOURCE_FLUSH, if any. Linux passes
     // `vgplane_st->fence` here (virtgpu_plane.c:225-232) and then
     // `dma_fence_wait_timeout(..., 50ms)`. We keep the fence but not the wait:
@@ -355,17 +416,17 @@ pub fn primary_plane_update(
         output.needs_modeset = false;
 
         if bo.is_blob {
-            // virtio_gpu_cmd_set_scanout_blob(...) — takes the framebuffer and
-            // the four source components; our blob variant additionally needs
-            // the pitch and format, which Linux takes from the GEM object.
+            // virtio_gpu_cmd_set_scanout_blob(...): width/height, stride and
+            // format all come from the framebuffer; only `r` comes from the
+            // source rect (virtgpu_vq.c:1270-1304).
             let ok = vgdev.set_scanout_blob(
                 output.index,
                 bo.res_id,
                 offset_rect(new_state.src_x, new_state.src_y, new_state.src_w, new_state.src_h),
-                new_state.src_w,
-                new_state.src_h,
-                crate::drivers::virtio::gpu::VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
-                bo.stride,
+                fb_meta.width,
+                fb_meta.height,
+                fb_meta.format,
+                fb_meta.pitch,
             );
             // set_scanout_blob returns () on our side -- it has no result to
             // report, unlike set_scanout. That is itself a divergence: Linux

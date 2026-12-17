@@ -1567,6 +1567,18 @@ impl VfatFs {
             self.free_chain(replaced_chain);
         }
         self.update_fsinfo();
+        // The VFS dentry cache is keyed by canonical path and has no rename
+        // invalidation of its own (unlink removes its key, rename does not):
+        // after this move the source path (now empty) and the destination
+        // path (now this entry, possibly replacing another file's) still
+        // resolve to their pre-rename VNodes, so a later stat/open on either
+        // sees the old file -- stale existence, stale size and a stale
+        // cluster chain that the replace above may already have freed. The
+        // driver is only told the destination path, never the source path,
+        // so it cannot remove the stale keys individually; clearing the
+        // cache is always safe because the next lookup re-reads the
+        // directory (same mechanism mount/pivot already rely on).
+        crate::fs::dentry_clear();
         self.slot_location(&dst_img, new_slot).ok_or(EIO)
     }
 
@@ -2357,14 +2369,15 @@ impl VfatFs {
             let chain = self.chain_of(first);
             new_first = self.trim_chain(first, needed)?;
             // Zero the tail of the last kept cluster so a later extend reads
-            // zeros, not stale bytes.
+            // zeros, not stale bytes. Both the read and the write must surface
+            // their failure: swallowing them would report a successful
+            // truncate over a cluster whose tail still holds old data.
             if new_size % cs != 0 && needed > 0 {
                 if let Some(&last) = chain.get(needed - 1) {
                     let mut data = vec![0u8; cs];
-                    if self.read_cluster(last, &mut data).is_ok() {
-                        data[new_size % cs..].fill(0);
-                        let _ = self.write_cluster(last, &data);
-                    }
+                    self.read_cluster(last, &mut data).map_err(|_| EIO)?;
+                    data[new_size % cs..].fill(0);
+                    self.write_cluster(last, &data).map_err(|_| EIO)?;
                 }
             }
         }
@@ -2374,13 +2387,18 @@ impl VfatFs {
         let sec = file.entry_sector.load(Ordering::SeqCst);
         let off = file.entry_offset.load(Ordering::SeqCst);
         let (date, time) = fat_now();
-        let _ = self.update_entry(sec, off, |e| {
+        // The directory entry carries the size/start every later lookup
+        // reads: a failed update must not be reported as a successful
+        // truncate (update_entry is Ok when the entry was removed while the
+        // node stayed open -- Linux keeps that inode alive, FAT has nothing
+        // to update then).
+        self.update_entry(sec, off, |e| {
             set_start(e, new_first);
             e[28..32].copy_from_slice(&(new_size as u32).to_le_bytes());
             e[22..24].copy_from_slice(&time.to_le_bytes());
             e[24..26].copy_from_slice(&date.to_le_bytes());
             e[18..20].copy_from_slice(&date.to_le_bytes());
-        });
+        })?;
         self.update_fsinfo();
         Ok(())
     }

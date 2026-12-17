@@ -3,6 +3,8 @@
 use alloc::{collections::{BTreeMap, BTreeSet}, sync::Arc, vec::Vec};
 use core::mem::size_of;
 use crate::arch::sync::spinlock::SpinLock;
+use crate::drivers::drm::resv::{DmaResv, DmaResvUsage};
+use crate::drivers::linuxkpi::fence::DmaFence;
 use drm_uapi::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565, DRM_FORMAT_XBGR8888,
     DRM_FORMAT_XRGB8888,
@@ -365,6 +367,121 @@ impl Drop for DmaBufFile {
     }
 }
 
+/// What a file's hold on a handle can do at close time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleHold {
+    /// The hold owns a reference that a close must consume through
+    /// `release_handle` (a created handle, a PRIME import of a
+    /// manager-backed resource, a GETFB2 handle with an extra reference).
+    Referenced,
+    /// The hold is an alias with no reference of its own: a PRIME import of
+    /// a dumb-only 2D buffer (the export's `map_count` pin owns the fd's
+    /// lifetime, the import takes nothing) or a GETFB2 handle on such a
+    /// buffer. Dropping it at file close must NOT call `release_handle` --
+    /// there is no reference to consume and `release_handle` would tear
+    /// down the exporter's entry instead.
+    Alias,
+}
+
+/// One open DRM file's GEM handle table -- this kernel's `drm_file.object_idr`.
+///
+/// Linux gives every open file its own handle namespace: a GEM handle is
+/// valid only in the file that created or imported it, a foreign handle is
+/// `-ENOENT` (never another file's object), and `drm_gem_release` drops every
+/// handle the file still holds on its last close. This kernel keeps one
+/// global handle number per object (the number is the key into
+/// `dumb_buffers`, `gem_objects` and the virtgpu manager), so the namespace
+/// is emulated by recording per file which handles that file may use.
+///
+/// Holds are **counted**, not boolean:
+/// * a PRIME fd imported twice into the same file is two handles in Linux but
+///   collapses to one number here, so each import must be counted for its
+///   `GEM_CLOSE` to be balanced;
+/// * `dup`/`fork` share the `OpenFile` and therefore this table (OFD
+///   semantics), while a second `open(2)` of the node gets a fresh one;
+/// * a second `GEM_CLOSE` finds no hold and is rejected instead of silently
+///   charging another file's reference.
+///
+/// Accessed only under `GLOBAL_DRM`.
+#[derive(Debug, Clone, Default)]
+pub struct FileHandleTable {
+    /// handle -> (referenced holds, alias holds).
+    holds: BTreeMap<u32, (u32, u32)>,
+}
+
+impl FileHandleTable {
+    /// Record one reference-owning hold; returns the new referenced count.
+    pub fn acquire(&mut self, handle: u32) -> u32 {
+        let e = self.holds.entry(handle).or_insert((0, 0));
+        e.0 = e.0.saturating_add(1);
+        e.0
+    }
+
+    /// Record one alias hold (no reference); returns the new alias count.
+    pub fn acquire_alias(&mut self, handle: u32) -> u32 {
+        let e = self.holds.entry(handle).or_insert((0, 0));
+        e.1 = e.1.saturating_add(1);
+        e.1
+    }
+
+    /// Drop one hold, preferring a referenced one (a close must consume a
+    /// real reference when the file has both kinds of hold on the handle).
+    /// `None` means this file did not hold the handle at all (Linux's idr
+    /// miss on a duplicate `GEM_CLOSE`).
+    pub fn release(&mut self, handle: u32) -> Option<(HandleHold, u32)> {
+        let e = self.holds.get_mut(&handle)?;
+        let out = if e.0 > 0 {
+            e.0 -= 1;
+            (HandleHold::Referenced, e.0 + e.1)
+        } else if e.1 > 0 {
+            e.1 -= 1;
+            (HandleHold::Alias, e.0 + e.1)
+        } else {
+            return None;
+        };
+        if e.0 == 0 && e.1 == 0 {
+            self.holds.remove(&handle);
+        }
+        Some(out)
+    }
+
+    /// Does this file hold `handle` (referenced or alias)?
+    pub fn holds(&self, handle: u32) -> bool {
+        self.holds.contains_key(&handle)
+    }
+
+    /// Referenced holds this file has for `handle` (0 = none).
+    pub fn referenced_count(&self, handle: u32) -> u32 {
+        self.holds.get(&handle).map(|e| e.0).unwrap_or(0)
+    }
+
+    /// Alias holds this file has for `handle` (0 = none).
+    pub fn alias_count(&self, handle: u32) -> u32 {
+        self.holds.get(&handle).map(|e| e.1).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.holds.is_empty()
+    }
+
+    /// Drain the table at last close: one entry per **referenced** hold (a
+    /// handle held twice appears twice), which the caller releases through
+    /// the ordinary deferred-close protocol, plus the number of alias holds
+    /// dropped without any release. A drained table can never be released
+    /// again, so the last-close path is idempotent by construction.
+    pub fn drain_for_close(&mut self) -> (Vec<u32>, u32) {
+        let mut references = Vec::new();
+        let mut aliases = 0u32;
+        for (handle, (n_ref, n_alias)) in core::mem::take(&mut self.holds) {
+            for _ in 0..n_ref {
+                references.push(handle);
+            }
+            aliases = aliases.saturating_add(n_alias);
+        }
+        (references, aliases)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DrmPlaneState {
     pub id: u32,
@@ -395,6 +512,30 @@ pub struct DrmDevice {
     pub dumb_buffers: BTreeMap<u32, DumbBuffer>,
     /// GEM objects created via DRM_IOCTL_GEM_CREATE, keyed by handle.
     pub gem_objects: BTreeMap<u32, GemObject>,
+    /// Reservation objects (implicit fences), one per buffer object.
+    ///
+    /// Keyed by the object's global handle -- the same key space as
+    /// `dumb_buffers` and `gem_objects`, never by an fd number. Every open
+    /// file that imports the same dma-buf resolves the same handle, so all of
+    /// them share the same `Arc<DmaResv>`: the reservation travels with the
+    /// buffer identity, not with the fd. The `Arc` is the lifetime: the
+    /// registry holds one reference, importers/exporters/submitters hold
+    /// clones, and the last drop releases the object exactly once.
+    ///
+    /// Entries are created on first use (`resv_for`) and removed by
+    /// `release_handle`'s free path (`drop_resv`) alongside the dumb/GEM
+    /// entries; `alloc_id` never reuses a number that still has one.
+    ///
+    /// Accessed only under `GLOBAL_DRM`. The reservation object's own list
+    /// lock is a leaf taken inside: never park or take `GLOBAL_DRM` while
+    /// holding it (`DmaResv::wait` drops it before parking).
+    pub resv_objects: BTreeMap<u32, Arc<DmaResv>>,
+    /// Per-open-file handle namespace (Linux's `drm_file.object_idr`): which
+    /// handles each file may use, and how many references it holds for them.
+    /// A handle is only valid in a file present here -- foreign use is
+    /// `ENOENT`, and the file's last close drains its table exactly once.
+    /// See [`FileHandleTable`].
+    pub file_handles: BTreeMap<u64, FileHandleTable>,
     pub next_id: u32,
     /// PID of the current DRM master (None = no master / restored to text mode).
     pub master_pid: Option<u64>,
@@ -441,6 +582,8 @@ pub fn new() -> Self {
             framebuffers: BTreeMap::new(),
             dumb_buffers: BTreeMap::new(),
             gem_objects: BTreeMap::new(),
+            resv_objects: BTreeMap::new(),
+            file_handles: BTreeMap::new(),
             property_blobs: BTreeMap::new(),
             next_id: 1,
             master_pid: None,
@@ -465,7 +608,12 @@ pub fn new() -> Self {
         loop {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
-            if !self.gem_objects.contains_key(&id) {
+            // A reservation entry can outlive its object while an fd or a
+            // parked waiter still holds it. Reusing the number would make a
+            // new object inherit the old buffer's fences: a stale waiter
+            // would then believe it had synchronized with the new client's
+            // writes. Never hand out a handle that still has a live resv.
+            if !self.gem_objects.contains_key(&id) && !self.resv_objects.contains_key(&id) {
                 return id;
             }
         }
@@ -494,6 +642,83 @@ pub fn new() -> Self {
     /// Check if a dumb buffer with handle exists.
     pub fn has_dumb(&self, handle: u32) -> bool {
         self.dumb_buffers.contains_key(&handle)
+    }
+
+    // ── Per-file handle namespace (Linux `drm_file.object_idr`) ─────────────
+    //
+    // Every handle-taking ioctl must ask `file_holds_handle` before it
+    // resolves the handle, and every site that creates or imports a handle
+    // must `file_handle_acquire` it. `file_id == 0` is the kernel-internal
+    // pseudo-file (`drm_ioctl()` with no VNode): it owns nothing and is
+    // trusted, mirroring `release_file_resources`' early return.
+
+    /// May `file_id` use `handle`? Foreign handles answer false, which the
+    /// ioctl turns into `ENOENT` exactly like Linux's failed idr lookup.
+    pub fn file_holds_handle(&self, file_id: u64, handle: u32) -> bool {
+        if file_id == 0 {
+            return true;
+        }
+        self.file_handles
+            .get(&file_id)
+            .map(|t| t.holds(handle))
+            .unwrap_or(false)
+    }
+
+    /// Record one reference-owning hold on `handle` for `file_id` (create,
+    /// manager-backed import, GETFB2 with an extra reference).
+    pub fn file_handle_acquire(&mut self, file_id: u64, handle: u32) -> u32 {
+        if file_id == 0 {
+            return 1;
+        }
+        self.file_handles.entry(file_id).or_default().acquire(handle)
+    }
+
+    /// Record one alias hold on `handle` for `file_id` (dumb-only import or
+    /// GETFB2 handle with no reference of its own).
+    pub fn file_handle_acquire_alias(&mut self, file_id: u64, handle: u32) -> u32 {
+        if file_id == 0 {
+            return 1;
+        }
+        self.file_handles
+            .entry(file_id)
+            .or_default()
+            .acquire_alias(handle)
+    }
+
+    /// Drop one hold on `handle` for `file_id`. `None` = the file did not
+    /// hold it (duplicate close -> `EINVAL`, never a second charge).
+    pub fn file_handle_release(
+        &mut self,
+        file_id: u64,
+        handle: u32,
+    ) -> Option<(HandleHold, u32)> {
+        if file_id == 0 {
+            return Some((HandleHold::Referenced, 0));
+        }
+        let left = self.file_handles.get_mut(&file_id).and_then(|t| t.release(handle));
+        if self
+            .file_handles
+            .get(&file_id)
+            .map(FileHandleTable::is_empty)
+            .unwrap_or(false)
+        {
+            self.file_handles.remove(&file_id);
+        }
+        left
+    }
+
+    /// Drain everything `file_id` still holds (last close): the referenced
+    /// holds to release through the ordinary deferred-close protocol, and
+    /// the count of alias holds dropped without a release. A second call
+    /// returns empty, so the close path is idempotent.
+    pub fn take_file_handles(&mut self, file_id: u64) -> (Vec<u32>, u32) {
+        if file_id == 0 {
+            return (Vec::new(), 0);
+        }
+        self.file_handles
+            .remove(&file_id)
+            .map(|mut t| t.drain_for_close())
+            .unwrap_or((Vec::new(), 0))
     }
 
     /// Validate a userspace mmap of the DRM node and resolve it to the
@@ -548,6 +773,64 @@ pub fn new() -> Self {
         let phys = offset;
         let remaining = (end - phys) as usize;
         Some((PhysAddr(phys), core::cmp::min(len, remaining)))
+    }
+
+    // ── Reservation objects (implicit fences) ──────────────────────────────
+
+    /// The reservation object of `handle`, creating it on first use.
+    ///
+    /// One object per buffer identity: callers resolve the handle first (a
+    /// foreign handle is `ENOENT`, exactly like the dumb/GEM lookups above),
+    /// so an entry is only ever created for an object the caller may use.
+    /// The returned clone stays valid after the `GLOBAL_DRM` guard is
+    /// dropped -- `DmaResv` is self-locking, and its `wait` parks, which must
+    /// never happen under `GLOBAL_DRM`.
+    pub fn resv_for(&mut self, handle: u32) -> Arc<DmaResv> {
+        self.resv_objects
+            .entry(handle)
+            .or_insert_with(|| Arc::new(DmaResv::new()))
+            .clone()
+    }
+
+    /// The reservation object of `handle`, if any fences were ever attached.
+    /// `None` = the identity carries no implicit dependencies.
+    pub fn resv_lookup(&self, handle: u32) -> Option<Arc<DmaResv>> {
+        self.resv_objects.get(&handle).cloned()
+    }
+
+    /// Drop the registry's reference to `handle`'s reservation object.
+    ///
+    /// Called exactly once from `release_handle`'s free path, next to the
+    /// dumb/GEM removals. Other holders (an fd, a parked waiter, a submit)
+    /// keep the object alive; the last drop releases it exactly once.
+    pub fn drop_resv(&mut self, handle: u32) -> Option<Arc<DmaResv>> {
+        self.resv_objects.remove(&handle)
+    }
+
+    /// Attach one submit's out-fence to every buffer object of that submit.
+    ///
+    /// `obj` is the fence id the submit is tracked by (the same id
+    /// `PendingFence` carries), `fence` the completion primitive signalled
+    /// when the host confirms the work. One entry per object, so a fence
+    /// covering several buffers is retired exactly once per object. Returns
+    /// how many handles were processed (a handle listed twice keeps a single
+    /// entry: the second add replaces the first).
+    ///
+    /// Call under `GLOBAL_DRM`; `DmaResv::add_fence` takes only its own leaf
+    /// lock (no park), so this nesting is legal.
+    pub fn resv_attach(
+        &mut self,
+        handles: &[u32],
+        obj: u64,
+        fence: Arc<DmaFence>,
+        usage: DmaResvUsage,
+    ) -> usize {
+        let mut attached = 0;
+        for &h in handles {
+            self.resv_for(h).add_fence(obj, fence.clone(), usage);
+            attached += 1;
+        }
+        attached
     }
 
     /// initial mode-set), followed by common fallback modes.

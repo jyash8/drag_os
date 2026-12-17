@@ -3592,10 +3592,20 @@ pub(super) fn sys_syslog(typ: i32, buf_ptr: u64, len: i32) -> u64 {
         SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => 0,
         SYSLOG_ACTION_READ => syslog_copy_out(buf_ptr, len, false),
         SYSLOG_ACTION_READ_ALL => syslog_copy_out(buf_ptr, len, true),
-        // No clear() API in fs/kmsg.rs (not owned here): report honestly
-        // instead of returning the data without clearing or clearing nothing
-        // with success.
-        SYSLOG_ACTION_READ_CLEAR | SYSLOG_ACTION_CLEAR => ENOSYS,
+        // READ_CLEAR reads like READ_ALL and then discards the ring. Linux
+        // (syslog_print_all) clears only after the copy to userspace
+        // succeeded, so a bad buffer keeps the log for a retry.
+        SYSLOG_ACTION_READ_CLEAR => {
+            let r = syslog_copy_out(buf_ptr, len, true);
+            if (r as i64) >= 0 {
+                crate::fs::kmsg::kmsg_clear();
+            }
+            r
+        }
+        SYSLOG_ACTION_CLEAR => {
+            crate::fs::kmsg::kmsg_clear();
+            0
+        }
         SYSLOG_ACTION_CONSOLE_OFF => {
             SAVED_CONSOLE_LOGLEVEL.store(
                 CONSOLE_LOGLEVEL.load(core::sync::atomic::Ordering::Relaxed),

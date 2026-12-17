@@ -92,10 +92,16 @@ pub fn getparam(p: Param) -> Result<u32, ParamError> {
         CrossDevice { supported } => Ok(u32::from(supported)), // has_resource_assign_uuid
         ContextInit { supported } => Ok(u32::from(supported)),
         // Upstream returns `vgdev->capset_id_mask`, populated during probe.
-        // Ours is a constant -- see divergences::I4 for why it must NOT be
-        // "fixed" by probing without first determining which build
-        // configuration populates that mask. VirGL|VirGL2|Venus = 0x16.
-        SupportedCapsetIds => Ok(SUPPORTED_CAPSET_IDS_FROM_PROBE),
+        // Ours is a constant computed from the capset ids this kernel
+        // implements -- see divergences::I4 for why it must NOT be "fixed" by
+        // probing without first determining which build configuration
+        // populates that mask.
+        SupportedCapsetIds => Ok(SUPPORTED_CAPSET_IDS),
+        // Upstream: `value = vgdev->has_context_init ? 1 : 0` -- the SAME
+        // answer as CONTEXT_INIT. The caller must pass that flag, not a
+        // literal `true`: a hardcoded true is only right while the device
+        // always negotiates context-init, which is exactly the coincidence
+        // `divergences::I1` records.
         ExplicitDebugName { supported } => Ok(u32::from(supported)),
         BlobAlignment { supported, alignment } => {
             if !supported {
@@ -119,12 +125,22 @@ pub enum ParamError {
     Fault,
 }
 
-/// VirGL (bit 1) | VirGL2 (bit 2) | Venus (bit 3).
+/// The capsets this kernel actually accepts, as a bit mask indexed by capset
+/// id: VirGL (id 1, bit 1) | VirGL2 (id 2, bit 2) | Venus (id 4, bit 4) = 0x16.
 ///
-/// Upstream reads `vgdev->capset_id_mask`, which is populated during probe. See
-/// `divergences::I4` -- we hardcode this.
-pub const SUPPORTED_CAPSET_IDS_FROM_PROBE: u32 =
-    (1 << 1) | (1 << 2) | (1 << 3);
+/// Upstream reads `vgdev->capset_id_mask`, which is populated during probe.
+/// See `divergences::I4` -- we hardcode this. The value is computed from the
+/// same id constants `context_init` validates against (`virtgpu.rs` accepts
+/// exactly `VIRGL`, `VIRGL2` and `VENUS`), so the mask cannot drift from the
+/// accept list by a stale literal.
+///
+/// GfxStream (id 3, bit 3) is deliberately **not** advertised: no handler here
+/// accepts it, and a client that trusts the mask would create a context the
+/// kernel then rejects with `EINVAL`. (The old value was `0xE` -- bit 3 -- which
+/// advertised GfxStream and omitted Venus, the exact inversion of reality.)
+pub const SUPPORTED_CAPSET_IDS: u32 = 1u32 << crate::drivers::virtio::gpu::VIRTIO_GPU_CAPSET_VIRGL
+    | 1u32 << crate::drivers::virtio::gpu::VIRTIO_GPU_CAPSET_VIRGL2
+    | 1u32 << crate::drivers::virtio::gpu::VIRTIO_GPU_CAPSET_VENUS;
 
 /// `virtio_gpu_resource_create_ioctl` (virtgpu_ioctl.c:134-204).
 ///
@@ -287,7 +303,9 @@ pub mod divergences {
     /// I4 — `SUPPORTED_CAPSET_IDS` hardcoded to `virgl|virgl2|venus`.
     ///
     /// Upstream returns `vgdev->capset_id_mask`, populated during probe. We
-    /// compute the same three bits as a constant.
+    /// compute `1<<VIRGL | 1<<VIRGL2 | 1<<VENUS` as a constant (0x16), which is
+    /// exactly the set `context_init` accepts; GfxStream (id 3) is excluded
+    /// because nothing here implements it.
     ///
     /// **Do not "fix" this by probing without checking which build
     /// configuration populates the mask.** In the kernel master file set,
@@ -339,11 +357,17 @@ mod tests {
 
     #[test]
     fn debug_name_mirrors_context_init() {
-        // Upstream: both are `has_context_init ? 1 : 0`.
-        assert_eq!(
-            getparam(Param::ExplicitDebugName { supported: true }),
-            getparam(Param::ContextInit { supported: true })
-        );
+        // Upstream: both are `has_context_init ? 1 : 0`. Check both values:
+        // the old test compared true with true and would stay green even if
+        // the caller hardcoded `true` while CONTEXT_INIT answered false.
+        for v in [true, false] {
+            assert_eq!(
+                getparam(Param::ExplicitDebugName { supported: v }),
+                getparam(Param::ContextInit { supported: v }),
+                "has_context_init={}",
+                v
+            );
+        }
     }
 
     #[test]
@@ -353,6 +377,24 @@ mod tests {
         // report 0 rather than advertising memory the guest cannot map.
         assert_eq!(getparam(Param::HostVisible { supported: true }), Ok(1));
         assert_eq!(getparam(Param::HostVisible { supported: false }), Ok(0));
+    }
+
+    #[test]
+    fn capset_mask_advertises_exactly_the_implemented_capsets() {
+        // context_init accepts VIRGL(1), VIRGL2(2) and VENUS(4) only, so the
+        // mask is 0x16. The GfxStream bit (id 3) must stay clear: the old
+        // 0xE advertised it and omitted Venus.
+        assert_eq!(SUPPORTED_CAPSET_IDS, 0x16);
+        assert_eq!(
+            SUPPORTED_CAPSET_IDS & (1u32 << 3),
+            0,
+            "GfxStream (id 3) is not implemented and must not be advertised"
+        );
+        assert_ne!(
+            SUPPORTED_CAPSET_IDS & (1u32 << 4),
+            0,
+            "Venus (id 4) is implemented (context_init accepts it)"
+        );
     }
 
     #[test]

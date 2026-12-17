@@ -4,6 +4,8 @@ mod poll;
 pub(crate) use poll::*;
 mod stat;
 pub use stat::*;
+mod meta;
+pub use meta::*;
 mod mount;
 pub use mount::*;
 mod tty;
@@ -418,6 +420,14 @@ pub(super) fn release_posix_on_close(pid: u64, inode_key: LockKey) {
 
 /// Release all POSIX range locks of `pid` everywhere (process exit).
 pub(crate) fn release_all_posix_locks(pid: u64) {
+    // Process-exit teardown also covers SysV SEM_UNDO: the tasks.rs exit
+    // path (last thread only) calls this function as its unconditional
+    // per-process hook, and undo adjustments must be applied before the
+    // parent is notified -- Linux applies them in exit_sem() inside
+    // do_exit() for the same reason. The set values are updated (clamped at
+    // zero) and waiters woken; a removed set has already dropped its undo
+    // entries in IPC_RMID.
+    crate::ipc::sysv::sem_undo_exit(pid);
     let mut removed = false;
     {
         let mut map = RANGE_LOCKS.lock();
@@ -2600,6 +2610,47 @@ pub(super) fn sys_chroot(path_ptr: u64) -> u64 {
     0
 }
 
+/// 472: `fchroot(fd, flags)` -- chroot to the directory `fd` refers to.
+///
+/// Linux (`fs/open.c`, 7.x) checks in this order: EBADF (bad fd), EINVAL
+/// (any nonzero `flags`), ENOTDIR (not a directory -- O_PATH is accepted,
+/// the test is d_can_lookup), EPERM (no CAP_SYS_CHROOT), then changes the
+/// root. Verified against a 7.3.6 host
+/// (`artifacts/sys-wave3/probe/host_probe.c`).
+pub(super) fn sys_fchroot(fd: i32, flags: u32) -> u64 {
+    let (vnode, path) = match crate::fs::mount_api::fd_vnode_and_path(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if flags != 0 {
+        return EINVAL;
+    }
+    if !vnode_is_dir(&vnode) {
+        return ENOTDIR;
+    }
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return ESRCH,
+    };
+    // Same capability model as chroot(161) above (this tree has no
+    // CAP_SYS_CHROOT bit; Linux checks CAP_SYS_CHROOT here).
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+    if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+        return EPERM;
+    }
+    drop(p);
+    // Process.root is a path string, so the fd needs a remembered path;
+    // anonymous/tmpfile descriptors have none (Linux would still succeed,
+    // because it stores the path object -- documented divergence).
+    if path.is_empty() {
+        return ENOENT;
+    }
+    let canonical = crate::fs::canonicalize_user(&path);
+    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
+    p.root = canonical;
+    0
+}
+
 /// `getdents64(2)` (217): `linux_dirent64` records.
 pub(super) fn sys_getdents64(fd: usize, dirp: *mut u8, count: usize) -> u64 {
     sys_getdents_impl(fd, dirp, count, true)
@@ -4378,13 +4429,76 @@ fn unread_regular(
     }
 }
 
-pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -> u64 {
-    // Short-read semantics (Linux): copy only the writable prefix and return
-    // that count; EFAULT only when the first byte cannot be copied.
-    let count = match writable_prefix(buf_ptr, count) {
-        Some(n) => n,
-        None => return EFAULT,
+/// VNode kinds Linux treats as streams: `stream_open()` clears
+/// FMODE_PREAD/FMODE_PWRITE, so a *positioned* read/write on them is
+/// ESPIPE. Pipes, sockets, ptys and ttys are exactly the stream files here
+/// (host-Linux oracle: pread on each returns ESPIPE); regular files, block
+/// devices and the other char devices keep FMODE_PREAD/PWRITE and are
+/// handled by the vnode arms below.
+fn positioned_io_unsupported(v: &crate::fs::vfs::VNode) -> bool {
+    use crate::fs::vfs::VNode;
+    matches!(
+        v,
+        VNode::Pipe { .. }
+            | VNode::UnixSocket(_)
+            | VNode::InetSocket(_)
+            | VNode::UdpSocket(_)
+            | VNode::PtyMaster(_)
+            | VNode::PtySlave(_)
+            | VNode::TtyDevice { .. }
+            | VNode::SerialDevice
+    )
+}
+
+/// Linux's fd prologue for the positional readv/writev forms
+/// (`do_preadv`/`do_pwritev` -> `vfs_readv`/`vfs_writev`), run before any
+/// iovec is imported: EBADF for an unknown fd or an O_PATH handle, ESPIPE
+/// when the file lacks `FMODE_PREAD`/`FMODE_PWRITE` (stream files: pipes,
+/// sockets, ptys, ttys), then EBADF for the wrong access mode. The
+/// cursor-based forms (`pos == -1`) are deliberately NOT modelled: this
+/// kernel shares one OpenFile with `flags == 0` across fds 0/1/2
+/// (`tasks::Process::new`), so an access-mode check there would reject
+/// stdout writes Linux accepts. Order verified on host Linux 7.3.6
+/// (`artifacts/ltp-kfix2/*_oracle.c`).
+fn io_fd_precheck(fd: usize, write: bool) -> u64 {
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EBADF,
     };
+    let file = {
+        let proc_tmp = thread.lock().process.clone();
+        let p = proc_tmp.lock();
+        p.fd_table.get(fd).cloned().flatten()
+    };
+    let Some(file) = file else { return EBADF };
+    let f = file.lock();
+    // O_PATH is a location handle, not a data stream: EBADF for pread,
+    // preadv2 (both offset shapes) and their write variants on host Linux.
+    if f.is_path_handle() {
+        return EBADF;
+    }
+    if positioned_io_unsupported(&f.vnode) {
+        return ESPIPE;
+    }
+    const O_ACCMODE: u64 = 0o3;
+    if write {
+        if f.flags & O_ACCMODE == 0 {
+            return EBADF; // O_RDONLY
+        }
+    } else if f.flags & O_ACCMODE == 1 {
+        return EBADF; // O_WRONLY
+    }
+    0
+}
+
+pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -> u64 {
+    // Linux's check order is ksys_pread64 then vfs_read: fd (EBADF),
+    // stream (ESPIPE), access mode (EBADF), buffer (EFAULT), then the
+    // file's read -- which for a directory is EISDIR. The buffer is
+    // validated only after the fd checks so a pipe with a bad pointer
+    // reports ESPIPE, not EFAULT (host oracle order3). The fd checks use
+    // a short lock and the buffer validation never runs under it:
+    // validate_user_range may demand-fault and park (AGENTS.md 16.16).
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return EBADF,
@@ -4396,12 +4510,45 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
             None => return EBADF,
         }
     };
-    let file_guard = file.lock();
-    // O_PATH handles have no data access (Linux f_mode == 0): EBADF, not a
-    // read through the underlying vnode.
-    if file_guard.is_path_handle() {
-        return EBADF;
+    {
+        let f = file.lock();
+        // O_PATH handles have no data access (Linux f_mode == 0): EBADF,
+        // not a read through the underlying vnode.
+        if f.is_path_handle() {
+            return EBADF;
+        }
+        // ksys_pread64: FMODE_PREAD is clear for stream files, so a
+        // positioned read on a pipe/socket/pty/tty is ESPIPE before
+        // vfs_read's checks.
+        if positioned_io_unsupported(&f.vnode) {
+            return ESPIPE;
+        }
+        // vfs_read's FMODE_READ check: an O_WRONLY fd is EBADF.
+        const O_ACCMODE: u64 = 0o3;
+        if f.flags & O_ACCMODE == 1 {
+            return EBADF;
+        }
+        // generic_read_dir(): a read on a directory is EISDIR. Linux reaches
+        // it through access_ok(), which is a RANGE check only -- an in-range
+        // but unmapped buffer still gets EISDIR (host 7.3.6, even count 0),
+        // while a pointer outside the user range is EFAULT. The mapping
+        // validation below is for real files and must not run first.
+        if vnode_is_dir(&f.vnode) {
+            if !crate::memory::space::is_user_range(buf_ptr, count) {
+                return EFAULT;
+            }
+            return EISDIR;
+        }
     }
+    // Short-read semantics (Linux): copy only the writable prefix and return
+    // that count; EFAULT only when the first byte cannot be copied.
+    let count = match writable_prefix(buf_ptr, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
+    // The Arc keeps the OpenFile (and its immutable vnode/flags) alive, so
+    // re-locking after the unlocked validation sees the same file.
+    let file_guard = file.lock();
     // Empty slice for count 0: buf_ptr may be anything then, and
     // from_raw_parts_mut requires a non-null aligned pointer even for len 0.
     let user_buf: &mut [u8] = if count == 0 {
@@ -4439,12 +4586,8 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
 }
 
 pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -> u64 {
-    // Short-write semantics (Linux): copy only the readable prefix and return
-    // that count; EFAULT only when the first byte cannot be read.
-    let count = match readable_prefix(buf_ptr, count) {
-        Some(n) => n,
-        None => return EFAULT,
-    };
+    // Same order as sys_pread64: fd/stream/access-mode first, then the
+    // buffer (EFAULT) -- a pipe ignores the pointer entirely (ESPIPE).
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
         None => return EBADF,
@@ -4456,19 +4599,38 @@ pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -
             None => return EBADF,
         }
     };
-    let (result, node_opt) = {
-        let mut file_guard = file.lock();
+    {
+        let f = file.lock();
         // O_PATH: no data access (Linux f_mode == 0).
-        if file_guard.is_path_handle() {
+        if f.is_path_handle() {
             return EBADF;
         }
-        // Empty slice for count 0: buf_ptr may be anything then.
-        let user_buf: &[u8] = if count == 0 {
-            &[]
-        } else {
-            // SAFETY: readable_prefix validated [buf_ptr, buf_ptr+count).
-            unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) }
-        };
+        // ksys_pwrite64: stream files lack FMODE_PWRITE -> ESPIPE.
+        if positioned_io_unsupported(&f.vnode) {
+            return ESPIPE;
+        }
+        // vfs_write's FMODE_WRITE check: an O_RDONLY fd is EBADF.
+        const O_ACCMODE: u64 = 0o3;
+        if f.flags & O_ACCMODE == 0 {
+            return EBADF;
+        }
+    }
+    // Short-write semantics (Linux): copy only the readable prefix and
+    // return that count; EFAULT only when the first byte cannot be read.
+    // Validated without the file lock (it may demand-fault and park).
+    let count = match readable_prefix(buf_ptr, count) {
+        Some(n) => n,
+        None => return EFAULT,
+    };
+    // Empty slice for count 0: buf_ptr may be anything then.
+    let user_buf: &[u8] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: readable_prefix validated [buf_ptr, buf_ptr+count).
+        unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) }
+    };
+    let (result, node_opt) = {
+        let mut file_guard = file.lock();
         match &mut file_guard.vnode {
             VNode::FsNode { node, .. } => {
                 let node = node.clone();
@@ -4570,10 +4732,55 @@ fn sys_preadv_impl(
     const RWF_SYNC: u32 = 0x4;
     const RWF_NOWAIT: u32 = 0x8;
     const RWF_APPEND: u32 = 0x10;
-    // Linux kiocb_set_rw_flags(): a bit outside RWF_SUPPORTED is
-    // EOPNOTSUPP -- never EINVAL, never silently dropped. NOAPPEND,
-    // ATOMIC, DONTCACHE and NOSIGNAL are not supported here, so they land
-    // in this arm.
+    // Linux vfs_writev(): with IOCB_APPEND (RWF_APPEND on a write) the
+    // position is set to i_size before the iov loop and the offset
+    // argument is ignored -- it is a positional write, so f_pos is not
+    // touched; ki_pos advances, so the remaining iovs continue
+    // sequentially. A bad fd is EBADF, exactly as if the write itself
+    // had failed. Otherwise only pos == -1 selects the cursor-based
+    // do_readv/do_writev path; any other negative offset is EINVAL
+    // (do_preadv/do_pwritev).
+    // Any offset below -1 is EINVAL in do_preadv/do_pwritev -- checked even
+    // for RWF_APPEND, whose i_size position only replaces the offset after
+    // the syscall has accepted it (pos == -1 or pos >= 0).
+    if offset < -1 {
+        return EINVAL;
+    }
+    let effective_offset = if write && flags & RWF_APPEND != 0 {
+        let mut st = Stat::default();
+        let ret = stat::fstat_internal(fd, &mut st);
+        if ret != 0 {
+            return ret;
+        }
+        st.st_size
+    } else {
+        offset
+    };
+    // Positioned forms run Linux's fd prologue (EBADF/ESPIPE/EBADF) before
+    // the iovec import; pos == -1 selects the cursor-based do_readv/
+    // do_writev, whose prologue is not modelled (see io_fd_precheck).
+    if offset >= 0 {
+        let e = io_fd_precheck(fd, write);
+        if e != 0 {
+            return e;
+        }
+    }
+    if iovcnt > 1024 {
+        return EINVAL; // IOV_MAX
+    }
+    if !validate_user_read_range(iov as u64, (iovcnt as usize) * core::mem::size_of::<[u64; 2]>()) {
+        return EFAULT;
+    }
+    // Linux rw_copy_check_uvector() while importing: a length that is
+    // negative as ssize_t is EINVAL for every iovec, checked before any I/O.
+    for i in 0..iovcnt {
+        if unsafe { (*iov.add(i as usize))[1] } > isize::MAX as u64 {
+            return EINVAL;
+        }
+    }
+    // Linux kiocb_set_rw_flags() runs after the iovec import: a bit outside
+    // RWF_SUPPORTED is EOPNOTSUPP -- never EINVAL, never silently dropped.
+    // NOAPPEND, ATOMIC, DONTCACHE and NOSIGNAL are not supported here.
     if flags & !(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND) != 0 {
         return EOPNOTSUPP;
     }
@@ -4583,39 +4790,15 @@ fn sys_preadv_impl(
     if flags & RWF_NOWAIT != 0 {
         return EOPNOTSUPP;
     }
-    if iovcnt > 1024 {
-        return EINVAL; // IOV_MAX
-    }
-    if !validate_user_read_range(iov as u64, (iovcnt as usize) * core::mem::size_of::<[u64; 2]>()) {
-        return EFAULT;
-    }
-    // Linux vfs_writev(): with IOCB_APPEND (RWF_APPEND on a write) the
-    // position is set to i_size before the iov loop and the offset
-    // argument is ignored -- it is a positional write, so f_pos is not
-    // touched; ki_pos advances, so the remaining iovs continue
-    // sequentially. A bad fd is EBADF, exactly as if the write itself
-    // had failed. Otherwise only pos == -1 selects the cursor-based
-    // do_readv/do_writev path; any other negative offset is EINVAL
-    // (do_preadv/do_pwritev).
-    let effective_offset = if write && flags & RWF_APPEND != 0 {
-        let mut st = Stat::default();
-        let ret = stat::fstat_internal(fd, &mut st);
-        if ret != 0 {
-            return ret;
-        }
-        st.st_size
-    } else {
-        if offset < -1 {
-            return EINVAL;
-        }
-        offset
-    };
     let mut total: u64 = 0;
     let mut pos = effective_offset;
     for i in 0..iovcnt {
         let ptr = unsafe { iov.add(i as usize) };
         let base = unsafe { (*ptr)[0] };
-        let full_len = unsafe { (*ptr)[1] } as usize;
+        // Linux iov_iter caps each segment at MAX_RW_COUNT (INT_MAX &
+        // PAGE_MASK) after the negative-length check above.
+        const MAX_RW_COUNT: usize = (i32::MAX as usize) & !((PAGE_SIZE as usize) - 1);
+        let full_len = (unsafe { (*ptr)[1] } as usize).min(MAX_RW_COUNT);
         if full_len == 0 {
             continue;
         }
@@ -4628,7 +4811,24 @@ fn sys_preadv_impl(
             writable_prefix(base, full_len)
         } {
             Some(n) => n,
-            None => return if total == 0 { EFAULT } else { total },
+            None => {
+                // A read on a directory reaches generic_read_dir only
+                // after the iovec import, and Linux's access_ok is a
+                // RANGE check: an in-range unmapped buffer still gets
+                // EISDIR. sys_pread64 implements that split (EISDIR in
+                // range, EFAULT outside); probe it with a zero-length
+                // read and keep EFAULT for every non-directory vnode.
+                if !write
+                    && pos >= 0
+                    && crate::memory::space::is_user_range(base, full_len)
+                {
+                    let r = sys_pread64(fd, base, 0, pos as u64);
+                    if r == EISDIR {
+                        return EISDIR;
+                    }
+                }
+                return if total == 0 { EFAULT } else { total };
+            }
         };
         let faulted = len < full_len;
         let n = if write {
@@ -5474,36 +5674,123 @@ pub(super) fn sys_umask(new_mask: u32) -> u64 {
     old as u64
 }
 
-pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
+/// chmod one already-resolved vnode, with the inotify notification.
+///
+/// A symlink inode has no setattr in any filesystem: Linux answers
+/// EOPNOTSUPP for `chmod(link)` / `AT_SYMLINK_NOFOLLOW`, while this VFS's
+/// default `FileNode::chmod` is ENOSYS (`fs/vfs.rs:264`).
+fn chmod_vnode(vnode: &VNode, mode: u32) -> u64 {
+    if vnode.read_link().is_ok() {
+        return EOPNOTSUPP;
+    }
+    match vnode.chmod(mode) {
+        Ok(()) => {
+            if let VNode::FsNode { node, .. } = vnode {
+                let n = node.clone();
+                inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// Body of `fchmodat(2)`/`fchmodat2(2)` once the path string is read.
+fn do_fchmodat(dirfd: i32, path: &str, mode: u32) -> u64 {
     const AT_FDCWD_LOCAL: i32 = -100;
-    let path = match read_user_cstring(path_ptr) {
-        Some(p) => p,
-        None => return EFAULT,
-    };
     let full_path = if dirfd == AT_FDCWD_LOCAL {
-        path
+        alloc::string::String::from(path)
     } else {
-        match resolve_dirfd_path(dirfd, &path) {
+        match resolve_dirfd_path(dirfd, path) {
             Some(p) => p,
             None => return EBADF,
         }
     };
-    // Linux accepts AT_SYMLINK_NOFOLLOW (0x100) in flags, but flags is not
-    // passed here; chmod on a symlink's target is the default and matches
-    // plain chmod(2).
     match crate::fs::lookup(&full_path) {
-        Some(vnode) => match vnode.chmod(mode) {
-            Ok(()) => {
-                if let VNode::FsNode { node, .. } = &vnode {
-                    let n = node.clone();
-                    inotify::notify_node(&n, inotify::IN_ATTRIB, 0, &[]);
-                }
-                0
-            }
-            Err(e) => e,
-        },
+        Some(vnode) => chmod_vnode(&vnode, mode),
         None => ENOENT,
     }
+}
+
+pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
+    let path = match read_user_cstring(path_ptr) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    do_fchmodat(dirfd, &path, mode)
+}
+
+/// `fchmodat2(2)` (452): `fchmodat` with a flags word.
+///
+/// Linux (`fs/stat.c`): `flags` may hold `AT_SYMLINK_NOFOLLOW` and/or
+/// `AT_EMPTY_PATH`, anything else is EINVAL. An empty path without
+/// `AT_EMPTY_PATH` is ENOENT; with it the file behind `dirfd` is meant
+/// (O_PATH included, `AT_FDCWD` = the cwd). `AT_SYMLINK_NOFOLLOW` chmods the
+/// link itself, which no filesystem implements -> EOPNOTSUPP. Flags and
+/// errno order checked against a 7.3.6 host
+/// (`artifacts/sys-wave3/probe/fchmodat2_probe.c`).
+pub(super) fn sys_fchmodat2(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) -> u64 {
+    const AT_FDCWD_LOCAL: i32 = -100;
+    const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL;
+    }
+    let path = match read_user_cstring(path_ptr) {
+        Some(p) => p,
+        None => return EFAULT,
+    };
+    if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT;
+        }
+        let vnode = if dirfd == AT_FDCWD_LOCAL {
+            match cwd_vnode() {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
+        } else if dirfd < 0 {
+            return EBADF;
+        } else {
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return EBADF,
+            };
+            let fd_arc = {
+                let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+                p.fd_table.get(dirfd as usize).cloned().flatten()
+            };
+            match fd_arc {
+                Some(f) => f.lock().vnode.clone(),
+                None => return EBADF,
+            }
+        };
+        return chmod_vnode(&vnode, mode);
+    }
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        // Earlier components always follow; only the final component's
+        // being a real symlink changes the answer.
+        let full_path = if dirfd == AT_FDCWD_LOCAL {
+            path.clone()
+        } else {
+            match resolve_dirfd_path(dirfd, &path) {
+                Some(p) => p,
+                None => return EBADF,
+            }
+        };
+        let is_link = match lookup_final_entry(&full_path) {
+            Some(node) => is_symlink_node(&node),
+            None => match crate::fs::lookup_checked(&full_path) {
+                Ok(v) => v.read_link().is_ok(),
+                Err(crate::fs::LookupError::Denied) => return EACCES,
+                Err(_) => false, // do_fchmodat reports the ENOENT
+            },
+        };
+        if is_link {
+            return EOPNOTSUPP;
+        }
+    }
+    do_fchmodat(dirfd, &path, mode)
 }
 
 /// `fchownat(2)` — what glibc's `chown(2)` actually calls.
@@ -6129,6 +6416,30 @@ pub(super) fn sys_fsync(fd: usize) -> u64 {
         }
         None => EBADF,
     }
+}
+
+/// `syncfs(2)` (306): flush the filesystem holding `fd`.
+///
+/// O_PATH descriptors are accepted (Linux only needs the file's
+/// superblock). ponytail: `fs::sync_all()` is global -- there is no
+/// per-superblock flush in the VFS -- so this flushes every filesystem, a
+/// superset of Linux's per-fs sync, never less.
+pub(super) fn sys_syncfs(fd: i32) -> u64 {
+    if fd < 0 {
+        return EBADF;
+    }
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EBADF,
+    };
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
+    let open = p.fd_table.get(fd as usize).cloned().flatten().is_some();
+    drop(p);
+    if !open {
+        return EBADF;
+    }
+    crate::fs::sync_all();
+    0
 }
 
 pub(super) fn sys_memfd_create(name_ptr: u64, flags: u32) -> u64 {

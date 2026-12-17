@@ -19,7 +19,7 @@ use crate::memory::FRAME_ALLOCATOR;
 use crate::smp;
 use crate::tasks::{
     block_current_thread, current_thread, set_current_thread, PendingBlock,
-    PIPE_WAIT_QUEUE, PIPE_WAKE_SEQ, wake_pipe_waiters,
+    PIPE_WAKE_SEQ, wake_pipe_waiters,
 };
 use shared::memory::address::{PAGE_SIZE, PhysAddr, VirtAddr, align_down, align_up};
 use shared::memory::allocator::FrameAllocator;
@@ -32,6 +32,11 @@ use shared::memory::flags::PageTableFlags;
 pub const IPC_CREAT: i32 = 0o1000;
 pub const IPC_EXCL: i32 = 0o2000;
 pub const IPC_NOWAIT: i32 = 0o4000;
+/// Undo the operations of this call when the process exits -- Linux
+/// uapi <linux/sem.h> `SEM_UNDO` = 0x1000. This is NOT IPC_CREAT:
+/// `semop`'s flag word (SEM_UNDO/IPC_NOWAIT) is unrelated to the
+/// `semget`/`msgget` flags (IPC_CREAT = 01000 octal = 0x200).
+pub const SEM_UNDO: i32 = 0x1000;
 pub const IPC_PRIVATE: key_t = 0;
 pub const IPC_RMID: i32 = 0;
 pub const IPC_SET: i32 = 1;
@@ -54,6 +59,29 @@ pub const SEM_STAT_ANY: i32 = 20;
 
 /// Maximum semaphore value -- Linux <linux/sem.h> SEMVMX.
 pub const SEMVMX: i32 = 32767;
+
+/// Maximum absolute SEM_UNDO adjustment -- Linux uapi <linux/sem.h>
+/// `SEMAEM` (equal to SEMVMX). `perform_atomic_semop` rejects an op whose
+/// prospective `semadj[num] - sem_op` leaves `[-SEMAEM-1, SEMAEM]` with
+/// ERANGE, even when the semaphore value itself stays in range; the lower
+/// bound is one wider (a `short` semadj can hold -32768). Verified on host
+/// Linux 7.3.6 (`artifacts/ltp-kfix3/host_undo.c`: -32768 accepted,
+/// -32769 ERANGE, +32768 ERANGE).
+pub const SEMAEM: i32 = SEMVMX;
+
+/// Maximum operations per semop(2) call -- Linux <linux/sem.h> SEMOPM
+/// (500 on x86_64; the kernel's ipc/sem.c check is `nsops > SEMOPM` -> E2BIG).
+pub const SEMOPM: usize = 500;
+
+/// Identifier removed -- Linux errno 43. Not in the shared errno table
+/// (`syscalls/mod.rs`), so it is local here (returned when a semop waiter
+/// observes the set removed by IPC_RMID while it slept).
+const EIDRM: u64 = (-43i64) as u64;
+
+/// File too large -- Linux errno 27, the errno `semop(2)` returns for a
+/// `sem_num` outside the set (`ipc/sem.c`: `sem_num >= sma->sem_nsems`).
+/// Not in the shared errno table, so it is local here like EIDRM.
+const EFBIG: u64 = (-27i64) as u64;
 
 pub const SHM_R: i32 = 0o400;
 pub const SHM_W: i32 = 0o200;
@@ -778,7 +806,21 @@ struct SemArray {
     perm: IpcpPerm,
     ctime: u64,
     values: SpinLock<Vec<i32>>,
+    /// Per-process SEM_UNDO adjustments, the `semadj` array of Linux's
+    /// `struct sem_undo`: `undo[pid][semnum]` is added to the semaphore
+    /// when process `pid` exits (it is the negative of every committed
+    /// `SEM_UNDO` operation). Keyed by the process pid, not the thread id,
+    /// so all threads of one process share one entry (Linux shares the
+    /// undo list through CLONE_SYSVSEM); a forked child has a new pid and
+    /// therefore starts empty, exactly like Linux. Lock order: this lock is
+    /// always taken INSIDE `values` (values -> undo) so a commit and an
+    /// exit-time application of the same set serialize.
+    undo: SpinLock<BTreeMap<u64, Vec<i32>>>,
     marked: AtomicU32,
+    /// Reserved for GETNCNT/GETZCNT (unimplemented): the park path no
+    /// longer pushes here -- entries were never removed, so they only
+    /// accumulated, and wakeups are broadcast through PIPE_WAKE_SEQ.
+    #[allow(dead_code)]
     waiters: SpinLock<Vec<(usize, i16, bool, u64)>>,
 }
 
@@ -812,13 +854,19 @@ pub fn sys_semget(key: key_t, nsems: i32, semflg: i32) -> u64 {
     if (semflg & IPC_CREAT) == 0 {
         return ENOENT as u64;
     }
+    // ipc/sem.c newary(): a NEW set needs at least one semaphore. An
+    // existing key was already returned above (sem_more_checks accepts
+    // nsems == 0 there), so this only rejects the create path.
+    if nsems == 0 {
+        return EINVAL as u64;
+    }
     let id = tbl.next_id.fetch_add(1, Ordering::SeqCst);
     let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
     let (uid, gid) = current_thread().map(|t| {
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         (p.euid, p.egid)
     }).unwrap_or((0, 0));
-    let count = nsems.max(1) as usize;
+    let count = nsems as usize;
     let a = Arc::new(SemArray {
         id,
         key,
@@ -836,6 +884,7 @@ pub fn sys_semget(key: key_t, nsems: i32, semflg: i32) -> u64 {
         },
         ctime: now,
         values: SpinLock::new(alloc::vec![0; count]),
+        undo: SpinLock::new(BTreeMap::new()),
         marked: AtomicU32::new(0),
         waiters: SpinLock::new(Vec::new()),
     });
@@ -844,6 +893,16 @@ pub fn sys_semget(key: key_t, nsems: i32, semflg: i32) -> u64 {
 }
 
 pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg_ptr: u64) -> u64 {
+    // Linux ksys_semctl rejects a negative id before the command switch,
+    // but semctl_setval() validates the SETVAL value before it looks the
+    // set up: for a non-negative id an out-of-range value is ERANGE even
+    // when the set does not exist (verified on host Linux 7.3.6).
+    if semid >= 0 && cmd == SETVAL {
+        let val = arg_ptr as i32;
+        if !(0..=SEMVMX).contains(&val) {
+            return ERANGE as u64;
+        }
+    }
     let a = match sem_lookup(semid) {
         Some(a) => a,
         None => return EINVAL as u64,
@@ -857,19 +916,40 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg_ptr: u64) -> u64 {
             v[semnum as usize] as u64
         }
         SETVAL => {
-            let mut v = a.values.lock();
-            // Linux (semctl_main, SETVAL) checks the value range BEFORE the
-            // semnum range: an out-of-range value is ERANGE even when
-            // semnum is also invalid (verified against host Linux).
-            let val = arg_ptr as i32;
-            if val < 0 || val > SEMVMX {
-                return ERANGE as u64;
+            let (rc, changed) = {
+                let mut v = a.values.lock();
+                // Linux (semctl_main, SETVAL) checks the value range BEFORE the
+                // semnum range: an out-of-range value is ERANGE even when
+                // semnum is also invalid (verified against host Linux).
+                let val = arg_ptr as i32;
+                if val < 0 || val > SEMVMX {
+                    (ERANGE as u64, false)
+                } else if semnum < 0 || semnum as usize >= v.len() {
+                    (EINVAL as u64, false)
+                } else {
+                    let old = v[semnum as usize];
+                    v[semnum as usize] = val;
+                    // Linux semctl_setval(): every undo struct of the set has
+                    // its adjustment for THIS semaphore zeroed -- the caller
+                    // chose an absolute value, so pending undo credit for it
+                    // is discarded (host oracle: a later exit leaves val
+                    // untouched). Lock order values -> undo.
+                    let mut undo = a.undo.lock();
+                    for adj in undo.values_mut() {
+                        if let Some(x) = adj.get_mut(semnum as usize) {
+                            *x = 0;
+                        }
+                    }
+                    (0, old != val)
+                }
+            };
+            // A changed value can satisfy a blocked semop (negative op needs
+            // an increase, wait-for-zero a decrease): wake after the guard
+            // drops (wake_pipe_waiters takes SCHEDULER).
+            if changed {
+                wake_pipe_waiters();
             }
-            if semnum < 0 || semnum as usize >= v.len() {
-                return EINVAL as u64;
-            }
-            v[semnum as usize] = val;
-            0
+            rc
         }
         GETALL => {
             let v = a.values.lock();
@@ -886,26 +966,45 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg_ptr: u64) -> u64 {
             0
         }
         SETALL => {
-            let mut v = a.values.lock();
-            // Linux copies one `unsigned short` per semaphore.
-            if !validate_user_range(arg_ptr, v.len() * 2, false) {
-                return EFAULT as u64;
-            }
-            // SAFETY: validate_user_range above proved the whole array
-            // readable by the caller.
-            let slice = unsafe { core::slice::from_raw_parts(arg_ptr as *const u16, v.len()) };
-            // Linux validates every element (0..=SEMVMX) before applying
-            // any of them; an out-of-range element is ERANGE with the
-            // array left unchanged.
-            for x in slice.iter() {
-                if *x as i32 > SEMVMX {
-                    return ERANGE as u64;
+            let (rc, changed) = {
+                let mut v = a.values.lock();
+                // Linux copies one `unsigned short` per semaphore.
+                if !validate_user_range(arg_ptr, v.len() * 2, false) {
+                    (EFAULT as u64, false)
+                } else {
+                    // SAFETY: validate_user_range above proved the whole array
+                    // readable by the caller.
+                    let slice =
+                        unsafe { core::slice::from_raw_parts(arg_ptr as *const u16, v.len()) };
+                    // Linux validates every element (0..=SEMVMX) before applying
+                    // any of them; an out-of-range element is ERANGE with the
+                    // array left unchanged.
+                    if slice.iter().any(|x| *x as i32 > SEMVMX) {
+                        (ERANGE as u64, false)
+                    } else {
+                        let mut changed = false;
+                        for (i, x) in slice.iter().enumerate() {
+                            if v[i] != *x as i32 {
+                                changed = true;
+                            }
+                            v[i] = *x as i32;
+                        }
+                        // Linux semctl_main(SETALL): every undo struct's
+                        // whole adjustment array is zeroed (absolute values
+                        // were chosen). Lock order values -> undo.
+                        let mut undo = a.undo.lock();
+                        for adj in undo.values_mut() {
+                            adj.fill(0);
+                        }
+                        (0, changed)
+                    }
                 }
+            };
+            // Same wake rule as SETVAL: the whole array may have changed.
+            if changed {
+                wake_pipe_waiters();
             }
-            for (i, x) in slice.iter().enumerate() {
-                v[i] = *x as i32;
-            }
-            0
+            rc
         }
         IPC_STAT => {
             if !validate_user_range(arg_ptr, core::mem::size_of::<SemIdDs>(), true) {
@@ -925,12 +1024,80 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg_ptr: u64) -> u64 {
         IPC_RMID => {
             a.marked.store(1, Ordering::SeqCst);
             SEM_TABLE.lock().arrays.remove(&semid);
+            // Linux freeary(): the undo entries of a removed set are dead.
+            // Taking `values` first serializes this clear against a semop
+            // commit in flight (commit holds values -> undo); otherwise a
+            // commit that already passed its `marked` check could re-insert
+            // an entry after the clear. No `values` holder parks, so this is
+            // bounded, and values -> undo is the documented order.
+            {
+                let _v = a.values.lock();
+                a.undo.lock().clear();
+            }
+            // Waiters hold the Arc, not the table entry: wake them so each
+            // observes `marked` and returns EIDRM instead of sleeping on a
+            // set nothing can ever signal again.
+            wake_pipe_waiters();
             0
         }
         _ => EINVAL as u64,
     }
 }
 
+/// Apply and drop one process's SEM_UNDO adjustments (Linux `exit_sem`).
+///
+/// Called from the process-exit teardown (last thread only) with the
+/// process pid. For every set still in `SEM_TABLE` the recorded `semadj`
+/// array is removed and added to the semaphore values: a negative result is
+/// clamped to 0 (Linux does exactly that -- the undo of a positive op can
+/// drive a semaphore below zero when someone else consumed the value; a
+/// host-Linux oracle confirmed the clamp), and a changed set wakes its
+/// waiters. Sets removed by IPC_RMID are skipped (their undo entries were
+/// cleared by IPC_RMID; Linux's `exit_sem` also skips a set it cannot find).
+///
+/// Lock order: `SEM_TABLE` only to snapshot the set list (released before
+/// any set lock), then `values` -> `undo` per set -- the same order the
+/// commit point in `semop_common` uses.
+pub fn sem_undo_exit(pid: u64) {
+    if pid == 0 {
+        return;
+    }
+    let sets: Vec<Arc<SemArray>> = SEM_TABLE.lock().arrays.values().cloned().collect();
+    for a in sets {
+        let mut v = a.values.lock();
+        if a.marked.load(Ordering::SeqCst) != 0 {
+            a.undo.lock().remove(&pid);
+            continue;
+        }
+        // Statement temporary: the undo guard is released before the loop.
+        let adj = a.undo.lock().remove(&pid);
+        let Some(adj) = adj else { continue };
+        let mut changed = false;
+        for (i, d) in adj.iter().enumerate() {
+            if *d == 0 || i >= v.len() {
+                continue;
+            }
+            // Linux clamps the undone value into [0, SEMVMX]: the lower
+            // bound because someone else may have consumed the value, the
+            // upper because someone else may have raised it back to SEMVMX
+            // while our undo credit was pending (both bounds confirmed on
+            // host Linux 7.3.6 with plain semops, artifacts/ltp-kfix2/clamp.c).
+            let new = v[i].saturating_add(*d).clamp(0, SEMVMX);
+            if new != v[i] {
+                v[i] = new;
+                changed = true;
+            }
+        }
+        drop(v);
+        if changed {
+            // Any value change can satisfy a waiter (same rule as a semop
+            // commit). No lock held: wake_pipe_waiters takes SCHEDULER.
+            wake_pipe_waiters();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct sembuf {
     pub sem_num: u16,
@@ -938,7 +1105,63 @@ pub struct sembuf {
     pub sem_flg: i16,
 }
 
+/// `semop(2)` (syscall 65): `semtimedop` with no timeout.
 pub fn sys_semop(semid: i32, sops_ptr: u64, nsops: usize) -> u64 {
+    semop_common(semid, sops_ptr, nsops, None)
+}
+
+/// `semtimedop(2)` (syscall 220): `semop` bounded by a relative
+/// `struct timespec` at `timeout_ptr`; a null pointer is exactly `semop`.
+/// The deadline is converted once to the kernel TICKS clock (ms) and
+/// parked as `PipeWaitDeadline`, which the timer wheel expires -- so a
+/// blocked wait is always bounded when the caller asked for a bound.
+pub fn sys_semtimedop(semid: i32, sops_ptr: u64, nsops: usize, timeout_ptr: u64) -> u64 {
+    let deadline = if timeout_ptr == 0 {
+        None
+    } else {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        if !validate_user_range(timeout_ptr, core::mem::size_of::<Timespec>(), false) {
+            return EFAULT as u64;
+        }
+        // SAFETY: validate_user_range proved the whole timespec readable.
+        // read_unaligned: the user pointer need not be naturally aligned.
+        let ts = unsafe { core::ptr::read_unaligned(timeout_ptr as *const Timespec) };
+        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+            return EINVAL as u64;
+        }
+        // Round up to the next millisecond: TICKS advances in real ms
+        // (time.rs), and rounding down could return EAGAIN early.
+        let ms = (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add(((ts.tv_nsec as u64) + 999_999) / 1_000_000);
+        let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+        Some(now.saturating_add(ms))
+    };
+    semop_common(semid, sops_ptr, nsops, deadline)
+}
+
+/// Shared `semop`/`semtimedop` core (Linux `do_semtimedop`).
+///
+/// Wait protocol (AGENTS.md §16.16 -- no guard across a park): the whole
+/// operation is decided under ONE `values` lock hold. If an op would
+/// block, that lock is released BEFORE parking on `PIPE_WAIT_QUEUE`
+/// (the broadcast fd-activity queue, so a semaphore change reaches us as
+/// a `wake_pipe_waiters` bump). Nothing is written speculatively, so
+/// there is no partial state to undo across the park; on wake the whole
+/// operation is re-evaluated from scratch.
+fn semop_common(semid: i32, sops_ptr: u64, nsops: usize, deadline: Option<u64>) -> u64 {
+    // Linux ipc/sem.c: nsops < 1 -> EINVAL, nsops > SEMOPM -> E2BIG, both
+    // before the user copy (so nsops * sizeof(sembuf) cannot overflow).
+    if nsops == 0 {
+        return EINVAL as u64;
+    }
+    if nsops > SEMOPM {
+        return E2BIG as u64;
+    }
     let a = match sem_lookup(semid) {
         Some(a) => a,
         None => return EINVAL as u64,
@@ -946,53 +1169,200 @@ pub fn sys_semop(semid: i32, sops_ptr: u64, nsops: usize) -> u64 {
     if !validate_user_range(sops_ptr, nsops * core::mem::size_of::<sembuf>(), false) {
         return EFAULT as u64;
     }
-    let sops = unsafe { core::slice::from_raw_parts(sops_ptr as *const sembuf, nsops) };
+    // Copy into kernel memory before evaluating: the retry loop re-reads the
+    // ops after every park, and a user array can be changed or unmapped while
+    // we sleep (Linux copies with copy_from_user for the same reason).
+    // SAFETY: validate_user_range above proved the whole array readable now;
+    // the copy is the only read of it.
+    let sops: Vec<sembuf> =
+        unsafe { core::slice::from_raw_parts(sops_ptr as *const sembuf, nsops) }.to_vec();
+    let sops = sops.as_slice();
 
-    // Validate all sem_num first.
-    for op in sops.iter() {
-        if op.sem_num as usize >= a.values.lock().len() {
-            return EINVAL as u64;
-        }
-    }
+    // SEM_UNDO owner: the process (not the calling thread), fetched once
+    // before any set lock -- process.lock() is the innermost lock
+    // (AGENTS.md §1) and must not be taken while `values` is held.
+    let pid = crate::tasks::get_current_pid();
 
-    // Try to apply all ops; track applied to undo on block/failure.
-    let mut applied: Vec<(usize, i16)> = Vec::new();
-    for op in sops.iter() {
-        let idx = op.sem_num as usize;
-        let mut v = a.values.lock();
-        let cur = v[idx];
-        let new = cur.wrapping_add(op.sem_op as i32);
-        if new < 0 {
-            // Would block: undo applied ops.
-            for (i, o) in applied.iter() {
-                let mut vv = a.values.lock();
-                vv[*i] = vv[*i].wrapping_sub(*o as i32);
-            }
-            if (op.sem_flg as i32 & IPC_NOWAIT) != 0 {
-                return EAGAIN as u64;
-            }
-            // Block.
+    loop {
+        // Lost-wakeup baseline recorded BEFORE the values re-check: the
+        // PipeWait park arm (smp.rs) pushes the thread, then compares
+        // PIPE_WAKE_SEQ against this baseline. A wake that lands between
+        // our re-check and the park bumps the seq, so the park returns
+        // immediately instead of sleeping through it. Same discipline as
+        // epoll.rs:1121; wake_pipe_waiters() takes SCHEDULER exactly so
+        // this compare is exact.
+        {
             let t = current_thread().expect("semop: no current thread");
-            let cpu_id = smp::current_cpu_id();
-            {
-                let mut cpu = smp::CPUS[cpu_id as usize].lock();
-                if let Some(cur) = cpu.as_mut().unwrap().current.as_mut() {
-                    cur.lock().pending_block = Some(PendingBlock::PipeWait);
+            t.lock().pipe_seq_baseline = PIPE_WAKE_SEQ.load(Ordering::Relaxed);
+        }
+
+        let mut park = false;
+        let mut ret = 0u64;
+        let mut changed = false;
+        {
+            let mut v = a.values.lock();
+
+            // Removed while we held the Arc (IPC_RMID drops the table entry
+            // immediately): report EIDRM like Linux does for an object it
+            // still references, instead of operating on a dead set.
+            if a.marked.load(Ordering::SeqCst) != 0 {
+                return EIDRM;
+            }
+
+            // Linux validates every sem_num before performing any op and
+            // reports an out-of-range one as EFBIG (ipc/sem.c), not EINVAL
+            // (host-Linux oracle: semop(set with 1 sem, num 99) = EFBIG).
+            for op in sops.iter() {
+                if op.sem_num as usize >= v.len() {
+                    return EFBIG;
                 }
             }
-            a.waiters.lock().push((idx, op.sem_op, false, t.lock().id));
-            block_current_thread(PendingBlock::PipeWait);
+
+            // Committed semadj for this process (Linux `un->semadj`),
+            // copied out under values -> undo: the shadow pass below must
+            // check each prospective adjustment without holding `undo`.
+            let undo_ops =
+                pid != 0 && sops.iter().any(|op| (op.sem_flg as i32 & SEM_UNDO) != 0);
+            let committed_undo: Vec<i32> = if undo_ops {
+                a.undo
+                    .lock()
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| alloc::vec![0; v.len()])
+            } else {
+                Vec::new()
+            };
+            // Shadow-apply in call order (a later op sees an earlier op's
+            // result on the same semaphore). `v` is not touched until
+            // every op is known to succeed -- all-or-nothing.
+            let mut shadow: Vec<(usize, i32)> = Vec::with_capacity(nsops);
+            let mut shadow_undo: Vec<(usize, i32)> = Vec::with_capacity(nsops);
+            for op in sops.iter() {
+                let idx = op.sem_num as usize;
+                let cur = shadow
+                    .iter()
+                    .rev()
+                    .find(|(i, _)| *i == idx)
+                    .map(|(_, x)| *x)
+                    .unwrap_or(v[idx]);
+                let new = cur.wrapping_add(op.sem_op as i32);
+                // Linux: a positive op may not push a semaphore past
+                // SEMVMX (ERANGE, nothing applied -- host oracle confirms
+                // the value is unchanged).
+                if op.sem_op > 0 && new > SEMVMX {
+                    ret = ERANGE as u64;
+                    break;
+                }
+                // Linux would-block rule: sem_op < 0 waits for the value
+                // to reach -sem_op; sem_op == 0 waits for zero; sem_op > 0
+                // never blocks.
+                let would_block = if op.sem_op == 0 { cur != 0 } else { new < 0 };
+                if would_block {
+                    if (op.sem_flg as i32 & IPC_NOWAIT) != 0 {
+                        ret = EAGAIN as u64;
+                    } else if a.marked.load(Ordering::SeqCst) != 0 {
+                        ret = EIDRM;
+                    } else {
+                        park = true;
+                    }
+                    break;
+                }
+                // Linux perform_atomic_semop: once the op is known to
+                // proceed, a SEM_UNDO adjustment outside [-SEMAEM-1,
+                // SEMAEM] is ERANGE too (semadj is a short). Nothing is
+                // applied; the lower bound is one past i16::MIN because
+                // -SEMAEM-1 == -32768 is a representable semadj.
+                if undo_ops && (op.sem_flg as i32 & SEM_UNDO) != 0 {
+                    let base = shadow_undo
+                        .iter()
+                        .rev()
+                        .find(|(i, _)| *i == idx)
+                        .map(|(_, x)| *x)
+                        .unwrap_or(committed_undo[idx]);
+                    let nu = base - op.sem_op as i32;
+                    if nu < -SEMAEM - 1 || nu > SEMAEM {
+                        ret = ERANGE as u64;
+                        break;
+                    }
+                    shadow_undo.push((idx, nu));
+                }
+                shadow.push((idx, new));
+            }
+
+            if !park && ret == 0 {
+                // Every op can proceed: commit together. This is the ONE
+                // point where a completed semop becomes visible, so the
+                // SEM_UNDO bookkeeping is recorded here -- exactly once per
+                // op, and never in the retry path (a blocked call re-enters
+                // the loop from scratch and only the committing iteration
+                // reaches this block): semadj[num] -= sem_op for each
+                // SEM_UNDO op, applied in full at exit by sem_undo_exit.
+                for (idx, val) in shadow.iter() {
+                    if v[*idx] != *val {
+                        changed = true;
+                    }
+                    v[*idx] = *val;
+                }
+                if !shadow_undo.is_empty() {
+                    // Nested under `values` (values -> undo, see the field
+                    // comment); the guard is a statement temporary. The
+                    // shadow entries were range-checked above and hold the
+                    // final semadj per op, so writing them in order leaves
+                    // the last op's value for a duplicated sem_num.
+                    let mut undo = a.undo.lock();
+                    let adj = undo
+                        .entry(pid)
+                        .or_insert_with(|| alloc::vec![0i32; v.len()]);
+                    for (idx, val) in shadow_undo.iter() {
+                        adj[*idx] = *val;
+                    }
+                }
+            }
+        }
+
+        if !park {
+            if ret == 0 && changed {
+                // Any value change can satisfy a sleeper (an increase a
+                // negative op, a decrease a wait-for-zero), so wake them
+                // all; they re-check from scratch. Called with no lock
+                // held -- wake_pipe_waiters takes SCHEDULER.
+                wake_pipe_waiters();
+            }
+            return ret;
+        }
+
+        // Still blocked past the caller's deadline: Linux returns EAGAIN.
+        if let Some(d) = deadline {
+            if (crate::time::TICKS.load(Ordering::Relaxed) as u64) >= d {
+                return EAGAIN as u64;
+            }
+        }
+
+        // Register-then-park: pending_block is the park reason; the park
+        // arm re-checks PIPE_WAKE_SEQ against the baseline set above. A
+        // timed wait uses the deadline variant so the timer wheel expires
+        // it (block_current_thread registers `target.deadline()`).
+        let target = match deadline {
+            Some(d) => PendingBlock::PipeWaitDeadline { deadline: d },
+            None => PendingBlock::PipeWait,
+        };
+        let cpu_id = smp::current_cpu_id();
+        {
+            let mut cpu = smp::CPUS[cpu_id as usize].lock();
+            if let Some(cur) = cpu.as_mut().unwrap().current.as_mut() {
+                cur.lock().pending_block = Some(target);
+            }
+        }
+        block_current_thread(target);
+
+        // Woken: Linux checks a signal before retrying; the set may also
+        // have been removed while we slept.
+        if crate::tasks::signal_ready() != 0 {
             return EINTR as u64;
         }
-        v[idx] = new;
-        applied.push((idx, op.sem_op));
-        drop(v);
+        if a.marked.load(Ordering::SeqCst) != 0 {
+            return EIDRM;
+        }
+        // Otherwise retry the whole operation from scratch.
     }
-
-    0
-}
-
-pub fn sys_semtimedop(semid: i32, sops_ptr: u64, nsops: usize, timeout_ptr: u64) -> u64 {
-    let _ = timeout_ptr;
-    sys_semop(semid, sops_ptr, nsops)
 }

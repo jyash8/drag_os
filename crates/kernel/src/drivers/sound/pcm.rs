@@ -230,6 +230,15 @@ impl Ring {
     pub fn page_pfn(&self, idx: u64) -> KResult<usize> { self.page(idx) }
     /// Number of pages a data mapping covers at most.
     pub fn npages(&self) -> usize { self.npages }
+    /// Copy `data` into the ring at byte offset `off` without wrapping.
+    /// Capture backends that receive DMA data outside the ring (USB isoc IN
+    /// staging) split a packet at the ring end and call this twice. Returns
+    /// the copied length, or None when `off + data.len()` leaves the ring.
+    pub fn write_at(&self, off: usize, data: &[u8]) -> Option<usize> {
+        let dst = self.slice(off, data.len())?;
+        dst.copy_from_slice(data);
+        Some(data.len())
+    }
 }
 impl Drop for Ring {
     fn drop(&mut self) {
@@ -1192,6 +1201,9 @@ impl Substream {
         match cmd {
             IOCTL_PVERSION => { uaccess::write(arg, &PCM_VERSION)?; return Ok(0) }
             IOCTL_INFO => { uaccess::copy_to_user(arg, &self.info_bytes())?; return Ok(0) }
+            // "just for compatibility" in Linux (pcm_native.c): the ioctl is
+            // valid but deliberately does nothing, so success is its defined
+            // behaviour, not a fake. Timestamp selection goes through TTSTAMP.
             IOCTL_TSTAMP => return Ok(0),
             IOCTL_TTSTAMP => {
                 let v: i32 = uaccess::read(arg)?;

@@ -60,8 +60,9 @@ pub use fsio::{CONSOLE_KD_MODE, CONSOLE_KB_MODE};
 use self::epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_eventfd, sys_timerfd_create, sys_timerfd_settime, sys_inotify_init1, sys_inotify_add_watch, sys_inotify_rm_watch};
 use self::io_uring::{sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup};
 use crate::ipc::sysv::{sys_msgctl, sys_msgget, sys_msgsnd, sys_msgrcv, sys_shmctl, sys_shmat, sys_shmdt, sys_shmget, sys_semctl, sys_semget, sys_semop, sys_semtimedop};
+use crate::keyring::{sys_add_key, sys_keyctl, sys_request_key};
 use crate::ipc::mqueue::{sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink};
-use self::fsio::{sys_access, sys_chdir, sys_fchdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_faccessat2, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_umask,
+use self::fsio::{sys_access, sys_chdir, sys_fchdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_faccessat2, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_fchmodat2, sys_syncfs, sys_fchroot, sys_umask,
         sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_openat2, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_sendfile, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_lstat_path, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs,
         sys_open_tree, sys_move_mount, sys_fsopen, sys_fsconfig, sys_fsmount, sys_fspick, sys_statmount, sys_listmount};
 use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_execveat, sys_fork, sys_pidfd_open, sys_pidfd_send_signal, sys_setfsuid, sys_setfsgid, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4, sys_waitid_rusage};
@@ -1079,6 +1080,7 @@ pub extern "C" fn syscall_rust_handler(
         22 => sys_pipe(arg1 as *mut i32, false, false),
         24 => sys_sched_yield(),
         25 => sys_mremap(arg1, arg2 as usize, arg3 as usize, arg4, arg5),
+        216 => fsio::sys_remap_file_pages(arg1, arg2, arg3, arg4, arg5),
         // 27 = mincore. Returning 0 without filling the residency vector made
         // callers read uninitialized memory; ENOSYS is the honest answer until
         // a residency walk exists.
@@ -1150,6 +1152,11 @@ pub extern "C" fn syscall_rust_handler(
         243 => sys_mq_timedreceive(arg1 as i32, arg2, arg3 as usize, arg4 as u32, arg5),
         244 => sys_mq_notify(arg1 as i32, arg2),
         245 => sys_mq_getsetattr(arg1 as i32, arg2, arg3),
+        // Kernel keyrings (crate::keyring): the key_serial_t arguments are
+        // 32-bit signed, so truncate exactly as the Linux dispatcher does.
+        248 => sys_add_key(arg1, arg2, arg3, arg4 as usize, arg5 as i32),
+        249 => sys_request_key(arg1, arg2, arg3, arg4 as i32),
+        250 => sys_keyctl(arg1 as i32, arg2, arg3, arg4, arg5),
         72 => sys_fcntl(arg1 as usize, arg2, arg3),
         73 => sys_flock(arg1 as usize, arg2 as i32),
         74 => sys_fsync(arg1 as usize),
@@ -1157,6 +1164,7 @@ pub extern "C" fn syscall_rust_handler(
         76 => sys_truncate(arg1, arg2),
         77 => sys_ftruncate(arg1 as usize, arg2),
         162 => sys_sync(),
+        306 => fsio::sys_syncfs(arg1 as i32),
         164 => sys_settimeofday(arg1, arg2),
         155 => sys_pivot_root(arg1, arg2),
         165 => sys_mount(arg1, arg2, arg3, arg4, arg5),
@@ -1195,20 +1203,24 @@ pub extern "C" fn syscall_rust_handler(
         // number is worse than ENOSYS: the caller gets success for something
         // it never asked for.
         // 172 iopl / 173 ioperm need an I/O permission bitmap in the TSS
-        // (tss.rs has no bitmap storage) and, for iopl, an IOPL change on the
-        // return frame; neither is reachable from a syscall handler, so the
-        // privileged legacy port-I/O calls stay ENOSYS instead of faking 0.
+        // and, for iopl, an IOPL change on the return frame. The TSS has no
+        // bitmap storage: `iomap_base` is the last field (tss.rs:12) and is
+        // set to sizeof(TSS) (tss.rs:25), and the TSS descriptor limit is
+        // sizeof(TSS)-1 (gdt.rs:56), so appending an 8 KiB bitmap would need
+        // tss.rs *and* gdt.rs. With no bitmap the CPU denies every port at
+        // CPL>IOPL, so returning 0 would fake the grant. ENOSYS is the
+        // CONFIG_X86_IOPL_IOPERM=n analogue.
         172 => ENOSYS,
         175 => module::sys_init_module(arg1, arg2 as usize, arg3),
         178 => ENOSYS,
         // 179 = quotactl. Linux's cond_syscall stub (CONFIG_QUOTA=n) is
         // -ENOSYS, and quota probes degrade cleanly on it. Not
         // timer_create (222, dispatched below).
-        179 => ENOSYS,
+        179 => fsio::sys_quotactl(arg1 as u32, arg2, arg3 as i32, arg4),
         125 => misc::sys_capget(arg1 as *const u64, arg2 as *mut u64),
         317 => misc::sys_seccomp(arg1 as i32, arg2 as i32, arg3),
         313 => module::sys_finit_module(arg1 as i32, arg2, arg3 as i32),
-        173 => ENOSYS, // 173 = ioperm; 172 (iopl) also ENOSYS. Both are legacy port-I/O privileges.
+        173 => ENOSYS, // 173 = ioperm; see the 172 block above (same TSS bitmap gap).
         174 => ENOSYS, // create_module (obsolete) — stub any others in this range explicitly.
         251 => proc::sys_ioprio_set(arg1 as i32, arg2 as i32, arg3 as i32),
         252 => proc::sys_ioprio_get(arg1 as i32, arg2 as i32),
@@ -1218,15 +1230,18 @@ pub extern "C" fn syscall_rust_handler(
         // Legacy numbers with nothing to implement them against. Each is
         // either sys_ni_syscall in Linux itself (ENOSYS is then the exact
         // answer) or needs a subsystem this tree does not have; the report
-        // (artifacts/abi-missing-syscalls/REPORT.md) carries the details.
+        // (artifacts/sys-wave3/REPORT.md §4) carries the details.
         134 => ENOSYS, // uselib: CONFIG_USELIB=n analogue (no a.out shared-library loader)
-        153 => ENOSYS, // vhangup: no tty hangup operation reachable from the syscall layer
-        154 => ENOSYS, // modify_ldt: no LDT descriptor in the GDT
-        163 => ENOSYS, // acct: no exit-path accounting hook (CONFIG_BSD_PROCESS_ACCT=n analogue)
-        205 => ENOSYS, // set_thread_area: no TLS GDT entries (arch_prctl is the 64-bit path)
-        211 => ENOSYS, // get_thread_area: ditto
-        470 => ENOSYS, // listns: nsfs id listing (statns/listns) is not implemented
-        472 => ENOSYS, // fchroot: Process.root is a path String; no fd->path resolution exists
+        153 => ENOSYS, // vhangup: the only hangup is pty last-master-close (fs/pty.rs:706); no revoke op exists
+        154 => ENOSYS, // modify_ldt: GDT has 7 slots, all used, none for an LDT (gdt.rs:71/87-95)
+        163 => ENOSYS, // acct: records must be written on the exit path (tasks.rs:2166 exit_thread_internal)
+        // 205/211 are 32-bit-compat TLS calls; on x86_64 Linux's own table
+        // wires them to sys_ni_syscall (syscalls_64.h:206/212), so ENOSYS is
+        // the exact Linux answer. The GDT also has no TLS slots (gdt.rs:71).
+        205 => ENOSYS, // set_thread_area
+        211 => ENOSYS, // get_thread_area
+        470 => ENOSYS, // listns: no nsfs id registry; fs/ns.rs:724 keeps per-process Arcs only
+        472 => fsio::sys_fchroot(arg1 as i32, arg2 as u32),
         // Numbers Linux itself routes to sys_ni_syscall (obsolete/never-merged
         // interfaces): _sysctl (removed in 5.5), nfsservctl, afs_syscall,
         // tuxcall, security, vserver. ENOSYS is the exact Linux answer.
@@ -1251,8 +1266,10 @@ pub extern "C" fn syscall_rust_handler(
         119 => sys_setresgid(arg1 as u32, arg2 as u32, arg3 as u32),
         120 => sys_getresgid(arg1 as *mut u32, arg2 as *mut u32, arg3 as *mut u32),
         131 => sys_sigaltstack(arg1, arg2),
+        136 => fsio::sys_ustat(arg1 as u32, arg2),
         137 => sys_statfs(arg1, arg2 as *mut Statfs),
         138 => sys_fstatfs(arg1 as usize, arg2 as *mut Statfs),
+        139 => fsio::sys_sysfs(arg1 as i32, arg2, arg3),
         140 => sys_getpriority(arg1 as i32, arg2 as i32),
         141 => sys_setpriority(arg1 as i32, arg2 as i32, arg3 as i32),
         158 => sys_arch_prctl(arg1, arg2),
@@ -1293,6 +1310,7 @@ pub extern "C" fn syscall_rust_handler(
         // legitimate userspace call. Ferrite stubs it EINTR; match.
         219 => EINTR,
         220 => sys_semtimedop(arg1 as i32, arg2, arg3 as usize, arg4),
+        187 => fsio::sys_readahead(arg1 as usize, arg2 as i64, arg3 as usize),
         221 => fsio::sys_fadvise64(arg1 as usize, arg2, arg3, arg4 as i32),
         // POSIX per-process timers. The kernel-side timer is armed against the
         // tick clock; expiry queues the sigevent signal on the owning process
@@ -1440,14 +1458,25 @@ pub extern "C" fn syscall_rust_handler(
         255 => epoll::sys_inotify_rm_watch(arg1 as i32, arg2 as i32),
         308 => misc::sys_setns(arg1 as i32, arg2 as i32),
         330 => ENOSYS, // 330 = pkey_alloc; MPK is not supported by this CPU/QEMU
-        452 => ENOSYS, // 452 = fchmodat2
+        // 303/304 name_to_handle_at/open_by_handle_at: no filesystem here
+        // implements export_operations and the VFS has no inode-by-number
+        // lookup, so an encoded handle could never be reopened (paths are
+        // the only way in: fs/mod.rs:324 lookup_checked). Linux would
+        // answer EOPNOTSUPP for such a filesystem; ENOSYS is the honest
+        // "not implemented" here.
+        303 => fsio::sys_name_to_handle_at(arg1 as i32, arg2, arg3, arg4, arg5 as u32),
+        304 => fsio::sys_open_by_handle_at(arg1 as i32, arg2, arg3 as i32),
+        452 => fsio::sys_fchmodat2(arg1 as i32, arg2, arg3 as u32, arg4 as u32),
+        468 => fsio::sys_file_getattr(arg1 as i32, arg2, arg3, arg4 as usize, arg5 as u32),
+        469 => fsio::sys_file_setattr(arg1 as i32, arg2, arg3, arg4 as usize, arg5 as u32),
         453 => ENOSYS, // 453 = map_shadow_stack
         454 => misc::sys_futex_wake(arg1, arg2, arg3 as i32, arg4 as u32),
         455 => misc::sys_futex_wait(arg1, arg2, arg3, arg4 as u32, arg5, arg6 as i32),
         456 => misc::sys_futex_requeue(arg1, arg2, arg3 as i32, arg4 as i32, arg5 as i32, arg6 as u32),
-        // 471 = rseq_slice_yield: part of the rseq subsystem, which this
-        // kernel does not implement (334 rseq is ENOSYS -- the CONFIG_RSEQ=n
-        // analogue). Without a registered rseq area there is nothing to yield.
+        // 471 = rseq_slice_yield: needs a registered rseq area, and this
+        // kernel has no rseq subsystem (334 rseq is ENOSYS at misc.rs:124 --
+        // the CONFIG_RSEQ=n analogue). ENOSYS, not a fake 0: a caller that
+        // never could register rseq should see the feature missing.
         471 => ENOSYS,
         // Landlock (444-446): not implemented. ENOSYS is the Linux answer
         // when CONFIG_SECURITY_LANDLOCK=n; probing clients (WebKit,
@@ -1460,7 +1489,7 @@ pub extern "C" fn syscall_rust_handler(
         424 => sys_pidfd_send_signal(arg1 as i32, arg2 as i32, arg3, arg4 as u32),
         438 => proc::sys_pidfd_getfd(arg1 as i32, arg2 as i32, arg3 as u32),
         448 => proc::sys_process_mrelease(arg1 as i32, arg2 as u32),
-        443 => ENOSYS,
+        443 => fsio::sys_quotactl_fd(arg1 as u32, arg2 as u32, arg3 as i32, arg4),
         // New mount API (Linux 6.8): open_tree/move_mount/fsopen/fsconfig/
         // fsmount/fspick + statmount/listmount. Objects and constants live in
         // fs/mount_api.rs; handlers in fsio/mount.rs.

@@ -21,6 +21,7 @@ pub mod graphics;
 pub mod hal;
 pub mod interrupts;
 pub mod ipc;
+pub mod keyring;
 pub mod linuxkpi;
 pub mod memory;
 pub mod module;

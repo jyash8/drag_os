@@ -897,6 +897,143 @@ fn fdinfo_content(pid: u64, fd: i32) -> Option<String> {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// /proc/asound
+// ────────────────────────────────────────────────────────────────────────────
+//
+// Everything here is generated from the live sound-core registry - the same
+// source /dev/snd resolves names from (fs/mod.rs `lookup_snd`): the card list,
+// each card's PCM/control devices and their ALSA minors. A card that is not
+// registered has no entry, and a path that names it stops resolving (ENOENT).
+// Nothing is invented for a card the registry does not describe.
+
+/// Live sound cards.
+///
+/// `drivers::sound` exposes `card(n)` and `next_card_number()` only (there is
+/// no public iterator). Card numbers are the registration sequence and
+/// `next_card_number()` is the current count, so the range covers every
+/// present card; `filter_map` skips a hole if a future unregister creates one.
+fn sound_cards() -> Vec<Arc<crate::drivers::sound::Card>> {
+    (0..crate::drivers::sound::next_card_number())
+        .filter_map(crate::drivers::sound::card)
+        .collect()
+}
+
+/// The substream for (card, PCM device, direction), if it exists.
+fn sound_pcm(
+    card: u32,
+    device: u32,
+    stream: usize,
+) -> Option<Arc<crate::drivers::sound::pcm::Substream>> {
+    let c = crate::drivers::sound::card(card)?;
+    let pcm = c.pcms.iter().find(|p| p.device == device)?;
+    pcm.streams[stream].clone()
+}
+
+/// /proc/asound/cards - Linux's `snd_card_info_read` layout:
+/// `%2i [%-15s]: %s - %s` (number, id, driver, shortname) + longname line.
+fn asound_cards_content() -> String {
+    let mut out = String::new();
+    for c in sound_cards() {
+        out.push_str(&format!(
+            "{:2} [{:<15}]: {} - {}\n",
+            c.number, c.id, c.driver, c.shortname
+        ));
+        out.push_str(&format!("                      {}\n", c.longname));
+    }
+    out
+}
+
+/// /proc/asound/devices - Linux's `snd_minor_info_read` layout:
+/// `%3i: [%2i- %2i]: <comment>` for devices, `[%2i]` for the control node.
+/// The first number is the ALSA minor, so it matches stat(2) on /dev/snd.
+fn asound_devices_content() -> String {
+    use crate::drivers::sound::{
+        CAPTURE, MINOR_CONTROL, MINOR_PCM_CAPTURE, MINOR_PCM_PLAYBACK, PLAYBACK,
+    };
+    let mut out = String::new();
+    for c in sound_cards() {
+        let base = c.number * 32;
+        out.push_str(&format!(
+            "{:3}: [{:2}]: control\n",
+            base + MINOR_CONTROL as u32,
+            c.number
+        ));
+        for p in &c.pcms {
+            if p.streams[PLAYBACK].is_some() {
+                out.push_str(&format!(
+                    "{:3}: [{:2}- {:2}]: digital audio playback\n",
+                    base + MINOR_PCM_PLAYBACK as u32 + p.device,
+                    c.number,
+                    p.device
+                ));
+            }
+            if p.streams[CAPTURE].is_some() {
+                out.push_str(&format!(
+                    "{:3}: [{:2}- {:2}]: digital audio capture\n",
+                    base + MINOR_PCM_CAPTURE as u32 + p.device,
+                    c.number,
+                    p.device
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// /proc/asound/pcm - Linux's `snd_pcm_info_read` layout:
+/// `%02i-%02i: <id> : <name>[: playback N][: capture N]`.
+fn asound_pcm_content() -> String {
+    use crate::drivers::sound::{CAPTURE, PLAYBACK};
+    let mut out = String::new();
+    for c in sound_cards() {
+        for p in &c.pcms {
+            out.push_str(&format!(
+                "{:02}-{:02}: {} : {}",
+                c.number, p.device, p.id, p.name
+            ));
+            if p.streams[PLAYBACK].is_some() {
+                out.push_str(" : playback 1");
+            }
+            if p.streams[CAPTURE].is_some() {
+                out.push_str(" : capture 1");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// /proc/asound/card<N>/pcm<dev><p|c>/info - the fields of Linux's
+/// `snd_pcm_substream_info_read` the registry actually carries.
+fn asound_pcm_info_content(card: u32, device: u32, stream: usize) -> Option<String> {
+    use crate::drivers::sound::PLAYBACK;
+    let sub = sound_pcm(card, device, stream)?;
+    let m = &sub.meta;
+    Some(format!(
+        "card: {}\ndevice: {}\nsubdevice: 0\nstream: {}\nid: {}\nname: {}\nsubname: {}\n",
+        m.card,
+        m.device,
+        if stream == PLAYBACK { "PLAYBACK" } else { "CAPTURE" },
+        m.id,
+        m.name,
+        m.subname
+    ))
+}
+
+/// `pcm<device><p|c>` -> (device, direction).
+fn parse_pcm_leaf(name: &str) -> Option<(u32, usize)> {
+    let rest = name.strip_prefix("pcm")?;
+    let (dev, stream) = if let Some(dev) = rest.strip_suffix('p') {
+        (dev, crate::drivers::sound::PLAYBACK)
+    } else if let Some(dev) = rest.strip_suffix('c') {
+        (dev, crate::drivers::sound::CAPTURE)
+    } else {
+        return None;
+    };
+    Some((dev.parse().ok()?, stream))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Proc file node
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -931,6 +1068,14 @@ pub enum ProcNode {
     AsoundPcm,
     /// /proc/asound/version
     AsoundVersion,
+    /// /proc/asound/card<N> directory
+    AsoundCardDir { card: u32 },
+    /// /proc/asound/card<N>/id
+    AsoundCardId { card: u32 },
+    /// /proc/asound/card<N>/pcm<dev><p|c> directory
+    AsoundPcmDir { card: u32, device: u32, stream: usize },
+    /// /proc/asound/card<N>/pcm<dev><p|c>/info
+    AsoundPcmInfo { card: u32, device: u32, stream: usize },
     /// /proc/<pid>/stat — process status with CPU time (utime/stime in ticks).
     ProcStat { pid: u64 },
     /// /proc/self/cgroup — "0::/<path>" (unified hierarchy line).
@@ -1288,15 +1433,45 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
         }
         "asound" => {
             if parts.len() == 1 {
-                Some(ProcFile { node: ProcNode::Dir(vec!["cards".into(), "devices".into(), "pcm".into(), "version".into()]) })
-            } else if parts[1] == "cards" {
+                let mut entries = vec![
+                    String::from("cards"),
+                    String::from("devices"),
+                    String::from("pcm"),
+                    String::from("version"),
+                ];
+                for c in sound_cards() {
+                    entries.push(format!("card{}", c.number));
+                }
+                Some(ProcFile { node: ProcNode::Dir(entries) })
+            } else if parts.len() == 2 && parts[1] == "cards" {
                 Some(ProcFile { node: ProcNode::AsoundCards })
-            } else if parts[1] == "devices" {
+            } else if parts.len() == 2 && parts[1] == "devices" {
                 Some(ProcFile { node: ProcNode::AsoundDevices })
-            } else if parts[1] == "pcm" {
+            } else if parts.len() == 2 && parts[1] == "pcm" {
                 Some(ProcFile { node: ProcNode::AsoundPcm })
-            } else if parts[1] == "version" {
+            } else if parts.len() == 2 && parts[1] == "version" {
                 Some(ProcFile { node: ProcNode::AsoundVersion })
+            } else if let Some(n) =
+                parts[1].strip_prefix("card").and_then(|s| s.parse::<u32>().ok())
+            {
+                // A card path resolves only while the card is registered:
+                // once it is gone the lookup is ENOENT, never a stale listing.
+                crate::drivers::sound::card(n)?;
+                if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::AsoundCardDir { card: n } })
+                } else if parts.len() == 3 && parts[2] == "id" {
+                    Some(ProcFile { node: ProcNode::AsoundCardId { card: n } })
+                } else if parts.len() == 3 {
+                    let (device, stream) = parse_pcm_leaf(parts[2])?;
+                    sound_pcm(n, device, stream)?;
+                    Some(ProcFile { node: ProcNode::AsoundPcmDir { card: n, device, stream } })
+                } else if parts.len() == 4 && parts[3] == "info" {
+                    let (device, stream) = parse_pcm_leaf(parts[2])?;
+                    sound_pcm(n, device, stream)?;
+                    Some(ProcFile { node: ProcNode::AsoundPcmInfo { card: n, device, stream } })
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1524,23 +1699,20 @@ impl FileNode for ProcNode {
             | ProcNode::PidFdDir { .. }
             | ProcNode::PidFd { .. }
             | ProcNode::PidTaskDir { .. } => String::new(),
-            ProcNode::AsoundCards => {
-                core::str::from_utf8(b" 0 [AC97          ]: AC97 - Intel 82801AA-ICH\n                      Intel 82801AA-ICH with ALC203 at irq 5\n")
-                    .unwrap_or("")
-                    .to_string()
-            }
-            ProcNode::AsoundDevices => {
-                core::str::from_utf8(b"  0: [0- 0]: digital audio playback\n  1: [0- 0]: digital audio capture\n  3: [0- 0]: timer\n")
-                    .unwrap_or("")
-                    .to_string()
-            }
-            ProcNode::AsoundPcm => {
-                core::str::from_utf8(b"00-00: AC97 HiFi : AC97 HiFi : playback 1 : capture 1\n")
-                    .unwrap_or("")
-                    .to_string()
-            }
-            ProcNode::AsoundVersion => {
-                String::new()
+            ProcNode::AsoundCards => asound_cards_content(),
+            ProcNode::AsoundDevices => asound_devices_content(),
+            ProcNode::AsoundPcm => asound_pcm_content(),
+            ProcNode::AsoundVersion => String::new(),
+            ProcNode::AsoundCardDir { .. } | ProcNode::AsoundPcmDir { .. } => String::new(),
+            ProcNode::AsoundCardId { card } => match crate::drivers::sound::card(*card) {
+                Some(c) => format!("{}\n", c.id),
+                None => return Err(crate::arch::x86_64::syscalls::ENOENT),
+            },
+            ProcNode::AsoundPcmInfo { card, device, stream } => {
+                match asound_pcm_info_content(*card, *device, *stream) {
+                    Some(s) => s,
+                    None => return Err(crate::arch::x86_64::syscalls::ENOENT),
+                }
             }
         };
 
@@ -1676,6 +1848,7 @@ impl FileNode for ProcNode {
             | ProcNode::SelfFdDir
             | ProcNode::PidFdDir { .. }
             | ProcNode::PidTaskDir { .. } => 0o40000 | 0o755,
+            ProcNode::AsoundCardDir { .. } | ProcNode::AsoundPcmDir { .. } => 0o40000 | 0o755,
             ProcNode::SelfExe => 0o120000 | 0o777, // symlink
             ProcNode::PidExe { .. }
             | ProcNode::SelfCwd
@@ -1712,6 +1885,7 @@ impl FileNode for ProcNode {
             | ProcNode::PidFdInfo { .. }
             | ProcNode::PidTaskStat { .. } => 0o100000 | 0o444,
             ProcNode::AsoundCards | ProcNode::AsoundDevices | ProcNode::AsoundPcm | ProcNode::AsoundVersion => 0o100000 | 0o444,
+            ProcNode::AsoundCardId { .. } | ProcNode::AsoundPcmInfo { .. } => 0o100000 | 0o444,
             ProcNode::SysKernelOverflowUid | ProcNode::SysKernelOverflowGid => 0o100000 | 0o444,
             // Read-only (Linux defaults; writes are refused with EROFS).
             ProcNode::SysFsInotifyFile { .. } => 0o100000 | 0o444,
@@ -1759,6 +1933,8 @@ impl FileNode for ProcNode {
                 | ProcNode::SelfFdDir
                 | ProcNode::PidFdDir { .. }
                 | ProcNode::PidTaskDir { .. }
+                | ProcNode::AsoundCardDir { .. }
+                | ProcNode::AsoundPcmDir { .. }
         )
     }
 
@@ -1847,6 +2023,24 @@ impl FileNode for ProcNode {
             .map(|n| (n.to_string(), false))
             .collect()),
             ProcNode::NetDir => Ok(vec![("dev".into(), false)]),
+            ProcNode::AsoundCardDir { card } => match crate::drivers::sound::card(*card) {
+                Some(c) => {
+                    let mut entries = vec![(String::from("id"), false)];
+                    for p in &c.pcms {
+                        for (dir, suffix) in [
+                            (crate::drivers::sound::PLAYBACK, 'p'),
+                            (crate::drivers::sound::CAPTURE, 'c'),
+                        ] {
+                            if p.streams[dir].is_some() {
+                                entries.push((format!("pcm{}{suffix}", p.device), true));
+                            }
+                        }
+                    }
+                    Ok(entries)
+                }
+                None => Ok(Vec::new()),
+            },
+            ProcNode::AsoundPcmDir { .. } => Ok(vec![(String::from("info"), false)]),
             _ => Ok(Vec::new()),
         }
     }

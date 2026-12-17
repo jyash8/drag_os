@@ -351,15 +351,34 @@ pub fn fork_address_space_with_vmas(
             }
         }
     }
-    // Drop stale writable TLB entries for the parent's COW-marked pages.
-    // The cross-core shootdown is deliberately NOT issued here: the fork/clone
-    // callers hold FRAME_ALLOCATOR + process.lock across this copy, and a
-    // target core spinning on either lock has IF=0 (SpinLock cli), so it
-    // could never take the TLB IPI — the initiator would burn its full spin
+    // Drop stale writable TLB entries for the parent's COW-marked pages on
+    // THIS CPU. The cross-core shootdown is deliberately NOT issued here: the
+    // fork/clone callers hold FRAME_ALLOCATOR + process.lock across this copy,
+    // and a target core spinning on either lock has IF=0 (SpinLock cli), so it
+    // could never take the TLB IPI -- the initiator would burn its full spin
     // timeout on every fork. Callers flush right after dropping those locks
-    // (still before returning to user, so no stale writable entry survives
-    // into userspace).
-    unsafe { write_cr3(parent_pml4) };
+    // (`flush_tlb_all_mm`, still under mm WRITE, so no stale writable entry
+    // survives into userspace).
+    //
+    // The former `write_cr3(parent_pml4)` loaded CR3 with the PCID field
+    // zeroed: with CR4.PCIDE enabled that invalidates the kernel PCID-0
+    // context, NOT the parent's PCID-tagged entries -- and the later NOFLUSH
+    // switch back to the parent's PCID (`smp::switch_mm_locked`, whose
+    // generation slot the shootdown updates without flushing locally) may
+    // retain them, so a sibling COW-break could still read a stale writable
+    // entry. Reloading CR3 with its current PCID tag and bit 63 clear
+    // invalidates exactly the running context (SDM 4.10.4.1: a MOV to CR3
+    // invalidates entries for the PCID in the new CR3), and is the old full
+    // flush on non-PCID CPUs (raw CR3 has no low bits there).
+    let raw_cr3: u64;
+    // SAFETY: CR3 read is a plain register read; the write restores the same
+    // value with bit 63 clear (CR3 reads never return the no-flush bit),
+    // which the CPU treats as a flush of that context.
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) raw_cr3, options(nomem, nostack, preserves_flags));
+        debug_assert_eq!(raw_cr3 & 0x000F_FFFF_FFFF_F000, parent_pml4.0);
+        write_cr3(PhysAddr(raw_cr3));
+    }
     Ok(child_pml4)
 }
 
@@ -431,6 +450,96 @@ pub fn drain_deferred_address_space_destroy() {
         match item {
             Some((pml4, vmas)) => destroy_address_space_with_vmas(pml4, vmas.as_ref()),
             None => break,
+        }
+    }
+    // Writebacks queued by the teardowns above (and by earlier unmaps):
+    // this loop holds no mm lock, which is the whole point (see
+    // DEFERRED_WRITEBACK).
+    drain_deferred_writebacks(WRITEBACKS_PER_IDLE_PASS);
+}
+
+/// Deferred FILE_CACHE writebacks, one `(frame pfn, dirty)` per page.
+///
+/// `writeback_file_page` can block in the backing node's write path
+/// (journal / block I/O), and its two remaining mm-locked callers cannot
+/// drop the mm lock: `destroy_address_space_inner` runs under the mm
+/// WRITE of `destroy_address_space_with_vmas` (or of a fork-error
+/// caller), and `unmap_user_range`'s contract makes its caller hold mm
+/// WRITE (AGENTS.md §16.16: never a sleeping function in a locked
+/// context). So the mapping walks do not write the page where they find
+/// it: they queue it here while they hold the mm lock, and the idle loop
+/// -- which holds no mm lock at all -- performs the write.
+///
+/// Each queued entry owns ONE frame reference: `defer_file_writeback`
+/// takes it (`page_ref_add`), the drain drops it (`page_ref_sub`) after
+/// the write. That reference keeps the frame -- and with it the
+/// DSO-cache entry, which eviction can only remove at refcount == 1 --
+/// alive and holding the file's bytes until the write completes. The
+/// PTE's own reference is still dropped exactly once by the walk's
+/// `cow_put_page`; the queued +1/-1 pair is separate and never a second
+/// put of the PTE's (AGENTS.md §16.10).
+///
+/// Lock order: a walk takes this leaf lock under mm
+/// (`mm -> DEFERRED_WRITEBACK`); the drain takes it alone and drops it
+/// before the writeback's DSO/BLK locks, so no cycle exists.
+static DEFERRED_WRITEBACK: SpinLock<Vec<(u64, bool)>> = SpinLock::new(Vec::new());
+
+/// Bound on writebacks per idle pass: one pass may spin on disk (idle has
+/// no parkable thread, so virtio-blk's `blk_wait_parkable` keeps it on the
+/// bounded spin path), and dispatch must not be starved by a huge backlog.
+const WRITEBACKS_PER_IDLE_PASS: usize = 16;
+
+/// Queue a FILE_CACHE page for writeback outside the mm lock. The caller
+/// holds the mm lock and has not dropped the PTE reference yet.
+fn defer_file_writeback(frame_pfn: u64, dirty: bool) {
+    crate::memory::frame::page_ref_add(frame_pfn, 1);
+    DEFERRED_WRITEBACK.lock().push((frame_pfn, dirty));
+}
+
+/// Drop one FILE_CACHE PTE reference, queueing the writeback first when
+/// the page is dirty. Returns the frame to free when this was the last
+/// reference; a queued writeback always leaves its own reference behind,
+/// so a queued frame is never returned for freeing.
+fn put_file_cache_page(frame_pfn: u64, dirty: bool) -> Option<PhysAddr> {
+    if dirty {
+        defer_file_writeback(frame_pfn, true);
+    }
+    if cow_put_page(frame_pfn) {
+        if dirty {
+            // Unreachable: the queued reference above keeps the count
+            // above zero. Never hand a queued frame to the
+            // flush-then-free path (double free / write-after-free).
+            crate::dprintln!(
+                "[writeback] queued frame {:#x} still hit zero on PTE put",
+                frame_pfn
+            );
+            return None;
+        }
+        return Some(PhysAddr(frame_pfn << 12));
+    }
+    None
+}
+
+/// Write queued pages back and drop their references. Runs with no mm
+/// lock held (idle loop).
+fn drain_deferred_writebacks(max: usize) {
+    for _ in 0..max {
+        // Statement-scoped guard (AGENTS.md §16.12): never a scrutinee.
+        let item = DEFERRED_WRITEBACK.lock().pop();
+        let Some((frame_pfn, dirty)) = item else {
+            break;
+        };
+        crate::memory::filemmap::writeback_file_page(frame_pfn, dirty);
+        if crate::memory::frame::page_ref_sub(frame_pfn) {
+            // Unreachable: a present FILE_CACHE PTE pins its cache entry,
+            // so the residency reference survives this drop. Do NOT
+            // dealloc here -- no remote TLB flush for this frame happened
+            // after its PTE was cleared (flush-before-free), and leaking
+            // one frame beats handing a stale translation a live one.
+            crate::dprintln!(
+                "[writeback] queued frame {:#x} dropped to zero (leaked)",
+                frame_pfn
+            );
         }
     }
 }
@@ -578,11 +687,11 @@ fn destroy_address_space_inner(
                                 && pte.flags().contains(PageTableFlags::DIRTY)
                                 && !pte.flags().contains(PageTableFlags::COW);
                             let fpfn = pte.address().as_u64() >> 12;
-                            if writeback {
-                                crate::memory::filemmap::writeback_file_page(fpfn, dirty);
-                            }
-                            if cow_put_page(fpfn) {
-                                to_free.push(PhysAddr(pte.address().as_u64()));
+                            // The file write is deferred past the mm lock
+                            // (AGENTS.md §16.16, DEFERRED_WRITEBACK); the
+                            // put below is still the PTE's only put.
+                            if let Some(freed) = put_file_cache_page(fpfn, dirty) {
+                                to_free.push(freed);
                             }
                             continue;
                         }
@@ -1121,9 +1230,34 @@ fn split_pmd_huge_entry(
         e.set_address(PhysAddr(base + (i as u64) * PAGE_SIZE));
         e.set_flags(flags);
     }
-    pde.set_address(pt_phys);
-    pde.clear_flags(PageTableFlags::HUGE_PAGE);
-    pde.set_flags(PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER);
+    // Publish the PT pointer in ONE 8-byte store. The former
+    // set_address / clear_flags(HUGE) / set_flags sequence left a window in
+    // which the PMD read as PRESENT|HUGE with the *PT's* physical address as
+    // its 2MiB base: the ptl excludes other software writers but not the
+    // hardware walker of a sibling thread running this mm, which could latch
+    // that bogus 2MiB translation (arbitrary memory mapped user-RW) and keep
+    // it until its next flush. Page-table slots are 8-byte aligned and x86
+    // stores are atomic, so the slot update below is indivisible; the final
+    // word is exactly the old end state (old flags minus HUGE, plus
+    // PRESENT|WRITABLE|USER, address = pt_phys).
+    //
+    // SAFETY: `pde` is a PMD slot reached through the HHDM walk (page-aligned
+    // table, 8-byte slot) and PageTableEntry is repr(transparent) over u64, so
+    // the AtomicU64 view is layout-identical. Concurrent software writers are
+    // excluded by the ptl (or by the mm-write / exclusive-CR3 contract at the
+    // fork and map_demand_range call sites); lock-free readers do atomic loads
+    // or hardware walks only, and a walker observes either the old huge entry
+    // or the new PT entry, both valid.
+    let slot: &AtomicU64 = unsafe { &*(core::ptr::addr_of_mut!(*pde) as *const AtomicU64) };
+    let old = slot.load(Ordering::Acquire);
+    let mut new = old;
+    new &= !(PageTableEntry::ADDRESS_MASK | PageTableEntry::RESERVED_BITS);
+    new |= pt_phys.0 & PageTableEntry::ADDRESS_MASK;
+    new &= !(PageTableFlags::HUGE_PAGE.bits() & PageTableEntry::VALID_HARDWARE_BITS);
+    new &= !PageTableEntry::RESERVED_BITS;
+    new |= (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER).bits()
+        & PageTableEntry::VALID_HARDWARE_BITS;
+    slot.store(new, Ordering::Release);
     true
 }
 
@@ -2557,6 +2691,14 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     entry.clear_flags(PageTableFlags::COW | PageTableFlags::FILE_CACHE);
 
     invlpg(cr2);
+    // Release the leaf ptl and then the mm READ guard before the old-frame
+    // epilogue: `writeback_file_page` takes the DSO locks and (for a dirty
+    // page) can block in the backing node's write path, and a park under mm
+    // is exactly the §16.16 violation. The new PTE is installed and the old
+    // translation was flushed above, so the refcount drop needs neither
+    // lock: the old frame's reference is ours, not the PTE's any more.
+    drop(_install_pt_guard);
+    drop(_mm_guard);
     // Drop the old frame's PTE reference now: the clear-flush above
     // already removed every TLB translation to it, so a hit-zero
     // free is safe immediately (no deferred-free window). Cache
@@ -4036,9 +4178,11 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                     let fpfn = e.address().as_u64() >> 12;
                     let dirty = e.flags().contains(PageTableFlags::DIRTY)
                         && !e.flags().contains(PageTableFlags::COW);
-                    crate::memory::filemmap::writeback_file_page(fpfn, dirty);
-                    if cow_put_page(fpfn) {
-                        to_free.push(e.address());
+                    // The caller holds mm WRITE (contract above), so the
+                    // file write is deferred past it (AGENTS.md §16.16,
+                    // DEFERRED_WRITEBACK); the put is the PTE's only put.
+                    if let Some(freed) = put_file_cache_page(fpfn, dirty) {
+                        to_free.push(freed);
                     }
                 } else {
                     free_leaf(e, &mut to_free);

@@ -4,6 +4,7 @@
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::syscalls::Stat;
+use crate::drivers::sound;
 use crate::fs::vfs::FileNode;
 use alloc::sync::Arc;
 #[allow(unused_imports)]
@@ -62,37 +63,75 @@ ID_INPUT=1\nID_INPUT_KEYBOARD=1\n";
 pub const EVDEV_CAPS_MOUSE: &str = "EV=7\nREL=103\nKEY=70000 0 0 0 0 0 0 70000\nPROP=0\n\
 ID_INPUT=1\nID_INPUT_MOUSE=1\nID_INPUT_POINTER=1\n";
 
+/// One ALSA char device derived from the live sound-core registry.
+///
+/// `/sys/class/sound/<leaf>` and `/sys/dev/char/116:<minor>` are built from
+/// these at tree-build time, so a card appears when it registers and a card
+/// that is not present has no entry. The registry is the only source of
+/// truth: nothing sound-related is seeded into `SYSFS_REGISTRY`.
+struct SoundNode {
+    /// Class alias / devtmpfs leaf, e.g. "controlC0" or "pcmC0D0p".
+    leaf: String,
+    /// DEVNAME in the uevent, e.g. "snd/controlC0".
+    devname: String,
+    minor: u32,
+    /// Card id, exposed as the control node's `id` attribute.
+    card_id: Option<String>,
+}
+
+/// Enumerate the live sound registry.
+///
+/// `sound` exposes `card(n)` and `next_card_number()` only (no iterator), so
+/// the card list is the contiguous registration range: numbers come from
+/// `next_card_number()` at registration and nothing unregisters. Minors are
+/// the ALSA static scheme the /dev/snd lookup and stat(2) use:
+/// `card*32 + {control 0, playback 16, capture 24} + device`.
+fn sound_nodes() -> Vec<SoundNode> {
+    use crate::drivers::sound::{
+        CAPTURE, MINOR_CONTROL, MINOR_PCM_CAPTURE, MINOR_PCM_PLAYBACK, PLAYBACK, card,
+        next_card_number,
+    };
+    let mut nodes = Vec::new();
+    for n in 0..next_card_number() {
+        let Some(c) = card(n) else { continue };
+        let base = n * 32;
+        nodes.push(SoundNode {
+            leaf: alloc::format!("controlC{n}"),
+            devname: alloc::format!("snd/controlC{n}"),
+            minor: base + MINOR_CONTROL as u32,
+            card_id: Some(c.id.clone()),
+        });
+        for pcm in &c.pcms {
+            for (dir, suffix, minor_base) in [
+                (PLAYBACK, 'p', MINOR_PCM_PLAYBACK),
+                (CAPTURE, 'c', MINOR_PCM_CAPTURE),
+            ] {
+                if pcm.streams[dir].is_none() {
+                    continue;
+                }
+                nodes.push(SoundNode {
+                    leaf: alloc::format!("pcmC{n}D{}{suffix}", pcm.device),
+                    devname: alloc::format!("snd/pcmC{n}D{}{suffix}", pcm.device),
+                    minor: base + minor_base as u32 + pcm.device,
+                    card_id: None,
+                });
+            }
+        }
+    }
+    nodes
+}
+
 /// Seed the four non-input boot devices. Call once from kernel boot (heap must
 /// be up); idempotent so a repeat call is a no-op. event0/event1 are NOT
 /// seeded here — PS/2 kbd/mouse init allocates their minors and calls
 /// sysfs_register_input itself; seeding them here too would duplicate the
-/// registry entries.
+/// registry entries. Sound nodes are derived from the live sound-core registry
+/// in `root()` (see `sound_nodes`), never seeded here: the hardcoded AC97
+/// entries this used to hold disagreed with the real ALSA minors.
 pub fn sysfs_init() {
     if !SYSFS_REGISTRY.lock().is_empty() {
         return;
     }
-    // ALSA sound card (AC97) — major 116
-    sysfs_register(CharDev {
-        major: 116,
-        minor: 0,
-        devname: "snd/controlC0",
-        subsystem: "sound",
-        caps: "",
-    });
-    sysfs_register(CharDev {
-        major: 116,
-        minor: 1,
-        devname: "snd/pcmC0D0p",
-        subsystem: "sound",
-        caps: "",
-    });
-    sysfs_register(CharDev {
-        major: 116,
-        minor: 16,
-        devname: "snd/pcmC0D0c",
-        subsystem: "sound",
-        caps: "",
-    });
     sysfs_register(CharDev {
         major: 226,
         minor: 0,
@@ -281,12 +320,18 @@ impl FileNode for SysSymlink {
 }
 
 fn dir(children: Vec<(&str, Arc<dyn FileNode>)>) -> Arc<dyn FileNode> {
-    Arc::new(SysDir {
-        children: children
+    dir_owned(
+        children
             .into_iter()
             .map(|(n, f)| (alloc::string::String::from(n), f))
             .collect(),
-    })
+    )
+}
+
+/// `dir` for children whose names are only known at runtime (sound nodes are
+/// named from the live card/device registry, e.g. "pcmC1D0p").
+fn dir_owned(children: Vec<(String, Arc<dyn FileNode>)>) -> Arc<dyn FileNode> {
+    Arc::new(SysDir { children })
 }
 
 fn file(content: &str) -> Arc<dyn FileNode> {
@@ -329,25 +374,37 @@ fn symlink(target: &str) -> Arc<dyn FileNode> {
     })
 }
 
-/// Directory for one char device: uevent + dev + subsystem + device symlinks.
+/// Directory for one registered char device: uevent + dev + subsystem +
+/// device symlinks.
 fn dev_dir(d: &CharDev) -> Arc<dyn FileNode> {
+    dev_dir_fields(d.major, d.minor, d.devname, d.subsystem, d.caps, None)
+}
+
+/// `dev_dir` over borrowed/derived fields. Sound nodes have runtime names and
+/// no `CharDev` entry, so they build their directory through the same code;
+/// `sound_id` is the card id for the control node's `id` attribute (None for
+/// PCM nodes, which have no id file).
+fn dev_dir_fields(
+    major: u32,
+    minor: u32,
+    devname: &str,
+    subsystem: &str,
+    caps: &str,
+    sound_id: Option<&str>,
+) -> Arc<dyn FileNode> {
     let uevent = alloc::format!(
         "MAJOR={}\nMINOR={}\nDEVNAME={}\nSUBSYSTEM={}\n{}",
-        d.major,
-        d.minor,
-        d.devname,
-        d.subsystem,
-        d.caps
+        major, minor, devname, subsystem, caps
     );
-    let dev = alloc::format!("{}:{}\n", d.major, d.minor);
-    let sub_target = alloc::format!("../../../class/{}", d.subsystem);
-    let dev_target = match (d.subsystem, d.devname) {
+    let dev = alloc::format!("{}:{}\n", major, minor);
+    let sub_target = alloc::format!("../../../class/{}", subsystem);
+    let dev_target = match subsystem {
         // ponytail: per-node parent — eventN (major 13, minor 64+N) links to
         // inputN; N≥2 are hotplug nodes with no special case.
-        ("input", _) if d.major == 13 && d.minor >= 64 => {
-            alloc::format!("../../../devices/virtual/input/input{}", d.minor - 64)
+        "input" if major == 13 && minor >= 64 => {
+            alloc::format!("../../../devices/virtual/input/input{}", minor - 64)
         }
-        ("drm", _) | ("graphics", _) => {
+        "drm" | "graphics" => {
             alloc::format!("../../../devices/pci0000:00/0000:00:02.0")
         }
         _ => alloc::format!("../../../devices/virtual/mem/null"),
@@ -358,18 +415,20 @@ fn dev_dir(d: &CharDev) -> Arc<dyn FileNode> {
         ("subsystem", symlink(sub_target.as_str())),
         ("device", symlink(dev_target.as_str())),
     ];
-    if d.subsystem == "drm" && d.minor == 0 {
+    if subsystem == "drm" && minor == 0 {
         kids.push(("status", file("connected\n")));
         kids.push(("enabled", file("enabled\n")));
         kids.push(("dpms", file("On\n")));
     }
-    if d.subsystem == "sound" && d.devname.contains("control") {
-        kids.push(("id", file("AC97\n")));
+    if subsystem == "sound" {
+        if let Some(id) = sound_id {
+            kids.push(("id", file(alloc::format!("{}\n", id).as_str())));
+        }
     }
-    if d.subsystem == "input" {
+    if subsystem == "input" {
         // capabilities/<kind> parsed from the caps uevent text.
         let cap = |key: &str| -> String {
-            for line in d.caps.lines() {
+            for line in caps.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     if k == key {
                         return alloc::format!("{}\n", v);
@@ -400,9 +459,20 @@ fn dev_dir(d: &CharDev) -> Arc<dyn FileNode> {
 pub fn root() -> Arc<dyn FileNode> {
     // ponytail: snapshot the registry under one short lock hold; the tree
     // build below runs unlocked. CharDev is Copy so this is a memcpy.
-    let devs: Vec<CharDev> = SYSFS_REGISTRY.lock().iter().copied().collect();
+    //
+    // Sound entries are excluded: /sys/class/sound is derived from the live
+    // sound-core registry below, so the card list, PCM/control devices and
+    // their ALSA minors are always the registered ones. Keeping a second,
+    // static copy here is exactly how the old entries went stale.
+    let devs: Vec<CharDev> = SYSFS_REGISTRY
+        .lock()
+        .iter()
+        .filter(|d| d.subsystem != "sound")
+        .copied()
+        .collect();
+    let sound_nodes = sound_nodes();
 
-    let char_owned: Vec<(String, String)> = devs
+    let mut char_owned: Vec<(String, String)> = devs
         .iter()
         .map(|d| {
             let leaf = d.devname.rsplit('/').next().unwrap_or(d.devname);
@@ -412,6 +482,12 @@ pub fn root() -> Arc<dyn FileNode> {
             )
         })
         .collect();
+    for s in &sound_nodes {
+        char_owned.push((
+            alloc::format!("{}:{}", sound::MAJOR, s.minor),
+            alloc::format!("../../class/sound/{}", s.leaf),
+        ));
+    }
     let char_entries: Vec<(&str, Arc<dyn FileNode>)> = char_owned
         .iter()
         .map(|(n, t)| (n.as_str(), symlink(t.as_str())))
@@ -420,7 +496,6 @@ pub fn root() -> Arc<dyn FileNode> {
     // class/<subsystem>/<leaf-name> aliases
     let mut input_kids: Vec<(&str, Arc<dyn FileNode>)> = Vec::new();
     let mut drm_kids: Vec<(&str, Arc<dyn FileNode>)> = Vec::new();
-    let mut sound_kids: Vec<(&str, Arc<dyn FileNode>)> = Vec::new();
     let mut gfx_kids: Vec<(&str, Arc<dyn FileNode>)> = Vec::new();
     let mut mem_kids: Vec<(&str, Arc<dyn FileNode>)> = Vec::new();
     for d in &devs {
@@ -428,12 +503,29 @@ pub fn root() -> Arc<dyn FileNode> {
         match d.subsystem {
             "input" => input_kids.push((leaf, dev_dir(d))),
             "drm" => drm_kids.push((leaf, dev_dir(d))),
-            "sound" => sound_kids.push((leaf, dev_dir(d))),
             "graphics" => gfx_kids.push((leaf, dev_dir(d))),
             "mem" => mem_kids.push((leaf, dev_dir(d))),
             _ => {}
         }
     }
+    // /sys/class/sound: one entry per registered control/PCM device, named
+    // and numbered exactly as /dev/snd resolves them (fs/mod.rs lookup_snd).
+    let sound_kids: Vec<(String, Arc<dyn FileNode>)> = sound_nodes
+        .iter()
+        .map(|s| {
+            (
+                s.leaf.clone(),
+                dev_dir_fields(
+                    sound::MAJOR as u32,
+                    s.minor,
+                    &s.devname,
+                    "sound",
+                    "",
+                    s.card_id.as_deref(),
+                ),
+            )
+        })
+        .collect();
 
     // ponytail: per-node parents — every registered 13:64+N evdev gets its
     // own devices/virtual/input/inputN dir (hotplug N≥2 included, no
@@ -549,7 +641,7 @@ pub fn root() -> Arc<dyn FileNode> {
         ("class", dir(vec![
             ("input", dir(input_kids)),
             ("drm", dir(drm_kids)),
-            ("sound", dir(sound_kids)),
+            ("sound", dir_owned(sound_kids)),
             ("graphics", dir(gfx_kids)),
             ("mem", dir(mem_kids)),
             (

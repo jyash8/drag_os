@@ -1415,6 +1415,58 @@ the spinlock-side vruntime charge alone was insufficient).
 holders again (2B-spin panic under FF-class thread churn), or timer
 ticks take the yield path and preemption selection degrades silently.
 
+### 16.16 Lock-holder discipline: holders unwind, parks are bounded and recoverable
+
+Two structural rules for lock holders (Linux's "never sleep holding a lock" and
+"never abandon a task holding a lock"), in the form this kernel enforces them.
+
+**Rules:**
+- **A holder leaves through an unwinding path.** No divergent exit may run with
+  a guard live: the exec morph drops every heap/Arc local before its iretq
+  (`arch/x86_64/syscalls/proc.rs:2165-2182`), the exit funnel drops its tail
+  before `switch_to_stack_and_iretq` (`tasks.rs:2932-2953,3010`), dispatch
+  drops `CPUS` before iretq (`smp.rs:3594-3605`), and signal-delivery iretqs
+  hold no guard (`sig.rs:107-136`; `tasks.rs:3526-3539`). The exit funnel
+  asserts `FRAME_ALLOCATOR` empty (`tasks.rs:2924-2930`) and `CPUS` empty
+  (`smp.rs:3603`); a thread resumed to USER while owning an mm read hold is a
+  bug reported by `[mmtrail]` (`tasks.rs:4176-4219`;
+  `syscalls/mod.rs:1571-1579`).
+- **A dying holder's locks are force-released, never dropped on the floor.**
+  A thread can die while parked, abandoning its stack without unwinding a
+  single `Drop`, so `exit_thread_internal` releases the locks known to be
+  held across parks: `BLK_DEV` via `release_blkdev_if_holder`
+  (`tasks.rs:2168`, `drivers/virtio/blk.rs:180-187`) and the mm read hold via
+  `release_read_hold_of` (`tasks.rs:2185`, `tasks/mm_lock.rs:128-148`). A lock
+  that can be held across a park must join that recovery list, or be provably
+  never held there. `SleepMutex` is the sleepable exception (its wait loop
+  parks by design, `arch/sync/spinlock.rs:1133-1149`).
+- **A park under a lock must be bounded and waker-independent.** Parking while
+  holding a lock is permitted only when the park registers a deadline (the
+  timer wheel guarantees a re-test) and the wake path never needs the held
+  lock. virtio-blk is the model: `Sleep` slices under the caller's `BLK_DEV`
+  guard, `BLK_WAITER_TID`-published wake, `try_lock`-only drain
+  (`drivers/virtio/blk.rs:150-174,711-806`; holders `drivers/block.rs:69`,
+  `memory/filemmap.rs:1287`, `fs/vfs.rs:734`). `RawSpinLock` waiters likewise
+  yield, never park, because they may hold outer locks
+  (`arch/sync/spinlock.rs:619-655`).
+- **Never Dead-erase a guard holder.** `purge_dead_eligible` lists exactly the
+  park variants whose sites drop every guard before parking; ambiguous
+  variants stay boundary-class and unwind to the user boundary (§8).
+  Established: `tasks/wait.rs:364-383`.
+
+Known open violations (do not copy): `dispatch_demand_fault` keeps the mm READ
+across file-backed I/O that can park (`memory/filemmap.rs:1105` →
+`file_demand_paging_fault` → `read_file_page` at `:918` → blk park), and
+`sys_semop` holds `a.values` into its park and re-locks it
+(`ipc/sysv.rs:962,968,984`). Tracked in `docs/TODO.md` and
+`artifacts/lock-discipline/REPORT.md`.
+
+**If you break this:** a parked holder the waker must lock through wedges the
+machine (the ffh_v8/v10b `BLK_DEV` quiesce); a guard abandoned by a divergent
+iretq leaks into later syscalls on the same thread (`[mmtrail]` TO-USER, the mm
+READ->WRITE upgrade panic); a Dead-erased guard holder leaks its lock forever
+(the `FRAME_TO_KEY`/`BLK_DEV` wedge class).
+
 ## Known Bugs (as of this writing)
 
 All previously known bugs are **FIXED**:

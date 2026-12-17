@@ -6,16 +6,26 @@
 //! of a second driver, mirroring what `sound/ac97.rs` does for AC97:
 //!
 //! - `hw_params` stops the stream descriptor, rewrites the shared BDL page
-//!   to describe the PCM core's ring (one descriptor for the whole ring, so
-//!   the engine wraps at CBL), points SD_BDLPL/CBL/LVI at it and leaves
-//!   SD_CTL parked.
+//!   with one descriptor per ALSA period (IOC on each, so the engine wraps
+//!   at CBL and the completion status latches per period), points
+//!   SD_BDLPL/PU at the BDL (never at the data ring), programs CBL/LVI and
+//!   leaves SD_CTL parked.
 //! - `trigger` sets or clears SD_CTL.RUN (register writes only, so the
 //!   driver is `nonatomic` and a stop decided in interrupt context can be
 //!   issued at once).
-//! - `pointer` reads SD_LPIB, the true byte position -- unlike AC97 there is
-//!   no need to report descriptor starts.
+//! - `pointer` consumes SD_STS (period completions are acknowledged; FIFO or
+//!   descriptor errors wedge the stream) and reads SD_LPIB, the true byte
+//!   position -- unlike AC97 there is no need to report descriptor starts.
 //! - `hw_free` restores the legacy driver's BDL entries and re-arms its
 //!   stream, so /dev/dsp keeps working after an ALSA session.
+//!
+//! Register waits are bounded in both modes: they park a 5 ms slice between
+//! polls when the caller may block (process context, interrupts enabled, no
+//! spinlock held) and fall back to the legacy spin budget otherwise (the
+//! `pointer`/`sync_stop` paths run under the PCM runtime spinlock, which
+//! masks interrupts). A controller that does not answer within the wedge
+//! timeout is marked wedged and the next `hw_params` reconfigures it instead
+//! of trusting it.
 //!
 //! Playback and capture are two `HdaBackend`s over two distinct stream
 //! descriptors (and two distinct BDL pages), so they can be open at the same
@@ -35,6 +45,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::sync::spinlock::SpinLock;
 use crate::drivers::audio::hda::{
     BdlEntry, HdaDriver, FORMAT_48K_16_2CH, REG_SD_BDLPL, REG_SD_BDLPU, REG_SD_CBL, REG_SD_CTL, REG_SD_FORMAT,
@@ -47,28 +58,74 @@ use super::params::{self, Hw};
 use super::pcm::{Backend, Meta, Setup, Substream, Trigger};
 use super::{register_card as register_card_in_core, Card, Pcm, CAPTURE, PLAYBACK};
 
-/// Bounded poll budget for stream-descriptor transitions, matching the
-/// legacy driver's register budget (a wedged controller must not hang a
-/// core with interrupts disabled).
+/// Bounded spin budget for stream-descriptor transitions when the caller
+/// cannot park (interrupt context, or a spinlock held: spinlocks mask IF).
+/// A wedged controller must not hang a core with interrupts disabled.
 const REGISTER_TIMEOUT_SPINS: u32 = 10_000;
+/// Wedge timeout for the parked form of the same waits. A RUN-bit clear or
+/// an SRST handshake is microseconds on working hardware; 100 ms bounds a
+/// dead controller without stranding the caller (the park itself is 5 ms
+/// slices, so this is ~20 slices).
+const WEDGE_TIMEOUT_NS: u64 = 100_000_000;
+/// Buffer Descriptor List entry flag: interrupt-on-completion (HDA spec
+/// §3.6.2). The CPU interrupt stays masked (INTCTL is never programmed),
+/// but the descriptor-completion status bit (SD_STS.BCIS) latches once per
+/// period and `pointer` consumes it.
+const BDL_FLAG_IOC: u32 = 1 << 0;
+/// Stream status bits (HDA spec §3.3.37): buffer completion, FIFO error,
+/// descriptor error. Write-1-to-clear.
+const SD_STS_BCIS: u8 = 1 << 2;
+const SD_STS_FIFOE: u8 = 1 << 3;
+const SD_STS_DESE: u8 = 1 << 4;
 const PERIOD_BYTES_MIN: u32 = 512;
 const PERIOD_BYTES_MAX: u32 = 16 * 1024;
 /// The legacy playback stream's cyclic buffer is 32 x 2048 bytes.
 const BUFFER_BYTES_MAX: u32 = 64 * 1024;
+/// One BDL entry per period, and the legacy driver's BDL page holds 32.
 const PERIODS_MAX: u32 = 32;
 
 struct HdaPcmState {
-    /// Hardware BDL entries in use (always 1 here; kept for the LVI write).
+    /// Hardware BDL entries in use: one per ALSA period.
     periods: usize,
     buffer_bytes: usize,
-    /// Physical base of the PCM ring currently described by the BDL.
-    ring_pa: u64,
     configured: bool,
+    /// Stream-status errors (FIFO/descriptor error) seen since the last
+    /// successful setup. A wedged engine is not silently reused.
+    errors: u32,
 }
 
 impl HdaPcmState {
     const fn new() -> Self {
-        Self { periods: 0, buffer_bytes: 0, ring_pa: 0, configured: false }
+        Self { periods: 0, buffer_bytes: 0, configured: false, errors: 0 }
+    }
+}
+
+/// True when the caller may block: process context (a current thread) with
+/// interrupts enabled. Spinlocks mask IF while held, so a caller holding one
+/// -- the PCM runtime lock in `pointer`/`sync_stop`, or `GLOBAL_HDA` -- can
+/// never park. This is the predicate the sleeping `Mutex` uses too
+/// (`arch/sync/spinlock.rs`).
+fn may_park() -> bool {
+    crate::interrupts::interrupts_enabled() && crate::tasks::current_thread().is_some()
+}
+
+/// One step of a bounded register wait: parks a 5 ms slice when the caller
+/// may block, spins otherwise. Returns false when the wait budget is spent
+/// (the ns deadline in park mode, the spin budget in spin mode).
+fn wait_step(deadline_ns: u64, spins: &mut u32) -> bool {
+    if may_park() {
+        if super::now_ns() >= deadline_ns {
+            return false;
+        }
+        super::wait::park_slice(Some(deadline_ns));
+        true
+    } else {
+        if *spins >= REGISTER_TIMEOUT_SPINS {
+            return false;
+        }
+        *spins += 1;
+        core::hint::spin_loop();
+        true
     }
 }
 
@@ -87,6 +144,9 @@ pub struct HdaBackend {
     legacy_buf_count: usize,
     tag: u32,
     st: SpinLock<HdaPcmState>,
+    /// A stream-descriptor transition timed out or the engine reported a
+    /// FIFO/descriptor error: the next hw_params must reconfigure it.
+    wedged: AtomicBool,
 }
 
 impl HdaBackend {
@@ -106,6 +166,7 @@ impl HdaBackend {
             legacy_buf_count: s.buf_count,
             tag: stream as u32 + 1,
             st: SpinLock::new(HdaPcmState::new()),
+            wedged: AtomicBool::new(false),
         }
     }
 
@@ -114,6 +175,11 @@ impl HdaBackend {
         // `off` is a 4-byte-aligned 32-bit register inside it; volatile
         // keeps the device access from being cached or elided.
         unsafe { ((self.sd + off as u64) as *const u32).read_volatile() }
+    }
+
+    fn read8(&self, off: u16) -> u8 {
+        // SAFETY: as `read32`; SD_STS is an 8-bit register.
+        unsafe { ((self.sd + off as u64) as *const u8).read_volatile() }
     }
 
     fn write32(&self, off: u16, value: u32) {
@@ -127,24 +193,40 @@ impl HdaBackend {
     }
 
     fn write16(&self, off: u16, value: u16) {
-        // SAFETY: as `read32`; SD_FORMAT is a 16-bit register.
+        // SAFETY: as `read32`; SD_FORMAT and SD_LVI are 16-bit registers.
         unsafe { ((self.sd + off as u64) as *mut u16).write_volatile(value) }
     }
 
-    /// Stop the stream and wait (bounded) until the RUN bit reads back 0.
-    fn stop(&self) {
-        self.write32(REG_SD_CTL, self.tag << SD_CTL_STREAM_TAG_SHIFT);
-        for _ in 0..REGISTER_TIMEOUT_SPINS {
-            if self.read32(REG_SD_CTL) & SD_CTL_RUN == 0 {
-                return;
-            }
-            core::hint::spin_loop();
-        }
+    /// Record a wedged stream and report it. Always returns false so call
+    /// sites read `return self.wedge(...)`.
+    fn wedge(&self, why: &str) -> bool {
+        self.wedged.store(true, Ordering::Release);
         crate::println!(
-            "[snd-hda] {} stream {} did not stop",
+            "[snd-hda] {} stream {} {} (wedged)",
             if self.capture { "capture" } else { "playback" },
-            self.stream
+            self.stream,
+            why
         );
+        false
+    }
+
+    /// Stop the stream and wait (bounded) until the RUN bit reads back 0.
+    /// Parks between polls when the caller may block (process context, no
+    /// spinlock held); spins with the legacy budget otherwise. A timeout
+    /// marks the stream wedged so the next setup reconfigures it instead of
+    /// trusting it.
+    fn stop(&self) -> bool {
+        self.write32(REG_SD_CTL, self.tag << SD_CTL_STREAM_TAG_SHIFT);
+        let deadline = super::now_ns().saturating_add(WEDGE_TIMEOUT_NS);
+        let mut spins = 0u32;
+        loop {
+            if self.read32(REG_SD_CTL) & SD_CTL_RUN == 0 {
+                return true;
+            }
+            if !wait_step(deadline, &mut spins) {
+                return self.wedge("did not stop");
+            }
+        }
     }
 
     fn start(&self) {
@@ -157,23 +239,30 @@ impl HdaBackend {
     /// Stream reset protocol (HDA spec §3.3.35): SRST set, read back 1,
     /// clear, read back 0. Resets the stream's link position counter, so a
     /// fresh CBL/BDL starts from LPIB 0 instead of the legacy stream's
-    /// leftover position.
-    fn reset(&self) {
+    /// leftover position. Bounded like `stop`; a clean handshake clears the
+    /// wedged flag (a responsive controller is usable again).
+    fn reset(&self) -> bool {
+        let deadline = super::now_ns().saturating_add(WEDGE_TIMEOUT_NS);
+        let mut spins = 0u32;
         self.write32(REG_SD_CTL, SD_CTL_STREAM_RESET);
-        for _ in 0..REGISTER_TIMEOUT_SPINS {
+        loop {
             if self.read32(REG_SD_CTL) & SD_CTL_STREAM_RESET != 0 {
                 break;
             }
-            core::hint::spin_loop();
+            if !wait_step(deadline, &mut spins) {
+                return self.wedge("reset timed out (set)");
+            }
         }
         self.write32(REG_SD_CTL, 0);
-        for _ in 0..REGISTER_TIMEOUT_SPINS {
+        loop {
             if self.read32(REG_SD_CTL) & SD_CTL_STREAM_RESET == 0 {
-                return;
+                self.wedged.store(false, Ordering::Release);
+                return true;
             }
-            core::hint::spin_loop();
+            if !wait_step(deadline, &mut spins) {
+                return self.wedge("reset timed out (clear)");
+            }
         }
-        crate::println!("[snd-hda] stream {} reset timed out", self.stream);
     }
 
     /// Re-describe the legacy driver's cyclic buffer in the shared BDL and
@@ -195,7 +284,7 @@ impl HdaBackend {
         self.write32(REG_SD_BDLPL, self.bdl_phys as u32);
         self.write32(REG_SD_BDLPU, (self.bdl_phys >> 32) as u32);
         self.write32(REG_SD_CBL, self.legacy_cbl as u32);
-        self.write8(REG_SD_LVI, (self.legacy_buf_count.saturating_sub(1)) as u8);
+        self.write16(REG_SD_LVI, self.legacy_buf_count.saturating_sub(1) as u16);
         self.reset();
         self.start();
     }
@@ -227,7 +316,10 @@ impl Backend for HdaBackend {
     }
 
     fn nonatomic(&self) -> bool {
-        // trigger only writes SD_CTL, so a stop can run in interrupt context.
+        // trigger writes SD_CTL and waits for RUN to clear. In interrupt
+        // context (or under a spinlock) that wait spins on the bounded
+        // budget; only process context parks, so a stop decided in
+        // interrupt context is still safe to issue at once.
         false
     }
 
@@ -245,52 +337,58 @@ impl Backend for HdaBackend {
         {
             return Err(EINVAL);
         }
-        // The HDA engine requires 128-byte-aligned buffers and lengths
-        // (Linux's hda-pcm constrains BUFFER_BYTES to step 128 for the same
-        // reason). Reject a setup that would violate that rather than let the
-        // DMA engine misbehave.
-        if s.buffer_bytes % 128 != 0 {
+        if s.buffer_bytes > BUFFER_BYTES_MAX as usize {
+            return Err(EINVAL);
+        }
+        // The HDA engine requires 128-byte-aligned buffer addresses and
+        // lengths (Linux's hda-pcm constrains BUFFER_BYTES and
+        // PERIOD_BYTES to step 128 for the same reason). The ring base is
+        // page aligned and every descriptor starts at a period boundary, so
+        // checking the period size covers every BDL entry address too.
+        if s.buffer_bytes % 128 != 0 || s.period_bytes % 128 != 0 {
             return Err(EINVAL);
         }
         self.stop();
-        self.reset();
-        let ring_pa = s.ring.pa();
-        // One BDL entry covers the whole ring. Period boundaries are a
-        // software concept (the core computes them from the pointer); a
-        // single entry keeps the address 128-byte aligned no matter which
-        // period size ALSA chose, and LVI = 0 tells the engine to wrap at
-        // CBL after that one entry.
-        // SAFETY: `bdl` is the page-sized DMA ring allocated by the legacy
-        // driver; entry 0 is 16 bytes at its base and points at the PCM ring,
-        // which is `buffer_bytes` long and page aligned.
-        unsafe {
-            let entry = self.bdl as *mut BdlEntry;
-            (*entry).addr_lo = ring_pa as u32;
-            (*entry).addr_hi = (ring_pa >> 32) as u32;
-            (*entry).len = s.buffer_bytes as u32;
-            // No IOC: stream interrupts stay masked (INTCTL is never
-            // programmed), the core polls `pointer()` instead.
-            (*entry).flags = 0;
+        if !self.reset() {
+            return Err(EIO);
         }
-        self.write32(REG_SD_BDLPL, ring_pa as u32);
-        self.write32(REG_SD_BDLPU, (ring_pa >> 32) as u32);
+        let ring_pa = s.ring.pa();
+        // One BDL entry per ALSA period, each exactly `period_bytes` long
+        // with IOC set. The entries tile the ring exactly (validated above),
+        // so the engine wraps at CBL after LVI+1 descriptors and the
+        // descriptor-completion status latches once per period.
+        // SAFETY: `bdl` is the page-sized DMA ring allocated by the legacy
+        // driver; `s.periods <= PERIODS_MAX == 32` entries of 16 bytes fit
+        // in it, and entry i points at `ring_pa + i * period_bytes`, inside
+        // the `buffer_bytes` ring (periods * period_bytes == buffer_bytes).
+        unsafe {
+            for i in 0..s.periods as usize {
+                let entry = (self.bdl as *mut BdlEntry).add(i);
+                let addr = ring_pa + (i * s.period_bytes) as u64;
+                (*entry).addr_lo = addr as u32;
+                (*entry).addr_hi = (addr >> 32) as u32;
+                (*entry).len = s.period_bytes as u32;
+                (*entry).flags = BDL_FLAG_IOC;
+            }
+        }
+        // SD_BDLPL/PU name the descriptor list, never the data ring.
+        self.write32(REG_SD_BDLPL, self.bdl_phys as u32);
+        self.write32(REG_SD_BDLPU, (self.bdl_phys >> 32) as u32);
         self.write32(REG_SD_CBL, s.buffer_bytes as u32);
-        self.write8(REG_SD_LVI, 0);
+        self.write16(REG_SD_LVI, (s.periods - 1) as u16);
         self.write16(REG_SD_FORMAT, FORMAT_48K_16_2CH);
         let mut st = self.st.lock();
-        // One hardware BDL entry, regardless of the ALSA period count.
-        st.periods = 1;
+        st.periods = s.periods as usize;
         st.buffer_bytes = s.buffer_bytes;
-        st.ring_pa = ring_pa;
+        st.errors = 0;
         st.configured = true;
         Ok(())
     }
 
     fn hw_free(&self) -> KResult<()> {
-        self.stop();
+        let _ = self.stop();
         self.restore_legacy();
-        let mut st = self.st.lock();
-        st.configured = false;
+        *self.st.lock() = HdaPcmState::new();
         Ok(())
     }
 
@@ -298,7 +396,9 @@ impl Backend for HdaBackend {
         self.stop();
         // Reset the link position so the core's fresh hw_ptr=0 agrees with
         // LPIB; without it a stale position reads as a backwards jump.
-        self.reset();
+        if !self.reset() {
+            return Err(EIO);
+        }
         // Write-1-to-clear the stream status bits (buffer completion, FIFO
         // and descriptor error) so stale completions do not poison the next
         // run.
@@ -307,10 +407,10 @@ impl Backend for HdaBackend {
         if st.configured {
             // A stream reset may drop the descriptor registers: restore the
             // full description of the PCM ring before the next RUN.
-            self.write32(REG_SD_BDLPL, st.ring_pa as u32);
-            self.write32(REG_SD_BDLPU, (st.ring_pa >> 32) as u32);
+            self.write32(REG_SD_BDLPL, self.bdl_phys as u32);
+            self.write32(REG_SD_BDLPU, (self.bdl_phys >> 32) as u32);
             self.write32(REG_SD_CBL, st.buffer_bytes as u32);
-            self.write8(REG_SD_LVI, (st.periods - 1) as u8);
+            self.write16(REG_SD_LVI, (st.periods - 1) as u16);
             self.write16(REG_SD_FORMAT, FORMAT_48K_16_2CH);
         }
         Ok(())
@@ -318,26 +418,58 @@ impl Backend for HdaBackend {
 
     fn trigger(&self, t: Trigger) -> KResult<()> {
         match t {
-            Trigger::Start | Trigger::PauseRelease => self.start(),
-            Trigger::Stop | Trigger::PausePush => self.stop(),
+            Trigger::Start | Trigger::PauseRelease => {
+                if self.wedged.load(Ordering::Acquire) {
+                    return Err(EIO);
+                }
+                self.start();
+                Ok(())
+            }
+            Trigger::Stop | Trigger::PausePush => {
+                if self.stop() { Ok(()) } else { Err(EIO) }
+            }
         }
-        Ok(())
     }
 
     fn sync_stop(&self) {
         // `Substream::open`/`release` call this even without a setup; only a
         // configured stream belongs to us. Stopping unconditionally would
-        // park the legacy /dev/dsp stream on a bare open/close.
-        if self.st.lock().configured {
-            // `stop` polls the RUN bit with a bounded budget.
-            self.stop();
+        // park the legacy /dev/dsp stream on a bare open/close. Bind the
+        // flag before branching (AGENTS §16.12: the scrutinee guard would
+        // otherwise live across `stop`).
+        let configured = self.st.lock().configured;
+        if configured {
+            // `stop` waits bounded, parked when this context may block.
+            let _ = self.stop();
         }
     }
 
     fn pointer(&self) -> usize {
-        let st = self.st.lock();
+        let mut st = self.st.lock();
         if !st.configured || st.buffer_bytes == 0 {
             return 0;
+        }
+        // Consume the stream status: one buffer-completion bit per period
+        // (every BDL entry carries IOC) is acknowledged so the next period
+        // can latch, and a FIFO/descriptor error marks the stream wedged --
+        // the engine has stopped, so the core's bounded transfer wait fails
+        // with EIO instead of pretending the position keeps moving.
+        let sts = self.read8(REG_SD_STS);
+        let clear = SD_STS_BCIS | SD_STS_FIFOE | SD_STS_DESE;
+        if sts & clear != 0 {
+            self.write8(REG_SD_STS, sts & clear);
+        }
+        if sts & (SD_STS_FIFOE | SD_STS_DESE) != 0 {
+            st.errors += 1;
+            if st.errors == 1 {
+                self.wedged.store(true, Ordering::Release);
+                crate::println!(
+                    "[snd-hda] {} stream {} status error {:#04x} (wedged)",
+                    if self.capture { "capture" } else { "playback" },
+                    self.stream,
+                    sts
+                );
+            }
         }
         // LPIB bit 31 is a FIFO-wrap flag on some controllers; the low 31
         // bits are the byte position (HDA spec §3.3.41).

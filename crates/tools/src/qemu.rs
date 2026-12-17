@@ -179,6 +179,16 @@ impl QemuConfig {
                     "hda-duplex,audiodev=snd0",
                 ]);
             }
+
+            // Opt-in virtio-sound (modern virtio PCI device 0x1059, which
+            // drivers/sound/virtio_snd.rs binds). Shares the snd0 backend
+            // with AC97/HDA. Default off so existing audio boots are
+            // unchanged; DRAGOS_QEMU_SND=1 mirrors DRAGOS_QEMU_NIC /
+            // DRAGOS_QEMU_HDA. Only meaningful while audio devices are being
+            // added at all: without them there is no snd0 audiodev to attach.
+            if std::env::var("DRAGOS_QEMU_SND").ok().as_deref() == Some("1") {
+                cmd.args(["-device", "virtio-sound-pci,audiodev=snd0"]);
+            }
         }
 
         // DRAGOS_QEMU_NIC=e1000 (or e1000e): Intel PRO/1000 instead of the

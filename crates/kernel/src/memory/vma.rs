@@ -22,6 +22,11 @@ pub const MAP_GROWSDOWN: u64 = 0x100;
 pub const VM_SEALED: u64 = 1 << 32;
 /// 2 MiB huge-page span (one PMD entry / 512 4K pages, buddy order 9).
 pub const HUGE_PAGE_SIZE: u64 = 2 << 20;
+/// Top of the user address space a VMA may describe (the canonical
+/// 48-bit user limit; the higher half belongs to the kernel, §16.5).
+/// `insert` rejects entries at/above it and `find_gap` never allocates
+/// there, so `validate` can assert it as a structural invariant.
+pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 
 #[derive(Clone)]
 pub enum VmaKind {
@@ -134,6 +139,29 @@ fn shifted_kind(kind: &VmaKind, delta: u64) -> VmaKind {
     }
 }
 
+/// True iff `v` may be coalesced onto `last` (the previously emitted piece)
+/// without changing what either half maps. Adjacency, protection, flags and
+/// kind identity are necessary, and only kinds with no backing identity are
+/// merged at all: a `File`/`MappedFile`/`Device` VMA's kind pins the *first*
+/// piece's offset/phys, so a merged span would claim that backing for the
+/// tail (offset continuity is not provable from kind equality alone), and
+/// each `Shm` attach is its own identity (`shmdt` matches `v.start`), so
+/// coalescing two attaches of one segment loses the second attach and leaks
+/// its `nattch` reference.
+fn mergeable(last: &Vma, v: &Vma) -> bool {
+    if last.end != v.start
+        || last.prot != v.prot
+        || last.flags != v.flags
+        || last.kind != v.kind
+    {
+        return false;
+    }
+    matches!(
+        (&last.kind, &v.kind),
+        (VmaKind::Anonymous, VmaKind::Anonymous) | (VmaKind::Heap, VmaKind::Heap)
+    )
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct VmaList {
     pub vmas: Vec<Vma>,
@@ -159,7 +187,6 @@ impl VmaList {
     /// (e.g. SpiderMonkey's 1GiB JIT reserve) and then failed EVERY
     /// subsequent mmap with ENOMEM (jemalloc abort in Firefox).
     pub fn find_gap(&self, start: u64, len: u64) -> Option<u64> {
-        const USER_TOP: u64 = 0x0000_8000_0000_0000;
         let mut cand = start;
         for v in &self.vmas {
             if v.end <= cand {
@@ -191,7 +218,12 @@ impl VmaList {
     /// True iff [start,end) is fully covered by VMAs (sorted by start).
     /// Shared by mprotect/msync/madvise/mseal coverage checks; the
     /// former `mem.rs::range_covered` loop now delegates here.
+    /// An empty range is vacuously covered (Linux treats a zero-length
+    /// mprotect/mseal as success); an inverted one is not a range.
     pub fn covers(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return start == end;
+        }
         let mut cur = start;
         for v in &self.vmas {
             if v.end <= cur {
@@ -210,8 +242,11 @@ impl VmaList {
 
     /// True iff any VMA overlapping [start,end) is sealed (Linux
     /// `can_modify_mm` for a whole range). An empty range is never
-    /// sealed.
+    /// sealed, and neither is an inverted one (which overlaps nothing).
     pub fn range_sealed(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
         self.vmas
             .iter()
             .any(|v| v.start < end && start < v.end && v.is_sealed())
@@ -224,6 +259,11 @@ impl VmaList {
     /// sealed pieces are deliberately not merged (bounded fragmentation:
     /// at most 2 extra VMAs per call).
     pub fn seal_range(&mut self, start: u64, end: u64) {
+        // Empty/inverted range: no VMA can be in [start,end), and the
+        // general loop would split a spanning VMA into zero-length pieces.
+        if start >= end {
+            return;
+        }
         let mut out = Vec::with_capacity(self.vmas.len() + 2);
         for v in self.vmas.drain(..) {
             if v.end <= start || v.start >= end {
@@ -249,10 +289,15 @@ impl VmaList {
             }
         }
         self.vmas = out;
+        self.validate();
     }
 
     pub fn insert(&mut self, vma: Vma) -> Result<(), ()> {
-        if vma.start >= vma.end {
+        // A VMA is a non-empty half-open range inside user space: empty or
+        // inverted entries break every scan, and an entry reaching past
+        // USER_TOP names memory the CPU can never touch (non-canonical)
+        // while teardown still walks it.
+        if vma.start >= vma.end || vma.end > USER_TOP {
             return Err(());
         }
 
@@ -270,38 +315,25 @@ impl VmaList {
             .position(|v| v.start > vma.start)
             .unwrap_or(self.vmas.len());
         self.vmas.insert(pos, vma);
+        self.validate();
         Ok(())
     }
 
     pub fn mprotect_range(&mut self, start: u64, end: u64, prot: u64) -> bool {
         fn push_merged(vmas: &mut Vec<Vma>, v: Vma) {
             if let Some(last) = vmas.last_mut() {
-                // Merge only when the file offset is also continuous:
-                // v's file offset must be exactly where last's file
-                // range ends, otherwise merging would map v's VA
-                // range from the wrong file offset.
-                let file_continuous = match (&last.kind, &v.kind) {
-                    (
-                        VmaKind::File { offset: lo, .. },
-                        VmaKind::File { offset: ro, .. },
-                    ) => *ro == lo.saturating_add(v.start - last.start),
-                    (
-                        VmaKind::MappedFile { offset: lo, .. },
-                        VmaKind::MappedFile { offset: ro, .. },
-                    ) => *ro == lo.saturating_add(v.start - last.start),
-                    _ => true,
-                };
-                if last.kind == v.kind
-                    && file_continuous
-                    && last.prot == v.prot
-                    && last.flags == v.flags
-                    && last.end == v.start
-                {
+                if mergeable(last, &v) {
                     last.end = v.end;
                     return;
                 }
             }
             vmas.push(v);
+        }
+
+        // Empty/inverted range: nothing to change; the loop below would
+        // otherwise split a spanning VMA into zero-length pieces.
+        if start >= end {
+            return false;
         }
 
         let mut new_vmas = Vec::with_capacity(self.vmas.len() + 2);
@@ -336,10 +368,26 @@ impl VmaList {
             changed = true;
         }
         self.vmas = new_vmas;
+        self.validate();
         changed
     }
 
+    /// Remove every byte in [start,end), splitting VMAs at the boundaries.
+    /// Returns the removed pieces. Each returned piece carries the original
+    /// VMA's `kind` (base offset/phys, not shifted to the piece): the only
+    /// consumer that inspects it is the device branch of `sys_munmap`,
+    /// which needs `Device.phys` as the dumb-buffer *identity*, i.e. the
+    /// buffer base, not the piece's offset into it.
     pub fn remove_range(&mut self, start: u64, end: u64) -> Vec<Vma> {
+        // Empty/inverted range: remove nothing. An inverted range arises in
+        // callers that compute `addr + len` without an overflow check
+        // (e.g. `sys_munmap`'s `align_up(addr + len)` wraps in release); the
+        // loop below would split a spanning VMA into two OVERLAPPING kept
+        // pieces plus an inverted "removed" piece, silently corrupting the
+        // table every later lookup assumes is sorted and disjoint.
+        if start >= end {
+            return Vec::new();
+        }
         let mut removed = Vec::new();
         let mut keep = Vec::with_capacity(self.vmas.len());
         for v in self.vmas.drain(..) {
@@ -381,8 +429,70 @@ impl VmaList {
             }
         }
         self.vmas = keep;
+        self.validate();
         removed
     }
+
+    /// Debug-only structural validation of the VMA table (AGENTS §16.13
+    /// shape: the table is the single source every fault lookup trusts):
+    /// entries are non-empty, sorted by start, pairwise non-overlapping,
+    /// and inside the user address space. Called after every mutation of
+    /// `self.vmas` in this file, so silent corruption of the invariants
+    /// every scan (`find`, `find_gap`, `covers`, `range_sealed`) assumes
+    /// panics at the mutation that produced it instead of surfacing as a
+    /// wrong-or-missing VMA on a later user fault.
+    ///
+    /// Enabled under `debug_assertions`, the `diag` feature, or the kernel
+    /// test harness; a no-op in a plain release build (the struct is
+    /// `pub`, so callers can run it explicitly too).
+    #[cfg(any(debug_assertions, feature = "diag", test))]
+    #[track_caller]
+    pub fn validate(&self) {
+        // Name the mutating caller in every violation message: with one
+        // validate() after each mutation, the panic site IS the culprit.
+        let site = core::panic::Location::caller();
+        for (i, v) in self.vmas.iter().enumerate() {
+            assert!(
+                v.start < v.end,
+                "VmaList: entry {} is empty or inverted: [{:#x}, {:#x}) at {}:{}",
+                i,
+                v.start,
+                v.end,
+                site.file(),
+                site.line()
+            );
+            assert!(
+                v.end <= USER_TOP,
+                "VmaList: entry {} ends above USER_TOP: [{:#x}, {:#x}) at {}:{}",
+                i,
+                v.start,
+                v.end,
+                site.file(),
+                site.line()
+            );
+            if i > 0 {
+                let prev = &self.vmas[i - 1];
+                assert!(
+                    prev.end <= v.start,
+                    "VmaList: entry {} [{:#x}, {:#x}) overlaps or precedes entry {} [{:#x}, {:#x}) at {}:{}",
+                    i - 1,
+                    prev.start,
+                    prev.end,
+                    i,
+                    v.start,
+                    v.end,
+                    site.file(),
+                    site.line()
+                );
+            }
+        }
+    }
+
+    /// Release-build no-op: validation is debug-only, the calls stay in
+    /// the sources unconditionally so no mutation site can drift.
+    #[cfg(not(any(debug_assertions, feature = "diag", test)))]
+    #[inline(always)]
+    pub fn validate(&self) {}
 }
 
 /// Per-process memory-management state (Ferrite `Mm` shape): the VMA table
@@ -605,5 +715,180 @@ mod tests {
         // Whole-range seal does not merge neighbours.
         l.seal_range(0x1000, 0x10000);
         assert!(l.vmas.iter().all(|v| v.is_sealed()));
+    }
+
+    #[test_case]
+    fn insert_rejects_above_user_top() {
+        let mut l = VmaList::default();
+        assert!(l.insert(anon(USER_TOP - 0x1000, USER_TOP)).is_ok());
+        assert!(l.insert(anon(USER_TOP, USER_TOP + 0x1000)).is_err());
+        assert!(
+            l.insert(anon(USER_TOP - 0x3000, USER_TOP + 0x1000)).is_err(),
+            "entry straddling USER_TOP rejected"
+        );
+        // Zero-length entries are rejected too (no VMA is ever empty).
+        assert!(l.insert(anon(0x1000, 0x1000)).is_err());
+        l.validate();
+    }
+
+    #[test_case]
+    fn empty_and_inverted_ranges_are_noops() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x1000, 0x9000)).unwrap();
+        let prot = l.vmas[0].prot;
+        // sys_munmap/mmap compute `addr + len` without an overflow check:
+        // a wrapped sum reaches these methods as start > end.
+        assert!(l.remove_range(0x4000, 0x4000).is_empty());
+        assert!(l.remove_range(0x5000, 0x4000).is_empty());
+        assert!(!l.mprotect_range(0x4000, 0x4000, PROT_READ));
+        assert!(!l.mprotect_range(0x5000, 0x4000, PROT_READ));
+        l.seal_range(0x4000, 0x4000);
+        l.seal_range(0x5000, 0x4000);
+        assert_eq!(l.vmas.len(), 1, "no split, no zero-length piece");
+        assert_eq!((l.vmas[0].start, l.vmas[0].end), (0x1000, 0x9000));
+        assert_eq!(l.vmas[0].prot, prot);
+        assert!(!l.vmas[0].is_sealed());
+        l.validate();
+    }
+
+    #[test_case]
+    fn inverted_remove_range_cannot_corrupt_list() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x2000, 0x4000)).unwrap();
+        // Without the guard: keep [0x2000,0x3000) + [0x1000,0x4000) (overlap,
+        // unsorted) and an inverted "removed" piece.
+        assert!(l.remove_range(0x3000, 0x1000).is_empty());
+        assert_eq!(l.vmas.len(), 1);
+        assert_eq!((l.vmas[0].start, l.vmas[0].end), (0x2000, 0x4000));
+        assert!(l.find(0x3000).is_some());
+        l.validate();
+    }
+
+    #[test_case]
+    fn remove_range_split_keeps_halves_and_shifts_tail() {
+        let mut l = VmaList::default();
+        l.insert(Vma {
+            start: 0x1000,
+            end: 0x9000,
+            prot: PROT_READ,
+            flags: MAP_PRIVATE,
+            kind: VmaKind::MappedFile { inode: 7, offset: 0x5000 },
+        })
+        .unwrap();
+        let removed = l.remove_range(0x3000, 0x5000);
+        assert_eq!(removed.len(), 1);
+        assert_eq!((removed[0].start, removed[0].end), (0x3000, 0x5000));
+        assert_eq!(l.vmas.len(), 2);
+        assert_eq!(
+            (l.vmas[0].start, l.vmas[0].end, l.vmas[0].prot, l.vmas[0].flags),
+            (0x1000, 0x3000, PROT_READ, MAP_PRIVATE)
+        );
+        assert_eq!((l.vmas[1].start, l.vmas[1].end), (0x5000, 0x9000));
+        match &l.vmas[1].kind {
+            VmaKind::MappedFile { inode, offset } => {
+                assert_eq!(*inode, 7);
+                assert_eq!(*offset, 0x5000 + 0x4000, "tail offset shifted by split delta");
+            }
+            _ => panic!("tail kind lost"),
+        }
+        l.validate();
+    }
+
+    #[test_case]
+    fn mprotect_split_shifts_offsets_and_keeps_prot() {
+        let mut l = VmaList::default();
+        l.insert(Vma {
+            start: 0x1000,
+            end: 0x9000,
+            prot: PROT_READ | PROT_WRITE,
+            flags: MAP_PRIVATE,
+            kind: VmaKind::MappedFile { inode: 3, offset: 0x100 },
+        })
+        .unwrap();
+        assert!(l.mprotect_range(0x3000, 0x7000, PROT_READ));
+        assert_eq!(l.vmas.len(), 3);
+        let off = |v: &Vma| match &v.kind {
+            VmaKind::MappedFile { offset, .. } => *offset,
+            _ => panic!("kind lost"),
+        };
+        assert_eq!(off(&l.vmas[0]), 0x100);
+        assert_eq!(off(&l.vmas[1]), 0x100 + 0x2000);
+        assert_eq!(off(&l.vmas[2]), 0x100 + 0x6000);
+        assert_eq!(l.vmas[0].prot, PROT_READ | PROT_WRITE);
+        assert_eq!(l.vmas[1].prot, PROT_READ);
+        assert_eq!(l.vmas[2].prot, PROT_READ | PROT_WRITE);
+        l.validate();
+    }
+
+    #[test_case]
+    fn mprotect_never_merges_backed_kinds() {
+        // File-backed pieces stay separate even with continuous offsets: a
+        // merged VMA would pin the first piece's offset for the whole span.
+        let mut l = VmaList::default();
+        l.insert(Vma { start: 0x1000, end: 0x2000, prot: 3, flags: 0, kind: VmaKind::MappedFile { inode: 1, offset: 0x100 } }).unwrap();
+        l.insert(Vma { start: 0x2000, end: 0x3000, prot: 3, flags: 0, kind: VmaKind::MappedFile { inode: 1, offset: 0x1100 } }).unwrap();
+        l.mprotect_range(0x8000, 0x9000, 3); // no-op range still re-emits every VMA
+        assert_eq!(l.vmas.len(), 2, "file-backed pieces stay separate");
+        l.validate();
+    }
+
+    #[test_case]
+    fn mprotect_never_merges_distinct_backings() {
+        let mut l = VmaList::default();
+        // Adjacent device VMAs of the SAME physical buffer: merging would
+        // make the second half claim the first half's phys.
+        l.insert(Vma { start: 0x1000, end: 0x2000, prot: 3, flags: MAP_PRIVATE, kind: VmaKind::Device { phys: 0x9000 } }).unwrap();
+        l.insert(Vma { start: 0x2000, end: 0x3000, prot: 3, flags: MAP_PRIVATE, kind: VmaKind::Device { phys: 0x9000 } }).unwrap();
+        // Adjacent attaches of one shm segment: merging loses the second
+        // attach's identity (shmdt matches v.start) and its nattch ref.
+        l.insert(Vma { start: 0x3000, end: 0x4000, prot: 3, flags: MAP_SHARED, kind: VmaKind::Shm { shmid: 5 } }).unwrap();
+        l.insert(Vma { start: 0x4000, end: 0x5000, prot: 3, flags: MAP_SHARED, kind: VmaKind::Shm { shmid: 5 } }).unwrap();
+        l.mprotect_range(0x8000, 0x9000, 3);
+        assert_eq!(l.vmas.len(), 4);
+        assert_eq!(l.vmas[2].start, 0x3000);
+        assert_eq!(l.vmas[3].start, 0x4000);
+    }
+
+    #[test_case]
+    fn covers_boundary_and_empty_semantics() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x1000, 0x2000)).unwrap();
+        l.insert(anon(0x2000, 0x4000)).unwrap();
+        assert!(l.covers(0x1000, 0x4000));
+        assert!(l.covers(0x1800, 0x2800));
+        assert!(!l.covers(0x1000, 0x4001), "end beyond last VMA");
+        assert!(!l.covers(0x0fff, 0x2000), "start before first VMA");
+        assert!(l.covers(0x2500, 0x2500), "empty range is vacuously covered");
+        assert!(l.covers(0x5000, 0x5000), "even outside a VMA");
+        assert!(!l.covers(0x4000, 0x2000), "inverted range is not covered");
+    }
+
+    #[test_case]
+    fn range_sealed_boundary_and_empty_semantics() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x1000, 0x5000)).unwrap();
+        l.seal_range(0x2000, 0x3000);
+        assert!(l.range_sealed(0x2000, 0x2001));
+        assert!(l.range_sealed(0x1000, 0x3000), "partial overlap");
+        assert!(!l.range_sealed(0x1000, 0x2000), "end-exclusive");
+        assert!(!l.range_sealed(0x3000, 0x4000), "start-exclusive");
+        assert!(!l.range_sealed(0x2500, 0x2500), "empty range is never sealed");
+        assert!(!l.range_sealed(0x4000, 0x3000), "inverted range is never sealed");
+    }
+
+    #[test_case]
+    fn find_gap_skips_occupied_bounds_and_wraps() {
+        let mut l = VmaList::default();
+        l.insert(anon(0x1000, 0x3000)).unwrap();
+        l.insert(anon(0x5000, 0x7000)).unwrap();
+        assert_eq!(l.find_gap(0x1000, 0x1000), Some(0x3000));
+        assert_eq!(l.find_gap(0x2000, 0x1000), Some(0x3000));
+        assert_eq!(l.find_gap(0x3000, 0x2000), Some(0x3000));
+        assert_eq!(l.find_gap(0x3000, 0x2001), Some(0x7000));
+        // Exhausting the top makes find_range wrap once to the low range.
+        assert_eq!(l.find_range(USER_TOP - 0x1000, 0x2000), Some(0x1_0000));
+        // u64 wraparound is a failure, never a wrapped-around address.
+        assert_eq!(l.find_gap(USER_TOP - 0x1000, u64::MAX), None);
+        assert_eq!(l.find_gap(u64::MAX & !0xfff, 0x1000), None);
     }
 }

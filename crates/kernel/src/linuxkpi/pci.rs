@@ -471,26 +471,23 @@ pub extern "C" fn pci_set_master(pdev: *mut PciDev) {
 }
 
 /// `void *pci_iomap(struct pci_dev *pdev, int bar, unsigned long
-/// maxlen)` (pci.h) — map a BAR for CPU access. Model (pinned):
-/// the return is `HHDM_BASE + phys` (AGENTS.md §16.5: all physical
-/// memory is HHDM-mapped, so there is nothing to allocate and
-/// `iounmap` is a no-op — the pair is internally consistent).
-/// Returns NULL for: NULL/absent device, `bar` outside 0..=5, an
-/// I/O-space BAR (`read_bar` None), or nonzero `maxlen` exceeding
-/// the BAR size (loud failure beats silent truncation; `maxlen==0`
-/// = whole BAR, the form igc-class drivers pass). Does NOT enable
-/// decode — call `pci_enable_device` first, as Linux requires.
-/// Known limitation: HHDM is a normal cacheable mapping, whereas
-/// MMIO wants uncached access (in-tree precedent: ac97 BAR via
-/// HHDM at drivers/sound/ac97.rs:83). The uncached alternative
-/// (`PciAddress::map_bar` → `map_device_memory` MMIO window) is
-/// rejected for v1 because `iounmap` receives no length, so window
-/// teardown would need a size registry; revisit together.
+/// maxlen)` (pci.h) - map a BAR for CPU access. The BAR's memory range is
+/// mapped uncached into the kernel device window through
+/// [`crate::linuxkpi::io::ioremap`] and the mapped CPU address is
+/// returned (never `HHDM_BASE + phys`: a BAR is device memory, absent
+/// from the RAM map HHDM covers, so an HHDM alias faults on first
+/// `readl`). Returns NULL for: NULL/absent device, `bar` outside 0..=5,
+/// an I/O-space BAR (`read_bar` None), a zero-length BAR, nonzero
+/// `maxlen` exceeding the BAR size (loud failure beats silent
+/// truncation; `maxlen==0` = whole BAR, the form igc-class drivers
+/// pass), or an unmappable range (page-table allocation failure /
+/// mapping table full). Does NOT enable decode - call
+/// `pci_enable_device` first, as Linux requires.
 ///
 /// # Safety (caller contract)
 /// `pdev` from probe dispatch; the returned range is the BAR's
-/// device registers — caller must observe MMIO ordering rules and
-/// stay within `maxlen`/BAR size. Never free the pointer.
+/// device registers - caller must observe MMIO ordering rules and
+/// stay within `maxlen`/BAR size. Release with `iounmap`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pci_iomap(pdev: *mut PciDev, bar: c_int, maxlen: usize) -> *mut c_void {
     if pdev.is_null() || !(0..=5).contains(&bar) {
@@ -506,24 +503,26 @@ pub extern "C" fn pci_iomap(pdev: *mut PciDev, bar: c_int, maxlen: usize) -> *mu
     if maxlen != 0 && maxlen > bar_size {
         return core::ptr::null_mut();
     }
-    let hhdm = shared::boot::boot_info::HHDM_BASE.0;
-    match hhdm.checked_add(phys.as_u64()) {
-        Some(virt) => virt as *mut c_void,
-        None => core::ptr::null_mut(),
-    }
+    let len = if maxlen == 0 { bar_size } else { maxlen };
+    crate::linuxkpi::io::ioremap(phys.as_u64(), len)
 }
 
-/// `void iounmap(void *addr)` (pci.h) — release a `pci_iomap`
-/// mapping. True no-op by construction: the HHDM mapping is
-/// permanent machine-wide state (§16.5), nothing was allocated per
-/// mapping, so there is nothing to free for ANY pointer value
-/// (NULL included). Diverges from Linux (where freeing a foreign
-/// pointer is UB) only in the safe direction: it cannot corrupt.
+/// `void iounmap(void *addr)` (pci.h) — release a `pci_iomap` /
+/// `pci_ioremap_bar` / `pcim_iomap*` / `ioremap` mapping. The C
+/// signature carries no length, so the KPI's `ioremap` side table
+/// recovers it and the mapping is torn down in the kernel device window
+/// ([`crate::linuxkpi::io::release_mapping`]). NULL and pointers not
+/// inside a live mapping are ignored (Linux makes the latter UB; doing
+/// nothing is the safe direction and preserves the old "any value
+/// accepted" contract).
 ///
 /// # Safety (caller contract)
-/// None beyond `pci_iomap`'s: any value is accepted and ignored.
+/// `addr` must be a pointer returned by one of the mapping entry points
+/// above and not used after this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn iounmap(_addr: *mut c_void) {}
+pub extern "C" fn iounmap(addr: *mut c_void) {
+    crate::linuxkpi::io::release_mapping(addr);
+}
 
 // ---------------------------------------------------------------------------
 // Driver data (pci_set_drvdata / pci_get_drvdata) and BAR resource
@@ -645,24 +644,87 @@ fn bar_info(pdev: *mut PciDev, bar: c_int) -> Option<(u64, usize)> {
         .map(|(phys, size)| (phys.as_u64(), size))
 }
 
+/// PCI config-space BAR0 register (arch/x86_64/pci.rs mirrors it
+/// privately; keep in sync).
+const PCI_BAR0_REGISTER: u32 = 0x10;
+
+/// `(port_base, size)` of an I/O-space BAR, or None for a NULL/absent
+/// device, out-of-range bar, or memory/unimplemented BAR.
+///
+/// The arch `read_io_bar` returns only the port base, so the size is
+/// probed here with the same dance `PciAddress::read_bar` performs for
+/// memory BARs (write all-ones, read back, restore, decode disabled
+/// meanwhile) through the public config-space accessors. Linux's
+/// `pci_resource_len` is nonzero for I/O BARs and the e1000 probe relies
+/// on it: `e1000_is_need_ioport` is true for 82540EM, the probe loop
+/// skips BARs with len 0, and `hw->io_base` feeds the port-I/O reset
+/// workaround in `e1000_reset_hw` (`E1000_WRITE_REG_IO`). Reporting 0
+/// made `io_base` 0 and the reset wrote to port 0.
+fn io_bar_info(pdev: *mut PciDev, bar: c_int) -> Option<(u16, usize)> {
+    if pdev.is_null() || !(0..=5).contains(&bar) {
+        return None;
+    }
+    let addr = pdev_address(pdev);
+    if !addr.present() {
+        return None;
+    }
+    let register = PCI_BAR0_REGISTER + bar as u32 * 4;
+    // SAFETY: `addr` names a present PCI function and config-space access
+    // is the arch layer's 0xCF8/0xCFC primitive (same contract as every
+    // other `pdev_address` user in this file).
+    unsafe {
+        let low = addr.read_config_u32(register);
+        // All-ones is the "no BAR implemented" readback: never claim it as
+        // a 4-byte I/O window at port 0xFFFC.
+        if low & 1 == 0 || low == u32::MAX {
+            return None;
+        }
+        let command = addr.read_config_u16(PCI_COMMAND_REGISTER);
+        let decode = command & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY);
+        if decode != 0 {
+            addr.write_config_u16(
+                PCI_COMMAND_REGISTER,
+                command & !(PCI_COMMAND_IO | PCI_COMMAND_MEMORY),
+            );
+        }
+        addr.write_config_u32(register, 0xFFFF_FFFF);
+        let probed = addr.read_config_u32(register);
+        addr.write_config_u32(register, low);
+        if decode != 0 {
+            addr.write_config_u16(PCI_COMMAND_REGISTER, command);
+        }
+        let base = (low & 0xFFFC) as u16;
+        let mask = (probed & 0xFFFC) as u16;
+        Some((base, usize::from((!mask).wrapping_add(1))))
+    }
+}
+
 /// `unsigned long pci_resource_start(struct pci_dev *pdev, int bar)`
-/// (pci.h) — physical base of BAR `bar`, or 0 when absent (module docs).
+/// (pci.h) — physical base of memory BAR `bar`, I/O port base of an I/O
+/// BAR, or 0 when absent (module docs).
 ///
 /// # Safety (caller contract)
 /// `pdev` must be NULL or a live device.
 #[unsafe(no_mangle)]
 pub extern "C" fn pci_resource_start(pdev: *mut PciDev, bar: c_int) -> usize {
-    bar_info(pdev, bar).map_or(0, |(base, _)| base as usize)
+    if let Some((base, _)) = bar_info(pdev, bar) {
+        return base as usize;
+    }
+    io_bar_info(pdev, bar).map_or(0, |(base, _)| usize::from(base))
 }
 
 /// `unsigned long pci_resource_len(struct pci_dev *pdev, int bar)`
-/// (pci.h) — size of BAR `bar`, or 0 when absent (module docs).
+/// (pci.h) — size of BAR `bar` (memory or I/O), or 0 when absent
+/// (module docs).
 ///
 /// # Safety (caller contract)
 /// `pdev` must be NULL or a live device.
 #[unsafe(no_mangle)]
 pub extern "C" fn pci_resource_len(pdev: *mut PciDev, bar: c_int) -> usize {
-    bar_info(pdev, bar).map_or(0, |(_, size)| size)
+    if let Some((_, size)) = bar_info(pdev, bar) {
+        return size;
+    }
+    io_bar_info(pdev, bar).map_or(0, |(_, size)| size)
 }
 
 /// `unsigned long pci_resource_flags(struct pci_dev *pdev, int bar)`
@@ -805,11 +867,13 @@ fn err_ptr(error: c_int) -> *mut c_void {
 }
 
 /// `void *pcim_iomap_range(struct pci_dev *pdev, int bar, unsigned long
-/// offset, unsigned long length)` (pci.h) — map `length` bytes of BAR
-/// `bar` starting at `offset` (length 0 = rest of the BAR). Returns
-/// `HHDM_BASE + phys + offset`, or an `ERR_PTR(-errno)` value
-/// (`-EINVAL` for NULL/bad bar/out-of-range, `-ENODEV` for an absent
-/// device or I/O BAR). The HHDM caveats of `pci_iomap` apply.
+/// offset, unsigned long length)` (pci.h) - map `length` bytes of BAR
+/// `bar` starting at `offset` (length 0 = rest of the BAR). The range is
+/// mapped uncached through [`crate::linuxkpi::io::ioremap`] (never an
+/// HHDM alias) and the CPU address of `offset` is returned, or an
+/// `ERR_PTR(-errno)` value (`-EINVAL` for NULL/bad bar/out-of-range,
+/// `-ENODEV` for an absent device or I/O BAR, `-ENOMEM` when the range
+/// cannot be mapped). Release with `pcim_iounmap`/`iounmap`.
 ///
 /// # Safety (caller contract, per the header)
 /// `pdev` from probe dispatch; the returned range is device MMIO.
@@ -841,13 +905,14 @@ pub extern "C" fn pcim_iomap_range(
     if end > bar_size {
         return err_ptr(-EINVAL);
     }
-    let hhdm = shared::boot::boot_info::HHDM_BASE.0;
-    match hhdm
-        .checked_add(phys.as_u64())
-        .and_then(|base| base.checked_add(offset as u64))
-    {
-        Some(virt) => virt as *mut c_void,
-        None => err_ptr(-ENOMEM),
+    let Some(start) = phys.as_u64().checked_add(offset as u64) else {
+        return err_ptr(-EINVAL);
+    };
+    let mapped = crate::linuxkpi::io::ioremap(start, map_len);
+    if mapped.is_null() {
+        err_ptr(-ENOMEM)
+    } else {
+        mapped
     }
 }
 
@@ -859,8 +924,8 @@ pub extern "C" fn pcim_iomap(pdev: *mut PciDev, bar: c_int, maxlen: usize) -> *m
 }
 
 /// `void pcim_iounmap(struct pci_dev *pdev, void *addr)` (pci.h) —
-/// release a `pcim_iomap` mapping. Under HHDM nothing is freed; the
-/// device argument is ignored (the mapping is machine-wide).
+/// release a `pcim_iomap` mapping: `iounmap(addr)` (the device argument
+/// is unused, as the KPI's devres half does not exist yet).
 #[unsafe(no_mangle)]
 pub extern "C" fn pcim_iounmap(_pdev: *mut PciDev, addr: *mut c_void) {
     iounmap(addr)
@@ -1285,14 +1350,20 @@ pub extern "C" fn pci_read_config_word(
     0
 }
 
-/// `void *pci_ioremap_bar(struct pci_dev *pdev, int bar)` (pci.h) - map
-/// a memory BAR for CPU access: `HHDM_BASE + phys` (same model and caveats
-/// as [`pci_iomap`], AGENTS.md §16.5). Returns NULL for a NULL/absent
-/// device, an I/O-space or unimplemented BAR (Linux also refuses I/O
-/// BARs here and callers fall back to `pci_iomap`).
+/// `void *pci_ioremap_bar(struct pci_dev *pdev, int bar)` (pci.h) -
+/// map a memory BAR for CPU access: the whole BAR is mapped uncached via
+/// [`crate::linuxkpi::io::ioremap`] and the mapped CPU address returned
+/// (never `HHDM_BASE + phys` - see `pci_iomap`). Returns NULL for a
+/// NULL/absent device, an I/O-space or unimplemented BAR (Linux also
+/// refuses I/O BARs here and callers fall back to `pci_iomap`), a
+/// zero-length BAR, or an unmappable range. This is the entry point the
+/// vendored e1000 driver uses for BAR0 (`hw->hw_addr = pci_ioremap_bar(...)`)
+/// and every `readl`/`writel`/`readb`/`writeb` in it goes through that
+/// pointer.
 ///
 /// # Safety (caller contract)
-/// As `pci_iomap`; the returned range is device MMIO.
+/// As `pci_iomap`; the returned range is device MMIO. Release with
+/// `iounmap`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pci_ioremap_bar(pdev: *mut PciDev, bar: c_int) -> *mut c_void {
     if pdev.is_null() || !(0..=5).contains(&bar) {
@@ -1302,12 +1373,17 @@ pub extern "C" fn pci_ioremap_bar(pdev: *mut PciDev, bar: c_int) -> *mut c_void 
     if !addr.present() {
         return core::ptr::null_mut();
     }
-    let Some((phys, _size)) = addr.read_bar(bar as u32) else {
+    let Some((phys, size)) = addr.read_bar(bar as u32) else {
         return core::ptr::null_mut();
     };
-    let hhdm = shared::boot::boot_info::HHDM_BASE.0;
-    match hhdm.checked_add(phys.as_u64()) {
-        Some(virt) => virt as *mut c_void,
-        None => core::ptr::null_mut(),
+    let mapped = crate::linuxkpi::io::ioremap(phys.as_u64(), size);
+    if mapped.is_null() {
+        crate::dprintln!(
+            "[linuxkpi] pci_ioremap_bar failed bdf={:#x} bar={bar} phys={:#x} size={:#x}",
+            pdev_bdf(pdev),
+            phys.as_u64(),
+            size
+        );
     }
+    mapped
 }

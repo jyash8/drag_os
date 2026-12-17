@@ -500,3 +500,41 @@ Plan (do not half-apply):
 4. Regression gates: mounttest, kms_fault, mywima_apps capture, firefox boot,
    plus a boot loop for the intermittent upgrade panic.
 5. Remove the TEMP-DIAG `[mmtrail]`/`[ext4-diag]`/`[vmap]` prints once green.
+
+## Session findings 2026-12-16 (post-swarm batch)
+
+### mywima render (active goal)
+- Present path PROVEN: atomic commits carry real dumb buffers (fb 8/12,
+  rids 1/2) and `primary_plane_update ok=true`. The black screen is the
+  RENDERED CONTENT, not scanout delivery.
+- Content is black in most captures; the wallpaper appeared once (with a
+  36-row black band at the top). Client textures reported black.
+- Mesa debug (`MESA_DEBUG=1 LIBGL_DEBUG=verbose`) reports no GL errors.
+- fbcap evidence is unobtainable so far: the guest fbcap hangs or its PPMs
+  do not persist; with snapshot=on guest writes are discarded by design.
+
+### mm read leak / READ->WRITE UPGRADE
+- `same_thread=true` compares the Thread heap address, but Thread objects
+  are Arc-allocated and can be reused after free -> the verdict is NOT
+  conclusive for tid reuse. The strong-Arc holder (swarm track mmlock-hold)
+  removes that ambiguity.
+- Acquire sites observed: memory/filemmap.rs:1080 (file fault dispatch) and
+  memory/space.rs:3188 (demand_paging_fault_ext). The leak is therefore not
+  file-specific.
+- [mmtrail] TO-USER-RESUME (cs=0x23) fires repeatedly for several tids, and
+  [mmtrail] TO-USER at syscall exit fires too - but resume_with_signals runs
+  on every dispatch, so a park/preempt resume also matches; only a
+  live-thread vs dead-thread identity check separates the cases.
+- The file-fault refactor (I/O outside mm read, revalidation after) did NOT
+  eliminate the panic in validation runs.
+
+### gfx-parity (verified report artifacts/gfx-parity/REPORT.md)
+- No 100% parity. UAPI surface complete. Ranked substrate gaps: no
+  dma_resv/implicit fences; global out-fence cascade; in-fence/in-syncobj
+  not honored; synchronous masked busy-wait submit. Genuine bugs B1-B4
+  (hostmem BAR leak, VIRTGPU_WAIT poisoned by unrelated fences, ...).
+
+### Disk / build
+- disk.img staging: QEMU snapshot=on (guest writes discarded), sentinel
+  checked sync with one retry, no stamp on a broken image. /bin on disk is a
+  curated 16-file set by design, not a partial mirror.

@@ -39,7 +39,7 @@ fn all_tests() -> Vec<TestCase> {
         // compositor serves apps, not just that it starts.
         TestCase {
             name: "mywima_apps",
-            command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $MW 2>/dev/null; sleep 1; echo APPTEST_DONE=$((0+1))",
+            command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_DONE=$((0+1))",
             expected: &["APPTEST_DONE=1"],
             timeout_secs: 60,
             // 2D display run: the scanout stays host-visible, so the host
@@ -358,6 +358,109 @@ TestCase {
             timeout_secs: 120,
             gl_only: false,
         },
+        // LTP-derived mmap probe (initrd/ltp_mmap.c, original code): models
+        // LTP mmap01 (file shorter than a page: zero tail, no write-back
+        // past EOF), mmap02 (PROT_READ mapping of an O_RDONLY fd), mmap06
+        // (EINVAL length 0 / no sharing flags, EACCES write-only fd),
+        // mmap12 (MAP_POPULATE), mmap13 (SIGBUS past EOF), mmap15 (MAP_FIXED
+        // at an impossible address), mmap17 (MAP_FIXED_NOREPLACE EEXIST),
+        // plus MAP_FIXED replace/partial-keep semantics.
+        TestCase {
+            name: "ltp_mmap",
+            command: "/usr/bin/ltp_mmap; echo LTP_MMAP_RC=$?",
+            expected: &["LTP_OK MMAP_FILE_TAIL_ZERO", "LTP_OK MMAP_BEYOND_EOF_NO_WRITEBACK", "LTP_OK MMAP_FILE_RO", "LTP_OK MMAP_LEN_ZERO_EINVAL", "LTP_OK MMAP_NO_SHARING_EINVAL", "LTP_OK MMAP_WRONLY_FD_EACCES", "LTP_OK MMAP_FIXED_REPLACE", "LTP_OK MMAP_FIXED_PARTIAL_KEEP", "LTP_OK MMAP_FIXED_NOREPLACE_EEXIST", "LTP_OK MMAP_FIXED_HIGH_ENOMEM", "LTP_OK MMAP_BEYOND_EOF_SIGBUS", "LTP_OK MMAP_POPULATE_FILE", "LTP_DONE failures=0", "LTP_RC=0", "LTP_MMAP_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived mremap probe (initrd/ltp_mremap.c, original code):
+        // models LTP mremap01 (grow a shared file mapping and msync it),
+        // mremap02 (unaligned old_address EINVAL), mremap03 (unmapped
+        // old_address EFAULT), mremap04 (grow in place with no MAYMOVE over
+        // an occupied page ENOMEM), mremap05 (MREMAP_FIXED needs MAYMOVE,
+        // aligned new_address, no overlap), plus basic grow/shrink/move.
+        TestCase {
+            name: "ltp_mremap",
+            command: "/usr/bin/ltp_mremap; echo LTP_MREMAP_RC=$?",
+            expected: &["LTP_OK MREMAP_GROW_MAYMOVE", "LTP_OK MREMAP_SHRINK_KEEP", "LTP_OK MREMAP_MOVE_FIXED", "LTP_OK MREMAP_FIXED_NEEDS_MAYMOVE_EINVAL", "LTP_OK MREMAP_FIXED_UNALIGNED_EINVAL", "LTP_OK MREMAP_FIXED_OVERLAP_EINVAL", "LTP_OK MREMAP_BAD_ADDR_EFAULT", "LTP_OK MREMAP_UNALIGNED_OLD_EINVAL", "LTP_OK MREMAP_NO_SPACE_ENOMEM", "LTP_OK MREMAP_FILE_GROW_SYNC", "LTP_DONE failures=0", "LTP_RC=0", "LTP_MREMAP_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived mprotect probe (initrd/ltp_mprotect.c, original code):
+        // models LTP mprotect01 (unmapped ENOMEM, unaligned EINVAL,
+        // PROT_WRITE on a read-only shared file EACCES), mprotect02
+        // (PROT_NONE / read-only faults, then mprotect grants access with the
+        // data intact) and mprotect03 (write to a MAP_SHARED region downgraded
+        // to read-only SIGSEGVs; restoring PROT_WRITE writes through).
+        TestCase {
+            name: "ltp_mprotect",
+            command: "/usr/bin/ltp_mprotect; echo LTP_MPROTECT_RC=$?",
+            expected: &["LTP_OK MPROTECT_UNMAPPED_ENOMEM", "LTP_OK MPROTECT_UNALIGNED_EINVAL", "LTP_OK MPROTECT_RO_FILE_EACCES", "LTP_OK MPROTECT_NONE_FAULT_RESTORE", "LTP_OK MPROTECT_RW_GRANT", "LTP_OK MPROTECT_RO_SHARED_SIGSEGV", "LTP_OK MPROTECT_LEN_ZERO_OK", "LTP_DONE failures=0", "LTP_RC=0", "LTP_MPROTECT_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived SysV semaphore probe (initrd/ltp_sem.c, original
+        // code): models LTP semop01 (multi-op semop + GETALL), semop02
+        // (errno table: EAGAIN, ERANGE, E2BIG, EFAULT, EINVAL, EFBIG),
+        // semop03 (waiter woken by a change, EIDRM on removal), semop04
+        // (contended semaphore) and the SEM_UNDO reversal contract.
+        TestCase {
+            name: "ltp_sem",
+            command: "/usr/bin/ltp_sem; echo LTP_SEM_RC=$?",
+            expected: &["LTP_OK SEMGET_BASIC", "LTP_OK SEMOP_SET_ALL", "LTP_OK SEMOP_NOWAIT_EAGAIN", "LTP_OK SEMOP_WAIT_WAKE", "LTP_OK SEMOP_SETVAL_WAKE", "LTP_OK SEMOP_WAIT_THRESHOLD", "LTP_OK SEM_UNDO_REVERSED", "LTP_OK SEMOP_ERANGE", "LTP_OK SEMOP_E2BIG", "LTP_OK SEMOP_EFAULT", "LTP_OK SEMOP_NSOPS0_EINVAL", "LTP_OK SEMOP_BADNUM_EFBIG", "LTP_OK SEMOP_BADSEM_EINVAL", "LTP_OK SEMOP_EIDRM", "LTP_DONE failures=0", "LTP_RC=0", "LTP_SEM_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived preadv2/pwritev2 probe (initrd/ltp_preadv2.c, original
+        // code): models LTP preadv201/pwritev201 (offset reads/writes leave
+        // the file position alone; -1 uses and advances it; iovcnt 2 with an
+        // empty iovec; unaligned offset), preadv202/pwritev202 (EINVAL
+        // negative iov_len/iovcnt, EOPNOTSUPP unknown flag, EFAULT, EBADF,
+        // EISDIR, ESPIPE) and RWF_APPEND (write at EOF, cursor untouched).
+        TestCase {
+            name: "ltp_preadv2",
+            command: "/usr/bin/ltp_preadv2; echo LTP_PREADV2_RC=$?",
+            expected: &["LTP_OK PREADV2_OFFSET", "LTP_OK PREADV2_IOVCNT2", "LTP_OK PREADV2_UNALIGNED_OFF", "LTP_OK PREADV2_CURSOR", "LTP_OK PREADV2_EINVAL_IOVLEN", "LTP_OK PREADV2_EINVAL_IOVCNT", "LTP_OK PREADV2_EOPNOTSUPP_FLAG", "LTP_OK PREADV2_EBADF_BADFD", "LTP_OK PREADV2_EBADF_WRONLY", "LTP_OK PREADV2_EISDIR", "LTP_OK PREADV2_ESPIPE", "LTP_OK PREADV2_EFAULT", "LTP_OK PWRITEV2_OFFSET", "LTP_OK PWRITEV2_CURSOR", "LTP_OK PWRITEV2_APPEND", "LTP_OK PWRITEV2_EINVAL_IOVLEN", "LTP_OK PWRITEV2_EBADF_RDONLY", "LTP_OK PWRITEV2_ESPIPE", "LTP_DONE failures=0", "LTP_RC=0", "LTP_PREADV2_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+
+        // LTP-derived SysV message-queue/shared-memory probe
+        // (initrd/ltp_msgshm.c, original code): models LTP msgget01,
+        // msgsnd01, msgrcv01 (msgtyp selection, MSG_NOERROR), msgctl01,
+        // shmat01 (NULL/aligned/SHM_RND addresses, SHM_RDONLY SIGSEGV),
+        // shmdt01 (detached attachment unmapped) and shmctl01 (IPC_STAT
+        // size/attach accounting).
+        TestCase {
+            name: "ltp_msgshm",
+            command: "/usr/bin/ltp_msgshm; echo LTP_MSG_SHM_RC=$?",
+            expected: &["LTP_OK MSG_SND_RCV", "LTP_OK MSG_TYPE_SELECT", "LTP_OK MSG_NOWAIT_ENOMSG", "LTP_OK MSG_ERRNOS", "LTP_OK MSG_WAIT_WAKE", "LTP_OK SHM_ATTACH_NULL", "LTP_OK SHM_ATTACH_ALIGNED", "LTP_OK SHM_RND_ROUND", "LTP_OK SHM_RDONLY_SIGSEGV", "LTP_OK SHMDT_FAULT", "LTP_OK SHMCTL_STAT", "LTP_DONE failures=0", "LTP_RC=0", "LTP_MSG_SHM_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived msync/mincore/madvise probe (initrd/ltp_memadv.c,
+        // original code): models LTP msync01/msync02 (write-back, partial
+        // range, MS_INVALIDATE), mincore01/mincore02 (errnos, residency
+        // bits), madvise01/madvise02 (accepted advice, DONTNEED on anon and
+        // private file mappings, errnos).
+        TestCase {
+            name: "ltp_memadv",
+            command: "/usr/bin/ltp_memadv; echo LTP_MEMADV_RC=$?",
+            expected: &["LTP_OK MSYNC_WRITEBACK", "LTP_OK MSYNC_INVALIDATE", "LTP_OK MSYNC_ERRNOS", "LTP_OK MINCORE_BITS", "LTP_OK MINCORE_ERRNOS", "LTP_OK MADV_ADVICE_OK", "LTP_OK MADV_DONTNEED_ANON", "LTP_OK MADV_DONTNEED_FILE", "LTP_OK MADV_ERRNOS", "LTP_DONE failures=0", "LTP_RC=0", "LTP_MEMADV_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived futex probe (initrd/ltp_futex.c, original code):
+        // models LTP futex_wake01 (wake with no waiters -> 0) and
+        // futex_wait01 (ETIMEDOUT, EAGAIN on a value mismatch, wake one and
+        // wake all).
+        TestCase {
+            name: "ltp_futex",
+            command: "/usr/bin/ltp_futex; echo LTP_FUTEX_RC=$?",
+            expected: &["LTP_OK FUTEX_WAKE_NO_WAITERS", "LTP_OK FUTEX_WAIT_EAGAIN", "LTP_OK FUTEX_WAIT_TIMEOUT", "LTP_OK FUTEX_WAKE_ONE", "LTP_OK FUTEX_WAKE_ALL", "LTP_DONE failures=0", "LTP_RC=0", "LTP_FUTEX_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+
         // Firefox-shaped VM pressure: VA churn past 2GiB against a
         // PROT_NONE reservation (bump-march ENOMEM regression),
         // mprotect JIT flipping, fork/COW storms, thread churn,

@@ -22,6 +22,38 @@ pub const NOT_YET_PORTED: &[&str] = &[
     "virtio_gpu_remove_from_restore_list()",
 ];
 
+/// How a blob's memory is backed (`rc_blob->blob_mem`, classified by
+/// `verify_blob`, virtgpu_ioctl.c:487-547).
+///
+/// This is not cosmetic: `guest_blob` selects the shmem object path
+/// (`virtio_gpu_object_create`) and `host3d_blob` selects the VRAM path
+/// (`virtio_gpu_vram_create`), and HOST3D_GUEST is *both*.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlobMemory {
+    /// `VIRTGPU_BLOB_MEM_GUEST`: guest shmem pages only.
+    Guest,
+    /// `VIRTGPU_BLOB_MEM_HOST3D`: host VRAM only.
+    Host3d,
+    /// `VIRTGPU_BLOB_MEM_HOST3D_GUEST`: both -- the switch sets
+    /// `guest_blob = true` and falls through to set `host3d_blob`.
+    Host3dGuest,
+}
+
+impl BlobMemory {
+    /// Linux sets `guest_blob` for GUEST and HOST3D_GUEST
+    /// (virtgpu_ioctl.c:504-516). A guest blob is a shmem object: its pages
+    /// are created, and passed to CREATE_BLOB as entries.
+    pub fn has_guest_pages(self) -> bool {
+        !matches!(self, BlobMemory::Host3d)
+    }
+
+    /// True for the two mem types that name host3d memory. Only pure
+    /// HOST3D takes the VRAM path; HOST3D_GUEST keeps its guest half.
+    pub fn is_host3d(self) -> bool {
+        !matches!(self, BlobMemory::Guest)
+    }
+}
+
 /// What kind of resource is being created.
 ///
 /// Linux carries this as three booleans on the object (`dumb`, `blob`,
@@ -31,9 +63,10 @@ pub const NOT_YET_PORTED: &[&str] = &[
 pub enum ObjectKind {
     /// `params->dumb` -- a dumb buffer, scanned out via 2D transfers.
     Dumb,
-    /// `params->blob` -- a scanout blob. `blob_mem` distinguishes host from
-    /// guest memory; only `VIRTGPU_BLOB_MEM_GUEST` sets `bo->guest_blob`.
-    Blob { guest_memory: bool },
+    /// `params->blob` -- a scanout blob. `blob_mem` decides whether it is a
+    /// shmem object with guest pages (GUEST, HOST3D_GUEST) or a VRAM object
+    /// (HOST3D).
+    Blob(BlobMemory),
     /// `params->virgl` -- a host-managed virgl 3D resource.
     Virgl,
 }
@@ -85,32 +118,50 @@ pub enum ObjectKind {
 ///
 /// Three things worth carrying over:
 ///
-/// **O1 — blobs do NOT get `attach_backing`.** The blob branch creates and
-/// stops; only the virgl and plain branches follow with an attach. Attaching
-/// guest backing to a blob whose memory lives in the hostmem window would be
-/// wrong, and this is the one asymmetry in the three-way branch.
+/// **O1 -- blobs get no separate `attach_backing`**, but CREATE_BLOB itself
+/// carries the shmem entries for every blob Linux creates through
+/// `virtio_gpu_object_create` -- GUEST *and* HOST3D_GUEST. `guest_blob` is
+/// set for both (`verify_blob`), `virtio_gpu_object_shmem_init` runs before
+/// the branch, and the entries go into the command (`nr_entries`,
+/// `vbuf->data_buf`). Only pure HOST3D takes `virtio_gpu_vram_create`, which
+/// passes `NULL, 0`. Treating HOST3D_GUEST as host-only loses its guest
+/// backing (gfx-parity §5 B14) -- and the release paths keyed on
+/// "host blob has no pages" then have nothing to free even if pages existed.
 ///
-/// **O2 — the restore list holds only non-virgl objects** (`if (!params->virgl)`).
+/// **O2 -- the restore list holds only non-virgl objects** (`if (!params->virgl)`).
 /// virgl resources are host state and are not restored on resume.
 ///
-/// **O3 — the size is rounded up to `PAGE_SIZE` before allocation**, so the
+/// **O3 -- the size is rounded up to `PAGE_SIZE` before allocation**, so the
 /// memory backing always covers the full requested size.
 pub fn create_sequence(kind: ObjectKind) -> Vec<CreateStep> {
-    let mut steps = vec![
-        CreateStep::RoundSizeToPage,
-        CreateStep::AllocShmem,
-        CreateStep::InitRestoreNode,
-        CreateStep::ResourceIdGet,
-    ];
+    let mut steps = vec![CreateStep::RoundSizeToPage];
     match kind {
-        // Blob: create only, no attach.
-        ObjectKind::Blob { .. } => steps.push(CreateStep::CmdResourceCreateBlob),
-        // Both non-blob kinds: create, then attach.
+        // virtio_gpu_vram_create: private object in the host-visible window,
+        // no shmem pages, CREATE_BLOB with no entries.
+        ObjectKind::Blob(mem) if !mem.has_guest_pages() => {
+            steps.push(CreateStep::ResourceIdGet);
+            steps.push(CreateStep::CmdResourceCreateBlob { guest_entries: false });
+        }
+        // virtio_gpu_object_create for a shmem-backed blob.
+        ObjectKind::Blob(mem) => {
+            steps.push(CreateStep::AllocShmem);
+            steps.push(CreateStep::InitRestoreNode);
+            steps.push(CreateStep::ResourceIdGet);
+            steps.push(CreateStep::CmdResourceCreateBlob {
+                guest_entries: mem.has_guest_pages(),
+            });
+        }
         ObjectKind::Virgl => {
+            steps.push(CreateStep::AllocShmem);
+            steps.push(CreateStep::InitRestoreNode);
+            steps.push(CreateStep::ResourceIdGet);
             steps.push(CreateStep::CmdResourceCreate3d);
             steps.push(CreateStep::AttachBacking);
         }
         ObjectKind::Dumb => {
+            steps.push(CreateStep::AllocShmem);
+            steps.push(CreateStep::InitRestoreNode);
+            steps.push(CreateStep::ResourceIdGet);
             steps.push(CreateStep::CmdCreateResource2d);
             steps.push(CreateStep::AttachBacking);
         }
@@ -129,7 +180,10 @@ pub enum CreateStep {
     AllocShmem,
     InitRestoreNode,
     ResourceIdGet,
-    CmdResourceCreateBlob,
+    /// `virtio_gpu_cmd_resource_create_blob`. `guest_entries` = the command
+    /// carries the shmem scatterlist (`nr_entries` / `data_buf`) for a
+    /// guest-backed blob (GUEST and HOST3D_GUEST).
+    CmdResourceCreateBlob { guest_entries: bool },
     CmdResourceCreate3d,
     CmdCreateResource2d,
     /// `virtio_gpu_object_attach` -- **not** issued for blobs (O1)
@@ -245,10 +299,30 @@ mod tests {
 
     #[test]
     fn blob_does_not_attach_backing() {
-        let s = create_sequence(ObjectKind::Blob { guest_memory: true });
-        assert!(s.contains(&CreateStep::CmdResourceCreateBlob));
-        // O1: the one asymmetry in the three-way branch.
+        let s = create_sequence(ObjectKind::Blob(BlobMemory::Host3dGuest));
+        assert!(s.contains(&CreateStep::CmdResourceCreateBlob { guest_entries: true }));
+        // O1: the one asymmetry in the three-way branch -- entries ride in
+        // CREATE_BLOB, there is no separate attach.
         assert!(!s.contains(&CreateStep::AttachBacking));
+    }
+
+    #[test]
+    fn host3d_guest_keeps_its_guest_backing() {
+        // verify_blob sets guest_blob for GUEST and HOST3D_GUEST, so both are
+        // shmem objects whose pages go into CREATE_BLOB (B14). Only pure
+        // HOST3D is a VRAM object.
+        for mem in [BlobMemory::Guest, BlobMemory::Host3dGuest] {
+            let s = create_sequence(ObjectKind::Blob(mem));
+            assert!(s.contains(&CreateStep::AllocShmem), "{:?}", mem);
+            assert!(
+                s.contains(&CreateStep::CmdResourceCreateBlob { guest_entries: true }),
+                "{:?} must carry guest entries",
+                mem
+            );
+        }
+        let host_only = create_sequence(ObjectKind::Blob(BlobMemory::Host3d));
+        assert!(!host_only.contains(&CreateStep::AllocShmem));
+        assert!(host_only.contains(&CreateStep::CmdResourceCreateBlob { guest_entries: false }));
     }
 
     #[test]
@@ -264,10 +338,13 @@ mod tests {
         // O2
         assert!(!create_sequence(ObjectKind::Virgl).contains(&CreateStep::AddToRestoreList));
         assert!(create_sequence(ObjectKind::Dumb).contains(&CreateStep::AddToRestoreList));
-        assert!(
-            create_sequence(ObjectKind::Blob { guest_memory: false })
-                .contains(&CreateStep::AddToRestoreList)
-        );
+        for mem in [BlobMemory::Guest, BlobMemory::Host3d, BlobMemory::Host3dGuest] {
+            assert!(
+                create_sequence(ObjectKind::Blob(mem)).contains(&CreateStep::AddToRestoreList),
+                "{:?}",
+                mem
+            );
+        }
     }
 
     #[test]

@@ -128,11 +128,16 @@ pub fn fence_emit(
 /// **F7 — the eventfd is sent after the fence is signalled, never before**
 /// (`dma_fence_signal_locked` then `drm_send_event`).
 ///
-/// Our `release_fence` implements F5, F6 and F7 correctly: it raises every
+/// Our `release_fence` implements F5, F6 and F7: it raises every
 /// pending fence with `id <= signalled_id`, updates `PENDING_FENCES` and
 /// `UNSIGNALLED_FENCES` *before* touching any eventfd, and never raises one
-/// with `id > signalled_id`. We have a single implicit context, so
-/// `dma_fence_is_later` reduces to the plain integer comparison.
+/// with `id > signalled_id`.
+///
+/// It is not quite a single implicit context any more: the kernel's
+/// `release_fence` now filters the view to the completing fence's
+/// `(ctx_id, ring_idx)` before handing it to [`fences_to_signal`] (the
+/// per-ring analogue of Linux's `fence->context` check, virtgpu_fence.c:
+/// 146-152), and [`take_cascade`] below models the take itself.
 ///
 /// A consequence worth stating: because ids are monotonic (F1), "everything
 /// earlier" is a range, which is why the pending set can be a flat vector
@@ -153,6 +158,44 @@ pub struct PendingFence {
     pub efd: i32,
 }
 
+/// A pending fence with the fence context the kernel tracks
+/// (`ctx_id`, `ring_idx`) -- the scope the cascade must not cross.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScopedFence {
+    pub id: u64,
+    pub efd: i32,
+    pub ctx_id: u32,
+    pub ring_idx: u8,
+}
+
+/// The exactly-once take of a completion: signal `signalled_id` and every
+/// earlier fence of the SAME fence context, removing each from `pending`.
+///
+/// This is the kernel `release_fence` cascade as one atomic step:
+/// * inclusive limit -- `id <= signalled_id` (F5/F6);
+/// * context filter -- `(ctx, ring) == scope` (B3, virtgpu_fence.c:146-152);
+/// * take -- every returned entry is removed, so a second call with the same
+///   ids returns nothing (idempotent; no fence can raise its eventfd twice);
+/// * no resurrection -- an id that was already taken is never returned again,
+///   even if a later call is given a larger `signalled_id`.
+pub fn take_cascade(
+    pending: &mut alloc::vec::Vec<ScopedFence>,
+    signalled_id: u64,
+    scope: (u32, u8),
+) -> alloc::vec::Vec<ScopedFence> {
+    let mut taken = alloc::vec::Vec::new();
+    let mut kept = alloc::vec::Vec::new();
+    for p in pending.drain(..) {
+        if p.id <= signalled_id && (p.ctx_id, p.ring_idx) == scope {
+            taken.push(p);
+        } else {
+            kept.push(p);
+        }
+    }
+    *pending = kept;
+    taken
+}
+
 /// Divergences from `virtgpu_fence.c`.
 pub mod divergences {
     /// None that affect correctness.
@@ -165,13 +208,14 @@ pub mod divergences {
     ///
     /// - fences are tracked as a flat `Vec<PendingFence>` guarded by a leaf
     ///   spinlock rather than as `dma_fence` objects on a list, so there is no
-    ///   `dma_fence_is_later` and no fence *context*. Correct only because we
-    ///   have exactly one context; a second rendering context would need it.
+    ///   `dma_fence_is_later`. The fence *context* check is done by the
+    ///   kernel's `release_fence` filter (per `(ctx_id, ring_idx)`) rather than
+    ///   by the fence object itself; [`take_cascade`] models it.
     /// - `virtio_gpu_fence_signaled` / `virtio_gpu_fence_ops` do not exist, so
     ///   there is no pollable fence object. `VIRTGPU_WAIT` consults our own
     ///   `UNSIGNALLED_FENCES` table instead.
     pub const NO_CORRECTNESS_DIVERGENCE: &str =
-        "fence lifecycle already matched upstream; differences are structural (no dma_fence, single context)";
+        "fence lifecycle already matched upstream; differences are structural (no dma_fence, context filter lives in release_fence)";
 }
 
 #[cfg(test)]
@@ -234,5 +278,44 @@ mod tests {
         assert!(fences_to_signal(&p, 99).contains(&10));
         let empty = fences_to_signal(&[], 5);
         assert!(empty.is_empty());
+    }
+
+    fn sf(id: u64, efd: i32, ctx: u32, ring: u8) -> ScopedFence {
+        ScopedFence { id, efd, ctx_id: ctx, ring_idx: ring }
+    }
+
+    #[test]
+    fn take_cascade_is_inclusive_and_scoped() {
+        let mut p = vec![
+            sf(1, 10, 1, 0),
+            sf(2, 11, 1, 0),
+            sf(3, 12, 1, 1), // another ring: must not be taken
+            sf(4, 13, 2, 0), // another context: must not be taken
+            sf(5, 14, 1, 0), // later than the completion: must not be taken
+        ];
+        let taken = take_cascade(&mut p, 2, (1, 0));
+        assert_eq!(taken.iter().map(|f| f.id).collect::<alloc::vec::Vec<_>>(), vec![1, 2]);
+        assert_eq!(p.len(), 3);
+    }
+
+    #[test]
+    fn take_cascade_is_idempotent() {
+        let mut p = vec![sf(1, 10, 1, 0), sf(2, 11, 1, 0)];
+        let first = take_cascade(&mut p, 2, (1, 0));
+        assert_eq!(first.len(), 2);
+        // The same completion observed twice raises nothing a second time:
+        // this is the F6 double-release shape.
+        let second = take_cascade(&mut p, 2, (1, 0));
+        assert!(second.is_empty());
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn take_cascade_never_resurrects_a_taken_id() {
+        let mut p = vec![sf(1, 10, 1, 0), sf(2, 11, 1, 0), sf(3, 12, 1, 0)];
+        assert_eq!(take_cascade(&mut p, 2, (1, 0)).len(), 2);
+        // A later completion with a larger id must not return id 1 or 2 again.
+        let later = take_cascade(&mut p, 9, (1, 0));
+        assert_eq!(later.iter().map(|f| f.id).collect::<alloc::vec::Vec<_>>(), vec![3]);
     }
 }

@@ -1,7 +1,8 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use crate::arch::sync::spinlock::SpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::arch::sync::spinlock::{SleepMutex, SpinLock};
 use crate::fs::reader::SectorReader;
 
 // 4096 blocks * 4KiB = 16 MiB cache. In a 2GB RAM system with a 256 MiB kernel heap,
@@ -11,6 +12,33 @@ const MAX_CACHED_BLOCKS: usize = 4096;
 pub struct CachedBlock {
     pub data: Vec<u8>,
     pub dirty: bool,
+    /// Version of this block's contents. Strictly increasing across every
+    /// write of the block (cache or limbo); a copy is only ever installed
+    /// over one with a lower generation. Clean copies read from the device
+    /// carry generation 0 -- the device is the oldest possible version.
+    pub generation: u64,
+}
+
+/// A dirty block parked outside the LRU while the journal owns its home
+/// write (or while a non-deferred writeback is pending).
+struct LimboBlock {
+    data: Vec<u8>,
+    generation: u64,
+}
+
+/// Outcome of [`BlockCache::checkpoint_write`]: what a journal checkpoint
+/// should do with the image it was about to write home.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HomeWrite {
+    /// The journal image is now on the device.
+    Written,
+    /// A strictly newer version is already on the device; the journal
+    /// image is superseded and may be considered checkpointed.
+    AlreadyNewer,
+    /// The cache holds a strictly newer copy that is not on the device
+    /// yet. The journal image must stay pending: writing it would put an
+    /// older version home after the newer one is flushed.
+    HeldByCache,
 }
 
 struct CacheInner {
@@ -22,11 +50,27 @@ struct CacheInner {
 pub struct BlockCache {
     inner: SpinLock<CacheInner>,
     /// JBD2 journaling (ext4 only): when set, dirty blocks are never
-    /// flushed to their home location by eviction/sync — evicted dirty
+    /// flushed to their home location by eviction/sync -- evicted dirty
     /// blocks move to `limbo`, `sync()` becomes a no-op, and the journal
     /// layer drives home writes explicitly (see fs/ext4/jbd2.rs).
-    defer_dirty: core::sync::atomic::AtomicBool,
-    limbo: SpinLock<BTreeMap<u32, Vec<u8>>>,
+    defer_dirty: AtomicBool,
+    limbo: SpinLock<BTreeMap<u32, LimboBlock>>,
+    /// Source of `CachedBlock::generation`.
+    next_generation: AtomicU64,
+    /// Serialises device writeback of dirty data. It is a `SleepMutex`
+    /// (not a spinlock) because it is held across the actual block I/O,
+    /// and every dirty snapshot is taken while holding it: a version can
+    /// therefore only be written by a later holder after the older write
+    /// completed, never before it.
+    writeback: SleepMutex<()>,
+    /// Newest generation ever written to each home location. Unlike the
+    /// cache entries it is never evicted: a delayed journal image must be
+    /// compared against the newest version the device may already hold,
+    /// not just against what happens to still be resident. Written only
+    /// after a successful device write, and only under `writeback` (every
+    /// home write is serialised by it), so the device content for a block
+    /// is monotone in generation.
+    written: SpinLock<BTreeMap<u32, u64>>,
     block_size: u32,
     /// Sector reader for block I/O. Currently reads/writes go through the
     /// global block device (`crate::drivers::block`); this field is reserved
@@ -47,35 +91,118 @@ impl BlockCache {
                 order: VecDeque::new(),
                 last_block: None,
             }),
-            defer_dirty: core::sync::atomic::AtomicBool::new(false),
+            defer_dirty: AtomicBool::new(false),
             limbo: SpinLock::named("BlockCacheLimbo", BTreeMap::new()),
+            next_generation: AtomicU64::new(0),
+            writeback: SleepMutex::named("BlockCacheWriteback", ()),
+            written: SpinLock::named("BlockCacheWritten", BTreeMap::new()),
             block_size,
             reader,
         }
     }
 
     pub fn set_defer_dirty(&self, v: bool) {
-        self.defer_dirty.store(v, core::sync::atomic::Ordering::Release);
+        self.defer_dirty.store(v, Ordering::Release);
     }
 
     pub fn defer_dirty(&self) -> bool {
-        self.defer_dirty.load(core::sync::atomic::Ordering::Acquire)
+        self.defer_dirty.load(Ordering::Acquire)
     }
 
-    /// Collect every dirty block (cache + limbo) and mark them clean.
-    /// Used by the journal layer to snapshot a commit's payload.
+    /// Next version stamp. `write_block` calls this while holding the cache
+    /// lock, so stamps are handed out in install order (a write that installs
+    /// later always carries a higher stamp). Relaxed is enough: every
+    /// comparison of stamps happens under the cache or limbo lock, which
+    /// carries the ordering.
+    fn next_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Install `entry` for `block` unless the cache already holds a copy at
+    /// least as new. Returns true when `entry` became the resident copy.
+    ///
+    /// This is the single insert gate: a reader that raced another insert
+    /// keeps the resident (newer) copy and drops its own, so a cache entry
+    /// is only ever replaced by a strictly newer version -- never by one
+    /// that started earlier.
+    fn install(cache: &mut CacheInner, block: u32, entry: CachedBlock) -> bool {
+        match cache.blocks.get(&block) {
+            Some(existing) if existing.generation >= entry.generation => false,
+            Some(_) => {
+                cache.blocks.insert(block, entry);
+                true
+            }
+            None => {
+                cache.blocks.insert(block, entry);
+                cache.order.push_back(block);
+                true
+            }
+        }
+    }
+
+    /// Collect every dirty block (cache + limbo), newest copy per block,
+    /// and mark the cache copies clean. Used by the journal layer to
+    /// snapshot a commit's payload.
+    ///
+    /// The data-only view of [`drain_dirty_versioned`]; the journal uses
+    /// the versioned one so each image keeps the generation of the copy it
+    /// came from.
     pub fn drain_dirty(&self) -> BTreeMap<u32, Vec<u8>> {
-        let mut out = BTreeMap::new();
+        self.drain_dirty_versioned()
+            .into_iter()
+            .map(|(block, (_generation, data))| (block, data))
+            .collect()
+    }
+
+    /// [`drain_dirty`] keeping each block's generation: the journal must
+    /// know how old an image is before it decides to write it home (see
+    /// [`checkpoint_write`]).
+    pub fn drain_dirty_versioned(&self) -> BTreeMap<u32, (u64, Vec<u8>)> {
+        let mut out: BTreeMap<u32, (u64, Vec<u8>)> = BTreeMap::new();
+        let mut from_limbo: BTreeMap<u32, (u64, Vec<u8>)> = BTreeMap::new();
         {
             let mut limbo = self.limbo.lock();
-            out.append(&mut *limbo);
+            for (block, l) in core::mem::take(&mut *limbo) {
+                from_limbo.insert(block, (l.generation, l.data));
+            }
         }
         {
             let mut cache = self.inner.lock();
-            for (blk, entry) in cache.blocks.iter_mut() {
+            // Revalidate limbo copies against the resident copy. The cache is
+            // what reads serve and what a later flush writes, so a limbo copy
+            // that is not strictly newer must not reach the journal's home
+            // writes -- that would put an older version on the device after a
+            // newer one. When it is newer, adopt it into the cache so the
+            // resident copy and the journal payload agree.
+            for (block, (generation, data)) in core::mem::take(&mut from_limbo) {
+                match cache.blocks.get_mut(&block) {
+                    Some(entry) if entry.generation < generation => {
+                        entry.data = data.clone();
+                        entry.generation = generation;
+                        entry.dirty = false;
+                        out.insert(block, (generation, data));
+                    }
+                    Some(_) => {}
+                    None => {
+                        out.insert(block, (generation, data));
+                    }
+                }
+            }
+            for (block, entry) in cache.blocks.iter_mut() {
                 if entry.dirty {
                     entry.dirty = false;
-                    out.insert(*blk, entry.data.clone());
+                    match out.get(block).map(|(g, _)| *g) {
+                        // A newer limbo copy supersedes this cache copy: make
+                        // the cache agree with what the journal will write.
+                        Some(g) if g > entry.generation => {
+                            let data = out.get(block).unwrap().1.clone();
+                            entry.data = data;
+                            entry.generation = g;
+                        }
+                        _ => {
+                            out.insert(*block, (entry.generation, entry.data.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -98,6 +225,69 @@ impl BlockCache {
         Ok(())
     }
 
+    /// Checkpoint home write of a journal image, ordered against every
+    /// cache writeback of the same block.
+    ///
+    /// `generation` is the generation of the cache copy the image was
+    /// drained from (see [`drain_dirty_versioned`]). The decision to write
+    /// is taken while holding `writeback`, the mutex that serialises every
+    /// device write of home data, against the newest generation known for
+    /// the block: the resident copy, the limbo copy, and the durable
+    /// `written` map (which survives eviction). The device content of a
+    /// block therefore never goes backwards, and a journal image is never
+    /// written home after a newer version of the same block.
+    ///
+    /// Lock order: `writeback` -> `inner` -> `limbo`; `written` is only
+    /// ever taken on its own, never while holding any of them.
+    pub fn checkpoint_write(
+        &self,
+        block: u32,
+        generation: u64,
+        data: &[u8],
+    ) -> Result<HomeWrite, ()> {
+        let _wb = self.writeback.lock();
+        let sectors = (block as u64) * (self.block_size / 512) as u64;
+        let (resident, parked) = {
+            let cache = self.inner.lock();
+            let limbo = self.limbo.lock();
+            (
+                cache.blocks.get(&block).map(|e| e.generation),
+                limbo.get(&block).map(|l| l.generation),
+            )
+        };
+        let written = self.written.lock().get(&block).copied();
+        let newest = resident.max(parked).max(written);
+        if let Some(g) = newest {
+            if g > generation {
+                return Ok(if written.map_or(false, |w| w >= g) {
+                    HomeWrite::AlreadyNewer
+                } else {
+                    HomeWrite::HeldByCache
+                });
+            }
+        }
+        self.reader
+            .write_sectors(sectors, data)
+            .map_err(|_| ())?;
+        self.written.lock().insert(block, generation);
+        // The journal image is the home content now: a resident/limbo copy
+        // at or below it must not keep serving (or flushing) older bytes.
+        let mut cache = self.inner.lock();
+        let mut limbo = self.limbo.lock();
+        if let Some(e) = cache.blocks.get_mut(&block) {
+            if e.generation <= generation {
+                e.data.clear();
+                e.data.extend_from_slice(data);
+                e.generation = generation;
+                e.dirty = false;
+            }
+        }
+        if limbo.get(&block).map_or(false, |l| l.generation <= generation) {
+            limbo.remove(&block);
+        }
+        Ok(HomeWrite::Written)
+    }
+
     pub fn read_block(&self, block: u32, buf: &mut [u8]) -> Result<(), ()> {
         {
             let mut cache = self.inner.lock();
@@ -108,38 +298,45 @@ impl BlockCache {
             }
         }
 
-        let mut data = Vec::new();
-        data.resize(self.block_size as usize, 0);
-
-        // Read the requested block using a single multi-sector DMA transfer
-        let sectors_per_block = self.block_size / 512;
-        let start_sector = (block as u64) * (sectors_per_block as u64);
-
         // Journal limbo first: a dirty block evicted while home writes
         // are deferred lives there, not on disk yet.
-        let from_limbo = {
-            let mut limbo = self.limbo.lock();
-            match limbo.remove(&block) {
-                Some(d) => {
-                    data = d;
-                    true
+        let from_limbo = { self.limbo.lock().remove(&block) };
+        let entry = match from_limbo {
+            Some(l) => CachedBlock {
+                data: l.data,
+                dirty: true,
+                generation: l.generation,
+            },
+            None => {
+                let mut data = Vec::new();
+                data.resize(self.block_size as usize, 0);
+                // Read the requested block using a single multi-sector DMA transfer
+                let sectors_per_block = self.block_size / 512;
+                let start_sector = (block as u64) * (sectors_per_block as u64);
+                if self.reader.read_sectors(start_sector, &mut data).is_err() {
+                    return Err(());
                 }
-                None => false,
+                CachedBlock {
+                    data,
+                    dirty: false,
+                    generation: 0,
+                }
             }
         };
-        if !from_limbo {
-            self.reader.read_sectors(start_sector, &mut data).map_err(|_| ())?;
-        }
-        buf.copy_from_slice(&data);
 
         // Check if readahead is appropriate
-        let (is_sequential, mut ra_count) = {
+        let (is_sequential, ra_count) = {
             let cache = self.inner.lock();
             let seq = cache.last_block.map_or(false, |last| block == last.wrapping_add(1));
             let mut count = 0;
             if seq {
                 const READAHEAD_BLOCKS: u32 = 4;
-                while count < READAHEAD_BLOCKS && !cache.blocks.contains_key(&(block + 1 + count)) {
+                while count < READAHEAD_BLOCKS {
+                    // Never wrap past the u32 cache key space.
+                    let Some(next) = block.checked_add(1 + count) else { break };
+                    if cache.blocks.contains_key(&next) {
+                        break;
+                    }
                     count += 1;
                 }
             }
@@ -147,10 +344,11 @@ impl BlockCache {
         };
 
         let mut ra_blocks = Vec::new();
-        if !from_limbo && is_sequential && ra_count > 0 {
+        if entry.generation == 0 && is_sequential && ra_count > 0 {
             let ra_start = block + 1;
             let mut ra_data = Vec::new();
             ra_data.resize((ra_count * self.block_size) as usize, 0);
+            let sectors_per_block = self.block_size / 512;
             let ra_sector = (ra_start as u64) * (sectors_per_block as u64);
             if self.reader.read_sectors(ra_sector, &mut ra_data).is_ok() {
                 for i in 0..ra_count {
@@ -162,24 +360,43 @@ impl BlockCache {
             }
         }
 
-        // Now acquire lock to insert into cache and handle eviction
-        let to_evict = {
+        // Insert atomically: merge with any copy that appeared while the
+        // device read was in flight (a concurrent writer or a limbo
+        // re-take), keep the newest generation, and serve `buf` from the
+        // resident copy -- this reader never overwrites a newer entry.
+        let to_flush = {
             let mut cache = self.inner.lock();
-            cache.blocks.insert(block, CachedBlock { data, dirty: from_limbo });
-            cache.order.push_back(block);
+            let mut entry = entry;
+            {
+                let mut limbo = self.limbo.lock();
+                if let Some(l) = limbo.remove(&block) {
+                    if l.generation > entry.generation {
+                        entry = CachedBlock {
+                            data: l.data,
+                            dirty: true,
+                            generation: l.generation,
+                        };
+                    }
+                }
+            }
+            Self::install(&mut cache, block, entry);
+            if let Some(resident) = cache.blocks.get(&block) {
+                buf.copy_from_slice(&resident.data);
+            }
             cache.last_block = Some(block);
 
             for (bnum, bdata) in ra_blocks {
-                if !cache.blocks.contains_key(&bnum) {
-                    cache.blocks.insert(bnum, CachedBlock { data: bdata, dirty: false });
-                    cache.order.push_back(bnum);
-                }
+                Self::install(&mut cache, bnum, CachedBlock {
+                    data: bdata,
+                    dirty: false,
+                    generation: 0,
+                });
             }
 
             self.collect_evictions(&mut cache)
         };
 
-        self.flush_evicted(to_evict);
+        self.flush_blocks(&to_flush);
         Ok(())
     }
 
@@ -193,6 +410,11 @@ impl BlockCache {
         let nblocks = (buf.len() / bs) as u32;
         if nblocks == 0 {
             return Ok(());
+        }
+        // Every block in the run must be a valid u32 cache key; wrapping
+        // would silently read/insert the wrong blocks.
+        if first.checked_add(nblocks - 1).is_none() {
+            return Err(());
         }
         let sectors_per_block = (self.block_size / 512) as u64;
 
@@ -218,16 +440,21 @@ impl BlockCache {
                 let mut limbo = self.limbo.lock();
                 limbo.remove(&blk)
             };
-            if let Some(d) = limbo_data {
-                buf[off..off + bs].copy_from_slice(&d);
+            if let Some(l) = limbo_data {
                 let mut cache = self.inner.lock();
-                cache.blocks.insert(blk, CachedBlock { data: d, dirty: true });
-                cache.order.push_back(blk);
+                Self::install(&mut cache, blk, CachedBlock {
+                    data: l.data,
+                    dirty: true,
+                    generation: l.generation,
+                });
+                if let Some(resident) = cache.blocks.get(&blk) {
+                    buf[off..off + bs].copy_from_slice(&resident.data);
+                }
                 continue;
             }
             // Miss: extend or start a run.
             match miss_runs.last_mut() {
-                Some((start, count)) if *start + *count == blk => *count += 1,
+                Some((start, count)) if *start as u64 + *count as u64 == blk as u64 => *count += 1,
                 _ => miss_runs.push((blk, 1)),
             }
         }
@@ -248,19 +475,47 @@ impl BlockCache {
             }
         }
 
-        // Phase 3: insert fetched blocks, evict as needed.
-        let to_evict = {
+        // Phase 3: insert fetched blocks, evict as needed. Device copies are
+        // generation 0, so an entry that appeared while the device read was
+        // in flight always wins; when it does, `buf` is re-served from the
+        // resident copy -- the caller must never receive a device copy older
+        // than what the cache already holds (same rule as `read_block`).
+        let to_flush = {
             let mut cache = self.inner.lock();
-            for (bnum, bdata) in fetched {
-                if !cache.blocks.contains_key(&bnum) {
-                    cache.blocks.insert(bnum, CachedBlock { data: bdata, dirty: false });
-                    cache.order.push_back(bnum);
+            {
+                let mut limbo = self.limbo.lock();
+                for (bnum, bdata) in fetched {
+                    let mut entry = CachedBlock {
+                        data: bdata,
+                        dirty: false,
+                        generation: 0,
+                    };
+                    // A dirty copy parked in limbo is newer than the device.
+                    if let Some(l) = limbo.remove(&bnum) {
+                        if l.generation > entry.generation {
+                            entry = CachedBlock {
+                                data: l.data,
+                                dirty: true,
+                                generation: l.generation,
+                            };
+                        }
+                    }
+                    let entry_generation = entry.generation;
+                    let installed = Self::install(&mut cache, bnum, entry);
+                    // `buf` holds the device copy. Re-serve it unless the
+                    // installed entry *is* that device copy (generation 0).
+                    if !installed || entry_generation != 0 {
+                        if let Some(resident) = cache.blocks.get(&bnum) {
+                            let off = ((bnum - first) as usize) * bs;
+                            buf[off..off + bs].copy_from_slice(&resident.data);
+                        }
+                    }
                 }
             }
             cache.last_block = Some(first + nblocks - 1);
             self.collect_evictions(&mut cache)
         };
-        self.flush_evicted(to_evict);
+        self.flush_blocks(&to_flush);
         Ok(())
     }
 
@@ -268,43 +523,127 @@ impl BlockCache {
         let mut data = Vec::new();
         data.extend_from_slice(buf);
 
-        let to_evict = {
+        let to_flush = {
             let mut cache = self.inner.lock();
-            let fresh = !cache.blocks.contains_key(&block);
-            cache.blocks.insert(block, CachedBlock { data, dirty: true });
-            if fresh {
-                cache.order.push_back(block);
-            }
+            // Stamp the write while holding the cache lock: stamp order then
+            // *is* install order, so the limbo copy removed below -- it can
+            // only have been created under an earlier lock hold -- is always
+            // older than this write. A newer dirty version is never dropped
+            // and an older write can never install over it.
+            let generation = self.next_generation();
+            // This write is the newest version: any limbo copy is older and
+            // must not survive to be flushed later. Lock order everywhere is
+            // cache -> limbo.
+            let _ = self.limbo.lock().remove(&block);
+            Self::install(&mut cache, block, CachedBlock {
+                data,
+                dirty: true,
+                generation,
+            });
             cache.last_block = Some(block);
             self.collect_evictions(&mut cache)
         };
 
-        self.flush_evicted(to_evict);
+        self.flush_blocks(&to_flush);
         Ok(())
     }
 
-    fn collect_evictions(&self, cache: &mut CacheInner) -> Vec<(u64, Vec<u8>)> {
+    /// Evict LRU entries until the cache is within its bound. Dirty entries
+    /// always move to limbo (newest generation wins) so there is exactly one
+    /// authoritative copy per block; non-deferred evictions are returned for
+    /// an immediate write-back.
+    fn collect_evictions(&self, cache: &mut CacheInner) -> Vec<u32> {
         let mut to_flush = Vec::new();
-        let sectors_per_block = self.block_size / 512;
-        while cache.blocks.len() > MAX_CACHED_BLOCKS {
+        // Bound the scan: stale `order` entries (blocks already removed)
+        // must not make this loop unbounded.
+        let mut remaining = cache.order.len();
+        while cache.blocks.len() > MAX_CACHED_BLOCKS && remaining > 0 {
+            remaining -= 1;
             let Some(oldest) = cache.order.pop_front() else { break };
             let Some(cached) = cache.blocks.remove(&oldest) else { continue };
             if cached.dirty {
-                if self.defer_dirty() {
-                    // Journal owns the home write: park it in limbo.
-                    self.limbo.lock().insert(oldest, cached.data);
-                } else {
-                    let start_sector = (oldest as u64) * (sectors_per_block as u64);
-                    to_flush.push((start_sector, cached.data));
+                {
+                    let mut limbo = self.limbo.lock();
+                    let keep_existing = matches!(
+                        limbo.get(&oldest),
+                        Some(existing) if existing.generation >= cached.generation
+                    );
+                    if !keep_existing {
+                        limbo.insert(oldest, LimboBlock {
+                            data: cached.data,
+                            generation: cached.generation,
+                        });
+                    }
+                }
+                if !self.defer_dirty() {
+                    to_flush.push(oldest);
                 }
             }
         }
         to_flush
     }
 
-    fn flush_evicted(&self, to_flush: Vec<(u64, Vec<u8>)>) {
-        for (start_sector, data) in to_flush {
-            let _ = self.reader.write_sectors(start_sector, &data);
+    /// Write the newest copy of each block in `blocks` to its home
+    /// location. Serialised by `writeback`, and the copy written is chosen
+    /// under the cache/limbo locks: an older version is never written after
+    /// a newer one.
+    fn flush_blocks(&self, blocks: &[u32]) {
+        if blocks.is_empty() {
+            return;
+        }
+        let _wb = self.writeback.lock();
+        let sectors_per_block = (self.block_size / 512) as u64;
+        for &block in blocks {
+            if self.defer_dirty() {
+                // The journal took ownership of home writes: leave the rest
+                // parked in limbo for drain_dirty/checkpoint.
+                return;
+            }
+            // Durable device generation for this block (survives eviction).
+            // Taken on its own, never while holding inner/limbo.
+            let already_written = self.written.lock().get(&block).copied();
+            let write = {
+                let mut cache = self.inner.lock();
+                let cache_gen = cache.blocks.get(&block).map(|e| e.generation);
+                let mut limbo = self.limbo.lock();
+                match limbo.get(&block).map(|l| l.generation) {
+                    Some(limbo_gen) if cache_gen.map_or(true, |cg| limbo_gen >= cg) => {
+                        let l = limbo.remove(&block).unwrap();
+                        // Drop the older cache copy (if any) so it can never
+                        // be flushed after this one.
+                        if cache_gen.is_some() {
+                            cache.blocks.remove(&block);
+                        }
+                        // A newer version is already on the device: this
+                        // limbo copy is superseded, never write it.
+                        if already_written.map_or(true, |w| w < l.generation) {
+                            Some((l.generation, l.data))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(_) => {
+                        // A newer cache copy supersedes this limbo entry.
+                        limbo.remove(&block);
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some((generation, data)) = write {
+                if self
+                    .reader
+                    .write_sectors((block as u64) * sectors_per_block, &data)
+                    .is_err()
+                {
+                    // Keep the dirt for the next sync instead of losing it --
+                    // and never shadow a newer copy: `restore_dirty` keeps the
+                    // newest version per block in cache or limbo.
+                    self.restore_dirty(block, generation, data);
+                } else {
+                    self.written.lock().insert(block, generation);
+                }
+            }
         }
     }
 
@@ -313,32 +652,122 @@ impl BlockCache {
             // The journal layer owns flush ordering (commit -> checkpoint).
             return Ok(());
         }
-        let mut to_flush = {
+        // Serialise with every other writeback of this cache and snapshot
+        // while holding it: a newer version can then only be written by a
+        // later mutex holder, never before an older one.
+        let _wb = self.writeback.lock();
+        // Re-check under the guard: `sync_deferred_exclusive` toggles defer
+        // off while it holds `writeback`, so a sync that waited out that
+        // window must not flush when the mode was restored to deferred.
+        if self.defer_dirty() {
+            return Ok(());
+        }
+        self.sync_locked()
+    }
+
+    /// Flush the cache with deferred home-write mode temporarily off, while
+    /// holding `writeback` across the toggle. The journal's post-checkpoint
+    /// window (drain -> commit -> checkpoint -> flush) must not let an
+    /// eviction or another sync slip in between with defer off: the toggle
+    /// and the flush are one critical section against every other writeback.
+    pub fn sync_deferred_exclusive(&self) -> Result<(), ()> {
+        let _wb = self.writeback.lock();
+        let was = self.defer_dirty.swap(false, Ordering::AcqRel);
+        let r = self.sync_locked();
+        self.defer_dirty.store(was, Ordering::Release);
+        r
+    }
+
+    /// Body of [`sync`] / [`sync_deferred_exclusive`]; the caller holds
+    /// `writeback`.
+    fn sync_locked(&self) -> Result<(), ()> {
+        let mut to_flush: BTreeMap<u32, (u64, Vec<u8>)> = BTreeMap::new();
+        {
             let mut cache = self.inner.lock();
-            let sectors_per_block = self.block_size / 512;
-            let mut list = Vec::new();
-            for (block, cached) in cache.blocks.iter_mut() {
-                if cached.dirty {
-                    let start_sector = (*block as u64) * (sectors_per_block as u64);
-                    list.push((start_sector, cached.data.clone()));
-                    cached.dirty = false;
+            let mut limbo = self.limbo.lock();
+            for (block, entry) in cache.blocks.iter_mut() {
+                if entry.dirty {
+                    entry.dirty = false;
+                    to_flush.insert(*block, (entry.generation, entry.data.clone()));
                 }
             }
-            list
-        };
-        // Any limbo residents (defer was on when they were evicted) flush
-        // now that defer is off.
-        {
-            let sectors_per_block = self.block_size / 512;
-            let taken = core::mem::take(&mut *self.limbo.lock());
-            for (blk, data) in taken {
-                to_flush.push(((blk as u64) * (sectors_per_block as u64), data));
+            for (block, l) in core::mem::take(&mut *limbo) {
+                // Revalidate under the locks: only a limbo copy that is
+                // strictly newer than every other known copy may be queued.
+                // A newer resident copy (dirty stays dirty, clean stays
+                // clean) is left untouched -- writing the older limbo copy
+                // after it would resurrect an old version on the device.
+                let queued = to_flush.get(&block).map(|(g, _)| *g);
+                let resident = cache.blocks.get(&block).map(|e| e.generation);
+                if queued.max(resident).map_or(true, |g| l.generation > g) {
+                    // The limbo copy is the newest: adopt it into the
+                    // cache so later reads cannot serve the older one.
+                    if let Some(entry) = cache.blocks.get_mut(&block) {
+                        if entry.generation < l.generation {
+                            entry.data = l.data.clone();
+                            entry.generation = l.generation;
+                            entry.dirty = false;
+                        }
+                    }
+                    to_flush.insert(block, (l.generation, l.data));
+                }
             }
         }
 
-        for (start_sector, data) in to_flush {
-            self.reader.write_sectors(start_sector, &data).map_err(|_| ())?;
+        let sectors_per_block = (self.block_size / 512) as u64;
+        let mut failed = false;
+        for (block, (generation, data)) in to_flush {
+            // A newer version is already on the device (written by an
+            // earlier holder, possibly evicted since): this snapshot is
+            // superseded -- writing it would regress the device.
+            if self
+                .written
+                .lock()
+                .get(&block)
+                .copied()
+                .map_or(false, |w| w >= generation)
+            {
+                continue;
+            }
+            if self
+                .reader
+                .write_sectors((block as u64) * sectors_per_block, &data)
+                .is_err()
+            {
+                self.restore_dirty(block, generation, data);
+                failed = true;
+            } else {
+                self.written.lock().insert(block, generation);
+            }
         }
-        Ok(())
+        if failed {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Put a dirty copy that could not be written back, keeping the newest
+    /// version per block.
+    fn restore_dirty(&self, block: u32, generation: u64, data: Vec<u8>) {
+        let mut cache = self.inner.lock();
+        if let Some(entry) = cache.blocks.get_mut(&block) {
+            if entry.generation == generation && !entry.dirty {
+                entry.dirty = true;
+            } else if entry.generation < generation {
+                entry.data = data;
+                entry.generation = generation;
+                entry.dirty = true;
+            }
+            return;
+        }
+        let mut limbo = self.limbo.lock();
+        let keep_existing = matches!(
+            limbo.get(&block),
+            Some(existing) if existing.generation >= generation
+        );
+        if !keep_existing {
+            limbo.insert(block, LimboBlock { data, generation });
+        }
     }
 }
