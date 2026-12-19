@@ -1,0 +1,23 @@
+# 20-login.toml -- console login (getty) for DragOS.
+#
+# Replaces the old 20-mywima.toml: draginit no longer starts the compositor
+# directly. /usr/bin/login runs on the console as root, authenticates the
+# user against /etc/passwd + /etc/shadow, drops to that account's uid/gid and
+# execs /usr/bin/start-session, which starts mywima and foot as that user.
+# (Merge this with the removal of 20-mywima.toml and 25-foot.toml.)
+[daemon]
+name = "login"
+# Via sh: pin stdio to the console VT explicitly (inherited fds were the
+# open question) and drop a serial marker so the unit's start is observable
+# from the host.
+path = "/bin/sh"
+args = ["-c", "echo LOGIN-UNIT-UP >/dev/ttyS0; exec /usr/bin/login </dev/tty0 >/dev/tty0 2>&1"]
+# The graphical session needs the bus and seatd, so gate the login prompt
+# on them (draginit starts units in dependency order, then falls back).
+need = ["dbus-daemon", "seatd"]
+# Root: login reads /etc/shadow before it setuids to the chosen account.
+uid = 0
+gid = 0
+# One-shot: draginit has no getty respawn loop, and restarting a finished
+# session forever would fight the user. A fresh login is a fresh boot/prompt.
+restart = "never"

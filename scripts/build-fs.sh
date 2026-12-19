@@ -47,7 +47,7 @@ EOF
 # Root account password is "dragos"; the user account is locked (*).
 cat << 'EOF' > "$STAGING"/etc/shadow
 root:$6$BY0bhFx6PgxcyWG3$6cikara4DPvlj84NGoyaRsrfyD4TdxF/PWWsmFG81dpjWBLOSDWRfjG51h32693gGHMwLeCppGSYWxk3tD3Rl0:19645:0:99999:7:::
-user:*:19645:0:99999:7:::
+user:$6$FdzuxzlENplIITZz$cTxZ47hqaOoPb0jUc5dlxLcy2Qx705SHF0h9lbGhoCWXyL3t/fdh/ZhSzCrJxeDsIQpa7GKtjs.XMMA5qSNZY0:19645:0:99999:7:::
 EOF
 chmod 640 "$STAGING/etc/shadow" 2>/dev/null || true
 
@@ -257,6 +257,22 @@ for f in /usr/share/fonts/noto/NotoSans-Regular.ttf /usr/share/fonts/noto/NotoSa
     [ -f "$f" ] && cp -L "$f" "$STAGING"/usr/share/fonts/
 done
 
+# Shared MIME database: GTK's icon loading consults it ("pixbuf loaders or the
+# mime database could not be found" -> gtkiconhelper assertion -> firefox
+# aborts). Only the generated cache and the glob/icon tables are needed.
+if [ -f /usr/share/mime/mime.cache ]; then
+    mkdir -p "$STAGING"/usr/share/mime
+    cp -p /usr/share/mime/mime.cache "$STAGING"/usr/share/mime/ 2>/dev/null || true
+    cp -p /usr/share/mime/globs2 "$STAGING"/usr/share/mime/ 2>/dev/null || true
+    cp -p /usr/share/mime/icons "$STAGING"/usr/share/mime/ 2>/dev/null || true
+    cp -p /usr/share/mime/generic-icons "$STAGING"/usr/share/mime/ 2>/dev/null || true
+    cp -p /usr/share/mime/types "$STAGING"/usr/share/mime/ 2>/dev/null || true
+fi
+# The /etc/fonts/conf.d symlinks point into /usr/share/fontconfig/conf.default,
+# which the host layout provides separately from /etc/fonts: stage it too, or
+# every conf.d entry dangles and fontconfig logs "partial character" errors.
+mkdir -p "$STAGING"/usr/share/fontconfig/conf.default
+cp -L /usr/share/fontconfig/conf.default/*.conf "$STAGING"/usr/share/fontconfig/conf.default/ 2>/dev/null || true
 # Create fontconfig .uuid files so fontconfig trusts font directories.
 echo "dragos-fonts-uuid-00000000-0000-0000-0000-000000000001" > "$STAGING"/usr/share/fonts/.uuid
 for d in "$STAGING"/usr/share/fonts/*/; do
@@ -605,6 +621,45 @@ fi
 for drv in libdril_dri.so kms_swrast_dri.so swrast_dri.so virtio_gpu_dri.so vkms_dri.so; do
     [ -f "/usr/lib/dri/$drv" ] && cp -L "/usr/lib/dri/$drv" "$STAGING"/usr/lib/dri/
 done
+# gdk-pixbuf loaders (+ generated cache): GTK aborts at startup without them
+# ("could not load a pixbuf ... pixbuf loaders or the mime database could not
+# be found" -> gtkiconhelper assertion -> mozalloc_abort), which is what was
+# killing firefox in the session before it ever reached its own code.
+GDK_PIXBUF_DIR=/usr/lib/gdk-pixbuf-2.0/2.10.0
+if [ -d "$GDK_PIXBUF_DIR/loaders" ]; then
+    mkdir -p "$STAGING$GDK_PIXBUF_DIR/loaders"
+    for l in "$GDK_PIXBUF_DIR"/loaders/*.so; do
+        [ -f "$l" ] && cp -L "$l" "$STAGING$GDK_PIXBUF_DIR/loaders/"
+    done
+    if command -v gdk-pixbuf-query-loaders >/dev/null; then
+        gdk-pixbuf-query-loaders "$STAGING$GDK_PIXBUF_DIR"/loaders/*.so > "$STAGING$GDK_PIXBUF_DIR/loaders.cache" 2>/dev/null || true
+        # The query tool records the paths it was given. At runtime the tree
+        # lives at /, not at $STAGING, so a cache with staging paths names
+        # nothing: gdk-pixbuf reports Config { image_loader: {}, ... } and GTK
+        # aborts on the first icon. Strip the staging prefix.
+        sed -i "s|$STAGING||g" "$STAGING$GDK_PIXBUF_DIR/loaders.cache" 2>/dev/null || true
+    fi
+fi
+
+# Glycin loaders: gdk-pixbuf 2.44 has no builtin PNG - it delegates to glycin,
+# whose loaders are external executables registered by conf.d/*.conf. Without
+# them GTK cannot decode even its own GResource icons (gdk-pixbuf
+# CORRUPT_IMAGE -> gtkiconhelper assertion -> abort). Only image-rs is staged:
+# it covers PNG/JPEG/GIF/WebP; the heif/jxl/svg backends are dead weight here.
+GLYCIN_CONF_DIR=/usr/share/glycin-loaders/2+/conf.d
+GLYCIN_BIN_DIR=/usr/lib/glycin-loaders/2+
+if [ -f "$GLYCIN_CONF_DIR/glycin-image-rs.conf" ]; then
+    mkdir -p "$STAGING$GLYCIN_CONF_DIR"
+    cp -L "$GLYCIN_CONF_DIR/glycin-image-rs.conf" "$STAGING$GLYCIN_CONF_DIR/" 2>/dev/null || true
+fi
+if [ -x "$GLYCIN_BIN_DIR/glycin-image-rs" ]; then
+    mkdir -p "$STAGING$GLYCIN_BIN_DIR"
+    cp -L "$GLYCIN_BIN_DIR/glycin-image-rs" "$STAGING$GLYCIN_BIN_DIR/" 2>/dev/null || true
+    chmod +x "$STAGING$GLYCIN_BIN_DIR/glycin-image-rs" 2>/dev/null || true
+    for glib in $(ldd "$GLYCIN_BIN_DIR/glycin-image-rs" 2>/dev/null | grep -o '/[^ ]*' || true); do
+        [ -f "$glib" ] && cp -L "$glib" "$STAGING/usr/lib/$(basename "$glib")" 2>/dev/null || true
+    done
+fi
 
 # GL probe apps (mesa-demos) + their libs missing from the base list.
 # es2gears_wayland is the Wayland-native GLES2 proof app (no X server needed).
@@ -699,6 +754,41 @@ if [ -f "$MYWIMA_DIR/Cargo.toml" ]; then
     fi
 fi
 
+# Firefox runs on the GPU GL stack (virpipe over virtio-gpu) even when the
+# compositor is on softpipe for display: llvmpipe's JIT crashes firefox with
+# the shared wild-gather fault, and softpipe is far too slow for a browser.
+# /usr/local/bin comes first in the session PATH.
+mkdir -p "$STAGING/usr/local/bin"
+cat << 'WRAP' > "$STAGING/usr/local/bin/firefox"
+#!/bin/sh
+# virpipe: GPU GL over virtio-gpu (llvmpipe's JIT crashes firefox, softpipe
+# is too slow). Preloads: the atk bridge (libgtk-3 references
+# atk_bridge_adaptor_init lazily) and libXdamage (libgdk-3 NEEDs it but
+# XPCOMGlueLoad resolves libmozgtk with immediate binding, so a
+# dlopen-local dependency scope reports "undefined symbol: XDamageCreate").
+GALLIUM_DRIVER=virpipe
+export GALLIUM_DRIVER
+# Prefer firefox's own bundled library set (NSS/NSPR/sqlite/xul ...) over
+# the system copies in /usr/lib: they ship as a matched set, and mixing the
+# two trips ld.so's _dl_check_map_versions assertion (dl-version.c:204
+# "needed != NULL") now that /proc/self/exe lets firefox find its own dir.
+LD_LIBRARY_PATH="/usr/lib/firefox${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+LD_PRELOAD="libatk-bridge-2.0.so.0 libXdamage.so.1 libXfixes.so.3 libXcursor.so.1 libXrandr.so.2 libXcomposite.so.1 libXinerama.so.1"
+export LD_PRELOAD
+# Sandbox off: DragOS does not provide the seccomp/user-ns surface Firefox's
+# content, GPU, GMP and RDD sandboxes need. Env vars only - firefox-bin has no
+# --no-sandbox flag (checked with --help), so passing one would just become a
+# bogus argument.
+MOZ_DISABLE_CONTENT_SANDBOX=1
+MOZ_DISABLE_GMP_SANDBOX=1
+MOZ_DISABLE_RDD_SANDBOX=1
+MOZ_DISABLE_GPU_SANDBOX=1
+export MOZ_DISABLE_CONTENT_SANDBOX MOZ_DISABLE_GMP_SANDBOX MOZ_DISABLE_RDD_SANDBOX MOZ_DISABLE_GPU_SANDBOX
+exec /usr/lib/firefox/firefox-bin "$@"
+WRAP
+chmod +x "$STAGING/usr/local/bin/firefox"
+
 if [ -f /home/jyash8/Projects/mywima/target/release/mywima ]; then
     mkdir -p "$STAGING"/usr/bin
     cp -p /home/jyash8/Projects/mywima/target/release/mywima "$STAGING"/usr/bin/mywima
@@ -714,6 +804,21 @@ elif [ -f /home/jyash8/Projects/drag_os/esp/efi/boot/mywima ]; then
     cp -p /home/jyash8/Projects/drag_os/esp/efi/boot/mywima "$STAGING"/usr/bin/mywima
     chmod +x "$STAGING"/usr/bin/mywima
     stage_bin_with_libs "/home/jyash8/Projects/drag_os/esp/efi/boot/mywima"
+fi
+# login(1) + per-user session launcher (userspace/login/). Dynamic link is
+# required: this host has no static libcrypt (only libcrypt.so), and the guest
+# stages the same shared library for dropbear/openssh already.
+if [ -f "$ROOT/userspace/login/login.c" ]; then
+    if gcc -O2 -o /tmp/opencode/dragos-login "$ROOT/userspace/login/login.c" -lcrypt 2>/dev/null; then
+        cp -p /tmp/opencode/dragos-login "$STAGING/usr/bin/login"
+        cp -p /tmp/opencode/dragos-login "$STAGING/bin/login"
+        echo "[build-fs] login built from source"
+    fi
+fi
+if [ -f "$ROOT/userspace/login/start-session.sh" ]; then
+    cp -p "$ROOT/userspace/login/start-session.sh" "$STAGING/usr/bin/start-session"
+    cp -p "$ROOT/userspace/login/start-session.sh" "$STAGING/bin/start-session"
+    chmod +x "$STAGING/usr/bin/start-session" "$STAGING/bin/start-session"
 fi
 
 # sdl_vulkan_test: SDL2 + Vulkan render test (verifies end-to-end 3D accel:
@@ -912,8 +1017,10 @@ path = "/bin/sh"
 # WebKitWebProcess) inherit dbus-daemon's stderr, and draginit does not
 # redirect daemon stdio. Without this their crash/assert output is lost.
 args = ["-c", "exec /usr/bin/dbus-daemon --config-file=/usr/share/dbus-1/session.conf --address=unix:path=/run/user/1000/bus --nosyslog --nopidfile >/dev/ttyS0 2>&1"]
-uid = 1000
-gid = 1000
+# Runs as root: under the uid-1000/seatd session libinput sees no input
+# devices at all (no DeviceAdded; zero callbacks), while the root direct
+# session gets keyboard/pointer events. XDG_RUNTIME_DIR stays /run/user/1000
+# so the uid-1000 clients (foot) can reach the socket.
 delay_ms = 0
 restart = "never"
 restart_delay_ms = 2000
@@ -951,10 +1058,24 @@ wait_path = "/run/seatd.sock"
 wait_timeout_ms = 3000
 EOF
 
+# Console login (getty-style) instead of starting the compositor directly:
+# draginit runs /usr/bin/login on the console; after authentication it drops
+# to the account's uid/gid and execs /usr/bin/start-session, which starts
+# mywima + foot AS THAT USER (the Linux desktop-session shape).
+if [ -f "$ROOT/userspace/login/20-login.toml" ]; then
+    cp -p "$ROOT/userspace/login/20-login.toml" "$STAGING/etc/draginit/20-login.toml"
+    rm -f "$STAGING/etc/draginit/20-mywima.toml" "$STAGING/etc/draginit/25-foot.toml"
+else
 cat << 'EOF' > "$STAGING"/etc/draginit/20-mywima.toml
 [daemon]
 name = "mywima"
-path = "/usr/bin/mywima"
+# --kms is the mode every passing test uses (kms_fault); without it mywima
+# takes its nested-compositor default and exits 1 when no parent display
+# exists. Output is redirected to the serial port because a daemon's stdout
+# is the VT, invisible to the harness -- and its startup errors were
+# otherwise unreadable.
+path = "/bin/sh"
+args = ["-c", "exec /usr/bin/mywima --kms > /dev/ttyS0 2>&1"]
 uid = 1000
 gid = 1000
 need = ["dbus-daemon", "seatd"]
@@ -970,11 +1091,27 @@ GBM_BACKENDS_PATH = "/usr/lib/gbm"
 LD_LIBRARY_PATH = "/lib:/usr/lib"
 LIBGL_DEBUG = "verbose"
 MESA_DEBUG = "1"
+# llvmpipe AVX2 gather codegen crashes the JIT with a wild read
+# (also on -smp 1). 128-bit vectors reduce it; harmless for virgl.
+LP_NATIVE_VECTOR_WIDTH = "128"
+# Force the software GL driver even when the virtio-gpu is present:
+# the virgl scanout content stays black in this VM while the software
+# path is known to draw (wallpaper rendered), and a swrast render into a
+# 2D dumb buffer is also host-visible. Removed once virgl content is fixed.
+MESA_LOADER_DRIVER_OVERRIDE = "swrast"
+# Per-frame damage diagnostics ([kms-damage] lines on the serial console).
+MYWIMA_DAMAGE_LOG = "1"
+# softpipe: Mesa's non-JIT software rasterizer. The llvmpipe JIT has been
+# observed executing wild gathers (corrupted data) intermittently; softpipe
+# trades speed for avoiding that JIT entirely.
+GALLIUM_DRIVER = "softpipe"
 XDG_RUNTIME_DIR = "/run/user/1000"
 WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 EOF
+fi
 
+if [ ! -f "$STAGING"/etc/draginit/20-login.toml ]; then
 cat << 'EOF' > "$STAGING"/etc/draginit/25-foot.toml
 [daemon]
 name = "foot"
@@ -989,6 +1126,7 @@ restart = "never"
 WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
 XDG_RUNTIME_DIR = "/run/user/1000"
 EOF
+fi
 
 # cat << 'EOF' > "$STAGING"/etc/draginit/32-netsurf.toml
 # [daemon]
@@ -1016,6 +1154,7 @@ EOF
 # LANG = "C.UTF-8"
 # LC_ALL = "C.UTF-8"
 # EOF
+if [ ! -f "$STAGING"/etc/draginit/20-login.toml ]; then
 cat << 'EOF' > "$STAGING"/etc/draginit/35-firefox.toml
 [daemon]
 name = "firefox"
@@ -1040,6 +1179,7 @@ LD_LIBRARY_PATH = "/usr/lib/firefox:/usr/lib:/lib"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 G_DEBUG = "fatal-warnings=0,fatal-criticals=0"
 EOF
+fi
 # Optional niri session (DRAGOS_NIRI_SESSION=1 at build time): replace the
 # mywima+foot units with niri as the session compositor, for screenshot /
 # bring-up runs. Default builds are unchanged.
@@ -1592,7 +1732,24 @@ fi
 
 # Three small probes below share one build/stage shape: compile static,
 # stage at /usr/bin/<name> and /<name>.
-for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe; do
+# webkit_mini: WebKitGTK launcher -- DYNAMIC on purpose (WebKit ships no
+# static libs), so it cannot go through the static probe loop below.
+# Runs on the mywima Wayland session; see artifacts/ports/WEBKIT-MINI-IMPL.md.
+if [ -f "$ROOT/initrd/webkit_mini.c" ] && command -v gcc >/dev/null 2>&1 \
+   && pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null; then
+  if gcc -O2 -o /tmp/opencode/webkit_mini "$ROOT/initrd/webkit_mini.c" \
+       $(pkg-config --cflags --libs webkit2gtk-4.1 gtk+-3.0) 2>/dev/null; then
+    chmod +x /tmp/opencode/webkit_mini
+    cp -p /tmp/opencode/webkit_mini "$ROOT/initrd/webkit_mini"
+    cp -p /tmp/opencode/webkit_mini "$STAGING/usr/bin/webkit_mini"
+    cp -p /tmp/opencode/webkit_mini "$STAGING/webkit_mini"
+    stage_bin_with_libs /tmp/opencode/webkit_mini
+    echo "[build-fs] webkit_mini built from source (host gcc, dynamic)"
+  else
+    echo "[build-fs] WARNING: could not build webkit_mini" >&2
+  fi
+fi
+for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -pthread -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -1635,6 +1792,30 @@ fi
 # Atomic modeset + page flip + event guest probe.
 # Verifies TEST_ONLY no-op, real commit applies fb, and flip-complete event
 # drains with matching user_data.
+if [ -f "$ROOT/initrd/input_r4_probe.c" ]; then
+  gcc -O2 -static -o "$ROOT/initrd/input_r4_probe" "$ROOT/initrd/input_r4_probe.c" 2>/dev/null \
+    && chmod +x "$ROOT/initrd/input_r4_probe" \
+    && cp -p "$ROOT/initrd/input_r4_probe" "$STAGING/usr/bin/input_r4_probe" \
+    && cp -p "$ROOT/initrd/input_r4_probe" "$STAGING/bin/input_r4_probe" \
+    && echo "[build-fs] input_r4_probe built from source"
+fi
+
+if [ -f "$ROOT/initrd/epoll_nest.c" ]; then
+  gcc -O2 -static -o "$ROOT/initrd/epoll_nest" "$ROOT/initrd/epoll_nest.c" 2>/dev/null \
+    && chmod +x "$ROOT/initrd/epoll_nest" \
+    && cp -p "$ROOT/initrd/epoll_nest" "$STAGING/usr/bin/epoll_nest" \
+    && cp -p "$ROOT/initrd/epoll_nest" "$STAGING/bin/epoll_nest" \
+    && echo "[build-fs] epoll_nest built from source"
+fi
+
+if [ -f "$ROOT/initrd/filecheck.c" ]; then
+  gcc -O2 -static -o "$ROOT/initrd/filecheck" "$ROOT/initrd/filecheck.c" 2>/dev/null \
+    && chmod +x "$ROOT/initrd/filecheck" \
+    && cp -p "$ROOT/initrd/filecheck" "$STAGING/usr/bin/filecheck" \
+    && cp -p "$ROOT/initrd/filecheck" "$STAGING/bin/filecheck" \
+    && echo "[build-fs] filecheck built from source"
+fi
+
 if [ -f "$ROOT/initrd/atomicprobe.c" ]; then
   gcc -O2 -o "/tmp/opencode/atomicprobe" "$ROOT/initrd/atomicprobe.c" -lrt 2>/dev/null \
     && chmod +x "/tmp/opencode/atomicprobe" \
@@ -2158,6 +2339,36 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null \
       debugfs -w -R "write $STAGING/usr/lib/dri/$f /usr/lib/dri/$f" "$ROOT/disk.img" >/dev/null 2>&1
     done
   fi
+  if [ -d "$STAGING/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
+    debugfs -w -R "mkdir /usr/lib/gdk-pixbuf-2.0" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "mkdir /usr/lib/gdk-pixbuf-2.0/2.10.0" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "mkdir /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    for f in $(ls "$STAGING"/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders); do
+      debugfs -w -R "rm /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $STAGING/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/$f /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/$f" "$ROOT/disk.img" >/dev/null 2>&1
+    done
+  fi
+  if [ -f "$STAGING/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" ]; then
+    debugfs -w -R "rm /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" "$ROOT/disk.img" >/dev/null 2>&1
+  fi
+  # Glycin loader (the real PNG decoder behind gdk-pixbuf 2.44): the flat
+  # $STAGING/usr/lib/* batch skips directories, so like the GIO module below
+  # it needs a dedicated sync or GTK aborts on its own GResource icons.
+  debugfs -w -R "mkdir /usr/lib/glycin-loaders" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "mkdir /usr/lib/glycin-loaders/2+" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -x "$STAGING/usr/lib/glycin-loaders/2+/glycin-image-rs" ]; then
+    debugfs -w -R "rm /usr/lib/glycin-loaders/2+/glycin-image-rs" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/lib/glycin-loaders/2+/glycin-image-rs /usr/lib/glycin-loaders/2+/glycin-image-rs" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "sif /usr/lib/glycin-loaders/2+/glycin-image-rs mode 0100755" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
+  debugfs -w -R "mkdir /usr/share/glycin-loaders" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "mkdir /usr/share/glycin-loaders/2+" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "mkdir /usr/share/glycin-loaders/2+/conf.d" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -f "$STAGING/usr/share/glycin-loaders/2+/conf.d/glycin-image-rs.conf" ]; then
+    debugfs -w -R "rm /usr/share/glycin-loaders/2+/conf.d/glycin-image-rs.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/share/glycin-loaders/2+/conf.d/glycin-image-rs.conf /usr/share/glycin-loaders/2+/conf.d/glycin-image-rs.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
   # GLib TLS GIO module (staged into $STAGING/usr/lib/gio/modules in the
   # firefox block above). The flat $STAGING/usr/lib/* BATCH loops skip
   # directories, so without this dedicated sync (mirroring gbm/dri) the
@@ -2227,6 +2438,16 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null \
         echo "write $f /lib64/$bname"
       fi
     done
+    # usr-merge style dedupe: the loops above write every staged library to
+    # BOTH /lib and /usr/lib as separate inodes. ld.so can then map one
+    # soname twice and abort (_dl_check_map_versions: needed != NULL), which
+    # is what kills firefox. The /usr/lib copies are authoritative; drop the
+    # /lib duplicates (the default loader search still covers /usr/lib).
+    if [ -d "$STAGING/lib" ]; then
+      for f in $(ls "$STAGING"/lib); do
+        echo "rm /lib/$f"
+      done
+    fi
     for f in "$STAGING"/etc/*; do
       if [ -f "$f" ]; then
         bname=$(basename "$f")
@@ -2250,7 +2471,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null \
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap filecheck epoll_nest login start-session webkit_mini; do
       # Symlinks must be created as symlinks: debugfs write materializes
       # the target content as a regular file, breaking /proc/self/exe
       # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
@@ -2362,14 +2583,14 @@ _manifest_sig_new() {
     awk -F '\t' -v p="$1" '$1==p {print $2":"$3; exit}' "$ROOT/.build-fs.manifest.new"
 }
 
-  for f in fork_test clone_test sig_test test_musl test_tokio hello \
+  for f in webkit_mini fork_test clone_test sig_test test_musl test_tokio hello \
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test mountapi_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe alsa_core_probe shebang_probe.sh nginx; do
+           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe alsa_core_probe shebang_probe.sh nginx; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
@@ -2437,6 +2658,52 @@ _manifest_sig_new() {
   debugfs -w -R "mkdir /etc/mpv" "$ROOT/disk.img" >/dev/null 2>&1 || true
   [ -f "$STAGING/etc/mpv/mpv.conf" ] && { debugfs -w -R "rm /etc/mpv/mpv.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/etc/mpv/mpv.conf /etc/mpv/mpv.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true; }
   debugfs -w -R "mkdir /etc/fonts" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  # The sync only WRITES files: units deleted from staging survive in the
+  # image forever. With console login in charge, the old direct-start units
+  # must actually disappear or draginit starts foot/firefox with no session.
+  if [ -f "$STAGING/etc/draginit/20-login.toml" ]; then
+    for stale in 20-mywima 25-foot 35-firefox; do
+      debugfs -w -R "rm /etc/draginit/$stale.toml" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    done
+  fi
+  # Fonts staged into $STAGING/usr/share/fonts were in the manifest but never
+  # written to disk.img (the BATCH loops above only cover /lib, /usr/lib,
+  # /etc flat files): the guest booted with NO fonts, fontconfig fell back to
+  # nothing and foot's cell metrics collapsed (num_rows=0 -> its window never
+  # mapped). Sync them, plus the conf.default files the /etc/fonts/conf.d
+  # symlinks point at.
+  if [ -f "$STAGING/usr/local/bin/firefox" ]; then
+    debugfs -w -R "mkdir /usr/local" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "mkdir /usr/local/bin" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "rm /usr/local/bin/firefox" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $STAGING/usr/local/bin/firefox /usr/local/bin/firefox" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "sif /usr/local/bin/firefox mode 0100755" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  fi
+  debugfs -w -R "mkdir /usr/share/mime" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -d "$STAGING/usr/share/mime" ]; then
+    for f in $(ls "$STAGING/usr/share/mime"); do
+      [ -f "$STAGING/usr/share/mime/$f" ] || continue
+      debugfs -w -R "rm /usr/share/mime/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $STAGING/usr/share/mime/$f /usr/share/mime/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    done
+  fi
+  debugfs -w -R "mkdir /usr/share/fonts" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -d "$STAGING/usr/share/fonts" ]; then
+    for f in $(ls "$STAGING/usr/share/fonts"); do
+      [ -f "$STAGING/usr/share/fonts/$f" ] || continue
+      debugfs -w -R "rm /usr/share/fonts/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $STAGING/usr/share/fonts/$f /usr/share/fonts/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    done
+  fi
+  debugfs -w -R "mkdir /usr/share/fontconfig" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  debugfs -w -R "mkdir /usr/share/fontconfig/conf.default" "$ROOT/disk.img" >/dev/null 2>&1 || true
+  if [ -d "$STAGING/usr/share/fontconfig/conf.default" ]; then
+    for f in $(ls "$STAGING/usr/share/fontconfig/conf.default"); do
+      [ -f "$STAGING/usr/share/fontconfig/conf.default/$f" ] || continue
+      debugfs -w -R "rm /usr/share/fontconfig/conf.default/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+      debugfs -w -R "write $STAGING/usr/share/fontconfig/conf.default/$f /usr/share/fontconfig/conf.default/$f" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    done
+  fi
   [ -f "$STAGING/etc/fonts/fonts.conf" ] && { debugfs -w -R "rm /etc/fonts/fonts.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true; debugfs -w -R "write $STAGING/etc/fonts/fonts.conf /etc/fonts/fonts.conf" "$ROOT/disk.img" >/dev/null 2>&1 || true; }
   debugfs -w -R "mkdir /usr/share/fonts" "$ROOT/disk.img" >/dev/null 2>&1 || true
   debugfs -w -R "mkdir /usr/share/fonts/truetype" "$ROOT/disk.img" >/dev/null 2>&1 || true
@@ -2868,6 +3135,13 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
         echo "write $f /lib64/$bname"
       fi
     done
+    # usr-merge style dedupe (second sync block): drop the /lib duplicates so
+    # a soname exists at exactly one path (see the first block's note).
+    if [ -d "$STAGING/lib" ]; then
+      for f in $(ls "$STAGING"/lib); do
+        echo "rm /lib/$f"
+      done
+    fi
     for f in "$STAGING"/etc/*; do
       if [ -f "$f" ]; then
         bname=$(basename "$f")
@@ -2891,7 +3165,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap login start-session webkit_mini input_r4_probe; do
       # Symlinks must be created as symlinks: debugfs write materializes
       # the target content as a regular file, breaking /proc/self/exe
       # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
@@ -2975,12 +3249,12 @@ for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.
   fi >> "$BATCH"
   debugfs -w -f "$BATCH" "$ROOT/disk.img" >/dev/null 2>&1 || true
   rm -f "$BATCH"
-  for f in fork_test clone_test sig_test test_musl test_tokio hello \
+  for f in webkit_mini fork_test clone_test sig_test test_musl test_tokio hello \
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex mounttest mountapi_test flip_test vulkansmoke ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe; do
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex mounttest mountapi_test flip_test vulkansmoke ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe regs_canary; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
@@ -3441,8 +3715,11 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
   find "$STAGING" -type l -print0 | while IFS= read -r -d '' f; do
     rel="${f#$STAGING/}"
     tgt=$(readlink "$f")
-    case "$rel $tgt" in
-      *[[:space:]]*) echo "[build-fs] WARN: skipping symlink with whitespace: /$rel -> $tgt" >&2; continue ;;
+    case "$rel" in
+      *[[:space:]]*) echo "[build-fs] WARN: skipping symlink with whitespace in path: /$rel" >&2; continue ;;
+    esac
+    case "$tgt" in
+      *[[:space:]]*) echo "[build-fs] WARN: skipping symlink with whitespace in target: /$rel -> $tgt" >&2; continue ;;
     esac
     dtype=$(debugfs -R "stat /$rel" "$ROOT/disk.img" 2>/dev/null | sed -n 's/.*Type: \([a-z]*\).*/\1/p')
     [ "$dtype" = "directory" ] && continue

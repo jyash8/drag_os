@@ -70,7 +70,12 @@ impl Default for QemuConfig {
     fn default() -> Self {
         Self {
             memory: "4G".to_string(),
-            smp: 2,
+            // DRAGOS_QEMU_SMP overrides for experiments (e.g. 1 = single
+            // CPU to discriminate cross-CPU races from single-CPU bugs).
+            smp: std::env::var("DRAGOS_QEMU_SMP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2),
             gdb: false,
             no_audio: false,
             trace: false,
@@ -121,7 +126,12 @@ impl QemuConfig {
             // dynamically-linked userspace binaries (glibc/wayland stack);
             // advertising only qemu64's subset makes IFUNC selection pick
             // routines that fault on unsupported instructions.
-            cmd.arg("-cpu").arg("host");
+            // DRAGOS_QEMU_CPU overrides the model for experiments, e.g.
+            // "host,-avx2" to hide AVX2 from the guest (llvmpipe emits
+            // vpgatherdd only when AVX2 is visible; the gather is the
+            // confirmed JIT wild-read source).
+            cmd.arg("-cpu")
+                .arg(std::env::var("DRAGOS_QEMU_CPU").unwrap_or_else(|_| "host".to_string()));
         }
 
         cmd.arg("-smp").arg(self.smp.to_string());
@@ -268,7 +278,14 @@ impl QemuConfig {
                 // Writes go to a throwaway qcow2 overlay instead, keeping
                 // disk.img pristine; harness-side debugfs edits still apply
                 // because they happen before boot on the base image.
-                &format!("file={},format=raw,if=none,id=vd0,snapshot=on", disk_img.display()),
+                // DRAGOS_QEMU_SNAPSHOT=off keeps guest writes (e.g. loader
+                // traces written by a test) in disk.img for post-mortem
+                // extraction; default stays snapshot=on.
+                &format!(
+                    "file={},format=raw,if=none,id=vd0,snapshot={}",
+                    disk_img.display(),
+                    std::env::var("DRAGOS_QEMU_SNAPSHOT").unwrap_or_else(|_| "on".to_string())
+                ),
             "-device",
             "virtio-blk-pci,drive=vd0",
             "-device",
@@ -406,7 +423,10 @@ impl QemuConfig {
             "-device",
             "qemu-xhci",
             "-device",
-            "usb-kbd",
+            // Explicit id: QMP input-send-event addresses input devices by
+            // qdev id, and without one the USB keyboard is unreachable for
+            // automated key injection (every path form is DeviceNotFound).
+            "usb-kbd,id=kbd0",
             "-device",
             "usb-tablet",
             "-no-reboot",

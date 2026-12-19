@@ -7,13 +7,16 @@
 // starts with "testcam" (a real sensor's pixels are not ours to predict).
 //
 // Flow: open -> QUERYCAP -> ENUM_FMT/G_FMT/S_FMT -> ENOTTY probe ->
-// read(2) capture (size + luma gradient + frame counter) -> REQBUFS/QBUF/
-// STREAMON/DQBUF/STREAMOFF/REQBUFS(0) -> CAMERA_OK.
+// read(2) capture (size + luma gradient + frame counter) ->
+// REQBUFS(2)/QUERYBUF+mmap(2) each/QBUF/STREAMON/DQBUF (content verified in
+// the mapped frame)/munmap/STREAMOFF/REQBUFS(0) -> CAMERA_OK.
 //
 // Output contract (test_runner.rs asserts these):
 //   CAMERA_OK
 //   CAMERA_DONE failures=0
-// Any failed step prints CAMERA_FAIL step=<name> errno=<n> (<str>).
+//   CAM_MMAP_PASS          (the streaming + mmap(2) section passed)
+// Any failed step prints CAMERA_FAIL step=<name> errno=<n> (<str>) or
+// CAM_MMAP_FAIL step=<name> ...
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -21,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 // Must match drivers/media/testcam.rs.
@@ -29,7 +33,8 @@
 #define TESTCAM_FRAME (TESTCAM_W * TESTCAM_H * 2) // YUYV: 2 bytes per pixel
 
 static int failures;
-static int strict; // card is testcam: assert our deterministic frame
+static int strict;      // card is testcam: assert our deterministic frame
+static int expect_u = -1; // next testcam frame counter, -1 when unknown
 
 static void fail(const char *step)
 {
@@ -69,6 +74,163 @@ static void check_luma(const unsigned char *buf, size_t n, int x, int y,
                y, buf[off], buf[off + 2], want0, want1);
         failures++;
     }
+}
+
+// ── Streaming capture over mmap(2) ────────────────────────────────────────
+//
+// REQBUFS(2) -> QUERYBUF + mmap(2) each buffer -> QBUF -> STREAMON -> DQBUF
+// -> verify the mapped frame -> munmap -> STREAMOFF -> REQBUFS(0).
+//
+// DQBUF is made non-blocking first (O_NONBLOCK): a kernel without the video
+// mmap path can fail the mapping/queueing half, and a blocking DQBUF would
+// then park forever. Non-blocking turns every such hole into an
+// EAGAIN/CAM_MMAP_FAIL marker and the probe still finishes.
+//
+// Prints CAM_MMAP_PASS only when every step of this section passed.
+static void mmap_stream_test(int fd)
+{
+    int before = failures;
+    void *maps[2] = { MAP_FAILED, MAP_FAILED };
+    unsigned map_len[2] = { 0, 0 };
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        fail("fcntl:O_NONBLOCK");
+        return;
+    }
+
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof req);
+    req.count = 2;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(fd, VIDIOC_REQBUFS, &req, "VIDIOC_REQBUFS") < 0) {
+        printf("CAM_MMAP_FAIL step=REQBUFS errno=%d (%s)\n", errno,
+               strerror(errno));
+        return;
+    }
+    printf("CAMERA_REQBUFS count=%u\n", req.count);
+    if (req.count < 2)
+        fail("REQBUFS:count");
+    unsigned nb = req.count < 2 ? req.count : 2;
+
+    for (unsigned i = 0; i < nb; i++) {
+        struct v4l2_buffer qb;
+        memset(&qb, 0, sizeof qb);
+        qb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        qb.memory = V4L2_MEMORY_MMAP;
+        qb.index = i;
+        if (xioctl(fd, VIDIOC_QUERYBUF, &qb, "VIDIOC_QUERYBUF") < 0)
+            break;
+        printf("CAMERA_QUERYBUF index=%u len=%u offset=%u flags=0x%x\n", i,
+               qb.length, qb.m.offset, qb.flags);
+        if (qb.flags & (V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_QUEUED))
+            fail("QUERYBUF:premature-flags");
+        maps[i] = mmap(NULL, qb.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                       qb.m.offset);
+        if (maps[i] == MAP_FAILED) {
+            printf("CAM_MMAP_FAIL step=mmap index=%u errno=%d (%s)\n", i,
+                   errno, strerror(errno));
+            failures++;
+            break;
+        }
+        map_len[i] = qb.length;
+        printf("CAMERA_MMAP index=%u len=%u\n", i, qb.length);
+    }
+
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    unsigned queued = 0;
+    for (unsigned i = 0; i < nb; i++) {
+        if (maps[i] == MAP_FAILED)
+            continue;
+        struct v4l2_buffer qb;
+        memset(&qb, 0, sizeof qb);
+        qb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        qb.memory = V4L2_MEMORY_MMAP;
+        qb.index = i;
+        if (xioctl(fd, VIDIOC_QBUF, &qb, "VIDIOC_QBUF") < 0)
+            continue; // already recorded; the buffer is not queued
+        queued++;
+        // QUERYBUF after QBUF must report QUEUED (and MAPPED, since this
+        // buffer was mapped above): that is the state DQBUF consumes.
+        memset(&qb, 0, sizeof qb);
+        qb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        qb.memory = V4L2_MEMORY_MMAP;
+        qb.index = i;
+        if (xioctl(fd, VIDIOC_QUERYBUF, &qb, "VIDIOC_QUERYBUF(queued)") == 0) {
+            printf("CAMERA_QUERYBUF_STATE index=%u flags=0x%x\n", i, qb.flags);
+            if (!(qb.flags & V4L2_BUF_FLAG_QUEUED) ||
+                !(qb.flags & V4L2_BUF_FLAG_MAPPED))
+                fail("QUERYBUF:missing-QUEUED|MAPPED");
+        }
+    }
+
+    if (queued > 0 && xioctl(fd, VIDIOC_STREAMON, &type, "VIDIOC_STREAMON") == 0) {
+        printf("CAMERA_STREAMON\n");
+        struct v4l2_buffer dq;
+        memset(&dq, 0, sizeof dq);
+        dq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        dq.memory = V4L2_MEMORY_MMAP;
+        if (xioctl(fd, VIDIOC_DQBUF, &dq, "VIDIOC_DQBUF") == 0) {
+            printf("CAMERA_DQBUF index=%u bytesused=%u seq=%u flags=0x%x\n",
+                   dq.index, dq.bytesused, dq.sequence, dq.flags);
+            if (!(dq.flags & V4L2_BUF_FLAG_DONE))
+                fail("DQBUF:no-DONE");
+            if (!(dq.flags & V4L2_BUF_FLAG_MAPPED))
+                fail("DQBUF:no-MAPPED");
+            if (strict && dq.index < nb && maps[dq.index] != MAP_FAILED) {
+                const unsigned char *m = maps[dq.index];
+                if (dq.bytesused != TESTCAM_FRAME) {
+                    printf("CAM_MMAP_FAIL step=dqbuf-size got=%u want=%d\n",
+                           dq.bytesused, TESTCAM_FRAME);
+                    failures++;
+                } else {
+                    check_luma(m, dq.bytesused, 0, 0, "mmap-luma-0,0");
+                    check_luma(m, dq.bytesused, 100, 50, "mmap-luma-100,50");
+                    check_luma(m, dq.bytesused, 320, 240, "mmap-luma-320,240");
+                    check_luma(m, dq.bytesused, 639, 479, "mmap-luma-639,479");
+                    // At the first macropixel m == row == 0, so U and V both
+                    // carry the frame counter: they must agree, and (when the
+                    // read path ran) be exactly the next frame after it.
+                    if (m[1] != m[3]) {
+                        printf("CAM_MMAP_FAIL step=frame-counter-chroma u=%u v=%u\n",
+                               m[1], m[3]);
+                        failures++;
+                    }
+                    if (expect_u >= 0 && m[1] != (unsigned char)expect_u) {
+                        printf("CAM_MMAP_FAIL step=frame-counter got=%u want=%d\n",
+                               m[1], expect_u);
+                        failures++;
+                    }
+                }
+            }
+        } else {
+            printf("CAM_MMAP_FAIL step=DQBUF errno=%d (%s)\n", errno,
+                   strerror(errno));
+        }
+        xioctl(fd, VIDIOC_STREAMOFF, &type, "VIDIOC_STREAMOFF");
+    }
+
+    // munmap before REQBUFS(0): the mapping owns its frames, the buffer set
+    // does not.
+    for (unsigned i = 0; i < nb; i++) {
+        if (maps[i] == MAP_FAILED)
+            continue;
+        if (munmap(maps[i], map_len[i]) == 0)
+            printf("CAMERA_MUNMAP index=%u len=%u\n", i, map_len[i]);
+        else
+            fail("munmap");
+    }
+
+    memset(&req, 0, sizeof req);
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    xioctl(fd, VIDIOC_REQBUFS, &req, "VIDIOC_REQBUFS(0)");
+
+    if (failures == before)
+        printf("CAM_MMAP_PASS\n");
+    else
+        printf("CAM_MMAP_FAIL failures=%d\n", failures - before);
 }
 
 int main(void)
@@ -184,6 +346,8 @@ int main(void)
                 fail("read-second");
             } else if (du == 1) {
                 printf("CAMERA_FRAME_COUNTER ok (%u -> %u)\n", u0, buf[1]);
+                // The next capture is exactly one frame later.
+                expect_u = (int)((buf[1] + 1) & 0xffu);
             } else {
                 printf("CAMERA_FAIL step=frame-counter delta=%u\n", du);
                 failures++;
@@ -191,59 +355,10 @@ int main(void)
         }
     }
 
-    // ── Streaming: REQBUFS/QBUF/STREAMON/DQBUF/STREAMOFF/REQBUFS(0) ──────
-    struct v4l2_requestbuffers req;
-    memset(&req, 0, sizeof req);
-    req.count = 2;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
-    if (xioctl(fd, VIDIOC_REQBUFS, &req, "VIDIOC_REQBUFS") == 0) {
-        printf("CAMERA_REQBUFS count=%u\n", req.count);
-        if (req.count < 2)
-            fail("REQBUFS:count");
-    }
-
-    struct v4l2_buffer qb;
-    memset(&qb, 0, sizeof qb);
-    qb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    qb.memory = V4L2_MEMORY_MMAP;
-    qb.index = 0;
-    if (xioctl(fd, VIDIOC_QUERYBUF, &qb, "VIDIOC_QUERYBUF") == 0)
-        printf("CAMERA_QUERYBUF len=%u offset=%u flags=0x%x\n", qb.length,
-               qb.m.offset, qb.flags);
-    for (unsigned i = 0; i < 2; i++) {
-        memset(&qb, 0, sizeof qb);
-        qb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        qb.memory = V4L2_MEMORY_MMAP;
-        qb.index = i;
-        xioctl(fd, VIDIOC_QBUF, &qb, "VIDIOC_QBUF");
-    }
-
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (xioctl(fd, VIDIOC_STREAMON, &type, "VIDIOC_STREAMON") == 0) {
-        printf("CAMERA_STREAMON\n");
-        struct v4l2_buffer dq;
-        memset(&dq, 0, sizeof dq);
-        dq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        dq.memory = V4L2_MEMORY_MMAP;
-        if (xioctl(fd, VIDIOC_DQBUF, &dq, "VIDIOC_DQBUF") == 0) {
-            printf("CAMERA_DQBUF index=%u bytesused=%u seq=%u flags=0x%x\n",
-                   dq.index, dq.bytesused, dq.sequence, dq.flags);
-            if (!(dq.flags & V4L2_BUF_FLAG_DONE))
-                fail("DQBUF:no-DONE");
-            if (strict && dq.bytesused != TESTCAM_FRAME) {
-                printf("CAMERA_FAIL step=dqbuf-size got=%u want=%d\n",
-                       dq.bytesused, TESTCAM_FRAME);
-                failures++;
-            }
-            xioctl(fd, VIDIOC_QBUF, &dq, "VIDIOC_QBUF(recycle)");
-        }
-        xioctl(fd, VIDIOC_STREAMOFF, &type, "VIDIOC_STREAMOFF");
-    }
-    memset(&req, 0, sizeof req);
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
-    xioctl(fd, VIDIOC_REQBUFS, &req, "VIDIOC_REQBUFS(0)");
+    // ── Streaming + mmap(2) capture ───────────────────────────────────────
+    // REQBUFS(2) -> QUERYBUF + mmap each -> QBUF -> STREAMON -> DQBUF ->
+    // mapped-frame content check -> munmap -> STREAMOFF -> REQBUFS(0).
+    mmap_stream_test(fd);
 
     close(fd);
     if (failures == 0)

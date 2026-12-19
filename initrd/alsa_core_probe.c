@@ -1,6 +1,15 @@
 /* alsa_core_probe: exercise the new ALSA sound core (drivers/sound)
  * through libasound: ctl card info, playback hw_params + write/drain,
- * capture hw_params + read. Prints machine-checkable markers. */
+ * capture hw_params + read. Prints machine-checkable markers.
+ *
+ * Card selection: argv[1] (an ALSA card number) or the ALSA_CARD
+ * environment variable, default 0. Every hw:X,Y open derives from it
+ * (PCM: hw:<card>,0; ctl: hw:<card>). On the test harness boot AC97 is
+ * card 0 and virtio-snd registers after it, so `alsa_core_probe 1` (or
+ * ALSA_CARD=1) exercises virtio-snd when QEMU was started with
+ * DRAGOS_QEMU_SND=1. The capture read is the same path for every card,
+ * so the virtio-snd capture substream is covered by the same CAP_READ
+ * check as AC97's once the card is selected. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +19,11 @@
 #include <alsa/asoundlib.h>
 
 static int failures;
+/* Card chosen from argv[1] / ALSA_CARD (default 0) and the ALSA device
+ * names derived from it. */
+static int card;
+static char pcm_dev[32];
+static char ctl_dev[32];
 
 static void check(const char *name, int ok) {
     printf("ALSA_CORE %s %s\n", ok ? "PASS" : "FAIL", name);
@@ -17,11 +31,19 @@ static void check(const char *name, int ok) {
     if (!ok) failures++;
 }
 
+/* Parse a card number: 0..31 as decimal, -1 on anything else. */
+static int parse_card(const char *s) {
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 0 || v > 31) return -1;
+    return (int)v;
+}
+
 static snd_pcm_t *open_params(snd_pcm_stream_t stream, const char *tag) {
     snd_pcm_t *h = NULL;
-    printf("ALSA_CORE snd_pcm_open enter stream=%d tag=%s\n", (int)stream, tag);
+    printf("ALSA_CORE snd_pcm_open enter stream=%d tag=%s dev=%s\n", (int)stream, tag, pcm_dev);
     fflush(stdout);
-    int err = snd_pcm_open(&h, "hw:0,0", stream, 0);
+    int err = snd_pcm_open(&h, pcm_dev, stream, 0);
     printf("ALSA_CORE snd_pcm_open returned err=%d h=%p\n", err, (void *)h);
     fflush(stdout);
     if (err < 0 || !h) {
@@ -60,13 +82,38 @@ fail:
     return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     alarm(60);
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    /* Card argument: argv[1] wins over ALSA_CARD, which wins over 0. */
+    const char *card_src = "default";
+    if (argc > 1) {
+        card = parse_card(argv[1]);
+        if (card < 0) {
+            printf("ALSA_CORE usage: %s [card] (0..31)\n", argv[0]);
+            return 2;
+        }
+        card_src = "argv";
+    } else {
+        const char *env = getenv("ALSA_CARD");
+        if (env && *env) {
+            card = parse_card(env);
+            if (card < 0) {
+                printf("ALSA_CORE bad ALSA_CARD=%s\n", env);
+                return 2;
+            }
+            card_src = "env";
+        }
+    }
+    snprintf(pcm_dev, sizeof(pcm_dev), "hw:%d,0", card);
+    snprintf(ctl_dev, sizeof(ctl_dev), "hw:%d", card);
+    printf("ALSA_CORE card=%d source=%s pcm=%s ctl=%s\n", card, card_src, pcm_dev, ctl_dev);
+    fflush(stdout);
+
     /* ctl: card info */
     snd_ctl_t *ctl = NULL;
-    int err = snd_ctl_open(&ctl, "hw:0", 0);
+    int err = snd_ctl_open(&ctl, ctl_dev, 0);
     check("CTL_OPEN", err == 0 && ctl != NULL);
     if (ctl) {
         snd_ctl_card_info_t *info = NULL;

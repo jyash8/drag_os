@@ -19,7 +19,7 @@ pub struct TestCase {
 
 // All test cases
 fn all_tests() -> Vec<TestCase> {
-    vec![
+    let mut tests = vec![
         // The kernel's module self-check, asserted from the suite.
         //
         // The marker is printed by the *kernel* during boot, not by the
@@ -45,6 +45,220 @@ fn all_tests() -> Vec<TestCase> {
             // 2D display run: the scanout stays host-visible, so the host
             // can screendump mywima's actual output (a virgl scanout
             // cannot be captured).
+            gl_only: false,
+        },
+        // Same apps run WITHOUT forcing swrast: on the default virgl
+        // stack Mesa uses virtio_gpu (host GPU) instead of llvmpipe, so
+        // this separates "llvmpipe-in-guest crash" from "kernel bug".
+        TestCase {
+            name: "mywima_apps_virgl",
+            command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_VG_DONE=$((0+1))",
+            expected: &["APPTEST_VG_DONE=1"],
+            timeout_secs: 60,
+            gl_only: true,
+        },
+        // this separates "llvmpipe-in-guest crash" from "kernel bug".
+        TestCase {
+            name: "mywima_apps_virgl_renderonly",
+            command: "export MYWIMA_GBM_FLAGS=render-only; export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_VG_DONE=$((0+1))",
+            expected: &["APPTEST_VG_DONE=1"],
+            timeout_secs: 60,
+            gl_only: true,
+        },
+        TestCase {
+            name: "mywima_apps_1t",
+            command: "export LP_NUM_THREADS=1 XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_1T_DONE=$((0+1))",
+            expected: &["APPTEST_1T_DONE=1"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // E1: relocation/binding order (bash-only filter; the guest has no
+        // grep/head). Prints only the lines naming libc, libstdc++ and the
+        // memset binding so the discriminator table in
+        // The desktop unit's exact firefox invocation/env (REPRO.md), so the
+        // intermittent IFUNC crash has its best chance of recurring with the
+        // [gotdiag] hook in place.
+        TestCase {
+            name: "firefox_desktop_env",
+            command: "env MOZ_ENABLE_WAYLAND=1 WAYLAND_DISPLAY=wayland-1 HOME=/root LD_LIBRARY_PATH=/usr/lib/firefox:/usr/lib:/lib /usr/bin/firefox --no-sandbox https://www.google.com & FP=$!; sleep 30; kill $FP 2>/dev/null; echo FFD_ENV_$((6*7))",
+            expected: &["FFD_ENV_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Firefox desktop-env loop: the IFUNC crash is intermittent, so
+        // repeat the exact unit invocation several times in one boot while
+        // the [gotdiag] hook is armed.
+        TestCase {
+            name: "firefox_desktop_loop",
+            command: "i=0; while [ $i -lt 6 ]; do env MOZ_ENABLE_WAYLAND=1 WAYLAND_DISPLAY=wayland-1 HOME=/root LD_LIBRARY_PATH=/usr/lib/firefox:/usr/lib:/lib /usr/bin/firefox --no-sandbox about:blank & FP=$!; sleep 8; kill $FP 2>/dev/null; wait $FP 2>/dev/null; i=$((i+1)); done; echo FFL_DONE_$((6*7))",
+            expected: &["FFL_DONE_42"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // Does LD_DEBUG_OUTPUT work at all here? Writes /root/x.<pid>.
+        TestCase {
+            name: "lddebug_output_probe",
+            command: "LD_TRACE_LOADED_OBJECTS=1 /usr/lib/firefox/gfxtest 2>&1; echo LTO_$((6*7))",
+            expected: &["LDX_42"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // Symbol scope of the brotli pair at gfxtest startup: which object
+        // ld.so searched, whether libbrotlicommon was loaded at all and with
+        // what scope. Filtered in bash (the guest has no grep/head).
+        TestCase {
+            name: "gfxtest_symscope",
+            command: "LD_DEBUG=libs,symbols /usr/lib/firefox/gfxtest 2>/tmp/gd.log & GP=$!; sleep 20; kill -9 $GP 2>/dev/null; while IFS= read -r l; do case $l in *brotli*|*Brotli*) echo $l;; esac; done < /tmp/gd.log; echo GDX_$((6*7))",
+            expected: &["GDX_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LD_DEBUG baseline: does the loader emit relocation lines at all
+        // in the guest, on a trivial binary?
+        TestCase {
+            name: "lddebug_baseline",
+            command: "LD_DEBUG=reloc /bin/sh -c true 2>&1; echo BASE_$((6*7))",
+            expected: &["BASE_42"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // LD_DEBUG relocation-order probe (bash-only: the guest has no
+        // grep/head). Process substitution keeps `n` in this shell. Marker is
+        // computed, so the echoed command cannot match it.
+        TestCase {
+            name: "firefox_reloc_probe",
+            command: "n=0; while IFS= read -r -t 45 l; do case $l in *relocation\\ processing*) echo \"$l\"; n=$((n+1));; esac; [ $n -ge 64 ] && break; done < <(LD_DEBUG=reloc /usr/bin/firefox --version 2>&1); echo RELOC_DONE_$(( n > 0 ? 42 : 13 ))",
+            expected: &["RELOC_DONE_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Relocation order under LD_DEBUG: if libc is relocated AFTER
+        // libstdc++ (whose BIND_NOW memset IFUNC then calls libc's resolver
+        // while _rtld_global_ro is still NULL, cr2=0x1c4), the ordering is
+        // Long logged-in session: gives autostarted firefox time to reach its
+        // startup crash so the applied [gotdiag] hook prints its evidence.
+        TestCase {
+            name: "login_session_diag",
+            // Diagnostic twin of login_session_long: a detached watchdog dumps
+            // the session shell's thread states at t=60s straight to serial, so
+            // a stopped/blocked shell is visible even though it cannot print.
+            command: "set +m; echo $$ > /tmp/shpid; setsid sh -c 'sleep 60; IFS= read -r SHP < /tmp/shpid; echo WD_SHELL=$SHP; IFS= read -r st < /proc/$SHP/stat && echo WD_STAT $st; for t in /proc/$SHP/task/*; do IFS= read -r ts < $t/stat && echo WD_T $ts; done' >/dev/ttyS0 2>&1 & { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 45; kill $SP 2>/dev/null; echo DIAG_DONE_$((6*7)) > /dev/ttyS0",
+            expected: &["DIAG_DONE_42"],
+            timeout_secs: 130,
+            gl_only: false,
+        },
+        TestCase {
+            name: "login_session_long",
+            command: "set +m; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 45; kill $SP 2>/dev/null; echo LONG_DONE_$((6*7)) > /dev/ttyS0",
+            expected: &["LONG_DONE_42"],
+            timeout_secs: 130,
+            gl_only: false,
+        },
+        // The real post-login context: login authenticates then execs
+        // start-session, exactly what the console session does.
+        TestCase {
+            name: "login_session_probe",
+            command: "{ echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 5; kill $SP 2>/dev/null; echo LS_DONE_$((6*7))",
+            expected: &["LS_DONE_42"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // Reproduce the session launcher in the harness (root, same binary
+        // and env as the console login) so its failure is visible on serial
+        // without a human login.
+        TestCase {
+            name: "start_session_probe",
+            command: "XDG_RUNTIME_DIR=/run/user/0 /usr/bin/start-session & SP=$!; sleep 3; kill $SP 2>/dev/null; echo SS_DONE_$((6*7))",
+            expected: &["SS_DONE_42"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // Runtime dirs the session depends on: exists? writable?
+        TestCase {
+            name: "run_dir_probe",
+            command: "[ -d /run/user/0 ] && echo D0_EXISTS; [ -d /run/user/1000 ] && echo D1000_EXISTS; : > /run/user/0/probe_$((6*7)) && echo W0_OK; : > /run/user/1000/probe_$((6*7)) && echo W1000_OK; echo RUNDIR_DONE_$((6*7))",
+            expected: &["RUNDIR_DONE_42"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // crypt(3) sanity in the guest: openssl computes the same SHA-512
+        // crypt; the expected hash is root's /etc/shadow field for "dragos".
+        // A mismatch here means the guest's crypt is the login failure, not
+        // login's own logic.
+        TestCase {
+            name: "crypt_probe",
+            command: "h=$(openssl passwd -6 -salt BY0bhFx6PgxcyWG3 dragos); echo CRYPT=$h",
+            expected: &["CRYPT=$6$BY0bhFx6PgxcyWG3$6cikara4DPvlj84NGoyaRsrfyD4TdxF/PWWsmFG81dpjWBLOSDWRfjG51h32693gGHMwLeCppGSYWxk3tD3Rl0"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // Console login end-to-end: correct password authenticates and execs
+        // the session program; a wrong password re-prompts and exits 1 on EOF
+        // without running it. Markers are computed shell-side so the echoed
+        // command text never contains the expected literal.
+        TestCase {
+            name: "login_probe",
+            command: "{ echo root; echo dragos; } | /usr/bin/login /bin/sh; echo LRC=$?; { echo root; echo badpw; } | /usr/bin/login /bin/sh; echo LRC2=$?",
+            expected: &["LRC=0", "LRC2=1"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // R4 input probe: enumerates /dev/input/eventN (name, minor, key
+        // shadows, non-blocking read, poll revents). Compared against the
+        // kernel's [input-open]/[nest-probe] lines it decides whether an
+        // evdev member probes not-ready while a key is queued.
+        TestCase {
+            name: "input_r4_probe",
+            command: "/usr/bin/input_r4_probe",
+            expected: &["R4PROBE done"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // epoll readiness shapes libinput depends on: epoll watching an
+        // epoll (libinput's fd) and ready-before-add (level-triggered).
+        TestCase {
+            name: "epoll_nest_probe",
+            command: "/usr/bin/epoll_nest",
+            expected: &["nested=1", "pre_ready=1"],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // Read-path probe: fontconfig claims the image's valid XML conf
+        // is malformed ("partial character") in the guest. Print what a
+        // plain bash read actually returns for it, plus the TTF's size.
+        TestCase {
+            name: "filecheck_probe",
+            command: "/usr/bin/filecheck",
+            expected: &[
+                "len=695 fnv=2bcafd865231ef5f",
+                "len=2488944 fnv=6a647a5cc0c11272",
+            ],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // 128-bit llvmpipe vectors: disables the AVX2 gather codegen
+        // path. If the JIT wild-read vanishes here, it is a userspace
+        // Mesa/LLVM gather codegen bug, not a kernel memory bug.
+        TestCase {
+            name: "mywima_apps_v128",
+            command: "export LP_NATIVE_VECTOR_WIDTH=128 LP_NUM_THREADS=1 XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_V128_DONE=$((0+1))",
+            expected: &["APPTEST_V128_DONE=1"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Fontconfig match/file debug: shows which font foot resolves.
+        TestCase {
+            name: "mywima_apps_fcdbg",
+            command: "export FC_DEBUG=3 LP_NATIVE_VECTOR_WIDTH=128 LP_NUM_THREADS=1 XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_FC_DONE=$((0+1))",
+            expected: &["APPTEST_FC_DONE=1"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "mywima_apps_mchk",
+            command: "export MALLOC_CHECK_=3 MALLOC_PERTURB_=165 XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast MYWIMA_DEBUG=1 MESA_DEBUG=1 LIBGL_DEBUG=verbose; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 6; /usr/bin/fbcap /fbcap1.ppm; sleep 5; /usr/bin/fbcap /fbcap2.ppm; sleep 1; kill $FT 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo APPTEST_CHK_DONE=$((0+1))",
+            expected: &["APPTEST_CHK_DONE=1"],
+            timeout_secs: 60,
             gl_only: false,
         },
         // EGL+GBM probe (initrd/gl_test.c): the exact
@@ -348,6 +562,16 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // Coherence-audit regression probe: F5 tmpfs write(2) vs mmap/read
+        // coherence, F3 mremap remote TLB shootdown (CLONE_VM sibling),
+        // F4 munmap/remap of file pages under allocation pressure.
+        TestCase {
+            name: "coh_probe",
+            command: "/usr/bin/coh_probe; echo COH_RC=$?",
+            expected: &["COH_F5_OK", "COH_MREMAP_OK", "COH_F4_OK", "COH_PROBE_PASS", "COH_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // process_madvise(2): self pidfd delegation (DONTNEED), argument
         // validation, remote WILLNEED/COLD success, remote DONTNEED
         // EINVAL, ESRCH after reap, EPERM from an unprivileged child.
@@ -626,6 +850,13 @@ TestCase {
         // Deterministic panic-hunt fuzz: random DRM ioctls/fcntl/sockopts
         // from userspace must never panic or wedge the kernel. Survival
         // to FUZZ_PASS (plus the canary oracle) is the pass criterion.
+        TestCase {
+            name: "regs_canary",
+            command: "/usr/bin/regs_canary; echo REGS_RC=$?",
+            expected: &["REGS_CANARY_OK", "REGS_DONE", "REGS_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         TestCase {
             name: "fuzz_probe",
             command: "/usr/bin/fuzz_probe; echo FUZZ_RC=$?",
@@ -930,6 +1161,35 @@ TestCase {
             command: "/usr/bin/camera_probe; echo CAMERA_RC=$?",
             expected: &["CAMERA_OK", "CAMERA_DONE failures=0", "CAMERA_RC=0"],
             timeout_secs: 60,
+            gl_only: false,
+        },
+        // camera_probe's mmap(2) capture path (same binary): REQBUFS(2),
+        // QUERYBUF + mmap each buffer, QBUF/STREAMON/DQBUF, verify the
+        // testcam pattern through the mapping, munmap/STREAMOFF/REQBUFS(0).
+        // CAM_MMAP_PASS is printed only when that whole section passed;
+        // DQBUF is non-blocking there, so an absent mmap path fails fast
+        // instead of parking.
+        TestCase {
+            name: "camera_probe_mmap",
+            command: "/usr/bin/camera_probe; echo CAMERA_RC=$?",
+            expected: &[
+                "CAM_MMAP_PASS",
+                "CAMERA_DONE failures=0",
+                "CAMERA_RC=0",
+            ],
+            timeout_secs: 40,
+            gl_only: false,
+        },
+        // 802.11 scan surface (/proc/net/wireless -> drivers/wifi). In
+        // harness boots the synthetic medium answers the probe exchange, so
+        // reading the node must list the open, RSN and hidden (empty-SSID)
+        // APs and discard the malformed fixture. Needs wifi_probe in the
+        // build-fs.sh probe lists (scripts/build-fs.sh:1735 and :2576).
+        TestCase {
+            name: "wifi_probe",
+            command: "/usr/bin/wifi_probe; echo WIFI_RC=$?",
+            expected: &["WIFIPROBE_PASS", "WIFI_RC=0"],
+            timeout_secs: 30,
             gl_only: false,
         },
         // AC97 PCM Audio test (/dev/dsp)
@@ -1251,9 +1511,19 @@ TestCase {
         // wrapper verifies a valid PNG and prints FFH_SCREENSHOT_OK.
         TestCase {
             name: "firefox_headless",
-            command: "/usr/bin/firefox_headless; echo FFH_RC=$?",
+            command: "FFH_WAIT_SECS=90 /usr/bin/firefox_headless; echo FFH_RC=$?",
             expected: &["FFH_SCREENSHOT_OK", "FFH_RC=0"],
             timeout_secs: 1200,
+            gl_only: true,
+        },
+        // Minimal headless firefox: start firefox-bin directly, let it run at
+        // most 60 s, then dump its own moz log. Unlike firefox_headless there
+        // is no probe pre-work (slow resolver calls) before the browser.
+        TestCase {
+            name: "firefox_mini",
+            command: "rm -rf /tmp/ffprof; mkdir -p /tmp/ffprof /root2; HOME=/root2 /usr/lib/firefox/firefox-bin --headless --profile /tmp/ffprof --screenshot=/tmp/ffshot.png --window-size=1280,800 https://example.com >/tmp/ff.log 2>&1 & FP=$!; sleep 90; kill -9 $FP 2>/dev/null; n=0; exec 3</tmp/ff.log; while IFS= read -r -u 3 l; do n=$((n+1)); echo \"MOZL $l\"; [ $n -ge 80 ] && break; done; exec 3<&-; echo \"MOZL_END n=$n\"; echo MINI_DONE_$((6*7))",
+            expected: &["MINI_DONE_42"],
+            timeout_secs: 180,
             gl_only: true,
         },
         // firefox_headless with a background /proc/thread_states watcher:
@@ -1372,7 +1642,73 @@ TestCase {
             timeout_secs: 60,
             gl_only: true,
         },
-    ]
+    ];
+    // virtio-snd PCM via libasound (drivers/sound/virtio_snd.rs). QEMU only
+    // has the device when DRAGOS_QEMU_SND=1 is set (qemu.rs adds
+    // virtio-sound-pci then), so the case is gated on the same host
+    // variable: without the device there is no hw:1 and the probe would
+    // correctly fail with failures>0. AC97 is card 0 and registers first,
+    // so virtio-snd is card 1 (HDA, if enabled too, sits between them).
+    // The probe's own argument/ALSA_CARD handling is documented in
+    // artifacts/ports/SOUND-TEST-IMPL.md.
+    if std::env::var("DRAGOS_QEMU_SND").ok().as_deref() == Some("1") {
+        tests.push(TestCase {
+            name: "virtio_snd_probe",
+            command: "/usr/bin/alsa_core_probe 1 > /dev/ttyS0 2>&1; echo ALSA_RC=$?",
+            expected: &[
+                "ALSA_CORE card=1",
+                "ALSA_CORE PASS PB_WRITE",
+                "ALSA_CORE PASS CAP_READ",
+                "ALSA_CORE_DONE failures=0",
+                "ALSA_RC=0",
+            ],
+            timeout_secs: 90,
+            gl_only: false,
+        });
+    }
+    // Session + LD_DEBUG diagnostic for webkit_mini: the probe prints nothing
+    // when run under mywima, so capture the loader trace and print its LAST
+    // lines (ring of 40, bash builtins only) to name the wedged library.
+    tests.push(TestCase {
+        name: "webkit_session_diag",
+        command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast GALLIUM_DRIVER=softpipe GDK_BACKEND=wayland; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; LD_DEBUG=libs WAYLAND_DISPLAY=wayland-1 WEBKIT_TIMEOUT_SECS=30 /usr/bin/webkit_mini & WP=$!; sleep 45; kill -9 $WP 2>/dev/null; kill $MW 2>/dev/null; echo WSD_DONE_$((6*7))",
+        expected: &["WSD_DONE_42"],
+        timeout_secs: 120,
+        gl_only: false,
+    });
+    // Bounded webkit_mini diagnostic: no session, dump thread states at 15 s.
+    // Always ends with WDIAG_DONE_42 so the run is mechanical; the states are read.
+    tests.push(TestCase {
+        name: "webkit_diag",
+        command: "export LD_LIBRARY_PATH=/lib:/usr/lib GDK_BACKEND=wayland; /usr/bin/webkit_mini & WP=$!; sleep 15; echo WD_STATES_BEGIN; cat /proc/thread_states; echo WD_STATES_END; kill -9 $WP 2>/dev/null; echo WDIAG_DONE_$((6*7))",
+        expected: &["WDIAG_DONE_42"],
+        timeout_secs: 60,
+        gl_only: false,
+    });
+    // Chromium headless (package already staged at /usr/lib/chromium from
+    // the earlier attempt): dump the DOM of about:blank. GPU is disabled for
+    // this first bring-up check; the GL path is a follow-up.
+    tests.push(TestCase {
+        name: "chromium_mini",
+        command: "export LD_LIBRARY_PATH=/usr/lib/chromium:/lib:/usr/lib; rm -rf /tmp/chromeprof; /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=/tmp/chromeprof --dump-dom about:blank >/tmp/chr.out 2>/tmp/chr.err; RC=$?; echo CHROME_RC=$RC; echo CHR_OUT_BEGIN; while IFS= read -r l; do echo $l; done < /tmp/chr.out; echo CHR_OUT_END; n=0; while IFS= read -r l; do n=$((n+1)); echo CHR_ERR $l; [ $n -ge 40 ] && break; done < /tmp/chr.err",
+        expected: &["CHROME_RC=0"],
+        timeout_secs: 120,
+        gl_only: false,
+    });
+    // WebKitGTK (webkit2gtk-4.1) loads a data: URL under the mywima KMS
+    // session. A second, independent browser engine (WebKit/JSC, not
+    // Gecko/libxul) reaching the same Wayland/GTK/GL stack proves the
+    // stack is not tuned to one browser. Sandbox and accelerated
+    // compositing are disabled in the probe itself; see
+    // artifacts/ports/WEBKIT-MINI-IMPL.md.
+    tests.push(TestCase {
+        name: "webkit_mini",
+        command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast GALLIUM_DRIVER=softpipe GDK_BACKEND=wayland; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 WEBKIT_TIMEOUT_SECS=30 /usr/bin/webkit_mini; RC=$?; kill $MW 2>/dev/null; echo WEBKIT_MINI_RC=$RC",
+        expected: &["WEBKIT_LOADED title=webkit-mini", "WEBKIT_MINI_DONE timeout=0", "WEBKIT_MINI_RC=0"],
+        timeout_secs: 120,
+        gl_only: false,
+    });
+    tests
 }
 
 /// Start a tiny host HTTP fixture for `net_probe`.
