@@ -19,7 +19,6 @@ use crate::{
             RT_SIGFRAME_SIZE, RtSigFrame, SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIG_DFL, SIG_IGN,
             SIGIO, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SigAction,
         },
-        cpu::{KERNEL_CR3, read_cr3, write_cr3},
         gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
         msr::{IA32_FS_BASE, IA32_KERNEL_GS_BASE, wrmsr},
         tss::set_rsp0,
@@ -806,7 +805,7 @@ fn pidns_is_strict_ancestor(ancestor: &PidNamespace, ns: &PidNamespace) -> bool 
 pub fn signal_permitted_to(
     target: &SpinLock<Process>,
     sig: i32,
-    sender_ns: &Arc<PidNamespace>,
+    sender_ns: Option<&Arc<PidNamespace>>,
 ) -> bool {
     if !(1..=NSIG).contains(&sig) {
         return true; // callers validate the range; defer to their EINVAL
@@ -819,7 +818,14 @@ pub fn signal_permitted_to(
         return true;
     }
     if sig == SIGKILL || sig == SIGSTOP {
-        return pidns_is_strict_ancestor(sender_ns, &p.namespaces.pidns);
+        // `None` = kernel-internal sender (Linux SEND_SIG_PRIV): the
+        // kernel lives in the initial pid namespace, which is a strict
+        // ancestor of every namespace that has a parent -- exactly the
+        // chain walk's result for the parentless root ns.
+        return match sender_ns {
+            Some(ns) => pidns_is_strict_ancestor(ns, &p.namespaces.pidns),
+            None => p.namespaces.pidns.parent.is_some(),
+        };
     }
     p.sigactions[(sig - 1) as usize].sa_handler != SIG_DFL
 }
@@ -2735,6 +2741,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             match dev.as_mut() {
                 Some(device) if device.master_pid == Some(child_pid) => {
                     device.master_pid = None;
+                    device.master_file = None;
                     // Restore VT mode to VT_AUTO (text mode)
                     crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
                     crate::arch::x86_64::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
@@ -2901,11 +2908,18 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
 
     match &next_proc {
         Some(proc) => crate::smp::switch_to_process(proc),
-        None => unsafe {
-            if read_cr3() != KERNEL_CR3 {
-                write_cr3(KERNEL_CR3);
-            }
-        },
+        // F11 exit window: kernel CR3 load FIRST, then retire this
+        // CPU's active-mm tracking (see switch_to_kernel_cr3). The
+        // raw CR3 write alone left active_mm_cr3 naming the dying
+        // mm until cpu_idle_loop_inner cleared it, so a shootdown
+        // IPI in between could take the handler's active branch and
+        // mark that mm's pcid_gen slot clean having flushed only
+        // kernel PCID 0 -- the next NOFLUSH dispatch of the mm would
+        // then reuse stale entries whose frames the completed
+        // shootdown frees.
+        None => crate::arch::x86_64::cpu::without_interrupts(
+            crate::smp::switch_to_kernel_cr3,
+        ),
     }
 
     // TEMP-DIAG (guard leak hunt): this funnel diverges via
@@ -2961,12 +2975,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             if !crate::smp::resume_frame_usable(&next_thread) {
                 fault_stash_clear();
                 crate::sched::rq_push(crate::smp::current_cpu_id() as usize, &next_thread, true);
-                unsafe {
-                    if read_cr3() != KERNEL_CR3 {
-                        write_cr3(KERNEL_CR3);
-                    }
-                    crate::arch::x86_64::cpu::sti();
-                }
+                // F11 park window: kernel CR3 + active-mm retire
+                // BEFORE sti (see switch_to_kernel_cr3). active_mm
+                // here is next_proc's, installed by switch_to_process
+                // above; this CPU is parking, not running it.
+                crate::arch::x86_64::cpu::without_interrupts(
+                    crate::smp::switch_to_kernel_cr3,
+                );
+                crate::arch::x86_64::cpu::sti();
                 crate::smp::cpu_idle_loop(crate::smp::current_cpu_id() as usize);
             }
             {
@@ -3015,12 +3031,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     // here to iretq into.
                     fault_stash_clear();
                     crate::sched::rq_push(crate::smp::current_cpu_id() as usize, &next_thread, true);
-                    unsafe {
-                        if read_cr3() != KERNEL_CR3 {
-                            write_cr3(KERNEL_CR3);
-                        }
-                        crate::arch::x86_64::cpu::sti();
-                    }
+                    // F11 park window: kernel CR3 + active-mm retire
+                    // BEFORE sti (see switch_to_kernel_cr3). active_mm
+                    // here is next_proc's, installed by switch_to_process
+                    // above; this CPU is parking, not running it.
+                    crate::arch::x86_64::cpu::without_interrupts(
+                        crate::smp::switch_to_kernel_cr3,
+                    );
+                    crate::arch::x86_64::cpu::sti();
                     crate::smp::cpu_idle_loop(crate::smp::current_cpu_id() as usize);
                 }
                 Err(code) => {
@@ -3042,13 +3060,16 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // SCHEDULER by a fork/exec syscall or an unblocked waiter.
             //
             // Switch back to the kernel CR3 first so that we're not running
-            // on a user address space that is about to be freed.
-            unsafe {
-                if read_cr3() != KERNEL_CR3 {
-                    write_cr3(KERNEL_CR3);
-                }
-                crate::arch::x86_64::cpu::sti();
-            }
+            // on a user address space that is about to be freed -- and
+            // retire this CPU's active-mm tracking with it (F11 exit
+            // window: kernel CR3 FIRST, then active bit + active_mm_cr3,
+            // BEFORE sti; see switch_to_kernel_cr3). The None arm above
+            // already ran this; it is idempotent, and repeating it here
+            // keeps the window closed on every path into cpu_idle_loop.
+            crate::arch::x86_64::cpu::without_interrupts(
+                crate::smp::switch_to_kernel_cr3,
+            );
+            crate::arch::x86_64::cpu::sti();
             // Print the "idle" transition only occasionally: under low-frequency
             // schedulers the old unconditional print made `cargo run -p tools
             // -- run` scroll faster than any single QEMU window refresh.
@@ -4291,7 +4312,23 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
     }
     let out = match deliver_pending(t, sp) {
         Delivery::None | Delivery::Handled => Ok(sp),
-        Delivery::Die(code) => Err(code),
+        Delivery::Die(code) => {
+            // TEMP-DIAG (firefox crash): the SIGSEGV that kills firefox
+            // exits without hitting the page-fault diag, so print the user
+            // context of the fatal delivery itself.
+            if code == 128 + 11 {
+                static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    // SAFETY: sp is a validated CpuContext (can_deliver gate).
+                    let ctx = unsafe { context_from_stack(sp) };
+                    crate::dprintln!(
+                        "[die-segv] tid={} rip={:#x} rsp={:#x} rdi={:#x} rax={:#x}",
+                        t.id, ctx.rip, ctx.rsp, ctx.rdi, ctx.rax
+                    );
+                }
+            }
+            Err(code)
+        }
         Delivery::Stopped => {
             // The process is Stopped: it must not return to user mode, and it
             // stays in the run queue so it keeps its saved kernel-stack frame.

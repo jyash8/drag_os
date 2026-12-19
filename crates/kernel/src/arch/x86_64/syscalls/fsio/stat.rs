@@ -1,8 +1,11 @@
 use super::*;
+use crate::fs::vfs::decode_dev;
 
 pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
     let mut st = Stat::default();
-    st.st_dev = 0;
+    // Synthetic VNodes with no filesystem instance: the reserved ids from
+    // fs/vfs.rs. Every arm that has a distinct identity overwrites this.
+    st.st_dev = crate::fs::vfs::DEV_ANON;
     match vnode {
         crate::fs::vfs::VNode::IoUring { .. } | crate::fs::vfs::VNode::SeccompListener(_) => {
             st.st_mode = 0o140000 | 0o600; // S_IFCHR | 0600
@@ -15,7 +18,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_mode = 0o140000 | 0o755;
             st.st_nlink = 1;
             st.st_ino = 100;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_SOCK;
         }
         crate::fs::vfs::VNode::Directory { .. } => {
             st.st_mode = 0o040000 | 0o755;
@@ -23,8 +26,11 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_size = 4096;
             st.st_blksize = 4096;
             st.st_blocks = 8;
+            // Every initrd tar directory is (DEV_INITRD, 1); inotify keys
+            // VNode::Directory by its canonical-path hash instead, so the
+            // collision only affects stat consumers, as it did before.
             st.st_ino = 1;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_INITRD;
         }
         crate::fs::vfs::VNode::InitrdFile { data, .. } => {
             st.st_mode = 0o100000 | 0o755;
@@ -33,7 +39,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 4096;
             st.st_blocks = ((data.len() + 511) / 512) as i64;
             st.st_ino = (data.as_ptr() as u64) | 1;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_INITRD;
         }
         crate::fs::vfs::VNode::BlockFile { start_sector, size, .. } => {
             st.st_mode = 0o100000 | 0o755;
@@ -42,7 +48,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = ((*size + 511) / 512) as i64;
             st.st_ino = *start_sector | 2;
-            st.st_dev = 2;
+            st.st_dev = crate::fs::vfs::DEV_BLOCK;
         }
         crate::fs::vfs::VNode::UsbBlockDevice { index, .. } => {
             // Linux sd: major 8, whole-disk minor = 16 * index.
@@ -53,7 +59,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = ((size + 511) / 512) as i64;
             st.st_ino = 0x5344_0000 | (*index as u64);
-            st.st_dev = 3;
+            st.st_dev = crate::fs::vfs::DEV_USB_BLOCK;
             st.st_rdev = (8 << 8) | ((*index as u64) * 16);
         }
         crate::fs::vfs::VNode::InputEventDevice { minor } => {
@@ -86,7 +92,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 2260 + (*minor as u64);
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::TtyDevice { vt: _ } => {
             st.st_mode = 0o020000 | 0o666;
@@ -96,7 +102,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 40;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::PtyMaster(_) => {
             st.st_mode = 0o020000 | 0o666; // S_IFCHR | 0666
@@ -106,7 +112,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 52;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::PtySlave(pty) => {
             let p = pty.lock();
@@ -120,7 +126,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 1360 + id as u64;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::NullDevice => {
             st.st_mode = 0o020000 | 0o666;
@@ -130,7 +136,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 13;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::ZeroDevice => {
             st.st_mode = 0o020000 | 0o666;
@@ -140,7 +146,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 15;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::RandomDevice => {
             st.st_mode = 0o020000 | 0o666;
@@ -150,7 +156,7 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_blksize = 512;
             st.st_blocks = 0;
             st.st_ino = 19;
-            st.st_dev = 1;
+            st.st_dev = crate::fs::vfs::DEV_TTY;
         }
         crate::fs::vfs::VNode::DmaBuf(dma_buf) => {
             let dmabuf = dma_buf.lock();
@@ -388,18 +394,6 @@ pub(crate) fn sys_fstat_fd(fd: usize, statbuf: *mut Stat) -> u64 {
         }
     }
     ret
-}
-
-/// Decode a Linux `dev_t` (see `encode_dev`/`makedev` in
-/// `linux/kdev_t.h`: major in bits 8..20 and 32.., minor in bits
-/// 0..8 and 12..) into (major, minor). Our in-kernel st_dev/st_rdev
-/// values are stored in this same encoding (see the `(maj << 8) |
-/// minor` sites in `fill_stat_from_vnode`), so decoding here is the
-/// exact inverse for every value this kernel produces.
-fn decode_dev(dev: u64) -> (u32, u32) {
-    let major = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
-    let minor = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
-    (major, minor)
 }
 
 pub(crate) fn sys_statx(dirfd: i32, path_ptr: u64, flags: u32, mask: u32, statxbuf: *mut Statx) -> u64 {

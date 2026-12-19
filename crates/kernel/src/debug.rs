@@ -1,12 +1,5 @@
-use core::arch::asm;
-pub unsafe fn set_hw_breakpoint(addr: u64) {
-    unsafe {
-        asm!(
-            "mov dr0, {0}",
-            "mov rax, 0x00010001", // local exact breakpoint enable (bit 0), write-only (bit 16)
-            "mov dr7, rax",
-            in(reg) addr,
-            out("rax") _,
-        );
-    }
-}
+//! Debug helpers.
+//!
+//! The instruction sequence lives in `arch::x86_64::debug` (ARCH SEAM M0);
+//! this module keeps the long-standing `crate::debug::` path for callers.
+pub use crate::arch::x86_64::debug::set_hw_breakpoint;

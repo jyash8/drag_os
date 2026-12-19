@@ -11,19 +11,40 @@
 //!   `/lib/firmware/<name>`) plus iwlwifi header/TLV-table validation, as
 //!   the pre-transport half of the firmware state machine ([`fw`]).
 //! - A `wlan0` net_device registered through the LinuxKPI netdevice
-//!   registry with honest refusing ops: `ndo_open` fails with the errno
-//!   of the state it reached, `ndo_start_xmit` returns `NETDEV_TX_BUSY`
-//!   (the caller keeps the skb), and scan/association return
-//!   `EOPNOTSUPP`.
+//!   registry: `ndo_open` fails with the errno of the state it reached,
+//!   `ndo_start_xmit` runs the data path and returns `NETDEV_TX_BUSY`
+//!   (the caller keeps the skb) when no frame could be transmitted.
+//! - An 802.11 management-frame codec and scan engine ([`ieee80211`],
+//!   [`scan`]): probe request construction, beacon/probe-response parsing
+//!   (SSID, channel, rates, RSN/WPA, capability), a BSSID-keyed result
+//!   table and its text surface. In harness boots a synthetic medium
+//!   ([`synthetic`], the `testcam` precedent) answers the probe so the whole
+//!   path is exercised without a radio; on real hardware the missing
+//!   firmware transport still refuses the scan with `EOPNOTSUPP`.
+//! - Open-network association ([`assoc`]): open-system authentication and
+//!   association over the same management radio, exposed as
+//!   [`associate`]/[`disconnect`] with the connected BSS kept as interface
+//!   state. WPA/RSN is refused, not faked.
+//! - The 802.11 data path: Ethernet frames are LLC/SNAP-encapsulated into
+//!   ToDS data frames on the connected link ([`send`]) and received FromDS
+//!   frames are decapsulated and handed to the KPI stack through
+//!   `netif_receive_skb` ([`poll_rx`]/[`repost_rx`]). In harness boots the
+//!   synthetic AP answers ARP and ICMP for its own address, so the link can
+//!   carry a real ping exchange end to end.
 //!
 //! # What is deliberately NOT implemented
 //!
 //! The iwlwifi transport: APM reset / MAC-access handshake, FH DMA
 //! queues, firmware section DMA, the ALIVE command, NVM/MAC reads, the
-//! 802.11 MAC (mac80211/cfg80211), and interrupt routing. Every one of
-//! those is a hard prerequisite for a working interface and none is
-//! faked: [`fw::FirmwareMachine::go_alive`] returns `EOPNOTSUPP`, as do
-//! [`scan`] and [`associate`], and no frame is ever transmitted.
+//! 802.11 MAC (mac80211/cfg80211), interrupt routing, and 802.11 security
+//! (no key management or cipher exists: protected frames are refused).
+//! Every one of those is a hard prerequisite for a working interface and
+//! none is faked: [`fw::FirmwareMachine::go_alive`] returns
+//! `EOPNOTSUPP`, [`associate`] returns `EOPNOTSUPP` on a probed device
+//! without a transport, and no frame is ever transmitted on hardware.
+//! [`scan`], [`associate`] and the data path can only complete against
+//! the synthetic medium; they never invent results or deliveries on a
+//! device without a transport.
 //!
 //! QEMU has no Intel WiFi model, so this driver is compile-only in the
 //! test environment; the reference hardware is the development host's
@@ -37,19 +58,27 @@
 //! KPI netdevice registry lock is never taken while `DEVICE` is held
 //! (registration happens before the device is published).
 
+mod assoc;
 mod csr;
 mod fw;
+mod ieee80211;
+mod scan;
+mod synthetic;
 
+pub use assoc::{AssocError, AssocOutcome};
 pub use fw::FirmwareInfo;
+pub use ieee80211::{BssInfo, Ssid};
+pub use scan::{DataRadio, MgmtRadio, RxData, RxMgmt, ScanResult, ScanStats, ScanTable};
 
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::pci::PciAddress;
-use crate::errno::{ENODEV, EOPNOTSUPP, Errno};
+use crate::errno::{EALREADY, ENODEV, ENOENT, ENOTCONN, EOPNOTSUPP, Errno};
 use crate::linuxkpi::netdevice::{
-    NetDevice, NetdevOps, Skb, alloc_etherdev, free_netdev, register_netdev,
+    NetDevice, NetdevOps, Skb, alloc_etherdev, alloc_skb, eth_type_trans, free_netdev,
+    netif_carrier_off, netif_carrier_on, netif_receive_skb, register_netdev,
 };
 
 /// Intel PCI vendor id.
@@ -115,6 +144,47 @@ static DEVICE: SpinLock<Option<WifiDevice>> = SpinLock::named("WIFI", None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
 /// Transmit attempts refused because the interface cannot be up yet.
 static TX_NOT_UP: AtomicU32 = AtomicU32::new(0);
+/// Data frames accepted by the medium.
+static TX_FRAMES: AtomicU32 = AtomicU32::new(0);
+/// Data frames refused after a transmit was attempted (codec error, no
+/// data transport, medium refusal).
+static TX_ERRORS: AtomicU32 = AtomicU32::new(0);
+/// Received data frames dropped (conversion failure, staging collision,
+/// skb allocation failure).
+static RX_DROPPED: AtomicU32 = AtomicU32::new(0);
+/// Last completed scan's results. A leaf lock: never held across a radio
+/// exchange or while reading the device table (see [`scan`]).
+static SCAN: SpinLock<ScanTable> = SpinLock::named("WIFI_SCAN", ScanTable::new());
+/// The BSS the single `wlan0` interface is associated with. A leaf lock,
+/// same discipline as [`SCAN`]: taken only to read or publish the link
+/// state, never held across a radio exchange. It exists independently of
+/// [`DEVICE`] because the link is interface state: in harness boots the
+/// synthetic radio is present while the (hardware) device is not.
+static LINK: SpinLock<Option<BssInfo>> = SpinLock::named("WIFI_LINK", None);
+/// The data-path radio of the connected link. TX ([`send`]) and RX
+/// ([`poll_rx`]) are separate entry points, so the medium instance (and the
+/// answers queued in it) must outlive either call: created when the link
+/// associates, dropped on disconnect. A leaf lock, never held across the
+/// KPI handoff.
+static DATA_RADIO: SpinLock<Option<synthetic::SyntheticRadio>> =
+    SpinLock::named("WIFI_DATA", None);
+
+/// The single staged RX frame of the data path. The wired-shape loan
+/// surface is `poll_rx -> with_rx_buf -> repost_rx`; `repost_rx` is where
+/// the frame is handed to the KPI stack (`netif_receive_skb`), because the
+/// WiFi data path has no DMA ring to return buffers to.
+struct RxSlot {
+    frame: [u8; ieee80211::MAX_ETHERNET_FRAME],
+    len: usize,
+}
+
+/// First staged RX frame. A leaf lock: never held across a medium access or
+/// the KPI handoff.
+static RX_SLOT: SpinLock<Option<RxSlot>> = SpinLock::named("WIFI_RX", None);
+/// The only buffer id of the single-slot RX ring.
+const RX_BUF_ID: usize = 0;
+/// RX frames one pump drains at most (the send-side delivery is bounded).
+const MAX_RX_BURST: usize = 8;
 
 /// True once a device was probed and its net_device registered.
 pub fn present() -> bool {
@@ -245,10 +315,10 @@ pub fn init(bus: u8, device: u8, function: u8) -> bool {
     true
 }
 
-/// The ops vtable registered for `wlan0`. Every data-path op refuses
-/// honestly until the firmware transport exists: open cannot bring the
-/// link up, so xmit keeps skb ownership (`NETDEV_TX_BUSY`) instead of
-/// pretending a frame was sent.
+/// The ops vtable registered for `wlan0`. `ndo_open` still refuses at the
+/// missing firmware transport; `ndo_start_xmit` runs the data path on the
+/// connected link and keeps skb ownership (`NETDEV_TX_BUSY`) when no frame
+/// could be transmitted.
 static NETDEV_OPS: NetdevOps = NetdevOps {
     ndo_open: Some(ndo_open),
     ndo_stop: Some(ndo_stop),
@@ -256,6 +326,8 @@ static NETDEV_OPS: NetdevOps = NetdevOps {
     ndo_get_stats64: None,
 };
 
+/// `NETDEV_TX_OK` (netdevice.h): the driver consumed the skb.
+const NETDEV_TX_OK: c_int = 0;
 /// `NETDEV_TX_BUSY` (netdevice.h): the driver did not consume the skb.
 const NETDEV_TX_BUSY: c_int = 1;
 const WLAN0: &[u8] = b"wlan0";
@@ -270,6 +342,10 @@ fn register_wlan0(irq: u32) -> bool {
         crate::dprintln!("[wifi] alloc_etherdev failed");
         return false;
     }
+    // The interface address is the station address the scan/assoc path
+    // already uses; it is never the hardware address until firmware reads
+    // one (see `scan_source_mac`). Resolved before the SAFETY block below.
+    let address = scan_source_mac();
     // SAFETY: `dev` is a fresh alloc_etherdev device owned exclusively by
     // this function until registration/free; each addr_of_mut! writes one
     // field of the live allocation, and NETDEV_OPS has 'static lifetime.
@@ -277,6 +353,7 @@ fn register_wlan0(irq: u32) -> bool {
         let mut name = [0u8; 16];
         name[..WLAN0.len()].copy_from_slice(WLAN0);
         core::ptr::addr_of_mut!((*dev).name).write(name);
+        core::ptr::addr_of_mut!((*dev).dev_addr).write(address);
         core::ptr::addr_of_mut!((*dev).netdev_ops)
             .write(&NETDEV_OPS as *const NetdevOps as *const c_void);
         core::ptr::addr_of_mut!((*dev).mtu).write(WLAN0_MTU);
@@ -288,6 +365,8 @@ fn register_wlan0(irq: u32) -> bool {
         free_netdev(dev);
         return false;
     }
+    // The link starts down; carrier comes on at association.
+    netif_carrier_off(dev);
     true
 }
 
@@ -314,12 +393,28 @@ extern "C" fn ndo_stop(_dev: *mut NetDevice) -> c_int {
     -EOPNOTSUPP.0
 }
 
-extern "C" fn ndo_start_xmit(_skb: *mut Skb, _dev: *mut NetDevice) -> c_int {
-    // The queue is only ever started after a successful open, which cannot
-    // happen yet. NETDEV_TX_BUSY keeps skb ownership with the caller --
-    // never claim a transmit that did not happen.
-    TX_NOT_UP.fetch_add(1, Ordering::Relaxed);
-    NETDEV_TX_BUSY
+extern "C" fn ndo_start_xmit(skb: *mut Skb, _dev: *mut NetDevice) -> c_int {
+    if skb.is_null() {
+        TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return NETDEV_TX_BUSY;
+    }
+    // SAFETY: netdevice.h caller contract -- `skb` is a live skb owned by
+    // the caller, and `data[..len]` is its linear packet buffer
+    // (head <= data, data + len within cap).
+    let (data, len) = unsafe {
+        (
+            core::ptr::addr_of!((*skb).data).read(),
+            core::ptr::addr_of!((*skb).len).read() as usize,
+        )
+    };
+    if data.is_null() || !send(unsafe { core::slice::from_raw_parts(data, len) }) {
+        // Not consumed: the caller keeps the skb (NETDEV_TX_BUSY contract).
+        return NETDEV_TX_BUSY;
+    }
+    // The frame was accepted, so ownership transferred: consume the skb
+    // exactly once (never free it after this).
+    crate::linuxkpi::netdevice::consume_skb(skb);
+    NETDEV_TX_OK
 }
 
 fn firmware_name() -> Result<&'static str, Errno> {
@@ -359,25 +454,570 @@ pub fn load_firmware() -> Result<FirmwareInfo, Errno> {
     Ok(info)
 }
 
-/// 802.11 scan. cfg80211/mac80211 do not exist in the KPI, and the firmware
-/// command path that would carry a scan request does not exist either:
-/// honest `EOPNOTSUPP`.
-pub fn scan() -> Result<(), Errno> {
-    Err(EOPNOTSUPP)
+/// Source address for probe requests: the interface MAC when firmware has
+/// read it, otherwise a locally administered placeholder
+/// (`02:00:00:00:00:01`, bit 1 set = local, bit 0 clear = unicast). It is
+/// never reported as the hardware address.
+fn scan_source_mac() -> [u8; 6] {
+    match mac() {
+        Some(mac) => mac,
+        None => [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+    }
 }
 
-/// 802.11 association. As [`scan`]: no mac80211, no firmware command path.
-pub fn associate(_ssid: &[u8]) -> Result<(), Errno> {
-    Err(EOPNOTSUPP)
+/// 802.11 scan: build a wildcard probe request, transmit it, parse every
+/// beacon/probe response and store the BSS descriptions in the scan table
+/// (replacing the previous scan's results on success).
+///
+/// Where the probe can go:
+/// - harness boots: the synthetic medium ([`synthetic`]), so the full
+///   codec + merge path runs without hardware;
+/// - a probed device: no firmware transport / mac80211 command path exists,
+///   so `EOPNOTSUPP` (honest: nothing is scanned, no results invented);
+/// - no device at all: `ENODEV`.
+///
+/// Locking (AGENTS.md §1): `DEVICE` is taken and released by
+/// [`scan_source_mac`] before the radio exchange; `SCAN` is taken only to
+/// publish the finished table. The radio exchange holds no lock.
+pub fn scan() -> Result<ScanStats, Errno> {
+    let source = scan_source_mac();
+    let mut table = ScanTable::new();
+    let stats = if synthetic::available() {
+        let mut radio = synthetic::SyntheticRadio::new();
+        scan::scan_once(&mut radio, source, None, &mut table)?
+    } else {
+        if !present() {
+            return Err(ENODEV);
+        }
+        // The iwlwifi scan command (SCAN_REQ_UMAC) and its notification would
+        // need the FH command rings; mac80211 would drive them. Neither exists.
+        return Err(EOPNOTSUPP);
+    };
+    *SCAN.lock() = table;
+    crate::dprintln!(
+        "[wifi] scan: {} probe(s), {} frame(s), {} BSS, {} malformed, {} ignored, {} dropped; {} stored",
+        stats.probe_requests,
+        stats.frames_received,
+        stats.bss_parsed,
+        stats.malformed,
+        stats.ignored,
+        stats.dropped,
+        stats.stored
+    );
+    Ok(stats)
 }
 
-/// TX entry point matching the wired NIC surface. Always false: no frame
-/// can be sent without a firmware/transport path.
-pub fn send(_buf: &[u8]) -> bool {
-    false
+/// Number of BSS entries from the last successful scan.
+pub fn scan_result_count() -> usize {
+    SCAN.lock().len()
 }
 
-/// RX entry point matching the wired NIC surface. Always `None`.
+/// One BSS entry from the last scan, in discovery order.
+pub fn scan_result(index: usize) -> Option<ScanResult> {
+    SCAN.lock().get(index)
+}
+
+/// Snapshot of the last scan's results (allocation: a fresh `Vec`).
+pub fn scan_results() -> alloc::vec::Vec<ScanResult> {
+    let table = *SCAN.lock();
+    table.iter().copied().collect()
+}
+
+/// Forget the last scan's results.
+pub fn scan_clear() {
+    SCAN.lock().clear();
+}
+
+/// Render the last scan's results through the table's text surface
+/// (`bssid  ssid  ch=<n|?>  rssi=<n> dBm  <OPEN|PRIVACY|WPA|RSN>` per line).
+///
+/// The table is copied out under the lock and formatted after it is
+/// released, so a writer that allocates cannot run under a spinlock.
+pub fn write_scan_results<W: core::fmt::Write>(out: &mut W) -> core::fmt::Result {
+    let table = *SCAN.lock();
+    table.write_text(out)
+}
+
+/// The BSS the interface is associated with, if any.
+pub fn connected_bss() -> Option<BssInfo> {
+    *LINK.lock()
+}
+
+/// True when the interface is associated.
+pub fn is_connected() -> bool {
+    LINK.lock().is_some()
+}
+
+/// Look one BSSID up in the last scan's table (copied out under the lock).
+fn scanned_bss(bssid: [u8; 6]) -> Option<BssInfo> {
+    let table = *SCAN.lock();
+    table
+        .iter()
+        .find(|result| result.bss.bssid == bssid)
+        .map(|result| result.bss)
+}
+
+/// 802.11 association to `bssid` (open networks only).
+///
+/// The BSS must be in the last scan's results ([`scan`]): the exchange is
+/// open-system authentication followed by association over the same
+/// [`MgmtRadio`] a scan uses, and the BSS description (SSID, channel,
+/// rates) comes from that table. On success the link state records the BSS
+/// and [`disconnect`] clears it.
+///
+/// Where the exchange can go:
+/// - harness boots: the synthetic medium ([`synthetic`]), so auth + assoc
+///   run end to end without hardware;
+/// - a probed device: no firmware transport / mac80211 command path, so
+///   `EOPNOTSUPP`;
+/// - no device at all: `ENODEV`.
+///
+/// Errors: `ENOENT` when the BSSID has never been scanned, `EALREADY` when
+/// already associated with a different BSS, `ETIMEDOUT` when the AP never
+/// answers, `EACCES` when the AP refuses the association, `EOPNOTSUPP`
+/// when the BSS requires WPA/RSN (no security handshake exists here).
+pub fn associate(bssid: [u8; 6]) -> Result<BssInfo, Errno> {
+    // Resolve the radio first: without any device the honest error is
+    // ENODEV, not "unknown BSSID" from a scan table that cannot exist.
+    let synthetic_radio = synthetic::available();
+    if !synthetic_radio && !present() {
+        return Err(ENODEV);
+    }
+    // Bind the guard's contents before branching: a lock held in an
+    // `if let` scrutinee lives through the whole body (AGENTS.md §16.12).
+    let current = *LINK.lock();
+    if let Some(current) = current {
+        return if current.bssid == bssid {
+            Ok(current)
+        } else {
+            Err(EALREADY)
+        };
+    }
+    let bss = scanned_bss(bssid).ok_or(ENOENT)?;
+    if !synthetic_radio {
+        // The iwlwifi auth/assoc commands would need the FH command rings;
+        // mac80211 would drive them. Neither exists.
+        return Err(EOPNOTSUPP);
+    }
+    let source = scan_source_mac();
+    let mut radio = synthetic::SyntheticRadio::new();
+    let outcome = match assoc::associate_once(&mut radio, source, &bss) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            crate::dprintln!(
+                "[wifi] association with {:02x?} failed: {:?}",
+                bss.bssid,
+                err
+            );
+            return Err(match err {
+                // A secured BSS refuses because the request carries no RSN
+                // element; the truth is that no WPA/RSN support exists.
+                AssocError::Refused(_) if bss.privacy => EOPNOTSUPP,
+                other => other.errno(),
+            });
+        }
+    };
+    if bss.privacy {
+        // Defensive: never call a confidentiality-requiring BSS connected
+        // when no security handshake has run.
+        return Err(EOPNOTSUPP);
+    }
+    // Publish the data medium before the link: a TX that sees the link must
+    // find a radio. Only the synthetic medium exists today.
+    *DATA_RADIO.lock() = Some(synthetic::SyntheticRadio::new());
+    *LINK.lock() = Some(bss);
+    set_carrier(true);
+    crate::dprintln!(
+        "[wifi] associated with {:02x?} aid={:#06x} via synthetic medium",
+        bss.bssid,
+        outcome.aid
+    );
+    Ok(bss)
+}
+
+/// Tear down the association: best-effort deauthentication (reason 3,
+/// "leaving") through the same radio a scan uses, then clear the link
+/// state. `ENOTCONN` when the interface is not associated.
+pub fn disconnect() -> Result<(), Errno> {
+    // Take-and-clear in one critical section, transmit after it is
+    // released: a leaf lock is never held across a radio exchange.
+    let current = LINK.lock().take();
+    let Some(bss) = current else {
+        return Err(ENOTCONN);
+    };
+    set_carrier(false);
+    // Drop the data medium and anything queued on it; a staged RX frame from
+    // the old link is stale too.
+    *DATA_RADIO.lock() = None;
+    *RX_SLOT.lock() = None;
+    if synthetic::available() {
+        let mut radio = synthetic::SyntheticRadio::new();
+        let mut buf = [0u8; ieee80211::MAX_MGMT_FRAME];
+        if let Ok(len) = ieee80211::build_deauth(
+            &mut buf,
+            bss.bssid,
+            scan_source_mac(),
+            bss.bssid,
+            ieee80211::REASON_DEAUTH_LEAVING,
+        ) {
+            // Best effort: the local state is already cleared and the
+            // medium keeps no per-station state to tear down.
+            let _ = radio.transmit(&buf[..len]);
+        }
+    }
+    crate::dprintln!("[wifi] disconnected from {:02x?}", bss.bssid);
+    Ok(())
+}
+
+/// `wlan0`'s registered KPI net_device, or null when none is registered
+/// (no Intel WiFi function on this machine, e.g. QEMU).
+fn wlan0_dev() -> *mut NetDevice {
+    crate::linuxkpi::netdevice::lookup_registered("wlan0")
+}
+
+/// Drive the `wlan0` carrier state: up at association, down at disconnect.
+/// No-op when no device is registered (there is nothing to report to).
+fn set_carrier(up: bool) {
+    let dev = wlan0_dev();
+    if dev.is_null() {
+        return;
+    }
+    // `lookup_registered` returns a device the KPI registry holds live until
+    // unregistration (wlan0 is never unregistered); the carrier helpers
+    // touch only its atomic carrier word.
+    if up {
+        netif_carrier_on(dev);
+    } else {
+        netif_carrier_off(dev);
+    }
+}
+
+/// One received data frame from the connected medium, if any.
+fn medium_receive() -> Option<RxData> {
+    let mut guard = DATA_RADIO.lock();
+    guard.as_mut()?.receive_data()
+}
+
+/// Convert one received 802.11 data frame to an Ethernet frame in `out`.
+/// A malformed or protected frame is counted and dropped, never delivered.
+fn convert_rx_frame(rx: &RxData, out: &mut [u8]) -> Option<usize> {
+    let len = rx.len.min(ieee80211::MAX_DATA_FRAME);
+    match ieee80211::data_to_ethernet(&rx.buf[..len], out) {
+        Ok(len) => Some(len),
+        Err(err) => {
+            let n = RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                crate::dprintln!("[wifi] RX data frame dropped: {:?}", err);
+            }
+            None
+        }
+    }
+}
+
+/// Build an skb carrying one complete Ethernet frame and hand it to the KPI
+/// receive path (`eth_type_trans` + `netif_receive_skb`), consuming the skb
+/// exactly as a NIC driver does.
+fn deliver_to_kpi(frame: &[u8]) {
+    let skb = alloc_skb(frame.len() as u32, 0);
+    if skb.is_null() {
+        RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: `skb` is fresh and exclusively ours, and its packet buffer
+    // holds at least frame.len() bytes (alloc_skb contract); the copy and the
+    // length write stay inside that buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), (*skb).data, frame.len());
+        core::ptr::addr_of_mut!((*skb).len).write(frame.len() as u32);
+    }
+    let dev = wlan0_dev();
+    // eth_type_trans pulls the Ethernet header into the headroom and records
+    // it; the KPI RX queue restores it on the way out (netdevice.rs's bridge
+    // convention). With a null dev (wlan0 not registered: no hardware) it
+    // leaves the skb untouched - the frame is still delivered whole.
+    let _ = eth_type_trans(skb, dev);
+    // netif_receive_skb consumes the skb: never free it after this.
+    netif_receive_skb(dev, skb);
+}
+
+/// Drain up to [`MAX_RX_BURST`] pending received data frames into the KPI
+/// stack. Bounded so a medium that never stops producing frames cannot
+/// wedge the caller. Returns how many frames were delivered.
+fn pump_rx() -> usize {
+    let mut delivered = 0;
+    for _ in 0..MAX_RX_BURST {
+        let Some(rx) = medium_receive() else { break };
+        let mut eth = [0u8; ieee80211::MAX_ETHERNET_FRAME];
+        let Some(len) = convert_rx_frame(&rx, &mut eth) else {
+            continue;
+        };
+        deliver_to_kpi(&eth[..len]);
+        delivered += 1;
+    }
+    delivered
+}
+
+/// TX entry point matching the wired NIC surface: send one Ethernet frame.
+///
+/// While associated, the frame is LLC/SNAP-encapsulated into a ToDS data
+/// frame and transmitted over the connected link's data radio. Returns
+/// false when the frame was not transmitted (not associated, no data
+/// transport, malformed frame, or the medium refused it); the reason is
+/// counted and logged, never hidden.
+///
+/// Bounded: the input is one Ethernet frame at most
+/// [`ieee80211::MAX_ETHERNET_FRAME`], and the post-TX receive drain is
+/// capped at [`MAX_RX_BURST`] frames.
+pub fn send(buf: &[u8]) -> bool {
+    if buf.len() < ieee80211::ETHERNET_HEADER_LEN || buf.len() > ieee80211::MAX_ETHERNET_FRAME {
+        let n = TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+        if n < 8 {
+            crate::dprintln!("[wifi] TX refused: frame length {}", buf.len());
+        }
+        return false;
+    }
+    // Snapshot the link, then release: LINK is a leaf and is never held
+    // across the radio exchange (AGENTS.md §1).
+    let Some(bss) = connected_bss() else {
+        TX_NOT_UP.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let mut frame = [0u8; ieee80211::MAX_DATA_FRAME];
+    let len = match ieee80211::ethernet_to_data(&mut frame, scan_source_mac(), bss.bssid, buf) {
+        Ok(len) => len,
+        Err(err) => {
+            let n = TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                crate::dprintln!("[wifi] TX refused: frame error {:?}", err);
+            }
+            return false;
+        }
+    };
+    // The medium lock is released before anything else is taken.
+    let transmitted = {
+        let mut guard = DATA_RADIO.lock();
+        match guard.as_mut() {
+            Some(radio) => radio.transmit_data(&frame[..len]),
+            None => Err(EOPNOTSUPP),
+        }
+    };
+    match transmitted {
+        Ok(()) => {
+            TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+            // The synthetic medium answers synchronously and there is no RX
+            // interrupt source: hand the AP's answer to the stack now, so the
+            // single-threaded poll loop sees it on its next receive pass.
+            pump_rx();
+            true
+        }
+        Err(err) => {
+            let n = TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                crate::dprintln!("[wifi] TX refused by medium: {:?}", err);
+            }
+            false
+        }
+    }
+}
+
+/// RX entry point matching the wired NIC surface: stage the next received
+/// data frame, converted to Ethernet, in the single-slot RX ring and return
+/// `(buf_id, len)`. `None` when the link has no data radio or nothing is
+/// pending. The frame stays staged until [`repost_rx`] delivers it.
 pub fn poll_rx() -> Option<(usize, usize)> {
-    None
+    let staged = RX_SLOT.lock().as_ref().map(|slot| slot.len);
+    if let Some(len) = staged {
+        return Some((RX_BUF_ID, len));
+    }
+    let rx = medium_receive()?;
+    let mut slot = RxSlot {
+        frame: [0u8; ieee80211::MAX_ETHERNET_FRAME],
+        len: 0,
+    };
+    slot.len = convert_rx_frame(&rx, &mut slot.frame)?;
+    let mut guard = RX_SLOT.lock();
+    if guard.is_some() {
+        // A frame was staged between the check and here (another poller):
+        // drop this one rather than overwrite a frame a consumer may hold.
+        RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return guard.as_ref().map(|slot| (RX_BUF_ID, slot.len));
+    }
+    let len = slot.len;
+    *guard = Some(slot);
+    Some((RX_BUF_ID, len))
+}
+
+/// Access the staged RX frame. `None` for an unknown buffer id or when no
+/// frame is staged.
+pub fn with_rx_buf<R, F: FnOnce(&mut [u8]) -> R>(buf_id: usize, f: F) -> Option<R> {
+    if buf_id != RX_BUF_ID {
+        return None;
+    }
+    let mut guard = RX_SLOT.lock();
+    let slot = guard.as_mut()?;
+    let len = slot.len;
+    Some(f(&mut slot.frame[..len]))
+}
+
+/// Finish the RX loan: deliver the staged frame to the KPI stack
+/// (`netif_receive_skb`) and clear the slot. Unknown ids and an empty slot
+/// are no-ops.
+pub fn repost_rx(buf_id: usize) {
+    if buf_id != RX_BUF_ID {
+        return;
+    }
+    let staged = RX_SLOT.lock().take();
+    let Some(slot) = staged else { return };
+    deliver_to_kpi(&slot.frame[..slot.len]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test drives all the stateful paths: `BOOT_TEST_MODE`, `SCAN` and
+    /// `LINK` are process globals, and the host test harness runs tests in
+    /// parallel threads, so splitting this would race.
+    #[test]
+    fn associate_and_disconnect_state_machine() {
+        crate::BOOT_TEST_MODE.store(true, Ordering::Relaxed);
+        let open = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01];
+        let secure = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x02];
+        let hidden = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x03];
+
+        // No scan yet: nothing is known about any BSSID.
+        assert_eq!(associate(open), Err(ENOENT));
+
+        // A scan fills the table from the synthetic medium.
+        let stats = scan().unwrap();
+        assert!(stats.stored >= 3);
+
+        // An RSN AP refuses: no WPA handshake exists here.
+        assert_eq!(associate(secure), Err(EOPNOTSUPP));
+        assert!(!is_connected());
+
+        // The open AP completes auth + assoc and is recorded.
+        let bss = associate(open).unwrap();
+        assert_eq!(bss.ssid.as_bytes(), b"DragOS-Open");
+        assert!(is_connected());
+        assert_eq!(connected_bss().unwrap().bssid, open);
+
+        // -- data path over the associated link ---------------------------
+        // An ICMP echo request to the fake AP's address goes out through
+        // `send` (Ethernet -> 802.11 ToDS -> AP), the AP answers, and the
+        // answer is handed to the KPI stack as an Ethernet frame.
+        let sta = scan_source_mac();
+        let request = icmp_echo_request(bss.bssid, sta, [10, 0, 2, 15], synthetic::AP_IPV4);
+        assert!(send(&request));
+        // The AP's answer may trail frames another subsystem left queued.
+        let mut answer = None;
+        for _ in 0..16 {
+            let Some(frame) = crate::linuxkpi::netdevice::pop_rx() else {
+                break;
+            };
+            if frame.len() > ieee80211::ETHERNET_HEADER_LEN && frame[6..12] == bss.bssid[..] {
+                answer = Some(frame);
+                break;
+            }
+        }
+        let answer = answer.expect("AP echo reply reached the KPI stack");
+        let eth = ieee80211::parse_ethernet(&answer).unwrap();
+        assert_eq!(eth.destination, sta);
+        assert_eq!(eth.source, bss.bssid);
+        assert_eq!(eth.ethertype, ieee80211::ETHERTYPE_IPV4);
+        let ip = eth.payload;
+        assert_eq!([ip[16], ip[17], ip[18], ip[19]], [10, 0, 2, 15]);
+        let ihl = usize::from(ip[0] & 0x0f) * 4;
+        assert_eq!(ip[ihl], 0, "ICMP echo reply");
+        assert_eq!(ieee80211::internet_checksum(&ip[..ihl]), 0);
+        assert_eq!(ieee80211::internet_checksum(&ip[ihl..]), 0);
+
+        // The loan surface: stage one frame directly (the send-side pump
+        // would deliver a medium frame before a consumer could see it),
+        // inspect it, then repost it into the KPI queue.
+        let mut slot = RxSlot {
+            frame: [0u8; ieee80211::MAX_ETHERNET_FRAME],
+            len: request.len(),
+        };
+        slot.frame[..request.len()].copy_from_slice(&request);
+        *RX_SLOT.lock() = Some(slot);
+        let (buf_id, len) = poll_rx().expect("staged frame");
+        assert_eq!(len, request.len());
+        let seen = with_rx_buf(buf_id, |buf| buf.to_vec()).unwrap();
+        assert_eq!(seen, request);
+        repost_rx(buf_id);
+        assert!(poll_rx().is_none(), "repost cleared the slot");
+        let mut redelivered = None;
+        for _ in 0..4 {
+            let Some(frame) = crate::linuxkpi::netdevice::pop_rx() else {
+                break;
+            };
+            if frame == seen {
+                redelivered = Some(frame);
+                break;
+            }
+        }
+        assert_eq!(redelivered, Some(seen));
+
+        // Idempotent for the same BSS, EALREADY for another.
+        assert_eq!(associate(open).unwrap().bssid, open);
+        assert_eq!(associate(hidden), Err(EALREADY));
+
+        // Disconnect clears the state; a second disconnect is ENOTCONN.
+        disconnect().unwrap();
+        assert!(!is_connected());
+        assert_eq!(connected_bss(), None);
+        assert_eq!(disconnect(), Err(ENOTCONN));
+
+        // The hidden AP (empty SSID from the wildcard scan) also joins the
+        // open medium, then leaves.
+        assert!(associate(hidden).is_ok());
+        disconnect().unwrap();
+
+        // Back to a non-harness, device-less boot: ENODEV wins.
+        crate::BOOT_TEST_MODE.store(false, Ordering::Relaxed);
+        assert_eq!(associate(open), Err(ENODEV));
+        assert_eq!(scan(), Err(ENODEV));
+    }
+
+    /// One IPv4/ICMP echo request Ethernet frame from `source` (MAC and IP)
+    /// to `destination_ip`, addressed on the wire to `destination`.
+    fn icmp_echo_request(
+        destination: [u8; 6],
+        source: [u8; 6],
+        source_ip: [u8; 4],
+        destination_ip: [u8; 4],
+    ) -> alloc::vec::Vec<u8> {
+        let mut icmp = [0u8; 16];
+        icmp[0] = 8; // echo request
+        icmp[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        icmp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        icmp[8..16].copy_from_slice(b"dragos!!");
+        let csum = ieee80211::internet_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(20u16 + icmp.len() as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 1; // ICMP
+        ip[12..16].copy_from_slice(&source_ip);
+        ip[16..20].copy_from_slice(&destination_ip);
+        let csum = ieee80211::internet_checksum(&ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+
+        let mut payload = alloc::vec::Vec::new();
+        payload.extend_from_slice(&ip);
+        payload.extend_from_slice(&icmp);
+        let mut eth = [0u8; ieee80211::MAX_ETHERNET_FRAME];
+        let len = ieee80211::write_ethernet(
+            &mut eth,
+            destination,
+            source,
+            ieee80211::ETHERTYPE_IPV4,
+            &payload,
+        )
+        .unwrap();
+        eth[..len].to_vec()
+    }
 }

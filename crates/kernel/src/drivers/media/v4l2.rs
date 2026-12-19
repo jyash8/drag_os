@@ -20,6 +20,23 @@
 //! Only the ioctls this kernel dispatches are declared here. Anything else a
 //! client probes falls through to `ENOTTY` in `videodev::video_ioctl`, which
 //! is what libv4l2 and Mesa-style probing expect.
+//!
+//! The second half of the file (from the `mmap(2) capture buffers` section
+//! down) is not ABI surface: it is the frame-backed storage and lifetime
+//! management for MMAP capture buffers, which the character-device layer
+//! drives and the syscall dispatcher maps. See `artifacts/ports/V4L2-IMPL.md`.
+
+use alloc::sync::Arc;
+
+use shared::boot::boot_info::HHDM_BASE;
+use shared::memory::address::{PhysAddr, PAGE_SIZE};
+use shared::memory::allocator::FrameAllocator;
+
+use crate::arch::sync::spinlock::SpinLock;
+use crate::errno::*;
+use crate::memory::LockedFrameAllocator;
+
+use super::sys_err;
 
 // ── _IOC encoding (asm-generic/ioctl.h) ─────────────────────────────────────
 const IOC_NRBITS: u32 = 8;
@@ -357,4 +374,463 @@ abi_pin! {
     V4L2_BUF_FLAG_DONE = 0x00000004;
     V4L2_BUF_FLAG_ERROR = 0x00000040;
     V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC = 0x00002000;
+}
+
+// ── mmap(2) capture buffers ───────────────────────────────────────────────
+//
+// A V4L2 MMAP client gets a buffer `offset` from QUERYBUF and calls
+// `mmap(fd, offset, length)`. The frames it sees must be the frames the
+// driver captures into, and they must outlive both the fd and the mapping,
+// in either close order:
+//
+//   fd close first -> the mapping still points at the frames;
+//   munmap first   -> the fd's buffer set still captures into them.
+//
+// This section owns that storage and its lifetime:
+//
+//   * [`FrameBacking`] is one contiguous buddy block holding a buffer's
+//     bytes. It is freed exactly once, when the last `Arc` to it drops
+//     (`LockedFrameAllocator`: the huge-PCP fast path for order-9 requests,
+//     the buddy otherwise).
+//   * [`CaptureBufferSet`] is the per-open buffer/queue state the character
+//     device embeds: REQBUFS allocates, QUERYBUF reads, QBUF/DQBUF move
+//     buffers through the queue, STREAMOFF clears it.
+//   * [`VIDEO_MMAPS`] is a fixed-capacity registry of live mappings. A VMA
+//     can only carry a physical address (`VmaKind::Device`), not an `Arc`,
+//     so the registry is what keeps a mapped buffer alive after the fd's own
+//     reference is gone; `munmap`'s device branch calls
+//     [`release_mapping`] with the VMA's physical base.
+//
+// The address-space half (VMA insert + PTE install) stays in the syscall
+// dispatcher exactly like DRM dumb buffers; the exact wiring is in
+// `artifacts/ports/V4L2-IMPL.md`.
+
+/// Buffers per open video file. V4L2's `VIDEO_MAX_FRAME` is 32; a capture
+/// client needs two to four. The character device's own array is the same
+/// size (`videodev::MAX_BUFFERS`) and should use this constant once the set
+/// replaces it.
+pub const VIDEO_MAX_BUFFERS: usize = 4;
+
+/// Live mmap registrations across the system: one per mapping (a buffer
+/// mapped twice occupies two slots). Sixteen covers four open clients with
+/// four mappings each; a full registry fails the mmap with ENOMEM instead of
+/// creating a mapping whose owner nothing tracks.
+const MAX_MMAP_ENTRIES: usize = 16;
+
+/// Page-round `v` up, or `None` when it would overflow.
+fn page_up(v: usize) -> Option<usize> {
+    let page = PAGE_SIZE as usize;
+    v.checked_add(page - 1).map(|n| n & !(page - 1))
+}
+
+/// The frames behind one capture buffer: a single contiguous buddy block of
+/// `pages` pages, of which `length` bytes are usable.
+///
+/// The block is always a power-of-two number of pages so the whole buddy
+/// order block is returned on free: `alloc_pages` marks only the requested
+/// count, and the unmarked tail of a partially used order block could never
+/// be freed again.
+pub struct FrameBacking {
+    phys: PhysAddr,
+    pages: usize,
+    length: usize,
+}
+
+impl FrameBacking {
+    /// Allocate and zero a backing for `length` bytes (page-rounded up).
+    /// Allocation failure is an honest `ENOMEM`.
+    fn alloc(length: usize) -> Result<Self, u64> {
+        if length == 0 {
+            return Err(sys_err(EINVAL));
+        }
+        let page_len = page_up(length).ok_or_else(|| sys_err(EINVAL))?;
+        let want = page_len / PAGE_SIZE as usize;
+        if want == 0 || want > (1usize << crate::memory::frame::MAX_ORDER) {
+            return Err(sys_err(ENOMEM));
+        }
+        let pages = want.next_power_of_two();
+        let mut alloc = LockedFrameAllocator;
+        let phys = alloc
+            .alloc_pages(pages, PAGE_SIZE)
+            .map_err(|_| sys_err(ENOMEM))?;
+        let backing = FrameBacking { phys, pages, length };
+        // Fresh frames can still hold another process's freed bytes, and a
+        // client may map a buffer before the first capture: zero the usable
+        // region now so mmap never exposes stale kernel memory. A capture
+        // overwrites it later; this is an information-leak barrier, not a
+        // feature.
+        //
+        // SAFETY: the block is exclusively ours, `length <= pages * PAGE_SIZE`
+        // (checked above), and HHDM maps all of RAM, so the range is valid
+        // writable memory.
+        unsafe { core::ptr::write_bytes(backing.hhdm_ptr(), 0, length) };
+        Ok(backing)
+    }
+
+    /// Usable bytes: what QUERYBUF reports and what a client may map.
+    pub fn length(&self) -> usize {
+        self.length
+    }
+
+    /// Physical base of the block (the VMA's device identity).
+    pub fn phys(&self) -> PhysAddr {
+        self.phys
+    }
+
+    /// HHDM pointer to the first usable byte.
+    fn hhdm_ptr(&self) -> *mut u8 {
+        (HHDM_BASE.0 + self.phys.0) as *mut u8
+    }
+}
+
+impl Drop for FrameBacking {
+    fn drop(&mut self) {
+        // Must never run with FRAME_ALLOCATOR (or a PCP lock) held:
+        // `dealloc_pages` on `LockedFrameAllocator` takes the PCP lock and,
+        // on a miss, the buddy lock itself (AGENTS §16.10). Every owner of
+        // an `Arc<FrameBacking>` drops it outside those guards.
+        let mut alloc = LockedFrameAllocator;
+        alloc.dealloc_pages(self.phys, self.pages);
+    }
+}
+
+/// One live user mapping of a capture buffer.
+struct MmapEntry {
+    /// Physical base of the mapped buffer: the value the VMA's
+    /// `Device { phys }` carries and the key [`release_mapping`] matches.
+    phys: u64,
+    backing: Arc<FrameBacking>,
+}
+
+/// Live capture-buffer mappings, keyed by physical base.
+///
+/// Leaf lock: taken under `VIDEO_FILE` (mmap) or alone (munmap), never under
+/// `FRAME_ALLOCATOR` or a PCP lock -- dropping an entry can free frames, so
+/// [`release_mapping`] removes it under the lock and drops it after.
+static VIDEO_MMAPS: SpinLock<[Option<MmapEntry>; MAX_MMAP_ENTRIES]> =
+    SpinLock::named("VIDEO_MMAPS", [const { None }; MAX_MMAP_ENTRIES]);
+
+/// Record one mapping of `backing`, returning its physical base (the value
+/// the VMA's `Device { phys }` must carry).
+///
+/// `ENOMEM` when the registry is full: an untracked mapping could outlive the
+/// fd with nothing keeping its frames alive, so failing the mmap is the only
+/// safe answer. `backing` is a clone (the buffer set still holds one), so a
+/// failed registration cannot free frames under the registry lock.
+fn register_mapping(backing: Arc<FrameBacking>) -> Result<u64, u64> {
+    let phys = backing.phys().0;
+    let mut reg = VIDEO_MMAPS.lock();
+    match reg.iter_mut().find(|slot| slot.is_none()) {
+        Some(slot) => {
+            *slot = Some(MmapEntry { phys, backing });
+            Ok(phys)
+        }
+        None => Err(sys_err(ENOMEM)),
+    }
+}
+
+/// Release one mapping previously registered for `phys`.
+///
+/// Called by `sys_munmap`'s device branch (and by rollback paths) after the
+/// PTEs are cleared and with no other lock held: removing the last reference
+/// frees the frames here. Returns whether an entry was found, so a partial
+/// munmap that leaves a shifted `Device.phys` can be diagnosed rather than
+/// silently leaking.
+pub fn release_mapping(phys: u64) -> bool {
+    let taken = {
+        let mut reg = VIDEO_MMAPS.lock();
+        match reg
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|e| e.phys == phys))
+        {
+            Some(i) => reg[i].take(),
+            None => None,
+        }
+    };
+    // `taken` drops here, after the registry guard: freeing frames takes the
+    // PCP/buddy locks, and no path takes VIDEO_MMAPS under those.
+    taken.is_some()
+}
+
+/// Is `phys` currently mapped into some address space?
+pub fn is_mapped(phys: u64) -> bool {
+    VIDEO_MMAPS
+        .lock()
+        .iter()
+        .flatten()
+        .any(|e| e.phys == phys)
+}
+
+/// One REQBUFS-allocated capture buffer.
+struct CaptureBuffer {
+    backing: Arc<FrameBacking>,
+    /// Byte offset QUERYBUF reports and mmap(2) must pass back.
+    offset: u32,
+    queued: bool,
+}
+
+/// QUERYBUF's view of one buffer.
+#[derive(Clone, Copy)]
+pub struct BufferInfo {
+    pub length: u32,
+    pub offset: u32,
+    pub memory: u32,
+    pub queued: bool,
+    pub mapped: bool,
+}
+
+/// An in-progress capture into one buffer's frames.
+///
+/// Holds its own reference, so the frames stay valid even if the set is
+/// released while the driver call runs (the driver is always called with the
+/// file lock dropped).
+pub struct Capture {
+    backing: Arc<FrameBacking>,
+    index: u32,
+}
+
+impl Capture {
+    /// Buffer index this capture fills.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Usable bytes in the capture target.
+    pub fn len(&self) -> usize {
+        self.backing.length()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The driver's capture target.
+    ///
+    /// Only one `Capture` per buffer exists at a time by the V4L2 contract:
+    /// the buffer is dequeued under the file lock before capture starts, and
+    /// a buffer cannot be dequeued twice, so no second `&mut` to the same
+    /// frames is created from Rust. Userspace may read the frames through a
+    /// mapping meanwhile -- that is the documented V4L2 behaviour (a queued
+    /// buffer must not be touched by the client), and it is outside the
+    /// Rust alias model because it happens through page tables, not `&mut`.
+    pub fn frame(&mut self) -> &mut [u8] {
+        // SAFETY: the block is owned by `backing` (alive for the return's
+        // lifetime), `length <= pages * PAGE_SIZE`, HHDM maps all of RAM, and
+        // the exclusivity argument is the capture contract above.
+        unsafe { core::slice::from_raw_parts_mut(self.backing.hhdm_ptr(), self.backing.length()) }
+    }
+}
+
+/// The MMAP buffer and queue state of one open video node.
+///
+/// The character device embeds this in `VideoDeviceFile`. All methods are
+/// lock-agnostic (the caller's `VIDEO_FILE` spinlock protects the set), and
+/// the ones that can free frames (`reqbufs`, `release`) are expected to run
+/// with the set moved out of that lock, the same discipline the old buffer
+/// `Vec`s followed.
+pub struct CaptureBufferSet {
+    buffers: [Option<CaptureBuffer>; VIDEO_MAX_BUFFERS],
+    count: u32,
+    streaming: bool,
+}
+
+impl CaptureBufferSet {
+    pub const fn new() -> Self {
+        CaptureBufferSet {
+            buffers: [const { None }; VIDEO_MAX_BUFFERS],
+            count: 0,
+            streaming: false,
+        }
+    }
+
+    /// Buffers currently allocated.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Is the queue streaming (between STREAMON and STREAMOFF)?
+    pub fn streaming(&self) -> bool {
+        self.streaming
+    }
+
+    /// Length of the buffers in the current set, 0 when none.
+    pub fn buffer_length(&self) -> u32 {
+        self.buffers
+            .first()
+            .and_then(|slot| slot.as_ref())
+            .map_or(0, |b| b.backing.length() as u32)
+    }
+
+    /// Allocate `count` MMAP buffers of `frame_bytes` each.
+    ///
+    /// EBUSY while streaming (Linux videobuf2), EINVAL for a zero-sized
+    /// frame, ENOMEM when the frames cannot be allocated. The caller must
+    /// not hold a lock it cannot park under: allocation can take the PCP and
+    /// buddy locks. `count = 0` releases the set. Anything above
+    /// [`VIDEO_MAX_BUFFERS`] is clamped, and the clamped count is what
+    /// QUERYBUF/QBUF see.
+    pub fn reqbufs(&mut self, count: u32, frame_bytes: usize) -> Result<u32, u64> {
+        if self.streaming {
+            return Err(sys_err(EBUSY));
+        }
+        // Release the old set first: REQBUFS re-allocates in videobuf2, and
+        // mapped old buffers stay alive through VIDEO_MMAPS if a client still
+        // has them mapped.
+        self.release();
+        let count = (count as usize).min(VIDEO_MAX_BUFFERS);
+        if count == 0 {
+            return Ok(0);
+        }
+        let length = page_up(frame_bytes).ok_or_else(|| sys_err(EINVAL))?;
+        let mut fresh: [Option<CaptureBuffer>; VIDEO_MAX_BUFFERS] =
+            [const { None }; VIDEO_MAX_BUFFERS];
+        for (i, slot) in fresh.iter_mut().enumerate().take(count) {
+            let backing = Arc::new(FrameBacking::alloc(length)?);
+            *slot = Some(CaptureBuffer {
+                backing,
+                offset: (i * length) as u32,
+                queued: false,
+            });
+        }
+        self.buffers = fresh;
+        self.count = count as u32;
+        Ok(count as u32)
+    }
+
+    /// Free this open's buffers. Mappings still alive keep their frames
+    /// through the registry; the last of them frees them at munmap.
+    pub fn release(&mut self) {
+        for slot in self.buffers.iter_mut() {
+            *slot = None;
+        }
+        self.count = 0;
+        self.streaming = false;
+    }
+
+    /// QUERYBUF data for `index`, `None` when out of range.
+    pub fn query(&self, index: u32) -> Option<BufferInfo> {
+        let b = self.buffers.get(index as usize)?.as_ref()?;
+        Some(BufferInfo {
+            length: b.backing.length() as u32,
+            offset: b.offset,
+            memory: V4L2_MEMORY_MMAP,
+            queued: b.queued,
+            mapped: is_mapped(b.backing.phys().0),
+        })
+    }
+
+    /// QBUF: move a buffer into the queue. Double QBUF is EINVAL (client bug).
+    pub fn qbuf(&mut self, index: u32) -> Result<(), u64> {
+        let b = self
+            .buffers
+            .get_mut(index as usize)
+            .and_then(|slot| slot.as_mut())
+            .ok_or_else(|| sys_err(EINVAL))?;
+        if b.queued {
+            return Err(sys_err(EINVAL));
+        }
+        b.queued = true;
+        Ok(())
+    }
+
+    /// Take the first queued buffer (DQBUF / streaming read), or `None`.
+    pub fn take_queued(&mut self) -> Option<u32> {
+        for (i, slot) in self.buffers.iter_mut().enumerate() {
+            if let Some(b) = slot {
+                if b.queued {
+                    b.queued = false;
+                    return Some(i as u32);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_queued(&self) -> bool {
+        self.buffers.iter().flatten().any(|b| b.queued)
+    }
+
+    /// STREAMOFF: no buffer stays queued.
+    pub fn clear_queued(&mut self) {
+        for b in self.buffers.iter_mut().flatten() {
+            b.queued = false;
+        }
+    }
+
+    /// STREAMON: needs an allocated set and at least one queued buffer
+    /// (videobuf2 semantics), else EINVAL.
+    pub fn stream_on(&mut self) -> Result<(), u64> {
+        if self.count == 0 || !self.has_queued() {
+            return Err(sys_err(EINVAL));
+        }
+        self.streaming = true;
+        Ok(())
+    }
+
+    /// STREAMOFF: stop streaming and clear every queued flag (Linux
+    /// `vb2_streamoff` returns all buffers to userspace).
+    pub fn stream_off(&mut self) {
+        self.streaming = false;
+        self.clear_queued();
+    }
+
+    /// Start filling buffer `index`: the caller has already dequeued it (so it
+    /// is not queued) and will run the driver unlocked with the result.
+    /// Returns `None` for an out-of-range index or a still-queued buffer --
+    /// capturing one would alias a second `&mut` to frames the queue owns.
+    pub fn begin_capture(&self, index: u32) -> Option<Capture> {
+        let b = self.buffers.get(index as usize)?.as_ref()?;
+        if b.queued {
+            return None;
+        }
+        Some(Capture {
+            backing: b.backing.clone(),
+            index,
+        })
+    }
+
+    /// Resolve `mmap(fd, offset, length)` for this set.
+    ///
+    /// The buffer whose QUERYBUF offset is `offset` is registered as mapped
+    /// and its physical base returned for the VMA. The dispatcher maps
+    /// `grant.phys .. grant.phys + grant.length` into a fresh VA range with
+    /// `VmaKind::Device { phys: grant.phys }`; a failed install must call
+    /// [`VideoMmap::cancel`], and `munmap` of the range must call
+    /// [`release_mapping`] with the VMA's physical base.
+    ///
+    /// Only exact QUERYBUF offsets are accepted (Linux videobuf2 also allows
+    /// an offset inside a buffer; exact-match keeps the VMA's physical base a
+    /// unique registry key). Offset 0 with no buffers is EINVAL, as is a
+    /// length larger than the buffer.
+    pub fn mmap(&self, offset: u32, length: usize) -> Result<VideoMmap, u64> {
+        if length == 0 {
+            return Err(sys_err(EINVAL));
+        }
+        let Some(b) = self.buffers.iter().flatten().find(|b| b.offset == offset) else {
+            return Err(sys_err(EINVAL));
+        };
+        let length = page_up(length).ok_or_else(|| sys_err(EINVAL))?;
+        if length > b.backing.length() {
+            return Err(sys_err(EINVAL));
+        }
+        let phys = register_mapping(b.backing.clone())?;
+        Ok(VideoMmap { phys, length })
+    }
+}
+
+/// A resolved, registered capture-buffer mapping.
+///
+/// `phys` is both the VMA's device identity and the registry key `munmap`
+/// releases.
+#[derive(Clone, Copy)]
+pub struct VideoMmap {
+    pub phys: u64,
+    pub length: usize,
+}
+
+impl VideoMmap {
+    /// Undo a registration whose PTE install failed.
+    pub fn cancel(&self) {
+        release_mapping(self.phys);
+    }
 }

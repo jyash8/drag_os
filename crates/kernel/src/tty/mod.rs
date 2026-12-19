@@ -710,23 +710,29 @@ pub fn input_active(b: u8) -> Action {
 /// Perform the follow-up a line-discipline step asked for. Separate from
 /// [`input_byte`] so the caller can drop every lock first.
 pub fn dispatch(action: Action, vt: u16) {
-    let Action::Signal(sig) = action else { return };
-    let pgid = TTYS
-        .lock()
-        .get(idx(vt).unwrap_or(0))
-        .map(|t| {
-            if t.fg_pgid > 0 {
-                t.fg_pgid
-            } else {
-                t.open_pgid
-            }
-        })
-        .unwrap_or(0);
-    if pgid > 0 {
-        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgid as i64, sig);
+    if let Action::Signal(sig) = action {
+        let pgid = TTYS
+            .lock()
+            .get(idx(vt).unwrap_or(0))
+            .map(|t| {
+                if t.fg_pgid > 0 {
+                    t.fg_pgid
+                } else {
+                    t.open_pgid
+                }
+            })
+            .unwrap_or(0);
+        if pgid > 0 {
+            crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgid as i64, sig);
+        }
     }
-    // Readers blocked in read(2) must re-check, since the flush may have
-    // removed their data and the signal may have killed them.
+    // Wake parked readers for EVERY action, not just signals. A delivered
+    // canonical line is the common case: typing "root\n" put the line in the
+    // queue but left login parked forever, because only the signal arm used
+    // to wake anyone. (The COM1 path has its own extra wake via
+    // service_com1_wakeups, which is why serial input worked while the USB
+    // keyboard's Enter appeared dead.) Readers re-check their queue, so a
+    // spurious wake is harmless.
     crate::tasks::wake_keyboard_waiters();
 }
 

@@ -365,6 +365,42 @@ fn resolve_with_depth(
     Some(current as Arc<dyn FileNode>)
 }
 
+/// Zero the DSO-cached bytes in `[start, end)`.
+///
+/// `read_at` prefers a cached DSO frame over `inner.pages` and the mmap fault
+/// path consults only the cache, so a truncate that rewrote `inner.pages`
+/// alone would leave the cache serving bytes the file no longer has. Same
+/// lock context as `read_at`/`write_at`: the caller holds the node's `inner`
+/// lock and DSO_CACHE is taken inside it (node lock -> DSO_CACHE,
+/// AGENTS.md §1). A free function (not a method) so the caller can invoke it
+/// while its `inner` guard borrows `self`.
+fn zero_cached_range(cache_id: u64, start: usize, end: usize) {
+    if end <= start {
+        return;
+    }
+    // Nothing cached in range: skip the page walk (see the ext4 twin,
+    // `zero_dso_cache`).
+    if dsocache::stats_for_range(cache_id, start as u64, end as u64).nr_cache == 0 {
+        return;
+    }
+    let mut page_byte_off = start & !(TMPFS_PAGE - 1);
+    while page_byte_off < end {
+        let from = start.max(page_byte_off) - page_byte_off;
+        let to = end.min(page_byte_off + TMPFS_PAGE) - page_byte_off;
+        if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_byte_off as u64) {
+            // SAFETY: `lookup_and_retain` holds one reference on the frame,
+            // it is a whole TMPFS_PAGE block reachable through the HHDM
+            // direct map, and `[from, to)` lies inside that one page.
+            let dst = (frame.0 + HHDM_BASE.0) as *mut u8;
+            unsafe {
+                core::ptr::write_bytes(dst.add(from), 0, to - from);
+            }
+            dsocache::release(cache_id, page_byte_off as u64);
+        }
+        page_byte_off += TMPFS_PAGE;
+    }
+}
+
 impl FileNode for TmpFsNode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
         let inner = self.inner.lock();
@@ -458,6 +494,24 @@ impl FileNode for TmpFsNode {
                             .unwrap()
                     });
                     page[page_off..page_off + chunk].copy_from_slice(&buf[done..done + chunk]);
+                    // read_at prefers a DSO-cached frame over inner.pages; a
+                    // plain write that only touched inner.pages would be
+                    // invisible to a later read/mmap of the same range
+                    // (coherence audit F5). Keep both copies in sync.
+                    let page_byte_off = page_no * TMPFS_PAGE as u64;
+                    if let Some(frame) = dsocache::lookup_and_retain(self.cache_id, page_byte_off) {
+                        // SAFETY: the DSO cache holds one ref on the frame
+                        // (just retained), the frame is a whole TMPFS_PAGE
+                        // block mapped through the HHDM, and access is
+                        // single-threaded under the tmpfs node lock.
+                        let frame_va = (frame.0 + HHDM_BASE.0) as *mut u8;
+                        let page_data = unsafe {
+                            core::slice::from_raw_parts_mut(frame_va, TMPFS_PAGE)
+                        };
+                        page_data[page_off..page_off + chunk]
+                            .copy_from_slice(&buf[done..done + chunk]);
+                        dsocache::release(self.cache_id, page_byte_off);
+                    }
                     done += chunk;
                 }
                 Ok(buf.len())
@@ -553,6 +607,7 @@ impl FileNode for TmpFsNode {
         if size < inner.size {
             // Drop fully-truncated pages; zero the tail of a straddled page
             // so bytes past EOF read back as zero after a later extend.
+            let old_size = inner.size;
             let keep_pages = size.div_ceil(TMPFS_PAGE) as u64;
             inner.pages.retain(|&k, _| k < keep_pages);
             if size % TMPFS_PAGE != 0 {
@@ -560,6 +615,10 @@ impl FileNode for TmpFsNode {
                     page[size % TMPFS_PAGE..].fill(0);
                 }
             }
+            // The read path prefers a cached DSO frame over inner.pages and
+            // the mmap path consults only the cache: zero the truncated tail
+            // there too, or it keeps serving bytes past the new EOF.
+            zero_cached_range(self.cache_id, size, old_size);
         }
         inner.size = size;
         Ok(())
@@ -603,6 +662,13 @@ impl FileNode for TmpFsNode {
         // field doc), which is exactly st_ino semantics for tmpfs. It was
         // previously left 0, which also broke hardlink identity checks.
         st.st_ino = self.cache_id;
+        // Every tmpfs mount shares this device id (phase 1 of the st_dev
+        // plan). That is still alias-free because st_ino above is globally
+        // unique -- the counter is never reused and never collides with
+        // another filesystem's inode numbers. A per-tree id (phase 2) would
+        // have to be inherited by every child at create/insert, so it is
+        // deliberately deferred; nothing keys off st_dev == mount identity.
+        st.st_dev = crate::fs::vfs::DEV_TMPFS;
         st.st_nlink = if is_dir {
             // Linux directory nlink = 2 + number of subdirectories.
             2 + subdirs

@@ -30,11 +30,65 @@ use crate::drivers::drm::virtgpu::VirtgpuResource3d;
 pub const NOT_YET_PORTED: &[&str] = &[
     "virtio_gpu_prepare_imported_obj()",
     "virtio_gpu_cleanup_imported_obj()",
-    "virtio_gpu_cursor_plane_update()",
+    // The cursor command half is translated (`cursor_plane_update`); the
+    // property/atomic state feed and the image upload in the ioctl handler
+    // are not.
+    "virtio_gpu_cursor_plane_update() (state feed)",
     "virtio_gpu_plane_atomic_check()",
     "virtio_gpu_update_dumb_bo()",
     "drm_mode_config_funcs / plane init / reset",
 ];
+
+/// Per-output 2D shadow scanout (docs/TODO.md "2D shadow scanout").
+///
+/// The host UI blit of a virgl scanout is broken in this QEMU (black window
+/// although the texture holds the frame - proven by the TRANSFER_FROM_HOST_3D
+/// readback), while the 2D scanout displays correctly (the text console uses
+/// it). The shadow is a 2D resource whose backing ALIASES the 3D resource's
+/// guest pages: after TRANSFER_FROM_HOST_3D those pages hold the frame, so a
+/// TRANSFER_TO_HOST_2D + FLUSH on the shadow shows it. No extra memory, no
+/// copy. `rid == 0` means unset.
+#[derive(Clone, Copy)]
+pub struct ShadowState {
+    pub rid: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Frames backing the shadow, one page each (attached as a page list, so
+    /// no contiguous allocation is needed). Owned by the shadow; never freed
+    /// (bounded: one 1280x800 shadow per output per boot, 4 MiB).
+    pub pages: usize,
+}
+
+/// Maximum pages a 4K-aligned shadow can need (1280x800x4 = 1000 pages,
+/// 1920x1080x4 = 2025 rounded up - keep headroom for larger modes).
+pub const MAX_SHADOW_PAGES: usize = 2048;
+
+const SHADOW_SLOTS: usize = 4;
+static SHADOW: crate::arch::sync::spinlock::SpinLock<[ShadowState; SHADOW_SLOTS]> =
+    crate::arch::sync::spinlock::SpinLock::named(
+        "SHADOW_SCANOUT",
+        [ShadowState { rid: 0, w: 0, h: 0, pages: 0 }; SHADOW_SLOTS],
+    );
+
+/// Physical addresses of every shadow frame, `MAX_SHADOW_PAGES` per output.
+static SHADOW_PAGES: crate::arch::sync::spinlock::SpinLock<[[u64; MAX_SHADOW_PAGES]; SHADOW_SLOTS]> =
+    crate::arch::sync::spinlock::SpinLock::named(
+        "SHADOW_PAGES",
+        [[0u64; MAX_SHADOW_PAGES]; SHADOW_SLOTS],
+    );
+
+/// Measured 2026-12-18, own-backing variant: the shadow commands all succeed
+/// (scanout_set/xfer3d/xfer2d/flush = true) but the NEXT 3D EXECBUFFER on the
+/// same device never completes, wedging the compositor. With QEMU assumed
+/// correct that is a guest-side ordering issue between switching the
+/// scanout to the 2D shadow and the in-flight virgl context; disabled until
+/// that is understood. The rest of the present path is unchanged when false.
+// Section 2 of the 2026-12-18 wedge experiment: enabled with the
+// [execbuf-ret] trace to catch the non-returning 3D submit.
+// The 2D shadow cannot be displayed on the virgl device (measured: the
+// output goes inactive), so it stays off; the remaining display fault is
+// QEMU's host UI blit of the virgl scanout (artifacts/qemu-src/).
+const SHADOW_SCANOUT: bool = false;
 
 /// Buffer backing a plane: either a 3D virgl resource, or a 2D dumb buffer / blob.
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +160,58 @@ pub struct OutputState {
     pub active: bool,
     /// `output->needs_modeset`, cleared when it triggers a `SET_SCANOUT`.
     pub needs_modeset: bool,
+}
+
+/// Cursor plane state, restricted to what `virtio_gpu_cursor_plane_update`
+/// reads.
+///
+/// Linux keeps the hotspot on the plane state (`plane->state->hotspot_x/y`,
+/// fed by `drm_mode_cursor2` and the HOTSPOT_X/Y properties) next to the
+/// position (`crtc_x/crtc_y`). The legacy `MODE_CURSOR` ioctl carries no
+/// hotspot at all, which is why the old handler could only ever send (0,0);
+/// this type exists so the CURSOR2 path has somewhere to put the real pair.
+#[derive(Clone, Copy, Default)]
+pub struct CursorState {
+    /// `plane->state->crtc_x`, `crtc_y` -- pointer position on the CRTC.
+    pub x: u32,
+    pub y: u32,
+    /// `plane->state->hotspot_x`, `hotspot_y` -- active pixel inside the
+    /// cursor image. Clamped to the image by the command builder in gpu.rs.
+    pub hot_x: u32,
+    pub hot_y: u32,
+}
+
+/// Kernel-internal half of `virtio_gpu_cursor_plane_update()`.
+///
+/// `bind` is the `MODE_CURSOR` BO arm: a (new, or hidden with resource 0)
+/// cursor image is bound and the hotspot travels with it. The MOVE arm only
+/// repositions the already-bound cursor -- the host keeps the image and its
+/// hotspot -- so it is a distinct command.
+///
+/// The image upload itself (`TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`) stays in
+/// the ioctl handler, which already does it while resolving the dumb buffer.
+///
+/// Takes `&mut VirtioGpuDriver` like `primary_plane_update`: the caller holds
+/// `GLOBAL_VIRTIO_GPU`, and `SpinLock` is non-reentrant (AGENTS.md §1).
+pub fn cursor_plane_update(
+    vgdev: &mut VirtioGpuDriver,
+    output: &OutputState,
+    state: &CursorState,
+    resource_id: u32,
+    bind: bool,
+) -> bool {
+    if bind {
+        vgdev.update_cursor_with_hotspot(
+            resource_id,
+            output.index,
+            state.x,
+            state.y,
+            state.hot_x,
+            state.hot_y,
+        )
+    } else {
+        vgdev.move_cursor(output.index, state.x, state.y)
+    }
 }
 
 /// The merged damage rect, Linux's `struct drm_rect`.
@@ -484,6 +590,127 @@ pub fn primary_plane_update(
             flush_rect.height,
             flush_ok
         );
+    }
+
+    // Shadow mirror (see ShadowState). Runs after the 3D flush so the host
+    // texture is final; the 2D resource aliases the same pages the transfer
+    // fills.
+    if SHADOW_SCANOUT && bo.is_3d && !bo.is_blob && flush_ok {
+        let (w, h) = (fb_meta.width, fb_meta.height);
+        let out = (output.index as usize).min(SHADOW_SLOTS - 1);
+        let shadow_bytes = (w as usize) * 4 * (h as usize);
+        let shadow_pages_needed = shadow_bytes.div_ceil(4096);
+        let (rid, need_new) = {
+            let mut sh = SHADOW.lock();
+            let need = sh[out].rid == 0 || sh[out].w != w || sh[out].h != h;
+            if need && shadow_pages_needed <= MAX_SHADOW_PAGES {
+                let rid = vgdev.alloc_resource_id();
+                let mut entries: alloc::vec::Vec<(u64, u32)> =
+                    alloc::vec::Vec::with_capacity(shadow_pages_needed);
+                {
+                    use shared::memory::allocator::FrameAllocator as _;
+                    let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
+                    let mut pages = SHADOW_PAGES.lock();
+                    for slot in pages[out].iter_mut().take(shadow_pages_needed) {
+                        match alloc.alloc_pages(1, 4096) {
+                            Ok(phys) => {
+                                *slot = phys.0;
+                                entries.push((phys.0, 4096));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if entries.len() == shadow_pages_needed
+                    && vgdev.create_resource_2d(
+                        rid,
+                        w,
+                        h,
+                        crate::drivers::virtio::gpu::VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                    )
+                    && vgdev.attach_backing(rid, &entries)
+                {
+                    sh[out] = ShadowState { rid, w, h, pages: shadow_pages_needed };
+                }
+            }
+            (sh[out].rid, need)
+        };
+        if rid != 0 {
+            let full_box = crate::drivers::virtio::gpu::VirtioGpuBox { x: 0, y: 0, z: 0, w, h, d: 1 };
+            let full_rect = VirtioGpuRect { x: 0, y: 0, width: w, height: h };
+            let mut set_ok = true;
+            if need_new {
+                // Point the scanout at the shadow once (the (C) gate above
+                // only re-issues the 3D set_scanout when the plane state
+                // changes, so this survives).
+                set_ok = vgdev.set_scanout(output.index, rid, full_rect);
+            }
+            // C1 discriminator (TEMP): fill the 2D shadow with solid red and
+            // skip the 3D transfer/copy. A red window proves the 2D scanout
+            // display path works and isolates the fault to the transfer/copy;
+            // a black window proves guest 2D scanout display itself is broken.
+            // Measured: scanning out the 2D shadow on the virgl device makes
+            // QEMU disable the output entirely ("Display output is not
+            // active") -- the virgl display path only accepts a virgl
+            // resource as scanout. The red-fill experiment is kept for the
+            // record but off.
+            const SHADOW_SOLID_RED: bool = false;
+            if SHADOW_SOLID_RED {
+                let hhdm = shared::boot::boot_info::HHDM_BASE.0;
+                let pages = SHADOW_PAGES.lock();
+                for idx in 0..shadow_pages_needed {
+                    let dst = (pages[out][idx] + hhdm) as *mut u32;
+                    for k in 0..1024 {
+                        // SAFETY: idx < shadow_pages_needed, one whole frame
+                        // per page, HHDM maps all RAM.
+                        unsafe { dst.add(k).write_volatile(0xFFFF_0000) }
+                    }
+                }
+            }
+            // 1. host texture -> the 3D resource's guest backing
+            let x3 = if SHADOW_SOLID_RED { true } else { vgdev.transfer_from_host_3d(bo.res_id, full_box, 0, 0, bo.pitch, 0) };
+            // 2. 3D backing -> shadow frames, row by row (the 2D host stride
+            //    is w*4 while the 3D pitch may be aligned larger)
+            if !SHADOW_SOLID_RED {
+                let hhdm = shared::boot::boot_info::HHDM_BASE.0;
+                let src_base = (bo.phys_addr + hhdm) as *const u8;
+                let pages = SHADOW_PAGES.lock();
+                let row = (w as usize) * 4;
+                for y in 0..h as usize {
+                    let src = unsafe { src_base.add(y * bo.pitch as usize) };
+                    let mut copied = 0usize;
+                    while copied < row {
+                        let idx = (y * row + copied) / 4096;
+                        if idx >= shadow_pages_needed {
+                            break;
+                        }
+                        let off = (y * row + copied) % 4096;
+                        let n = core::cmp::min(4096 - off, row - copied);
+                        // SAFETY: idx < shadow_pages_needed, so this is a
+                        // live shadow frame; HHDM maps all RAM; off < 4096.
+                        let dst = unsafe { ((pages[out][idx] + hhdm) as *mut u8).add(off) };
+                        // SAFETY: both ranges are live kernel-mapped memory:
+                        // the 3D backing is pitch*h bytes and each shadow page
+                        // is a whole frame; n stays inside one page and the row.
+                        unsafe { core::ptr::copy_nonoverlapping(src.add(copied), dst, n) };
+                        copied += n;
+                    }
+                }
+            }
+            // 3. shadow frames -> host 2D copy -> display
+            let x2 = vgdev.transfer_to_host_2d(rid, full_rect, 0);
+            let fl = vgdev.flush_resource(rid, full_rect);
+            // TEMP-DIAG (shadow presentation): every command's verdict.
+            {
+                static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6 {
+                    crate::println!(
+                        "[shadow] out={} rid={} scanout_set={} xfer3d={} xfer2d={} flush={}",
+                        output.index, rid, set_ok, x3, x2, fl
+                    );
+                }
+            }
+        }
     }
 
     flush_ok

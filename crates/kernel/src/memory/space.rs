@@ -149,7 +149,7 @@ pub fn fork_address_space_with_vmas(
         let child_pdpt_d = match allocator.alloc_pages(1, PAGE_SIZE) {
             Ok(f) => f,
             Err(e) => {
-                destroy_address_space_inner(child_pml4, vmas, false);
+                destroy_address_space_inner(child_pml4, vmas, false, false);
                 return Err(e);
             }
         };
@@ -182,7 +182,7 @@ pub fn fork_address_space_with_vmas(
             let child_pd_p = match allocator.alloc_pages(1, PAGE_SIZE) {
                 Ok(f) => f,
                 Err(e) => {
-                    destroy_address_space_inner(child_pml4, vmas, false);
+                    destroy_address_space_inner(child_pml4, vmas, false, false);
                     return Err(e);
                 }
             };
@@ -209,7 +209,7 @@ pub fn fork_address_space_with_vmas(
                     // and the caller's post-copy TLB flush (inside
                     // mm WRITE) covers the COW markings on parent.
                     if !split_pmd_huge_entry(pd.entry_mut(pdi), phys_offset, &mut allocator) {
-                        destroy_address_space_inner(child_pml4, vmas, false);
+                        destroy_address_space_inner(child_pml4, vmas, false, false);
                         return Err(AllocError::OutOfMemory);
                     }
                 }
@@ -218,7 +218,7 @@ pub fn fork_address_space_with_vmas(
                 let child_pt_p = match allocator.alloc_pages(1, PAGE_SIZE) {
                     Ok(f) => f,
                     Err(e) => {
-                        destroy_address_space_inner(child_pml4, vmas, false);
+                        destroy_address_space_inner(child_pml4, vmas, false, false);
                         return Err(e);
                     }
                 };
@@ -370,13 +370,12 @@ pub fn fork_address_space_with_vmas(
     // invalidates exactly the running context (SDM 4.10.4.1: a MOV to CR3
     // invalidates entries for the PCID in the new CR3), and is the old full
     // flush on non-PCID CPUs (raw CR3 has no low bits there).
-    let raw_cr3: u64;
-    // SAFETY: CR3 read is a plain register read; the write restores the same
-    // value with bit 63 clear (CR3 reads never return the no-flush bit),
-    // which the CPU treats as a flush of that context.
+    let raw_cr3 = crate::arch::x86_64::cpu::read_cr3_raw();
+    debug_assert_eq!(raw_cr3 & 0x000F_FFFF_FFFF_F000, parent_pml4.0);
+    // SAFETY: the write restores the same value with bit 63 clear (CR3
+    // reads never return the no-flush bit), which the CPU treats as a
+    // flush of that context.
     unsafe {
-        core::arch::asm!("mov {}, cr3", out(reg) raw_cr3, options(nomem, nostack, preserves_flags));
-        debug_assert_eq!(raw_cr3 & 0x000F_FFFF_FFFF_F000, parent_pml4.0);
         write_cr3(PhysAddr(raw_cr3));
     }
     Ok(child_pml4)
@@ -544,16 +543,102 @@ fn drain_deferred_writebacks(max: usize) {
     }
 }
 
+/// Deferred FILE_CACHE PTE puts, one `(mm pml4, frame pfn, dirty)` per
+/// page (coherence audit F4).
+///
+/// `unmap_user_range` clears a FILE_CACHE leaf and drops its PTE
+/// reference BEFORE its caller's `flush_then_free` performs the remote
+/// shootdown. With only the DSO-cache residency reference left the
+/// frame sits at refcount 1, which is exactly the condition
+/// `dsocache::evict_lru` frees on -- while remote stale translations
+/// still map it (REPORT.md F4: wild write into a reallocated frame).
+/// The put is therefore queued here, still holding the PTE reference,
+/// and only run inside `flush_then_free` after the shootdown succeeds.
+///
+/// The pml4 tag is the address space the PTE belonged to (`read_cr3()`
+/// at unmap time, `ProcArc.cr3` at drain time): the queue is global and
+/// can hold entries from several mms (two threads unmapping in
+/// different processes), and a drain following a DIFFERENT mm's
+/// shootdown must not release them -- that flush did not cover them.
+///
+/// A timed-out shootdown leaves its entries queued forever: the frame
+/// stays referenced (leaked) rather than being handed to the allocator
+/// under a possibly-stale entry (same H4 policy as `flush_then_free`'s
+/// leaked frames).
+///
+/// Lock order: a push happens under mm (`mm -> DEFERRED_CACHE_PUTS`,
+/// mirroring `mm -> DEFERRED_WRITEBACK`); the drain pops entries under
+/// this lock alone and releases it before `put_file_cache_page` takes
+/// GLOBAL_ZERO_FRAME / DEFERRED_WRITEBACK or the caller frees frames
+/// under FRAME_ALLOCATOR.
+static DEFERRED_CACHE_PUTS: SpinLock<Vec<(u64, u64, bool)>> = SpinLock::new(Vec::new());
+
+/// Queue one FILE_CACHE PTE put for `mm_pml4`. The caller holds the mm
+/// lock; the PTE reference stays owned by the queue entry until the
+/// drain.
+fn defer_cache_put(mm_pml4: u64, frame_pfn: u64, dirty: bool) {
+    DEFERRED_CACHE_PUTS
+        .lock()
+        .push((mm_pml4, frame_pfn, dirty));
+}
+
+/// Pop one queued put belonging to `mm_pml4`. Statement-scoped guard
+/// (AGENTS.md §16.12): the lock is released before the caller's put
+/// takes any other lock.
+fn pop_deferred_cache_put(mm_pml4: u64) -> Option<(u64, bool)> {
+    let mut q = DEFERRED_CACHE_PUTS.lock();
+    let i = q.iter().position(|e| e.0 == mm_pml4)?;
+    let (_, frame_pfn, dirty) = q.swap_remove(i);
+    Some((frame_pfn, dirty))
+}
+
+/// Release the queued puts of `mm_pml4` whose covering shootdown has
+/// completed, appending frames that reached zero to `freed` (the caller
+/// frees them after the flush). `freed` must only receive frames once a
+/// remote flush for `mm_pml4` succeeded.
+fn drain_deferred_cache_puts(mm_pml4: u64, freed: &mut alloc::vec::Vec<PhysAddr>) {
+    while let Some((frame_pfn, dirty)) = pop_deferred_cache_put(mm_pml4) {
+        if let Some(frame) = put_file_cache_page(frame_pfn, dirty) {
+            freed.push(frame);
+        }
+    }
+}
+
 pub fn destroy_address_space_with_vmas(
     pml4_phys: PhysAddr,
     vmas: Option<&crate::memory::vma::VmaList>,
+) {
+    destroy_address_space_impl(pml4_phys, vmas, false);
+}
+
+/// Like `destroy_address_space_with_vmas`, but flushes every other
+/// online CPU's TLB after the teardown walk and BEFORE any frame is
+/// freed (audit H3, exec path). Residue from the old image can sit
+/// on CPUs that ran siblings of the dying image; freeing first would
+/// let a stale entry write into frames the new image reuses. If the
+/// flush cannot complete (frozen target) the whole batch leaks
+/// instead (audit H4). The caller must already have stopped every
+/// thread that can execute in the old AS (exec's sibling barrier):
+/// this orders residue removal before the free, it cannot stop a
+/// live sibling re-walking the tables.
+pub fn destroy_address_space_flushed(
+    pml4_phys: PhysAddr,
+    vmas: Option<&crate::memory::vma::VmaList>,
+) {
+    destroy_address_space_impl(pml4_phys, vmas, true);
+}
+
+fn destroy_address_space_impl(
+    pml4_phys: PhysAddr,
+    vmas: Option<&crate::memory::vma::VmaList>,
+    flush_before_free: bool,
 ) {
     // Teardown is a writer vs fault installation on sibling threads
     // of the same mm (exit path: siblings already purged; exec path:
     // the exec'ing thread owns the transition).
     let mm_arc = fault_mm_lock_arc();
     let _mm_guard = mm_arc.as_ref().map(|l| l.write());
-    destroy_address_space_inner(pml4_phys, vmas, true);
+    destroy_address_space_inner(pml4_phys, vmas, true, flush_before_free);
 }
 
 /// Teardown walk with NO mm-lock acquisition (public wrapper above
@@ -568,6 +653,7 @@ fn destroy_address_space_inner(
     pml4_phys: PhysAddr,
     vmas: Option<&crate::memory::vma::VmaList>,
     writeback: bool,
+    flush_before_free: bool,
 ) {
     let phys_offset = HHDM_BASE.0;
     // Frames are collected and freed in one batch AFTER the walk: never
@@ -637,7 +723,8 @@ fn destroy_address_space_inner(
                         //    covers the exit path where vmas is Some).
                         // FILE_CACHE huge (try_huge_file_install)
                         // keeps its per-page puts: each frame was
-                        // retained per page at install.
+                        // retained per page at install (deferred behind
+                        // the flush on the flushed walk, like the 4K arm).
                         let chunk_va = ((pml4i as u64) << 39)
                             | ((pdpti as u64) << 30)
                             | ((pdi as u64) << 21);
@@ -653,10 +740,19 @@ fn destroy_address_space_inner(
                         // page): put every page; last-ref pages are
                         // collected below and freed count=1 each, and
                         // the buddy coalesces them back to order 9.
+                        // A FILE_CACHE PMD under the flushed walk is the
+                        // same F4 window as the 4K arm above: its
+                        // per-page put must wait for the flush, so it is
+                        // queued and drained below (promotion installs
+                        // only clean private read-only leaves -- no
+                        // writeback; MAP_SHARED stays 4K).
                         let base_pfn = (pde.address().as_u64() & !(HUGE_SIZE - 1)) >> 12;
+                        let file_cache = fl.contains(PageTableFlags::FILE_CACHE);
                         for i in 0..HUGE_PAGES {
                             let pfn = base_pfn + i;
-                            if cow_put_page(pfn) {
+                            if flush_before_free && file_cache {
+                                defer_cache_put(pml4_phys.0, pfn, false);
+                            } else if cow_put_page(pfn) {
                                 to_free.push(PhysAddr(pfn << 12));
                             }
                         }
@@ -690,7 +786,15 @@ fn destroy_address_space_inner(
                             // The file write is deferred past the mm lock
                             // (AGENTS.md §16.16, DEFERRED_WRITEBACK); the
                             // put below is still the PTE's only put.
-                            if let Some(freed) = put_file_cache_page(fpfn, dirty) {
+                            if flush_before_free {
+                                // This walk is followed by a global flush
+                                // before any frame is freed: queue the put
+                                // (it keeps the DSO residency reference
+                                // pinned) and drain it after the flush
+                                // (audit F4, same as unmap_user_range).
+                                defer_cache_put(pml4_phys.0, fpfn, dirty);
+                            } else if let Some(freed) = put_file_cache_page(fpfn, dirty)
+                            {
                                 to_free.push(freed);
                             }
                             continue;
@@ -705,6 +809,24 @@ fn destroy_address_space_inner(
         }
     }
     to_free.push(pml4_phys);
+    if flush_before_free && !crate::smp::flush_tlb_all_cores() {
+        // Frozen target may still hold a stale entry into this batch:
+        // leak it (page tables included) rather than free under it.
+        // The frames stay allocated, so a late write through the
+        // stale entry lands in memory nobody can be handed (H4).
+        crate::dprintln!(
+            "[destroy] TLB flush incomplete for pml4={:#x}: leaking {} frame(s)",
+            pml4_phys.0,
+            to_free.len()
+        );
+        return;
+    }
+    if flush_before_free {
+        // The global flush completed: release the FILE_CACHE puts this
+        // walk deferred (audit F4). Appended to the same batch so the
+        // chunked free below still bounds the FRAME_ALLOCATOR hold.
+        drain_deferred_cache_puts(pml4_phys.0, &mut to_free);
+    }
     // Chunked batch-free: bounding each FRAME hold to 256 frees
     // keeps a preemptible holder's starvation window tiny (the
     // ffh_v38 phase=5 samples were single holds spanning this
@@ -713,6 +835,18 @@ fn destroy_address_space_inner(
         let mut allocator = FRAME_ALLOCATOR.lock();
         for f in chunk {
             allocator.dealloc_pages(*f, 1);
+        }
+    }
+    // Video capture buffers mapped by this dying address space: their PTEs
+    // are gone and the remote flush completed, so release the registry
+    // entries (the last release frees the v4l2 frames). Deliberately after
+    // the flush-failure early return above: on a leaked flush the entries
+    // stay, matching the H4 leak policy for stale entries.
+    if let Some(vl) = vmas {
+        for v in &vl.vmas {
+            if let crate::memory::vma::VmaKind::Device { phys } = v.kind {
+                crate::drivers::media::v4l2::release_mapping(phys);
+            }
         }
     }
 }
@@ -775,6 +909,33 @@ pub fn probe_leaf_pte(cr3: PhysAddr, vaddr: u64) -> Option<(u64, u64)> {
         unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
     let pte = leaf_entry_mut(pml4, VirtAddr(vaddr), HHDM_BASE.0)?;
     Some((pte.flags().bits(), pte.address().as_u64()))
+}
+
+/// TEMP-DIAG page-table level probe for an unresolvable user fault:
+/// reports which walk levels exist for `vaddr`, so "never mapped" (no
+/// tables) can be told apart from "mapped then unmapped" (tables still
+/// present, leaf gone). Returns (pml4e, pdpte, pde, pt_leaves_nonzero).
+pub fn probe_levels(cr3: PhysAddr, vaddr: u64) -> (bool, bool, bool, u32) {
+    let pml4: &'static mut PageTable =
+        unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let idx = VirtAddr(vaddr).indices();
+    let pml4e = *pml4.entry(idx.pml4);
+    if !pml4e.is_present() {
+        return (false, false, false, 0);
+    }
+    let pdpt = unsafe { &mut *(pml4e.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let pdpte = *pdpt.entry(idx.pdpt);
+    if !pdpte.is_present() || pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return (true, false, false, 0);
+    }
+    let pd = unsafe { &mut *(pdpte.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let pde = *pd.entry(idx.pd);
+    if !pde.is_present() || pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return (true, true, false, 0);
+    }
+    let pt = unsafe { &mut *(pde.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let nz = (0..512).filter(|&i| pt.entry(i).is_present()).count() as u32;
+    (true, true, true, nz)
 }
 
 /// Same for an explicit CR3 via the HHDM direct map (like mapper_for).
@@ -1182,10 +1343,7 @@ fn huge_pmd_cr3(cr3: PhysAddr, addr: u64) -> Option<(PhysAddr, PageTableFlags)> 
 /// waiter that spins at IF=0 would mask the shootdown IPI a sibling
 /// COW breaker is waiting on, so slices run with interrupts on.
 fn sentinel_spin_slice() {
-    let saved_flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
-    }
+    let saved_flags = crate::arch::x86_64::cpu::read_flags();
     crate::arch::x86_64::cpu::sti();
     for _ in 0..64 {
         core::hint::spin_loop();
@@ -2386,10 +2544,12 @@ fn dump_cowfail_vma_ro(
 /// shootdown path. The old frame is still freed only after this
 /// returns and after the install (see `cow_write_fault`), preserving
 /// clear-flush-install-free order.
-fn cow_tlb_flush_after_clear(cr2: u64) {
+/// False = frozen target may retain a stale (RO) entry to the old
+/// frame; the caller must leak that frame instead of freeing it (H4).
+fn cow_tlb_flush_after_clear(cr2: u64) -> bool {
     let Some(proc) = crate::tasks::fault_process() else {
         invlpg(cr2);
-        return;
+        return true;
     };
     let my_bit = 1u64 << crate::smp::current_cpu_id() as usize;
     // Scoped block: the `process.lock()` guard must not live across
@@ -2399,9 +2559,10 @@ fn cow_tlb_flush_after_clear(cr2: u64) {
         p.active_cpus.load(Ordering::SeqCst) & !my_bit
     };
     if remote_mask != 0 {
-        crate::smp::flush_tlb_page_mm(&proc, cr2);
+        crate::smp::flush_tlb_page_mm(&proc, cr2)
     } else {
         invlpg(cr2);
+        true
     }
 }
 
@@ -2643,7 +2804,7 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
             drop(pt);
         }
     }
-    cow_tlb_flush_after_clear(cr2);
+    let flush_complete = cow_tlb_flush_after_clear(cr2);
 
     let (install_guard, entry) = match ptl_lock_leaf_entry(read_cr3(), cr2, phys_offset) {
         Some(pair) => pair,
@@ -2700,21 +2861,31 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     drop(_install_pt_guard);
     drop(_mm_guard);
     // Drop the old frame's PTE reference now: the clear-flush above
-    // already removed every TLB translation to it, so a hit-zero
-    // free is safe immediately (no deferred-free window). Cache
-    // pages write back first (shared-dirty only, inside the helper).
+    // removed every TLB translation to it (when it completed), so a
+    // hit-zero free is safe immediately (no deferred-free window) —
+    // on a frozen-target timeout, leak the reference instead (H4).
+    // Cache pages write back first (shared-dirty only, inside helper).
     if is_file_cache {
         crate::memory::filemmap::writeback_file_page(frame, false);
     }
-    if cow_put_page(frame) {
-        FRAME_ALLOCATOR.lock().dealloc_pages(PhysAddr(frame << 12), 1);
+    if flush_complete {
+        if cow_put_page(frame) {
+            FRAME_ALLOCATOR.lock().dealloc_pages(PhysAddr(frame << 12), 1);
+        }
+    } else {
+        crate::dprintln!(
+            "[cow] flush incomplete cr2={:#x}: leaking old frame {:#x}",
+            cr2,
+            frame << 12
+        );
     }
     CowOutcome::Handled
 }
 
 pub fn invlpg(addr: u64) {
+    // SAFETY: invlpg never faults, even for an unmapped address.
     unsafe {
-        core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        crate::arch::x86_64::paging::invlpg(addr);
     }
 }
 
@@ -3605,10 +3776,7 @@ pub fn demand_paging_fault_with_source(
                     // Never overwrite; interrupt-on slices so this
                     // CPU can ack the breaker's shootdown (idem
                     // use_frame), then reclassify.
-                    let saved_flags: u64;
-                    unsafe {
-                        core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
-                    }
+                    let saved_flags = crate::arch::x86_64::cpu::read_flags();
                     crate::arch::x86_64::cpu::sti();
                     for _ in 0..64 {
                         core::hint::spin_loop();
@@ -3844,10 +4012,7 @@ pub fn demand_paging_fault_use_frame(
                 // forever — the window could never land. Same reason
                 // shootdown waits sti across the ack wait
                 // (`smp.rs` shootdown_common).
-                let saved_flags: u64;
-                unsafe {
-                    core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
-                }
+                let saved_flags = crate::arch::x86_64::cpu::read_flags();
                 crate::arch::x86_64::cpu::sti();
                 for _ in 0..64 {
                     core::hint::spin_loop();
@@ -4106,6 +4271,11 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
         None => alloc::vec::Vec::new(),
     };
     let is_device_va = |va: u64| device_ranges.iter().any(|&(s, e)| s <= va && va < e);
+    // Address-space tag for deferred FILE_CACHE puts: every PTE cleared
+    // below belongs to the running mm (the walk reads its tables via
+    // read_cr3()), and `flush_then_free` drains only entries matching the
+    // flushed `ProcArc.cr3`. read_cr3 masks the PCID bits.
+    let mm_pml4 = read_cr3().0;
     let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
     let mut page = start;
     while page < end {
@@ -4137,9 +4307,18 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                     || is_device_va(chunk);
                 let base_pfn = base.0 >> 12;
                 if !skip_puts {
+                    // A FILE_CACHE PMD gets the same deferred put as the 4K
+                    // arm below (audit F4): promotion installs clean
+                    // private read-only leaves only (MAP_SHARED stays 4K),
+                    // so there is no writeback, but dropping the per-page
+                    // PTE references before the caller's shootdown would
+                    // again expose the DSO frames to eviction.
+                    let file_cache = huge_flags.contains(PageTableFlags::FILE_CACHE);
                     for i in 0..HUGE_PAGES {
                         let pfn = base_pfn + i;
-                        if cow_put_page(pfn) {
+                        if file_cache {
+                            defer_cache_put(mm_pml4, pfn, false);
+                        } else if cow_put_page(pfn) {
                             to_free.push(PhysAddr(pfn << 12));
                         }
                     }
@@ -4181,9 +4360,14 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                     // The caller holds mm WRITE (contract above), so the
                     // file write is deferred past it (AGENTS.md §16.16,
                     // DEFERRED_WRITEBACK); the put is the PTE's only put.
-                    if let Some(freed) = put_file_cache_page(fpfn, dirty) {
-                        to_free.push(freed);
-                    }
+                    // The put itself is deferred too (audit F4): dropping
+                    // it here would leave the frame at the DSO-cache
+                    // residency reference (1) before the caller's remote
+                    // shootdown, and eviction could then free and reuse
+                    // it under a stale translation. `flush_then_free`
+                    // drains it after the flush; a timed-out flush leaves
+                    // it queued (leaked, H4 policy).
+                    defer_cache_put(mm_pml4, fpfn, dirty);
                 } else {
                     free_leaf(e, &mut to_free);
                 }
@@ -4201,7 +4385,8 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
 }
 
 /// Free collected frames under one FRAME_ALLOCATOR lock. Callers must
-/// have completed remote TLB flushes first (flush_then_free).
+/// have completed remote TLB flushes first (`flush_then_free` enforces
+/// this by leaking on an incomplete flush, audit H4).
 pub fn free_frame_batch(frames: &[PhysAddr]) {
     if frames.is_empty() {
         return;
@@ -4218,10 +4403,35 @@ pub fn current_proc_arc() -> Option<crate::smp::ProcArc> {
 }
 
 /// Flush remote TLBs for `proc`, THEN free `frames`. Order is
-/// load-bearing: see unmap_user_range.
-pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) {
-    crate::smp::flush_tlb_all_mm(proc);
+/// load-bearing: see unmap_user_range. Returns false when the flush
+/// timed out on a frozen target: `frames` are LEAKED (still allocated,
+/// never handed out again), so a stale entry on the frozen CPU writes
+/// only dead memory (audit H4). `shootdown_others` already bumped the
+/// mm gen, so that CPU's next switch to this mm takes a flushing load.
+pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) -> bool {
+    if !crate::smp::flush_tlb_all_mm(proc) {
+        crate::dprintln!(
+            "[flush_then_free] flush incomplete: leaking {} frame(s), first={:#x}",
+            frames.len(),
+            frames.first().map_or(0, |f| f.0)
+        );
+        // Deferred FILE_CACHE puts of this mm stay queued as well: the
+        // same H4 policy -- the queue entry keeps its reference, so a
+        // possibly-stale translation on the frozen CPU can never be
+        // handed a live frame.
+        return false;
+    }
     free_frame_batch(frames);
+    // The shootdown covers every CPU that could still translate this
+    // mm, so the FILE_CACHE puts deferred by unmap_user_range (and by
+    // the flushed teardown walk) may drop now: entries are matched by
+    // address space, and frames that reach zero are freed only here,
+    // after the flush.
+    let mm_pml4 = proc.lock().cr3.0;
+    let mut freed: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
+    drain_deferred_cache_puts(mm_pml4, &mut freed);
+    free_frame_batch(&freed);
+    true
 }
 
 // ---- PCIDs (Ferrite mm/paging.rs design) ----
@@ -4232,8 +4442,10 @@ pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) {
 // the kernel/no-tag context (always flushed on switch). Allocation
 // flushes the recipient CPU's stale entries for the recycled id; remote
 // CPUs are protected by the generation slot check on their next switch
-// (a recycled id always carries a fresh generation base). Unsupported
-// CPUs (no CPUID.1:ECX.17) get pcid 0 everywhere = today's behaviour.
+// (a recycled id always carries a fresh generation base). CPUs without
+// PCID (CPUID.1:ECX.17) or without INVPCID (CPUID.7.0:EBX.10) get pcid 0
+// everywhere = today's behaviour (see `alloc_pcid` for why no INVPCID
+// means no non-zero PCIDs).
 
 static PCIDS: crate::arch::sync::spinlock::RawSpinLock<[u64; 64]> = crate::arch::sync::spinlock::RawSpinLock::named("PCIDS", [0; 64]);
 static HAS_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -4267,22 +4479,29 @@ pub fn has_invpcid() -> bool {
     HAS_INVPCID.load(Ordering::Relaxed)
 }
 
-/// Flush all entries for one PCID on this CPU (INVPCID type 2, single
-/// context). Falls back to a CR3 reload of the current context on CPUs
-/// without INVPCID (e.g. QEMU TCG), Ferrite paging.rs semantics.
+/// Flush this CPU's entries for one PCID. With INVPCID this is a type-2
+/// (all-context) invalidation: the SDM defines type 2 as flushing every
+/// non-global entry and ignoring the descriptor's PCID field, so it is a
+/// superset of the requested id. Without INVPCID the only context that
+/// can be invalidated is the RUNNING one -- a MOV to CR3 with CR4.PCIDE=1
+/// invalidates exactly the PCID named in the new CR3 (SDM 4.10.4.1) --
+/// so the fallback reloads the running CR3 with its own tag. The former
+/// masked `write_cr3(read_cr3())` named PCID 0 and left the running
+/// tagged entries live while the shadow `pcid_gen` marked them clean
+/// (audit F10). `alloc_pcid` refuses non-zero ids when INVPCID is
+/// absent, so no caller ever needs a non-running id flushed here.
 pub fn invpcid_single_ctx(id: u16) {
-    if has_invpcid() && id != 0 {
-        let desc: [u64; 2] = [id as u64, 0];
-        // SAFETY: INVPCID type 2 with a valid descriptor pointer flushes
-        // all (non-global) entries tagged with desc[0] on this CPU.
+    if has_invpcid() {
+        // SAFETY: INVPCID is available (CPUID.7.0:EBX.10); type 2's
+        // descriptor form is [pcid, 0].
         unsafe {
-            core::arch::asm!("invpcid {}, [{}]", in(reg) 2u64, in(reg) &desc, options(nostack));
+            crate::arch::x86_64::paging::invpcid_single_ctx(id);
         }
     } else {
-        // SAFETY: CR3 reload with the current (masked) phys flushes all
-        // non-global entries for the current PCID context.
+        // SAFETY: reloads the running CR3 with its own PCID tag and bit
+        // 63 clear, which the CPU treats as a flush of that context.
         unsafe {
-            write_cr3(read_cr3());
+            crate::arch::x86_64::cpu::flush_current_context();
         }
     }
 }
@@ -4301,12 +4520,19 @@ pub fn enable_pcid_here() {
 }
 
 /// Allocate a PCID (1..4095). The allocating CPU's stale entries for a
-/// recycled id are flushed by CR3 reload (INVPCID type-1 would only cover
-/// one address; reload covers the whole id locally, and remote CPUs are
+/// recycled id are flushed with INVPCID (the type-2 encoding used here
+/// flushes all non-global contexts, a superset of the id; remote CPUs are
 /// generation-protected). Returns 0 when unsupported/exhausted (shared
 /// kernel context, always flushed on switch — Ferrite semantics).
+///
+/// Also returns 0 when INVPCID is unavailable: without it a recycled id's
+/// stale entries cannot be invalidated on this CPU (a MOV to CR3 only
+/// invalidates the PCID it names, SDM 4.10.4.1), so every address space
+/// shares PCID 0 and every switch is a flushing load, instead of relying
+/// on the first switch's generation mismatch to mask the missing flush
+/// (audit F10).
 pub fn alloc_pcid() -> u16 {
-    if !has_pcid() {
+    if !has_pcid() || !has_invpcid() {
         return 0;
     }
     let id = {

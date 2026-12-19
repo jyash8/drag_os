@@ -3,13 +3,17 @@
 //!
 //! Mixer elements are the driver-declared list on `Card::elements`; each
 //! element's value is read from or written to the hardware through its
-//! `ElementKind` (the HDA codec or the AC97 mixer). A write that changes the
-//! value also queues an ELEM event for `/dev/snd/controlC<n>` readers.
+//! `ElementKind` (the HDA codec, the AC97 mixer or a virtio-snd jack/
+//! control). A write that changes the value also queues an ELEM event for
+//! `/dev/snd/controlC<n>` readers; a driver with an out-of-band hardware
+//! event (a jack plug from the virtio event queue) queues one through
+//! `notify_elem` instead of reaching into the private FIFO.
 //!
-//! Event delivery caveat: the VFS read arm (fs/vfs.rs:831) passes only the
-//! buffer *length* to `read_event`, so an event can be queued but not copied
-//! out. `read_event_into` is the correct entry point and is ready for that
-//! one-line call-site change; `read_event` keeps the historical contract.
+//! Event delivery caveat: both VFS read arms (fs/vfs.rs:813 in
+//! `VNode::read`, fs/vfs.rs:1529 in `OpenFile::read_file`) pass only the
+//! buffer *length* to `read_event`, so an event can be queued but not
+//! copied out. `read_event_into` is the correct entry point and is ready
+//! for that call-site change; `read_event` keeps the historical contract.
 //! The VFS node also carries no per-open state (`SndControlDevice { card }`),
 //! so the subscription and the event FIFO are global rather than per control
 //! fd; with one mixer reader open that is indistinguishable, with several it
@@ -121,6 +125,24 @@ fn pop_event() -> Option<CtlEvent> {
     EVENTS.lock().pop_front()
 }
 
+/// Queue one event for element `numid` (1-based) of card `card_number`.
+///
+/// Public entry point for a driver-side hardware event (a jack
+/// connect/disconnect from the virtio event queue, a control-element
+/// notification): the id bytes are resolved from the card's own element
+/// list, so callers never hand-build `snd_ctl_elem_id`. Unknown cards or
+/// numids are ignored -- events are advisory and the reader re-reads the
+/// element anyway. Takes CARDS briefly, then EVENTS inside `push_event`;
+/// no path holds EVENTS while taking CARDS.
+pub fn notify_elem(card_number: u32, numid: u32, mask: u32) {
+    if numid == 0 {
+        return;
+    }
+    let Some(card) = super::card(card_number) else { return };
+    let Some(e) = card.elements.get(numid as usize - 1) else { return };
+    push_event(mask, e.id_bytes(numid));
+}
+
 /// What a mixer element's value is backed by.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ElementKind {
@@ -135,6 +157,18 @@ pub enum ElementKind {
     /// Read-only HDMI ELD blob of an HDMI/display pin (BYTES element, the
     /// payload is read by `Element::read_bytes`, not `Element::read`).
     HdaHdmiEld,
+    /// Read-only presence detect of a virtio-snd jack. `index` is the
+    /// device jack id (the id jack events carry and `jack_present`
+    /// matches), not the ALSA element index.
+    VirtioJackPresent { index: u32 },
+    /// A virtio-snd control element driven as an INTEGER volume. `index`
+    /// is the device control-element id. The value is not accessible yet:
+    /// `VIRTIO_SND_R_CTL_READ/WRITE` are missing in virtio_snd.rs, so
+    /// `read` reports 0 and `write` answers EINVAL (see the TODO arms).
+    VirtioCtlVolume { index: u32 },
+    /// A virtio-snd control element driven as a BOOLEAN switch (`index`
+    /// as for `VirtioCtlVolume`).
+    VirtioCtlSwitch { index: u32 },
 }
 
 /// One mixer element. `index` distinguishes same-named elements of one
@@ -152,14 +186,25 @@ impl Element {
     fn is_switch(&self) -> bool {
         matches!(
             self.kind,
-            ElementKind::HdaMasterSwitch | ElementKind::HdaJackPresent | ElementKind::Ac97MasterSwitch
+            ElementKind::HdaMasterSwitch
+                | ElementKind::HdaJackPresent
+                | ElementKind::Ac97MasterSwitch
+                | ElementKind::VirtioJackPresent { .. }
+                | ElementKind::VirtioCtlSwitch { .. }
         )
     }
 
     /// Elements whose value is hardware state the kernel only observes
-    /// (jack presence, the ELD blob) are read-only, as on Linux.
+    /// (jack presence, the ELD blob) are read-only, as on Linux. Virtio
+    /// control elements are not listed: their read/write permission is the
+    /// device's VIRTIO_SND_CTL_ACCESS_* bitmap, which `Element` does not
+    /// carry -- they stay RW here and `write` answers EINVAL until a value
+    /// accessor exists in virtio_snd.rs.
     fn is_readonly(&self) -> bool {
-        matches!(self.kind, ElementKind::HdaJackPresent | ElementKind::HdaHdmiEld)
+        matches!(
+            self.kind,
+            ElementKind::HdaJackPresent | ElementKind::HdaHdmiEld | ElementKind::VirtioJackPresent { .. }
+        )
     }
 
     /// BYTES elements carry a blob, not an integer value.
@@ -168,6 +213,8 @@ impl Element {
     }
 
     /// Number of values (or bytes) this element reports in ELEM_INFO.
+    /// Only the HDA ELD is a BYTES element; every virtio kind (jack
+    /// presence, control volume/switch) reports one integer value.
     fn count(&self) -> u32 {
         if self.is_bytes() {
             crate::drivers::audio::hda::ELD_MAX_SIZE as u32
@@ -229,6 +276,18 @@ impl Element {
             // (the element is read-only, so the write-change compare in
             // `elem_write` cannot reach it either).
             ElementKind::HdaHdmiEld => 0,
+            ElementKind::VirtioJackPresent { index } => {
+                // Same "absent device reads 0" contract as the HDA jack:
+                // `jack_present` returns None before registration or for a
+                // jack whose info query failed.
+                super::virtio_snd::jack_present(index).map(|p| p as i32).unwrap_or(0)
+            }
+            // TODO(virtio ctl value): no control-value accessor exists in
+            // virtio_snd.rs yet. VIRTIO_SND_R_CTL_READ needs a
+            // device-writable value descriptor, which the current
+            // one-out/one-in `control()` helper cannot express. Report 0
+            // rather than a fabricated device value; `write` answers EINVAL.
+            ElementKind::VirtioCtlVolume { .. } | ElementKind::VirtioCtlSwitch { .. } => 0,
         }
     }
 
@@ -291,7 +350,13 @@ impl Element {
                     h.mute(v == 0);
                 }
             }
-            ElementKind::HdaJackPresent | ElementKind::HdaHdmiEld => return Err(EPERM),
+            ElementKind::HdaJackPresent | ElementKind::HdaHdmiEld | ElementKind::VirtioJackPresent { .. } => {
+                return Err(EPERM)
+            }
+            // TODO(virtio ctl value): VIRTIO_SND_R_CTL_WRITE is not
+            // implemented in virtio_snd.rs (see the read arm); EINVAL until
+            // it is, never a fake success.
+            ElementKind::VirtioCtlVolume { .. } | ElementKind::VirtioCtlSwitch { .. } => return Err(EINVAL),
         }
         Ok(())
     }

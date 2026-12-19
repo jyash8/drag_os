@@ -421,12 +421,27 @@ pub fn tty_read_permitted(vt: u16) -> bool {
 }
 
 /// Write-side counterpart of [`tty_read_permitted`]: `SIGTTOU` for a background
-/// process group writing its controlling terminal.
+/// process group writing its controlling terminal -- but only under the same
+/// conditions Linux's n_tty job_control uses:
 ///
-/// The kernel-emitted case (`TOSTOP` set) is Linux's rule, but the tcsetpgrp
-/// path raises `SIGTTOU` *unconditionally* of `TOSTOP`, so this is applied to
-/// terminal writes generally — a background job that paints the terminal
-/// steals the foreground's screen.
+/// - `TOSTOP` must be set in the terminal's c_oflag; without it a background
+///   write is allowed (the default). Applying the stop unconditionally made a
+///   daemon's console output vanish: login's prompt to /dev/tty0 was written
+///   from a background process group and silently dropped (write returned
+///   Ok(0)), so the login screen never appeared.
+/// - `/dev/console` (and the console alias) is exempt: Linux's job_control
+///   returns 0 for redirected console writes.
+///
+/// `tcsetpgrp` still raises SIGTTOU unconditionally of TOSTOP in its own
+/// path -- that is a different syscall, not this check.
+/// TEMP-DIAG: pids whose syscalls are traced (set at exec of firefox and
+/// its children; 0 = free slot).
+pub static TRACE_PIDS: [core::sync::atomic::AtomicU64; 3] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
 pub fn tty_write_permitted(vt: u16) -> bool {
     let t = match crate::tasks::current_thread() {
         Some(t) => t,
@@ -441,6 +456,12 @@ pub fn tty_write_permitted(vt: u16) -> bool {
         return true;
     }
     let target = if vt == 0 { ctty_vt } else { vt };
+    // Linux n_tty job_control: only a TOSTOP terminal stops background
+    // writers; and never the console itself.
+    const TOSTOP: u32 = 0x100;
+    if crate::tty::termios(target).c_oflag & TOSTOP == 0 {
+        return true;
+    }
     let fg = crate::tty::get_fg_pgid(target);
     if fg == 0 || fg == pgid {
         return true;
@@ -573,6 +594,27 @@ fn ptrace_syscall_boundary(entry: bool, sys_no: u64, args: [u64; 6], rip: u64, s
 /// ignored entirely and raw 4-argument callers leave it undefined.
 fn pos_from_hilo(pos_l: u64, pos_h: u64) -> i64 {
     ((pos_h << 32) | pos_l) as i64
+}
+
+/// Resolve an fd to a V4L2 video node's per-open state, if it is one.
+///
+/// `/dev/video<N>` is a `VNode::FsNode` payload (`videodev::VideoNode`), so
+/// the mmap dispatcher finds it by downcast rather than by a `VNode` arm --
+/// the same pattern the ioctl/poll arms use. The fd walk mirrors the
+/// DRM/FB device check in the `9 =>` mmap arm.
+fn video_node_from_fd(fd: u32) -> Option<crate::drivers::media::videodev::VideoFileHandle> {
+    let t = crate::tasks::current_thread()?;
+    let proc = t.lock().process.clone();
+    let p = proc.lock();
+    let of = p.fd_table.get(fd as usize).cloned().flatten()?;
+    drop(p);
+    let g = of.lock();
+    let VNode::FsNode { node, .. } = &g.vnode else {
+        return None;
+    };
+    node.as_any()
+        .downcast_ref::<crate::drivers::media::videodev::VideoNode>()
+        .map(|v| v.file().clone())
 }
 
 #[unsafe(no_mangle)]
@@ -792,6 +834,28 @@ pub extern "C" fn syscall_rust_handler(
             crate::dprintln!("[ff7sys] nr={} a1={:#x} a2={:#x} a3={:#x}", sys_no, arg1, arg2, arg3);
         }
     }
+    // Child-slot syscall ENTRY: the exit-side trace below only logs calls
+    // that RETURN, so a child blocked inside a syscall was invisible (its
+    // last line was the previous successful call). The last [ffsys-in]
+    // without a matching [ffsys] exit is the blocking call.
+    {
+        let tpid = crate::tasks::get_current_pid();
+        let cslot = matches!(
+            TRACE_PIDS
+                .iter()
+                .position(|p| p.load(core::sync::atomic::Ordering::Relaxed) == tpid),
+            Some(1) | Some(2)
+        );
+        if cslot {
+            static NI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NI.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4000 {
+                crate::dprintln!(
+                    "[ffsys-in] pid={} nr={} a1={:#x} a2={:#x} a3={:#x}",
+                    tpid, sys_no, arg1, arg2, arg3
+                );
+            }
+        }
+    }
     let result = match sys_no {
         82 => fsio::sys_rename(arg1, arg2),
         86 => fsio::sys_link(arg1, arg2),
@@ -928,6 +992,32 @@ pub extern "C" fn syscall_rust_handler(
                         user_flags,
                         off,
                     );
+                }
+
+                // Video capture buffers: /dev/video<N> is a VNode::FsNode
+                // payload (videodev::VideoNode), so it is found by downcast,
+                // not by a VNode arm. The offset must be page-aligned (it is
+                // a QUERYBUF buffer offset); the len/prot/flags half is the
+                // ordinary device mapping below.
+                if let Some(video) = video_node_from_fd(fd) {
+                    if off & (PAGE_SIZE - 1) != 0 {
+                        return EINVAL;
+                    }
+                    let grant = match crate::drivers::media::videodev::video_mmap(
+                        &video,
+                        off,
+                        arg2 as usize,
+                    ) {
+                        Ok(grant) => grant,
+                        Err(e) => return e,
+                    };
+                    let res = mmap_device(grant.phys, grant.length, arg3, user_flags | MAP_DEVICE);
+                    if res == ENOMEM {
+                        // The PTE install failed, so no VMA owns the
+                        // registry entry: undo it or the frames leak.
+                        grant.cancel();
+                    }
+                    return res;
                 }
 
                 if is_dev_node {
@@ -1562,8 +1652,41 @@ pub extern "C" fn syscall_rust_handler(
         enosys_trace(sys_no);
     }
 
-    if result == 0x100000000 {
+    // TEMP-DIAG (firefox startup): trace every syscall of the process that
+    // exec'd a path containing "firefox" (pid recorded in TRACE_PID at
+    // exec), with its return value, so the ENOENT behind glxtest names
+    // itself. Bounded; remove with the other TEMP-DIAGs.
+    let tracer_pid = crate::tasks::get_current_pid();
+    let traced_slot = TRACE_PIDS
+        .iter()
+        .position(|p| p.load(core::sync::atomic::Ordering::Relaxed) == tracer_pid);
+    // Slot 0 is firefox itself: errors + process-watch only (its volume is
+    // huge). Slots 1-2 are children (glxtest helpers): EVERY syscall, so a
+    // silent phase names itself.
+    let child_slot = matches!(traced_slot, Some(1) | Some(2));
+    // Slot 0 is the first firefox-ish process (for firefox_headless, the
+    // probe itself): errors + process-watch calls, with its OWN counter so
+    // the fully-traced children cannot starve it (that is what hid the
+    // resolver's ENOPROTOOPT). Child slots log every syscall separately.
+    let slot0_interesting = traced_slot == Some(0)
+        && ((result as i64) < 0
+            || matches!(sys_no, 7 | 271 | 293 | 434 | 233 | 281 | 61 | 247));
+    if (child_slot && sys_no != 157) || slot0_interesting {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        static N0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let (n, cap) = if child_slot {
+            (N.fetch_add(1, core::sync::atomic::Ordering::Relaxed), 4000)
+        } else {
+            (N0.fetch_add(1, core::sync::atomic::Ordering::Relaxed), 500)
+        };
+        if n < cap {
+            crate::dprintln!(
+                "[ffsys] pid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={:#x}",
+                tracer_pid, sys_no, arg1, arg2, arg3, result
+            );
+        }
     }
+
     // PTRACE_SYSCALL exit stop: record return value and stop before the
     // return-to-user delivery tail. No locks held here (handlers return
     // unlocked); seccomp early-returns bypass this stop (documented).

@@ -239,7 +239,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
         // the collected frames become reusable.
         let to_free = unmap_user_range(vaddr, end, HHDM_BASE.0);
         match crate::memory::space::current_proc_arc() {
-            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &to_free); },
             None => crate::memory::space::free_frame_batch(&to_free),
         }
     }
@@ -506,6 +506,7 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     let cr3 = with_current_process(|p| p.cr3);
     let mut alloc = FRAME_ALLOCATOR.lock();
     let mut pending_free = alloc::vec::Vec::new();
+    let mut video_release: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     for v in &removed {
         if let VmaKind::Device { phys } = v.kind {
             // Device mappings DO get their page-table entries torn down here.
@@ -547,6 +548,11 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
                 }
                 page += PAGE_SIZE;
             }
+            // Video capture buffer mapping? Defer the registry release:
+            // releasing the last mapping frees frames, which takes
+            // FRAME_ALLOCATOR -- still held here. Collected and released after
+            // the loop's final flush (flush-before-free ordering).
+            video_release.push(phys);
             // Decrement the dumb buffer's live-mmap count. The frames are not
             // freed here: they belong to the DRM device, which returns them to
             // the allocator in `handle_destroy_dumb` only once `map_count`
@@ -584,8 +590,14 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     // above (incl. the device branch); remote stale entries must be
     // gone before the collected frames become reusable.
     match crate::memory::space::current_proc_arc() {
-        Some(p) => crate::memory::space::flush_then_free(&p, &pending_free),
+        Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &pending_free); },
         None => crate::memory::space::free_frame_batch(&pending_free),
+    }
+    // Video mappings unmapped above: PTEs are cleared and the remote flush
+    // has run, so the registry entries can go (the last release frees the
+    // v4l2 frames). No lock is held here.
+    for phys in video_release {
+        crate::drivers::media::v4l2::release_mapping(phys);
     }
     0
 }
@@ -994,6 +1006,15 @@ pub(super) fn sys_mremap(
         let _ = with_current_process(|p| p.mm.vmas.lock().remove_range(old_addr, move_end));
     }
 
+    // Remote siblings may hold stale translations for the old range (PTEs
+    // just cleared) and for the destination (a reused gap can have mapped a
+    // different frame). Nothing is freed on this path, so flushing now --
+    // still under mm-write -- is enough; any later release of these frames
+    // must not run before this flush (coherence audit F3).
+    if let Some(p) = crate::memory::space::current_proc_arc() {
+        let _ = crate::memory::space::flush_then_free(&p, &[]);
+    }
+
     new_base
 }
 
@@ -1116,7 +1137,7 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
             pending_free.extend(unmap_user_range(*s, *e, HHDM_BASE.0));
         }
         match crate::memory::space::current_proc_arc() {
-            Some(p) => crate::memory::space::flush_then_free(&p, &pending_free),
+            Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &pending_free); },
             None => crate::memory::space::free_frame_batch(&pending_free),
         }
     }
@@ -1230,7 +1251,7 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
             for (s, e, prot) in pieces {
                 let to_free = crate::memory::space::unmap_user_range(s, e, HHDM_BASE.0);
                 match crate::memory::space::current_proc_arc() {
-                    Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+                    Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &to_free); },
                     None => crate::memory::space::free_frame_batch(&to_free),
                 }
                 let mut alloc = FRAME_ALLOCATOR.lock();

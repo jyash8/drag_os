@@ -433,6 +433,16 @@ pub fn scan() {
                     }
                 }
 
+                // Intel WiFi (iwlwifi-class CNVi). No QEMU model: the probe
+                // is compile-only until a transport exists.
+                if base == 0x02
+                    && crate::drivers::wifi::is_wifi(f.vendor_id(), f.device_id())
+                    && !crate::drivers::wifi::present()
+                    && crate::drivers::wifi::init(f.bus, f.device, f.function)
+                {
+                    crate::tprintln!("Intel WiFi (iwlwifi-class) probed");
+                }
+
                 // Detect VirtIO-blk (transitional 0x1001 / modern 0x1042).
                 if f.vendor_id() == 0x1AF4
                     && (f.device_id() == 0x1001 || f.device_id() == 0x1042)

@@ -311,7 +311,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
     if let Some((start, end)) = fixed_range {
         let to_free = unmap_user_range(start, end, shared::boot::boot_info::HHDM_BASE.0);
         match crate::memory::space::current_proc_arc() {
-            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &to_free); },
             None => crate::memory::space::free_frame_batch(&to_free),
         }
     }
@@ -357,7 +357,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> u64 {
         // without puts -- the segment owns their frames.
         let to_free = unmap_user_range(vaddr, vaddr + aligned_len, shared::boot::boot_info::HHDM_BASE.0);
         match crate::memory::space::current_proc_arc() {
-            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &to_free); },
             None => crate::memory::space::free_frame_batch(&to_free),
         }
         with_current_process(|p| {
@@ -408,18 +408,29 @@ pub fn sys_shmdt(shmaddr: u64) -> u64 {
 
     let seg_len = shm_lookup(shmid).map(|s| s.pages as u64 * PAGE_SIZE).unwrap_or(0);
 
-    {
+    let flushed = {
         // mm-write already held (acquired above, before the VMA removal);
         // flush-before-free (see unmap_user_range).
         let to_free = unmap_user_range(shmaddr, shmaddr + seg_len, shared::boot::boot_info::HHDM_BASE.0);
         match crate::memory::space::current_proc_arc() {
             Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
-            None => crate::memory::space::free_frame_batch(&to_free),
+            None => {
+                crate::memory::space::free_frame_batch(&to_free);
+                true
+            }
         }
-    }
+    };
 
     if let Some(seg) = shm_lookup(shmid) {
-        seg.dec_nattch();
+        if flushed {
+            seg.dec_nattch();
+        } else {
+            // Flush timed out on a frozen target: this mm may still
+            // hold a stale entry into the segment. Leak the attach
+            // count (segment frames stay allocated) instead of
+            // dec_nattch freeing them under that entry (audit H4).
+            crate::dprintln!("[shmdt] flush incomplete shmid={}: leaking segment attach", shmid);
+        }
     }
 
     0

@@ -263,8 +263,9 @@ impl<T> SpinLock<T> {
                     } else {
                         0
                     };
+                    let (dc_held, dc_holder) = crate::debugcon::debugcon_state();
                     panic!(
-                        "SPIN DEADLOCK on {:#x} ({}) my_cpu={} my_rip={:#x} caller={}:{} holder_cpu={} holder_rip={:#x} holder_line={} holder_file={} holder_waiting_on={:#x}",
+                        "SPIN DEADLOCK on {:#x} ({}) my_cpu={} my_rip={:#x} caller={}:{} holder_cpu={} holder_rip={:#x} holder_line={} holder_file={} holder_waiting_on={:#x} debugcon_held={} debugcon_holder={}",
                         self as *const _ as usize,
                         name_str,
                         my_cpu,
@@ -276,6 +277,8 @@ impl<T> SpinLock<T> {
                         h_line,
                         h_file,
                         holder_wait_on,
+                        dc_held,
+                        dc_holder,
                     );
                 }
                 spin_loop();

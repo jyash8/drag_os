@@ -559,6 +559,14 @@ pub(crate) fn purge_threads_from_queues(
             ok
         };
         if confirmed {
+            // F2: a Dead-erased thread never runs the exit funnel, so
+            // any mm READ in its reader-table entry (total count) must
+            // be released here or every later writer on that mm
+            // wedges. The thread lock is dropped before the mm lock
+            // is taken (mm_lock is the outermost mm lock; brief
+            // state-lock-only hold inside release_reads).
+            let mm_arc = h.lock().mm_lock.clone();
+            mm_arc.release_read_hold_of_handle(h);
             for cpu in 0..crate::smp::MAX_CPUS {
                 crate::sched::RQS[cpu].lock().remove(h);
             }
@@ -599,14 +607,24 @@ pub(crate) fn wake_midpark_cpus(matches: impl Fn(u64, &PendingBlock) -> bool) ->
         let mut cpu = crate::smp::CPUS[cpu_id].lock();
         if let Some(cpu_data) = cpu.as_mut() {
             if let Some(t) = cpu_data.current.as_mut() {
-                let mut g = t.lock();
-                let hit = match g.pending_block.as_ref() {
-                    Some(p) => matches(g.id, p),
-                    None => false,
-                };
-                if hit {
-                    g.pending_block = None;
-                    cleared += 1;
+                // try_lock ONLY: the current thread may be the CALLER
+                // itself (an IRQ-driven wake interrupting a thread that
+                // holds its own Thread lock across a park, or a syscall
+                // path that already locked it), and a blocking lock there
+                // is a same-CPU reentry panic (AGENTS §1: wake/park
+                // probes use try_lock, never a blocking lock). A miss is
+                // safe: clearing pending_block is an optimization -- the
+                // park branch's register-then-recheck resumes the thread
+                // on the changed wake sequence anyway.
+                if let Some(mut g) = t.try_lock() {
+                    let hit = match g.pending_block.as_ref() {
+                        Some(p) => matches(g.id, p),
+                        None => false,
+                    };
+                    if hit {
+                        g.pending_block = None;
+                        cleared += 1;
+                    }
                 }
             }
         }
@@ -2150,12 +2168,14 @@ pub(crate) fn block_current_thread(target: PendingBlock) {
         // (blocked in block_current_thread until a wake) is identical.
         PendingBlock::KpiMutex { .. } => crate::prof::P::ParkSleep,
     });
+    // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).
+    // Without sti, keyboard interrupts can never fire and STDIN stays empty forever.
+    // sti takes effect after the next instruction, so int 0x81 runs with IF=1 in saved RFLAGS.
+    // After iretq, IF=1 and keyboard interrupts can fire between timer ticks.
+    // SAFETY: `enable_irqs_and_yield` issues exactly `sti; int 0x81`; this is
+    // the park path (no locks held across the yield, AGENTS.md §1).
     unsafe {
-        // sti is CRITICAL: syscall entry masks IF via IA32_FMASK (0x200).
-        // Without sti, keyboard interrupts can never fire and STDIN stays empty forever.
-        // sti takes effect after the next instruction, so int 0x81 runs with IF=1 in saved RFLAGS.
-        // After iretq, IF=1 and keyboard interrupts can fire between timer ticks.
-        core::arch::asm!("sti", "int 0x81");
+        crate::arch::x86_64::cpu::enable_irqs_and_yield();
     }
     // When we resume here, we've been woken up and rescheduled.
     let cpu_id = crate::smp::current_cpu_id();

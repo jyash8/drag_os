@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::syscalls::{validate_user_read_range, validate_user_write_range};
@@ -14,8 +14,20 @@ pub const EFD_CLOEXEC: i32 = 0x80000;
 pub const EFD_NONBLOCK: i32 = 0x800;
 
 pub const TFD_TIMER_ABSTIME: i32 = 1;
+/// `TFD_TIMER_CANCEL_ON_SET` (`<linux/timerfd.h>` `(1 << 1)`): with ABSTIME on
+/// a CLOCK_REALTIME timer, Linux cancels the timer on a discontinuous clock
+/// change and makes read(2) return ECANCELED. Accepted here; delivery is not
+/// implemented (see the arm comment in `sys_timerfd_settime`).
+pub const TFD_TIMER_CANCEL_ON_SET: i32 = 2;
 pub const TFD_CLOEXEC: i32 = 0x80000;
 pub const TFD_NONBLOCK: i32 = 0x800;
+
+/// Clock ids `timerfd_create` accepts: the hrtimer-backed clocks Linux allows
+/// (the `*_ALARM` variants need CAP_WAKE_ALARM and are unsupported). Values
+/// are the x86-64 uapi numbers `clock_gettime(2)` uses.
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_BOOTTIME: i32 = 7;
 
 pub const EPOLL_CTL_ADD: i32 = 1;
 pub const EPOLL_CTL_DEL: i32 = 2;
@@ -177,6 +189,17 @@ pub fn monotonic_now_ns() -> u64 {
     crate::time::monotonic_nanos(ticks) as u64
 }
 
+/// Current time on `clockid`'s scale in nanoseconds: epoch-relative for
+/// CLOCK_REALTIME, boot-relative otherwise (CLOCK_MONOTONIC and CLOCK_BOOTTIME
+/// share the tick clock -- there is no suspend here). Mirrors `clock_now_ns`
+/// in `syscalls/time.rs` (private there) and `clock_gettime(2)`'s mapping.
+fn clock_now_ns(clockid: i32) -> u64 {
+    match clockid {
+        CLOCK_REALTIME => crate::time::realtime_nanos().max(0) as u64,
+        _ => monotonic_now_ns(),
+    }
+}
+
 fn get_epoll_instance(epfd: i32) -> Option<Arc<SpinLock<EpollInstance>>> {
     if epfd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
@@ -212,6 +235,72 @@ fn get_timerfd_state(fd: i32) -> Option<Arc<SpinLock<TimerFdState>>> {
         VNode::TimerFd(t) => Some(t.clone()),
         _ => None,
     }
+}
+
+/// Create-time clockid per timerfd, keyed by the `TimerFdState` Arc address
+/// (the vnode identity shared by dup and fork). `TimerFdState` lives in
+/// `fs/vfs.rs` and carries no clockid field; this unit owns only epoll.rs, so
+/// the clock rides beside the state instead of inside it.
+///
+/// Leaf lock: every user copies the value out and drops the guard before
+/// taking any other lock (the timer state lock included), so it adds no
+/// lock-order edge. Entries hold a `Weak`, but a `Weak` itself keeps the
+/// `ArcInner` allocation alive, so a dead entry can pin its address forever.
+/// `remember_timerfd_clock` therefore sweeps dead entries before every
+/// insert (and a stale entry is also pruned on its own key's lookup): the map
+/// stays bounded by the number of live timerfds plus the one being created.
+static TIMERFD_CLOCKS: SpinLock<alloc::collections::BTreeMap<usize, (Weak<SpinLock<TimerFdState>>, i32)>> =
+    SpinLock::named("TIMERFD_CLOCKS", alloc::collections::BTreeMap::new());
+
+fn timerfd_clock_key(t: &Arc<SpinLock<TimerFdState>>) -> usize {
+    Arc::as_ptr(t) as usize
+}
+
+/// Record `t`'s create-time clock. Called from `sys_timerfd_create` only.
+fn remember_timerfd_clock(t: &Arc<SpinLock<TimerFdState>>, clockid: i32) {
+    let mut map = TIMERFD_CLOCKS.lock();
+    // A `Weak` is still a reference: it keeps the `ArcInner` alive after the
+    // last strong ref drops, so a dead entry would pin its own address and no
+    // later create could ever reuse (and overwrite) that key. Sweep first;
+    // the map then stays bounded by live timerfds + 1 however many timerfds
+    // are created over a boot.
+    map.retain(|_, (weak, _)| weak.strong_count() > 0);
+    map.insert(timerfd_clock_key(t), (Arc::downgrade(t), clockid));
+}
+
+/// The clock `t` was created against. CLOCK_MONOTONIC when the registry has
+/// no live entry -- unreachable for a timerfd created by this kernel, but a
+/// safe default because every deadline is stored on the monotonic scale.
+fn timerfd_clockid(t: &Arc<SpinLock<TimerFdState>>) -> i32 {
+    let key = timerfd_clock_key(t);
+    let mut map = TIMERFD_CLOCKS.lock();
+    // Copy out of the entry before matching on it: the tuple is plain data,
+    // so the map borrow ends and the stale-entry arm can remove.
+    match map.get(&key).map(|(weak, clockid)| (weak.strong_count() > 0, *clockid)) {
+        Some((true, clockid)) => clockid,
+        Some((false, _)) => {
+            map.remove(&key);
+            CLOCK_MONOTONIC
+        }
+        None => CLOCK_MONOTONIC,
+    }
+}
+
+/// True when `fd` is an epoll instance. Nested epoll fds are one of the
+/// readiness sources NOT covered by FD_ACTIVITY_GEN: their readability
+/// changes inside the inner instance (e.g. libinput queueing DEVICE_ADDED)
+/// without any DragOS wake path bumping the global generation. The epoll
+/// wait scan must therefore treat their presence like a timerfd --
+/// always rescan -- or one empty scan parks the waiter forever and the
+/// inner events are never dispatched (observed: libinput fd readable by
+/// poll, compositor callback never called, no input at all).
+fn is_nested_epoll_fd(fd: i32) -> bool {
+    let Some(thread) = crate::tasks::current_thread() else { return false };
+    let proc_tmp = thread.lock().process.clone();
+    let p = proc_tmp.lock();
+    let Some(of) = p.fd_table.get(fd.max(0) as usize).cloned().flatten() else { return false };
+    let Some(g) = of.try_lock() else { return false };
+    matches!(g.vnode, VNode::Epoll(_))
 }
 
 fn get_eventfd_state(fd: i32) -> Option<Arc<SpinLock<EventFdState>>> {
@@ -271,7 +360,10 @@ pub fn sys_eventfd(initval: u32, flags: i32) -> u64 {
 }
 
 pub fn sys_timerfd_create(clockid: i32, flags: i32) -> u64 {
-    if clockid != 0 && clockid != 1 {
+    // Linux: CLOCK_REALTIME, CLOCK_MONOTONIC and CLOCK_BOOTTIME (plus the
+    // *_ALARM variants with CAP_WAKE_ALARM, unsupported here). BOOTTIME equals
+    // MONOTONIC on this platform (no suspend) but is remembered as itself.
+    if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
         return EINVAL;
     }
     let state = Arc::new(SpinLock::new(TimerFdState {
@@ -281,6 +373,7 @@ pub fn sys_timerfd_create(clockid: i32, flags: i32) -> u64 {
         nonblock: (flags & TFD_NONBLOCK) != 0,
         edge_gen: 0,
     }));
+    remember_timerfd_clock(&state, clockid);
     let (_pid, fd) = match alloc_fd_for_vnode(VNode::TimerFd(state), flags as u64) {
         Ok(res) => res,
         Err(e) => return e,
@@ -294,10 +387,12 @@ pub fn sys_timerfd_settime(
     new_value: *const Itimerspec,
     old_value: *mut Itimerspec,
 ) -> u64 {
-    // Linux: the only defined flag is TFD_TIMER_ABSTIME; anything else
-    // is EINVAL (checked before touching user memory beyond the
-    // pointer validation below, matching `fs/timerfd.c`).
-    if flags & !TFD_TIMER_ABSTIME != 0 {
+    // Linux `TFD_SETTIME_FLAGS`: TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+    // anything else is EINVAL (checked before touching user memory,
+    // matching `fs/timerfd.c`). CANCEL_ON_SET is accepted; its
+    // ECANCELED-on-clock-set delivery is not implemented (see the arm
+    // comment below).
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return EINVAL;
     }
     if fd < 0 {
@@ -327,6 +422,9 @@ pub fn sys_timerfd_settime(
         None => return EBADF,
     };
 
+    // The timer's create-time clock; the registry lock is released before
+    // the timer state lock is taken (leaf-lock discipline).
+    let clockid = timerfd_clockid(&timer_arc);
     let now_ns = monotonic_now_ns();
     let mut state = timer_arc.lock();
 
@@ -361,13 +459,28 @@ pub fn sys_timerfd_settime(
     if value_ns == 0 {
         state.deadline_ns = 0;
     } else if flags & TFD_TIMER_ABSTIME != 0 {
-        // Absolute expiry on the same CLOCK_MONOTONIC scale as
-        // `deadline_ns` (documented approximation: TimerFdState does
-        // not carry the create-time clockid, so a
-        // CLOCK_REALTIME timerfd's ABSTIME value is read on the
-        // monotonic scale, like every other timerfd deadline here).
-        // A value in the past expires immediately, as on Linux.
-        state.deadline_ns = value_ns;
+        // TFD_TIMER_ABSTIME: it_value is an absolute time on the timer's
+        // create-time clock, not an offset from now. Convert it once to the
+        // CLOCK_MONOTONIC scale every consumer (read, poll, epoll,
+        // earliest_timerfd_deadline) compares `deadline_ns` against. For
+        // CLOCK_MONOTONIC this is the identity; for CLOCK_REALTIME it maps
+        // wall time onto the tick clock at arm time. A deadline already in
+        // the past fires on the next probe instead of waiting `value_ns`
+        // more; `max(1)` keeps 0 reserved for "disarmed".
+        //
+        // CLOCK_REALTIME note: the conversion samples the wall clock once, so
+        // a later clock_settime() does not retarget the armed timer. Linux
+        // re-evaluates the realtime hrtimer and, with TFD_TIMER_CANCEL_ON_SET,
+        // cancels it so read(2) returns ECANCELED. This kernel has no
+        // clock-set notification hook and TimerFdState carries no canceled
+        // field, so CANCEL_ON_SET is accepted (validated above) but not
+        // delivered -- documented divergence.
+        let now_clock = clock_now_ns(clockid);
+        state.deadline_ns = if value_ns <= now_clock {
+            now_ns.max(1)
+        } else {
+            now_ns.saturating_add(value_ns - now_clock)
+        };
     } else {
         state.deadline_ns = now_ns.saturating_add(value_ns);
     }
@@ -502,6 +615,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
         }
         EPOLL_CTL_MOD => {
             if !ep.interest.contains_key(&fd) {
+                crate::dprintln!("[epoll-mod-miss] epfd={} fd={} pid={}", epfd, fd, current_pid_and_thread().map(|x| x.0).unwrap_or(0));
                 crate::arch::x86_64::syscalls::ENOENT
             } else if !validate_user_read_range(event as u64, core::mem::size_of::<EpollEvent>()) {
                 EFAULT
@@ -516,6 +630,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
         EPOLL_CTL_DEL => {
             crate::dprintln!("[epoll-del] fd={} pid={}", fd, current_pid_and_thread().map(|x| x.0).unwrap_or(0));
             if ep.interest.remove(&fd).is_none() {
+                crate::dprintln!("[epoll-del-miss] epfd={} fd={} pid={}", epfd, fd, current_pid_and_thread().map(|x| x.0).unwrap_or(0));
                 crate::arch::x86_64::syscalls::ENOENT
             } else {
                 ep.last_reported_events.remove(&fd);
@@ -1070,19 +1185,24 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         }
     };
 
-    // Deadline computed ONCE (tick units, ~1ms): the resume loop below must
-    // not recompute it, or expiry would never arrive. timeout<0 starts at
-    // deadline MAX, narrowed per-park from armed timerfds (see park site).
+    // Deadline computed ONCE (tick units): one tick is 1 ms
+    // (time::monotonic_nanos), so a millisecond timeout maps 1:1 to ticks.
+    // The resume loop below must not recompute it, or expiry would never
+    // arrive. timeout==0 is non-blocking (returns before any park) and
+    // timeout<0 starts at deadline MAX, narrowed per-park from armed
+    // timerfds (see park site).
     let deadline = if timeout > 0 {
         let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
-        now.saturating_add((timeout as u64).saturating_add(999) / 1000)
-            .max(now + 1)
+        now.saturating_add(timeout as u64).max(now + 1)
     } else {
         u64::MAX
     };
 
     let mut last_scan_gen = u64::MAX;
     let mut has_timerfd = false;
+    // Sticky like has_timerfd: once a nested epoll fd is watched, every
+    // park wake rescans (its readiness changes are not gen-covered).
+    let mut has_nested_epoll = false;
     loop {
         // Ferrite softirq-on-probe (inet poll discipline): harvest
         // network/input activity BEFORE the generation check, so
@@ -1098,7 +1218,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         // Ferrite generation discipline: if no fd activity happened
         // since the last scan (and no timerfd — clock-derived
         // readiness), skip the full readiness rescan and re-park.
-        if activity_gen == last_scan_gen && !has_timerfd {
+        if activity_gen == last_scan_gen && !has_timerfd && !has_nested_epoll {
         } else {
         last_scan_gen = activity_gen;
         let ep_guard = epoll_arc.lock();
@@ -1126,6 +1246,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
             g.interest.iter().map(|(&fd, &i)| (fd, i)).collect()
         };
         has_timerfd = interest_snapshot.iter().any(|(fd, _)| get_timerfd_state(*fd).is_some());
+        has_nested_epoll = interest_snapshot.iter().any(|(fd, _)| is_nested_epoll_fd(*fd));
 
         for (target_fd, interest) in interest_snapshot {
             if count >= maxevents as usize {

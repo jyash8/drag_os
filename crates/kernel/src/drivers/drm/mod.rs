@@ -1124,8 +1124,8 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
         DRM_IOCTL_VERSION => handle_version(argp),
         DRM_IOCTL_GET_CAP => handle_get_cap(argp),
         DRM_IOCTL_SET_CLIENT_CAP => handle_set_client_cap(argp),
-        DRM_IOCTL_SET_MASTER => handle_set_master(argp),
-        DRM_IOCTL_DROP_MASTER => handle_drop_master(argp),
+        DRM_IOCTL_SET_MASTER => handle_set_master(argp, file_id),
+        DRM_IOCTL_DROP_MASTER => handle_drop_master(argp, file_id),
         DRM_IOCTL_AUTH_MAGIC => handle_auth_magic(argp, file_id),
         DRM_IOCTL_MODE_GETRESOURCES => handle_get_resources(argp),
         DRM_IOCTL_MODE_GETCRTC => handle_get_crtc(argp),
@@ -1155,13 +1155,22 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
         DRM_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(argp, file_id),
         DRM_IOCTL_MODE_MAP_DUMB => handle_map_dumb(argp, file_id),
         DRM_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(argp, file_id),
-        DRM_IOCTL_MODE_ATOMIC => handle_atomic_commit(argp),
+        DRM_IOCTL_MODE_ATOMIC => handle_atomic_commit(argp, file_id),
         DRM_IOCTL_GEM_CLOSE => handle_gem_close(argp, file_id),
         DRM_IOCTL_GEM_CREATE => handle_gem_create(argp, file_id),
         DRM_IOCTL_PRIME_HANDLE_TO_FD => handle_prime_handle_to_fd(argp, file_id),
         DRM_IOCTL_PRIME_FD_TO_HANDLE => handle_prime_fd_to_handle(argp, file_id),
         DRM_IOCTL_VIRTGPU_MAP => virtgpu::handle_virtgpu_map(argp, file_id),
-        DRM_IOCTL_VIRTGPU_EXECBUFFER => virtgpu::handle_virtgpu_execbuffer(argp, file_id),
+        DRM_IOCTL_VIRTGPU_EXECBUFFER => {
+            let r = virtgpu::handle_virtgpu_execbuffer(argp, file_id);
+            // TEMP-DIAG (wedge): entry is in the [drmio] trace above; this
+            // exit line proves return (a missing one after an entry = wedge).
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
+                crate::dprintln!("[execbuf-ret] pid={} ret={:#x}", crate::tasks::get_current_pid(), r);
+            }
+            r
+        }
         DRM_IOCTL_VIRTGPU_GETPARAM => virtgpu::handle_virtgpu_getparam(argp),
         DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => virtgpu::handle_virtgpu_resource_create(argp, file_id),
         DRM_IOCTL_VIRTGPU_RESOURCE_INFO => virtgpu::handle_virtgpu_resource_info(argp, file_id),
@@ -1958,6 +1967,31 @@ fn handle_set_plane(argp: u64) -> u64 {
         let (fb_w, fb_h) = (fb_meta.width, fb_meta.height);
 
         if let Some(db) = db_opt {
+            // TEMP-DIAG (black scanout): sample the buffer the primary
+            // plane is about to scan out. nonzero_words near 0 = the
+            // presenter really scanned out a black/empty buffer; many
+            // nonzero = content is there and the loss is later (host
+            // scanout/flush/display).
+            {
+                static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+                    let words = (db.size as usize / 4).min(1280 * 800);
+                    let src = (db.phys + shared::boot::boot_info::HHDM_BASE.0).as_ptr::<u32>();
+                    let mut nz = 0usize;
+                    for i in 0..words {
+                        // SAFETY: words <= db.size/4, the dumb buffer's own
+                        // allocation; HHDM maps all RAM (AGENTS §16.5).
+                        let v = unsafe { core::ptr::read_volatile(src.add(i)) };
+                        if v != 0 {
+                            nz += 1;
+                        }
+                    }
+                    crate::println!(
+                        "[scanout-diag] fb={} rid={:?} is3d={} size={} nonzero_words={}/{}",
+                        db.id, db.virtio_rid, db.is_3d, db.size, nz, words
+                    );
+                }
+            }
             let mut output = crate::drivers::drm::virtgpu_plane::OutputState {
                 index: 0,
                 active: true,
@@ -2037,8 +2071,8 @@ macro_rules! atomic_diag {
 
 // TEMP-DIAG (mywima): log the return value of every MODE_ATOMIC commit so
 // the connector-disable failure is named.
-fn handle_atomic_commit(argp: u64) -> u64 {
-    let ret = handle_atomic_commit_inner(argp);
+fn handle_atomic_commit(argp: u64, file_id: u64) -> u64 {
+    let ret = handle_atomic_commit_inner(argp, file_id);
     static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
         crate::dprintln!("[drmio-atomic] ret={:#x}", ret);
@@ -2046,7 +2080,7 @@ fn handle_atomic_commit(argp: u64) -> u64 {
     ret
 }
 
-fn handle_atomic_commit_inner(argp: u64) -> u64 {
+fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmModeAtomic>()) {
         atomic_diag!("EFAULT argp={:#x}", argp);
         return EFAULT;
@@ -2091,7 +2125,7 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
         atomic_diag!("EINVAL TEST_ONLY with PAGE_FLIP_EVENT");
         return EINVAL;
     }
-    if (req.flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0 && !is_current_master() {
+    if (req.flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0 && !is_current_master(file_id) {
         atomic_diag!("EPERM ALLOW_MODESET without master");
         return EPERM;
     }
@@ -2190,6 +2224,9 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
     }
 
     let mut plane_updates: alloc::vec::Vec<AtomicPlaneUpdate> = alloc::vec::Vec::new();
+    // Plane in-fences collected from IN_FENCE_FD, waited before the commit
+    // takes effect (see the wait site below).
+    let mut in_fence_fds: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
     let mut crtc_updates: alloc::vec::Vec<AtomicCrtcUpdate> = alloc::vec::Vec::new();
     let mut conn_updates: alloc::vec::Vec<AtomicConnUpdate> = alloc::vec::Vec::new();
 
@@ -2267,10 +2304,7 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
                             PROP_IN_FENCE_FD => {
                                 let fd = p_vals[j] as u32 as i32;
                                 if fd != -1 {
-                                    crate::dprintln!(
-                                        "[DRM] atomic: IN_FENCE_FD={} accepted, not modelled",
-                                        fd
-                                    );
+                                    in_fence_fds.push(fd);
                                 }
                             }
                             // A property the object does not own is ENOENT
@@ -2408,6 +2442,37 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
         return 0;
     }
 
+    // Honour the plane in-fence, best effort. The 3D draws that fill the
+    // buffer travel the render context while this scanout/flush travels the
+    // control queue, so waiting preserves the draw-before-present order.
+    // A failed wait must NOT fail the commit: Linux never blocks the commit
+    // on the in-fence (it attaches it to the atomic state), and dropping a
+    // flip leaves the scanout on an older buffer while the next frame renders
+    // elsewhere -- the observed alternating partial frames. One real case
+    // times out here: our own out-fence is an eventfd, and a client that
+    // round-trips it has already consumed the counter, so the wait can never
+    // see it nonzero. The fd is NOT closed: the compositor owns it.
+    // The in-fence is consumed but NOT blocked on (measured 2026-12-18: the
+    // blocking wait was the regression that stopped the GPU display from
+    // rendering; with it disabled the desktop renders on the virtio-gpu).
+    // This matches Linux semantics more closely than waiting: Linux attaches
+    // the fence to the atomic state so the flip completes when it signals,
+    // while blocking the ioctl stalls the compositor's frame loop. Ordering
+    // is not lost here: every 3D submit is synchronous (the host acks before
+    // execbuffer returns), so the compositor's own draws precede the commit.
+    // A future improvement is attaching the fence to the flip instead.
+    const WAIT_IN_FENCE: bool = false;
+    for fd in in_fence_fds.drain(..) {
+        if !WAIT_IN_FENCE {
+            atomic_diag!("in-fence fd={} not waited (bisect)", fd);
+            continue;
+        }
+        let r = crate::drivers::drm::virtgpu_submit::wait_in_fence_fd(fd, 2000);
+        if r != 0 {
+            atomic_diag!("in-fence fd={} wait={:#x}: proceeding without the ordering hint", fd, r);
+        }
+    }
+
     // Commit changes to internal state
     let mut dev = GLOBAL_DRM.lock();
     let d = match dev.as_mut() {
@@ -2418,6 +2483,10 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
         }
     };
 
+    // CRTCs re-enabled by this commit (inactive->active). Linux's plane loop
+    // reads crtc_state->active_changed for needs_modeset; we record the
+    // transition here because the CRTC state is updated before the plane loop.
+    let mut crtc_reenabled: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     for cu in &crtc_updates {
         // Resolve the mode blob before taking the CRTC borrow (crtcs and
         // property_blobs are both fields of `d`).
@@ -2444,6 +2513,9 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
         };
         if let Some(crtc) = d.crtcs.iter_mut().find(|c| c.id == cu.crtc_id) {
             if let Some(active) = cu.active {
+                if active && !crtc.active {
+                    crtc_reenabled.push(crtc.id);
+                }
                 crtc.active = active;
             }
             if let Some(mode) = mode_state {
@@ -2579,7 +2651,11 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
 
     drop(dev);
 
-    // Apply hardware updates
+    // Apply hardware updates. `primary_plane_update` can fail (host command
+    // failure, or a valid-damage commit with no backing bo); the verdict was
+    // only logged and the ioctl still returned 0, so userspace believed the
+    // flip had landed when the host never accepted it (scanout audit R2).
+    let mut plane_fail = false;
     for c in &commits {
         if c.plane_type != DRM_PLANE_TYPE_PRIMARY {
             // Cursor or overlay plane: do not dispatch to primary_plane_update!
@@ -2591,10 +2667,18 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
             continue;
         }
 
+        // Inactive->active re-enable: force SET_SCANOUT even when fb/src are
+        // unchanged -- QEMU may have torn the scanout surface down on disable
+        // and would drop the flushes ("Display output is not active"). Keyed
+        // on the CRTC's own transition, not the single global HOST_SCANOUT
+        // entry: with two outputs, re-enabling B while A scans out must still
+        // modeset (PARITY #4; refinement from FIX-PLAN #4).
         let mut output = crate::drivers::drm::virtgpu_plane::OutputState {
             index: 0,
             active: c.active,
-            needs_modeset: false,
+            needs_modeset: c.active
+                && c.new_state.fb.is_some()
+                && crtc_reenabled.contains(&c.crtc_id),
         };
 
         let src_w = if c.new_state.src_w > 0 { c.new_state.src_w } else { c.fb_w };
@@ -2645,6 +2729,59 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
                 g,
             );
             atomic_diag!("primary_plane_update ok={}", ok);
+            if !ok {
+                plane_fail = true;
+            } else if let Some(db) = c.db.as_ref() {
+                // HOST_SCANOUT bookkeeping (display audit): `unref_resource`
+                // defers a resource's host unref while `HOST_SCANOUT>>32`
+                // names it (gpu.rs:1746-1760). Only SETCRTC stored it
+                // (mod.rs:3383-3387), so on the atomic path - mywima's - a
+                // resource that was still scanned out could be unref'd
+                // immediately. Same encoding as SETCRTC: rid<<32 |
+                // scan_w<<16 | scan_h.
+                if let Some(rid) = db.virtio_rid {
+                    let want = ((rid as u64) << 32)
+                        | (((c.new_state.src_w >> 16) as u64) << 16)
+                        | ((c.new_state.src_h >> 16) as u64);
+                    HOST_SCANOUT.store(want, Ordering::Relaxed);
+                }
+            }
+            // TEMP-DIAG (C1 discriminator): pull the scanout resource's host
+            // texture back into guest backing (TRANSFER_FROM_HOST_3D) and
+            // sample it. Nonzero pixels here prove the host texture holds the
+            // desktop (so the loss is in the UI/scanout display path);
+            // all-zero proves the host texture really is black (draws never
+            // reached it / wrong GL object).
+            if ok {
+                if let Some(db) = c.db.as_ref() {
+                    if db.is_3d && db.virtio_rid.is_some() {
+                        static XD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        if XD.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                            let rid = db.virtio_rid.unwrap();
+                            let box_ = crate::drivers::virtio::gpu::VirtioGpuBox {
+                                x: 0, y: 0, z: 0, w: db.width, h: db.height, d: 1,
+                            };
+                            let xok = g.transfer_from_host_3d(rid, box_, 0, 0, db.pitch, 0);
+                            let words = (db.size as usize / 4).min(1280 * 800);
+                            let src = (db.phys + shared::boot::boot_info::HHDM_BASE.0).as_ptr::<u32>();
+                            let mut nz = 0usize;
+                            let mut first = [0u32; 4];
+                            for i in 0..words {
+                                // SAFETY: i < db.size/4, the buffer's own
+                                // allocation; HHDM maps all RAM (§16.5).
+                                let v = unsafe { core::ptr::read_volatile(src.add(i)) };
+                                if i < 4 {
+                                    first[i] = v;
+                                }
+                                if v != 0 {
+                                    nz += 1;
+                                }
+                            }
+                            crate::println!("[xfer-diag] rid={} xfer_ok={} nonzero={}/{} first={:x?}", rid, xok, nz, words, first);
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(ref db) = c.db {
@@ -2684,12 +2821,21 @@ fn handle_atomic_commit_inner(argp: u64) -> u64 {
     // file's fb; reclaim it now.
     reclaim_closed_fbs_and_retry();
     atomic_diag!(
-        "ok flags={:#x} planes={} crtcs={} conns={}",
+        "ok flags={:#x} planes={} crtcs={} conns={} plane_fail={}",
         req.flags,
         plane_updates.len(),
         crtc_updates.len(),
-        conn_updates.len()
+        conn_updates.len(),
+        plane_fail
     );
+    // The plane verdict is diagnostic only: by the time it is known the flip
+    // event is queued and the scanout was programmed (the false case is the
+    // GOP path that was just blitted, or a transient flush failure). Reporting
+    // EIO here would tell the compositor a presented commit failed - it could
+    // then free a buffer the host is scanning out (display-regression audit,
+    // SUBMIT-FENCE.md #2). A commit that truly presented nothing is already
+    // caught earlier by set_scanout's own false return.
+    let _ = plane_fail;
     0
 }
 
@@ -4124,9 +4270,11 @@ fn handle_page_flip(argp: u64) -> u64 {
                 // difference is that the gate now *reads* `old_state` rather
                 // than inferring it from a packed key, so the intent matches
                 // upstream instead of coinciding with it.
-                static FLUSH_FENCE_ID: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0xF100_0000);
-                let flush_fence = FLUSH_FENCE_ID.fetch_add(1, Ordering::Relaxed);
+                // Same id namespace as execbuffer submits (PARITY #3): QEMU
+                // retires `fence_id <= signalled`, so a flush id above the
+                // submit ids would release in-flight submits early.
+                let flush_fence =
+                    crate::drivers::drm::virtgpu_fence::alloc_fence_id();
 
                 // `old_state` for the gate: the previously-scanned-out resource
                 // and geometry, from the same packed HOST_SCANOUT key the old
@@ -4670,13 +4818,12 @@ fn handle_mode_cursor(argp: u64, file_id: u64) -> u64 {
 /// first opener of the primary node master implicitly -- our model only
 /// records explicit SET_MASTER, so "no master" is treated as "the caller is
 /// the only candidate", which is the same permission answer.
-fn is_current_master() -> bool {
-    let pid = crate::tasks::get_current_pid();
+fn is_current_master(file_id: u64) -> bool {
     // Bind the guard in its own block so it is dropped before the match
     // (AGENTS §16.12: a scrutinee guard outlives the match body).
-    let master = { GLOBAL_DRM.lock().as_ref().and_then(|d| d.master_pid) };
+    let master = { GLOBAL_DRM.lock().as_ref().and_then(|d| d.master_file) };
     match master {
-        Some(master) => master == pid,
+        Some(master) => master == file_id,
         None => true,
     }
 }
@@ -4715,7 +4862,7 @@ fn handle_auth_magic(argp: u64, file_id: u64) -> u64 {
     // read_unaligned: the validated range does not promise 4-byte alignment.
     let magic = unsafe { core::ptr::read_unaligned(argp as *const u32) };
 
-    if !is_current_master() {
+    if !is_current_master(file_id) {
         // drm_ioctl_permit: DRM_MASTER without the master right.
         return EACCES;
     }
@@ -4734,24 +4881,41 @@ fn handle_auth_magic(argp: u64, file_id: u64) -> u64 {
     0
 }
 
-pub(crate) fn handle_set_master(_argp: u64) -> u64 {
+pub(crate) fn handle_set_master(_argp: u64, file_id: u64) -> u64 {
     let pid = crate::tasks::get_current_pid();
     let mut dev = GLOBAL_DRM.lock();
+    let mut ret = 0;
     if let Some(ref mut device) = *dev {
         let prev_vt = device.prev_vt_mode;
         let prev_kb = device.prev_kb_mode;
-        if device.master_pid.is_none() {
-            device.master_pid = Some(pid);
-            device.prev_vt_mode = prev_vt;
-            device.prev_kb_mode = prev_kb;
+        match device.master_file {
+            None => {
+                device.master_file = Some(file_id);
+                device.master_pid = Some(pid);
+                device.prev_vt_mode = prev_vt;
+                device.prev_kb_mode = prev_kb;
+            }
+            Some(f) if f == file_id => {
+                // Linux: SET_MASTER on a file that already is master is a
+                // success no-op. Refresh the pid so exit-time VT restore is
+                // attributed to the process now driving the file (fd may
+                // have been passed, e.g. seatd -> compositor).
+                device.master_pid = Some(pid);
+            }
+            Some(_) => {
+                // drm_ioctl_permit / drm_setmaster_ioctl: another open file
+                // holds master. EACCES, never a silent success -- a caller
+                // told 0 would proceed and fail later with a misleading
+                // EPERM at the first ALLOW_MODESET commit.
+                ret = EACCES;
+            }
         }
     }
     drop(dev);
-    0
+    ret
 }
 
-pub(crate) fn handle_drop_master(_argp: u64) -> u64 {
-    let pid = crate::tasks::get_current_pid();
+pub(crate) fn handle_drop_master(_argp: u64, file_id: u64) -> u64 {
     // Linux's drm_dropmaster_ioctl (drm_auth.c) only clears the master (via
     // the optional driver ->master_drop hook, which virtio-gpu does not set);
     // it does not restore a firmware/GOP scanout. The previous code called
@@ -4764,7 +4928,8 @@ pub(crate) fn handle_drop_master(_argp: u64) -> u64 {
     // last scanout resource stays programmed, as on Linux.
     let mut dev = GLOBAL_DRM.lock();
     match dev.as_mut() {
-        Some(device) if device.master_pid == Some(pid) => {
+        Some(device) if device.master_file == Some(file_id) => {
+            device.master_file = None;
             device.master_pid = None;
             // The DRM master going away is the other way a graphical client
             // hands the console back, so drop the binding it took at

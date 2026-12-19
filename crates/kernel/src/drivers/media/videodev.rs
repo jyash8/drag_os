@@ -2,26 +2,26 @@
 //!
 //! One `VideoDeviceFile` is one `open(2)` of a video node (shared by `dup`/
 //! `fork` through the `VNode`, like every other device in this kernel). It
-//! carries the negotiated format, the buffer set, and the streaming flag.
+//! carries the negotiated format and the buffer/streaming state.
 //!
 //! Locking (AGENTS.md §1):
 //!   * `VIDEO_FILE` (the per-open [`SpinLock`]) is a leaf: the registry lock is
 //!     never taken under it (the source `Arc` is cloned in at open time) and it
 //!     is never held across a driver call -- `set_format`/`read_frame` can
 //!     block in a UVC driver, and a spinlock held across a park deadlocks the
-//!     core. The buffer `Vec` is moved *out* of the state, the driver is
-//!     called unlocked, then the result is put back.
+//!     core. The buffer set is moved *out* of the state when a call may
+//!     allocate or free frames, and a capture handle owns its own reference
+//!     to the frames while the driver runs unlocked.
 //!   * the source registry (`drivers::media::VIDEO_SOURCES`) is only taken
 //!     alone, for a get/insert, and its guard is dropped before any source
 //!     method runs.
 //!
 //! The ioctl surface is the capture subset this kernel can serve honestly:
 //! QUERYCAP, ENUM_FMT, G_FMT, S_FMT, REQBUFS, QUERYBUF, QBUF, DQBUF, STREAMON,
-//! STREAMOFF, plus `read(2)` capture. `mmap(2)` on the fd is *not* wired (it
-//! needs the VFS mmap hook -- see artifacts/v4l2-core/REPORT.md); buffers are
-//! real kernel buffers so the bookkeeping is real, but a client cannot see
-//! their bytes yet except through `read(2)`/`DQBUF` metadata. Every other
-//! valid V4L2 ioctl returns `ENOTTY`, never `EINVAL` and never a fake success.
+//! STREAMOFF, plus `read(2)` capture and `mmap(2)` of MMAP buffers (the
+//! address-space half is dispatched in `arch::x86_64::syscalls`; see
+//! [`video_mmap`]). Every other valid V4L2 ioctl returns `ENOTTY`, never
+//! `EINVAL` and never a fake success.
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -36,8 +36,9 @@ use crate::tasks::PendingBlock;
 
 /// Buffers per open file. V4L2's `VIDEO_MAX_FRAME` is 32; a capture client
 /// needs two to four for streaming, and each one can hold a full frame, so a
-/// small fixed set keeps the worst-case heap cost bounded.
-pub const MAX_BUFFERS: usize = 4;
+/// small fixed set keeps the worst-case heap cost bounded. One source with
+/// the buffer set itself (`v4l2::VIDEO_MAX_BUFFERS`).
+pub const MAX_BUFFERS: usize = VIDEO_MAX_BUFFERS;
 
 /// Buffer sizing floor/ceiling. The `VideoSource` trait reports formats but
 /// no stride/bit depth, so the buffer is sized from `width*height*4` (the
@@ -58,23 +59,11 @@ pub struct VideoDeviceFile {
     name: &'static str,
     /// The negotiated capture format (what G_FMT reports).
     format: VideoFormat,
-    /// Allocated buffers; slots `0..buffer_count` are `Some` by invariant.
-    buffers: [Option<VideoBuffer>; MAX_BUFFERS],
-    buffer_count: u32,
-    streaming: bool,
+    /// The MMAP buffer set: allocation, queue and streaming state. It is
+    /// also the single source of the streaming flag.
+    buffers: CaptureBufferSet,
     /// Monotonic frame counter reported in `v4l2_buffer.sequence`.
     sequence: u32,
-}
-
-struct VideoBuffer {
-    /// Kernel-side frame storage. A future `mmap(2)` hook maps these pages;
-    /// today only `read(2)`/metadata observe them.
-    data: Vec<u8>,
-    length: u32,
-    /// Byte offset reported by QUERYBUF for `mmap(2)`.
-    offset: u32,
-    memory: u32,
-    queued: bool,
 }
 
 /// The handle a `VNode::VideoDevice` carries.
@@ -112,9 +101,7 @@ pub fn open_video(index: usize) -> Result<VideoFileHandle, u64> {
             source,
             name,
             format,
-            buffers: [None, None, None, None],
-            buffer_count: 0,
-            streaming: false,
+            buffers: CaptureBufferSet::new(),
             sequence: 0,
         },
     )))
@@ -146,8 +133,8 @@ pub const fn rdev(minor: u32) -> u64 {
 /// Deliberately a `VNode::FsNode` payload instead of a new `VNode` variant:
 /// the media subsystem then adds no enum arm to the central VFS, and the
 /// generic `FsNode` paths already provide open/read/stat (stat comes from
-/// [`FileNode::stat`], so `st_rdev` is the real 81:N). Only ioctl/poll need
-/// to know this type; they downcast with `as_any` (the same pattern as
+/// [`FileNode::stat`], so `st_rdev` is the real 81:N). Only ioctl/poll/mmap
+/// need to know this type; they downcast with `as_any` (the same pattern as
 /// `fs::pidfd::PidFdNode`). Exact arms: `artifacts/media-wiring/REPORT.md`.
 pub struct VideoNode {
     minor: u32,
@@ -268,10 +255,6 @@ fn write_cstr(dst: &mut [u8], src: &[u8]) {
 fn frame_bytes(f: VideoFormat) -> usize {
     let px = (f.width as usize).saturating_mul(f.height as usize);
     px.saturating_mul(4).clamp(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES)
-}
-
-const fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) & !(a - 1)
 }
 
 /// The pix payload G_FMT/S_FMT report. `bytesperline`/`sizeimage` are derived
@@ -438,7 +421,10 @@ fn s_fmt(file: &VideoFileHandle, argp: u64) -> u64 {
     };
     let (source, busy) = {
         let g = file.lock();
-        (g.source.clone(), g.streaming || g.buffer_count > 0)
+        (
+            g.source.clone(),
+            g.buffers.streaming() || g.buffers.count() > 0,
+        )
     };
     // Linux (videobuf2) refuses a format change while buffers exist or are
     // streaming: the buffer set was sized for the old format.
@@ -471,49 +457,45 @@ fn reqbufs(file: &VideoFileHandle, argp: u64) -> u64 {
         return sys_err(EINVAL);
     }
     // MMAP only: USERPTR would need us to write into a user buffer at DQBUF
-    // time, and there is no mmap hook for MMAP yet either -- see REPORT.md.
+    // time (the DMABUF path is likewise not implemented).
     if req.memory != V4L2_MEMORY_MMAP {
         return sys_err(EINVAL);
     }
-    let (count, frame) = {
-        let g = file.lock();
-        if g.streaming {
+    // Take the buffer set out of the lock: `reqbufs` first releases the old
+    // set (freeing frames takes the PCP/buddy locks) and then allocates new
+    // ones; neither is acceptable with interrupts disabled under VIDEO_FILE.
+    let (mut set, frame) = {
+        let mut g = file.lock();
+        if g.buffers.streaming() {
             return sys_err(EBUSY);
         }
-        ((req.count as usize).min(MAX_BUFFERS), frame_bytes(g.format))
+        (
+            core::mem::replace(&mut g.buffers, CaptureBufferSet::new()),
+            frame_bytes(g.format),
+        )
     };
-    // Allocate outside the lock: zeroing up to MAX_BUFFERS * 8 MiB with
-    // interrupts disabled is not acceptable, and an allocation failure must
-    // be an honest ENOMEM, not an abort.
-    let aligned = align_up(frame, 4096);
-    let mut new_buffers: [Option<VideoBuffer>; MAX_BUFFERS] = [None, None, None, None];
-    for slot in new_buffers.iter_mut().take(count) {
-        let mut data: Vec<u8> = Vec::new();
-        if data.try_reserve_exact(frame).is_err() {
-            return sys_err(ENOMEM); // partially built set dropped -> freed
-        }
-        data.resize(frame, 0);
-        *slot = Some(VideoBuffer {
-            data,
-            length: frame as u32,
-            offset: 0, // filled below
-            memory: V4L2_MEMORY_MMAP,
-            queued: false,
-        });
-    }
+    let result = set.reqbufs(req.count, frame);
     {
         let mut g = file.lock();
-        if g.streaming {
-            return sys_err(EBUSY); // lost the race: buffers dropped here
+        if g.buffers.streaming() {
+            // Lost the race against STREAMON. Drop outside the lock: the set
+            // may hold frames.
+            drop(g);
+            drop(set);
+            return sys_err(EBUSY);
         }
-        for (i, slot) in new_buffers.iter_mut().enumerate() {
-            if let Some(b) = slot {
-                b.offset = (i * aligned) as u32;
+        match result {
+            Ok(count) => {
+                g.buffers = set;
+                req.count = count;
+            }
+            Err(e) => {
+                // `reqbufs` already released the old set; nothing to install.
+                drop(g);
+                drop(set);
+                return e;
             }
         }
-        g.buffers = new_buffers;
-        g.buffer_count = count as u32;
-        req.count = count as u32;
     }
     match copy_out(argp, &req) {
         Ok(()) => 0,
@@ -529,24 +511,20 @@ fn querybuf(file: &VideoFileHandle, argp: u64) -> u64 {
     if req.type_ != V4L2_BUF_TYPE_VIDEO_CAPTURE {
         return sys_err(EINVAL);
     }
-    {
+    let info = {
         let g = file.lock();
-        let idx = req.index as usize;
-        if idx >= g.buffer_count as usize {
-            return sys_err(EINVAL);
+        match g.buffers.query(req.index) {
+            Some(info) => info,
+            None => return sys_err(EINVAL),
         }
-        // Invariant: slots below buffer_count are Some.
-        let Some(b) = g.buffers[idx].as_ref() else {
-            return sys_err(EINVAL);
-        };
-        req.length = b.length;
-        req.memory = b.memory;
-        req.field = V4L2_FIELD_NONE;
-        req.flags = V4L2_BUF_FLAG_MAPPED
-            | if b.queued { V4L2_BUF_FLAG_QUEUED } else { 0 };
-        // Whole union written: no uninitialised bytes in the copy-out.
-        req.m = V4l2BufferM { userptr: b.offset as u64 };
-    }
+    };
+    req.length = info.length;
+    req.memory = info.memory;
+    req.field = V4L2_FIELD_NONE;
+    req.flags = (if info.mapped { V4L2_BUF_FLAG_MAPPED } else { 0 })
+        | (if info.queued { V4L2_BUF_FLAG_QUEUED } else { 0 });
+    // Whole union written: no uninitialised bytes in the copy-out.
+    req.m = V4l2BufferM { userptr: info.offset as u64 };
     match copy_out(argp, &req) {
         Ok(()) => 0,
         Err(e) => e,
@@ -563,21 +541,17 @@ fn qbuf(file: &VideoFileHandle, argp: u64) -> u64 {
     }
     {
         let mut g = file.lock();
-        let idx = req.index as usize;
-        if idx >= g.buffer_count as usize {
-            return sys_err(EINVAL);
-        }
-        let Some(b) = g.buffers[idx].as_mut() else {
+        let Some(info) = g.buffers.query(req.index) else {
             return sys_err(EINVAL);
         };
-        if b.queued {
-            return sys_err(EINVAL); // double QBUF is a client bug
-        }
-        if req.memory != b.memory {
+        if req.memory != info.memory {
             return sys_err(EINVAL);
         }
-        b.queued = true;
-        req.flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_QUEUED;
+        if let Err(e) = g.buffers.qbuf(req.index) {
+            return e; // double QBUF is a client bug
+        }
+        req.flags = V4L2_BUF_FLAG_QUEUED
+            | if info.mapped { V4L2_BUF_FLAG_MAPPED } else { 0 };
     }
     match copy_out(argp, &req) {
         Ok(()) => 0,
@@ -599,68 +573,55 @@ fn dqbuf(file: &VideoFileHandle, argp: u64, nonblock: bool) -> u64 {
         return sys_err(EINVAL);
     }
     loop {
-        // Take the next queued buffer's storage out of the locked state so
-        // the driver runs unlocked. `mem::take` leaves an empty Vec behind;
-        // the result is put back before returning (or on error).
+        // Dequeue under the lock, then run the driver unlocked with the
+        // capture handle: it owns its own reference to the buffer's frames,
+        // so they stay valid even if the set is released meanwhile.
         let job = {
             let mut g = file.lock();
-            if !g.streaming {
+            if !g.buffers.streaming() {
                 // DQBUF without STREAMON is EINVAL in Linux.
                 return sys_err(EINVAL);
             }
-            let source = g.source.clone();
-            let mut found = None;
-            for i in 0..g.buffer_count as usize {
-                if let Some(b) = g.buffers[i].as_mut() {
-                    if b.queued {
-                        b.queued = false;
-                        found = Some((
-                            i,
-                            source,
-                            core::mem::take(&mut b.data),
-                            b.memory,
-                            b.offset,
-                            b.length,
-                        ));
-                        break;
-                    }
+            match g.buffers.take_queued() {
+                Some(index) => {
+                    let cap = match g.buffers.begin_capture(index) {
+                        Some(cap) => cap,
+                        None => return sys_err(EINVAL),
+                    };
+                    // Just dequeued, so this is always Some; it feeds the
+                    // returned offset/length/memory metadata.
+                    let Some(info) = g.buffers.query(index) else {
+                        return sys_err(EINVAL);
+                    };
+                    Some((index, g.source.clone(), cap, info))
                 }
+                None => None,
             }
-            found
         };
         match job {
-            Some((index, source, mut data, memory, offset, length)) => {
-                let bytesused = match source.read_frame(&mut data) {
-                    Ok(n) => n.min(data.len()) as u32,
-                    Err(e) => {
-                        let mut g = file.lock();
-                        if let Some(Some(b)) = g.buffers.get_mut(index) {
-                            b.data = data;
-                        }
-                        return e;
-                    }
+            Some((index, source, mut cap, info)) => {
+                let bytesused = match source.read_frame(cap.frame()) {
+                    Ok(n) => n.min(cap.len()) as u32,
+                    Err(e) => return e,
                 };
                 let sequence = {
                     let mut g = file.lock();
-                    if let Some(Some(b)) = g.buffers.get_mut(index) {
-                        b.data = data;
-                    }
                     g.sequence = g.sequence.wrapping_add(1);
                     g.sequence
                 };
-                req.index = index as u32;
+                req.index = index;
                 req.bytesused = bytesused;
-                req.flags = V4L2_BUF_FLAG_MAPPED
-                    | V4L2_BUF_FLAG_DONE
-                    | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+                req.flags = V4L2_BUF_FLAG_DONE
+                    | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC
+                    | if info.mapped { V4L2_BUF_FLAG_MAPPED } else { 0 };
                 req.field = V4L2_FIELD_NONE;
-                req.memory = memory;
-                req.length = length;
+                req.memory = info.memory;
+                req.length = info.length;
                 req.sequence = sequence;
                 req.timestamp = V4l2Timeval::default(); // no per-frame clock in the trait
                 req.timecode = V4l2Timecode::default();
                 // Whole union written: no uninitialised bytes in the copy-out.
-                req.m = V4l2BufferM { userptr: offset as u64 };
+                req.m = V4l2BufferM { userptr: info.offset as u64 };
                 return match copy_out(argp, &req) {
                     Ok(()) => 0,
                     Err(e) => e,
@@ -691,23 +652,17 @@ fn stream(file: &VideoFileHandle, argp: u64, on: bool) -> u64 {
         return sys_err(EINVAL);
     }
     let mut g = file.lock();
+    // videobuf2 semantics: STREAMON needs an allocated set with at least one
+    // queued buffer; STREAMOFF returns every queued buffer to userspace.
     if on {
-        if g.buffer_count == 0 {
-            return sys_err(EINVAL);
+        match g.buffers.stream_on() {
+            Ok(()) => 0,
+            Err(e) => e,
         }
-        // videobuf2 semantics: streaming needs at least one queued buffer.
-        let queued = g.buffers.iter().flatten().any(|b| b.queued);
-        if !queued {
-            return sys_err(EINVAL);
-        }
-        g.streaming = true;
     } else {
-        g.streaming = false;
-        for b in g.buffers.iter_mut().flatten() {
-            b.queued = false;
-        }
+        g.buffers.stream_off();
+        0
     }
-    0
 }
 
 // ── read(2) ───────────────────────────────────────────────────────────────
@@ -715,8 +670,8 @@ fn stream(file: &VideoFileHandle, argp: u64, on: bool) -> u64 {
 enum ReadPlan {
     /// Not streaming: capture straight into the caller's buffer.
     Direct(Arc<dyn VideoSource>),
-    /// Streaming: fill the taken buffer, hand its bytes to the caller, put it back.
-    Buffered(Arc<dyn VideoSource>, usize, Vec<u8>),
+    /// Streaming: fill the dequeued buffer, hand its bytes to the caller.
+    Buffered(Arc<dyn VideoSource>, Capture),
     /// Streaming, nothing queued: wait (or EAGAIN).
     Wait,
 }
@@ -733,19 +688,13 @@ pub fn video_read(file: &VideoFileHandle, buf: &mut [u8], nonblock: bool) -> Res
     loop {
         let plan = {
             let mut g = file.lock();
-            if g.streaming {
-                let mut found = None;
-                for i in 0..g.buffer_count as usize {
-                    if let Some(b) = g.buffers[i].as_mut() {
-                        if b.queued {
-                            b.queued = false;
-                            found = Some((i, core::mem::take(&mut b.data)));
-                            break;
-                        }
-                    }
-                }
-                match found {
-                    Some((i, data)) => ReadPlan::Buffered(g.source.clone(), i, data),
+            if g.buffers.streaming() {
+                match g.buffers.take_queued() {
+                    Some(index) => match g.buffers.begin_capture(index) {
+                        Some(cap) => ReadPlan::Buffered(g.source.clone(), cap),
+                        // Cannot happen: the buffer was just dequeued.
+                        None => ReadPlan::Wait,
+                    },
                     None => ReadPlan::Wait,
                 }
             } else {
@@ -757,23 +706,13 @@ pub fn video_read(file: &VideoFileHandle, buf: &mut [u8], nonblock: bool) -> Res
                 // Driver call, unlocked; may block in the driver.
                 return source.read_frame(buf).map(|n| n.min(buf.len()));
             }
-            ReadPlan::Buffered(source, index, mut data) => {
-                let captured = match source.read_frame(&mut data) {
-                    Ok(n) => n.min(data.len()),
-                    Err(e) => {
-                        let mut g = file.lock();
-                        if let Some(Some(b)) = g.buffers.get_mut(index) {
-                            b.data = data;
-                        }
-                        return Err(e);
-                    }
+            ReadPlan::Buffered(source, mut cap) => {
+                let captured = match source.read_frame(cap.frame()) {
+                    Ok(n) => n.min(cap.len()),
+                    Err(e) => return Err(e),
                 };
                 let n = captured.min(buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
-                let mut g = file.lock();
-                if let Some(Some(b)) = g.buffers.get_mut(index) {
-                    b.data = data;
-                }
+                buf[..n].copy_from_slice(&cap.frame()[..n]);
                 return Ok(n);
             }
             ReadPlan::Wait => {
@@ -799,9 +738,28 @@ pub const POLLRDNORM: u32 = 0x0040;
 
 pub fn video_poll(file: &VideoFileHandle) -> u32 {
     let g = file.lock();
-    if g.streaming && g.buffers.iter().flatten().any(|b| b.queued) {
+    if g.buffers.streaming() && g.buffers.has_queued() {
         POLLIN | POLLRDNORM
     } else {
         0
     }
+}
+
+// ── mmap(2) ──────────────────────────────────────────────────────────────
+
+/// Resolve `mmap(2)` on a video node: validate the offset against the set's
+/// QUERYBUF offsets, register the mapping, and return the physical grant the
+/// dispatcher installs with `mmap_device`.
+///
+/// The address-space half stays in `arch::x86_64::syscalls` because
+/// `mmap_device` is private to that module: the `9 =>` mmap arm calls this,
+/// maps `grant.phys .. grant.phys + grant.length` as a device VMA, and calls
+/// [`VideoMmap::cancel`] when the PTE install fails. `munmap` of that VMA
+/// must call `v4l2::release_mapping(grant.phys)` to drop the registry entry.
+pub fn video_mmap(file: &VideoFileHandle, off: u64, len: usize) -> Result<VideoMmap, u64> {
+    // v4l2_buffer.m.offset is a u32, so no valid buffer offset exceeds it.
+    if off > u32::MAX as u64 {
+        return Err(sys_err(EINVAL));
+    }
+    file.lock().buffers.mmap(off as u32, len)
 }

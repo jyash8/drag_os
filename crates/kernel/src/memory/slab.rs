@@ -581,10 +581,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                 let magic = unsafe { (ptr.add(8) as *const u64).read_unaligned() };
                 if magic == FREE_MAGIC {
                     // TEMP-DIAG: return-address chain to the freeing caller.
-                    let rsp: u64;
-                    unsafe {
-                        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
-                    }
+                    let rsp = crate::arch::x86_64::cpu::read_rsp();
                     for i in 0..12u64 {
                         let w = unsafe { ((rsp + i * 8) as *const u64).read_volatile() };
                         crate::dprintln!("  [dblfree stk+{:#x}] = {:#x}", i * 8, w);

@@ -608,7 +608,16 @@ pub struct VfatFs {
     /// We have set the dirty bit this mount.
     dirty: AtomicBool,
     read_only: bool,
-    volume_id: u32,
+    /// An id that is unique among the mounted filesystems, reported as
+    /// `st_dev`.
+    ///
+    /// This replaces the FAT volume serial (`volume_id`) as the device id.
+    /// The serial is a property of the *image*, not of the mount: two mounts
+    /// of the same image reported the same st_dev, and glibc's loader --
+    /// which dedups loaded objects on `(st_dev, st_ino)` -- could alias their
+    /// files. A per-instance id from `vfs::next_fs_dev` is unique by
+    /// construction.
+    dev_id: u64,
 }
 
 impl VfatFs {
@@ -627,7 +636,6 @@ impl VfatFs {
         let fat_sz16 = u16::from_le_bytes([boot[22], boot[23]]) as u32;
         let tot32 = u32::from_le_bytes([boot[32], boot[33], boot[34], boot[35]]);
         let fat_sz32 = u32::from_le_bytes([boot[36], boot[37], boot[38], boot[39]]);
-        let volume_id = u32::from_le_bytes([boot[67], boot[68], boot[69], boot[70]]);
 
         // BPB sanity (Linux fat_read_bpb + MS spec validity rules).
         if !matches!(bps, 512 | 1024 | 2048 | 4096) {
@@ -785,7 +793,7 @@ impl VfatFs {
             was_dirty,
             dirty: AtomicBool::new(false),
             read_only: false,
-            volume_id,
+            dev_id: crate::fs::vfs::next_fs_dev(),
         })
     }
 
@@ -1867,7 +1875,7 @@ impl FileNode for VfatDir {
         st.st_mode = VfatFs::dir_mode(self.attr);
         st.st_nlink = 2;
         st.st_blksize = self.fs.cluster_size() as i64;
-        st.st_dev = self.fs.volume_id as u64;
+        st.st_dev = self.fs.dev_id;
         if self.is_root {
             st.st_ino = 1;
             // The FAT root inode's timestamps are always 0 (Linux
@@ -2096,7 +2104,7 @@ impl FileNode for VfatFile {
         st.st_nlink = 1;
         st.st_size = self.size.load(Ordering::SeqCst) as i64;
         st.st_blksize = self.fs.cluster_size() as i64;
-        st.st_dev = self.fs.volume_id as u64;
+        st.st_dev = self.fs.dev_id;
         let sec = self.entry_sector.load(Ordering::SeqCst);
         let off = self.entry_offset.load(Ordering::SeqCst);
         st.st_ino = ((self.parent_cluster.load(Ordering::SeqCst) as u64) << 32) | (off as u64);

@@ -211,7 +211,7 @@ pub fn mmap_file(
         // mutation); unmap_user_range's contract is mm-write first.
         let to_free = unmap_user_range(vaddr, vaddr + aligned_len, HHDM_BASE.0);
         match crate::memory::space::current_proc_arc() {
-            Some(p) => crate::memory::space::flush_then_free(&p, &to_free),
+            Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &to_free); },
             None => crate::memory::space::free_frame_batch(&to_free),
         }
     }
@@ -220,8 +220,14 @@ pub fn mmap_file(
         let mut alloc = FRAME_ALLOCATOR.lock();
         crate::memory::space::map_demand_range(cr3, vaddr, vaddr + aligned_len, prot_to_flags(prot), &mut *alloc);
         drop(alloc);
+        // Reload the running CR3 with its own PCID tag: a bare write_cr3(cr3)
+        // zeroes the tag and with CR4.PCIDE flushes only PCID 0, leaving this
+        // context's tagged entries stale while the shadow state assumes a
+        // flush (audit H2).
+        let _ = cr3;
+        // SAFETY: reload of the running CR3, same context.
         unsafe {
-            crate::arch::x86_64::cpu::write_cr3(cr3);
+            crate::arch::x86_64::cpu::flush_current_context();
         }
     }
     // mm-write guard drops here (end of scope): MAP_POPULATE prefaulting

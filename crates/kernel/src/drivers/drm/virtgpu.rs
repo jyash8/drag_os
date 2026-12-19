@@ -52,12 +52,52 @@ const EEXIST: u64 = (-17i64) as u64;
 /// (`virtgpu_drv.h`: `#define MAX_RINGS 64`).
 pub const MAX_RINGS: u32 = 64;
 
+/// Rank of a context for a caller that knows its open file.
+///
+/// 0 = owned by this open file (the exact match Linux gets from
+/// `vfpriv->ctx_id`); 1 = a legacy entry with no file owner, matched by pid
+/// (created before the dispatcher passed a file id, or by a kernel-internal
+/// call that has none). `None` = not this caller's.
+fn caller_ctx_rank(ctx: &VirtgpuContext, pid: u64, file_id: u64) -> Option<u8> {
+    if file_id != 0 && ctx.owner_file == file_id {
+        Some(0)
+    } else if ctx.owner_file == 0 && ctx.owner_pid == pid {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 /// The number of rings the calling client declared, from its own context.
 ///
 /// Upstream keeps this per file (`vfpriv->num_rings`) and sets it from
-/// `VIRTGPU_CONTEXT_PARAM_NUM_RINGS`. We keep it per context, which is per
-/// process here -- a close enough match, because a client that uses two
-/// rings creates one context and submits on both of them.
+/// `VIRTGPU_CONTEXT_PARAM_NUM_RINGS`. Preferring the caller's open file over
+/// its pid is what makes two fds of one process independent: a ring count
+/// declared on fd A must not validate a submit on fd B.
+pub(crate) fn caller_num_rings_for_file(
+    mgr: &VirtgpuManager,
+    pid: u64,
+    file_id: u64,
+) -> u32 {
+    let mut best: Option<(u8, u32)> = None;
+    for c in mgr.contexts.values() {
+        let Some(rank) = caller_ctx_rank(c, pid, file_id) else {
+            continue;
+        };
+        best = match best {
+            Some((r, n)) if r < rank => Some((r, n)),
+            Some((r, n)) if r == rank => Some((r, n.max(c.num_rings))),
+            _ => Some((rank, c.num_rings)),
+        };
+    }
+    best.map(|(_, n)| n).unwrap_or(1)
+}
+
+/// Legacy wrapper without a file id: matches any context the pid owns,
+/// file-keyed ones included.
+///
+/// Kept for callers outside this file that do not have the file id in hand
+/// (`drm/mod.rs:handle_prime_fd_to_handle`). New call sites pass the file.
 pub(crate) fn caller_num_rings(mgr: &VirtgpuManager, pid: u64) -> u32 {
     mgr.contexts
         .values()
@@ -67,11 +107,35 @@ pub(crate) fn caller_num_rings(mgr: &VirtgpuManager, pid: u64) -> u32 {
         .unwrap_or(1)
 }
 
-/// Finds a context the calling process owns.
+/// Finds a context the calling open file owns, preferring exactly that file.
 ///
-/// Falls back to the legacy global capset-preference heuristic only when the
-/// caller owns no matching context, so existing single-client behaviour is
-/// preserved.
+/// Linux keys context state on the open file (`vfpriv->ctx_id`), not the
+/// process: card and render nodes are separate files, and so are two opens of
+/// the same node. A pid-wide match routes fd B's submit into fd A's context --
+/// and after per-file teardown that context is destroyed when A closes.
+///
+/// The pid fallback is kept only for legacy entries (`owner_file == 0`), so a
+/// file-owned context can never be selected from another file. Callers still
+/// have the global capset-preference fallback below them.
+pub(crate) fn caller_owns_ctx_for_file(
+    mgr: &VirtgpuManager,
+    pid: u64,
+    file_id: u64,
+    want_venus: bool,
+) -> Option<u32> {
+    mgr.contexts
+        .iter()
+        .filter(|(_, c)| (c.capset_id == VIRTIO_GPU_CAPSET_VENUS) == want_venus)
+        .filter_map(|(id, c)| caller_ctx_rank(c, pid, file_id).map(|rank| (rank, *id)))
+        .min()
+        .map(|(_, id)| id)
+}
+
+/// Legacy wrapper without a file id: matches any context the pid owns,
+/// file-keyed ones included.
+///
+/// Kept for `drm/mod.rs:handle_prime_fd_to_handle`, which has the file id in
+/// scope and should switch to `caller_owns_ctx_for_file`.
 pub(crate) fn caller_owns_ctx(mgr: &VirtgpuManager, pid: u64, want_venus: bool) -> Option<u32> {
     mgr.contexts
         .iter()
@@ -120,6 +184,15 @@ pub struct VirtgpuContext {
     /// (`RESP_ERR_UNSPEC`), which surfaced as `VK_ERROR_OUT_OF_HOST_MEMORY`
     /// on every Vulkan instance created after the first.
     pub owner_pid: u64,
+    /// Open file that created this context -- the key Linux uses
+    /// (`vfpriv->ctx_id` lives on the file, not on the process). Two fds of
+    /// one process are independent clients, so CONTEXT_INIT is rejected per
+    /// `(owner_file, capset)` and a submit only reuses this file's context.
+    ///
+    /// 0 = a legacy entry created before the dispatcher passed a file id
+    /// (or by a kernel-internal call with none). Those keep the old
+    /// pid-based routing until they are destroyed.
+    pub owner_file: u64,
 }
 
 /// In-kernel representation of an allocated 3D buffer or texture.
@@ -1237,7 +1310,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
     let me = calling_pid();
     let caller_rings = {
         let mgr = VIRTGPU_MANAGER.lock();
-        caller_num_rings(&mgr, me)
+        caller_num_rings_for_file(&mgr, me, file_id)
     };
     if super::virtgpu_submit::validate_ring_idx(req.flags, req.ring_idx, caller_rings, 1).is_err() {
         crate::dprintln!(
@@ -1309,7 +1382,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
     let ctx_id = {
         let mut mgr = VIRTGPU_MANAGER.lock();
         if req.flags & VIRTGPU_EXECBUF_RING_IDX != 0 {
-            match caller_owns_ctx(&mgr, me, true).or_else(|| {
+            match caller_owns_ctx_for_file(&mgr, me, file_id, true).or_else(|| {
                 mgr.contexts
                     .iter()
                     .filter(|(_, c)| c.capset_id == VIRTIO_GPU_CAPSET_VENUS)
@@ -1326,7 +1399,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
             // context, and matching on VIRGL alone would ignore it and build a
             // second context instead — so the client would keep drawing into a
             // context the host never gave it.
-            match caller_owns_ctx(&mgr, me, false).or_else(|| {
+            match caller_owns_ctx_for_file(&mgr, me, file_id, false).or_else(|| {
                 mgr.contexts
                     .iter()
                     .filter(|(_, c)| c.capset_id != VIRTIO_GPU_CAPSET_VENUS)
@@ -1364,7 +1437,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
             }
             // GPU -> MANAGER: the permitted order (see the comment above).
             let mut mgr = VIRTGPU_MANAGER.lock();
-            let raced = caller_owns_ctx(&mgr, me, false);
+            let raced = caller_owns_ctx_for_file(&mgr, me, file_id, false);
             if raced.is_none() {
                 mgr.contexts.insert(new_id, VirtgpuContext {
                     ctx_id: new_id,
@@ -1373,6 +1446,9 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
                     attached_resources: Vec::new(),
                     capset_id: VIRTIO_GPU_CAPSET_VIRGL,
                     owner_pid: me,
+                    // The implicit virgl context is per open file, like
+                    // Linux's `virtio_gpu_create_context` on `vfpriv`.
+                    owner_file: file_id,
                     // An implicit virgl context has one ring. A virgl
                     // client never sets RING_IDX (upstream: the flag is
                     // for the multi-ring Venus case), so this only has to
@@ -1575,6 +1651,15 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
                     let mut mgr = VIRTGPU_MANAGER.lock();
                     for rid in newly_attached {
                         mgr.record_attach(ctx_id, rid);
+                        // The context that attached the resource is the one
+                        // the host now holds it in, so it is the context the
+                        // 3D transfer commands must name (ctx 0 never names
+                        // one: ids start at 1). A resource shared between two
+                        // contexts keeps the last attach -- both ids are
+                        // host-valid, and the transfer names one of them.
+                        if let Some(r) = mgr.resources.values_mut().find(|r| r.res_id == rid) {
+                            r.ctx_id = ctx_id;
+                        }
                     }
                 }
             }
@@ -1678,8 +1763,6 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
         // host ignores the request we log and do not signal, because signalling
         // an eventfd for work that may still be running is the exact "looks like
         // success" failure the DRM ABI work was about.
-    static NEXT_FENCE_ID: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(1);
     // Upstream's rule (virtio_gpu_submit / virtgpu_submit.c), not just the
     // out-fence bit: a submit needs a fence if the client asked for one OR
     // handed us anything whose completion it will wait on -- out syncobjs, BO
@@ -1709,7 +1792,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
         drm_fence_event,
     );
     let my_fence_id = if want_fence {
-        Some(NEXT_FENCE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+        Some(crate::drivers::drm::virtgpu_fence::alloc_fence_id())
     } else {
         None
     };
@@ -2312,6 +2395,12 @@ pub fn reap_gpu_fences() {
     // Accepted by the host but no fence confirmation: resolve the waiter
     // as success (the old synchronous path returned 0 here) while keeping
     // the eventfd/syncobjs unraised and VIRTGPU_WAIT truthful.
+    //
+    // FIX-PLAN2 #1 phase 1 is instrumentation only: gpu.rs's `[reap-stat]`
+    // line below sizes this population (no echo / echo mismatch /
+    // used_len==0 / ctx mismatch). Do not flip the policy here until that
+    // rate is known -- a host that never echoes would trade this silent
+    // success for a 30 s stall then EINVAL.
     for id in unconfirmed {
         record_fence_outcome(id, true);
         note_fence_unsignalled(id, -1);
@@ -2325,6 +2414,10 @@ pub fn reap_gpu_fences() {
         crate::dprintln!("[VIRTGPU] host rejected async submit fence={id}");
         crate::tasks::wake_virtgpu_fence_waiters_exact(id);
     }
+    // Instrumentation half of FIX-PLAN2 #1: one `[reap-stat]` line, printed
+    // only when a completion counter changed since the last line. This is the
+    // existing periodic site (the 1 ms tick), so an idle desktop logs nothing.
+    crate::drivers::virtio::gpu::print_completion_diag();
 }
 
 /// Collect and raise completions, called from the submit path before a
@@ -2986,8 +3079,8 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64, file_id: u64) -> u64 {
     let me = calling_pid();
     let ctx_id = {
         let mgr = VIRTGPU_MANAGER.lock();
-        caller_owns_ctx(&mgr, me, true)
-            .or_else(|| caller_owns_ctx(&mgr, me, false))
+        caller_owns_ctx_for_file(&mgr, me, file_id, true)
+            .or_else(|| caller_owns_ctx_for_file(&mgr, me, file_id, false))
             .or_else(|| {
                 mgr.contexts
                     .iter()
@@ -3139,6 +3232,16 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64, file_id: u64) -> u64 {
 // returns 0 — Mesa treats any nonzero ioctl result as failure (the ctx id
 // stays kernel-side; submit routing is a later step).
 pub fn handle_virtgpu_context_init(argp: u64) -> u64 {
+    handle_virtgpu_context_init_file(argp, 0)
+}
+
+/// `DRM_IOCTL_VIRTGPU_CONTEXT_INIT` with the calling open file known.
+///
+/// `file_id` is the key Linux uses (`vfpriv->ctx_id`): two fds of one process
+/// are independent clients, so the second `CONTEXT_INIT` for the same capset
+/// must succeed on the second fd instead of reporting EEXIST. `file_id == 0`
+/// is the legacy no-file call and keeps the old pid-keyed behaviour.
+pub fn handle_virtgpu_context_init_file(argp: u64, file_id: u64) -> u64 {
     if !vr_write(argp, core::mem::size_of::<DrmVirtgpuContextInit>()) {
         return EFAULT;
     }
@@ -3219,11 +3322,17 @@ pub fn handle_virtgpu_context_init(argp: u64) -> u64 {
     }
 
     // Linux keeps context state per open file and rejects a second
-    // CONTEXT_INIT with -EEXIST (`if (vfpriv->ctx_id) return -EEXIST`,
-    // virtgpu_ioctl.c:602-606). Our context table is process-wide instead of
-    // per-file, so the equivalent key is (caller pid, capset): a second init
-    // for the same capset would otherwise create a second host context that
-    // nothing destroys before process exit -- the leak §5 B9 describes.
+    // CONTEXT_INIT on the same file with -EEXIST (`if (vfpriv->ctx_id)
+    // return -EEXIST`, virtgpu_ioctl.c:602-606). The table is shared, so the
+    // key is (owner_file, capset) whenever the dispatcher passes the file:
+    // two fds of one process each get their own context (PARITY #5), and each
+    // is destroyed at its file's last close (`release_file_contexts`).
+    //
+    // `file_id == 0` is the legacy no-file call: it keeps the old
+    // (pid, capset) key so single-client behaviour is unchanged. A legacy
+    // entry (owner_file == 0) and a file-keyed one can coexist in that
+    // transition; the file-keyed path ignores the legacy one deliberately,
+    // because it cannot tell which fd it came from.
     //
     // The entry is reserved BEFORE the host create so the check and the claim
     // are one step under one manager lock. Inserting only afterwards would let
@@ -3234,13 +3343,18 @@ pub fn handle_virtgpu_context_init(argp: u64) -> u64 {
     let me = calling_pid();
     let ctx_id = {
         let mut mgr = VIRTGPU_MANAGER.lock();
-        if mgr
-            .contexts
-            .values()
-            .any(|c| c.owner_pid == me && c.capset_id == capset_id as u32)
-        {
+        let duplicate = mgr.contexts.values().any(|c| {
+            c.capset_id == capset_id as u32
+                && if file_id != 0 {
+                    c.owner_file == file_id
+                } else {
+                    c.owner_pid == me
+                }
+        });
+        if duplicate {
             crate::dprintln!(
-                "[VIRTGPU] context_init: EEXIST pid={} capset={}",
+                "[VIRTGPU] context_init: EEXIST file={} pid={} capset={}",
+                file_id,
                 me,
                 capset_id
             );
@@ -3255,6 +3369,7 @@ pub fn handle_virtgpu_context_init(argp: u64) -> u64 {
             capset_id: capset_id as u32,
             num_rings,
             owner_pid: me,
+            owner_file: file_id,
         });
         ctx_id
     };
@@ -3339,6 +3454,47 @@ pub fn destroy_context(ctx_id: u32) -> bool {
     ok
 }
 
+/// Destroy every host context owned by one DRM open file.
+///
+/// The last-close half of per-file context keying. Linux drops
+/// `vfpriv->ctx_id` in its file release; keeping the guest entry (or only
+/// dropping it, as process cleanup does) leaves the host context -- and every
+/// host resource reference it holds -- alive until QEMU exits.
+///
+/// MUST be called from the open-file release path
+/// (`drivers/drm/mod.rs:release_file_resources`, reached from
+/// `syncobj::release_file`), with no `GLOBAL_DRM`, `GLOBAL_VIRTIO_GPU` or
+/// `VIRTGPU_MANAGER` lock held: `destroy_context` takes the latter two and
+/// issues host commands. `release_file_resources` holds no DRM lock at its end,
+/// which is where the call belongs. That file is outside this worker's globs --
+/// see PARITY-IMPL3.md.
+///
+/// Only contexts whose `owner_file` is exactly `file_id` are touched. Legacy
+/// entries (`owner_file == 0`) stay for process cleanup, which is also the
+/// only remaining path for them.
+pub fn release_file_contexts(file_id: u64) {
+    if file_id == 0 {
+        return;
+    }
+    let ids: Vec<u32> = {
+        let mgr = VIRTGPU_MANAGER.lock();
+        mgr.contexts
+            .iter()
+            .filter(|(_, c)| c.owner_file == file_id)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    for id in ids {
+        let ok = destroy_context(id);
+        crate::dprintln!(
+            "[VIRTGPU] release file={} context={} host_destroy={}",
+            file_id,
+            id,
+            ok
+        );
+    }
+}
+
 pub fn handle_virtgpu_transfer_to_host(argp: u64, file_id: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmVirtgpu3dTransfer>()) {
         return EFAULT;
@@ -3369,8 +3525,8 @@ pub fn handle_virtgpu_transfer_to_host(argp: u64, file_id: u64) -> u64 {
     // Linux allows stride == 0 (for 1D/buffer transfers) and layer_stride == 0
     // (for 2D textures); do not reject them with EINVAL.
     crate::dprintln!(
-        "[VIRTGPU] transfer_to_host bo={} rid={} box=[{},{},{} {}x{}x{}] off={} stride={} lstride={}",
-        req.bo_handle, res_id, box_.x, box_.y, box_.z, box_.w, box_.h, box_.d, req.offset, req.stride, req.layer_stride
+        "[VIRTGPU] transfer_to_host bo={} rid={} ctx={} box=[{},{},{} {}x{}x{}] off={} stride={} lstride={}",
+        req.bo_handle, res_id, ctx_id, box_.x, box_.y, box_.z, box_.w, box_.h, box_.d, req.offset, req.stride, req.layer_stride
     );
     let ok = {
         let mut gpu = GLOBAL_VIRTIO_GPU.lock();
@@ -3420,10 +3576,14 @@ pub fn handle_virtgpu_transfer_from_host(argp: u64, file_id: u64) -> u64 {
         crate::dprintln!("[VIRTGPU] transfer_from_host: invalid stride ({}) or layer_stride ({})", req.stride, req.layer_stride);
         return EINVAL;
     }
+    crate::dprintln!(
+        "[VIRTGPU] transfer_from_host bo={} rid={} ctx={} box=[{},{},{} {}x{}x{}] off={} stride={} lstride={}",
+        req.bo_handle, res_id, ctx_id, box_.x, box_.y, box_.z, box_.w, box_.h, box_.d, req.offset, req.stride, req.layer_stride
+    );
     let ok = {
         let mut gpu = GLOBAL_VIRTIO_GPU.lock();
         if let Some(g) = gpu.as_mut() {
-            g.transfer_from_host_3d(res_id, box_, req.offset as u64, req.level, req.stride, req.layer_stride)
+            g.transfer_from_host_3d_ctx(ctx_id, res_id, box_, req.offset as u64, req.level, req.stride, req.layer_stride)
         } else {
             false
         }
@@ -3456,4 +3616,239 @@ pub fn get_virgl_ctx_id() -> Option<u32> {
         .filter(|(_, c)| c.capset_id != VIRTIO_GPU_CAPSET_VENUS)
         .map(|(id, _)| *id)
         .min()
+}
+
+// ── DRM_IOCTL_WAIT_VBLANK (non-blocking) ─────────────────────────────────────
+//
+// There is no vblank IRQ on this display. The DRM core already queues a vblank
+// event at flip time (`drm/mod.rs:queue_flip_event`), and that event edge is
+// the clock (`virtio/gpu.rs:record_vblank` / `current_vblank`). WAIT_VBLANK
+// therefore reports the current counter and timestamp and NEVER parks: a
+// blocking KMS wait was the black-screen regression (STATUS.md), so a blocking
+// implementation is explicitly rejected, not merely avoided.
+
+/// `_DRM_VBLANK_RELATIVE` (<drm/drm.h>): `sequence` is a delta from now.
+pub const DRM_VBLANK_RELATIVE: u32 = 0x1;
+/// `_DRM_VBLANK_HIGH_CRTC_MASK`: CRTC index in bits 1..=5.
+pub const DRM_VBLANK_HIGH_CRTC_MASK: u32 = 0x3e;
+/// `_DRM_VBLANK_EVENT`: queue an event instead of waiting.
+pub const DRM_VBLANK_EVENT: u32 = 0x0400_0000;
+/// `_DRM_VBLANK_FLIP`: the scheduled buffer swap should flip.
+pub const DRM_VBLANK_FLIP: u32 = 0x0800_0000;
+/// `_DRM_VBLANK_NEXTONMISS`: if the target was missed, aim at the next one.
+pub const DRM_VBLANK_NEXTONMISS: u32 = 0x1000_0000;
+/// `_DRM_VBLANK_SECONDARY`: use the secondary display controller.
+pub const DRM_VBLANK_SECONDARY: u32 = 0x2000_0000;
+/// `_DRM_VBLANK_SIGNAL`: signal instead of blocking -- unsupported upstream
+/// and here (`<drm/drm.h>`: "Send signal instead of blocking, unsupported").
+pub const DRM_VBLANK_SIGNAL: u32 = 0x4000_0000;
+
+/// `union drm_wait_vblank` (<drm/drm.h>, the WAIT_VBLANK argument): the
+/// request and the reply overlap in one 24-byte payload.
+///
+/// ```text
+/// offset  0: type      (enum drm_vblank_seq_type, 4 bytes)
+/// offset  4: sequence  (unsigned int)
+/// offset  8: signal    (unsigned long, request) / tval_sec (long, reply)
+/// offset 16: tval_usec (long, reply only -- the request member is 16 bytes,
+///            but the ioctl copies the whole union in both directions)
+/// ```
+///
+/// `long` is 8 bytes on x86-64. The layout is pinned by a unit test below.
+/// This mirrors `<drm/drm.h>`; it lives here rather than in `drm-uapi` only
+/// because that crate is outside this worker's globs (PARITY-IMPL3.md).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrmWaitVblank {
+    pub type_: u32,
+    pub sequence: u32,
+    /// Request: `signal`; reply: `tval_sec`.
+    pub tval_sec: i64,
+    /// Reply only.
+    pub tval_usec: i64,
+}
+
+/// `DRM_IOCTL_WAIT_VBLANK` = `DRM_IOWR(0x3a, union drm_wait_vblank)`.
+///
+/// Computed from the `_IOC` encoding -- direction RW, type `'d'`, nr `0x3a`,
+/// size 24 -- never a literal (AGENTS.md §0). It belongs in `drm-uapi` with
+/// the other request numbers; until that crate is edited,
+/// `drm/mod.rs` can dispatch on `virtgpu::DRM_IOCTL_WAIT_VBLANK`.
+pub const DRM_IOCTL_WAIT_VBLANK: u64 = wait_vblank_ioctl();
+
+const fn wait_vblank_ioctl() -> u64 {
+    const IOC_NRSHIFT: u32 = 0;
+    const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + 8;
+    const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + 8;
+    const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + 14;
+    // _IOC_READ | _IOC_WRITE
+    const IOC_RW: u64 = 3;
+    let dir = IOC_RW << IOC_DIRSHIFT;
+    let ty = (b'd' as u64) << IOC_TYPESHIFT;
+    let nr = 0x3au64 << IOC_NRSHIFT;
+    let size = (core::mem::size_of::<DrmWaitVblank>() as u64) << IOC_SIZESHIFT;
+    dir | ty | nr | size
+}
+
+/// Decoded WAIT_VBLANK request -- the pure part, no blocking decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitVblankPlan {
+    /// CRTC index from the high bits (0..=31; bit 0 is the wait type).
+    pub crtc: u32,
+    pub relative: bool,
+    pub event: bool,
+    pub signal: bool,
+    /// Sequence the client asked to reach, resolved against `current`.
+    pub target: u32,
+    /// True when the target is in the future -- where a blocking Linux
+    /// implementation would park. The handler never does.
+    pub would_block: bool,
+}
+
+/// Decode one WAIT_VBLANK request against the current vblank counter.
+pub fn wait_vblank_plan(req_type: u32, req_sequence: u32, current: u32) -> WaitVblankPlan {
+    let crtc = (req_type & DRM_VBLANK_HIGH_CRTC_MASK) >> 1;
+    let relative = req_type & DRM_VBLANK_RELATIVE != 0;
+    let target = if relative {
+        current.saturating_add(req_sequence)
+    } else {
+        req_sequence
+    };
+    WaitVblankPlan {
+        crtc,
+        relative,
+        event: req_type & DRM_VBLANK_EVENT != 0,
+        signal: req_type & DRM_VBLANK_SIGNAL != 0,
+        target,
+        would_block: target > current,
+    }
+}
+
+/// `DRM_IOCTL_WAIT_VBLANK`, answered without ever parking.
+///
+/// Fills the reply with the current vblank sequence and timestamp (from
+/// `virtio/gpu.rs:current_vblank`) and returns 0. ABSOLUTE, RELATIVE and
+/// EVENT requests all get the same non-blocking answer; the flags are decoded
+/// by `wait_vblank_plan` and only `_DRM_VBLANK_SIGNAL` is refused (EINVAL,
+/// unsupported by definition).
+///
+/// EVENT note: no per-request event is queued here -- the DRM event queue is
+/// private to the DRM core and already emits VBLANK/FLIP_COMPLETE at flip
+/// time, which is what a compositor consumes. A client that blocks on the
+/// WAIT_VBLANK event itself would not get one; that is the documented cost of
+/// not adding a second event source.
+pub fn handle_wait_vblank(argp: u64) -> u64 {
+    let size = core::mem::size_of::<DrmWaitVblank>();
+    // _IOWR: the request is read, the reply written back over it.
+    if !vr_read(argp, size) || !vr_write(argp, size) {
+        return EFAULT;
+    }
+    let req = unsafe { &mut *(argp as *mut DrmWaitVblank) };
+    let (current, tv_sec, tv_usec) =
+        crate::drivers::virtio::gpu::current_vblank();
+    let plan = wait_vblank_plan(req.type_, req.sequence, current);
+    if plan.signal {
+        crate::dprintln!("[VIRTGPU] wait_vblank: _DRM_VBLANK_SIGNAL unsupported");
+        return EINVAL;
+    }
+    if plan.event {
+        crate::dprintln!(
+            "[VIRTGPU] wait_vblank: EVENT answered with seq={} (no per-request event; flip events serve the queue)",
+            current
+        );
+    }
+    // Reply: sequence/time of the last vblank edge. `type` is left as the
+    // request wrote it (the reply field starts at the same offset), which is
+    // the echo Linux's reply carries.
+    req.sequence = current;
+    req.tval_sec = tv_sec;
+    req.tval_usec = tv_usec;
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(id: u32, pid: u64, file: u64, capset: u32, rings: u32) -> VirtgpuContext {
+        VirtgpuContext {
+            ctx_id: id,
+            nlen: 1,
+            debug_name: String::from("test"),
+            attached_resources: Vec::new(),
+            capset_id: capset,
+            num_rings: rings,
+            owner_pid: pid,
+            owner_file: file,
+        }
+    }
+
+    #[test]
+    fn caller_context_routing_prefers_the_open_file() {
+        let mut mgr = VirtgpuManager::new();
+        // Two fds of one process, same capset: PARITY #5's case.
+        mgr.contexts.insert(1, ctx(1, 100, 7, VIRTIO_GPU_CAPSET_VENUS, 2));
+        mgr.contexts.insert(2, ctx(2, 100, 8, VIRTIO_GPU_CAPSET_VENUS, 1));
+        assert_eq!(caller_owns_ctx_for_file(&mgr, 100, 7, true), Some(1));
+        assert_eq!(caller_owns_ctx_for_file(&mgr, 100, 8, true), Some(2));
+        // A third file does not borrow either fd's context...
+        assert_eq!(caller_owns_ctx_for_file(&mgr, 100, 9, true), None);
+        // ...but the legacy helper keeps the old pid-wide answer.
+        assert_eq!(caller_owns_ctx(&mgr, 100, true), Some(1));
+        assert_eq!(caller_num_rings_for_file(&mgr, 100, 7), 2);
+        assert_eq!(caller_num_rings_for_file(&mgr, 100, 8), 1);
+    }
+
+    #[test]
+    fn caller_context_routing_falls_back_to_legacy_pid_entries() {
+        let mut mgr = VirtgpuManager::new();
+        // A context with no file owner (created before the dispatcher passed
+        // a file id) is still reachable by pid.
+        mgr.contexts.insert(5, ctx(5, 100, 0, VIRTIO_GPU_CAPSET_VIRGL, 3));
+        assert_eq!(caller_owns_ctx_for_file(&mgr, 100, 7, false), Some(5));
+        assert_eq!(caller_num_rings_for_file(&mgr, 100, 7), 3);
+        // Another process's legacy context is not.
+        assert_eq!(caller_owns_ctx_for_file(&mgr, 200, 7, false), None);
+    }
+
+    #[test]
+    fn wait_vblank_payload_layout_matches_drm_h() {
+        use core::mem::{offset_of, size_of};
+        // union drm_wait_vblank: 24 bytes on x86-64 (the reply member).
+        assert_eq!(size_of::<DrmWaitVblank>(), 24);
+        assert_eq!(offset_of!(DrmWaitVblank, type_), 0);
+        assert_eq!(offset_of!(DrmWaitVblank, sequence), 4);
+        assert_eq!(offset_of!(DrmWaitVblank, tval_sec), 8);
+        assert_eq!(offset_of!(DrmWaitVblank, tval_usec), 16);
+    }
+
+    #[test]
+    fn wait_vblank_ioctl_number_matches_drm_h() {
+        // DRM_IOWR(0x3a, union drm_wait_vblank) as <drm/drm.h> expands it.
+        assert_eq!(DRM_IOCTL_WAIT_VBLANK, 0xC018_643A);
+    }
+
+    #[test]
+    fn wait_vblank_plan_decodes_flags() {
+        // Absolute: the requested sequence itself.
+        let p = wait_vblank_plan(0, 42, 10);
+        assert_eq!((p.crtc, p.relative, p.event, p.signal), (0, false, false, false));
+        assert_eq!((p.target, p.would_block), (42, true));
+        // Relative: a delta from the current counter.
+        let p = wait_vblank_plan(DRM_VBLANK_RELATIVE, 5, 10);
+        assert_eq!((p.target, p.would_block), (15, true));
+        let p = wait_vblank_plan(DRM_VBLANK_RELATIVE, 0, 10);
+        assert_eq!((p.target, p.would_block), (10, false), "already there");
+        // EVENT composes with the wait type; it is decoded, not waited on.
+        let p = wait_vblank_plan(DRM_VBLANK_EVENT | DRM_VBLANK_RELATIVE, 1, 10);
+        assert!(p.event && p.relative);
+        assert_eq!(p.target, 11);
+        // High CRTC bits are not part of the wait type.
+        let p = wait_vblank_plan(DRM_VBLANK_RELATIVE | (3 << 1), 0, 10);
+        assert_eq!(p.crtc, 3);
+        assert!(p.relative);
+        // SIGNAL is decoded so the handler can refuse it.
+        let p = wait_vblank_plan(DRM_VBLANK_SIGNAL, 0, 10);
+        assert!(p.signal);
+    }
 }

@@ -237,7 +237,7 @@ pub(crate) fn sys_remap_file_pages(
     // outlives the frames (the unmap_user_range contract).
     let to_free = unmap_user_range(start, end, HHDM_BASE.0);
     match current_proc_arc() {
-        Some(p) => flush_then_free(&p, &to_free),
+        Some(p) => { let _ = flush_then_free(&p, &to_free); },
         None => free_frame_batch(&to_free),
     }
     let mut alloc = FRAME_ALLOCATOR.lock();

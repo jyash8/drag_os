@@ -19,17 +19,22 @@
 //! Single pages additionally cache in a per-CPU page cache (PCP,
 //! Ferrite shape; see the PCP section below), and order-9 (2 MiB)
 //! blocks cache in a huge list on the SAME per-CPU PCP (Ferrite
-//! `PCP_HUGE_HIGH` shape; `pcp_alloc_huge`/`pcp_free_huge`). Lock order is
-//! **PCP → FRAME_ALLOCATOR** everywhere: a PCP pop/push happens
-//! before the buddy lock is ever taken, refill/drain take
-//! FRAME_ALLOCATOR while holding PCP, and PCP is *never* locked
-//! while FRAME_ALLOCATOR is held — the `LockedFrameAllocator`
-//! wrapper intercepts single-page alloc/free before taking
-//! FRAME_ALLOCATOR. Direct FRAME_ALLOCATOR callers keep the
-//! buddy-only path (correct, just uncached), but the buddy trait
-//! `dealloc_pages` panics on an `in_pcp` frame, so a direct free of
-//! a PCP-resident frame fails loudly instead of aliasing it in
-//! buddy + PCP (see the guard in `dealloc_pages`).
+//! `PCP_HUGE_HIGH` shape; `pcp_alloc_huge`/`pcp_free_huge`). Lock
+//! discipline is **two-phase**: the PCP lock and FRAME_ALLOCATOR are
+//! never held together. The PCP is a cli `SpinLock` (IF=0 while
+//! held), so nesting the buddy lock inside it would let a PCP holder
+//! spin with interrupts masked on a FRAME holder the timer
+//! preempted on this same CPU -- a self-sustaining starvation cycle
+//! (coherence F1). Instead, refill/drain stage a batch locally under
+//! the PCP lock, release it, and only then take FRAME_ALLOCATOR
+//! (the free path stages the drain batch the same way; see the PCP
+//! entry points). The `LockedFrameAllocator` wrapper intercepts
+//! single-page alloc/free before taking FRAME_ALLOCATOR. Direct
+//! FRAME_ALLOCATOR callers keep the buddy-only path (correct, just
+//! uncached), but the buddy trait `dealloc_pages` panics on an
+//! `in_pcp` frame, so a direct free of a PCP-resident frame fails
+//! loudly instead of aliasing it in buddy + PCP (see the guard in
+//! `dealloc_pages`).
 
 use shared::{
     boot::{MemoryRegion, MemoryRegionKind},
@@ -388,13 +393,22 @@ pub fn page_ref_sub(frame_pfn: u64) -> bool {
 // Refill/drain move PCP_BATCH pages (order-0) or up to
 // PCP_HUGE_BATCH blocks (huge) at a time under the buddy lock.
 //
-// LOCK ORDER (critical): PCP → FRAME_ALLOCATOR. pcp_alloc_one pops
-// first and only takes FRAME_ALLOCATOR on a miss (refill);
-// pcp_free_one pushes first and only takes FRAME_ALLOCATOR when
-// full (drain). Neither path — nor any other code — may lock a PCP
-// while FRAME_ALLOCATOR is held; the LockedFrameAllocator wrapper
-// (memory/mod.rs) routes single-page traffic here *before* taking
-// FRAME_ALLOCATOR, and the buddy trait impls below never touch PCP.
+// LOCK DISCIPLINE (critical, coherence F1): the PCP lock and
+// FRAME_ALLOCATOR are NEVER held together (no nesting order exists).
+// The PCP lock is a cli SpinLock: a holder runs with IF=0 and cannot
+// be preempted, so blocking on FRAME_ALLOCATOR -- whose holder IS
+// preemptible -- under it can spin forever if that holder was
+// preempted on this same CPU (the timer cannot fire on a core
+// spinning with IF=0). Each entry point below is therefore two-phase:
+// a PCP phase (pop/push, CAS-claims, staging a refill/drain batch)
+// and a buddy phase (moving the staged batch to/from the buddy) with
+// the PCP guard released in between. Batches in flight keep
+// in_pcp=1/state=ALLOC/refcount=0 -- exactly the PCP-resident state
+// -- so the double-free claim protocol and the per-page refcount
+// invariants (AGENTS 16.10) are unchanged. The LockedFrameAllocator
+// wrapper (memory/mod.rs) routes single-page traffic here *before*
+// taking FRAME_ALLOCATOR, and the buddy trait impls below never
+// touch PCP.
 
 use core::sync::atomic::AtomicU64;
 
@@ -1035,7 +1049,8 @@ impl BootInfoFrameAllocator {
         }
         // PCP-resident pages are free-but-cached: already removed
         // from the buddy counts above, so add the atomic mirror
-        // (locking a PCP here would invert PCP → FRAME_ALLOCATOR).
+        // (locking a PCP here would nest it under FRAME_ALLOCATOR,
+        // which the two-phase discipline forbids).
         total += PCP_CACHED_PAGES.load(core::sync::atomic::Ordering::Relaxed);
         total
     }
@@ -1466,8 +1481,9 @@ impl BootInfoFrameAllocator {
 
     /// Return one PCP-drained page to the buddy: clear residency
     /// and mark RESERVED/refcount 0, then coalesce+push. The PCP
-    /// caller already validated the page under the PCP lock; this
-    /// runs under FRAME_ALLOCATOR (PCP → FRAME order preserved).
+    /// caller already validated the page under the PCP lock and has
+    /// released it: this runs under FRAME_ALLOCATOR with no PCP held
+    /// (two-phase drain, no PCP/FRAME nesting).
     fn buddy_drain_one(&mut self, addr: u64) {
         if let Some(m) = meta_of_mut((addr >> 12) as usize) {
             m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
@@ -1480,8 +1496,9 @@ impl BootInfoFrameAllocator {
     /// Return one huge-PCP-drained order-9 block to the buddy:
     /// clear residency on all 512 pages (RESERVED/refcount 0),
     /// then coalesce+push at order 9. The PCP caller already
-    /// validated the block under the PCP lock; this runs under
-    /// FRAME_ALLOCATOR (PCP → FRAME order preserved).
+    /// validated the block under the PCP lock and has released it:
+    /// this runs under FRAME_ALLOCATOR with no PCP held (two-phase
+    /// drain, no PCP/FRAME nesting).
     fn buddy_drain_huge(&mut self, addr: u64) {
         for i in 0..PCP_HUGE_PAGES as u64 {
             if let Some(m) = meta_of_mut(((addr >> 12) + i) as usize) {
@@ -1676,53 +1693,16 @@ impl FrameAllocator for BootInfoFrameAllocator {
 // frame (double free), or on a non-ALLOC frame outside the initrd
 // adopt range. Beyond PageMeta coverage (8GiB) frames fall back to
 // the buddy trait path, unguarded exactly as before.
+//
+// Two-phase shape (see the LOCK DISCIPLINE note above): the PCP guard
+// is released before FRAME_ALLOCATOR is taken, and the staged batch
+// keeps the PCP-resident marks until it is pushed or drained.
 
-/// Allocate one page via this CPU's PCP (Ferrite fast path):
-/// pop on hit; on miss refill up to PCP_BATCH order-0 pages from
-/// the buddy under FRAME_ALLOCATOR while holding the PCP lock
-/// (PCP → FRAME_ALLOCATOR), then pop. Must NOT be called with
-/// FRAME_ALLOCATOR held.
-pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
-    let Some(pcp) = my_pcp() else {
-        PCP_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return crate::memory::FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE);
-    };
-    let mut p = pcp.lock();
-    if p.n > 0 {
-        PCP_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
-    if p.n == 0 {
-        PCP_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        // Refill (PCP held → FRAME_ALLOCATOR; never the reverse).
-        // Scoped so the buddy guard drops before the pop below.
-        let mut refilled: u64 = 0;
-        {
-            let mut b = crate::memory::FRAME_ALLOCATOR.lock();
-            while p.n < PCP_BATCH {
-                match b.take_block(0) {
-                    Some(a) => {
-                        b.mark_alloc_range(a, 1, 0, true);
-                        let idx = p.n;
-                        p.pfns[idx] = a;
-                        p.n += 1;
-                        refilled += 1;
-                    }
-                    None => break,
-                }
-            }
-            // Counter semantics: buddy→PCP transfers count here,
-            // PCP pops/pushes on the hit path do not (see below).
-            b.alloc_count += refilled;
-            if refilled > 0 {
-                PCP_REFILL_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                PCP_REFILL_PAGES.fetch_add(refilled, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        PCP_CACHED_PAGES.fetch_add(refilled, core::sync::atomic::Ordering::Relaxed);
-    }
-    if p.n == 0 {
-        return Err(AllocError::OutOfMemory);
-    }
+/// Pop one cached order-0 frame (caller holds the PCP lock; list
+/// non-empty). Hands out the sole owner reference: state stays
+/// ALLOC, refcount=1 stored BEFORE in_pcp=0 so no observer sees the
+/// transient refcount=0/in_pcp=0 window.
+fn pcp_pop_one(p: &mut Pcp) -> u64 {
     p.n -= 1;
     let addr = p.pfns[p.n];
     PCP_CACHED_PAGES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
@@ -1757,13 +1737,140 @@ pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
         m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
         m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
     }
-    Ok(PhysAddr(addr))
+    addr
 }
 
-/// Free one page into this CPU's PCP (Ferrite fast path): store
-/// refcount 0, mark in_pcp, push; on a full cache drain PCP_DRAIN
-/// pages to the buddy under FRAME_ALLOCATOR while holding the PCP
-/// lock (PCP → FRAME_ALLOCATOR). Must NOT be called with
+/// Pop one cached order-9 block (caller holds the PCP lock; list
+/// non-empty). Per page: same refcount-before-in_pcp argument as
+/// `pcp_pop_one`.
+fn pcp_pop_huge(p: &mut Pcp) -> u64 {
+    p.nhuge -= 1;
+    let addr = p.huge[p.nhuge];
+    PCP_CACHED_PAGES.fetch_sub(PCP_HUGE_PAGES as u64, core::sync::atomic::Ordering::Relaxed);
+    // Hand out the sole owner reference on every page. State stays
+    // ALLOC; store refcount=1 BEFORE clearing in_pcp per page so
+    // no observer (put_page on a peer CPU) can see the transient
+    // refcount=0/in_pcp=0 window (same argument as pcp_alloc_one).
+    for i in 0..PCP_HUGE_PAGES as u64 {
+        if let Some(m) = meta_of(((addr >> 12) + i) as usize) {
+            m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
+            m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    addr
+}
+
+/// Return a staged batch of order-0 frames to the buddy. Every frame is
+/// still in_pcp=1/state=ALLOC/refcount=0 (the PCP-resident state), so a
+/// concurrent duplicate free still loses the in_pcp claim and panics
+/// while `put_page` ignores them. Takes FRAME_ALLOCATOR, so the caller
+/// must hold NO PCP lock (that is the whole point of staging).
+fn drain_order0_to_buddy(list: &[u64]) {
+    if list.is_empty() {
+        return;
+    }
+    let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+    let _np = FrameNoPreempt::new();
+    for &a in list {
+        b.buddy_drain_one(a);
+    }
+    b.dealloc_count += list.len() as u64;
+    PCP_CACHED_PAGES.fetch_sub(list.len() as u64, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Huge-list counterpart of `drain_order0_to_buddy` (each entry is one
+/// order-9 block = PCP_HUGE_PAGES pages). Caller must hold NO PCP lock.
+fn drain_huge_to_buddy(list: &[u64]) {
+    if list.is_empty() {
+        return;
+    }
+    let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+    let _np = FrameNoPreempt::new();
+    for &a in list {
+        b.buddy_drain_huge(a);
+    }
+    b.dealloc_count += (list.len() * PCP_HUGE_PAGES) as u64;
+    PCP_CACHED_PAGES
+        .fetch_sub((list.len() * PCP_HUGE_PAGES) as u64, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Allocate one page via this CPU's PCP (Ferrite fast path):
+/// pop on hit; on a miss refill up to PCP_BATCH order-0 pages from the
+/// buddy with NO PCP lock held, then install and pop. Must NOT be
+/// called with FRAME_ALLOCATOR held.
+pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
+    let Some(pcp) = my_pcp() else {
+        PCP_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return crate::memory::FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE);
+    };
+    // Phase 1: hot pop under the PCP lock only (never blocks on FRAME).
+    {
+        let mut p = pcp.lock();
+        if p.n > 0 {
+            PCP_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return Ok(PhysAddr(pcp_pop_one(&mut p)));
+        }
+    }
+    // Phase 2: refill from the buddy WITHOUT the PCP lock. The frames
+    // are marked PCP-resident (ALLOC/rc=0/in_pcp=1) as before; they are
+    // not on any list yet, which the in_pcp protocol already covers.
+    PCP_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut batch = [0u64; PCP_BATCH];
+    let mut nb = 0usize;
+    {
+        let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+        let _np = FrameNoPreempt::new();
+        while nb < PCP_BATCH {
+            match b.take_block(0) {
+                Some(a) => {
+                    b.mark_alloc_range(a, 1, 0, true);
+                    batch[nb] = a;
+                    nb += 1;
+                }
+                None => break,
+            }
+        }
+        // Counter semantics: buddy→PCP transfers count here,
+        // PCP pops/pushes on the hit path do not (see below).
+        b.alloc_count += nb as u64;
+    }
+    if nb > 0 {
+        PCP_REFILL_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        PCP_REFILL_PAGES.fetch_add(nb as u64, core::sync::atomic::Ordering::Relaxed);
+        PCP_CACHED_PAGES.fetch_add(nb as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+    // Phase 3: install the batch under the PCP lock, then pop. The list
+    // may have been refilled by a peer in the meantime, so an empty
+    // refill can still be served; an overflow (list raced full) goes
+    // back to the buddy after the PCP guard drops.
+    let mut out = 0u64;
+    let mut have = false;
+    let mut pushed = 0usize;
+    {
+        let mut p = pcp.lock();
+        while pushed < nb && p.n < PCP_HIGH {
+            let n = p.n;
+            p.pfns[n] = batch[pushed];
+            p.n += 1;
+            pushed += 1;
+        }
+        if p.n > 0 {
+            out = pcp_pop_one(&mut p);
+            have = true;
+        }
+    }
+    drain_order0_to_buddy(&batch[pushed..nb]);
+    if have {
+        Ok(PhysAddr(out))
+    } else {
+        Err(AllocError::OutOfMemory)
+    }
+}
+
+/// Free one page into this CPU's PCP (Ferrite fast path): claim
+/// residency, store refcount 0 and push under the PCP lock; on a full
+/// cache stage PCP_DRAIN pages out of the list and drain them to the
+/// buddy AFTER releasing the PCP lock. Must NOT be called with
 /// FRAME_ALLOCATOR held.
 pub fn pcp_free_one(addr: PhysAddr) {
     let phys = addr.as_u64();
@@ -1779,75 +1886,77 @@ pub fn pcp_free_one(addr: PhysAddr) {
         crate::memory::FRAME_ALLOCATOR.lock().dealloc_pages(addr, 1);
         return;
     }
-    let mut p = pcp.unwrap().lock();
-    // Validate + transition under the PCP lock (serializes PCP
-    // membership; in_pcp=1 is the double-free witness).
-    match meta_of(pfn) {
-        Some(m) => {
-            // Claim residency ATOMICALLY (0 -> 1) FIRST, before any
-            // state/rc validation: this path runs under only this
-            // CPU's PCP lock, so validating first raced a peer
-            // dealloc_pages (FRAME lock only) — both could pass
-            // checks and alias the frame in buddy + PCP forever
-            // (double handout, ffh_v15). Claim-first makes
-            // free-vs-free single-winner across BOTH paths; the
-            // loser panics. (Claiming before rc=0 also closes
-            // put_page's window: a peer put_page now sees
-            // in_pcp=1 and ignores.) Panic after a won claim
-            // leaves in_pcp=1 — terminal-panic acceptable.
-            match m.in_pcp.compare_exchange(
-                0,
-                1,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => {}
-                Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x}", phys),
-            }
-            let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
-            let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
-            if st == META_ALLOC {
-                if rc > 1 {
-                    panic!("BUDDY DEALLOC WITH REFS addr={:#x} refs={}", phys, rc);
+    let pcp = pcp.unwrap();
+    let mut drain = [0u64; PCP_DRAIN];
+    let mut nd = 0usize;
+    {
+        let mut p = pcp.lock();
+        // Validate + transition under the PCP lock (serializes PCP
+        // membership; in_pcp=1 is the double-free witness).
+        match meta_of(pfn) {
+            Some(m) => {
+                // Claim residency ATOMICALLY (0 -> 1) FIRST, before any
+                // state/rc validation: this path runs under only this
+                // CPU's PCP lock, so validating first raced a peer
+                // dealloc_pages (FRAME lock only) — both could pass
+                // checks and alias the frame in buddy + PCP forever
+                // (double handout, ffh_v15). Claim-first makes
+                // free-vs-free single-winner across BOTH paths; the
+                // loser panics. (Claiming before rc=0 also closes
+                // put_page's window: a peer put_page now sees
+                // in_pcp=1 and ignores.) Panic after a won claim
+                // leaves in_pcp=1 — terminal-panic acceptable.
+                match m.in_pcp.compare_exchange(
+                    0,
+                    1,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => {}
+                    Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x}", phys),
                 }
-            } else {
-                // Adopt-on-first-free (initrd reclaim), mirroring
-                // dealloc_pages via the atomic range mirror.
-                let lo = ADOPT_LO.load(core::sync::atomic::Ordering::Relaxed);
-                let hi = ADOPT_HI.load(core::sync::atomic::Ordering::Relaxed);
-                if !(phys >= lo && phys < hi) {
-                    panic!("BUDDY DOUBLE FREE addr={:#x}", phys);
+                let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
+                let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
+                if st == META_ALLOC {
+                    if rc > 1 {
+                        panic!("BUDDY DEALLOC WITH REFS addr={:#x} refs={}", phys, rc);
+                    }
+                } else {
+                    // Adopt-on-first-free (initrd reclaim), mirroring
+                    // dealloc_pages via the atomic range mirror.
+                    let lo = ADOPT_LO.load(core::sync::atomic::Ordering::Relaxed);
+                    let hi = ADOPT_HI.load(core::sync::atomic::Ordering::Relaxed);
+                    if !(phys >= lo && phys < hi) {
+                        panic!("BUDDY DOUBLE FREE addr={:#x}", phys);
+                    }
+                    m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
                 }
-                m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
+                m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
             }
-            m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
+            None => unreachable!("coverage checked above"),
         }
-        None => unreachable!("coverage checked above"),
-    }
-    if p.n == PCP_HIGH {
-        // Drain (PCP held → FRAME_ALLOCATOR; never the reverse).
-        let mut drained: u64 = 0;
-        {
-            let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+        if p.n == PCP_HIGH {
+            // Stage the drain batch out of the list; the buddy hand-off
+            // happens after the PCP guard drops (never PCP → FRAME).
             for _ in 0..PCP_DRAIN {
                 p.n -= 1;
-                let a = p.pfns[p.n];
-                b.buddy_drain_one(a);
-                drained += 1;
+                drain[nd] = p.pfns[p.n];
+                nd += 1;
             }
-            b.dealloc_count += drained;
         }
-        PCP_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        PCP_DRAIN_PAGES.fetch_add(drained, core::sync::atomic::Ordering::Relaxed);
-        PCP_CACHED_PAGES.fetch_sub(drained, core::sync::atomic::Ordering::Relaxed);
+        let idx = p.n;
+        p.pfns[idx] = phys;
+        p.n += 1;
+        PCP_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        PCP_CACHED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if nd > 0 {
+            PCP_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            PCP_DRAIN_PAGES.fetch_add(nd as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+        // in_pcp was claimed (0 -> 1) above before refcount=0; state
+        // stays ALLOC with refcount 0 while cached.
     }
-    let idx = p.n;
-    p.pfns[idx] = phys;
-    p.n += 1;
-    PCP_CACHED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    PCP_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // in_pcp was claimed (0 -> 1) above before refcount=0; state
-    // stays ALLOC with refcount 0 while cached.
+    drain_order0_to_buddy(&drain[..nd]);
 }
 
 // ---- Huge PCP entry points (order-9; called WITHOUT FRAME_ALLOCATOR held) ----
@@ -1872,10 +1981,9 @@ pub fn pcp_free_one(addr: PhysAddr) {
 // order-0 frees, so it never enters this list as a block either.
 
 /// Allocate one order-9 block via this CPU's huge PCP list
-/// (Ferrite fast path): pop on hit; on miss refill up to
-/// PCP_HUGE_BATCH blocks from the buddy under FRAME_ALLOCATOR
-/// while holding the PCP lock (PCP \u2192 FRAME_ALLOCATOR), then pop.
-/// Must NOT be called with FRAME_ALLOCATOR held.
+/// (Ferrite fast path): pop on hit; on a miss refill up to
+/// PCP_HUGE_BATCH blocks from the buddy with NO PCP lock held, then
+/// install and pop. Must NOT be called with FRAME_ALLOCATOR held.
 pub fn pcp_alloc_huge() -> Result<PhysAddr, AllocError> {
     let Some(pcp) = my_pcp() else {
         PCP_HUGE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1883,73 +1991,80 @@ pub fn pcp_alloc_huge() -> Result<PhysAddr, AllocError> {
             .lock()
             .alloc_pages(PCP_HUGE_PAGES, PAGE_SIZE);
     };
-    let mut p = pcp.lock();
-    if p.nhuge > 0 {
-        PCP_HUGE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // Phase 1: hot pop under the PCP lock only (never blocks on FRAME).
+    {
+        let mut p = pcp.lock();
+        if p.nhuge > 0 {
+            PCP_HUGE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return Ok(PhysAddr(pcp_pop_huge(&mut p)));
+        }
     }
-    if p.nhuge == 0 {
-        PCP_HUGE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        // Refill (PCP held \u2192 FRAME_ALLOCATOR; never the reverse).
-        // Scoped so the buddy guard drops before the pop below.
-        let mut refilled: u64 = 0;
-        {
-            let mut b = crate::memory::FRAME_ALLOCATOR.lock();
-            while p.nhuge < PCP_HUGE_BATCH {
-                match b.take_block(PCP_HUGE_ORDER) {
-                    Some(a) => {
-                        // mark_alloc_range keeps the DOUBLE ALLOC
-                        // guard: a live buddy block or PCP-resident
-                        // frame can never be handed out twice.
-                        b.mark_alloc_range(a, PCP_HUGE_PAGES as u64, 0, true);
-                        let idx = p.nhuge;
-                        p.huge[idx] = a;
-                        p.nhuge += 1;
-                        refilled += 1;
-                    }
-                    None => break,
+    // Phase 2: refill from the buddy WITHOUT the PCP lock.
+    PCP_HUGE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut batch = [0u64; PCP_HUGE_BATCH];
+    let mut nb = 0usize;
+    {
+        let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+        let _np = FrameNoPreempt::new();
+        while nb < PCP_HUGE_BATCH {
+            match b.take_block(PCP_HUGE_ORDER) {
+                Some(a) => {
+                    // mark_alloc_range keeps the DOUBLE ALLOC
+                    // guard: a live buddy block or PCP-resident
+                    // frame can never be handed out twice.
+                    b.mark_alloc_range(a, PCP_HUGE_PAGES as u64, 0, true);
+                    batch[nb] = a;
+                    nb += 1;
                 }
-            }
-            // Counter semantics mirror order-0: alloc_count is in
-            // pages, so a refilled block contributes 512.
-            b.alloc_count += refilled * PCP_HUGE_PAGES as u64;
-            if refilled > 0 {
-                PCP_HUGE_REFILL_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                PCP_HUGE_REFILL_BLOCKS.fetch_add(refilled, core::sync::atomic::Ordering::Relaxed);
+                None => break,
             }
         }
-        PCP_CACHED_PAGES.fetch_add(refilled * PCP_HUGE_PAGES as u64, core::sync::atomic::Ordering::Relaxed);
+        // Counter semantics mirror order-0: alloc_count is in
+        // pages, so a refilled block contributes 512.
+        b.alloc_count += (nb * PCP_HUGE_PAGES) as u64;
     }
-    if p.nhuge == 0 {
-        return Err(AllocError::OutOfMemory);
+    if nb > 0 {
+        PCP_HUGE_REFILL_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        PCP_HUGE_REFILL_BLOCKS.fetch_add(nb as u64, core::sync::atomic::Ordering::Relaxed);
+        PCP_CACHED_PAGES.fetch_add((nb * PCP_HUGE_PAGES) as u64, core::sync::atomic::Ordering::Relaxed);
     }
-    p.nhuge -= 1;
-    let addr = p.huge[p.nhuge];
-    PCP_CACHED_PAGES.fetch_sub(PCP_HUGE_PAGES as u64, core::sync::atomic::Ordering::Relaxed);
-    // Hand out the sole owner reference on every page. State stays
-    // ALLOC; store refcount=1 BEFORE clearing in_pcp per page so
-    // no observer (put_page on a peer CPU) can see the transient
-    // refcount=0/in_pcp=0 window (same argument as pcp_alloc_one).
-    for i in 0..PCP_HUGE_PAGES as u64 {
-        if let Some(m) = meta_of(((addr >> 12) + i) as usize) {
-            m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
-            m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
+    // Phase 3: install the batch under the PCP lock, then pop; overflow
+    // (list raced full) goes back to the buddy after the guard drops.
+    let mut out = 0u64;
+    let mut have = false;
+    let mut pushed = 0usize;
+    {
+        let mut p = pcp.lock();
+        while pushed < nb && p.nhuge < PCP_HUGE_HIGH {
+            let nh = p.nhuge;
+            p.huge[nh] = batch[pushed];
+            p.nhuge += 1;
+            pushed += 1;
+        }
+        if p.nhuge > 0 {
+            out = pcp_pop_huge(&mut p);
+            have = true;
         }
     }
-    Ok(PhysAddr(addr))
+    drain_huge_to_buddy(&batch[pushed..nb]);
+    if have {
+        Ok(PhysAddr(out))
+    } else {
+        Err(AllocError::OutOfMemory)
+    }
 }
 
 /// Free one order-9 block into this CPU's huge PCP list: claim
-/// residency and store refcount 0 on all 512 pages, push; on a
-/// full list drain PCP_HUGE_DRAIN blocks to the buddy under
-/// FRAME_ALLOCATOR while holding the PCP lock
-/// (PCP \u2192 FRAME_ALLOCATOR). Must NOT be called with
-/// FRAME_ALLOCATOR held.
+/// residency and store refcount 0 on all 512 pages, push under the
+/// PCP lock; on a full list stage PCP_HUGE_DRAIN blocks out of the
+/// list and drain them to the buddy AFTER releasing the PCP lock.
+/// Must NOT be called with FRAME_ALLOCATOR held.
 pub fn pcp_free_huge(addr: PhysAddr) {
     let phys = addr.as_u64();
     let base_pfn = (phys >> 12) as usize;
     // Routing only (authoritative guards re-run under the PCP lock):
     // beyond-coverage, unknown-CPU, or misaligned blocks take the
-    // buddy trait path, which needs FRAME_ALLOCATOR first \u2014 taking
+    // buddy trait path, which needs FRAME_ALLOCATOR first — taking
     // it here while holding no locks is the established fallback.
     let in_coverage = meta_of(base_pfn).is_some()
         && meta_of(base_pfn + PCP_HUGE_PAGES - 1).is_some();
@@ -1960,74 +2075,76 @@ pub fn pcp_free_huge(addr: PhysAddr) {
             .dealloc_pages(addr, PCP_HUGE_PAGES);
         return;
     }
-    let mut p = pcp.unwrap().lock();
-    // Single pass per page: CAS-claim residency (0 -> 1) FIRST,
-    // then state/rc validation, then refcount=0. The previous
-    // validate-all-then-claim order raced a peer dealloc_pages
-    // (FRAME lock only): both could pass validation and alias
-    // the block in buddy + huge-PCP (double handout, ffh_v15
-    // class). Claim-first is single-winner across both paths;
-    // a panic may leave a half-claimed block -- terminal-panic
-    // acceptable (no recoverable panic exists in this code).
-    // Claiming before rc=0 also closes put_page's window (a
-    // peer put_page sees in_pcp=1 and ignores).
-    for i in 0..PCP_HUGE_PAGES {
-        let pfn = base_pfn + i;
-        match meta_of(pfn) {
-            Some(m) => {
-                match m.in_pcp.compare_exchange(
-                    0,
-                    1,
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Relaxed,
-                ) {
-                    Ok(_) => {}
-                    Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}", phys, i),
-                }
-                let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
-                let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
-                if st == META_ALLOC {
-                    if rc > 1 {
-                        panic!("BUDDY DEALLOC WITH REFS addr={:#x} page={} refs={}", phys, i, rc);
+    let pcp = pcp.unwrap();
+    let mut drain = [0u64; PCP_HUGE_DRAIN];
+    let mut nd = 0usize;
+    {
+        let mut p = pcp.lock();
+        // Single pass per page: CAS-claim residency (0 -> 1) FIRST,
+        // then state/rc validation, then refcount=0. The previous
+        // validate-all-then-claim order raced a peer dealloc_pages
+        // (FRAME lock only): both could pass validation and alias
+        // the block in buddy + huge-PCP (double handout, ffh_v15
+        // class). Claim-first is single-winner across both paths;
+        // a panic may leave a half-claimed block -- terminal-panic
+        // acceptable (no recoverable panic exists in this code).
+        // Claiming before rc=0 also closes put_page's window (a
+        // peer put_page sees in_pcp=1 and ignores).
+        for i in 0..PCP_HUGE_PAGES {
+            let pfn = base_pfn + i;
+            match meta_of(pfn) {
+                Some(m) => {
+                    match m.in_pcp.compare_exchange(
+                        0,
+                        1,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {}
+                        Err(_) => panic!("BUDDY DOUBLE FREE (in-pcp) addr={:#x} page={}", phys, i),
                     }
-                } else {
-                    // Adopt-on-first-free (initrd reclaim), mirroring
-                    // dealloc_pages via the atomic range mirror.
-                    let lo = ADOPT_LO.load(core::sync::atomic::Ordering::Relaxed);
-                    let hi = ADOPT_HI.load(core::sync::atomic::Ordering::Relaxed);
-                    let page_phys = phys + (i as u64) * PAGE_SIZE;
-                    if !(page_phys >= lo && page_phys < hi) {
-                        panic!("BUDDY DOUBLE FREE addr={:#x} page={}", phys, i);
+                    let st = m.state.load(core::sync::atomic::Ordering::Relaxed);
+                    let rc = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
+                    if st == META_ALLOC {
+                        if rc > 1 {
+                            panic!("BUDDY DEALLOC WITH REFS addr={:#x} page={} refs={}", phys, i, rc);
+                        }
+                    } else {
+                        // Adopt-on-first-free (initrd reclaim), mirroring
+                        // dealloc_pages via the atomic range mirror.
+                        let lo = ADOPT_LO.load(core::sync::atomic::Ordering::Relaxed);
+                        let hi = ADOPT_HI.load(core::sync::atomic::Ordering::Relaxed);
+                        let page_phys = phys + (i as u64) * PAGE_SIZE;
+                        if !(page_phys >= lo && page_phys < hi) {
+                            panic!("BUDDY DOUBLE FREE addr={:#x} page={}", phys, i);
+                        }
+                        m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
                     }
-                    m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
+                    m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
                 }
-                m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
+                None => unreachable!("coverage checked above"),
             }
-            None => unreachable!("coverage checked above"),
         }
-    }
-    if p.nhuge == PCP_HUGE_HIGH {
-        // Drain half the list (PCP held \u2192 FRAME_ALLOCATOR).
-        let mut drained: u64 = 0;
-        {
-            let mut b = crate::memory::FRAME_ALLOCATOR.lock();
+        if p.nhuge == PCP_HUGE_HIGH {
+            // Stage half the list out; the buddy hand-off happens after
+            // the PCP guard drops (never PCP → FRAME).
             for _ in 0..PCP_HUGE_DRAIN {
                 p.nhuge -= 1;
-                let a = p.huge[p.nhuge];
-                b.buddy_drain_huge(a);
-                drained += 1;
+                drain[nd] = p.huge[p.nhuge];
+                nd += 1;
             }
-            b.dealloc_count += drained * PCP_HUGE_PAGES as u64;
         }
-        PCP_HUGE_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        PCP_HUGE_DRAIN_BLOCKS.fetch_add(drained, core::sync::atomic::Ordering::Relaxed);
-        PCP_CACHED_PAGES.fetch_sub(drained * PCP_HUGE_PAGES as u64, core::sync::atomic::Ordering::Relaxed);
+        let idx = p.nhuge;
+        p.huge[idx] = phys;
+        p.nhuge += 1;
+        PCP_HUGE_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        PCP_CACHED_PAGES.fetch_add(PCP_HUGE_PAGES as u64, core::sync::atomic::Ordering::Relaxed);
+        if nd > 0 {
+            PCP_HUGE_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            PCP_HUGE_DRAIN_BLOCKS.fetch_add(nd as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+        // in_pcp was claimed (0 -> 1) above before refcount=0 on every
+        // page; state stays ALLOC with refcount 0 while cached.
     }
-    let idx = p.nhuge;
-    p.huge[idx] = phys;
-    p.nhuge += 1;
-    PCP_CACHED_PAGES.fetch_add(PCP_HUGE_PAGES as u64, core::sync::atomic::Ordering::Relaxed);
-    PCP_HUGE_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // in_pcp was claimed (0 -> 1) above before refcount=0 on every
-    // page; state stays ALLOC with refcount 0 while cached.
+    drain_huge_to_buddy(&drain[..nd]);
 }

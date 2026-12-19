@@ -7,19 +7,32 @@
 //! substreams feed ring data straight between the PCM core's DMA ring and
 //! the virtqueues (no bounce copy: the ring is physically contiguous).
 //!
-//! Queues used: 0 control, 2 tx, 3 rx. The event (1) queue is left
-//! disabled - nothing here consumes device events yet.
+//! Queues used: 0 control, 1 event, 2 tx, 3 rx. The event queue carries
+//! device notifications (`virtio_snd_event`: jack connect/disconnect and
+//! PCM period-elapsed/xrun). It is filled with device-writable buffers at
+//! init and drained opportunistically from the PCM pointer path and from
+//! control waits, because there is no completion IRQ (see below). Jack,
+//! channel-map and control-element metadata are queried over the control
+//! queue at init; live jack presence is updated from the event queue. The
+//! ALSA control core cannot describe a virtio element yet
+//! (`ctl::ElementKind` is a closed enum), so `Card::elements` stays empty
+//! and the metadata is exposed through this module's accessors for the
+//! future arm (see artifacts/ports/SOUND-IMPL.md).
 //!
-//! Locking: `VIRTIO_SND` guards the driver object; the control, tx and rx
-//! virtqueues each have their own spinlock. The PCM runtime spinlock is
-//! held when `pointer()` runs: it only reaps completed requests
-//! (non-blocking `try_wait_for`) and posts new ones, never waits. Control
-//! requests (hw_params/trigger) run in process context with no PCM lock
-//! held: their wait between queue polls parks in bounded slices
+//! Locking: `VIRTIO_SND` guards the driver object; the control, event, tx
+//! and rx virtqueues each have their own spinlock, and `mixer`
+//! (jack/chmap/element metadata) is a leaf taken only inside an event-queue
+//! drain or a `VIRTIO_SND` accessor. The PCM runtime spinlock is held when
+//! `pointer()` runs: it only reaps completed requests (non-blocking
+//! `try_wait_for`), posts new ones and drains the event queue, never waits.
+//! Control requests (hw_params/trigger) run in process context with no PCM
+//! lock held: their wait between queue polls parks in bounded slices
 //! (`wait::park_slice`) instead of spinning on the used ring under the
 //! queue lock. There is no completion IRQ for this device in the tree yet
-//! (virtio PCI interrupt allocation does not exist), so the bounded park
-//! is the wake mechanism; a future MSI-X hook turns it into a real wake.
+//! (the virtio PCI transport has no IRQ KPI: `linuxkpi::virtio::
+//! kpi_virtio_irq_vector` returns 0 by design, and no in-tree virtio driver
+//! uses an interrupt), so the bounded park is the wake mechanism; a future
+//! MSI-X hook turns it into a real wake.
 //!
 //! Wiring: PCI init must call `init_pci(bus, device, function)` for the
 //! device (see the report for the exact hook) and QEMU needs
@@ -69,6 +82,9 @@ const R_PCM_PREPARE: u32 = 0x0102;
 const R_PCM_RELEASE: u32 = 0x0103;
 const R_PCM_START: u32 = 0x0104;
 const R_PCM_STOP: u32 = 0x0105;
+const R_JACK_INFO: u32 = 0x0001;
+const R_CHMAP_INFO: u32 = 0x0200;
+const R_CTL_INFO: u32 = 0x0300;
 const S_OK: u32 = 0x8000;
 const DIR_OUTPUT: u8 = 0;
 const DIR_INPUT: u8 = 1;
@@ -78,6 +94,34 @@ const FMT_S16: u8 = 5;
 const RATE_48000: u8 = 7;
 /// sizeof(struct virtio_snd_pcm_info)
 const PCM_INFO_SIZE: u32 = 32;
+/// sizeof(struct virtio_snd_jack_info)
+const JACK_INFO_SIZE: u32 = 24;
+/// sizeof(struct virtio_snd_chmap_info)
+const CHMAP_INFO_SIZE: u32 = 24;
+/// sizeof(struct virtio_snd_ctl_info)
+const CTL_INFO_SIZE: u32 = 80;
+/// VIRTIO_SND_F_CTLS: the device supports control elements, so the
+/// `controls` field exists in the device config (offset 12).
+const F_CTLS: u32 = 1 << 0;
+
+// Event codes (linux/virtio_snd.h, `virtio_snd_event`).
+/// A jack was plugged in; `data` is the jack id.
+const EVT_JACK_CONNECTED: u32 = 0x1000;
+/// A jack was unplugged; `data` is the jack id.
+const EVT_JACK_DISCONNECTED: u32 = 0x1001;
+/// A PCM period completed; `data` is the stream id.
+const EVT_PCM_PERIOD_ELAPSED: u32 = 0x1100;
+/// A PCM stream underran/overran; `data` is the stream id.
+const EVT_PCM_XRUN: u32 = 0x1101;
+/// A control element changed (only with VIRTIO_SND_F_CTLS).
+#[allow(dead_code)]
+const EVT_CTL_NOTIFY: u32 = 0x1200;
+
+/// sizeof(struct virtio_snd_event).
+const EVENT_SIZE: usize = 8;
+/// Event buffers posted to the event queue: one 8-byte event each, all
+/// inside one DMA page. Bounded well below the queue size QEMU advertises.
+const EVENT_BUFS: usize = 16;
 
 /// Requests that may be in flight at once (one descriptor chain each).
 /// `VirtQueue::MAX_INFLIGHT` is 16 descriptors and a chain is 3, so more
@@ -103,6 +147,68 @@ struct StreamInfo {
     channels_max: u8,
     rates: u64,
     formats: u64,
+}
+
+/// One jack the device described (`virtio_snd_jack_info`), with its live
+/// connection status updated by the event queue.
+#[derive(Clone, Copy)]
+pub struct JackInfo {
+    /// Device jack id (the index events carry). Kept with the entry so a
+    /// failed query elsewhere in the list cannot shift ids.
+    pub id: u32,
+    /// Supported feature bitmap (`VIRTIO_SND_JACK_F_*`).
+    pub features: u32,
+    /// HDA pin configuration (default config; names the jack on Linux).
+    pub defconf: u32,
+    /// HDA pin capabilities.
+    pub caps: u32,
+    /// Current connection status (true = plugged in).
+    pub connected: bool,
+}
+
+/// One channel map the device described (`virtio_snd_chmap_info`).
+#[derive(Clone, Copy)]
+pub struct ChmapInfo {
+    /// Device channel-map id.
+    pub id: u32,
+    /// VIRTIO_SND_D_OUTPUT or VIRTIO_SND_D_INPUT.
+    pub direction: u8,
+    /// Number of valid entries in `positions`.
+    pub channels: u8,
+    /// VIRTIO_SND_CHMAP_* position values.
+    pub positions: [u8; 18],
+}
+
+/// One control element the device described (`virtio_snd_ctl_info`), the
+/// metadata a future ALSA control-core arm would turn into an element.
+#[derive(Clone, Copy)]
+pub struct CtlInfo {
+    /// Device control-element id.
+    pub id: u32,
+    /// VIRTIO_SND_CTL_ROLE_* (undefined/volume/mute/gain).
+    pub role: u32,
+    /// VIRTIO_SND_CTL_TYPE_* (boolean/integer/.../iec958).
+    pub kind: u32,
+    /// Bitmap of VIRTIO_SND_CTL_ACCESS_* rights.
+    pub access: u32,
+    /// Number of members in the element value.
+    pub count: u32,
+    /// Index for an element with a non-unique name.
+    pub index: u32,
+    /// Name identifier string (device-written, NUL-padded).
+    pub name: [u8; 44],
+    /// Minimum, maximum and step for integer kinds.
+    pub min: u32,
+    pub max: u32,
+    pub step: u32,
+}
+
+/// Everything the device reported about jacks, channel maps and control
+/// elements, plus the live jack status the event queue maintains.
+struct MixerState {
+    jacks: Vec<JackInfo>,
+    chmaps: Vec<ChmapInfo>,
+    controls: Vec<CtlInfo>,
 }
 
 struct Cap {
@@ -143,9 +249,42 @@ fn find_cap(addr: &PciAddress, want: u8) -> Option<Cap> {
     None
 }
 
+/// Event queue state: the queue itself, the device-writable event slots, and
+/// how many descriptors are currently posted. Guarded by its own spinlock.
+struct EventState {
+    q: VirtQueue,
+    /// EVENT_BUFS 8-byte event slots inside one page-sized DMA buffer.
+    buf: DmaBuf,
+    /// Descriptor slots posted to the device (clamped to the queue size).
+    posted: usize,
+}
+
+impl EventState {
+    /// Fill the event queue with device-writable event slots and kick it.
+    /// One kick for the whole batch; the device retires them one by one.
+    fn post_all(&mut self) {
+        let bufs = EVENT_BUFS.min(self.q.queue_size() as usize);
+        for i in 0..bufs {
+            self.q.post_buffer(
+                i as u16,
+                self.buf.phys().0 + (i * EVENT_SIZE) as u64,
+                EVENT_SIZE as u32,
+                VIRTQ_DESC_F_WRITE,
+            );
+        }
+        self.posted = bufs;
+        if bufs > 0 {
+            self.q.notify();
+        }
+    }
+}
+
 pub struct VirtioSnd {
     /// Control virtqueue: one request at a time, serialised by `ctl_mutex`.
     control: SpinLock<VirtQueue>,
+    /// Event virtqueue: device notifications. None when the device offers no
+    /// event queue (the driver then has no jack/period events).
+    event: Option<SpinLock<EventState>>,
     /// Transmit virtqueue: playback buffers, driven from the PCM pointer.
     tx: SpinLock<VirtQueue>,
     /// Receive virtqueue: capture buffers, driven from the PCM pointer.
@@ -164,6 +303,15 @@ pub struct VirtioSnd {
     ctl_req: DmaBuf,
     ctl_resp: DmaBuf,
     streams: Vec<StreamInfo>,
+    /// Jack/chmap/control-element metadata and live jack status. Leaf lock:
+    /// taken inside an event-queue drain (event lock held) or an accessor
+    /// (VIRTIO_SND lock dropped first), never the other way round.
+    mixer: SpinLock<MixerState>,
+    /// Event counters for diagnostics: PCM period elapsed, PCM xrun,
+    /// jack connect/disconnect.
+    evt_period: AtomicU64,
+    evt_xrun: AtomicU64,
+    evt_jack: AtomicU64,
 }
 
 static VIRTIO_SND: SpinLock<Option<Arc<VirtioSnd>>> = SpinLock::new(None);
@@ -214,6 +362,9 @@ impl VirtioSnd {
                     None => {}
                 }
             }
+            // Drain the event queue between polls: the wait is where device
+            // events would otherwise sit unnoticed for a whole request.
+            self.poll_events();
             if retired || failure.is_some() {
                 break;
             }
@@ -288,6 +439,260 @@ impl VirtioSnd {
         }
         streams
     }
+
+    /// One item-information query: request `{code, start_id, count, size}`
+    /// answered by a status header followed by `count * size` payload bytes.
+    /// Returns the payload of item `id` as a slice of `resp` when the device
+    /// accepted the request.
+    fn query_item<'a>(&self, code: u32, id: u32, size: u32, resp: &'a mut [u8]) -> Option<&'a [u8]> {
+        let mut req = [0u8; 16];
+        req[0..4].copy_from_slice(&code.to_le_bytes());
+        req[4..8].copy_from_slice(&id.to_le_bytes()); // start_id
+        req[8..12].copy_from_slice(&1u32.to_le_bytes()); // count
+        req[12..16].copy_from_slice(&size.to_le_bytes()); // entry size
+        self.control(&req, resp).ok()?;
+        let status = u32::from_le_bytes(resp[0..4].try_into().unwrap());
+        if status != S_OK {
+            return None;
+        }
+        Some(&resp[4..4 + size as usize])
+    }
+
+    /// Enumerate the physical jacks (`VIRTIO_SND_R_JACK_INFO`).
+    fn query_jack_info(&self, count: u32) -> Vec<JackInfo> {
+        let mut jacks = Vec::new();
+        for id in 0..count {
+            let mut resp = [0u8; 4 + JACK_INFO_SIZE as usize];
+            let Some(e) = self.query_item(R_JACK_INFO, id, JACK_INFO_SIZE, &mut resp) else {
+                crate::dprintln!("[virtio-snd] jack {} info unavailable", id);
+                continue;
+            };
+            // struct virtio_snd_jack_info: hda_fn_nid(0), features(4),
+            // hda_reg_defconf(8), hda_reg_caps(12), connected(16),
+            // padding(17..24).
+            jacks.push(JackInfo {
+                id,
+                features: u32::from_le_bytes(e[4..8].try_into().unwrap()),
+                defconf: u32::from_le_bytes(e[8..12].try_into().unwrap()),
+                caps: u32::from_le_bytes(e[12..16].try_into().unwrap()),
+                connected: e[16] != 0,
+            });
+        }
+        jacks
+    }
+
+    /// Enumerate the channel maps (`VIRTIO_SND_R_CHMAP_INFO`).
+    fn query_chmap_info(&self, count: u32) -> Vec<ChmapInfo> {
+        let mut chmaps = Vec::new();
+        for id in 0..count {
+            let mut resp = [0u8; 4 + CHMAP_INFO_SIZE as usize];
+            let Some(e) = self.query_item(R_CHMAP_INFO, id, CHMAP_INFO_SIZE, &mut resp) else {
+                crate::dprintln!("[virtio-snd] chmap {} info unavailable", id);
+                continue;
+            };
+            // struct virtio_snd_chmap_info: hda_fn_nid(0), direction(4),
+            // channels(5), positions(6..24).
+            let mut positions = [0u8; 18];
+            positions.copy_from_slice(&e[6..24]);
+            chmaps.push(ChmapInfo {
+                id,
+                direction: e[4],
+                channels: e[5],
+                positions,
+            });
+        }
+        chmaps
+    }
+
+    /// Enumerate the control elements (`VIRTIO_SND_R_CTL_INFO`), only when
+    /// the device offered VIRTIO_SND_F_CTLS.
+    fn query_ctl_info(&self, count: u32) -> Vec<CtlInfo> {
+        let mut controls = Vec::new();
+        for id in 0..count {
+            let mut resp = [0u8; 4 + CTL_INFO_SIZE as usize];
+            let Some(e) = self.query_item(R_CTL_INFO, id, CTL_INFO_SIZE, &mut resp) else {
+                crate::dprintln!("[virtio-snd] control {} info unavailable", id);
+                continue;
+            };
+            // struct virtio_snd_ctl_info: hda_fn_nid(0), role(4), type(8),
+            // access(12), count(16), index(20), name(24..68), value union
+            // (integer min/max/step at 68/72/76).
+            let mut name = [0u8; 44];
+            name.copy_from_slice(&e[24..68]);
+            controls.push(CtlInfo {
+                id,
+                role: u32::from_le_bytes(e[4..8].try_into().unwrap()),
+                kind: u32::from_le_bytes(e[8..12].try_into().unwrap()),
+                access: u32::from_le_bytes(e[12..16].try_into().unwrap()),
+                count: u32::from_le_bytes(e[16..20].try_into().unwrap()),
+                index: u32::from_le_bytes(e[20..24].try_into().unwrap()),
+                name,
+                min: u32::from_le_bytes(e[68..72].try_into().unwrap()),
+                max: u32::from_le_bytes(e[72..76].try_into().unwrap()),
+                step: u32::from_le_bytes(e[76..80].try_into().unwrap()),
+            });
+        }
+        controls
+    }
+
+    /// Drain completed event buffers, dispatch them and re-post them. Never
+    /// blocks and takes only the event-queue and mixer locks (both leaves),
+    /// so it is safe from the PCM pointer path, which holds the runtime lock.
+    fn poll_events(&self) {
+        let Some(events) = self.event.as_ref() else { return };
+        let mut ev = events.lock();
+        let mut reposted = false;
+        // At most `posted` entries can be complete; the bound also stops a
+        // misbehaving device from keeping this loop alive forever.
+        for _ in 0..ev.posted {
+            let Some((id, len)) = ev.q.try_pop_used() else { break };
+            let idx = id as usize;
+            if idx >= ev.posted {
+                // A used id we never posted: nothing to re-post, and the
+                // descriptor index would be out of range.
+                continue;
+            }
+            if len as usize >= EVENT_SIZE {
+                let base = ev.buf.virt_addr().0 as usize + idx * EVENT_SIZE;
+                // SAFETY: idx < posted <= EVENT_BUFS slots fit in the
+                // page-sized DMA buffer, and the device wrote at least
+                // EVENT_SIZE bytes (checked above). Both words are
+                // naturally aligned: the base is page-aligned.
+                let (code, data) = unsafe {
+                    (
+                        core::ptr::read_volatile(base as *const u32),
+                        core::ptr::read_volatile((base + 4) as *const u32),
+                    )
+                };
+                self.dispatch_event(code, data);
+            }
+            // Hoisted: ev.buf must be read before ev.q is mutably borrowed
+            // (both are fields of ev, so the combined expression is E0502).
+            let ev_phys = ev.buf.phys().0 + (idx * EVENT_SIZE) as u64;
+            ev.q.post_buffer(id as u16, ev_phys, EVENT_SIZE as u32, VIRTQ_DESC_F_WRITE);
+            reposted = true;
+        }
+        if reposted {
+            ev.q.notify();
+        }
+    }
+
+    /// Apply one `virtio_snd_event` to the driver's state. Called with the
+    /// event queue lock held; the mixer lock is a leaf under it.
+    fn dispatch_event(&self, code: u32, data: u32) {
+        match code {
+            EVT_JACK_CONNECTED | EVT_JACK_DISCONNECTED => {
+                let connected = code == EVT_JACK_CONNECTED;
+                {
+                    let mut m = self.mixer.lock();
+                    if let Some(j) = m.jacks.iter_mut().find(|j| j.id == data) {
+                        j.connected = connected;
+                    }
+                }
+                // A jack change is a SNDRV_CTL_EVENT_ELEM for the matching
+                // element, but ctl.rs's push_event is private and no
+                // ElementKind describes a virtio jack yet (see the report).
+                self.evt_jack.fetch_add(1, Ordering::Relaxed);
+            }
+            EVT_PCM_PERIOD_ELAPSED => {
+                self.evt_period.fetch_add(1, Ordering::Relaxed);
+            }
+            EVT_PCM_XRUN => {
+                self.evt_xrun.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The registered device, if any. The `VIRTIO_SND` guard is dropped before
+/// returning: every caller below then takes `mixer` on its own (AGENTS.md
+/// §16.12 - no lock temporary may outlive its statement into a second lock).
+fn registered() -> Option<Arc<VirtioSnd>> {
+    let dev = { VIRTIO_SND.lock().clone() };
+    dev
+}
+
+/// Presence of jack `index`: `Some(connected)` when the device reported that
+/// jack, `None` otherwise (or before the card is registered). This is the
+/// hardware read a future `ctl::ElementKind` arm for a virtio jack calls.
+/// Matched by device id, not list position: a jack whose info query failed
+/// is absent from the list without renumbering the others.
+pub fn jack_present(index: u32) -> Option<bool> {
+    let dev = registered()?;
+    let m = dev.mixer.lock();
+    m.jacks.iter().find(|j| j.id == index).map(|j| j.connected)
+}
+
+/// Snapshot of the jacks the device reported, with live connection status.
+pub fn jacks() -> Vec<JackInfo> {
+    let Some(dev) = registered() else { return Vec::new() };
+    dev.mixer.lock().jacks.clone()
+}
+
+/// Snapshot of the channel maps the device reported.
+pub fn chmaps() -> Vec<ChmapInfo> {
+    let Some(dev) = registered() else { return Vec::new() };
+    dev.mixer.lock().chmaps.clone()
+}
+
+/// Snapshot of the control-element metadata the device reported.
+pub fn controls() -> Vec<CtlInfo> {
+    let Some(dev) = registered() else { return Vec::new() };
+    dev.mixer.lock().controls.clone()
+}
+
+/// Event counters: (PCM period elapsed, PCM xrun, jack connect/disconnect).
+pub fn event_counters() -> (u64, u64, u64) {
+    let Some(dev) = registered() else { return (0, 0, 0) };
+    (
+        dev.evt_period.load(Ordering::Relaxed),
+        dev.evt_xrun.load(Ordering::Relaxed),
+        dev.evt_jack.load(Ordering::Relaxed),
+    )
+}
+
+/// Hardware position in frames inside the ring buffer, from the byte
+/// counters.
+///
+/// `completed` accumulates the descriptor lengths (bytes) and `buffer_bytes`
+/// is the ring size in bytes, but `Backend::pointer` is specified in frames
+/// (pcm.rs: `Hardware position in frames inside the ring buffer`): the PCM
+/// core's `hw_ptr`/`appl_ptr` arithmetic, its period/buffer sizes, `min_align`
+/// and the `pos >= buffer_size` clamp in `update_hw_ptr0` are all frame-based.
+/// Returning bytes here made every completed period (period_bytes, e.g. 4096
+/// bytes, is never below buffer_size frames for the periods the core picks)
+/// clamp to position 0, so `hw_ptr` never moved: capture reads timed out with
+/// EIO even while the device was retiring rx buffers.
+fn ring_pos_frames(completed: usize, buffer_bytes: usize, frame_bytes: usize) -> usize {
+    if buffer_bytes == 0 || frame_bytes == 0 {
+        0
+    } else {
+        (completed % buffer_bytes) / frame_bytes
+    }
+}
+
+/// Surface the device's completion status for a retired xfer chain.
+///
+/// The 8-byte status descriptor is device-writable and QEMU fills it with
+/// `VIRTIO_SND_S_OK` (0x8000) on success, `VIRTIO_SND_S_IO_ERR`/`BAD_MSG`/...
+/// on failure (virtio spec 5.14.6.6.6). `Backend::pointer` has no error return,
+/// so a non-OK status is logged rather than silently dropped.
+fn check_xfer_status(headers: &DmaBuf, slot: usize, dir: &str) {
+    // SAFETY: `headers` is a page-sized DMA buffer with one 16-byte header per
+    // slot, so slot * 16 + 8 is inside it; the device wrote the status word
+    // when it retired the chain (the caller only calls this post-retire).
+    let status = unsafe {
+        core::ptr::read_volatile(
+            (headers.virt_addr().0 as usize + slot * 16 + 8) as *const u32,
+        )
+    };
+    if status != S_OK {
+        crate::dprintln!(
+            "[virtio-snd] {} slot {} retired with device status {:#x}",
+            dir, slot, status
+        );
+    }
 }
 
 /// Playback state of the tx side; guarded by the PCM runtime spinlock's
@@ -326,6 +731,7 @@ impl VirtioSndBackend {
         for i in 0..TX_SLOTS {
             if let Some(head) = st.slots[i] {
                 if q.try_wait_for(head).is_some() {
+                    check_xfer_status(&st.headers, i, "tx");
                     st.slots[i] = None;
                     st.completed = st.completed.wrapping_add(st.slot_len[i]);
                     st.slot_len[i] = 0;
@@ -518,11 +924,11 @@ impl Backend for VirtioSndBackend {
         let mut st = self.st.lock();
         self.reap(&mut q, &mut st);
         self.submit(&mut q, &mut st);
-        if st.buffer_bytes == 0 {
-            0
-        } else {
-            st.completed % st.buffer_bytes
-        }
+        let pos = ring_pos_frames(st.completed, st.buffer_bytes, st.frame_bytes);
+        // The pointer path is the one the PCM core calls continuously while
+        // a stream runs, so it is also where device events get drained.
+        self.dev.poll_events();
+        pos
     }
 
     fn queued(&self, bytes: u64) {
@@ -584,6 +990,7 @@ impl VirtioSndCapture {
         for i in 0..RX_SLOTS {
             if let Some(head) = st.slots[i] {
                 if q.try_wait_for(head).is_some() {
+                    check_xfer_status(&st.headers, i, "rx");
                     st.slots[i] = None;
                     st.completed = st.completed.wrapping_add(st.slot_len[i]);
                     st.slot_len[i] = 0;
@@ -802,11 +1209,10 @@ impl Backend for VirtioSndCapture {
         let mut st = self.st.lock();
         self.reap(&mut q, &mut st);
         self.submit(&mut q, &mut st);
-        if st.buffer_bytes == 0 {
-            0
-        } else {
-            st.completed % st.buffer_bytes
-        }
+        let pos = ring_pos_frames(st.completed, st.buffer_bytes, st.frame_bytes);
+        // See the playback pointer: events drain with the pointer polls.
+        self.dev.poll_events();
+        pos
     }
 }
 
@@ -849,23 +1255,37 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
         // config BAR, read as a volatile device register.
         unsafe { core::ptr::read_volatile((device_cfg.0 + u64::from(off)) as *const u32) }
     };
-    let stream_count = cfg(4);
 
     // Reset, then acknowledge + driver, as virtio §3.1.1 requires.
     unsafe {
         common.write_u8(REG_DEVICE_STATUS, 0);
         common.write_u8(REG_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
         common.write_u8(REG_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-        // Feature negotiation: accept only VIRTIO_F_VERSION_1 (bit 32).
-        common.write_u32(REG_DEVICE_FEATURE_SELECT, 1);
-        let dev_hi = common.read_u32(REG_DEVICE_FEATURE);
-        if dev_hi & 1 == 0 {
-            return false;
+    }
+    // Feature negotiation: VIRTIO_F_VERSION_1 (bit 32) is required.
+    // VIRTIO_SND_F_CTLS (bit 0) is accepted when offered so the
+    // control-element count in the device config is valid; the elements
+    // themselves are only exposed once the ALSA control core can describe
+    // them.
+    let ctl_feature = {
+        // SAFETY: feature registers belong to the device's common config,
+        // which is mapped and idle (no other driver owns this device).
+        unsafe {
+            common.write_u32(REG_DEVICE_FEATURE_SELECT, 1);
+            if common.read_u32(REG_DEVICE_FEATURE) & 1 == 0 {
+                return false;
+            }
+            common.write_u32(REG_DEVICE_FEATURE_SELECT, 0);
+            common.read_u32(REG_DEVICE_FEATURE) & F_CTLS != 0
         }
+    };
+    // SAFETY: same registers; the driver feature words mirror the bits
+    // accepted above, and the status write is the feature handshake.
+    unsafe {
         common.write_u32(REG_DRIVER_FEATURE_SELECT, 1);
         common.write_u32(REG_DRIVER_FEATURE, 1);
         common.write_u32(REG_DRIVER_FEATURE_SELECT, 0);
-        common.write_u32(REG_DRIVER_FEATURE, 0);
+        common.write_u32(REG_DRIVER_FEATURE, if ctl_feature { F_CTLS } else { 0 });
         common.write_u8(
             REG_DEVICE_STATUS,
             STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
@@ -875,8 +1295,9 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
         }
     }
 
-    // Queue 0: control; queue 2: tx (playback); queue 3: rx (capture). Each
-    // queue is selected, sized, set up and enabled before moving on.
+    // Queue 0: control; queue 1: event; queue 2: tx (playback); queue 3: rx
+    // (capture). Each queue is selected, sized, set up and enabled before
+    // moving on.
     let mk_queue = |index: u16| -> Option<VirtQueue> {
         // SAFETY: `index` is a valid queue selector and the common config
         // mapping is live; VirtQueue::new programs the queue registers.
@@ -888,6 +1309,9 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
     };
     let Some(control) = mk_queue(0) else { return false };
     let Some(tx) = mk_queue(2) else { return false };
+    // The event queue is optional like rx: without it the driver simply has
+    // no device notifications (jack state stays at its init-time snapshot).
+    let event = mk_queue(1);
     // Capture is optional: a device without an rx queue still plays back.
     let rx = mk_queue(3).map(SpinLock::new);
 
@@ -899,11 +1323,21 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
         );
     }
 
+    // struct virtio_snd_config: jacks(0), streams(4), chmaps(8),
+    // controls(12, only when VIRTIO_SND_F_CTLS is negotiated). Read after
+    // DRIVER_OK, like Linux's probe: the counts are device configuration
+    // the device may only publish once it is live.
+    let jack_count = cfg(0);
+    let stream_count = cfg(4);
+    let chmap_count = cfg(8);
+    let ctl_count = if ctl_feature { cfg(12) } else { 0 };
+
     let (Some(ctl_req), Some(ctl_resp)) = (DmaBuf::new(4096), DmaBuf::new(4096)) else {
         return false;
     };
     let mut dev = VirtioSnd {
         control: SpinLock::new(control),
+        event: None,
         tx: SpinLock::new(tx),
         rx,
         ctl_mutex: Mutex::new(),
@@ -911,9 +1345,32 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
         ctl_req,
         ctl_resp,
         streams: Vec::new(),
+        mixer: SpinLock::new(MixerState {
+            jacks: Vec::new(),
+            chmaps: Vec::new(),
+            controls: Vec::new(),
+        }),
+        evt_period: AtomicU64::new(0),
+        evt_xrun: AtomicU64::new(0),
+        evt_jack: AtomicU64::new(0),
     };
     let streams = dev.query_pcm_info(stream_count);
     dev.streams = streams;
+    // Jack/chmap/control-element enumeration. Each query is a normal control
+    // request; a device that does not implement the family answers NOT_SUPP
+    // and the count stays zero (QEMU 11.1.4: all three are unimplemented).
+    let jacks = if jack_count > 0 { dev.query_jack_info(jack_count) } else { Vec::new() };
+    let chmaps = if chmap_count > 0 { dev.query_chmap_info(chmap_count) } else { Vec::new() };
+    let controls = if ctl_count > 0 { dev.query_ctl_info(ctl_count) } else { Vec::new() };
+    let (jack_total, chmap_total, ctl_total) = (jacks.len(), chmaps.len(), controls.len());
+    *dev.mixer.lock() = MixerState { jacks, chmaps, controls };
+    // Event queue: fill it with device-writable 8-byte slots. The device
+    // retires them as events arrive and `poll_events` re-posts them.
+    if let (Some(q), Some(buf)) = (event, DmaBuf::new(4096)) {
+        let mut ev = EventState { q, buf, posted: 0 };
+        ev.post_all();
+        dev.event = Some(SpinLock::new(ev));
+    }
     let dev = Arc::new(dev);
     // S16_LE at 48 kHz is what both backends advertise; a stream that does
     // not accept it is unusable here.
@@ -1000,6 +1457,10 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
         longname: String::from("Virtio Sound Device"),
         mixername: String::from("Virtio Mixer"),
         components: String::from("virtio-snd"),
+        // Empty until the ALSA control core can describe a virtio element:
+        // `ctl::ElementKind` is a closed enum with no virtio arm. The
+        // metadata is already enumerated (`jacks`/`chmaps`/`controls`) and
+        // exposed by this module's accessors; see SOUND-IMPL.md.
         elements: Vec::new(),
         pcms: Vec::from([Pcm {
             device: 0,
@@ -1012,10 +1473,13 @@ pub fn init_pci(bus: u8, device: u8, function: u8) -> bool {
     });
     *VIRTIO_SND.lock() = Some(dev);
     crate::println!(
-        "[virtio-snd] card {} registered (playback={:?} capture={:?})",
+        "[virtio-snd] card {} registered (playback={:?} capture={:?} jacks={} chmaps={} controls={})",
         number,
         pb_id,
-        cap_id
+        cap_id,
+        jack_total,
+        chmap_total,
+        ctl_total
     );
     true
 }

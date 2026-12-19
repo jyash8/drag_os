@@ -373,7 +373,8 @@ fn lookup_relative_to_checked_inner(
     let may_search = |dir: &dyn FileNode| -> Result<(), LookupError> {
         match &creds {
             Some(c) => {
-                if perm::check(&perm::perms_of(dir), c, perm::Access::Execute).is_allow() {
+                let perms = perm::perms_of(dir);
+                if perm::check(&perms, c, perm::Access::Execute).is_allow() {
                     Ok(())
                 } else {
                     Err(LookupError::Denied)
@@ -661,6 +662,20 @@ fn lookup_relative_to_checked_inner(
     }
 
     if clean == "proc/self/exe" {
+        // Report the process's real executable: the loader derives $ORIGIN
+        // and the library search directory from this path (XPCOMGlueLoad),
+        // so a hardcoded answer sends it to the wrong directory. Mirrors
+        // the procfs SelfExe node (fs/procfs.rs), which already uses
+        // exe_path; the fallback only covers an unset path.
+        if let Some(thread) = crate::tasks::current_thread() {
+            let proc_tmp = thread.lock().process.clone();
+            let p = proc_tmp.lock();
+            if !p.exe_path.is_empty() {
+                let path = p.exe_path.clone();
+                drop(p);
+                return lookup(&path).ok_or(LookupError::NotFound);
+            }
+        }
         return lookup("/bin/mywima").ok_or(LookupError::NotFound);
     }
 
@@ -711,6 +726,20 @@ fn lookup_relative_to_checked_inner(
             }),
             None => Err(LookupError::NotFound),
         };
+    }
+    // /proc/net/wireless: the 802.11 control surface (drivers/wifi). This is
+    // the only userspace entry point for scan results and association:
+    // reading the node runs one probe exchange (the synthetic medium in
+    // harness boots) and renders the link state plus the stored BSS table as
+    // text; writing it submits one small command (`scan`, `connect <bssid>`,
+    // `disconnect` -- see WifiScanNode). The procfs mount has no wireless
+    // entry, so this legacy arm is what resolves it; /proc/net's directory
+    // listing does not include it (kept scoped).
+    if clean == "proc/net/wireless" {
+        return Ok(VNode::FsNode {
+            node: Arc::new(WifiScanNode),
+            cursor: 0,
+        });
     }
     if clean.starts_with("proc/") {
         return Err(LookupError::NotFound);
@@ -859,6 +888,217 @@ pub fn dentry_clear() {
     let mut order = DENTRY_CACHE_ORDER.lock();
     cache.clear();
     order.clear();
+}
+
+/// `/proc/net/wireless`: the text view of the 802.11 scan table
+/// ([`crate::drivers::wifi`]) and the userspace control surface for the
+/// single `wlan0` interface.
+///
+/// A read at offset 0 first runs one scan, then renders the link state, the
+/// last command's error (if any) and the stored table through
+/// `wifi::write_scan_results`; later reads of the same descriptor only
+/// re-render. A scan failure is not a read error: a boot with no WiFi
+/// device, or hardware without a firmware transport, simply has an empty
+/// (or previous) table, and the text shows exactly that -- nothing is
+/// invented.
+///
+/// A write submits one command instead of storing file contents:
+///
+/// | command | effect |
+/// |---|---|
+/// | `scan` | run a scan now (the same exchange a read runs) |
+/// | `connect aa:bb:cc:dd:ee:ff` | associate with that BSSID (it must be in the last scan) |
+/// | `disconnect` | tear the association down |
+///
+/// Anything else is `EINVAL`. The command's errno is kept in
+/// [`WIFI_CMD_ERRNO`] and rendered by the next read, so a failed `connect`
+/// is visible in the node's text and not only in the write's return value.
+struct WifiScanNode;
+
+/// Last write command's errno for `/proc/net/wireless` (0 = none, or the
+/// last command succeeded).
+///
+/// Interface-wide state rather than a field of [`WifiScanNode`]: the dentry
+/// cache can hand the read fd a different node instance than the one the
+/// write fd used, while this describes the one `wlan0` (the same reasoning
+/// that keeps the link state in the driver, not in the proc node).
+static WIFI_CMD_ERRNO: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(0);
+
+/// Parse a `aa:bb:cc:dd:ee:ff` BSSID: exactly six two-digit hex octets.
+fn parse_bssid(text: &str) -> Option<[u8; 6]> {
+    let mut bssid = [0u8; 6];
+    let mut octets = text.split(':');
+    for byte in bssid.iter_mut() {
+        let octet = octets.next()?;
+        if octet.len() != 2 || !octet.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(octet, 16).ok()?;
+    }
+    if octets.next().is_some() {
+        return None;
+    }
+    Some(bssid)
+}
+
+/// A kernel [`Errno`](crate::errno::Errno) as the fs layer's error word: the
+/// negative errno a syscall returns, two's complement in `u64` (`EACCES` is
+/// `(-13i64) as u64`).
+fn fs_error(errno: crate::errno::Errno) -> u64 {
+    (-(errno.0 as i64)) as u64
+}
+
+/// Symbolic name of an errno this node can report (the grammar's `EINVAL`
+/// plus the driver's). The number is printed alongside, so an unnamed one
+/// stays unambiguous.
+fn errno_name(errno: i32) -> &'static str {
+    match errno {
+        e if e == crate::errno::EINVAL.0 => "EINVAL",
+        e if e == crate::errno::ENODEV.0 => "ENODEV",
+        e if e == crate::errno::ENOENT.0 => "ENOENT",
+        e if e == crate::errno::EALREADY.0 => "EALREADY",
+        e if e == crate::errno::ETIMEDOUT.0 => "ETIMEDOUT",
+        e if e == crate::errno::EACCES.0 => "EACCES",
+        e if e == crate::errno::EOPNOTSUPP.0 => "EOPNOTSUPP",
+        e if e == crate::errno::ENOTCONN.0 => "ENOTCONN",
+        _ => "error",
+    }
+}
+
+impl WifiScanNode {
+    /// Parse and run one command from a write buffer. `Errno` carries both
+    /// the grammar's `EINVAL` and the driver's answer, so every failure lands
+    /// in the same place (the status line and the write's return value).
+    fn command(offset: usize, buf: &[u8]) -> Result<(), crate::errno::Errno> {
+        // A command is the whole buffer at offset 0: there is no file body to
+        // extend, so a continued write is malformed, not a partial command.
+        if offset != 0 {
+            return Err(crate::errno::EINVAL);
+        }
+        let text = core::str::from_utf8(buf).map_err(|_| crate::errno::EINVAL)?;
+        let mut words = text.split_whitespace();
+        match words.next() {
+            Some("scan") if words.next().is_none() => crate::drivers::wifi::scan().map(|_| ()),
+            Some("disconnect") if words.next().is_none() => crate::drivers::wifi::disconnect(),
+            Some("connect") => {
+                let bssid = words.next().ok_or(crate::errno::EINVAL)?;
+                // A trailing word is not part of the grammar.
+                if words.next().is_some() {
+                    return Err(crate::errno::EINVAL);
+                }
+                let bssid = parse_bssid(bssid).ok_or(crate::errno::EINVAL)?;
+                crate::drivers::wifi::associate(bssid).map(|_| ())
+            }
+            _ => Err(crate::errno::EINVAL),
+        }
+    }
+
+    fn rendered() -> String {
+        use core::fmt::Write as _;
+        let mut out = String::new();
+        match crate::drivers::wifi::connected_bss() {
+            Some(bss) => {
+                let b = bss.bssid;
+                let _ = writeln!(
+                    out,
+                    "wlan0 connected {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    b[0], b[1], b[2], b[3], b[4], b[5]
+                );
+            }
+            None => out.push_str("wlan0 disconnected\n"),
+        }
+        let errno = WIFI_CMD_ERRNO.load(core::sync::atomic::Ordering::Acquire);
+        if errno != 0 {
+            let _ = writeln!(out, "last command failed: {} ({})", errno_name(errno), errno);
+        }
+        // The writer copies the table out under the scan lock and formats
+        // after releasing it, so this allocation never runs under a spinlock
+        // (AGENTS.md §1).
+        let _ = crate::drivers::wifi::write_scan_results(&mut out);
+        out
+    }
+}
+
+impl FileNode for WifiScanNode {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if offset == 0 {
+            // Read = scan: this node is the scan trigger (the `scan` write
+            // command does the same exchange). The error is deliberately
+            // dropped -- see the type comment; the radio exchange itself
+            // runs with no lock held.
+            let _ = crate::drivers::wifi::scan();
+        }
+        let text = Self::rendered();
+        if offset >= text.len() {
+            return Ok(0);
+        }
+        let n = core::cmp::min(text.len() - offset, buf.len());
+        buf[..n].copy_from_slice(&text.as_bytes()[offset..offset + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
+        match Self::command(offset, buf) {
+            Ok(()) => {
+                // A later successful command clears the previous failure.
+                WIFI_CMD_ERRNO.store(0, core::sync::atomic::Ordering::Release);
+                Ok(buf.len())
+            }
+            Err(errno) => {
+                WIFI_CMD_ERRNO.store(errno.0, core::sync::atomic::Ordering::Release);
+                Err(fs_error(errno))
+            }
+        }
+    }
+
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
+        Err(crate::arch::x86_64::syscalls::ENOTDIR)
+    }
+
+    fn create(
+        &self,
+        _name: &str,
+        _is_dir: bool,
+        _mode: u32,
+        _uid: u32,
+        _gid: u32,
+    ) -> Result<Arc<dyn FileNode>, u64> {
+        Err(crate::arch::x86_64::syscalls::EACCES)
+    }
+
+    fn truncate(&self, _size: usize) -> Result<(), u64> {
+        // Truncation is meaningless for a command node, and procfs ignores
+        // O_TRUNC: the shell's `echo ... >` open carries it, so accepting it
+        // is what lets the write through instead of failing the open EIO.
+        Ok(())
+    }
+
+    fn stat(&self) -> crate::arch::x86_64::syscalls::Stat {
+        let mut st = crate::arch::x86_64::syscalls::Stat::default();
+        st.st_mode = 0o100644; // S_IFREG | 0644: readable text, owner-writable command surface
+        st.st_nlink = 1;
+        st.st_blksize = 4096;
+        st
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn size(&self) -> usize {
+        // Deliberately 0: size() is consulted by stat and lseek(SEEK_END),
+        // and computing the real length would run a scan from paths that
+        // must stay side-effect free. read_at reports EOF itself.
+        0
+    }
+
+    fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
+        Err(crate::arch::x86_64::syscalls::ENOTDIR)
+    }
 }
 
 pub fn create(path: &str, is_dir: bool, mode: u32) -> Option<VNode> {

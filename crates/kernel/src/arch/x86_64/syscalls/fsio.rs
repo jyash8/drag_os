@@ -904,7 +904,14 @@ fn check_create_dir(path: &str, creds: &crate::fs::perm::Creds) -> u64 {
         Some(idx) if idx > 0 => &clean[..idx],
         _ => "/",
     };
-    let parent_node = match crate::fs::lookup_checked(parent) {
+    // lookup_checked resolves a relative path against the CWD, so the
+    // stripped parent ("run/user/0") must be re-anchored at "/" -- otherwise
+    // open(O_CREAT) fails EACCES whenever the process's cwd is not "/"
+    // (observed: login's session, cwd /root, could not create its Wayland
+    // socket in /run/user/0 while the same open worked from a cwd of /).
+    let mut parent_abs = alloc::string::String::from("/");
+    parent_abs.push_str(parent.trim_start_matches('/'));
+    let parent_node = match crate::fs::lookup_checked(&parent_abs) {
         Ok(crate::fs::vfs::VNode::FsNode { node, .. }) => node,
         Err(crate::fs::LookupError::Denied) => return EACCES,
         Err(_) => return ENOENT,
@@ -3568,7 +3575,7 @@ fn renameat_full_inner(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
     if old_full == new_full {
         return 0;
     }
-    match &old_vn {
+    let r = match &old_vn {
         crate::fs::vfs::VNode::FsNode { node, .. } => {
             if node.vfat_fs_ptr() != 0 {
                 let target_parent = match &new_parent {
@@ -3640,7 +3647,17 @@ fn renameat_full_inner(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
             }
         },
         _ => EPERM,
+    };
+    if r == 0 {
+        // A renamed/replaced entry keeps its pre-rename VNode in the dentry
+        // cache, whose vfat size/first_cluster atomics still answer stat/read.
+        // That is exactly the four vfat_probe failures (rename_old_gone,
+        // rename_replace_size, truncate_down_data, truncate_up_zeros with
+        // errno=0). Linux invalidates both paths on a successful rename.
+        crate::fs::dentry_remove(old_full);
+        crate::fs::dentry_remove(new_full);
     }
+    r
 }
 
 pub(super) fn sys_renameat2(oldfd: i32, oldpath: u64, newfd: i32, newpath: u64, flags: u32) -> u64 {
@@ -3845,8 +3862,10 @@ pub(super) fn sys_get_fb_info(arg1: u64) -> u64 {
             // next call retries idempotently, so ENOMEM is honest.
             return ENOMEM;
         }
+        // SAFETY: reload of the running CR3 preserving its PCID tag; a
+        // masked write_cr3(read_cr3()) would flush only PCID 0 (audit H2).
         unsafe {
-            write_cr3(read_cr3());
+            crate::arch::x86_64::cpu::flush_current_context();
         }
         // Address-space work is done: release mm-write before touching user
         // memory. The write below can still fault if a concurrent munmap

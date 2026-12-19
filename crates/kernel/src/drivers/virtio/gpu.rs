@@ -367,6 +367,47 @@ pub struct VirtioGpuUpdateCursor {
     pub _pad: u32,
 }
 
+/// Builds the `UPDATE_CURSOR` command (bind/hide an image at a position).
+///
+/// The hotspot is clamped to the cursor image: VirtIO-GPU caps it at 64x64
+/// (`<linux/virtio_gpu.h>`), so 63 is the last coordinate that can name a
+/// pixel, and an unclamped client value would otherwise claim an offset the
+/// image does not have.
+pub fn cursor_update_cmd(
+    resource_id: u32,
+    scanout_id: u32,
+    x: u32,
+    y: u32,
+    hot_x: u32,
+    hot_y: u32,
+) -> VirtioGpuUpdateCursor {
+    VirtioGpuUpdateCursor {
+        hdr: VirtioGpuCtrlHdr { hdr_type: VIRTIO_GPU_CMD_UPDATE_CURSOR, ..Default::default() },
+        // `scanout_id` belongs to the position, not to the command itself.
+        pos: VirtioGpuPosition { scanout_id, x, y, _pad: 0 },
+        resource_id,
+        hot_x: hot_x.min(63),
+        hot_y: hot_y.min(63),
+        _pad: 0,
+    }
+}
+
+/// Builds the `MOVE_CURSOR` command: reposition the already-bound cursor.
+///
+/// No resource and no hotspot travel -- the host keeps the image and hotspot
+/// from the last `UPDATE_CURSOR`, which is why this is a distinct command
+/// rather than an update with `resource_id = 0`.
+pub fn cursor_move_cmd(scanout_id: u32, x: u32, y: u32) -> VirtioGpuUpdateCursor {
+    VirtioGpuUpdateCursor {
+        hdr: VirtioGpuCtrlHdr { hdr_type: VIRTIO_GPU_CMD_MOVE_CURSOR, ..Default::default() },
+        pos: VirtioGpuPosition { scanout_id, x, y, _pad: 0 },
+        resource_id: 0,
+        hot_x: 0,
+        hot_y: 0,
+        _pad: 0,
+    }
+}
+
 /// Command struct: Query a capset's size/version.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -540,6 +581,157 @@ pub fn any_inflight() -> bool {
     INFLIGHT.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
+// ── Completion-classification instrumentation ───────────────────────────────
+//
+// Sizes the "unconfirmed completion" population before the resolution policy
+// changes (artifacts/virtgpu-parity/FIX-PLAN2.md #1). Counters only: an
+// unconfirmed completion still resolves as success today, and nothing here
+// feeds a decision. TEMP-DIAG -- remove with the other submit traces once the
+// policy lands.
+//
+// Population: fence-bearing completions drained by `reap_all_completions`
+// (`requested != 0`). A submit that its own synchronous waiter consumed never
+// reaches the reaper and is not counted; the question the policy asks is about
+// the async path, which is exactly what the reaper sees.
+pub static REAP_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The host echoed the exact fence id we requested (OK response).
+pub static REAP_CONFIRMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// OK response with no echo at all (no FLAG_FENCE, or fence id 0).
+pub static REAP_UNCONFIRMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// OK response carrying FLAG_FENCE and a *different* nonzero fence id.
+pub static REAP_ECHO_MISMATCH: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// The used-ring entry said the host wrote zero bytes (no response at all).
+pub static REAP_USED_LEN_ZERO: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// The host echoed a fence but a different ctx_id than the head requested.
+pub static REAP_CTX_MISMATCH: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Sum of all counters at the last printed line. Every counter is monotonic,
+/// so the sum changes iff at least one of them did -- a change detector that
+/// costs no extra atomic per event.
+static REAP_DIAG_SUM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Classify one drained completion into the counters above.
+///
+/// Mirrors the resolution branches in `reap_all_completions` (same
+/// conditions) -- that is the point: the counters describe the population the
+/// policy decision will act on. `ok` is `classify_response(hdr_type) ==
+/// RespClass::OkNoData`; `req_ctx` is the head's recorded context, read before
+/// the reaper clears it.
+fn note_retired(
+    ok: bool,
+    requested: u64,
+    echo_flags: u32,
+    echo_id: u64,
+    echo_ctx: u32,
+    req_ctx: u32,
+    used_len: u32,
+) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if requested == 0 {
+        return;
+    }
+    REAP_SEEN.fetch_add(1, Relaxed);
+    if used_len == 0 {
+        REAP_USED_LEN_ZERO.fetch_add(1, Relaxed);
+    }
+    // QEMU copies ctx_id into the response only when the request carried
+    // FLAG_FENCE (virtio-gpu.c:175-179), so a ctx comparison is meaningful
+    // only when the response echoes the flag. Checked before the id
+    // comparison: a matching id from a foreign context is exactly the
+    // stale-response shape this corroboration is for.
+    let echoed = echo_flags & VIRTIO_GPU_FLAG_FENCE != 0;
+    if echoed && echo_ctx != req_ctx {
+        REAP_CTX_MISMATCH.fetch_add(1, Relaxed);
+    }
+    if !ok {
+        // Error-status class: it has no counter of its own; the diag derives
+        // it as `seen - (confirmed + unconfirmed + mismatch)`.
+        return;
+    }
+    if echoed && echo_id == requested {
+        REAP_CONFIRMED.fetch_add(1, Relaxed);
+    } else if echoed && echo_id != 0 {
+        REAP_ECHO_MISMATCH.fetch_add(1, Relaxed);
+    } else {
+        REAP_UNCONFIRMED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Print the counters when they changed since the last print.
+///
+/// Called from `virtgpu::reap_gpu_fences` -- the existing periodic site (1 ms
+/// timer tick; the parked waiter and the pre-submit path re-run it
+/// opportunistically). Silent unless a completion was classified, so an idle
+/// desktop produces nothing.
+pub fn print_completion_diag() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let seen = REAP_SEEN.load(Relaxed);
+    let confirmed = REAP_CONFIRMED.load(Relaxed);
+    let unconfirmed = REAP_UNCONFIRMED.load(Relaxed);
+    let mismatch = REAP_ECHO_MISMATCH.load(Relaxed);
+    let len0 = REAP_USED_LEN_ZERO.load(Relaxed);
+    let ctx_mismatch = REAP_CTX_MISMATCH.load(Relaxed);
+    let sum = seen + confirmed + unconfirmed + mismatch + len0 + ctx_mismatch;
+    let last = REAP_DIAG_SUM.load(Relaxed);
+    // Compare-exchange so exactly one CPU prints a given change; a loser
+    // prints nothing (the winner's line already covers it).
+    if sum == last || REAP_DIAG_SUM.compare_exchange(last, sum, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    // The four resolution classes are mutually exclusive and sum to `seen`.
+    let failed = seen.saturating_sub(confirmed + unconfirmed + mismatch);
+    crate::dprintln!(
+        "[reap-stat] seen={} confirmed={} unconfirmed={} mismatch={} failed={} len0={} ctx_mismatch={}",
+        seen,
+        confirmed,
+        unconfirmed,
+        mismatch,
+        failed,
+        len0,
+        ctx_mismatch
+    );
+}
+
+// ── Vblank clock ─────────────────────────────────────────────────────────────
+//
+// The display has no vblank IRQ. The DRM core queues a vblank event at flip
+// time (`drm/mod.rs:queue_flip_event`), and that is the only vblank edge the
+// system has -- so it doubles as the clock: the event sequence is the vblank
+// counter and the event timestamp is the vblank time. `record_vblank` is
+// called from there; `current_vblank` is read by WAIT_VBLANK
+// (`drm/virtgpu.rs`), which reports it without ever blocking.
+static VBLANK_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+static VBLANK_TIMESTAMP_NS: core::sync::atomic::AtomicI64 =
+    core::sync::atomic::AtomicI64::new(0);
+
+/// Record one vblank edge: the DRM event sequence and its timestamp (ns).
+///
+/// Timestamp first, then the sequence with `Release`, so a reader that sees
+/// sequence N with `Acquire` also sees that edge's timestamp -- never a newer
+/// sequence paired with an older time.
+pub fn record_vblank(sequence: u32, timestamp_ns: i64) {
+    VBLANK_TIMESTAMP_NS.store(timestamp_ns, Ordering::Relaxed);
+    VBLANK_SEQUENCE.store(sequence, Ordering::Release);
+}
+
+/// `(sequence, tv_sec, tv_usec)` of the last recorded vblank edge.
+///
+/// `(0, 0, 0)` before the first flip: there has been no vblank yet, and
+/// inventing one from the wall clock would be a lie a client could not
+/// distinguish from a missed frame.
+pub fn current_vblank() -> (u32, i64, i64) {
+    let sequence = VBLANK_SEQUENCE.load(Ordering::Acquire);
+    let ns = VBLANK_TIMESTAMP_NS.load(Ordering::Relaxed);
+    (
+        sequence,
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000) / 1000,
+    )
+}
+
 pub struct VirtioGpuDriver {
     /// MMIO virtual address of GPU config space
     pub config_bar: usize,
@@ -562,12 +754,13 @@ pub struct VirtioGpuDriver {
     pub has_blob_alignment: bool,
     /// Alignment the host requires of blob sizes.
     ///
-    /// Upstream reads this from `struct virtio_gpu_config.blob_alignment` in
-    /// PCI config space. We do not read virtio_gpu_config at all, so we cannot
-    /// report the host's number. Rather than fabricate one, this is the
-    /// alignment *we* guarantee and enforce in `RESOURCE_CREATE_BLOB`: guest
-    /// blob sizes are rounded to a page, because that is the granularity the
-    /// backing allocator can actually honour.
+    /// Read from the 5th `__le32` of `struct virtio_gpu_config`
+    /// (`<linux/virtio_gpu.h>`: events_read, events_clear, num_scanouts,
+    /// num_capsets, blob_alignment -- offset 16) when
+    /// `VIRTIO_GPU_F_BLOB_ALIGNMENT` was negotiated. A host that reports 0,
+    /// a non-power-of-two, or a sub-page value gets the page fallback: guest
+    /// blob backing is page-granular, so 4096 is the alignment we can always
+    /// honour and any larger host value is rounded up to by the client.
     pub blob_alignment: u32,
     /// Host negotiated VIRTIO_GPU_F_EDID
     pub has_edid: bool,
@@ -680,6 +873,25 @@ fn find_shared_memory_cap(addr: &PciAddress) -> Option<(u8, u32, u32)> {
     None
 }
 
+/// Effective blob alignment: the host's reported value when it is usable,
+/// the page size otherwise.
+///
+/// `VIRTIO_GPU_F_BLOB_ALIGNMENT` makes `virtio_gpu_config.blob_alignment`
+/// meaningful, but a device may still report 0 (no opinion), a
+/// non-power-of-two (unusable: alignment is applied with a modulo / mask),
+/// or a sub-page value (dishonest: every guest blob backing is allocated in
+/// whole pages). All three fall back to 4096 -- the alignment this driver
+/// guaranteed before it read the config at all -- so a malformed config can
+/// never be *stricter* than what the backing allocator can honour, nor
+/// looser than a page.
+fn blob_align(has_blob_alignment: bool, cfg: u32) -> u32 {
+    if has_blob_alignment && cfg >= 4096 && cfg.is_power_of_two() {
+        cfg
+    } else {
+        4096
+    }
+}
+
 impl VirtioGpuDriver {
     /// Probes and initializes a VirtIO-GPU device at the given PCI address.
     ///
@@ -705,7 +917,7 @@ impl VirtioGpuDriver {
             get_bar(common_cap.bar)?.0 + u64::from(common_cap.offset),
         ));
         let notify = VirtAddr::new(get_bar(notify_cap.bar)?.0 + u64::from(notify_cap.offset));
-        let _device_cfg = VirtAddr::new(get_bar(device_cap.bar)?.0 + u64::from(device_cap.offset));
+        let device_cfg = VirtAddr::new(get_bar(device_cap.bar)?.0 + u64::from(device_cap.offset));
 
         unsafe { common.write_u8(REG_DEVICE_STATUS, STATUS_ACKNOWLEDGE) };
 
@@ -802,6 +1014,18 @@ impl VirtioGpuDriver {
 
         let notify_addr = notify.0 as usize;
         let config_bar = pci_addr.map_bar(0).ok().map(|(v, _)| v.0 as usize).unwrap_or(0);
+        // `virtio_gpu_config.blob_alignment` is the 5th le32 (offset 16) of the
+        // device-config structure -- the same layout Linux reads in
+        // virtio_gpu_init. Only read it when the device offered the feature:
+        // a spec-gated field does not exist on a device without it.
+        let cfg_blob_alignment = if want & VIRTIO_GPU_F_BLOB_ALIGNMENT != 0 {
+            // SAFETY: `device_cfg` names this device's virtio_gpu_config
+            // (CAP_DEVICE_CFG), mapped above; offset 16 is that struct's
+            // blob_alignment word, and the read is a single aligned u32.
+            unsafe { read_volatile((device_cfg.0 + 16) as *const u32) }
+        } else {
+            0
+        };
 
         let mut driver = VirtioGpuDriver {
             config_bar,
@@ -810,8 +1034,10 @@ impl VirtioGpuDriver {
             height: 0,
             has_resource_blob: want & VIRTIO_GPU_F_RESOURCE_BLOB != 0,
             has_blob_alignment: want & VIRTIO_GPU_F_BLOB_ALIGNMENT != 0,
-            // Page alignment: what we actually enforce on blob sizes.
-            blob_alignment: 4096,
+            // Host-reported alignment when the feature is negotiated; the
+            // page fallback when it is absent or the reported value is
+            // unusable (0, non-power-of-two, sub-page).
+            blob_alignment: blob_align(want & VIRTIO_GPU_F_BLOB_ALIGNMENT != 0, cfg_blob_alignment),
             has_edid: want & VIRTIO_GPU_F_EDID != 0,
             has_virgl: want & VIRTIO_GPU_F_VIRGL != 0,
             has_context_init: true,
@@ -1594,9 +1820,13 @@ impl VirtioGpuDriver {
         // FIFO drain (Linux's reclaim_list walk): completions are reported
         // in the order the host retired them, not descriptor-number order.
         loop {
-            let head = match self.ctrl_queue.as_mut() {
+            // `used_len` is the device-written response size for this head.
+            // Kept (it used to be dropped) because it is evidence the
+            // classification needs: 0 means the host wrote no response at
+            // all, so any header read from the slot is stale.
+            let (head, used_len) = match self.ctrl_queue.as_mut() {
                 Some(q) => match q.pop_retired() {
-                    Some((h, _len)) => h,
+                    Some((h, len)) => (h, len),
                     None => break,
                 },
                 None => break,
@@ -1609,6 +1839,10 @@ impl VirtioGpuDriver {
                 continue;
             }
             let requested = self.head_fence[i];
+            // The context this command was submitted on, read before the
+            // bookkeeping below clears it: the instrumentation corroborates
+            // the host's ctx echo against it.
+            let req_ctx = self.head_ctx[i];
             // Read the response from THIS head's private slot. Reading the
             // shared one would report whichever command last used it.
             // Safety: `head` was allocated to exactly this command and pop
@@ -1620,7 +1854,8 @@ impl VirtioGpuDriver {
                 },
                 None => VirtioGpuCtrlHdr::default(),
             };
-            if classify_response(resp.hdr_type) == RespClass::OkNoData {
+            let ok = classify_response(resp.hdr_type) == RespClass::OkNoData;
+            if ok {
                 // Only the id WE asked for may enter the cascade. The host
                 // echoes the command header's fence id; a mismatch (or an echo
                 // for a command that requested none) would let a foreign or
@@ -1635,8 +1870,8 @@ impl VirtioGpuDriver {
                 } else if requested != 0 {
                     if resp.fence_id != 0 && resp.fence_id != requested {
                         crate::dprintln!(
-                            "[reap] head={} fence echo mismatch requested={} got={}",
-                            i, requested, resp.fence_id
+                            "[reap] head={} fence echo mismatch requested={} got={} req_ctx={} echo_ctx={} used_len={} flags={:#x}",
+                            i, requested, resp.fence_id, req_ctx, resp.ctx_id, used_len, resp.flags
                         );
                     }
                     unconfirmed_ok.push(requested);
@@ -1644,6 +1879,16 @@ impl VirtioGpuDriver {
             } else if requested != 0 {
                 failed.push(requested);
             }
+            // Counters only -- behaviour above is unchanged.
+            note_retired(
+                ok,
+                requested,
+                resp.flags,
+                resp.fence_id,
+                resp.ctx_id,
+                req_ctx,
+                used_len,
+            );
             // Retired either way: a host error still consumed the descriptor, so
             // leaving it counted would strand the counter above zero forever and
             // make every later tick take the slow path for nothing.
@@ -1949,23 +2194,35 @@ impl VirtioGpuDriver {
 
     /// Shows/updates the hardware cursor: binds `resource_id` to `scanout_id`
     /// and positions it at (x, y). resource_id=0 hides the cursor.
+    ///
+    /// Legacy entry point: `MODE_CURSOR` carries no hotspot, so this sends
+    /// (0,0) -- exactly what Linux's legacy path does when the plane state has
+    /// no hotspot. `MODE_CURSOR2` callers use
+    /// [`update_cursor_with_hotspot`](Self::update_cursor_with_hotspot).
     pub fn update_cursor(&mut self, resource_id: u32, scanout_id: u32, x: u32, y: u32) -> bool {
+        self.update_cursor_with_hotspot(resource_id, scanout_id, x, y, 0, 0)
+    }
+
+    /// Shows/updates the hardware cursor with an explicit hotspot.
+    ///
+    /// `hot_x`/`hot_y` are the active pixel inside the cursor image, as
+    /// `drm_mode_cursor2` carries them (and as Linux's plane state does). They
+    /// are clamped to the image: VirtIO-GPU caps the cursor at 64x64, so 63 is
+    /// the last valid coordinate, and a hotspot outside the image would point
+    /// the pointer at nothing.
+    pub fn update_cursor_with_hotspot(
+        &mut self,
+        resource_id: u32,
+        scanout_id: u32,
+        x: u32,
+        y: u32,
+        hot_x: u32,
+        hot_y: u32,
+    ) -> bool {
         if self.cursor_queue.is_none() {
             return false;
         }
-        let cmd = VirtioGpuUpdateCursor {
-            hdr: VirtioGpuCtrlHdr { hdr_type: VIRTIO_GPU_CMD_UPDATE_CURSOR, ..Default::default() },
-            // `scanout_id` belongs to the position, and the hotspot is the
-            // cursor's active pixel. Both are read by the host; the previous
-            // layout put scanout_id where hot_x belongs and sent 8 bytes too
-            // few, so the host decoded every cursor update from misaligned
-            // fields.
-            pos: VirtioGpuPosition { scanout_id, x, y, _pad: 0 },
-            resource_id,
-            hot_x: 0,
-            hot_y: 0,
-            _pad: 0,
-        };
+        let cmd = cursor_update_cmd(resource_id, scanout_id, x, y, hot_x, hot_y);
         match self.send_cursor_command(&cmd) {
             Some(r) if classify_response(r.hdr_type) == RespClass::OkNoData => true,
             Some(r) => {
@@ -1984,16 +2241,7 @@ impl VirtioGpuDriver {
         if self.cursor_queue.is_none() {
             return false;
         }
-        let cmd = VirtioGpuUpdateCursor {
-            hdr: VirtioGpuCtrlHdr { hdr_type: VIRTIO_GPU_CMD_MOVE_CURSOR, ..Default::default() },
-            // MOVE_CURSOR carries no resource: the host keeps the image bound
-            // by the previous UPDATE_CURSOR and only the position travels.
-            pos: VirtioGpuPosition { scanout_id, x, y, _pad: 0 },
-            resource_id: 0,
-            hot_x: 0,
-            hot_y: 0,
-            _pad: 0,
-        };
+        let cmd = cursor_move_cmd(scanout_id, x, y);
         matches!(self.send_cursor_command(&cmd),
             Some(r) if classify_response(r.hdr_type) == RespClass::OkNoData)
     }
@@ -2395,8 +2643,14 @@ pub fn probe_rows(
         None
     }
 
-    pub fn transfer_from_host_3d(
+    /// Transfers data from a 3D host resource to guest memory, naming the
+    /// context the resource is attached to.
+    ///
+    /// `ctx_id` is what the host uses to resolve the resource; 0 never names a
+    /// context (ids start at 1) and is only the legacy wrapper's value.
+    pub fn transfer_from_host_3d_ctx(
         &mut self,
+        ctx_id: u32,
         resource_id: u32,
         box_: VirtioGpuBox,
         offset: u64,
@@ -2407,6 +2661,10 @@ pub fn probe_rows(
         self.ensure_bufs(core::mem::size_of::<VirtioGpuTransferHost3d>(), 64);
         let mut cmd = VirtioGpuTransferHost3d::default();
         cmd.hdr.hdr_type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D;
+        // The context the resource is attached to, exactly as the to-host
+        // direction already names it. QEMU forwards this to virglrenderer as
+        // the transfer's context.
+        cmd.hdr.ctx_id = ctx_id;
         cmd.resource_id = resource_id;
         cmd.box_ = box_;
         cmd.offset = offset;
@@ -2431,6 +2689,24 @@ pub fn probe_rows(
             Some(resp) => classify_response(resp.hdr_type) == RespClass::OkNoData,
             None => false,
         }
+    }
+
+    /// Legacy `TRANSFER_FROM_HOST_3D` without a context id (ctx 0).
+    ///
+    /// Kept for the scanout readback path (`drm/mod.rs`) and the shadow
+    /// experiment (`virtgpu_plane.rs`), which have no rendering context at
+    /// hand. The virtgpu transfer ioctl uses
+    /// [`transfer_from_host_3d_ctx`](Self::transfer_from_host_3d_ctx).
+    pub fn transfer_from_host_3d(
+        &mut self,
+        resource_id: u32,
+        box_: VirtioGpuBox,
+        offset: u64,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+    ) -> bool {
+        self.transfer_from_host_3d_ctx(0, resource_id, box_, offset, level, stride, layer_stride)
     }
 
     /// Submits a raw 3D command stream (VirGL Gallium / Venus Vulkan) to a rendering context.
@@ -2825,5 +3101,60 @@ pub fn probe_rows(
         ];
         let (ok, _) = self.submit_3d(ctx_id, 0, cmd.as_ptr() as u64, core::mem::size_of_val(&cmd), None);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_align_falls_back_on_unusable_config() {
+        // No feature: the field is not meaningful, whatever it says.
+        assert_eq!(blob_align(false, 65536), 4096);
+        assert_eq!(blob_align(false, 0), 4096);
+        // Feature negotiated but the host has no usable opinion.
+        assert_eq!(blob_align(true, 0), 4096, "0 means 'no opinion'");
+        assert_eq!(blob_align(true, 3), 4096, "not a power of two");
+        assert_eq!(blob_align(true, 1), 4096, "smaller than the page we allocate in");
+        assert_eq!(blob_align(true, 2048), 4096, "smaller than the page we allocate in");
+        // A real host value is used verbatim; 4096 stays 4096.
+        assert_eq!(blob_align(true, 4096), 4096);
+        assert_eq!(blob_align(true, 65536), 65536);
+    }
+
+    #[test]
+    fn cursor_update_carries_hotspot() {
+        let c = cursor_update_cmd(7, 0, 10, 20, 3, 4);
+        assert_eq!(c.hdr.hdr_type, VIRTIO_GPU_CMD_UPDATE_CURSOR);
+        assert_eq!((c.pos.x, c.pos.y), (10, 20));
+        assert_eq!(c.resource_id, 7);
+        assert_eq!((c.hot_x, c.hot_y), (3, 4), "the hotspot must reach the wire command");
+    }
+
+    #[test]
+    fn cursor_update_clamps_hotspot_to_image() {
+        // VirtIO-GPU caps the cursor at 64x64: 63 is the last valid pixel.
+        let c = cursor_update_cmd(1, 0, 0, 0, 64, u32::MAX);
+        assert_eq!((c.hot_x, c.hot_y), (63, 63));
+    }
+
+    #[test]
+    fn cursor_move_carries_no_resource_or_hotspot() {
+        let c = cursor_move_cmd(2, 5, 6);
+        assert_eq!(c.hdr.hdr_type, VIRTIO_GPU_CMD_MOVE_CURSOR);
+        assert_eq!((c.pos.scanout_id, c.pos.x, c.pos.y), (2, 5, 6));
+        assert_eq!(c.resource_id, 0);
+        assert_eq!((c.hot_x, c.hot_y), (0, 0));
+    }
+
+    #[test]
+    fn vblank_clock_reports_last_recorded_edge() {
+        // 1.234567890 s -> seq 7, 1 s, 234567 us.
+        record_vblank(7, 1_234_567_890);
+        assert_eq!(current_vblank(), (7, 1, 234_567));
+        // Later edge: the counter and the timestamp move together.
+        record_vblank(8, 2_000_000_001);
+        assert_eq!(current_vblank(), (8, 2, 0));
     }
 }

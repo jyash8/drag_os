@@ -184,9 +184,18 @@ pub fn release(inode: u64, page_offset: u64) {
 }
 
 /// Write back every cached page of `inode` with page offset in
-/// [start_off, end_off) to its backing node (msync path). Frames are
-/// collected under the lock, written with the lock dropped (node
-/// write_at takes leaf locks), then dirty flags cleared.
+/// [start_off, end_off) to its backing node (msync path).
+///
+/// Each frame carries a writeback reference for the duration of its
+/// write: taken UNDER the cache lock next to the collection (a second
+/// lock acquisition would leave exactly the window this closes),
+/// carried across the unlocked `node.write_at` (which takes leaf locks
+/// and may park), dropped only after the write and the dirty clear.
+/// `evict_lru` frees entries only at refcount == 1 (the residency ref
+/// alone) and re-checks that under the same lock, so a concurrent
+/// munmap dropping the last PTE ref plus an eviction can no longer
+/// free/reuse the frame under the write -- the UAF / write-after-free
+/// into the backing file of DSOCACHE-RCA finding #2.
 pub fn writeback_range(inode: u64, start_off: u64, end_off: u64) {
     let entries: Vec<(u64, PhysAddr, Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>)> = {
         let cache = DSO_CACHE.lock();
@@ -195,19 +204,37 @@ pub fn writeback_range(inode: u64, start_off: u64, end_off: u64) {
             // msync writeback is for MAP_SHARED pages only (Linux msync
             // on a private mapping flushes nothing).
             .filter(|((ino, off), e)| *ino == inode && *off >= start_off && *off < end_off && e.shared)
-            .map(|((_, off), e)| (*off, e.frame, e.node.clone()))
+            .map(|((_, off), e)| {
+                // Writeback reference UNDER the cache lock, like
+                // lookup_and_retain/retain: eviction selects (phase 1)
+                // and removes (phase 3) only at refcount == 1 under this
+                // same lock, so it can never observe this entry as cold
+                // between collection and write.
+                crate::memory::frame::page_ref_add(e.frame.0 >> 12, 1);
+                (*off, e.frame, e.node.clone())
+            })
             .collect()
     };
     for (off, frame, node) in entries {
         if let Some(node) = &node {
             let buf = unsafe {
+                // SAFETY: the writeback reference taken above keeps the
+                // frame allocated and unreusable for as long as it is
+                // held -- eviction frees only at refcount == 1 and the
+                // frame allocator's free paths require that too -- and
+                // HHDM maps all of physical memory, so frame+HHDM_BASE
+                // is a valid PAGE_SIZE readable window.
                 core::slice::from_raw_parts((frame.0 + HHDM_BASE.0) as *const u8, PAGE_SIZE as usize)
             };
             let _ = node.write_at(off as usize, buf);
         }
         if let Some(e) = DSO_CACHE.lock().get_mut(&(inode, off)) {
-            e.dirty = false;
+            if e.frame == frame {
+                e.dirty = false;
+            }
         }
+        // Drop the writeback reference only after the write completed.
+        crate::memory::frame::page_ref_sub(frame.0 >> 12);
     }
 }
 
@@ -218,9 +245,10 @@ pub fn cache_len() -> usize {
 
 /// cachestat(2) counters for one file's page range. Only `nr_cache` and
 /// (structurally, since nothing ever sets CachedPage.dirty) `nr_dirty`
-/// are real; the remaining fields are untracked zeros: there is no
-/// writeback-in-flight state (writes are synchronous inside
-/// `node.write_at`), and eviction keeps no shadow history.
+/// are real; the remaining fields are untracked zeros: writes are
+/// synchronous inside `node.write_at` (an in-flight writeback pins its
+/// frames with a refcount, but that is not reported here), and eviction
+/// keeps no shadow history.
 #[derive(Default)]
 pub struct CachestatCounts {
     pub nr_cache: u64,

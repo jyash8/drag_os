@@ -22,37 +22,6 @@ use crate::arch::sync::spinlock::SpinLock;
 use crate::arch::x86_64::pci::{self, PciAddress};
 use crate::drivers::virtio::DmaBuf;
 
-// ponytail: TEMP-DIAG counters for the bottom-up input chain — same idea as
-// ps2_mouse: first counter that stops climbing tells us where the break is.
-// decode_mouse and decode_tablet increment REPORT_COUNT on success and
-// REPORT_DROP on short packets.
-pub static REPORT_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static REPORT_DROP: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static MOUSE_REPORT_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static MOUSE_REPORT_DROP: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static TABLET_REPORT_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static TABLET_REPORT_DROP: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static KBD_REPORT_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-pub static KBD_REPORT_DROP: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-// ponytail: TEMP-DIAG chain-of-custody for the silent tablet death: last
-// tick ANY event-ring entry was seen, last tick an int-endpoint completion
-// succeeded, and total refill doorbells rung. One post-stall snapshot shows
-// exactly which link breaks (controller stops writing events vs driver
-// stops re-arming). Remove after root cause.
-pub static XHCI_EVT_TICK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-pub static XHCI_OK_TICK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-pub static XHCI_REARM: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::VirtAddr;
 
@@ -722,10 +691,16 @@ impl Xhci {
             self.event_cycle ^= 1;
         }
         // Advance ERDP (64-bit split regs) so the host can reuse entries.
+        // Bit 3 (EHB) must be written as 1 to clear Event Handler Busy:
+        // the controller will not raise the next interrupt while EHB stays
+        // set (QEMU's xhci_intr_raise refuses), which made MSI-X effectively
+        // one-shot after the first event -- later draining then depended on
+        // the idle-loop poll and a busy compositor could starve it,
+        // mimicking a dead keyboard. ERDP is 64-byte aligned, so the address
+        // bits below 4 are zero and OR-ing EHB in is exact.
         let erdp = self.event_ring.phys().0 + (self.event_idx * 16) as u64;
-        self.wr32(self.rt_base + RT_IR0 + IR_ERDP, erdp as u32);
+        self.wr32(self.rt_base + RT_IR0 + IR_ERDP, (erdp as u32) | 8);
         self.wr32(self.rt_base + RT_IR0 + IR_ERDP + 4, (erdp >> 32) as u32);
-        XHCI_EVT_TICK.store(crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
         Some((param, status, control))
     }
 
@@ -805,12 +780,13 @@ impl Xhci {
                 self.isoc_in_complete(slot, param, status);
                 continue;
             }
-            XHCI_OK_TICK.store(crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
-            // Deliver report, then refill the ring.
+            // Deliver report, then refill the ring. The refill stays OUTSIDE
+            // the delivery guard: re-arming must never depend on the device
+            // lookup or on the decode path succeeding.
             if let Some(Some(dev)) = self.devices.get_mut(slot) {
                 dev.deliver_report();
-                self.refill_int_ring(slot as u8);
             }
+            self.refill_int_ring(slot as u8);
         }
     }
 
@@ -844,6 +820,20 @@ impl Xhci {
         }
         if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
             crate::dprintln!("[XHCI] async cc={} ({}) slot={} ep={}", cc, cc_name(cc), slot, ep_id);
+            // This event is consumed here; drain_events will never see it
+            // again. Recover and re-arm the interrupt endpoint now (gated on
+            // its DCI, so an isoc error never SET_DEQs the int ring), or a
+            // halted HID endpoint stays silent with an empty ring forever.
+            // RESET_EP nukes the pending transfer, so this cannot recurse
+            // without bound.
+            let int = self.devices.get(slot).and_then(|d| d.as_ref())
+                .and_then(|d| d.int_ring.as_ref().map(|r| (d.int_ep_addr, r.deq_with_cycle())));
+            if let Some((addr, deq)) = int {
+                if ep_id as u32 == 2 * (addr & 0x0F) as u32 + 1 {
+                    self.recover_ep(slot as u8, ep_id as u32, deq);
+                    self.refill_int_ring(slot as u8);
+                }
+            }
             return;
         }
         if is_isoc_out {
@@ -872,7 +862,6 @@ impl Xhci {
         ring.push_trb(buf_phys, dev.report_len as u32, (TRB_NORMAL << 10) | F_IOC);
         let db = ((ep_addr & 0x0F) as u32) * 2 + 1;
         self.doorbell(slot as u32, db);
-        XHCI_REARM.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Clear a HALT on an endpoint: RESET_ENDPOINT, then SET_DEQUEUE_POINTER
@@ -2393,7 +2382,7 @@ fn attach_msc(
         dev.bulk_in_addr = in_addr;
         dev.bulk_out_addr = out_addr;
     }
-    let params = match super::msc::probe(hc, slot, in_dci as u32, out_dci as u32) {
+    let mut params = match super::msc::probe(hc, slot, in_dci as u32, out_dci as u32) {
         Some(p) => p,
         None => {
             crate::dprintln!("[USB-MSC] slot {}: SCSI probe failed", slot);
@@ -2408,6 +2397,9 @@ fn attach_msc(
         let d = hc.devices[slot as usize].as_ref().unwrap();
         (d.vid, d.pid)
     };
+    // The BOT reset class request addresses the mass-storage interface:
+    // probe() cannot know it, attach_msc does.
+    params.iface = iface;
     if let Some(dev) = hc.devices[slot as usize].as_mut() {
         dev.kind = DevKind::MassStorage;
         dev.msc = Some(params);
@@ -2703,7 +2695,6 @@ fn decode_layout(dev: &mut UsbDevice, report: &[u8], layout: &ReportLayout) {
 
     // Process keyboard events
     if has_kbd_fields || layout.has_keyboard {
-        KBD_REPORT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let modifiers: [(u8, u16); 8] = [
             (1 << 0, 29),  // LCtrl
             (1 << 1, 42),  // LShift
@@ -2739,12 +2730,6 @@ fn decode_layout(dev: &mut UsbDevice, report: &[u8], layout: &ReportLayout) {
 
     // Process pointer events (mouse / tablet)
     if has_pointer_fields || layout.has_pointer {
-        if layout.is_absolute || abs_x.is_some() || abs_y.is_some() {
-            TABLET_REPORT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        } else {
-            MOUSE_REPORT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-
         // Buttons
         let edges: [(u8, u16); 5] = [
             (1 << 0, BTN_LEFT),
@@ -2855,10 +2840,8 @@ fn push_char(c: char) {
     crate::tty::dispatch(action, vt);
 }fn decode_keyboard(dev: &mut UsbDevice, report: &[u8]) {
     if report.len() < 8 {
-        KBD_REPORT_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
-    KBD_REPORT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     const EV_KEY: u16 = 1;
     const MOD_LSHIFT: u8 = 1 << 1;
     const MOD_RSHIFT: u8 = 1 << 5;
@@ -2867,7 +2850,6 @@ fn push_char(c: char) {
     let keys: [u8; 6] = [
         report[2], report[3], report[4], report[5], report[6], report[7],
     ];
-
     // HID modifier bits → Linux keycodes
     // (LCtrl=29, LShift=42, LAlt=56, LGUI=125, RCtrl=97, RShift=54, RAlt=100, RGUI=126).
     let modifiers: [(u8, u16); 8] = [
@@ -2911,10 +2893,8 @@ fn push_char(c: char) {
 /// Converted to relative evdev deltas so consumers see uniform events.
 fn decode_tablet(dev: &mut UsbDevice, report: &[u8]) {
     if report.len() < 5 {
-        TABLET_REPORT_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
-    TABLET_REPORT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     const EV_KEY: u16 = 1;
     const EV_REL: u16 = 2;
     const BTN_LEFT: u16 = 0x110;
@@ -2974,10 +2954,8 @@ fn decode_tablet(dev: &mut UsbDevice, report: &[u8]) {
 
 fn decode_mouse(dev: &mut UsbDevice, report: &[u8]) {
     if report.is_empty() {
-        MOUSE_REPORT_DROP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
-    MOUSE_REPORT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     const EV_KEY: u16 = 1;
     const EV_REL: u16 = 2;
     let buttons = report[0] & 0x07;
@@ -3229,6 +3207,9 @@ pub fn service_hotplug() {
         Some(h) => h,
         None => return,
     };
+    // Slots torn down by this pass: their MSC registry entries are
+    // tombstoned after the XHCI guard is dropped (lock order MSC -> XHCI).
+    let mut removed_slots: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     for port in 0..hc.max_ports {
         let connected = hc.portsc(port) & PSC_CCS != 0;
         let slot = hc
@@ -3249,6 +3230,7 @@ pub fn service_hotplug() {
                         st.started = false;
                     }
                 }
+                removed_slots.push(s as u8);
                 let _ = hc.submit_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | (s as u32) << 24);
                 if let Some(d) = hc.devices[s].take() {
                     if d.evdev_minor != usize::MAX {
@@ -3274,6 +3256,9 @@ pub fn service_hotplug() {
         }
     }
     drop(guard);
+    for s in removed_slots {
+        crate::drivers::usb::msc::unregister_slot(s);
+    }
     crate::drivers::usb::msc::register_pending_from_xhci();
     crate::drivers::usb::uaudio::register_pending_from_xhci();
     crate::drivers::usb::uvc::register_pending_from_xhci();

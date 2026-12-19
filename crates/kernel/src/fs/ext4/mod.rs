@@ -60,6 +60,9 @@ fn current_time_sec() -> u32 {
 use crate::fs::ext2::cache::BlockCache;
 use crate::fs::reader::SectorReader;
 use crate::fs::vfs::FileNode;
+use crate::memory::dsocache;
+use shared::boot::boot_info::HHDM_BASE;
+use shared::memory::address::PAGE_SIZE;
 
 use structs::*;
 
@@ -113,6 +116,17 @@ pub struct Ext4Fs {
     /// reads its libraries through this path, and a page of zeros from the
     /// wrong filesystem is what made it dereference a null pointer.
     pub fs_id: u64,
+    /// An id that is unique among the mounted filesystems, reported as
+    /// `st_dev`.
+    ///
+    /// glibc's loader dedups loaded objects on `(st_dev, st_ino)`, and inode
+    /// numbers are only unique within one filesystem: the root image and
+    /// disk2.img both number from one, so with every `st_dev` at 0 the second
+    /// library was never mapped. Allocated once per mounted instance from
+    /// `vfs::next_fs_dev`; a second mount of the same image gets its own id
+    /// (each mount has an independent cache, so a shared id could dedup a
+    /// stale copy -- a double map is safe, a wrong one is not).
+    pub dev_id: u64,
     /// Live JBD2 journal (opened at mount; `None` for read-only loopback
     /// mounts and filesystems without an on-device journal). When present,
     /// `sync_all` commits dirty blocks through the journal first and the
@@ -251,6 +265,7 @@ impl Ext4Fs {
             reader,
             total_blocks,
             fs_id: crate::fs::vfs::next_dso_id(),
+            dev_id: crate::fs::vfs::next_fs_dev(),
             journal: SleepMutex::new(None),
         }), writable)
     }
@@ -1685,8 +1700,14 @@ impl Ext4Fs {
         }
         let count = core::cmp::min(buf.len(), file_size - offset);
 
-        // Fast symlink: target stored directly in the inode's block array (up to 60 bytes).
-        if inode.is_symlink() && file_size <= 60 {
+        // Fast symlink: target stored directly in the inode's block array.
+        // ext4 keeps it inline only when the target is STRICTLY shorter than
+        // 60 bytes (EXT4_N_BLOCKS * 4, ext4_inode_is_fast_symlink): a target
+        // of exactly 60 is a SLOW symlink whose i_block holds block
+        // pointers, which the <= comparison misread as the target string
+        // (garbage path -> fontconfig "partial character" on every conf.d
+        // entry whose target is exactly 60 bytes).
+        if inode.is_symlink() && file_size < 60 {
             let root_data: [u8; 60] = unsafe { core::mem::transmute(inode.block) };
             buf[..count].copy_from_slice(&root_data[offset..offset + count]);
             return Ok(count);
@@ -2083,6 +2104,79 @@ impl Ext4Node {
 
 }
 
+/// Bring DSO-cached frames covering `[offset, offset + buf.len())` in line
+/// with bytes just written to the backing file.
+///
+/// The mmap read path serves a cached frame without ever calling `read_at`
+/// (`filemmap::preload_file_page` -> `dsocache::lookup_and_retain`), so a
+/// write(2) that only updated the disk would leave a later mmap read
+/// returning stale bytes -- and a dirty MAP_SHARED writeback of the stale
+/// frame would clobber the written data. Copy the written bytes into the
+/// cached frame instead (the same write-through the tmpfs F5 fix does in
+/// `TmpFsNode::write_at`).
+///
+/// Lock order: the caller holds the node's inode lock; DSO_CACHE is taken
+/// inside it exactly like the tmpfs read/write paths (node lock ->
+/// DSO_CACHE, AGENTS.md §1). No mm lock may be held. `cache_id` is computed
+/// by the caller before it takes the inode guard: a `self.cache_id()` call
+/// next to the guard would borrow all of `self`.
+fn sync_dso_cache(cache_id: u64, offset: usize, buf: &[u8]) {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let pos = offset + done;
+        let page_off = pos & !(PAGE_SIZE as usize - 1);
+        let in_page = pos - page_off;
+        let chunk = (PAGE_SIZE as usize - in_page).min(buf.len() - done);
+        if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_off as u64) {
+            // SAFETY: `lookup_and_retain` holds one reference on the frame,
+            // it is a whole PAGE_SIZE block reachable through the HHDM
+            // direct map, and the copy is bounded to that one page.
+            // `copy`, not `copy_nonoverlapping`: the caller can be the
+            // writeback path itself, passing the cached frame as `buf`.
+            let dst = (frame.0 + HHDM_BASE.0) as *mut u8;
+            unsafe {
+                core::ptr::copy(buf[done..].as_ptr(), dst.add(in_page), chunk);
+            }
+            dsocache::release(cache_id, page_off as u64);
+        }
+        done += chunk;
+    }
+}
+
+/// Zero DSO-cached bytes in `[start, end)` after a truncate changed the file
+/// size. The mmap path serves a cached frame without consulting the inode
+/// size, so bytes the file no longer has (shrink) or that the extend path
+/// zeroed on disk must be zeroed in the cache too.
+///
+/// Lock order: same as `sync_dso_cache` (node lock -> DSO_CACHE).
+fn zero_dso_cache(cache_id: u64, start: usize, end: usize) {
+    if end <= start {
+        return;
+    }
+    // Nothing cached in range: skip the page walk entirely. This matters for
+    // a huge sparse size (ftruncate takes an arbitrary u64): without it a
+    // truncate of a multi-GiB range would probe one DSO lookup per page.
+    if dsocache::stats_for_range(cache_id, start as u64, end as u64).nr_cache == 0 {
+        return;
+    }
+    let mut page_off = start & !(PAGE_SIZE as usize - 1);
+    while page_off < end {
+        let from = start.max(page_off) - page_off;
+        let to = end.min(page_off + PAGE_SIZE as usize) - page_off;
+        if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_off as u64) {
+            // SAFETY: `lookup_and_retain` holds one reference on the frame,
+            // it is a whole PAGE_SIZE block reachable through the HHDM
+            // direct map, and `[from, to)` lies inside that one page.
+            let dst = (frame.0 + HHDM_BASE.0) as *mut u8;
+            unsafe {
+                core::ptr::write_bytes(dst.add(from), 0, to - from);
+            }
+            dsocache::release(cache_id, page_off as u64);
+        }
+        page_off += PAGE_SIZE as usize;
+    }
+}
+
 impl FileNode for Ext4Node {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
         // Snapshot-drop-recheck (Ferrite shape + generation guard).
@@ -2128,6 +2222,9 @@ impl FileNode for Ext4Node {
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
+        // Cache identity before the inode guard: `cache_id()` borrows all of
+        // `self`, which the guard's field borrow would conflict with.
+        let cache_id = self.cache_id();
         let mut inode = self.inode.lock();
 
         let to_write = buf.len();
@@ -2148,8 +2245,8 @@ impl FileNode for Ext4Node {
             return Err(EIO);
         }
 
-        // Fast symlink overwrite
-        if inode.is_symlink() && new_size <= 60 {
+        // Fast symlink overwrite (strictly < 60, see the read path)
+        if inode.is_symlink() && new_size < 60 {
             let mut root_data: [u8; 60] = unsafe { core::mem::transmute(inode.block) };
             root_data[offset..offset + to_write].copy_from_slice(buf);
             inode.block = unsafe { core::mem::transmute(root_data) };
@@ -2215,6 +2312,16 @@ impl FileNode for Ext4Node {
                 .copy_from_slice(&buf[bytes_written..bytes_written + chunk]);
                 
             self.fs.write_block(phys_block, &block_buf).map_err(|_| EIO)?;
+
+            // Keep the DSO page cache coherent with the bytes just written
+            // (see sync_dso_cache): the mmap read path serves a cached frame
+            // without calling read_at, and a later MAP_SHARED writeback of
+            // that frame would clobber this write.
+            sync_dso_cache(
+                cache_id,
+                current_offset,
+                &buf[bytes_written..bytes_written + chunk],
+            );
 
             bytes_written += chunk;
             current_offset += chunk;
@@ -2444,6 +2551,8 @@ impl FileNode for Ext4Node {
 
     fn truncate(&self, size: usize) -> Result<(), u64> {
         use crate::arch::x86_64::syscalls::EISDIR;
+        // Cache identity before the inode guard (see write_at).
+        let cache_id = self.cache_id();
         let mut inode = self.inode.lock();
         if inode.is_dir() {
             return Err(EISDIR);
@@ -2495,6 +2604,9 @@ impl FileNode for Ext4Node {
             inode.size_hi = (size >> 32) as u32;
             self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
             self.bump_gen();
+            // The disk tail was just zeroed; zero the same cached range so a
+            // later mmap read cannot serve the pre-truncate bytes.
+            zero_dso_cache(cache_id, cur, tail_end);
             return Ok(());
         }
         // Shrink: free every mapped block at logical index >= keep_blocks,
@@ -2615,12 +2727,18 @@ impl FileNode for Ext4Node {
         inode.size_hi = (size >> 32) as u32;
         self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
         self.bump_gen();
+        // Pages past the new EOF must not survive in the DSO cache: the
+        // mmap path serves them without consulting the inode size.
+        zero_dso_cache(cache_id, size, cur);
         Ok(())
     }
 
     fn stat(&self) -> Stat {
         let inode = self.inode.lock();
         let mut st = Stat::default();
+        // Per-instance device id: (st_dev, st_ino) is what glibc dedups
+        // loaded objects on, so it must be unique across filesystems.
+        st.st_dev = self.fs.dev_id;
         st.st_ino = self.ino as u64;
         st.st_mode = inode.mode as u32;
         st.st_nlink = inode.links_count as u64;
@@ -2721,7 +2839,11 @@ impl FileNode for Ext4Node {
         child_inode.size_lo = target_path.len() as u32;
         child_inode.flags = EXT4_EXTENTS_FL;
 
-        if target_path.len() <= 60 {
+        // Same strict bound as the read path: ext4 stores the target inline
+        // only when it is shorter than 60 bytes (EXT4_N_BLOCKS*4 - 1 max);
+        // exactly 60 must be a slow symlink or the reader (following Linux)
+        // treats i_block as block pointers.
+        if target_path.len() < 60 {
             // Fast symlink
             unsafe {
                 core::ptr::copy_nonoverlapping(target_path.as_ptr(), core::ptr::addr_of_mut!(child_inode.block) as *mut u8, target_path.len());

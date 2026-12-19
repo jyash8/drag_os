@@ -792,6 +792,11 @@ fn maps_content(pid: u64) -> Option<String> {
     // try_lock: a wedged target must not wedge the reader (observed).
     let p = target.try_lock()?;
     let mut vmas: Vec<crate::memory::vma::Vma> = p.mm.vmas.try_lock()?.vmas.clone();
+    // The snapshot is owned (VmaKind::File carries an Arc to the open file):
+    // drop the process guard before touching any inode. Statting under the
+    // target's process lock could invert against a file operation that holds
+    // an inode lock and wants the process.
+    drop(p);
     vmas.sort_by_key(|v| v.start);
     let mut s = String::new();
     for v in &vmas {
@@ -803,18 +808,33 @@ fn maps_content(pid: u64) -> Option<String> {
             if prot & 4 != 0 { 'x' } else { '-' },
             if v.flags & crate::memory::vma::MAP_SHARED != 0 { 's' } else { 'p' }
         );
-        let (offset, inode, path) = match &v.kind {
+        // The dev column prints the same st_dev stat reports for the vnode,
+        // decoded to the major:minor form Linux uses. MappedFile VMAs store
+        // only a cache id (no device), so they keep 00:00 -- a VMA dev field
+        // is the real fix there and lives outside this change.
+        let (offset, inode, path, dev) = match &v.kind {
             crate::memory::vma::VmaKind::File { file, offset } => {
-                (*offset, 0u64, file.lock().path.clone())
+                // Clone out and drop the OpenFile guard: stat may park on a
+                // filesystem inode mutex, which must not happen under it.
+                let (path, vnode) = {
+                    let f = file.lock();
+                    (f.path.clone(), f.vnode.clone())
+                };
+                let dev = match &vnode {
+                    crate::fs::vfs::VNode::FsNode { node, .. } => node.stat().st_dev,
+                    _ => crate::fs::vfs::DEV_ANON,
+                };
+                (*offset, 0u64, path, dev)
             }
-            crate::memory::vma::VmaKind::MappedFile { inode, offset } => (*offset, *inode, String::new()),
-            crate::memory::vma::VmaKind::Heap => (0, 0, "[heap]".to_string()),
-            crate::memory::vma::VmaKind::Stack => (0, 0, "[stack]".to_string()),
-            _ => (0, 0, String::new()),
+            crate::memory::vma::VmaKind::MappedFile { inode, offset } => (*offset, *inode, String::new(), crate::fs::vfs::DEV_ANON),
+            crate::memory::vma::VmaKind::Heap => (0, 0, "[heap]".to_string(), crate::fs::vfs::DEV_ANON),
+            crate::memory::vma::VmaKind::Stack => (0, 0, "[stack]".to_string(), crate::fs::vfs::DEV_ANON),
+            _ => (0, 0, String::new(), crate::fs::vfs::DEV_ANON),
         };
+        let (dev_major, dev_minor) = crate::fs::vfs::decode_dev(dev);
         s.push_str(&format!(
-            "{:x}-{:x} {} {:08x} 00:00 {} {}\n",
-            v.start, v.end, perms, offset, inode, path
+            "{:x}-{:x} {} {:08x} {:02x}:{:02x} {} {}\n",
+            v.start, v.end, perms, offset, dev_major, dev_minor, inode, path
         ));
     }
     Some(s)
@@ -1837,6 +1857,12 @@ impl FileNode for ProcNode {
 
     fn stat(&self) -> Stat {
         let mut st = Stat::default();
+        // All /proc nodes live on one synthetic filesystem. This keeps them
+        // from aliasing the (st_dev, st_ino) pairs glibc's loader dedups
+        // loaded objects on. st_ino stays 0 (the plan's `identity()` does
+        // not exist in this tree); proc files are not mmap'd libraries, so
+        // the dev is what separates them from every real filesystem.
+        st.st_dev = crate::fs::vfs::DEV_PROC;
         st.st_mode = match self {
             ProcNode::Dir(_)
             | ProcNode::SelfNsDir

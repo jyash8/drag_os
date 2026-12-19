@@ -71,6 +71,23 @@ pub struct FenceEmit {
     pub ring_idx: u8,
 }
 
+/// Process-wide fence id counter - Linux's `drv->current_fence_id`.
+///
+/// Every host fence must come from this ONE namespace. QEMU retires all
+/// queued commands with `fence_id <= signalled`, and completions retire in
+/// FIFO order, so a shared counter keeps "signalled id X" meaning "every
+/// command with id <= X has retired". A separate namespace for scanout
+/// flushes (previously starting at 0xF100_0000) made every flush completion
+/// release in-flight execbuffer submits early - PARITY #3,
+/// artifacts/virtgpu-parity/PARITY.md.
+static NEXT_FENCE_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+/// `++drv->current_fence_id` - allocate the next host fence id.
+pub fn alloc_fence_id() -> u64 {
+    NEXT_FENCE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Transcribe `virtio_gpu_fence_emit`.
 pub fn fence_emit(
     next_id: u64,

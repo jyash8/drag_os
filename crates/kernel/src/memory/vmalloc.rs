@@ -277,8 +277,20 @@ pub fn vfree(p: *mut u8) {
     // entries, which survive CR3-reload flushes, hence the per-page
     // invlpg shootdown (`unmap_user_range` already invlpg'd the
     // local CPU).
+    let mut flush_ok = true;
     for &page in &present_vas {
-        crate::smp::flush_tlb_page(page);
+        flush_ok &= crate::smp::flush_tlb_page(page);
+    }
+    if !flush_ok {
+        // Frozen target may retain a stale GLOBAL entry (survives
+        // CR3 reloads): leak the frames and never release the VA
+        // instead of freeing under it (audit H4).
+        crate::dprintln!(
+            "[vmalloc-free] flush incomplete va={:#x}: leaking {} frame(s)",
+            va,
+            to_free.len()
+        );
+        return;
     }
     crate::memory::space::free_frame_batch(&to_free);
     // VA back to the coalescing free list LAST (see header).

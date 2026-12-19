@@ -47,6 +47,13 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         kernel::tprintln!("WARNING: ext2/ext4 mount failed; using TAR initrd fallback");
     }
 
+    // WiFi firmware lives on the root fs/initrd; the PCI probe ran before mount.
+    if kernel::drivers::wifi::present() {
+        if let Err(e) = kernel::drivers::wifi::load_firmware() {
+            kernel::dprintln!("[wifi] firmware not loaded: errno {}", e.0);
+        }
+    }
+
     // Module ELF validator (docs/module-system.md §8.1 phase 2).
     //
     // Runs here rather than next to the VT/TTY self-checks in kernel::init

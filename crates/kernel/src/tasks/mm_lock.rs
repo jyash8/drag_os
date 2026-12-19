@@ -29,11 +29,12 @@
 //! atomic; the wait itself holds nothing.
 //!
 //! Writer preference: once a writer queues, new readers wait
-//! (except the current read-owner re-entering, see below), so a
-//! fork cannot starve under a fault storm.
+//! (except a thread that already holds a read re-entering, see
+//! below), so a fork cannot starve under a fault storm.
 //!
-//! Reentrancy: read-acquire by the thread that owns the outermost
-//! read hold succeeds immediately (nested faults during fault
+//! Reentrancy: read-acquire by a thread that already holds a read
+//! succeeds immediately and increments that thread's reader-table
+//! entry (nested faults during fault
 //! handling, e.g. stack growth inside validate called from a fault
 //! path already holding read). Write-acquire by the write owner
 //! increments a nesting count. Any other reentry (reader→writer
@@ -43,41 +44,54 @@ use crate::arch::sync::spinlock::SpinLock;
 use crate::tasks::ThreadHandle;
 use alloc::sync::Arc;
 
+/// One attributed read holder: a thread identity plus how many read
+/// holds it currently owns on this mm.
+///
+/// Identity is the ThreadHandle Arc when one could be captured at
+/// acquire time (the normal case); `tid` is the fault-stash tid, or
+/// the holder's own id when the stash was 0 (io_uring owner-override
+/// regions). Matching prefers Arc identity and falls back to `tid`
+/// only for entries recorded without an Arc -- tids come from a
+/// monotonic allocator (`next_pid`), so a tid cannot alias a newer
+/// thread in practice, and the Arc record is authoritative whenever
+/// present. `site`/`line`/`rsp` describe THIS holder's outermost
+/// (count 0->1) acquire and are never overwritten by nested acquires.
+struct ReaderEntry {
+    tid: u64,
+    holder: Option<ThreadHandle>,
+    count: u32,
+    site: &'static str,
+    line: u32,
+    rsp: u64,
+}
+
+/// Bound on simultaneously attributed distinct readers per mm. The
+/// table is inline (no allocation under the state lock); acquires
+/// beyond the bound are counted in `readers_overflow` unattributed.
+/// `readers` (the total used for writer exclusion) stays exact either
+/// way -- only upgrade/self attribution degrades past the bound.
+const MAX_READER_TABLE: usize = 16;
+
 struct MmLockState {
+    /// Total read holds: sum of entry counts + `readers_overflow`.
     readers: u32,
+    /// Read holds beyond the attributed-table bound (see above).
+    readers_overflow: u32,
+    /// Per-thread reader table, indexed by slot; `None` is a free slot.
+    /// An entry's ThreadHandle is dropped only by the caller after
+    /// releasing the state lock (see `acquire_reader` return value and
+    /// `read_release`): dropping it here could run Thread::drop (stack
+    /// free through the heap) under the spinlock.
+    reader_table: [Option<ReaderEntry>; MAX_READER_TABLE],
     writer: bool,
     writers_waiting: u32,
-    read_owner: u64,
     write_owner: u64,
     write_count: u32,
-    /// TEMP-DIAG: where the outermost read hold was acquired. Printed by
-    /// the READ->WRITE upgrade panic so a leaked read guard names its
-    /// acquire site instead of just the write that tripped over it.
-    read_site: &'static str,
-    read_line: u32,
-    /// Strong reference to the thread owning the outermost read hold,
-    /// captured at acquire. A raw Thread pointer can be a recycled
-    /// allocation, and `read_owner` is only attributed to the FIRST reader
-    /// (so a dead nested reader can masquerade as the live owner): the Arc
-    /// keeps the Thread allocation alive while recorded, so the upgrade
-    /// panic reads the holder's REAL identity/state with no liveness scan.
-    ///
-    /// Lifetime rule: it pins only the Thread allocation (and the Process it
-    /// references) -- never the holder's scheduling: a Dead thread stays
-    /// Dead (the enqueue CAS gate refuses ST_DEAD) and a parked thread stays
-    /// parked. It is released exactly at the readers==0 transition, when the
-    /// record is replaced, and by every recovery path
-    /// (`release_read_hold_of`, `reclaim_if_dead`). Never drop it under
-    /// `state`: Thread::drop frees stacks through the heap allocator.
-    read_holder: Option<ThreadHandle>,
-    /// Bumped on every outermost read acquire, so a writer's wait loop can
-    /// throttle the (PROCESS_TABLE-walking) liveness scan to a bounded
-    /// number of attempts per holder record instead of once per spin.
+    /// Bumped whenever the reader population changes (entry created
+    /// or removed), so a writer's wait loop can throttle the
+    /// (PROCESS_TABLE-walking) dead-holder scan to a bounded number
+    /// of attempts per population instead of once per spin.
     read_gen: u64,
-    /// Kernel RSP at the outermost read acquire. At a user-mode resume a
-    /// CURRENT rsp ABOVE this proves the stack was unwound past the guard
-    /// without running its Drop (a non-unwinding return) - the leak.
-    read_rsp: u64,
 }
 
 pub struct MmLock {
@@ -86,10 +100,117 @@ pub struct MmLock {
 
 pub struct MmReadGuard<'a> {
     lock: &'a MmLock,
+    /// Identity captured at acquire time (the same key the reader
+    /// table was updated under). Drop releases by this stored key and
+    /// never recomputes it from `current_thread()`/`my_tid()`: a
+    /// recompute can transiently resolve to None/0 (tick window,
+    /// fault-stash override) and would then decrement the wrong
+    /// partition -- or no partition -- leaking the entry's count
+    /// while dropping the total (invariant:
+    /// `readers == sum(entry counts) + readers_overflow`).
+    tid: u64,
+    holder: Option<ThreadHandle>,
 }
 
 pub struct MmWriteGuard<'a> {
     lock: &'a MmLock,
+}
+
+/// Does `entry` belong to the caller identified by (`tid`, `holder`)?
+/// Arc identity decides when the caller resolved a handle; the tid
+/// fallback covers entries recorded while `current_thread()` was
+/// transiently None (tick take/install window) and callers that could
+/// not resolve a handle themselves.
+fn entry_matches(entry: &ReaderEntry, tid: u64, holder: Option<&ThreadHandle>) -> bool {
+    match holder {
+        Some(h) => {
+            entry
+                .holder
+                .as_ref()
+                .map_or(false, |x| Arc::ptr_eq(x, h))
+                || (entry.holder.is_none() && tid != 0 && entry.tid == tid)
+        }
+        None => tid != 0 && entry.tid == tid,
+    }
+}
+
+fn find_reader(
+    table: &[Option<ReaderEntry>],
+    tid: u64,
+    holder: Option<&ThreadHandle>,
+) -> Option<usize> {
+    table
+        .iter()
+        .position(|entry| entry.as_ref().map_or(false, |e| entry_matches(e, tid, holder)))
+}
+
+/// The tid a reader entry is keyed by: the fault-stash tid when
+/// nonzero, else the current thread's own id (io_uring regions stash
+/// FAULT_TID as 0 while `current_thread()` still names the worker).
+fn effective_tid(tid: u64, holder: Option<&ThreadHandle>) -> u64 {
+    if tid != 0 {
+        return tid;
+    }
+    match holder {
+        // SAFETY: `h` is a strong reference keeping the Thread live
+        // for this call; `id` is immutable after construction.
+        Some(h) => unsafe { (*h.data_ptr()).id },
+        None => 0,
+    }
+}
+
+fn current_rsp() -> u64 {
+    // Reads the stack pointer only.
+    crate::arch::x86_64::cpu::read_rsp()
+}
+
+/// Attribute one read acquire to (`tid`, `holder`) under the state
+/// lock: increment the caller's entry, or create one recording this
+/// acquire as that holder's outermost. Returns the holder Arc when it
+/// was NOT stored (entry already had one, table overflow, or a
+/// defensive unreachable path) so the caller can drop it after
+/// releasing the state lock -- never drop a ThreadHandle under it.
+fn acquire_reader(
+    s: &mut MmLockState,
+    tid: u64,
+    holder: Option<ThreadHandle>,
+    caller: &'static core::panic::Location<'static>,
+) -> Option<ThreadHandle> {
+    s.readers += 1;
+    if let Some(idx) = find_reader(&s.reader_table, tid, holder.as_ref()) {
+        return match &mut s.reader_table[idx] {
+            Some(entry) => {
+                entry.count += 1;
+                if entry.holder.is_none() {
+                    // Arc captured late (acquire-time current_thread
+                    // was None); storing replaces None, drops nothing.
+                    entry.holder = holder;
+                    None
+                } else {
+                    holder
+                }
+            }
+            // Unreachable: find_reader only returns occupied slots.
+            None => {
+                s.readers_overflow += 1;
+                holder
+            }
+        };
+    }
+    if let Some(slot) = s.reader_table.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(ReaderEntry {
+            tid,
+            holder,
+            count: 1,
+            site: caller.file(),
+            line: caller.line(),
+            rsp: current_rsp(),
+        });
+        s.read_gen = s.read_gen.wrapping_add(1);
+        return None;
+    }
+    s.readers_overflow += 1;
+    holder
 }
 
 fn my_tid() -> u64 {
@@ -111,6 +232,80 @@ fn wait_spin(was_enabled: bool) {
             core::hint::spin_loop();
         }
         crate::interrupts::disable_interrupts();
+    }
+}
+
+/// Best-effort F12 order probe for mm read/write acquire; compiled only
+/// into debug or `diag` builds.
+///
+/// `wait_spin` re-enables interrupts while the caller may hold a cli
+/// lock, so an mm acquire under such a lock makes the caller
+/// preemptible mid-critical-section: peer cores then spin IF=0 on that
+/// lock and freeze their heartbeats. The only cheap signal that *some*
+/// lock is held is IF=0 -- but IF=0 alone proves nothing and must not
+/// be asserted on: interrupt-gate entry (page fault, timer) starts
+/// with IF=0 and the fault path is this lock's main legitimate caller;
+/// several syscall helpers also return with IF=0 after dropping their
+/// lock (`with_current_process` ends with `cli()`). What is checked
+/// here instead is this CPU's holder tag on the specific locks whose
+/// acquisition before mm would be a documented order violation
+/// (AGENTS.md §1 -- mm_lock is outermost: never under
+/// FRAME_ALLOCATOR, SCHEDULER, CPUS[k] or PROCESS_TABLE).
+///
+/// Limits: any other `SpinLock` held by the caller is invisible --
+/// there is no per-CPU held-lock registry, so only a lock-depth
+/// counter inside `spinlock.rs` could make this complete; and once
+/// `wait_spin` has re-enabled IF, even the IF=0 hint is gone.
+#[cfg(any(debug_assertions, feature = "diag"))]
+fn mm_acquire_order_probe(what: &str, caller: &core::panic::Location<'static>) {
+    let cpu = crate::smp::current_cpu_id() as usize;
+    let frame = crate::memory::FRAME_ALLOCATOR.is_locked_by_current_cpu();
+    let sched = crate::tasks::SCHEDULER.is_locked_by_current_cpu();
+    let ptab = crate::tasks::PROCESS_TABLE.is_locked_by_current_cpu();
+    let cpus = crate::smp::CPUS
+        .get(cpu)
+        .map_or(false, |l| l.is_locked_by_current_cpu());
+    if frame || sched || ptab || cpus {
+        crate::dprintln!(
+            "[mm-order] mm {} acquire at {}:{} cpu={} if={} held_by_this_cpu: FRAME_ALLOCATOR={} SCHEDULER={} PROCESS_TABLE={} CPUS[{}]={}",
+            what,
+            caller.file(),
+            caller.line(),
+            cpu,
+            crate::interrupts::interrupts_enabled(),
+            frame,
+            sched,
+            ptab,
+            cpu,
+            cpus
+        );
+        debug_assert!(false, "mm acquire under an outer cli lock (see [mm-order])");
+    }
+}
+
+/// Never-blocking mirror of the saved-frame shape gate in
+/// `smp::resume_frame_usable` (which takes the holder's Thread lock and
+/// is therefore unusable from the mm-wait dump). Verdict only -- no
+/// lock, no side effect. Kept separate so drift here can mislabel a
+/// diagnostic line, never a dispatch decision.
+#[cfg(feature = "diag")]
+fn diag_frame_shape_usable(sp: u64) -> bool {
+    if sp == 0 || sp & 7 != 0 || sp < 0xffff_8000_0000_0000 {
+        return false;
+    }
+    // SAFETY: sp passed the kernel-pointer + alignment gate exactly as
+    // in smp::resume_frame_usable; diag-only read of the saved frame.
+    let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+    match ctx.cs {
+        cs if cs == crate::arch::x86_64::gdt::KERNEL_CODE_SELECTOR as u64 => {
+            ctx.rip >= 0xffff_ffff_8000_0000
+        }
+        cs if cs == crate::arch::x86_64::gdt::USER_CODE_SELECTOR as u64 => {
+            ctx.rip != 0
+                && ctx.rsp < 0x0000_8000_0000_0000
+                && ctx.ss == crate::arch::x86_64::gdt::USER_DATA_SELECTOR as u64
+        }
+        _ => false,
     }
 }
 
@@ -156,50 +351,56 @@ impl MmLock {
         Self {
             state: SpinLock::new(MmLockState {
                 readers: 0,
+                readers_overflow: 0,
+                reader_table: [
+                    None, None, None, None, None, None, None, None, None, None, None, None,
+                    None, None, None, None,
+                ],
                 writer: false,
                 writers_waiting: 0,
-                read_owner: 0,
                 write_owner: 0,
                 write_count: 0,
-                read_site: "",
-                read_line: 0,
-                read_holder: None,
                 read_gen: 0,
-                read_rsp: 0,
             }),
         }
     }
 
-    /// True when the CALLING thread already holds this lock for read.
-    /// A caller that is about to take `write()` must check this first and
-    /// defer (never upgrade: that is the self-deadlock the write() detector
-    /// panics on). Used by `impl Drop for Process`, whose teardown can run
-    /// inside a read-held fault path.
-    /// (acquire RSP, acquire file, acquire line) of the outermost read.
+    /// (acquire RSP, acquire file, acquire line) of the CALLING
+    /// thread's outermost read hold, or (0, "", 0) if it holds none.
     pub fn read_acquire_info(&self) -> (u64, &'static str, u32) {
+        let holder = crate::tasks::current_thread();
+        let tid = effective_tid(my_tid(), holder.as_ref());
         let s = self.state.lock();
-        (s.read_rsp, s.read_site, s.read_line)
-    }
-
-    pub fn self_holds_read(&self) -> bool {
-        let tid = my_tid();
-        if tid == 0 {
-            return false;
+        match find_reader(&s.reader_table, tid, holder.as_ref()) {
+            Some(idx) => match &s.reader_table[idx] {
+                Some(e) => (e.rsp, e.site, e.line),
+                None => (0, "", 0),
+            },
+            None => (0, "", 0),
         }
-        let s = self.state.lock();
-        s.readers > 0 && s.read_owner == tid
     }
 
-    /// Release one read hold attributed to `tid` (thread-exit cleanup).
-    /// A thread that dies holding a read guard leaks it forever: its stack
-    /// is abandoned without unwinding, so the guard's Drop never runs and
-    /// every later writer on the mm wedges (or trips the upgrade panic
-    /// when the tid is recycled). Callers pass the exiting thread's tid.
-    ///
-    /// Matching is by tid OR by holder identity (the exiting thread's own
-    /// ThreadHandle): the identity match covers a `read_owner` of 0 from the
-    /// fault-stash path and any tid mismatch, so the strong holder reference
-    /// (and the Thread/Process it pins) is never left behind by an exit.
+    /// True when the CALLING thread already holds this lock for read.
+    /// Exact per-thread attribution (reader table), never inferred
+    /// from a single global owner: a thread that dropped its read is
+    /// not accused just because a sibling still holds one.
+    pub fn self_holds_read(&self) -> bool {
+        let holder = crate::tasks::current_thread();
+        let tid = effective_tid(my_tid(), holder.as_ref());
+        let s = self.state.lock();
+        find_reader(&s.reader_table, tid, holder.as_ref()).is_some()
+    }
+
+    /// Release ALL read holds attributed to `tid` (thread-exit
+    /// cleanup). A thread that dies holding read guards leaks them
+    /// forever: its stack is abandoned without unwinding, so the
+    /// guards' Drops never run and every later writer on the mm
+    /// wedges. Nested holds are the same entry's count, so one
+    /// removal releases the thread's total -- an earlier depth-1-only
+    /// decrement leaked the remainder with no attribution left to
+    /// reclaim it. Callers pass the exiting thread's tid; the current
+    /// thread's Arc (the dying thread itself, in the exit funnel) is
+    /// used as the identity match when resolvable.
     pub fn release_read_hold_of(&self, tid: u64) {
         if tid == 0 {
             return;
@@ -208,32 +409,41 @@ impl MmLock {
         // exit_thread_internal before set_current_thread(None), with no
         // CPUS slot held. Taken BEFORE the state lock (never under it).
         let me = crate::tasks::current_thread();
+        self.release_reads(tid, me.as_ref());
+    }
+
+    /// Release ALL read holds attributed to thread `h`, matched by Arc
+    /// identity. For paths that know the dying thread's handle but
+    /// never run it again -- the Dead-class purge in tasks/wait.rs,
+    /// which erases the thread from every queue without an exit
+    /// funnel pass.
+    pub fn release_read_hold_of_handle(&self, h: &ThreadHandle) {
+        let tid = effective_tid(0, Some(h));
+        self.release_reads(tid, Some(h));
+    }
+
+    fn release_reads(&self, tid: u64, holder: Option<&ThreadHandle>) {
         let (released, remaining, old) = {
             let mut s = self.state.lock();
-            let by_tid = s.read_owner == tid;
-            let by_ident = match (&s.read_holder, &me) {
-                (Some(h), Some(m)) => Arc::ptr_eq(h, m),
-                _ => false,
-            };
-            if s.readers > 0 && (by_tid || by_ident) {
-                s.readers -= 1;
-                // Any remaining readers are nested holders from other
-                // threads; the outer owner is gone, so stop attributing
-                // the hold to it and release its reference.
-                s.read_owner = 0;
-                s.read_site = "";
-                s.read_line = 0;
-                (true, s.readers, s.read_holder.take())
-            } else {
-                (false, s.readers, None)
+            match find_reader(&s.reader_table, tid, holder) {
+                Some(idx) => match s.reader_table[idx].take() {
+                    Some(entry) => {
+                        s.readers -= entry.count;
+                        s.read_gen = s.read_gen.wrapping_add(1);
+                        (entry.count, s.readers, entry.holder)
+                    }
+                    // Unreachable: find_reader only returns occupied slots.
+                    None => (0, s.readers, None),
+                },
+                None => (0, s.readers, None),
             }
         };
         // Outside the state lock: this may be the Thread's last reference.
         drop(old);
-        if released {
+        if released > 0 {
             crate::dprintln!(
-                "[mm-lock] released abandoned read hold tid={} remaining={}",
-                tid, remaining
+                "[mm-lock] released abandoned read hold tid={} released={} remaining={}",
+                tid, released, remaining
             );
         }
     }
@@ -243,210 +453,64 @@ impl MmLock {
         let caller = core::panic::Location::caller();
         let tid = my_tid();
         let was_enabled = crate::interrupts::interrupts_enabled();
+        #[cfg(any(debug_assertions, feature = "diag"))]
+        mm_acquire_order_probe("read", caller);
         // TEMP-DIAG: lost-holder watchdog (v71 FORKCOW wedge: all CPUs
         // spinning in read()). Prints owner tids after ~3000 failed
         // iterations; distinguishes lost WRITE holder (writer=true)
-        // from lost READ holder behind writer preference.
+        // from lost READ holder behind writer preference. Diag builds
+        // only (F13): it inspects foreign locks and must not exist in a
+        // production kernel.
+        #[cfg(feature = "diag")]
         let mut diag_iter: u32 = 0;
         loop {
-            {
+            // Resolve the caller's identity BEFORE the state lock.
+            // `current_thread()` is the atomic fast path (try_lock
+            // fallback), so this stays brief; the lock itself is
+            // held only for the table update.
+            let holder = crate::tasks::current_thread();
+            let eff_tid = effective_tid(tid, holder.as_ref());
+            // The guard carries this acquire's identity for Drop (see
+            // MmReadGuard); clone before `holder` moves into the table.
+            let guard_holder = holder.clone();
+            let mut spare: Option<ThreadHandle> = None;
+            let acquired = {
                 let mut s = self.state.lock();
-                let nested_owner = s.readers > 0 && s.read_owner == tid && tid != 0;
-                if !s.writer && (s.writers_waiting == 0 || nested_owner) {
-                    if s.readers == 0 {
-                        let holder = crate::tasks::current_thread();
-                        // `tid` is 0 in the io_uring owner-override regions
-                        // (FAULT_TID stashed as 0). Attribute to the holder's
-                        // own id then, so `read_owner` never disagrees with
-                        // `read_holder` and exit-time release still matches.
-                        s.read_owner = if tid != 0 {
-                            tid
-                        } else {
-                            holder
-                                // SAFETY: strong ref keeps the Thread live;
-                                // id is immutable.
-                                .as_ref()
-                                .map(|h| unsafe { (*h.data_ptr()).id })
-                                .unwrap_or(0)
-                        };
-                        s.read_site = caller.file();
-                        s.read_line = caller.line();
-                        s.read_gen = s.read_gen.wrapping_add(1);
-                        // SAFETY: reads the stack pointer only.
-                        s.read_rsp = unsafe {
-                            let r: u64;
-                            core::arch::asm!("mov {}, rsp", out(reg) r);
-                            r
-                        };
-                        // Invariant: read_holder is None whenever readers
-                        // == 0 (every 0-transition clears it), so this store
-                        // replaces None and never drops a ThreadHandle
-                        // under the state lock.
-                        debug_assert!(s.read_holder.is_none());
-                        s.read_holder = holder;
-                    }
-                    s.readers += 1;
-                    return MmReadGuard { lock: self };
-                }
-                if s.writer && s.write_owner == tid {
+                let nested =
+                    find_reader(&s.reader_table, eff_tid, holder.as_ref()).is_some();
+                if !s.writer && (s.writers_waiting == 0 || nested) {
+                    spare = acquire_reader(&mut s, eff_tid, holder, caller);
+                    true
+                } else if s.writer && s.write_owner == eff_tid {
                     // Writer re-entering as reader (e.g. fault during
-                    // fork copy on the forking thread): treat as read
-                    // hold so it cannot self-deadlock.
-                    s.readers += 1;
-                    return MmReadGuard { lock: self };
+                    // fork copy on the forking thread): attribute the
+                    // hold like any other, so its Drop and the exit
+                    // funnel release find it by the same key.
+                    spare = acquire_reader(&mut s, eff_tid, holder, caller);
+                    true
+                } else {
+                    false
                 }
+            };
+            // Outside the state lock: an Arc the table did not store.
+            drop(spare);
+            if acquired {
+                return MmReadGuard {
+                    lock: self,
+                    tid: eff_tid,
+                    holder: guard_holder,
+                };
             }
-            diag_iter += 1;
-            if diag_iter >= 3000 {
-                diag_iter = 0;
-                static NDG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                if NDG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-                    let (wo, wr, rd, ro, ww) = {
-                        let s = self.state.lock();
-                        (s.write_owner, s.writer, s.readers, s.read_owner, s.writers_waiting)
-                    };
-                    crate::dprintln!(
-                        "[mmwait-read] my_tid={} write_owner={} writer={} readers={} read_owner={} writers_waiting={}",
-                        tid, wo, wr, rd, ro, ww
-                    );
-                    // TEMP-DIAG: dump lost holder's scheduler state.
-                    if wo != 0 {
-                        let procs: alloc::vec::Vec<_> =
-                            crate::tasks::PROCESS_TABLE.lock().values().cloned().collect();
-                        let mut found = false;
-                        for p in procs {
-                            let threads: alloc::vec::Vec<_> =
-                                p.lock().threads.values().cloned().collect();
-                            for h in threads {
-                                // SAFETY: diag only, holder is lost/frozen;
-                                // plain field reads via data_ptr (no lock).
-                                let g = unsafe { &*h.data_ptr() };
-                                if g.id == wo {
-                                    found = true;
-                                    let raw = g.sched_state.load(core::sync::atomic::Ordering::Relaxed);
-                                    let mut cur_on: i32 = -1;
-                                    for ci in 0..crate::smp::MAX_CPUS {
-                                        let slot = crate::smp::CPUS[ci].lock();
-                                        if let Some(c) = slot.as_ref().and_then(|cl| cl.current.as_ref()) {
-                                            let cg = unsafe { &*c.data_ptr() };
-                                            if cg.id == wo { cur_on = ci as i32; }
-                                        }
-                                    }
-                                    crate::dprintln!(
-                                        "[mmwait-holder] tid={} state={} oc={} in_tree={} pending_block={} stack_ptr={:#x} current_on={} vruntime={} last_cpu={}",
-                                        wo, raw & 0xff, (raw >> 8) & 0xff, g.rb.in_tree,
-                                        g.pending_block.is_some(), g.stack_ptr, cur_on,
-                                        g.vruntime, g.last_cpu.load(core::sync::atomic::Ordering::Relaxed)
-                                    );
-                                    // TEMP-DIAG: saved-frame fields + gate verdict.
-                                    {
-                                        let sp = g.stack_ptr;
-                                        let usable = crate::smp::resume_frame_usable(&h);
-                                        if sp != 0 && sp & 7 == 0 && sp >= 0xffff_8000_0000_0000 {
-                                            // SAFETY: same gate as resume_frame_usable.
-                                            let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
-                                            crate::dprintln!(
-                                                "[mmwait-frame] tid={} usable={} rip={:#x} cs={:#x} rsp={:#x} ss={:#x}",
-                                                wo, usable, ctx.rip, ctx.cs, ctx.rsp, ctx.ss
-                                            );
-                                        } else {
-                                            crate::dprintln!("[mmwait-frame] tid={} usable={} sp_bad={:#x}", wo, usable, sp);
-                                        }
-                                    }
-                                    // TEMP-DIAG: which tree (if any) actually
-                                    // reaches this node + stopped flag.
-                                    let stopped = g.process.lock().stopped.load(core::sync::atomic::Ordering::Relaxed);
-                                    let mut in_rq_mask: u32 = 0;
-                                    let mut valid_mask: u32 = 0;
-                                    for ci in 0..crate::smp::MAX_CPUS {
-                                        let rq = crate::sched::RQS[ci].lock();
-                                        if rq.debug_validate() { valid_mask |= 1 << ci; }
-                                        let snap = rq.snapshot_handles();
-                                        if snap.iter().any(|h| {
-                                            let hg = unsafe { &*h.data_ptr() };
-                                            hg.id == wo
-                                        }) {
-                                            in_rq_mask |= 1 << ci;
-                                            // TEMP-DIAG: structural position +
-                                            // keys ahead of the holder.
-                                            let mut line = alloc::string::String::new();
-                                            let mut idx: i64 = -1;
-                                            for (i, h) in snap.iter().enumerate() {
-                                                let hg = unsafe { &*h.data_ptr() };
-                                                if hg.id == wo { idx = i as i64; }
-                                                if i < 8 {
-                                                    line.push_str(&alloc::format!("({},{},s{}) ", hg.id, hg.vruntime, hg.sched_state.load(core::sync::atomic::Ordering::Relaxed) & 0xff));
-                                                }
-                                            }
-                                            crate::dprintln!(
-                                                "[mmwait-holder3] tid={} rq{} idx={} len={} MIN_VR={} head={}",
-                                                wo, ci, idx, snap.len(),
-                                                crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed),
-                                                line
-                                            );
-                                        }
-                                    }
-                                    crate::dprintln!(
-                                        "[mmwait-holder2] tid={} stopped={} in_rq_mask={:#b} valid_mask={:#b} owner={:#x}",
-                                        wo, stopped, in_rq_mask, valid_mask, g.rb.owner
-                                    );
-                                    // TEMP-DIAG fail-fast: sustained identical
-                                    // lost-holder signature (Runnable+linked,
-                                    // current nowhere, frozen vruntime) means
-                                    // the holder will never run -- panic with
-                                    // the dumps above instead of burning the
-                                    // harness timeout. Legit preempted writers
-                                    // change signature (dispatched) within a
-                                    // tick or two; 12 identical rounds across
-                                    // spinners is far beyond that.
-                                    {
-                                        static LAST_SIG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-                                        static SAME_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                                        let sig = wo.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                                            ^ g.vruntime.wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                                            ^ (((raw & 0xff) as u64) << 56)
-                                            ^ ((in_rq_mask as u64) << 48)
-                                            ^ ((valid_mask as u64) << 40)
-                                            ^ (((cur_on + 1) as u64) << 32);
-                                        if cur_on < 0
-                                            && LAST_SIG.load(core::sync::atomic::Ordering::Relaxed) == sig
-                                        {
-                                            let n = SAME_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-                                            if n >= 12 {
-                                                panic!(
-                                                    "[mmwait] LOST MM HOLDER tid={} state={} vr={} in_rq={:#b} (sustained identical signature x{}; see [mmwait-holder] dumps)",
-                                                    wo, raw & 0xff, g.vruntime, in_rq_mask, n
-                                                );
-                                            }
-                                        } else {
-                                            LAST_SIG.store(sig, core::sync::atomic::Ordering::Relaxed);
-                                            SAME_N.store(0, core::sync::atomic::Ordering::Relaxed);
-                                        }
-                                    }
-                                    // TEMP-DIAG: who is current where?
-                                    for ci in 0..crate::smp::MAX_CPUS {
-                                        let slot = crate::smp::CPUS[ci].lock();
-                                        match slot.as_ref().and_then(|cl| cl.current.as_ref()) {
-                                            Some(c) => {
-                                                let cg = unsafe { &*c.data_ptr() };
-                                                let craw = cg.sched_state.load(core::sync::atomic::Ordering::Relaxed);
-                                                crate::dprintln!(
-                                                    "[mmwait-cpu] cpu{} cur_tid={} state={} oc={} vr={} in_tree={} pending={} stack_ptr={:#x}",
-                                                    ci, cg.id, craw & 0xff, (craw >> 8) & 0xff, cg.vruntime,
-                                                    cg.rb.in_tree, cg.pending_block.is_some(), cg.stack_ptr
-                                                );
-                                            }
-                                            None => crate::dprintln!("[mmwait-cpu] cpu{} cur=None", ci),
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                            if found { break; }
-                        }
-                        if !found {
-                            crate::dprintln!("[mmwait-holder] tid={} NOT FOUND in any process threads", wo);
-                        }
+            #[cfg(feature = "diag")]
+            {
+                diag_iter += 1;
+                if diag_iter >= 3000 {
+                    diag_iter = 0;
+                    static NDG: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    // Rate limit per boot: 16 dumps then silence.
+                    if NDG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                        self.diag_dump_read_waiter(tid);
                     }
                 }
             }
@@ -460,51 +524,88 @@ impl MmLock {
         // Caller of this acquire, for the read->write upgrade panic below.
         let caller = core::panic::Location::caller();
         let was_enabled = crate::interrupts::interrupts_enabled();
+        #[cfg(any(debug_assertions, feature = "diag"))]
+        mm_acquire_order_probe("write", caller);
         // TEMP-DIAG: see read() watchdog.
         let mut diag_iter: u32 = 0;
         // Owner-death recovery throttle (see reclaim_if_dead): the liveness
         // scan walks PROCESS_TABLE, so it runs a bounded number of times per
-        // holder record, not once per spin.
+        // reader population, not once per spin.
         let mut reclaim_gen: u64 = 0;
         let mut reclaim_tries: u32 = 0;
+        // Resolve the caller's identity once, before any state lock:
+        // upgrade detection below matches the caller's own reader-table
+        // entry by Arc identity (tid fallback only when no handle).
+        let holder = crate::tasks::current_thread();
+        let eff_tid = effective_tid(tid, holder.as_ref());
         {
             let mut s = self.state.lock();
-            if s.writer && s.write_owner == tid {
+            if s.writer && s.write_owner == eff_tid {
                 s.write_count += 1;
                 return MmWriteGuard { lock: self };
             }
             s.writers_waiting += 1;
         }
         loop {
-            let mut upgrade: Option<(u32, &'static str, u32, Option<ThreadHandle>)> = None;
+            let mut upgrade: Option<(u32, &'static str, u32, Option<ThreadHandle>, bool)> = None;
             {
                 let mut s = self.state.lock();
-                if s.writer && s.write_owner == tid {
+                if s.writer && s.write_owner == eff_tid {
                     s.writers_waiting -= 1;
                     s.write_count += 1;
                     return MmWriteGuard { lock: self };
                 }
                 // H5a detector (mm-lock read->write upgrade): a thread
                 // holding mm READ that asks for WRITE can never make
-                // progress -- write requires readers == 0, which includes
-                // the caller's own hold. The doc calls this a caller bug;
-                // make it loud instead of a silent spin-deadlock (the
-                // frame-corruption investigation's H5a hypothesis).
+                // progress -- write requires readers == 0, which
+                // includes the caller's own holds. The doc calls this
+                // a caller bug; make it loud instead of a silent
+                // spin-deadlock (the frame-corruption investigation's
+                // H5a hypothesis).
                 //
-                // `read_owner` is only the FIRST reader's tid, so this is a
-                // suspicion, not a verdict: the strong holder reference
-                // decides identity and liveness below without a scan.
-                if !s.writer && s.readers > 0 && s.read_owner == tid {
-                    upgrade = Some((s.readers, s.read_site, s.read_line, s.read_holder.clone()));
-                } else if !s.writer && s.readers == 0 {
-                    s.writers_waiting -= 1;
-                    s.writer = true;
-                    s.write_owner = tid;
-                    s.write_count = 1;
-                    return MmWriteGuard { lock: self };
+                // Genuine means the CALLER has its own reader-table
+                // entry. Other threads' holds (s.readers > 0 with no
+                // caller entry) are the normal wait case and must
+                // never fire this: the old single-owner record accused
+                // the outermost reader after it had already dropped,
+                // while a nested sibling still held.
+                if !s.writer {
+                    if let Some(idx) =
+                        find_reader(&s.reader_table, eff_tid, holder.as_ref())
+                    {
+                        let (site, line, entry_holder, by_arc) =
+                            match &s.reader_table[idx] {
+                                Some(e) => (
+                                    e.site,
+                                    e.line,
+                                    e.holder.clone(),
+                                    match (&e.holder, &holder) {
+                                        (Some(eh), Some(ch)) => {
+                                            Arc::ptr_eq(eh, ch)
+                                        }
+                                        _ => false,
+                                    },
+                                ),
+                                // Unreachable: find_reader only returns
+                                // occupied slots.
+                                None => ("", 0, None, false),
+                            };
+                        // Matched by Arc identity, or by tid against an
+                        // entry recorded without one (tids are monotonic
+                        // -- see entry_matches): either way the caller
+                        // itself is the holder.
+                        let same_thread = by_arc || eff_tid != 0;
+                        upgrade = Some((s.readers, site, line, entry_holder, same_thread));
+                    } else if s.readers == 0 {
+                        s.writers_waiting -= 1;
+                        s.writer = true;
+                        s.write_owner = eff_tid;
+                        s.write_count = 1;
+                        return MmWriteGuard { lock: self };
+                    }
                 }
             }
-            if let Some((readers, site, line, holder)) = upgrade {
+            if let Some((readers, site, line, holder, same_thread)) = upgrade {
                 // Owner-death recovery takes precedence over the panic: a
                 // recycled tid on a provably-dead holder is a leaked read,
                 // not an upgrade (the old raw-pointer record could not tell
@@ -516,109 +617,391 @@ impl MmLock {
                 if reclaimed {
                     continue;
                 }
-                self.panic_upgrade(tid, caller, readers, site, line, holder.as_ref());
+                self.panic_upgrade(eff_tid, caller, readers, site, line, holder.as_ref(), same_thread);
             }
             diag_iter += 1;
             if diag_iter >= 3000 {
                 diag_iter = 0;
-                // Throttled owner-death recovery for the non-upgrade case
-                // (read_owner != tid): a dead thread's abandoned hold would
-                // otherwise wedge every writer forever. Bounded attempts per
-                // holder record; the scan walks PROCESS_TABLE, so it must
-                // never run per spin.
-                let (holder, generation) = {
+                // Throttled dead-holder recovery for the non-upgrade
+                // case: a dead thread's abandoned holds would
+                // otherwise wedge every writer forever. Bounded
+                // attempts per reader population (read_gen); the scan
+                // walks PROCESS_TABLE, so it must never run per spin.
+                // Any attributed dead entry qualifies, not just a
+                // single recorded owner.
+                let (holders, generation) = {
                     let s = self.state.lock();
                     if s.writer || s.readers == 0 {
-                        (None, 0)
+                        (alloc::vec::Vec::new(), 0)
                     } else {
-                        (s.read_holder.clone(), s.read_gen)
+                        (
+                            s.reader_table
+                                .iter()
+                                .filter_map(|e| {
+                                    e.as_ref().and_then(|e| e.holder.clone())
+                                })
+                                .collect::<alloc::vec::Vec<_>>(),
+                            s.read_gen,
+                        )
                     }
                 };
-                if let Some(h) = holder {
-                    if generation != reclaim_gen {
-                        reclaim_gen = generation;
-                        reclaim_tries = 0;
+                if generation != reclaim_gen {
+                    reclaim_gen = generation;
+                    reclaim_tries = 0;
+                }
+                let mut reclaimed_any = false;
+                for h in &holders {
+                    if reclaim_tries >= RECLAIM_TRIES {
+                        break;
                     }
-                    if reclaim_tries < RECLAIM_TRIES {
-                        reclaim_tries += 1;
-                        if self.reclaim_if_dead(&h) {
-                            continue;
-                        }
+                    reclaim_tries += 1;
+                    if self.reclaim_if_dead(h) {
+                        reclaimed_any = true;
+                        break;
                     }
                 }
-                static NDGW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                if NDGW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-                    let (wo, wr, rd, ro, ww) = {
-                        let s = self.state.lock();
-                        (s.write_owner, s.writer, s.readers, s.read_owner, s.writers_waiting)
-                    };
-                    crate::dprintln!(
-                        "[mmwait-write] my_tid={} write_owner={} writer={} readers={} read_owner={} writers_waiting={}",
-                        tid, wo, wr, rd, ro, ww
-                    );
+                if reclaimed_any {
+                    continue;
+                }
+                #[cfg(feature = "diag")]
+                {
+                    static NDGW: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if NDGW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                        // try_lock only: this runs in the wait path, never
+                        // block on the state lock (F13). Copy out, then
+                        // print with no lock held.
+                        let snap = self.state.try_lock().map(|s| {
+                            (s.write_owner, s.writer, s.readers, s.writers_waiting)
+                        });
+                        match snap {
+                            Some((wo, wr, rd, ww)) => crate::dprintln!(
+                                "[mmwait-write] my_tid={} write_owner={} writer={} readers={} writers_waiting={}",
+                                tid, wo, wr, rd, ww
+                            ),
+                            None => crate::dprintln!(
+                                "[mmwait-write] my_tid={} <mm state busy>",
+                                tid
+                            ),
+                        }
+                    }
                 }
             }
             wait_spin(was_enabled);
         }
     }
 
-    /// Owner-death recovery: reclaim the abandoned outermost read hold iff
-    /// `h` is provably dead. Must be called WITHOUT the state lock held (the
-    /// liveness check walks PROCESS_TABLE and takes process locks); the state
-    /// is re-verified under the lock before the counter is touched, so a
-    /// concurrent release or a second writer's reclaim can win at most once.
+    /// Lost-holder dump for `read()`'s watchdog (diag builds only).
     ///
-    /// Only the outermost hold is reclaimed: nested holds of the same dead
-    /// thread are not distinguishable in `readers` (no per-thread count) and
-    /// are left to the ordinary leak, exactly like `release_read_hold_of`.
+    /// Runs from the mm wait path, where the caller may hold arbitrary
+    /// outer locks (AGENTS.md §1), so it must never block on a foreign
+    /// lock: every lock below is `try_lock`-ed, a busy one is reported
+    /// as `<busy>` and skipped, and no guard is held across a
+    /// `dprintln!`. The blocking version this replaces could deadlock
+    /// against the very contention it was diagnosing (F13,
+    /// artifacts/coherence-audit/REPORT.md).
+    #[cfg(feature = "diag")]
+    fn diag_dump_read_waiter(&self, my_tid: u64) {
+        let (wo, wr, rd, ww) = match self.state.try_lock() {
+            Some(s) => (s.write_owner, s.writer, s.readers, s.writers_waiting),
+            None => {
+                crate::dprintln!("[mmwait-read] my_tid={} <mm state busy>", my_tid);
+                return;
+            }
+        };
+        crate::dprintln!(
+            "[mmwait-read] my_tid={} write_owner={} writer={} readers={} writers_waiting={}",
+            my_tid, wo, wr, rd, ww
+        );
+        if wo == 0 {
+            return;
+        }
+        // PROCESS_TABLE and each process lock: try_lock only. Blocking
+        // here would invert against every holder currently waiting on
+        // this mm.
+        let procs: alloc::vec::Vec<_> = match crate::tasks::PROCESS_TABLE.try_lock() {
+            Some(t) => t.values().cloned().collect(),
+            None => {
+                crate::dprintln!("[mmwait-holder] tid={} <PROCESS_TABLE busy>", wo);
+                return;
+            }
+        };
+        let mut skipped = 0usize;
+        for p in procs {
+            let threads: alloc::vec::Vec<_> = match p.try_lock() {
+                Some(t) => t.threads.values().cloned().collect(),
+                None => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            for h in threads {
+                // SAFETY: diag only, holder is lost/frozen; plain field
+                // reads via data_ptr (no lock).
+                let g = unsafe { &*h.data_ptr() };
+                if g.id != wo {
+                    continue;
+                }
+                let raw = g.sched_state.load(core::sync::atomic::Ordering::Relaxed);
+                let mut cur_on: i32 = -1;
+                for ci in 0..crate::smp::MAX_CPUS {
+                    // try_lock: never wait on a per-CPU slot.
+                    let Some(slot) = crate::smp::CPUS[ci].try_lock() else {
+                        continue;
+                    };
+                    if let Some(c) = slot.as_ref().and_then(|cl| cl.current.as_ref()) {
+                        let cg = unsafe { &*c.data_ptr() };
+                        if cg.id == wo {
+                            cur_on = ci as i32;
+                        }
+                    }
+                }
+                crate::dprintln!(
+                    "[mmwait-holder] tid={} state={} oc={} in_tree={} pending_block={} stack_ptr={:#x} current_on={} vruntime={} last_cpu={}",
+                    wo, raw & 0xff, (raw >> 8) & 0xff, g.rb.in_tree,
+                    g.pending_block.is_some(), g.stack_ptr, cur_on,
+                    g.vruntime, g.last_cpu.load(core::sync::atomic::Ordering::Relaxed)
+                );
+                // Saved frame + shape verdict. `resume_frame_usable`
+                // blocks on the holder's own Thread lock, so mirror its
+                // gate read-only (diag_frame_shape_usable).
+                {
+                    let sp = g.stack_ptr;
+                    if sp != 0 && sp & 7 == 0 && sp >= 0xffff_8000_0000_0000 {
+                        // SAFETY: sp passed the same kernel-pointer +
+                        // alignment gate resume_frame_usable applies
+                        // before reading the frame; diag-only read.
+                        let ctx = unsafe { &*(sp as *const crate::tasks::CpuContext) };
+                        crate::dprintln!(
+                            "[mmwait-frame] tid={} usable={} rip={:#x} cs={:#x} rsp={:#x} ss={:#x}",
+                            wo, diag_frame_shape_usable(sp), ctx.rip, ctx.cs, ctx.rsp, ctx.ss
+                        );
+                    } else {
+                        crate::dprintln!(
+                            "[mmwait-frame] tid={} usable=false sp_bad={:#x}",
+                            wo, sp
+                        );
+                    }
+                }
+                // Which tree (if any) reaches this node + stopped flag.
+                // Every lock try_lock; print only what was obtained.
+                let stopped_txt = match g.process.try_lock() {
+                    Some(p) => alloc::format!(
+                        "{}",
+                        p.stopped.load(core::sync::atomic::Ordering::Relaxed)
+                    ),
+                    None => alloc::string::String::from("<thread busy>"),
+                };
+                let mut in_rq_mask: u32 = 0;
+                let mut valid_mask: u32 = 0;
+                let mut busy_mask: u32 = 0;
+                let mut rq_lines: alloc::vec::Vec<alloc::string::String> =
+                    alloc::vec::Vec::new();
+                for ci in 0..crate::smp::MAX_CPUS {
+                    let Some(rq) = crate::sched::RQS[ci].try_lock() else {
+                        busy_mask |= 1 << ci;
+                        continue;
+                    };
+                    if rq.debug_validate() {
+                        valid_mask |= 1 << ci;
+                    }
+                    let snap = rq.snapshot_handles();
+                    if snap.iter().any(|h| {
+                        let hg = unsafe { &*h.data_ptr() };
+                        hg.id == wo
+                    }) {
+                        in_rq_mask |= 1 << ci;
+                        // Structural position + keys ahead of holder.
+                        let mut line = alloc::string::String::new();
+                        let mut idx: i64 = -1;
+                        for (i, h) in snap.iter().enumerate() {
+                            let hg = unsafe { &*h.data_ptr() };
+                            if hg.id == wo {
+                                idx = i as i64;
+                            }
+                            if i < 8 {
+                                line.push_str(&alloc::format!(
+                                    "({},{},s{}) ",
+                                    hg.id,
+                                    hg.vruntime,
+                                    hg.sched_state.load(core::sync::atomic::Ordering::Relaxed)
+                                        & 0xff
+                                ));
+                            }
+                        }
+                        rq_lines.push(alloc::format!(
+                            "[mmwait-holder3] tid={} rq{} idx={} len={} MIN_VR={} head={}",
+                            wo,
+                            ci,
+                            idx,
+                            snap.len(),
+                            crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed),
+                            line
+                        ));
+                    }
+                }
+                for line in rq_lines {
+                    crate::dprintln!("{}", line);
+                }
+                crate::dprintln!(
+                    "[mmwait-holder2] tid={} stopped={} in_rq_mask={:#b} valid_mask={:#b} busy_mask={:#b} owner={:#x}",
+                    wo, stopped_txt, in_rq_mask, valid_mask, busy_mask, g.rb.owner
+                );
+                // Sustained identical lost-holder signature (Runnable+
+                // linked, current nowhere, frozen vruntime) means the
+                // holder may never run. Report it loudly instead of
+                // panicking: the old fail-fast panic ran under arbitrary
+                // caller locks and could kill the machine from its own
+                // diagnostic (F13). A debug build keeps the fail-fast
+                // for developers, where halting at the dump is
+                // acceptable; release/test builds only log.
+                {
+                    static LAST_SIG: core::sync::atomic::AtomicU64 =
+                        core::sync::atomic::AtomicU64::new(0);
+                    static SAME_N: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    let sig = wo.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ g.vruntime.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                        ^ (((raw & 0xff) as u64) << 56)
+                        ^ ((in_rq_mask as u64) << 48)
+                        ^ ((valid_mask as u64) << 40)
+                        ^ (((cur_on + 1) as u64) << 32);
+                    if cur_on < 0
+                        && LAST_SIG.load(core::sync::atomic::Ordering::Relaxed) == sig
+                    {
+                        let n =
+                            SAME_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                        if n % 12 == 0 {
+                            crate::dprintln!(
+                                "[mmwait] LOST MM HOLDER tid={} state={} vr={} in_rq={:#b} (sustained identical signature x{}; see [mmwait-holder] dumps)",
+                                wo, raw & 0xff, g.vruntime, in_rq_mask, n
+                            );
+                            #[cfg(debug_assertions)]
+                            panic!(
+                                "[mmwait] LOST MM HOLDER tid={} state={} vr={} in_rq={:#b} (sustained identical signature x{}; debug fail-fast, see [mmwait-holder] dumps)",
+                                wo, raw & 0xff, g.vruntime, in_rq_mask, n
+                            );
+                        }
+                    } else {
+                        LAST_SIG.store(sig, core::sync::atomic::Ordering::Relaxed);
+                        SAME_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                // Who is current where? Collect under try-held guards,
+                // print after every guard is dropped.
+                let mut cpu_lines: alloc::vec::Vec<(usize, Option<alloc::string::String>)> =
+                    alloc::vec::Vec::new();
+                for ci in 0..crate::smp::MAX_CPUS {
+                    match crate::smp::CPUS[ci].try_lock() {
+                        Some(slot) => {
+                            let txt = slot
+                                .as_ref()
+                                .and_then(|cl| cl.current.as_ref())
+                                .map(|c| {
+                                    let cg = unsafe { &*c.data_ptr() };
+                                    let craw = cg.sched_state.load(
+                                        core::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    alloc::format!(
+                                        "cur_tid={} state={} oc={} vr={} in_tree={} pending={} stack_ptr={:#x}",
+                                        cg.id, craw & 0xff, (craw >> 8) & 0xff, cg.vruntime,
+                                        cg.rb.in_tree, cg.pending_block.is_some(), cg.stack_ptr
+                                    )
+                                });
+                            cpu_lines.push((ci, txt));
+                        }
+                        None => cpu_lines.push((
+                            ci,
+                            Some(alloc::string::String::from("<busy>")),
+                        )),
+                    }
+                }
+                for (ci, txt) in cpu_lines {
+                    match txt {
+                        Some(t) => crate::dprintln!("[mmwait-cpu] cpu{} {}", ci, t),
+                        None => crate::dprintln!("[mmwait-cpu] cpu{} cur=None", ci),
+                    }
+                }
+                return;
+            }
+        }
+        if skipped == 0 {
+            crate::dprintln!(
+                "[mmwait-holder] tid={} NOT FOUND in any process threads",
+                wo
+            );
+        } else {
+            crate::dprintln!(
+                "[mmwait-holder] tid={} not found in scanned processes ({} process lock(s) busy)",
+                wo, skipped
+            );
+        }
+    }
+
+    /// Dead-holder recovery: reclaim ALL of `h`'s abandoned read holds
+    /// iff `h` is provably dead, removing its reader-table entry (its
+    /// whole count) at once. Must be called WITHOUT the state lock
+    /// held (the liveness check walks PROCESS_TABLE and takes process
+    /// locks); the entry is re-verified under the lock before any
+    /// counter is touched, so a concurrent release or a second
+    /// writer's reclaim can win at most once.
     fn reclaim_if_dead(&self, h: &ThreadHandle) -> bool {
         if !holder_provably_dead(h) {
             return false;
         }
-        let (owner, site, line, remaining, old) = {
+        let dead_tid = effective_tid(0, Some(h));
+        let (released, site, line, remaining, old) = {
             let mut s = self.state.lock();
-            // Re-verify AFTER the liveness scan: the holder may have been
-            // released or replaced while the state lock was dropped. Arc
-            // identity (not tid) is the check -- a recycled tid cannot alias.
-            if s.writer
-                || s.readers == 0
-                || !s.read_holder.as_ref().map_or(false, |x| Arc::ptr_eq(x, h))
-            {
+            if s.writer || s.readers == 0 {
                 return false;
             }
-            s.readers -= 1;
-            let owner = s.read_owner;
-            let site = s.read_site;
-            let line = s.read_line;
-            s.read_owner = 0;
-            s.read_site = "";
-            s.read_line = 0;
-            let remaining = s.readers;
-            (owner, site, line, remaining, s.read_holder.take())
+            // Re-verify AFTER the liveness scan: the entry may have
+            // been released or replaced while the state lock was
+            // dropped. Arc identity (not tid) is the check -- a
+            // recycled tid cannot alias.
+            match find_reader(&s.reader_table, dead_tid, Some(h)) {
+                Some(idx) => match s.reader_table[idx].take() {
+                    Some(entry) => {
+                        s.readers -= entry.count;
+                        s.read_gen = s.read_gen.wrapping_add(1);
+                        let site = entry.site;
+                        let line = entry.line;
+                        let holder = entry.holder;
+                        (entry.count, site, line, s.readers, holder)
+                    }
+                    // Unreachable: find_reader only returns occupied slots.
+                    None => return false,
+                },
+                None => return false,
+            }
         };
         // Outside the state lock: this may be the Thread's last reference.
         drop(old);
         crate::dprintln!(
-            "[mm-lock] reclaimed abandoned read holder_tid={} remaining={} site={}:{} (holder provably dead: absent from PROCESS_TABLE and sched_state=Dead)",
-            owner, remaining, site, line
+            "[mm-lock] reclaimed abandoned read holder_tid={} released={} remaining={} site={}:{} (holder provably dead: absent from PROCESS_TABLE and sched_state=Dead)",
+            dead_tid, released, remaining, site, line
         );
         true
     }
 
-    /// Panic for a genuine read->write upgrade (a live holder), reporting the
-    /// recorded holder's REAL state from the strong reference instead of a
-    /// raw pointer plus a liveness scan.
+    /// Panic for a genuine read->write upgrade: the caller itself
+    /// holds a read entry (matched in write() by Arc identity, or by
+    /// tid against an Arc-less entry), so no amount of waiting or
+    /// dead-holder reclaim can progress it. Reports the holder's REAL
+    /// state from the strong reference instead of a raw pointer plus a
+    /// liveness scan, and the holder's own outermost acquire site.
+    /// No blocking lock is taken here (try_lock only, in the dump).
     fn panic_upgrade(
         &self,
         tid: u64,
-        caller: &core::panic::Location<'_>,
+        caller: &'static core::panic::Location<'static>,
         readers: u32,
         site: &'static str,
         line: u32,
         holder: Option<&ThreadHandle>,
+        same_thread: bool,
     ) -> ! {
-        let cur = crate::tasks::current_thread();
-        let (same_thread, h_id, h_state, h_pending, h_stack, h_cpu) = match holder {
+        let (h_id, h_state, h_pending, h_stack, h_cpu) = match holder {
             Some(h) => {
                 // SAFETY: `h` is a strong reference held by the caller for
                 // this whole call, so the Thread allocation is live; `id` is
@@ -632,7 +1015,6 @@ impl MmLock {
                     None => (false, 0),
                 };
                 (
-                    cur.as_ref().map_or(false, |c| Arc::ptr_eq(c, h)),
                     g.id,
                     raw & 0xff,
                     pending,
@@ -640,7 +1022,7 @@ impl MmLock {
                     g.running_cpu.load(core::sync::atomic::Ordering::Relaxed),
                 )
             }
-            None => (false, tid, 0, false, 0, u8::MAX),
+            None => (tid, 0, false, 0, u8::MAX),
         };
         panic!(
             "[mm-lock] READ->WRITE UPGRADE tid={} readers={} at {}:{} (read held since {}:{}) holder_tid={} holder_state={} holder_alive={} holder_pending={} holder_stack={:#x} holder_cpu={} same_thread={} (self-deadlock; caller bug, see tasks/mm_lock.rs)",
@@ -660,22 +1042,80 @@ impl MmLock {
         );
     }
 
-    fn read_release(&self) {
+    fn read_release(&self, tid: u64, holder: Option<&ThreadHandle>) {
+        // `tid`/`holder` are the identity stored in the guard at
+        // acquire time -- exact by construction, never recomputed.
+        // Fallbacks, in order, all before touching any counter:
+        // identity match, then tid-only (entry recorded without an
+        // Arc, or this guard's Arc was the transiently-None case),
+        // then the unattributable (0, None) entry shape.
+        let mut unattributed = false;
         let old = {
             let mut s = self.state.lock();
-            s.readers -= 1;
-            if s.readers == 0 {
-                s.read_owner = 0;
-                s.read_site = "";
-                s.read_line = 0;
-                s.read_holder.take()
-            } else {
-                None
+            let idx = find_reader(&s.reader_table, tid, holder)
+                .or_else(|| {
+                    s.reader_table.iter().position(|e| {
+                        e.as_ref().map_or(false, |e| tid != 0 && e.tid == tid)
+                    })
+                })
+                .or_else(|| {
+                    s.reader_table.iter().position(|e| {
+                        e.as_ref()
+                            .map_or(false, |e| tid == 0 && holder.is_none() && e.tid == 0 && e.holder.is_none())
+                    })
+                });
+            match idx {
+                Some(idx) => {
+                    let count_after = match &mut s.reader_table[idx] {
+                        Some(e) => {
+                            e.count -= 1;
+                            e.count
+                        }
+                        // Unreachable: the searches above only return
+                        // occupied slots.
+                        None => 0,
+                    };
+                    s.readers -= 1;
+                    if count_after == 0 {
+                        s.read_gen = s.read_gen.wrapping_add(1);
+                        match s.reader_table[idx].take() {
+                            Some(entry) => entry.holder,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None if s.readers_overflow > 0 => {
+                    // Table-overflow acquire: counted in the overflow
+                    // partition, released from it. Entry counts and
+                    // their sum are untouched.
+                    s.readers_overflow -= 1;
+                    s.readers -= 1;
+                    None
+                }
+                None => {
+                    // Defensive (unreachable with guard-stored
+                    // identity): no entry and no overflow partition to
+                    // charge. Touch NO counter -- decrementing
+                    // `readers` here would strand a live entry's count
+                    // in the sum and underflow a later release.
+                    // Logged after unlocking (below); reclaim by Arc
+                    // identity can still recover an attributed entry.
+                    unattributed = true;
+                    None
+                }
             }
         };
         // Outside the state lock: this may be the Thread's last reference
         // (Thread::drop frees stacks through the heap allocator).
         drop(old);
+        if unattributed {
+            crate::dprintln!(
+                "[mm-lock] read_release unattributed tid={} (no entry, no overflow) -- leaking hold, counters untouched",
+                tid
+            );
+        }
     }
 
     fn write_release(&self) {
@@ -690,7 +1130,7 @@ impl MmLock {
 
 impl Drop for MmReadGuard<'_> {
     fn drop(&mut self) {
-        self.lock.read_release();
+        self.lock.read_release(self.tid, self.holder.as_ref());
     }
 }
 

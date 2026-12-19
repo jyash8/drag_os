@@ -23,17 +23,8 @@ use crate::{
 
 #[inline]
 pub fn interrupts_enabled() -> bool {
-    let rflags: u64;
-    unsafe {
-        // pushfq pushes the RFLAGS register to the stack,
-        // pop pulls it into our variable.
-        core::arch::asm!(
-            "pushfq",
-            "pop {}",
-            out(reg) rflags,
-            options(nomem, preserves_flags)
-        );
-    }
+    // `read_flags` is pushfq/pop; bit 9 is RFLAGS.IF.
+    let rflags = crate::arch::x86_64::cpu::read_flags();
     // Check if bit 9 is set (0x200)
     (rflags & (1 << 9)) != 0
 }
@@ -72,7 +63,7 @@ pub static IDT: Lazy<Idt> = Lazy::new(|| {
     idt.entries[3].set_user_handler(breakpoint_handler as *const () as u64, cs);
     idt.entries[6].set_handler(invalid_opcode_handler as *const () as u64, cs);
     idt.entries[13].set_handler(gpf_handler as *const () as u64, cs);
-    idt.entries[14].set_handler(page_fault_handler as *const () as u64, cs);
+    idt.entries[14].set_handler(crate::arch::x86_64::paging::page_fault_entry as *const () as u64, cs);
     idt.entries[0].set_handler(divide_by_zero_handler as *const () as u64, cs);
     idt.entries[1].set_handler(debug_watchpoint_handler as *const () as u64, cs);
     // NMI (vector 2): hang dump (see nmi_handler). Always installed;
@@ -129,11 +120,11 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
         // x86-interrupt ABI doesn't swapgs; balance it on user-mode entry.
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
         crate::println!(
             "USER BREAKPOINT (INT3): rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x}",
             stack_frame.instruction_pointer, stack_frame.code_segment, stack_frame.cpu_flags,
@@ -155,15 +146,12 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
 /// slots (DR0/DR1). Names the writer RIP, then disarms everywhere.
 /// Delete after the FF frame-corruption audit.
 extern "x86-interrupt" fn debug_watchpoint_handler(stack_frame: InterruptStackFrame) {
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
-    let dr6: u64;
-    unsafe {
-        core::arch::asm!("mov {}, dr6", out(reg) dr6, options(nomem, nostack));
-    }
+    let dr6 = crate::arch::x86_64::debug::read_dr6();
     crate::dprintln!(
         "[wp-hit] dr6={:#x} rip={:#x} cs={:#x} rsp={:#x} cpu={} tid={}",
         dr6,
@@ -174,16 +162,12 @@ extern "x86-interrupt" fn debug_watchpoint_handler(stack_frame: InterruptStackFr
         crate::tasks::fault_tid()
     );
     crate::smp::wp_disarm();
+    // SAFETY: the TEMP-DIAG watchpoint code owns this CPU's debug registers.
     unsafe {
-        core::arch::asm!(
-            "xor eax, eax",
-            "mov dr7, rax",
-            "mov dr6, rax",
-            options(nostack)
-        );
+        crate::arch::x86_64::debug::disarm_hw_breakpoints();
     }
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -191,9 +175,9 @@ extern "x86-interrupt" fn divide_by_zero_handler(stack_frame: InterruptStackFram
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     if (stack_frame.code_segment & 3) == 3 {
-        unsafe { core::arch::asm!("swapgs", options(nomem, nostack)); }
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
         crate::println!("USER DIVIDE BY ZERO (#DE): rip={:#x}", stack_frame.instruction_pointer);
         crate::tasks::exit_signal(8);
     }
@@ -343,7 +327,7 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     use core::sync::atomic::Ordering;
     if IN_NMI_DUMP.swap(true, Ordering::SeqCst) {
         return; // nested NMI: never re-enter the dump
@@ -351,7 +335,7 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     // x86-interrupt ABI doesn't swapgs (see page_fault_handler); balance it.
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
     nmi_emit(format_args!("[nmi] task dump\n"));
     // CPU currents.
@@ -396,7 +380,7 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
         None => nmi_emit(format_args!("[nmi] input: <busy>\n")),
     }
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
     IN_NMI_DUMP.store(false, Ordering::SeqCst);
 }
@@ -409,10 +393,10 @@ extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
     let isr_base = crate::net::NET_ISR_BASE.load(core::sync::atomic::Ordering::Relaxed);
     if isr_base != 0 {
@@ -430,7 +414,7 @@ extern "x86-interrupt" fn virtio_net_rx_handler(stack_frame: InterruptStackFrame
     crate::net::NET_RX_DIRTY.store(true, core::sync::atomic::Ordering::Relaxed);
     crate::arch::x86_64::apic::lapic_eoi();
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -449,10 +433,10 @@ extern "x86-interrupt" fn virtio_blk_handler(stack_frame: InterruptStackFrame) {
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
     let isr_base = crate::drivers::virtio::blk::BLK_ISR_BASE.load(core::sync::atomic::Ordering::Relaxed);
     if isr_base != 0 {
@@ -470,7 +454,7 @@ extern "x86-interrupt" fn virtio_blk_handler(stack_frame: InterruptStackFrame) {
     }
     crate::arch::x86_64::apic::lapic_eoi();
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -482,59 +466,111 @@ extern "x86-interrupt" fn tlb_shootdown_handler(stack_frame: InterruptStackFrame
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 
-    let addr = crate::smp::TLB_SHOOTDOWN_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    let flush_all =
-        crate::smp::TLB_SHOOTDOWN_ALL.load(core::sync::atomic::Ordering::Relaxed);
-    // Ferrite-style lazy flush: only act if this CPU runs the target Mm
-    // (SD_PML4 == 0 is the legacy all-CPU flush). Either way we ack below.
-    let pml4 = crate::smp::TLB_SD_PML4.load(core::sync::atomic::Ordering::Relaxed);
-    let pcid = crate::smp::TLB_SD_PCID.load(core::sync::atomic::Ordering::Relaxed);
-    let tgen = crate::smp::TLB_SD_GEN.load(core::sync::atomic::Ordering::Relaxed);
-    let send = crate::smp::TLB_SD_END.load(core::sync::atomic::Ordering::Relaxed);
-    crate::smp::with_cpu_state(|st| {
-        if pml4 == 0 || st.active_mm_cr3 == pml4 {
-            let cur = crate::arch::x86_64::cpu::read_cr3().0;
-            let flush_reload = flush_all || send <= addr || (send - addr) > 32 * 4096;
-            if flush_reload {
-                // SAFETY: reloading the current (masked) CR3 phys flushes
-                // all non-global entries for the current PCID context.
-                unsafe {
-                    crate::arch::x86_64::cpu::write_cr3(shared::memory::address::PhysAddr(cur));
-                }
-            } else {
-                let mut a = addr;
-                while a < send {
-                    // SAFETY: invlpg on a user address is always valid.
+    // One consistent snapshot: the payload is seqlock-published per round
+    // (TLB_SD_SEQ), so addr/end/pml4/pcid/gen all belong to the same round
+    // and the round id names it. Pairing one round's range with another
+    // round's generation was the F2/F7 laundering.
+    let sd = crate::smp::sd_read_round();
+    let cpu = crate::smp::current_cpu_id() as usize;
+    if let Some(sd) = sd {
+        crate::smp::with_cpu_state(|st| {
+            if sd.pml4 == 0 || st.active_mm_cr3 == sd.pml4 {
+                let flush_reload = sd.all || sd.end <= sd.addr || (sd.end - sd.addr) > 32 * 4096;
+                if flush_reload {
+                    // Reload CR3 with its CURRENT PCID tag (bit 63 clear): with
+                    // CR4.PCIDE a MOV to CR3 invalidates exactly the PCID in the
+                    // new CR3 (SDM 4.10.4.1), which is the running context's.
+                    // The former masked read_cr3() reload wrote PCID 0, flushing
+                    // only that context and leaving the tagged entries live --
+                    // while pcid_gen below was marked clean, so the next NOFLUSH
+                    // switch to this PCID could reuse them after the frames were
+                    // freed and reallocated (audit H1).
+                    // SAFETY: reloads the running CR3 with its own PCID tag,
+                    // which the CPU treats as a flush of that context only.
                     unsafe {
-                        core::arch::asm!("invlpg [{}]", in(reg) a, options(nostack, preserves_flags));
+                        crate::arch::x86_64::cpu::flush_current_context();
                     }
-                    a += 4096;
+                } else {
+                    let mut a = sd.addr;
+                    while a < sd.end {
+                        // SAFETY: invlpg on a user address is always valid.
+                        unsafe {
+                            crate::arch::x86_64::paging::invlpg(a);
+                        }
+                        a += 4096;
+                    }
+                }
+                // Only the round whose range was actually flushed may refresh
+                // the slot, and only when no earlier targeting round is still
+                // owed a flush on this CPU (TLB_SD_DIRTY): a late IPI from a
+                // timed-out round must not launder the missed range into a
+                // clean slot at a later generation.
+                if sd.pcid != 0 && !crate::smp::sd_dirty_test(cpu, sd.pcid) {
+                    // Observability (artifacts/ffsym/PCID-COUNTERS.md): the
+                    // slot claims "sd.pcid clean at sd.generation". If the
+                    // context just flushed is not sd.pml4, this CPU never
+                    // invalidated that mm's entries (active_mm_cr3 lags the
+                    // kernel-CR3 load: the F11 park window, or a late IPI
+                    // against a later round: F2), so the clean mark is
+                    // unearned. Relaxed counter, measurement only.
+                    if crate::arch::x86_64::cpu::read_cr3().0 != sd.pml4 {
+                        crate::smp::note_pcid_clean_no_flush(cpu);
+                    }
+                    st.pcid_gen[(sd.pcid as usize) & 63] =
+                        ((sd.pcid as u64) << 48) | (sd.generation & 0x0000_ffff_ffff_ffff);
                 }
             }
-            if pcid != 0 {
-                st.pcid_gen[(pcid as usize) & 63] =
-                    ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
-            }
+        });
+    } else {
+        // Writer died mid-publish (bounded retry): the payload cannot be
+        // attributed to a round. Flushing the running context is a safe
+        // superset; mark no slot clean and ack nothing (below) so the
+        // initiator's timeout path flags the PCID dirty.
+        // SAFETY: reload of the running CR3 with its own PCID tag.
+        unsafe {
+            crate::arch::x86_64::cpu::flush_current_context();
         }
-    });
+    }
 
     crate::arch::x86_64::apic::lapic_eoi();
     crate::smp::TLB_SHOOTDOWN_ACKS.fetch_add(1, core::sync::atomic::Ordering::Release);
-    // Sticky per-CPU ack bit (see TLB_SHOOTDOWN_ACK_BITS): completion
-    // is counted from bits, so resends never wipe a slow target's ack.
-    crate::smp::TLB_SHOOTDOWN_ACK_BITS.fetch_or(
-        1u64 << (crate::smp::current_cpu_id() as usize),
-        core::sync::atomic::Ordering::Release,
-    );
+    if let Some(sd) = sd {
+        // Round-tagged sticky ack (see TLB_SHOOTDOWN_ACK_BITS): set this CPU's
+        // bit only if the word still carries the round this handler flushed.
+        // A late handler from a timed-out round (payload replaced) or one whose
+        // round already completed must not contribute to a later round.
+        let ack_bit = 1u64 << cpu;
+        let mut w = crate::smp::TLB_SHOOTDOWN_ACK_BITS
+            .load(core::sync::atomic::Ordering::Acquire);
+        loop {
+            if (w >> 32) != (sd.round & 0xffff_ffff) {
+                // Late ack (PCID-COUNTERS.md): the word is tagged for a
+                // different round, so this handler serviced an older
+                // payload after its round completed/timed out. Drop the
+                // ack (never credit a later round) and count it.
+                crate::smp::note_late_ack();
+                break;
+            }
+            match crate::smp::TLB_SHOOTDOWN_ACK_BITS.compare_exchange_weak(
+                w,
+                w | ack_bit,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => w = cur,
+            }
+        }
+    }
 
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -560,26 +596,38 @@ pub fn pf_recent(cpu: usize) -> (u64, u64, u64, u64) {
     )
 }
 
-extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFrame, error_code: u64) {
+// Fault-time source registers, captured BEFORE the handler prologue can
+// clobber them. A plain `x86-interrupt` entry gives no GPR access at all, so
+// the IDT points at this 5-instruction naked stub: it stores the registers
+// the wild-pointer crashes are built from, then jumps into the existing
+// handler with the stack exactly as the CPU left it (error code + iret
+// frame). Last-writer-wins across CPUs - fine for a diagnostic.
+pub static PF_CAP_RDX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static PF_CAP_RAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static PF_CAP_RDI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static PF_CAP_RSI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+// The naked page-fault entry stub moved to `arch::x86_64::paging`
+// (ARCH SEAM M0); it captures the fault-time source registers above
+// and jumps into `page_fault_handler`.
+
+pub(crate) extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFrame, error_code: u64) {
     // DF=0 kernel invariant (see FMASK note in syscalls/mod.rs): a
     // fault taken inside compiler-rt memcpy's std window reaches
     // this Rust handler with DF=1; string ops below must not run
     // backward. The interrupted context's DF is preserved in its
     // saved rflags slot and restored by iretq on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     // ponytail: x86-interrupt ABI doesn't swapgs; we must do it ourselves on
     // user-mode entry/exit, else KERNEL_GS_BASE gets clobbered on the next syscall.
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
     // prof: zero-cost no-op unless --features prof.
     let _prof_span = crate::prof::span(crate::prof::P::PageFault);
 
-    let cr2: u64;
-    unsafe {
-        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-    }
+    let cr2 = crate::arch::x86_64::paging::read_cr2();
     let pf_cpu = (crate::smp::current_cpu_id() as usize).min(7);
     let pf_slot = PF_IDX[pf_cpu].fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 3;
     PF_REC[pf_cpu][pf_slot][0].store(cr2, core::sync::atomic::Ordering::Relaxed);
@@ -673,12 +721,12 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                     let outcome = crate::memory::space::cow_write_fault(cr2, HHDM_BASE.0, stack_frame.instruction_pointer);
                     drop(_pf_cow);
                     if !matches!(outcome, crate::memory::space::CowOutcome::Failed) {
-                        match &fault_proc {
+                        let _ = match &fault_proc {
                             Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
                             None => crate::smp::flush_tlb_page(cr2),
-                        }
+                        };
                         if from_user {
-                            unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                            unsafe { crate::arch::x86_64::cpu::swapgs() };
                         }
                         return;
                     }
@@ -686,7 +734,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                     // dispatch for a fresh retry decision.
                 } else {
                     if from_user {
-                        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                        unsafe { crate::arch::x86_64::cpu::swapgs() };
                     }
                     return;
                 }
@@ -703,7 +751,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 // (TLBs never cache not-present entries). The COW and
                 // spurious paths below DO flush (protection changes).
                 if from_user {
-                    unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                    unsafe { crate::arch::x86_64::cpu::swapgs() };
                 }
                 return;
             }
@@ -721,7 +769,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             drop(_pf_anon);
             if stack_ok {
                 if from_user {
-                    unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                    unsafe { crate::arch::x86_64::cpu::swapgs() };
                 }
                 return; // Dynamically allocated new stack page
             }
@@ -736,7 +784,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             drop(_pf_anon2);
             if demand_ok {
                 if from_user {
-                    unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                    unsafe { crate::arch::x86_64::cpu::swapgs() };
                 }
                 return; // Added the demanded page
             }
@@ -750,12 +798,12 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
         drop(_pf_cow);
         let cow_ok = !matches!(cow_outcome, crate::memory::space::CowOutcome::Failed);
         if cow_ok {
-            match &fault_proc {
+            let _ = match &fault_proc {
                 Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
                 None => crate::smp::flush_tlb_page(cr2),
-            }
+            };
             if from_user {
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                unsafe { crate::arch::x86_64::cpu::swapgs() };
             }
             return;
         }
@@ -773,11 +821,11 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             let is_u = (flags_bits & 4) != 0;
             let is_write_fault = (error_code & (1 << 1)) != 0;
             if is_p && is_u && (!is_write_fault || is_w) {
-                match &fault_proc {
+                let _ = match &fault_proc {
                     Some(p) => crate::smp::flush_tlb_page_mm(p, cr2),
                     None => crate::smp::flush_tlb_page(cr2),
-                }
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                };
+                unsafe { crate::arch::x86_64::cpu::swapgs() };
                 return;
             }
         }
@@ -816,7 +864,7 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 );
             }
         }
-        let (vmas_dump, cur_cr3, pid, sigactions, sigmask) = crate::tasks::fault_process().map(|p| {
+        let (vmas_dump, cur_cr3, pid, sigactions, sigmask, heap_brk) = crate::tasks::fault_process().map(|p| {
             let proc = p.lock();
             // Try to get thread's sigmask via CPUS try_lock
             let sigmask = crate::smp::CPUS[crate::smp::current_cpu_id() as usize].try_lock()
@@ -828,8 +876,9 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 proc.pid,
                 proc.sigactions,
                 sigmask,
+                proc.heap_brk.0,
             )
-        }).unwrap_or((alloc::vec::Vec::new(), shared::memory::address::PhysAddr(0), 0, [crate::arch::x86_64::abi::SigAction::default(); crate::tasks::NSIG_SLOTS], 0));
+        }).unwrap_or((alloc::vec::Vec::new(), shared::memory::address::PhysAddr(0), 0, [crate::arch::x86_64::abi::SigAction::default(); crate::tasks::NSIG_SLOTS], 0, 0));
         // For non-sh null derefs (e.g., ls), don't spam verbose VMA dump; just exit quietly
         if cr2 == 0x0 {
             let rsp = stack_frame.stack_pointer;
@@ -847,7 +896,16 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             crate::println!("[NULL-DEREF] pid={} rip={:#x} rsp={:#x} [rsp]={:#x} -> SIGSEGV", pid, stack_frame.instruction_pointer, rsp, ret0);
             crate::dprintln!("[pf-path] null-deref branch pid={} rip={:#x}", pid, stack_frame.instruction_pointer);
             for (i, v) in vmas_dump.iter().enumerate() {
-                crate::dprintln!("  vma{} {:#x}-{:#x} prot={} kind={:?}", i, v.start, v.end, v.prot, v.kind);
+                // Name file-backed mappings: a bare rip in the NULL-DEREF line
+                // above is otherwise unattributable (which library is it?).
+                let path = match &v.kind {
+                    crate::memory::vma::VmaKind::File { file, .. } => file.lock().path.clone(),
+                    _ => alloc::string::String::new(),
+                };
+                crate::dprintln!(
+                    "  vma{} {:#x}-{:#x} prot={} kind={:?} path={}",
+                    i, v.start, v.end, v.prot, v.kind, path
+                );
             }
             // Exec-purged sibling faulting in the dying AS dies
             // thread-only (its group leader continues as the new
@@ -858,6 +916,151 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
                 crate::tasks::exit_current_thread(128 + 9);
             }
             crate::tasks::exit_signal(11);
+        }
+        // TEMP-DIAG (E4 gotdiag): bounded evidence for the libc
+        // memset-IFUNC resolver crash (artifacts/firefox-crash/
+        // EXPERIMENTS.md E4). cr2 < 0x10000 is the resolver's NULL
+        // _rtld_global_ro base (`mov 0x1c4(%rdx),%ecx` with rdx=0). For a
+        // DSO mapping containing rip, dumps the faulting leaf PTE and,
+        // for libc's GOT slot 0x218e20, the value reached through the
+        // PTE frame vs the DSO-cache frame of the same file page.
+        // Read-only; first 8 hits per boot; every lock is try_lock.
+        {
+            static GOTDIAG_N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            const GOT_SLOT: u64 = 0x218e20; // libc GOT slot of _rtld_global_ro
+            if cr2 < 0x10000
+                && GOTDIAG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+            {
+                use crate::memory::vma::VmaKind;
+                let rip = stack_frame.instruction_pointer;
+                let cpu_cr3 = crate::arch::x86_64::cpu::read_cr3();
+                // Faulting VA leaf (the NULL-base field read).
+                let (fflags, ffr) = crate::memory::space::probe_leaf_pte(cpu_cr3, cr2)
+                    .unwrap_or((0, 0));
+                // DSO containing rip: base = start - vma_offset (offset is
+                // the file offset at start; exact when the executing
+                // segment has p_vaddr == p_offset, as libc's text does),
+                // plus the DSO-cache id used for the slot's file page.
+                let rip_vma = vmas_dump.iter().find(|v| v.start <= rip && rip < v.end);
+                let mut base = 0u64;
+                let mut inode = 0u64;
+                let mut file_off = 0u64;
+                if let Some(v) = rip_vma {
+                    match &v.kind {
+                        VmaKind::File { file, offset } => {
+                            base = v.start.wrapping_sub(*offset);
+                            inode = file.try_lock()
+                                .and_then(|f| crate::fs::vfs::vnode_cache_id(&f.vnode))
+                                .unwrap_or(0);
+                        }
+                        VmaKind::MappedFile { inode: i, offset } => {
+                            base = v.start.wrapping_sub(*offset);
+                            inode = *i;
+                        }
+                        _ => {}
+                    }
+                    // Refine: an ELF's header page maps file offset 0 exactly
+                    // at the load base, so a same-DSO VMA with offset 0 pins
+                    // it; start - offset is exact only when the rip segment
+                    // has p_vaddr == p_offset.
+                    for w in vmas_dump.iter() {
+                        let same = match (&w.kind, &v.kind) {
+                            (VmaKind::File { file: a, .. }, VmaKind::File { file: b, .. }) => alloc::sync::Arc::ptr_eq(a, b),
+                            (VmaKind::MappedFile { inode: a, .. }, VmaKind::MappedFile { inode: b, .. }) => a == b,
+                            _ => false,
+                        };
+                        if !same {
+                            continue;
+                        }
+                        let off = match &w.kind {
+                            VmaKind::File { offset, .. } | VmaKind::MappedFile { offset, .. } => *offset,
+                            _ => continue,
+                        };
+                        if off == 0 {
+                            base = w.start;
+                            break;
+                        }
+                    }
+                }
+                // File page backing the runtime GOT slot: derive it from the
+                // covering VMA (segment p_vaddr may differ from p_offset, so
+                // the file offset is computed, never assumed).
+                let slot_va = base.wrapping_add(GOT_SLOT);
+                if let Some(v) = vmas_dump.iter().find(|v| v.start <= slot_va && slot_va < v.end) {
+                    let voff = match &v.kind {
+                        VmaKind::File { offset, .. } => *offset,
+                        VmaKind::MappedFile { offset, .. } => *offset,
+                        _ => 0,
+                    };
+                    file_off = voff.wrapping_add(slot_va - v.start);
+                }
+                let file_page = file_off & !0xfff;
+                // GOT page through the faulting CR3.
+                let (gflags, gfr) = if file_off != 0 {
+                    crate::memory::space::probe_leaf_pte(cpu_cr3, slot_va & !0xfff)
+                        .unwrap_or((0, 0))
+                } else {
+                    (0, 0)
+                };
+                let gfr = gfr & !0xfff;
+                // SAFETY: a present GOT leaf names a real RAM frame (the
+                // HHDM maps all RAM, AGENTS.md 16.5) and MMIO leaves are
+                // skipped. One u64 diagnostic read.
+                let slot = if (gflags & 1) != 0 && (gflags & (1 << 52)) == 0 {
+                    unsafe { *((HHDM_BASE.0 + gfr + (slot_va & 0xfff)) as *const u64) }
+                } else {
+                    0
+                };
+                // The same file page as the DSO cache holds it: frame, meta,
+                // dirty/shared and the cached slot value. All try_lock.
+                let mut cached = false;
+                let mut cfr = 0u64;
+                let mut cref = 0u32;
+                let mut cdirty = false;
+                let mut cshared = false;
+                let mut cslot = 0u64;
+                if inode != 0 && file_off != 0 {
+                    if let Some(cache) = crate::memory::dsocache::DSO_CACHE.try_lock() {
+                        if let Some(c) = cache.get(&(inode, file_page)) {
+                            cached = true;
+                            cfr = c.frame.0 & !0xfff;
+                            cref = crate::memory::frame::page_refcount(cfr >> 12);
+                            cdirty = c.dirty;
+                            cshared = c.shared;
+                            // SAFETY: cache frames are live allocations
+                            // covered by the HHDM (AGENTS.md 16.5).
+                            cslot = unsafe {
+                                *((HHDM_BASE.0 + cfr + (slot_va & 0xfff)) as *const u64)
+                            };
+                        }
+                    }
+                }
+                // Direct VMA facts: the derived base above assumes
+                // p_vaddr == p_offset for the executing segment; these pin
+                // the DSO without that assumption.
+                let (vstart, vend, voff) = match rip_vma {
+                    Some(v) => (
+                        v.start,
+                        v.end,
+                        match &v.kind {
+                            VmaKind::File { offset, .. } => *offset,
+                            VmaKind::MappedFile { offset, .. } => *offset,
+                            _ => 0,
+                        },
+                    ),
+                    None => (0, 0, 0),
+                };
+                crate::println!(
+                    "[gotdiag] pid={} cr2={:#x} rip={:#x} fflags={:#x} fP={} fpriv={} ffc={} ffr={:#x} base={:#x} ino={} fp={:#x} gflags={:#x} gP={} gFC={} gCOW={} gfr={:#x} slot={:#x} ce={} cfr={:#x} cref={} cdirty={} cshared={} cslot={:#x} vstart={:#x} vend={:#x} voff={:#x}\n",
+                    pid, cr2, rip, fflags,
+                    (fflags & 1) != 0, (fflags & (1 << 11)) == 0, (fflags & (1 << 11)) != 0, ffr,
+                    base, inode, file_page, gflags,
+                    (gflags & 1) != 0, (gflags & (1 << 11)) != 0, (gflags & (1 << 9)) != 0, gfr,
+                    slot, cached, cfr, cref, cdirty, cshared, cslot,
+                    vstart, vend, voff
+                );
+            }
         }
         crate::println!(
             "UNRESOLVABLE USER PAGE FAULT: pid={} cr2={:#x}, rip={:#x}, err={:b}, cr3={:#x}, sigmask={:#x}",
@@ -873,6 +1076,34 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             match crate::memory::space::probe_leaf_pte(cpu_cr3, cr2) {
                 Some((fb, phys)) => crate::println!("[ffsegvdiag] pid={} cr2={:#x} pte_flags={:#x} frame={:#x}\n", pid, cr2, fb, phys),
                 None => crate::println!("[ffsegvdiag] pid={} cr2={:#x} no-leaf\n", pid, cr2),
+            }
+            // brk vs heap VMA end: equal means the shrink came from the
+            // break itself (glibc's view is the truth); a brk ABOVE the VMA
+            // end means the VMA list lost a live range (kernel bug).
+            let heap_end = vmas_dump.iter().filter(|v| matches!(v.kind, crate::memory::vma::VmaKind::Heap)).map(|v| v.end).max().unwrap_or(0);
+            crate::println!("[ffsegvdiag] brk={:#x} heap_vma_end={:#x} cr2-brk={}\n", heap_brk, heap_end, (cr2 as i64).wrapping_sub(heap_brk as i64));
+            let (l4, l3, l2, nz) = crate::memory::space::probe_levels(cur_cr3, cr2);
+            crate::println!("[ffsegvdiag] levels pml4={} pdpt={} pd={} pt_leaves={}\n", l4, l3, l2, nz);
+            // Cross-process attribution: with ASLR disabled every process
+            // shares the 0x5555... layout, so a pointer valid in ANOTHER
+            // address space faults here as "never mapped". try_lock only --
+            // this runs in the fault handler and must never wait.
+            if let Some(table) = crate::tasks::PROCESS_TABLE.try_lock() {
+                for (opid, op) in table.iter() {
+                    if *opid == pid {
+                        continue;
+                    }
+                    if let Some(op) = op.try_lock() {
+                        if let Some(vg) = op.mm.vmas.try_lock() {
+                            if let Some(v) = vg.vmas.iter().find(|v| v.start <= cr2 && cr2 < v.end) {
+                                crate::println!(
+                                    "[ffsegvdiag]  cr2 COVERED in pid={} by {:#x}-{:#x} prot={} kind={:?}\n",
+                                    opid, v.start, v.end, v.prot, v.kind
+                                );
+                            }
+                        }
+                    }
+                }
             }
             let lo = cr2.saturating_sub(0x10000);
             let hi = cr2.saturating_add(0x10000);
@@ -900,7 +1131,39 @@ extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFram
             }
             // Where does the faulting instruction live? Its VMA start gives
             // the load base to correlate rip with the staged ELFs on the host.
+            // Also dump the instruction bytes: the addressing mode tells a
+            // base+offset read (corrupted base) from an absolute constant.
             let rip = stack_frame.instruction_pointer;
+            if crate::memory::space::user_pages_mapped(rip, 16, false) {
+                let mut code = [0u8; 16];
+                for (i, b) in code.iter_mut().enumerate() {
+                    // SAFETY: user_pages_mapped above proved the 16-byte
+                    // range present+user; transient diagnostic read.
+                    *b = unsafe { core::ptr::read_volatile((rip as usize + i) as *const u8) };
+                }
+                crate::println!("[ffsegvdiag]  code@rip {:02x?}\n", code);
+            {
+                use core::sync::atomic::Ordering::Relaxed;
+                let (crdx, crax, crdi, crsi) = (
+                    PF_CAP_RDX.load(Relaxed),
+                    PF_CAP_RAX.load(Relaxed),
+                    PF_CAP_RDI.load(Relaxed),
+                    PF_CAP_RSI.load(Relaxed),
+                );
+                let classify = |val: u64| -> &'static str {
+                    if vmas_dump.iter().any(|v| v.start <= val && val < v.end) {
+                        "in-vma"
+                    } else {
+                        "wild"
+                    }
+                };
+                crate::println!(
+                    "[ffsegvdiag]  gpr rdx={:#x}({}) rax={:#x}({}) rdi={:#x}({}) rsi={:#x}({})\n",
+                    crdx, classify(crdx), crax, classify(crax),
+                    crdi, classify(crdi), crsi, classify(crsi)
+                );
+            }
+            }
             match vmas_dump.iter().find(|v| v.start <= rip && rip < v.end) {
                 Some(v) => crate::println!(
                     "[ffsegvdiag]  rip {:#x} in vma {:#x}-{:#x} prot={} kind={:?}\n",
@@ -1341,7 +1604,7 @@ extern "x86-interrupt" fn machine_check_handler(
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     panic!(
         "EXCEPTION: MACHINE CHECK\n{:#?}",
         stack_frame
@@ -1355,11 +1618,8 @@ extern "x86-interrupt" fn double_fault_handler(
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
-    let cr2: u64;
-    unsafe {
-        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-    }
+    crate::arch::x86_64::cpu::cld();
+    let cr2 = crate::arch::x86_64::paging::read_cr2();
     panic!(
         "EXCEPTION: DOUBLE FAULT\nCR2 = {:#x}\n{:#?}",
         cr2, stack_frame
@@ -1370,10 +1630,10 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 
     let scancode: u8 = unsafe { inb(0x60) };
@@ -1427,7 +1687,7 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
     crate::arch::x86_64::apic::lapic_eoi();
 
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -1435,10 +1695,10 @@ extern "x86-interrupt" fn mouse_interrupt_handler(stack_frame: InterruptStackFra
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 
     let _got_packet = crate::drivers::ps2_mouse::handle_irq();
@@ -1449,7 +1709,7 @@ extern "x86-interrupt" fn mouse_interrupt_handler(stack_frame: InterruptStackFra
     crate::arch::x86_64::apic::lapic_eoi();
 
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -1457,10 +1717,10 @@ extern "x86-interrupt" fn xhci_interrupt_handler(stack_frame: InterruptStackFram
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 
     crate::drivers::usb::xhci::handle_interrupt();
@@ -1468,7 +1728,7 @@ extern "x86-interrupt" fn xhci_interrupt_handler(stack_frame: InterruptStackFram
     crate::arch::x86_64::apic::lapic_eoi();
 
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -1502,10 +1762,10 @@ extern "x86-interrupt" fn com1_interrupt_handler(stack_frame: InterruptStackFram
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 
     // Drain the UART FIFO into the line discipline only. No
@@ -1537,7 +1797,7 @@ extern "x86-interrupt" fn com1_interrupt_handler(stack_frame: InterruptStackFram
     crate::arch::x86_64::apic::lapic_eoi();
 
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
     }
 }
 
@@ -1548,10 +1808,10 @@ extern "x86-interrupt" fn gpf_handler(
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
         let mut code_bytes = [0u8; 16];
         let rip = stack_frame.instruction_pointer;
         for i in 0..16 {
@@ -1657,10 +1917,10 @@ extern "x86-interrupt" fn invalid_opcode_handler(
     // DF=0 kernel invariant: handler Rust may run string ops; the
     // interrupted context may carry DF=1 from compiler-rt memcpy's
     // std window. cld here; iretq restores the frame DF on return.
-    unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+    crate::arch::x86_64::cpu::cld();
     let from_user = (stack_frame.code_segment & 3) == 3;
     if from_user {
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        unsafe { crate::arch::x86_64::cpu::swapgs() };
         let pid = crate::smp::CPUS[crate::smp::current_cpu_id() as usize]
             .try_lock()
             .and_then(|slot| {

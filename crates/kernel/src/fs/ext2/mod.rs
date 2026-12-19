@@ -23,6 +23,11 @@ pub struct Ext2Fs {
     /// An id that is unique among the mounted filesystems, so that the DSO
     /// cache identities of this filesystem cannot collide with another's.
     pub fs_id: u64,
+    /// An id that is unique among the mounted filesystems, reported as
+    /// `st_dev` (glibc's loader dedups loaded objects on
+    /// `(st_dev, st_ino)`; inode numbers alone are only unique within one
+    /// filesystem). Allocated once per mounted instance.
+    pub dev_id: u64,
 }
 
 impl Ext2Fs {
@@ -69,6 +74,7 @@ impl Ext2Fs {
             block_size,
             cache,
             fs_id: crate::fs::vfs::next_dso_id(),
+            dev_id: crate::fs::vfs::next_fs_dev(),
         }))
     }
 
@@ -832,8 +838,14 @@ impl FileNode for Ext2Node {
     }
 
     fn stat(&self) -> Stat {
-        let st = Stat::default();
-        // diagnostic: all zero to test if 0x100000000 comes from stat
+        // Previously all zeros: no dev, inode or mode at all. Fill the
+        // fields the inode already carries (the identity pair glibc's
+        // loader dedups on, plus the type bits dirent_type reads).
+        let inode = self.inode.lock();
+        let mut st = Stat::default();
+        st.st_dev = self.fs.dev_id;
+        st.st_ino = self.inode_num as u64;
+        st.st_mode = inode.mode as u32;
         st
     }
 

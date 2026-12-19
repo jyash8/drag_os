@@ -504,6 +504,11 @@ impl VirtQueue {
             }
             core::hint::spin_loop();
         }
+        let used_now = unsafe { read_volatile((self.used.virt_addr().0 + 2) as *const u16) };
+        crate::dprintln!(
+            "[vq-wait] TIMEOUT head={} spins={} last_used={} used_idx={} retired={}",
+            head, spins, self.last_used, used_now, self.retired_count
+        );
         self.release_head(head);
         Err("virtio device timeout")
     }

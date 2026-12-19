@@ -7,6 +7,7 @@ pub use hwmon;
 pub mod keyboard;
 pub mod linuxkpi;
 pub mod media;
+pub mod wifi;
 pub mod nvme;
 pub mod nvme_policy;
 pub mod pit;

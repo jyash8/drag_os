@@ -7,7 +7,11 @@ use alloc::vec;
 pub(super) fn sys_getrandom(buf_ptr: u64, buflen: usize, flags: u32) -> u64 {
     const GRND_NONBLOCK: u32 = 0x1;
     const GRND_RANDOM: u32 = 0x2;
-    if flags & !(GRND_NONBLOCK | GRND_RANDOM) != 0 {
+    // GRND_INSECURE (0x4, Linux 5.6+): never block, may return non-crypto
+    // randomness. Our fill never blocks, so accepting it is exact; rejecting
+    // it turned Firefox's fast-randomness call into EINVAL.
+    const GRND_INSECURE: u32 = 0x4;
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0 {
         return EINVAL;
     }
     if buflen == 0 {

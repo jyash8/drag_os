@@ -1063,7 +1063,7 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
         // Flush-before-free (see unmap_user_range): remote stale entries
         // must be gone before collected frames become reusable.
         match crate::memory::space::current_proc_arc() {
-            Some(p) => crate::memory::space::flush_then_free(&p, &free_list),
+            Some(p) => { let _ = crate::memory::space::flush_then_free(&p, &free_list); },
             None => crate::memory::space::free_frame_batch(&free_list),
         }
         // Drop the replaced VMAs now that their PTEs are gone.

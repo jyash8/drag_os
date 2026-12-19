@@ -486,8 +486,15 @@ pub fn wait_in_fence_fd(fd: i32, timeout_ms: u64) -> u64 {
         };
     }
     if let Some(state) = eventfd_state(fd) {
-        let deadline = now_ticks().saturating_add(timeout_ms);
-        return wait_until(
+        // Our out-fences are eventfds, but an eventfd carries no ownership
+        // token: counter 0 means either "consumed by the client" or "not
+        // signalled yet", and only the first is common. Blocking the full
+        // 30 s timeout on that ambiguity is exactly what WAIT_IN_FENCE=false
+        // removed from the KMS path; here the wait is capped at one slice
+        // and any non-signalled outcome proceeds. sync_file/syncobj
+        // in-fences (real dma_fences) above still wait in full.
+        let deadline = now_ticks().saturating_add(FENCE_WAIT_SLICE_MS);
+        let r = wait_until(
             deadline,
             true,
             true,
@@ -498,6 +505,13 @@ pub fn wait_in_fence_fd(fd: i32, timeout_ms: u64) -> u64 {
                 })
             },
         );
+        if r != 0 {
+            crate::dprintln!(
+                "[vgpu] eventfd in-fence fd={} not signalled within one slice: proceeding",
+                fd
+            );
+        }
+        return 0;
     }
     EINVAL
 }

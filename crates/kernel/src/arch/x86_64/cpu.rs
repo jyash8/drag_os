@@ -177,6 +177,24 @@ pub unsafe fn write_cr3(addr: PhysAddr) {
     }
 }
 
+/// Flush the CURRENT PCID context by reloading CR3 with its own tag.
+/// With CR4.PCIDE a MOV to CR3 only invalidates entries of the PCID in the
+/// new value (SDM 4.10.4.1); the masked `read_cr3()` drops the tag, so
+/// `write_cr3(read_cr3())` would flush PCID 0 and leave the running
+/// context's tagged entries live while callers assume a full flush --
+/// and the shadow `pcid_gen` state then marks them clean, so a later
+/// NOFLUSH switch can reactivate them over freed/reused frames.
+pub unsafe fn flush_current_context() {
+    let raw: u64;
+    // SAFETY: plain CR3 read; the write restores the same value with the
+    // no-flush bit (63) clear, which the CPU treats as a flush of the
+    // running context.
+    unsafe {
+        asm!("mov {}, cr3", out(reg) raw, options(nomem, nostack, preserves_flags));
+        write_cr3(shared::memory::address::PhysAddr(raw));
+    }
+}
+
 pub unsafe extern "C" fn jump_to_user_mode(entry_point: u64, user_stack: u64) -> ! {
     // RFLAGS: 0x200 is the Interrupt Enable flag (IF).
     // 0x2 is a reserved bit that the x86 manual mandates must ALWAYS be 1.
@@ -346,4 +364,122 @@ pub unsafe fn return_to_shell() -> ! {
             options(noreturn)
         )
     }
+}
+
+/// Reads the current RFLAGS word (`pushfq; pop`).
+#[inline(always)]
+pub fn read_flags() -> u64 {
+    let flags: u64;
+    unsafe {
+        asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
+    }
+    flags
+}
+
+/// Reads the current stack pointer.
+#[inline(always)]
+pub fn read_rsp() -> u64 {
+    let rsp: u64;
+    unsafe {
+        asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
+    }
+    rsp
+}
+
+/// Clears the direction flag. Handlers run Rust with DF=0 even when the
+/// interrupted context carried DF=1; `iretq` restores the frame's DF.
+#[inline(always)]
+pub fn cld() {
+    unsafe {
+        asm!("cld", options(nostack, preserves_flags));
+    }
+}
+
+/// Exchanges GS with KERNEL_GS_BASE (the per-CPU pointer pair).
+///
+/// # Safety
+/// Only valid in kernel context with the user/kernel GS pair in the state
+/// the entry/exit discipline expects; an unbalanced `swapgs` corrupts the
+/// per-CPU pointer (AGENTS.md §4b).
+#[inline(always)]
+pub unsafe fn swapgs() {
+    unsafe {
+        asm!("swapgs", options(nostack, preserves_flags));
+    }
+}
+
+/// `sti; int 0x81`: enables interrupts and requests a voluntary reschedule.
+/// `sti` takes effect after the next instruction, so the saved RFLAGS of the
+/// yield carry IF=1 and interrupts can fire again once the thread is resumed.
+///
+/// # Safety
+/// Only legal where yielding is (syscall body / idle), and no lock may be
+/// held across the yield (AGENTS.md §1).
+#[inline(always)]
+pub unsafe fn enable_irqs_and_yield() {
+    unsafe {
+        asm!("sti", "int 0x81");
+    }
+}
+
+/// Reads CR3 exactly as hardware holds it, PCID tag and all (no masking).
+#[inline(always)]
+pub fn read_cr3_raw() -> u64 {
+    let cr3: u64;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    cr3
+}
+
+/// Entry for both LAPIC timer ticks and voluntary `int 0x81` yields.
+/// Discriminates by return address (`[rsp]` at entry): yield iff the return
+/// address is within `YIELD_CALL_WINDOW` past `yield_rust_handler`'s start
+/// and not within that window past `timer_rust_handler`'s start. SysV:
+/// rdi = current_stack_ptr preserved, rsi = from_yield set, tail-jmp to the
+/// checked inner fn. Naked so `[rsp]` is exactly the caller's return
+/// address (docs and measurement discipline: `crate::smp`, AGENTS.md §16.15).
+#[unsafe(naked)]
+pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
+    core::arch::naked_asm!(
+        "mov rsi, qword ptr [rsp]",
+        "mov rcx, {yield_handler}",
+        "sub rsi, rcx",
+        "cmp rsi, {win}",
+        "jae 1f",
+        "mov rax, qword ptr [rsp]",
+        "mov rcx, {timer_handler}",
+        "sub rax, rcx",
+        "cmp rax, {win}",
+        "jb 1f",
+        "mov esi, 1",
+        "jmp 2f",
+        "1:",
+        "xor esi, esi",
+        "2:",
+        "jmp {inner}",
+        yield_handler = sym crate::time::yield_rust_handler,
+        timer_handler = sym crate::time::timer_rust_handler,
+        inner = sym crate::smp::timer_tick_on_core_checked,
+        win = const crate::smp::YIELD_CALL_WINDOW,
+    )
+}
+
+/// Naked idle entry: switches RSP to this CPU's private idle stack before
+/// running any Rust (see `crate::smp::cpu_idle_loop` for the rationale).
+#[unsafe(naked)]
+pub extern "C" fn cpu_idle_loop(_my_id: usize) -> ! {
+    core::arch::naked_asm!(
+        "call {cpu_id}",
+        "mov rdi, rax",
+        "call {idle_top}",
+        "mov rsp, rax",
+        "call {cpu_id2}",
+        "mov rdi, rax",
+        "call {inner}",
+        cpu_id = sym crate::smp::current_cpu_id_for_idle,
+        idle_top = sym crate::smp::idle_stack_top_for,
+        cpu_id2 = sym crate::smp::current_cpu_id_for_idle,
+        inner = sym crate::smp::cpu_idle_loop_inner,
+    );
 }

@@ -307,12 +307,10 @@ pub(crate) fn wp_disarm() {
 
 #[cfg(feature = "diag")]
 fn wp_program(sp: u64) {
-    // DR7: L0|L1 enables, RW=01 (write) for DR0/DR1, LEN=10 (8B) each.
-    let dr7: u64 = 0x5 | (1u64 << 16) | (1u64 << 20) | (2u64 << 18) | (2u64 << 22);
+    // SAFETY: the TEMP-DIAG watchpoint code owns this CPU's debug
+    // registers (see WP_ARMED); `sp` is the live saved frame watched.
     unsafe {
-        core::arch::asm!("mov dr0, {}", in(reg) sp + 120, options(nostack));
-        core::arch::asm!("mov dr1, {}", in(reg) sp + 128, options(nostack));
-        core::arch::asm!("mov dr7, {}", in(reg) dr7, options(nostack));
+        crate::arch::x86_64::debug::arm_frame_watchpoints(sp);
     }
 }
 
@@ -490,6 +488,15 @@ fn diag_scan_lost_threads(tick_current: u64) {
 /// parked. APs park on this condition rather than busy-polling the queue.
 pub static RUNNABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Sequence lock for the TLB-shootdown payload below (`ADDR`/`ALL`/
+/// `END`/`PML4`/`PCID`/`GEN`). Even = a published snapshot, odd = a
+/// writer (`shootdown_common`, the only holder of TLB_SHOOTDOWN_LOCK)
+/// is mid-publish. The round id is `seq >> 1`: one round per completed
+/// publish, so payload and round id share a single source of truth and
+/// a handler can never pair one round's range with another round's
+/// generation (coherence audit F2/F7).
+pub static TLB_SD_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Target page address for cross-core TLB shootdown IPI.
 /// Written by the initiating core before sending IPIs; read by each target
 /// core's IPI handler to know which address to `invlpg`.
@@ -503,16 +510,16 @@ pub static TLB_SHOOTDOWN_ALL: AtomicBool = AtomicBool::new(false);
 /// The initiating core waits until this equals `TLB_SHOOTDOWN_EXPECTED`.
 pub static TLB_SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Sticky per-CPU ack bits for the current shootdown round: bit k set
-/// once CPU k's handler has acked. Completion = (bits & targets) ==
-/// targets. Bits are cleared only when a NEW shootdown starts
-/// (under TLB_SHOOTDOWN_LOCK), never by resends: the previous
-/// counter-reset-on-resend scheme required ALL targets to ack
-/// within one 1M-spin window, which livelocks under full CPU
-/// saturation (slow target's ack wiped by the next reset, forever
-/// -- the ffh_v32/v33 TLB_SHOOTDOWN_LOCK waiter panics). Sticky
-/// bits keep the anti-double-count property (a CPU acking twice
-/// still contributes one bit) without the window requirement.
+/// Round-tagged sticky per-CPU ack bits for the current shootdown
+/// round: high 32 bits = the round id (`TLB_SD_SEQ >> 1`) the bits
+/// belong to, low 32 bits = one bit per CPU. A handler sets its bit
+/// only while the tag still names the round whose range it flushed, so
+/// a late handler from a timed-out round can never satisfy a later
+/// round's wait (coherence audit F2). Completion = tag == this round
+/// AND (bits & targets) == targets. Bits are cleared (and the tag
+/// replaced) only when a NEW shootdown starts (under
+/// TLB_SHOOTDOWN_LOCK), never by resends: the sticky property that
+/// fixed the ffh_v32/v33 livelock is preserved.
 pub static TLB_SHOOTDOWN_ACK_BITS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of cores expected to acknowledge (all cores except the initiator).
@@ -524,19 +531,22 @@ pub static TLB_SHOOTDOWN_EXPECTED: AtomicUsize = AtomicUsize::new(0);
 /// (`boot_aps` marks it unusable but leaves the count untouched), so
 /// masks built from the count alone target a CPU that can never ack.
 /// `shootdown_common` filters targets by this mask (skipped when 0,
-/// i.e. before `init_bsp`). Bits are never cleared -- there is no
-/// CPU-offline path; a panicked CPU keeps its bit and is handled by
-/// the heartbeat check in the shootdown timeout path instead.
+/// i.e. before `init_bsp`). There is no CPU-offline path; the only
+/// clearer after boot is the panic handler clearing its own CPU's bit
+/// before halting forever, which the shootdown timeout path uses as
+/// positive halt evidence (see `dump_shootdown_targets`).
 pub static CPU_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Per-CPU liveness heartbeat: bumped on every `timer_tick_on_core`
 /// entry (before the `no_preempt` early return) and every
-/// `cpu_idle_loop_inner` iteration. A live CPU taking interrupts
-/// advances this at least every tick (~1 ms); a CPU halted in the
-/// panic handler (`cli` + `hlt` loop / ACPI poweroff) or wedged in a
-/// long IF=0 section freezes it. The shootdown timeout path samples
-/// these across a confirmation window to tell "target gone" (proceed
-/// loudly) from "target ticking but never took the IPI" (panic).
+/// `cpu_idle_loop_inner` iteration. It is an IF=0 detector, NOT a
+/// liveness oracle: a live CPU taking interrupts advances it at least
+/// every tick (~1 ms), but a live CPU in a long IF=0 section freezes it
+/// while a CPU wedged with IF=1 keeps ticking. The shootdown timeout
+/// path uses it only as EVIDENCE in its diagnostic dump (progress since
+/// IPI send / confirmation window); the proceed-vs-panic decision is
+/// keyed on `CPU_ONLINE_MASK` (cleared by the panic handler), not on
+/// heartbeat equality (coherence audit F6).
 pub static CPU_HEARTBEATS: [AtomicU64; MAX_CPUS] =
     [const { AtomicU64::new(0) }; MAX_CPUS];
 
@@ -546,6 +556,51 @@ pub static TLB_SD_PML4: AtomicU64 = AtomicU64::new(0);
 pub static TLB_SD_END: AtomicU64 = AtomicU64::new(0);
 pub static TLB_SD_PCID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 pub static TLB_SD_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Per-CPU "owed flush" bits, one per PCID (4096 ids -> 64 words).
+/// Bit p on CPU c means c may still hold TLB entries for PCID p that no
+/// shootdown flushed: a round targeting c hit TIMEOUT-PROCEED and c
+/// never serviced it. While set, the IPI handler refuses to mark p's
+/// `pcid_gen` slot clean and `switch_mm_locked` refuses a NOFLUSH load
+/// for p; the bit is cleared only by the flushing CR3 load that
+/// actually invalidates p's entries. Without this, a late IPI from the
+/// timed-out round is serviced against a LATER round's payload, marks
+/// the slot clean at the later generation, and the missed range stays
+/// stale with no future flushing load (coherence audit F2).
+static TLB_SD_DIRTY: [[AtomicU64; 64]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 64] }; MAX_CPUS];
+
+/// Mark `cpu`'s PCID `pcid` dirty (see TLB_SD_DIRTY). No-op for the
+/// untagged kernel context: pcid 0 always takes a flushing CR3 load.
+fn sd_dirty_set(cpu: usize, pcid: u16) {
+    if pcid == 0 || cpu >= MAX_CPUS || (pcid as usize) >= 4096 {
+        return;
+    }
+    TLB_SD_DIRTY[cpu][(pcid as usize) >> 6]
+        .fetch_or(1u64 << (pcid & 63), Ordering::AcqRel);
+}
+
+/// True iff `cpu`'s PCID `pcid` is dirty: the handler must not mark its
+/// slot clean and `switch_mm_locked` must not NOFLUSH it.
+pub fn sd_dirty_test(cpu: usize, pcid: u16) -> bool {
+    if pcid == 0 || cpu >= MAX_CPUS || (pcid as usize) >= 4096 {
+        return false;
+    }
+    TLB_SD_DIRTY[cpu][(pcid as usize) >> 6].load(Ordering::Acquire)
+        & (1u64 << (pcid & 63))
+        != 0
+}
+
+/// Clear `cpu`'s PCID `pcid` dirty bit. Only valid together with the
+/// flushing CR3 load that invalidates the PCID's entries.
+fn sd_dirty_clear(cpu: usize, pcid: u16) {
+    if pcid == 0 || cpu >= MAX_CPUS || (pcid as usize) >= 4096 {
+        return;
+    }
+    TLB_SD_DIRTY[cpu][(pcid as usize) >> 6]
+        .fetch_and(!(1u64 << (pcid & 63)), Ordering::AcqRel);
+}
+
 /// User address-space end for whole-Mm shootdowns.
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 /// Pages flushed per-page by the IPI handler before a full reload.
@@ -561,6 +616,41 @@ pub static TLB_SHOOTDOWN_PAGES: AtomicU64 = AtomicU64::new(0);
 pub static TLB_SPIN_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Shootdowns that hit the `spins > N` timeout break.
 pub static TLB_SHOOTDOWN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Ack bits the handler dropped because they arrived tagged for a round
+/// other than the one it serviced (a late IPI from an already-completed
+/// or timed-out round; see `TLB_SHOOTDOWN_ACK_BITS`). Never credited to
+/// a later round. Nonzero means a target's handler was still in flight
+/// when its round finished -- the population F2/F11 laundering lives in.
+pub static TLB_SHOOTDOWN_LATE_ACKS: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU count of `pcid_gen` "clean" marks the shootdown IPI handler
+/// made for an mm whose entries it did not actually invalidate on that
+/// CPU: `active_mm_cr3 == sd.pml4` (handler gate) but
+/// `read_cr3() != sd.pml4` (the context it flushed is not the payload's
+/// mm). That is the F11 park-window / F2 late-IPI laundering. Per-CPU
+/// because the window is per-CPU. See artifacts/ffsym/PCID-COUNTERS.md.
+pub static PCID_CLEAN_NO_FLUSH: [AtomicU64; MAX_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Bump `PCID_CLEAN_NO_FLUSH[cpu]` (Relaxed: measurement only).
+pub fn note_pcid_clean_no_flush(cpu: usize) {
+    if cpu < MAX_CPUS {
+        PCID_CLEAN_NO_FLUSH[cpu].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Sum of `PCID_CLEAN_NO_FLUSH` over all CPUs.
+pub fn pcid_clean_no_flush_total() -> u64 {
+    let mut total = 0u64;
+    for cpu in 0..MAX_CPUS {
+        total = total.wrapping_add(PCID_CLEAN_NO_FLUSH[cpu].load(Ordering::Relaxed));
+    }
+    total
+}
+
+/// Bump `TLB_SHOOTDOWN_LATE_ACKS` (Relaxed: measurement only).
+pub fn note_late_ack() {
+    TLB_SHOOTDOWN_LATE_ACKS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Reset TLB-shootdown counters (measurement harness).
 pub fn reset_tlb_stats() {
@@ -568,6 +658,10 @@ pub fn reset_tlb_stats() {
     TLB_SHOOTDOWN_PAGES.store(0, Ordering::Relaxed);
     TLB_SPIN_TOTAL.store(0, Ordering::Relaxed);
     TLB_SHOOTDOWN_TIMEOUTS.store(0, Ordering::Relaxed);
+    TLB_SHOOTDOWN_LATE_ACKS.store(0, Ordering::Relaxed);
+    for cpu in 0..MAX_CPUS {
+        PCID_CLEAN_NO_FLUSH[cpu].store(0, Ordering::Relaxed);
+    }
 }
 
 /// Snapshot of TLB-shootdown counters: `(count, pages, spin_total, timeouts)`.
@@ -585,9 +679,55 @@ pub fn dump_tlb_stats(label: &str) {
     let (count, pages, spin, timeouts) = tlb_stats();
     let cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
     crate::println!(
-        "[TLB] {} count={} pages={} spin_total={} timeouts={} cpus={}",
-        label, count, pages, spin, timeouts, cpus
+        "[TLB] {} count={} pages={} spin_total={} timeouts={} late_acks={} clean_no_flush={} cpus={}",
+        label,
+        count,
+        pages,
+        spin,
+        timeouts,
+        TLB_SHOOTDOWN_LATE_ACKS.load(Ordering::Relaxed),
+        pcid_clean_no_flush_total(),
+        cpus
     );
+}
+
+/// Quiet periodic TLB/PCID diag (artifacts/ffsym/PCID-COUNTERS.md): one
+/// `[tlb-diag]` line, emitted only when a counter changed since the
+/// previous call so an idle system stays silent, plus one line per CPU
+/// whose `PCID_CLEAN_NO_FLUSH` is nonzero (the laundering witness).
+/// Called from the idle-loop periodic diag block -- process context,
+/// no locks held; never from IRQ context.
+pub fn dump_tlb_stats_if_changed() {
+    static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let cur = [
+        TLB_SHOOTDOWN_COUNT.load(Ordering::Relaxed),
+        TLB_SHOOTDOWN_TIMEOUTS.load(Ordering::Relaxed),
+        TLB_SHOOTDOWN_LATE_ACKS.load(Ordering::Relaxed),
+        pcid_clean_no_flush_total(),
+    ];
+    let mut changed = false;
+    for i in 0..4 {
+        if LAST[i].load(Ordering::Relaxed) != cur[i] {
+            LAST[i].store(cur[i], Ordering::Relaxed);
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    crate::dprintln!(
+        "[tlb-diag] rounds={} timeouts={} late_acks={} clean_no_flush={}",
+        cur[0], cur[1], cur[2], cur[3]
+    );
+    if cur[3] != 0 {
+        let cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+        for cpu in 0..cpus {
+            let v = PCID_CLEAN_NO_FLUSH[cpu].load(Ordering::Relaxed);
+            if v != 0 {
+                crate::dprintln!("[tlb-diag] cpu{} clean_no_flush={}", cpu, v);
+            }
+        }
+    }
 }
 
 /// Detects the CPU count via MADT/APIC (acpi.rs). Stores into `CPU_COUNT`.
@@ -1061,16 +1201,27 @@ pub fn switch_mm_locked(cpu: &mut CpuLocal, proc: &ProcArc) {
         }
         cpu.active_proc = Some(proc.clone());
     }
+    let cpu_id = cpu.id as usize;
     with_cpu_state(|st| {
         let old = st.active_mm_cr3;
         st.active_mm_cr3 = phys;
         let val = if pcid != 0 {
             let want = ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
             let slot = &mut st.pcid_gen[(pcid as usize) & 63];
-            if old == phys && *slot == want {
+            // Dirty (TLB_SD_DIRTY): a round targeting this CPU timed out
+            // before it flushed this PCID, so the slot cannot be trusted
+            // for NOFLUSH even when it matches. Only the flushing CR3
+            // load below invalidates the PCID's entries, so the bit is
+            // cleared together with that load (clear before the write: a
+            // handler setting it in the window stays conservative).
+            let dirty = sd_dirty_test(cpu_id, pcid);
+            if old == phys && *slot == want && !dirty {
                 (phys | pcid as u64) | (1u64 << 63) // CR3_NOFLUSH
             } else {
                 *slot = want;
+                if dirty {
+                    sd_dirty_clear(cpu_id, pcid);
+                }
                 phys | pcid as u64
             }
         } else {
@@ -1106,11 +1257,18 @@ fn clear_active_mm(my_id: usize) {
     with_cpu_state(|st| st.active_mm_cr3 = 0);
 }
 
-/// Switch this CPU to the kernel CR3 and clear its active_mm tracking
-/// (the exit half of `switch_to_process` for guard-free callers such
-/// as the io_uring workers). Mirrors the park/idle sites: load the
-/// kernel CR3 first, then clear the active_cpus bit, so the bit is
-/// never cleared while this CPU still runs the old tables.
+/// Switch this CPU to the kernel CR3 and clear its active-mm tracking:
+/// the park-site half of `switch_to_process` (called BEFORE `sti` at
+/// every park site that diverges into `cpu_idle_loop`) and the exit
+/// half for guard-free callers such as the io_uring workers. Load the
+/// kernel CR3 FIRST, then clear the active_cpus bit and
+/// `active_mm_cr3`, so the bit is never cleared while this CPU still
+/// runs the old tables -- and so no shootdown IPI arriving after the
+/// load can take the handler's "active" branch (it keys on
+/// `active_mm_cr3`) and mark the old mm's `pcid_gen` slot clean while
+/// this CPU is no longer running it (coherence audit F11: the next
+/// switch to that mm could then NOFLUSH over stale entries whose
+/// frames the completed shootdown frees).
 pub(crate) fn switch_to_kernel_cr3() {
     unsafe {
         // SAFETY: KERNEL_CR3 is the kernel PML4 (kernel half mapped);
@@ -1245,7 +1403,7 @@ pub(crate) fn resume_frame_usable(t: &crate::tasks::ThreadHandle) -> bool {
 /// handler's code before that call changes materially, re-measure
 /// both offsets and re-check this window (same discipline as the
 /// hand-computed trampoline slot offsets, AGENTS.md 16.1).
-const YIELD_CALL_WINDOW: u64 = 0x80;
+pub(crate) const YIELD_CALL_WINDOW: u64 = 0x80;
 
 /// Entry for both LAPIC timer ticks and voluntary `int 0x81` yields:
 /// the only two callers are `timer_rust_handler` and
@@ -1261,31 +1419,10 @@ const YIELD_CALL_WINDOW: u64 = 0x80;
 /// need across the call). Naked so the shim itself can never be
 /// inlined into a caller and [rsp] is exactly the caller's return
 /// address.
-#[unsafe(naked)]
-pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
-    core::arch::naked_asm!(
-        "mov rsi, qword ptr [rsp]",
-        "mov rcx, {yield_handler}",
-        "sub rsi, rcx",
-        "cmp rsi, {win}",
-        "jae 1f",
-        "mov rax, qword ptr [rsp]",
-        "mov rcx, {timer_handler}",
-        "sub rax, rcx",
-        "cmp rax, {win}",
-        "jb 1f",
-        "mov esi, 1",
-        "jmp 2f",
-        "1:",
-        "xor esi, esi",
-        "2:",
-        "jmp {inner}",
-        yield_handler = sym crate::time::yield_rust_handler,
-        timer_handler = sym crate::time::timer_rust_handler,
-        inner = sym timer_tick_on_core_checked,
-        win = const YIELD_CALL_WINDOW,
-    )
-}
+///
+/// The naked body lives in `arch::x86_64::cpu` (ARCH SEAM M0); the
+/// measurement discipline for YIELD_CALL_WINDOW is AGENTS.md §16.15.
+pub use crate::arch::x86_64::cpu::timer_tick_on_core;
 
 /// TEMP-DIAG (framezero hunt): validate the frame tick/yield is
 /// about to iretq into. Pick funnels are gated by resume_frame_usable
@@ -1773,7 +1910,7 @@ fn frame_csum(sp: u64) -> u64 {
     h ^ sp
 }
 
-extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64) -> u64 {
+pub(crate) extern "C" fn timer_tick_on_core_checked(current_stack_ptr: u64, from_yield: u64) -> u64 {
     let sp = timer_tick_on_core_inner(current_stack_ptr, from_yield);
     // Stash lifetime fix: FAULT_TID/PROC are only valid during the
     // dispatch's resume window (nested faults inside
@@ -2037,13 +2174,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
             }
         } else if WP_PROG[cpu].load(Ordering::Relaxed) {
             WP_PROG[cpu].store(false, Ordering::Relaxed);
+            // SAFETY: the TEMP-DIAG watchpoint code owns this CPU's debug
+            // registers (WP_PROG is its per-CPU claim).
             unsafe {
-                core::arch::asm!(
-                    "xor eax, eax",
-                    "mov dr7, rax",
-                    "mov dr6, rax",
-                    options(nostack)
-                );
+                crate::arch::x86_64::debug::disarm_hw_breakpoints();
             }
         }
     }
@@ -2739,12 +2873,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
                     install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                     drop(cpu_slot);
-                    unsafe {
-                        if crate::arch::x86_64::cpu::read_cr3() != crate::arch::x86_64::cpu::KERNEL_CR3 {
-                            crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
-                        }
-                        crate::arch::x86_64::cpu::sti();
-                    }
+                    // F11 park window: kernel CR3 + active-mm retire
+                    // BEFORE sti (see switch_to_kernel_cr3).
+                    switch_to_kernel_cr3();
+                    crate::arch::x86_64::cpu::sti();
                     cpu_idle_loop(cpu_id as usize);
                 }
 
@@ -2873,16 +3005,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         // loop picks it up again.
                         install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                         drop(cpu_slot);
-                        unsafe {
-                            if crate::arch::x86_64::cpu::read_cr3()
-                                != crate::arch::x86_64::cpu::KERNEL_CR3
-                            {
-                                crate::arch::x86_64::cpu::write_cr3(
-                                    crate::arch::x86_64::cpu::KERNEL_CR3,
-                                );
-                            }
-                            crate::arch::x86_64::cpu::sti();
-                        }
+                        // F11 park window: kernel CR3 + active-mm retire
+                        // BEFORE sti (see switch_to_kernel_cr3).
+                        switch_to_kernel_cr3();
+                        crate::arch::x86_64::cpu::sti();
                         cpu_idle_loop(cpu_id as usize);
                     }
                 }
@@ -2890,12 +3016,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                 // Nobody else to run — park this CPU into cpu_idle_loop
                 install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                 drop(cpu_slot);
-                unsafe {
-                    if crate::arch::x86_64::cpu::read_cr3() != crate::arch::x86_64::cpu::KERNEL_CR3 {
-                        crate::arch::x86_64::cpu::write_cr3(crate::arch::x86_64::cpu::KERNEL_CR3);
-                    }
-                    crate::arch::x86_64::cpu::sti();
-                }
+                // F11 park window: kernel CR3 + active-mm retire
+                // BEFORE sti (see switch_to_kernel_cr3).
+                switch_to_kernel_cr3();
+                crate::arch::x86_64::cpu::sti();
                 cpu_idle_loop(cpu_id as usize);
             }
         } else {
@@ -3011,16 +3135,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                         stash_prev(cpu_id as usize, current.clone());
                         install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                         drop(cpu_slot);
-                        unsafe {
-                            if crate::arch::x86_64::cpu::read_cr3()
-                                != crate::arch::x86_64::cpu::KERNEL_CR3
-                            {
-                                crate::arch::x86_64::cpu::write_cr3(
-                                    crate::arch::x86_64::cpu::KERNEL_CR3,
-                                );
-                            }
-                            crate::arch::x86_64::cpu::sti();
-                        }
+                        // F11 park window: kernel CR3 + active-mm retire
+                        // BEFORE sti (see switch_to_kernel_cr3).
+                        switch_to_kernel_cr3();
+                        crate::arch::x86_64::cpu::sti();
                         cpu_idle_loop(cpu_id as usize);
                     }
                     }
@@ -3054,16 +3172,10 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                     }
                     install_current_atomic(cpu_slot.as_mut().unwrap(), None);
                     drop(cpu_slot);
-                    unsafe {
-                        if crate::arch::x86_64::cpu::read_cr3()
-                            != crate::arch::x86_64::cpu::KERNEL_CR3
-                        {
-                            crate::arch::x86_64::cpu::write_cr3(
-                                crate::arch::x86_64::cpu::KERNEL_CR3,
-                            );
-                        }
-                        crate::arch::x86_64::cpu::sti();
-                    }
+                    // F11 park window: kernel CR3 + active-mm retire
+                    // BEFORE sti (see switch_to_kernel_cr3).
+                    switch_to_kernel_cr3();
+                    crate::arch::x86_64::cpu::sti();
                     cpu_idle_loop(cpu_id as usize);
                 }
 
@@ -3290,35 +3402,22 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
 /// live owners (mutual frame smashing → garbage RIPs, skipped swapgs, wild
 /// returns). The private stack makes the idler disjoint by construction.
 /// Established: smp.rs cpu_idle_loop (SMP mywima-era corruption).
-#[unsafe(naked)]
-pub extern "C" fn cpu_idle_loop(_my_id: usize) -> ! {
-    core::arch::naked_asm!(
-        "call {cpu_id}",
-        "mov rdi, rax",
-        "call {idle_top}",
-        "mov rsp, rax",
-        "call {cpu_id2}",
-        "mov rdi, rax",
-        "call {inner}",
-        cpu_id = sym current_cpu_id_for_idle,
-        idle_top = sym idle_stack_top_for,
-        cpu_id2 = sym current_cpu_id_for_idle,
-        inner = sym cpu_idle_loop_inner,
-    );
-}
+///
+/// The naked body lives in `arch::x86_64::cpu` (ARCH SEAM M0).
+pub use crate::arch::x86_64::cpu::cpu_idle_loop;
 
 /// current_cpu_id callable from the naked idle entry (newtype wrapper keeps
 /// the naked `call` target a plain SysV symbol).
-extern "C" fn current_cpu_id_for_idle() -> u64 {
+pub(crate) extern "C" fn current_cpu_id_for_idle() -> u64 {
     current_cpu_id() as u64
 }
 
 /// idle_stack_top for `cpu`. Lock-free: called with a live (borrowed) stack before switching RSP.
-extern "C" fn idle_stack_top_for(cpu: u64) -> u64 {
+pub(crate) extern "C" fn idle_stack_top_for(cpu: u64) -> u64 {
     IDLE_STACK_TOPS[cpu as usize].load(Ordering::Relaxed)
 }
 
-pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
+pub(crate) fn cpu_idle_loop_inner(my_id: usize) -> ! {
     // Post-switch stash flush (idle stack): enqueue any prev the
     // tick stashed before diverging here.
     finish_switch();
@@ -3427,6 +3526,9 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
                     let (ac, dc) = g.alloc_stats();
                     crate::dprintln!("[buddy-live] alloc={} dealloc={} live={} free_blocks={}", ac, dc, ac.wrapping_sub(dc), g.free_count());
                 }
+                // TLB/PCID observability (PCID-COUNTERS.md): quiet unless
+                // a counter changed; per-CPU lines only when laundering ran.
+                dump_tlb_stats_if_changed();
             }
         }
         // Timed-wait expiry + POSIX timers + GPU fence reaping
@@ -3454,7 +3556,7 @@ pub fn cpu_idle_loop_inner(my_id: usize) -> ! {
         crate::sched::IDLE_CPUS.fetch_or(1u64 << my_id, Ordering::SeqCst);
         crate::arch::x86_64::cpu::sti();
         while RUNNABLE_COUNT.load(Ordering::Acquire) == baseline {
-            unsafe { core::arch::asm!("hlt"); }
+            crate::arch::x86_64::cpu::hlt();
         }
         crate::sched::IDLE_CPUS.fetch_and(!(1u64 << my_id), Ordering::AcqRel);
         // An interrupt changed RUNNABLE_COUNT; loop to re-check the queue.
@@ -3522,7 +3624,7 @@ fn run_thread_on_core(my_id: usize, t: crate::tasks::ThreadHandle) -> bool {
         let active = crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_GS_BASE);
         let expect = with_cpu_state(|st| st as *mut _ as u64);
         if active != expect {
-            core::arch::asm!("swapgs", options(nostack, preserves_flags));
+            crate::arch::x86_64::cpu::swapgs();
         }
     }
     let (t_fs, t_gs, t_kstack, t_systack, t_tid, t_proc) = {
@@ -3646,17 +3748,23 @@ static TLB_SHOOTDOWN_LOCK: crate::arch::sync::spinlock::RawSpinLock<()> =
 /// old 1M-spin budget (~a few ms) expired before such a core could ever
 /// take the IPI. Resending periodically also covers a lost edge.
 ///
-/// The wait now runs with IRQs enabled (preemptible), so unlike the
-/// old IF=0 spin a long wait does not freeze the initiator's kernel.
+/// The wait runs with IRQs enabled (preemptible), so unlike the old
+/// IF=0 spin a long wait does not freeze the initiator's kernel.
 /// Budget is a wedge backstop only (Ferrite waits unbounded): legit
 /// acks land within the first resend interval; hitting the backstop
 /// means a target is wedged in an IF=0 section whose holder needs
-/// this lock — proceeding then accepts the stale-TLB risk on that
-/// core rather than hanging the guest forever. At the backstop a
-/// confirmation window (heartbeats + continued resends) separates a
-/// halted/panicked target (heartbeat frozen: proceed loudly — a
-/// second panic would only mask the primary) from a ticking target
-/// that never took the IPI (panic, as before).
+/// this lock. At the backstop a confirmation window (continued
+/// resends) gives a slow target one last chance to ack. If it still
+/// does not, the decision is conservative (coherence audit F6):
+/// proceed ONLY when every unacked target is positively halted -- it
+/// cleared its own `CPU_ONLINE_MASK` bit in the panic handler
+/// (panic.rs), the one piece of halt evidence available without
+/// locks. A heartbeat-frozen target may be a live core in a long IF=0
+/// section that will take the IPI when it resumes, so frozen is NOT
+/// treated as dead; any unacked target still online panics with the
+/// full per-CPU dump. Proceed returns false from `shootdown_common`
+/// (audit H4): free-after-flush callers must leak their frames instead
+/// of freeing them under a possibly-live stale entry on the halted CPU.
 const TLB_SHOOTDOWN_MAX_SPINS: u64 = 500_000_000;
 const TLB_SHOOTDOWN_RESEND_SPINS: u64 = 1_000_000;
 /// Extra wait after the main budget expires before deciding: resends
@@ -3678,11 +3786,210 @@ fn send_ipi_mask(targets: u64, num_cpus: usize) {
     }
 }
 
-/// Acks collected this round: sticky bits restricted to targets.
-fn shootdown_acks(want_mask: u64) -> usize {
-    (TLB_SHOOTDOWN_ACK_BITS.load(Ordering::Acquire) & want_mask).count_ones() as usize
+/// Retry budget for `sd_read_round`. A publish is a handful of stores
+/// with IRQs masked; a sequence that stays odd for this many attempts
+/// means the writer died mid-publish (panic/machine check), not that it
+/// is slow -- bounded so an IRQ handler can never spin forever.
+const TLB_SD_READ_RETRIES: u64 = 1_000_000;
+
+/// One consistent snapshot of the shootdown payload (see TLB_SD_SEQ).
+#[derive(Clone, Copy)]
+pub struct SdRound {
+    pub round: u64,
+    pub addr: u64,
+    pub all: bool,
+    pub end: u64,
+    pub pml4: u64,
+    pub pcid: u16,
+    pub generation: u64,
 }
 
+/// Publish a round payload and return its round id. Caller holds
+/// TLB_SHOOTDOWN_LOCK (single writer) and must keep IRQs masked across
+/// the call: a handler on THIS CPU would otherwise read the odd seq
+/// while the interrupted writer cannot make progress (same-CPU
+/// reader/writer livelock).
+fn sd_publish(addr: u64, all: bool, end: u64, pml4: u64, pcid: u16, tgen: u64) -> u64 {
+    let prev = TLB_SD_SEQ.load(Ordering::Relaxed);
+    TLB_SD_SEQ.store(prev.wrapping_add(1), Ordering::Release); // odd: write in progress
+    TLB_SHOOTDOWN_ADDR.store(addr, Ordering::Relaxed);
+    TLB_SHOOTDOWN_ALL.store(all, Ordering::Relaxed);
+    TLB_SD_END.store(end, Ordering::Relaxed);
+    TLB_SD_PML4.store(pml4, Ordering::Relaxed);
+    TLB_SD_PCID.store(pcid, Ordering::Relaxed);
+    TLB_SD_GEN.store(tgen, Ordering::Relaxed);
+    TLB_SHOOTDOWN_ACKS.store(0, Ordering::Relaxed);
+    let round = prev.wrapping_add(2) >> 1;
+    // Reset the ack word (tag = this round, no bits) BEFORE any IPI is
+    // sent: a late handler from an older round sees the new tag and
+    // drops its ack instead of satisfying this round.
+    TLB_SHOOTDOWN_ACK_BITS.store(round << 32, Ordering::Release);
+    TLB_SD_SEQ.store(prev.wrapping_add(2), Ordering::Release); // even: published
+    round
+}
+
+/// Reader half of the seqlock: a snapshot whose fields all come from the
+/// same round, retrying while a publish is in progress. The writer's
+/// critical section is a handful of stores with IRQs masked, so on any
+/// other CPU the retry is bounded. Never call this on the CPU currently
+/// inside `sd_publish` (it keeps IRQs masked there). Returns `None` when
+/// the sequence stayed odd for the whole retry budget: the writer died
+/// mid-publish and the payload is unattributable -- the caller must
+/// flush conservatively, mark no slot clean and ack nothing.
+pub fn sd_read_round() -> Option<SdRound> {
+    for _ in 0..TLB_SD_READ_RETRIES {
+        let s1 = TLB_SD_SEQ.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let addr = TLB_SHOOTDOWN_ADDR.load(Ordering::Relaxed);
+        let all = TLB_SHOOTDOWN_ALL.load(Ordering::Relaxed);
+        let end = TLB_SD_END.load(Ordering::Relaxed);
+        let pml4 = TLB_SD_PML4.load(Ordering::Relaxed);
+        let pcid = TLB_SD_PCID.load(Ordering::Relaxed);
+        let generation = TLB_SD_GEN.load(Ordering::Relaxed);
+        if TLB_SD_SEQ.load(Ordering::Acquire) == s1 {
+            return Some(SdRound {
+                round: s1 >> 1,
+                addr,
+                all,
+                end,
+                pml4,
+                pcid,
+                generation,
+            });
+        }
+    }
+    None
+}
+
+/// Ack bits collected this round: sticky per-CPU bits restricted to
+/// targets, valid only while the word still carries this round's tag.
+fn shootdown_ack_bits(round: u64, want_mask: u64) -> u64 {
+    let w = TLB_SHOOTDOWN_ACK_BITS.load(Ordering::Acquire);
+    if (w >> 32) != (round & 0xffff_ffff) {
+        return 0;
+    }
+    w & want_mask
+}
+
+/// Acks collected this round (count of `shootdown_ack_bits`).
+fn shootdown_acks(round: u64, want_mask: u64) -> usize {
+    shootdown_ack_bits(round, want_mask).count_ones() as usize
+}
+
+/// Decode the packed `sched_state` word for the timeout dump (Ferrite
+/// shape: low byte = task state, next byte = on_cpu).
+fn sched_state_name(st: u32) -> &'static str {
+    match st & 0xff {
+        crate::sched_rq::ST_NEW => "new",
+        crate::sched_rq::ST_RUNNABLE => "runnable",
+        crate::sched_rq::ST_RUNNING => "running",
+        crate::sched_rq::ST_SLEEPING => "sleeping",
+        crate::sched_rq::ST_DEAD => "dead",
+        _ => "unknown",
+    }
+}
+
+fn sched_on_cpu_name(st: u32) -> &'static str {
+    match (st >> 8) & 0xff {
+        crate::sched_rq::OC_OFF => "off",
+        crate::sched_rq::OC_ON => "on",
+        crate::sched_rq::OC_WAKE_PENDING => "wake-pending",
+        _ => "unknown",
+    }
+}
+
+/// Per-CPU evidence for a shootdown timeout, printed on BOTH decision
+/// branches (the proceed branch used to print none -- coherence audit
+/// F6). Never blocks: the CPUS slot and the target process are
+/// try_lock only, because a target is exactly the CPU that may be
+/// wedged holding them. Per target:
+///  - `acked`/`unacked`: did this round's round-tagged ack bit arrive
+///    ("took the IPI") or not ("never ran the handler"),
+///  - `hb` now, `+since IPI send`, `+since confirmation window opened`:
+///    a moving heartbeat proves the CPU ran; a frozen one proves only
+///    that it took no ticks (IF=0 section, halt, or wedge) -- it is
+///    not halt evidence,
+///  - `online`: `CPU_ONLINE_MASK` bit; 0 means the panic handler ran
+///    on it (the only clearer) and it is halting forever,
+///  - `sched`: packed sched_state of its current thread, if the CPUS
+///    slot is free (atomic word; decoded state,on_cpu),
+///  - `cr3`: the PML4 mirrored in `CpuLocal.active_proc`, if both the
+///    CPUS slot and the process lock are free.
+fn dump_shootdown_targets(
+    targets: u64,
+    acked: u64,
+    online: u64,
+    hb_at_send: &[u64; MAX_CPUS],
+    hb_window: &[u64; MAX_CPUS],
+    num_cpus: usize,
+) {
+    for cpu in 0..num_cpus {
+        if targets & (1u64 << cpu) == 0 {
+            continue;
+        }
+        let hb = CPU_HEARTBEATS[cpu].load(Ordering::Relaxed);
+        let acked_cpu = acked & (1u64 << cpu) != 0;
+        let online_cpu = online & (1u64 << cpu) != 0;
+        let mut tid: Option<u64> = None;
+        let mut st: u32 = u32::MAX;
+        let mut cr3: u64 = 0;
+        let mut cr3_note = " none";
+        match CPUS[cpu].try_lock() {
+            Some(slot) => {
+                let local = slot.as_ref();
+                if let Some(t) = local.and_then(|c| c.current.as_ref()) {
+                    // SAFETY: the CPUS slot holds a strong ref to the
+                    // thread for the guard's lifetime; `id` is immutable
+                    // after construction and `sched_state` is only ever
+                    // touched atomically, so this racy read of
+                    // non-racy data is never a data race.
+                    unsafe {
+                        let tp = t.data_ptr();
+                        tid = Some((*tp).id);
+                        st = (*tp).sched_state.load(Ordering::Relaxed);
+                    }
+                }
+                if let Some(pa) = local.and_then(|c| c.active_proc.as_ref()) {
+                    match pa.try_lock() {
+                        Some(p) => {
+                            cr3 = p.cr3.0;
+                            cr3_note = "";
+                        }
+                        None => cr3_note = " (proc locked)",
+                    }
+                } else {
+                    cr3_note = " (no active_proc)";
+                }
+            }
+            None => cr3_note = " (CPUS locked)",
+        }
+        crate::dprintln!(
+            "  [shootdown-timeout] cpu{} {} {} hb={} (+{} send,+{} win) sched={:#x}({},{}) tid={:?} cr3={:#x}{}",
+            cpu,
+            if acked_cpu { "acked" } else { "unacked" },
+            if online_cpu { "online" } else { "HALTED" },
+            hb,
+            hb.wrapping_sub(hb_at_send[cpu]),
+            hb.wrapping_sub(hb_window[cpu]),
+            st,
+            sched_state_name(st),
+            sched_on_cpu_name(st),
+            tid,
+            cr3,
+            cr3_note,
+        );
+    }
+}
+
+/// True iff every target acked. False = halted-target TIMEOUT-PROCEED:
+/// an unacked target may still hold a stale entry, so a caller about
+/// to free frames must leak them (audit H4). For mm-targeted flushes
+/// the gen was already bumped by `shootdown_others`, so a resuming CPU
+/// takes a flushing load at its next switch to this mm; leaking covers
+/// the direct-resume window before any such switch.
 fn shootdown_common(
     targets: u64,
     pml4: u64,
@@ -3691,7 +3998,7 @@ fn shootdown_common(
     addr: u64,
     end: u64,
     all: bool,
-) {
+) -> bool {
     let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
     // Never target a CPU that never came online (see CPU_ONLINE_MASK):
     // legacy all-cores masks derive from CPU_COUNT, which includes
@@ -3704,23 +4011,31 @@ fn shootdown_common(
     };
 
     // IRQs on across acquire+wait (see lock comment); IF restored below.
-    let saved_flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq; pop {}", out(reg) saved_flags, options(nomem, preserves_flags));
-    }
+    let saved_flags = crate::arch::x86_64::cpu::read_flags();
     with_cpu_state(|st| st.no_preempt += 1);
     crate::arch::x86_64::cpu::sti();
-    let _sd_guard = TLB_SHOOTDOWN_LOCK.lock();
+    // Acquire keeping interrupts ENABLED while waiting. A peer CPU can be
+    // waiting for this same lock inside SpinLock::lock (IF=0); if this CPU
+    // also waited with IF=0, neither could take the other's TLB-shootdown
+    // IPI, both would look heartbeat-frozen, and the timeout path would
+    // free frames while live stale entries remain (observed:
+    // "TIMEOUT-PROCEED init_cpu=2 ... frozen=0x1"). try_lock restores IF
+    // on failure, so the loop services IPIs between attempts; the timer
+    // cannot switch away (no_preempt above).
+    let _sd_guard = loop {
+        if let Some(g) = TLB_SHOOTDOWN_LOCK.try_lock() {
+            break g;
+        }
+        crate::arch::x86_64::cpu::sti();
+        core::hint::spin_loop();
+    };
     let _sd_span = crate::prof::span(crate::prof::P::TlbShootdown);
 
-    TLB_SHOOTDOWN_ADDR.store(addr, Ordering::Relaxed);
-    TLB_SHOOTDOWN_ALL.store(all, Ordering::Relaxed);
-    TLB_SD_END.store(end, Ordering::Relaxed);
-    TLB_SD_PML4.store(pml4, Ordering::Relaxed);
-    TLB_SD_PCID.store(pcid, Ordering::Relaxed);
-    TLB_SD_GEN.store(tgen, Ordering::Relaxed);
-    TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
-    TLB_SHOOTDOWN_ACK_BITS.store(0, Ordering::Release);
+    // Publish under IRQs off: the seqlock reader must never run on the
+    // same CPU as an interrupted writer (see sd_publish).
+    crate::arch::x86_64::cpu::cli();
+    let round = sd_publish(addr, all, end, pml4, pcid, tgen);
+    crate::arch::x86_64::cpu::sti();
     TLB_SHOOTDOWN_EXPECTED.store(targets.count_ones() as usize, Ordering::Relaxed);
 
     TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3728,56 +4043,45 @@ fn shootdown_common(
 
     send_ipi_mask(targets, num_cpus);
 
+    // Heartbeat samples for the timeout evidence dump (see
+    // dump_shootdown_targets): one at IPI send, one when the
+    // confirmation window opens. Diagnostic only -- never the decision.
+    let mut hb_at_send = [0u64; MAX_CPUS];
+    for cpu in 0..num_cpus {
+        hb_at_send[cpu] = CPU_HEARTBEATS[cpu].load(Ordering::Relaxed);
+    }
+
     let want = targets.count_ones() as usize;
+    let mut completed = true;
     let mut spins: u64 = 0;
     let mut since_send: u64 = 0;
-    while shootdown_acks(targets) < want {
+    while shootdown_acks(round, targets) < want {
         core::hint::spin_loop();
         spins += 1;
         since_send += 1;
         if since_send >= TLB_SHOOTDOWN_RESEND_SPINS {
             since_send = 0;
-            // Per-round ack accounting. The handler bumps a bare global
-            // counter per IPI received, so a blind resend double-counts
-            // every target that acked the previous round: with a fast
-            // target and a slow one, the fast target's second ack alone
-            // could satisfy `want` while the slow target never flushed.
-            // Resetting before each resend makes completion require one
-            // ack per target within a single round. Acks landing just
-            // after the reset still count (same addr/gen payload, so
-            // semantically correct); acks wiped by the reset are
-            // re-earned on the resend. Residual: a handler preempted
-            // between its payload load and its fetch_add across this
-            // reset can still miscount by one -- closing that needs a
-            // round stamp in the handler (interrupts.rs, out of scope
-            // here; the window is one short IF=0 handler body).
-            // No ack-counter reset: sticky per-CPU bits accumulate
-            // across resends (see TLB_SHOOTDOWN_ACK_BITS).
+            // Sticky per-CPU ack bits accumulate across resends (see
+            // TLB_SHOOTDOWN_ACK_BITS): a CPU acking twice still
+            // contributes one bit, and the round tag makes an ack from
+            // any other round invisible to this wait.
             send_ipi_mask(targets, num_cpus);
         }
         if spins > TLB_SHOOTDOWN_MAX_SPINS {
             TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-            // Confirmation window (ffh_v12b diagnosis): a peer panicked
-            // (cpu2 SleepMutex reentry, cli+hlt/poweroff) while this
-            // shootdown waited for it; the unconditional panic below
-            // then fired as a SECOND panic ~7 s later, masking the
-            // primary. Before deciding, keep resending for a bounded
-            // window and re-sample target heartbeats: a target whose
-            // heartbeat is frozen across the whole window is halted,
-            // panicked, or wedged in IF=0 -- the machine is already
-            // lost on that core, and proceeding (loudly) beats a
-            // masking second panic. A target still ticking yet never
-            // acking despite ~100 resends is a genuine IPI anomaly:
-            // keep the panic (proceeding would keep a stale writable
-            // entry alive on a live CPU -- the FF arena corruption
-            // class this panic was added to name).
-            let mut hb_before = [0u64; MAX_CPUS];
+            // Confirmation window (ffh_v12b diagnosis): a peer may be
+            // panicking (cli+hlt/poweroff) while this shootdown waits
+            // for it, and an unconditional panic here would fire as a
+            // SECOND panic, masking the primary. Keep resending for a
+            // bounded window: a merely slow target (about to leave an
+            // IF=0 section) gets one last chance to ack.
+            let mut hb_window = [0u64; MAX_CPUS];
             for cpu in 0..num_cpus {
-                hb_before[cpu] = CPU_HEARTBEATS[cpu].load(Ordering::Relaxed);
+                hb_window[cpu] = CPU_HEARTBEATS[cpu].load(Ordering::Relaxed);
             }
             let mut cspins: u64 = 0;
             let mut csince: u64 = 0;
-            while shootdown_acks(targets) < want
+            while shootdown_acks(round, targets) < want
                 && cspins < TLB_SHOOTDOWN_CONFIRM_SPINS
             {
                 core::hint::spin_loop();
@@ -3789,59 +4093,78 @@ fn shootdown_common(
                 }
             }
             spins += cspins;
-            if shootdown_acks(targets) >= want {
+            if shootdown_acks(round, targets) >= want {
                 break;
             }
-            let mut frozen: u64 = 0;
-            for cpu in 0..num_cpus {
-                if targets & (1u64 << cpu) != 0
-                    && CPU_HEARTBEATS[cpu].load(Ordering::Relaxed) == hb_before[cpu]
-                {
-                    frozen |= 1u64 << cpu;
+            // ── Evidence first, decision second (coherence audit F6) ──
+            // The dump runs on BOTH branches; the old proceed branch
+            // printed none. Classification:
+            //   acked     = took this round's IPI; excluded from the
+            //               decision (its handler does not bump the
+            //               heartbeat, so a frozen value there means
+            //               nothing),
+            //   halted    = unacked AND left CPU_ONLINE_MASK: the panic
+            //               handler clears its own bit before halting
+            //               forever (panic.rs) -- positive halt evidence,
+            //   uncertain = unacked AND still online: a frozen heartbeat
+            //               is NOT halt proof (a live core in a long IF=0
+            //               section reads frozen and will take the IPI
+            //               when it resumes), and a ticking one may be
+            //               wedged with IF=1. Proceed only when every
+            //               unacked target is positively halted;
+            //               otherwise panic as before.
+            let acked = shootdown_ack_bits(round, targets);
+            let unacked = targets & !acked;
+            let online = CPU_ONLINE_MASK.load(Ordering::SeqCst);
+            let halted = unacked & !online;
+            let uncertain = unacked & online;
+            crate::dprintln!(
+                "[SMP] TLB shootdown TIMEOUT-DECIDE round={} init_cpu={} targets={:#x} acked={:#x} unacked={:#x} halted={:#x} uncertain={:#x}",
+                round, current_cpu_id(), targets, acked, unacked, halted, uncertain);
+            dump_shootdown_targets(targets, acked, online, &hb_at_send, &hb_window, num_cpus);
+            if uncertain == 0 {
+                // TIMEOUT-PROCEED: every unacked target is positively
+                // halted, so it may still hold entries for this round's
+                // Mm but can never run again. Flag its PCID dirty anyway
+                // so no later round's handler can mark the slot clean
+                // until a switch performs the flushing load
+                // (TLB_SD_DIRTY) -- harmless for a truly halted CPU and
+                // debt-preserving if one somehow resumes.
+                for cpu in 0..num_cpus {
+                    if unacked & (1u64 << cpu) != 0 {
+                        sd_dirty_set(cpu, pcid);
+                    }
                 }
-            }
-            if frozen != 0 {
-                crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT-PROCEED acks={}/{} targets={:#x} frozen={:#x}",
-                                 if all { "all-cores" } else { "page" }, addr,
-                                 TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen);
-                crate::println!("[SMP] TLB shootdown TIMEOUT-PROCEED init_cpu={} addr={:#x} acks={}/{} targets={:#x} frozen={:#x} sched_locked={}",
-                                 current_cpu_id(), addr, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets, frozen, crate::tasks::SCHEDULER.is_locked());
+                crate::dprintln!(
+                    "[SMP] TLB shootdown {} addr={:#x}: TIMEOUT-PROCEED round={} acks={}/{} bits={:#x} targets={:#x} unacked={:#x} halted={:#x} raw_acks={} frame_lock={} pt_lock={}",
+                    if all { "all-cores" } else { "page" }, addr, round,
+                    shootdown_acks(round, targets), want, acked, targets, unacked,
+                    halted, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed),
+                    crate::memory::FRAME_ALLOCATOR.is_locked(),
+                    crate::memory::space::any_ptl_locked());
+                crate::println!(
+                    "[SMP] TLB shootdown TIMEOUT-PROCEED init_cpu={} addr={:#x} round={} acks={}/{} bits={:#x} targets={:#x} unacked={:#x} halted={:#x} sched_locked={}",
+                    current_cpu_id(), addr, round,
+                    shootdown_acks(round, targets), want, acked, targets, unacked,
+                    halted, crate::tasks::SCHEDULER.is_locked());
+                completed = false;
                 break;
             }
-            crate::dprintln!("[SMP] TLB shootdown {} addr={:#x}: TIMEOUT acks={}/{} targets={:#x}",
-                             if all { "all-cores" } else { "page" }, addr,
-                             TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed), want, targets);
-            for cpu in 0..num_cpus {
-                if targets & (1u64 << cpu) == 0 {
-                    continue;
-                }
-                match CPUS[cpu].try_lock() {
-                    Some(slot) => match slot.as_ref().and_then(|c| c.current.as_ref()) {
-                        Some(t) => {
-                            let (tid, st) = unsafe {
-                                let tp = t.data_ptr();
-                                ((*tp).id, (*tp).sched_state.load(Ordering::Relaxed))
-                            };
-                            crate::dprintln!(
-                                "  [shootdown-timeout] cpu{} tid={} sched_state={:#x} frame_lock={} pt_lock={}",
-                                cpu,
-                                tid,
-                                st,
-                                crate::memory::FRAME_ALLOCATOR.is_locked(),
-                                crate::memory::space::any_ptl_locked(),
-                            );
-                        }
-                        None => crate::dprintln!("  [shootdown-timeout] cpu{} idle/no-current", cpu),
-                    },
-                    None => crate::dprintln!("  [shootdown-timeout] cpu{} CPUS locked", cpu),
-                }
-            }
+            crate::dprintln!(
+                "[SMP] TLB shootdown {} addr={:#x}: TIMEOUT round={} acks={}/{} bits={:#x} targets={:#x} unacked={:#x} uncertain={:#x} raw_acks={} frame_lock={} pt_lock={}",
+                if all { "all-cores" } else { "page" }, addr, round,
+                shootdown_acks(round, targets), want, acked, targets, unacked,
+                uncertain, TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed),
+                crate::memory::FRAME_ALLOCATOR.is_locked(),
+                crate::memory::space::any_ptl_locked());
             panic!(
-                "TLB SHOOTDOWN TIMEOUT acks={}/{} addr={:#x} targets={:#x}",
-                TLB_SHOOTDOWN_ACKS.load(Ordering::Relaxed),
+                "TLB SHOOTDOWN TIMEOUT acks={}/{} addr={:#x} targets={:#x} unacked={:#x} online={:#x}",
+                shootdown_acks(round, targets),
                 want,
                 addr,
-                targets
+                targets,
+                unacked,
+                online
             );
         }
     }
@@ -3851,15 +4174,20 @@ fn shootdown_common(
     if saved_flags & (1 << 9) == 0 {
         crate::arch::x86_64::cpu::cli();
     }
+    completed
 }
 
 /// Ferrite `shootdown_others`: bump the Mm generation, refresh this
 /// CPU's pcid_gen slot, and IPI only CPUs currently running this Mm.
 /// No-op when no other CPU runs it (the common case). Takes the process
 /// lock only briefly (twice, never nested).
-pub fn shootdown_others(proc: &ProcArc, start: u64, end: u64) {
+/// False only on the halted-target timeout path (see
+/// `shootdown_common`); the gen bump above has already happened, so
+/// non-freeing callers (mprotect/fork) are covered by the next
+/// switch's flushing load and may ignore the result.
+pub fn shootdown_others(proc: &ProcArc, start: u64, end: u64) -> bool {
     if CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS) <= 1 {
-        return;
+        return true;
     }
     let my_cpu = current_cpu_id() as usize;
     let (phys, pcid, new_gen) = {
@@ -3869,7 +4197,11 @@ pub fn shootdown_others(proc: &ProcArc, start: u64, end: u64) {
     };
     if pcid != 0 {
         with_cpu_state(|st| {
-            if st.active_mm_cr3 == phys {
+            // A dirty PCID owes a flush from a timed-out round: do not
+            // refresh the slot even for our own local invalidation --
+            // the missed range was not flushed here and only a switch's
+            // flushing load clears the debt (TLB_SD_DIRTY).
+            if st.active_mm_cr3 == phys && !sd_dirty_test(my_cpu, pcid) {
                 st.pcid_gen[(pcid as usize) & 63] =
                     ((pcid as u64) << 48) | (new_gen & 0x0000_ffff_ffff_ffff);
             }
@@ -3877,22 +4209,23 @@ pub fn shootdown_others(proc: &ProcArc, start: u64, end: u64) {
     }
     let targets = proc.lock().active_cpus.load(Ordering::SeqCst) & !(1u64 << my_cpu);
     if targets == 0 {
-        return;
+        return true;
     }
-    shootdown_common(targets, phys, pcid, new_gen, start, end, false);
+    shootdown_common(targets, phys, pcid, new_gen, start, end, false)
 }
 
 /// Flush one page of `proc`'s address space everywhere it runs.
-pub fn flush_tlb_page_mm(proc: &ProcArc, addr: u64) {
+pub fn flush_tlb_page_mm(proc: &ProcArc, addr: u64) -> bool {
+    // SAFETY: invlpg never faults; flushing one local page is always valid.
     unsafe {
-        core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        crate::arch::x86_64::paging::invlpg(addr);
     }
-    shootdown_others(proc, addr, addr + 4096);
+    shootdown_others(proc, addr, addr + 4096)
 }
 
 /// Flush the whole of `proc`'s address space everywhere it runs.
-pub fn flush_tlb_all_mm(proc: &ProcArc) {
-    shootdown_others(proc, 0, USER_END);
+pub fn flush_tlb_all_mm(proc: &ProcArc) -> bool {
+    shootdown_others(proc, 0, USER_END)
 }
 
 fn all_others_mask() -> u64 {
@@ -3912,15 +4245,16 @@ fn all_others_mask() -> u64 {
 /// don't let a core keep writing to a page that has been marked read-only or
 /// unmapped. Sends a cross-core IPI to every other active core and waits for
 /// acknowledgment before returning.
-pub fn flush_tlb_page(addr: u64) {
+pub fn flush_tlb_page(addr: u64) -> bool {
     let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+    // SAFETY: invlpg never faults; flushing one local page is always valid.
     unsafe {
-        core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        crate::arch::x86_64::paging::invlpg(addr);
     }
     if num_cpus <= 1 {
-        return;
+        return true;
     }
-    shootdown_common(all_others_mask(), 0, 0, 0, addr, addr + 4096, false);
+    shootdown_common(all_others_mask(), 0, 0, 0, addr, addr + 4096, false)
 }
 
 /// Flush the entire TLB on all cores (legacy, no Mm targeting).
@@ -3928,14 +4262,52 @@ pub fn flush_tlb_page(addr: u64) {
 /// Used after `fork_address_space` changes page-table entries across a wide
 /// range. Sends a cross-core IPI to every other active core and waits for
 /// acknowledgment before returning.
-pub fn flush_tlb_all_cores() {
+pub fn flush_tlb_all_cores() -> bool {
     let num_cpus = CPU_COUNT.load(Ordering::Relaxed).min(MAX_CPUS);
+    // SAFETY: reload of the running CR3 with its own PCID tag; a masked
+    // read_cr3() reload flushes only PCID 0 and misses this CPU's
+    // tagged context (coordinator H1 helper, used for consistency).
     unsafe {
-        let cr3 = read_cr3();
-        core::arch::asm!("mov cr3, {}", in(reg) cr3.0 as u64, options(nostack, preserves_flags));
+        crate::arch::x86_64::cpu::flush_current_context();
     }
     if num_cpus <= 1 {
-        return;
+        return true;
     }
-    shootdown_common(all_others_mask(), 0, 0, 0, 0, 0, true);
+    shootdown_common(all_others_mask(), 0, 0, 0, 0, 0, true)
+}
+
+/// Diag-only A/B knob for DSOCACHE-RCA finding #1 (see
+/// `artifacts/ffsym/PCID-COUNTERS.md`): built with `DSO_EVICT_FLUSH=1`,
+/// [`dso_evict_flush`] performs a full all-cores TLB flush before the DSO
+/// cache frees an evicted frame. Default OFF = current behaviour.
+/// `option_env!` follows the existing compile-time knob pattern
+/// (`DRAGOS_TICK_US`, `DRAGOS_SCANOUT_OFF`): BootInfo carries no kernel
+/// cmdline yet.
+pub fn dso_evict_flush_enabled() -> bool {
+    option_env!("DSO_EVICT_FLUSH").map(|v| v == "1").unwrap_or(false)
+}
+
+/// A/B helper for `dsocache::evict_and_free` (`memory/dsocache.rs` is not
+/// part of this round; the exact call site is in PCID-COUNTERS.md):
+///
+/// ```ignore
+/// let frames = evict_lru(n);
+/// if !frames.is_empty() {
+///     let safe = crate::smp::dso_evict_flush(); // no-op `true` when knob OFF
+///     let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
+///     for fr in &frames {
+///         if safe { alloc.dealloc_pages(*fr, 1); } // else leak: stale entry may remain
+///     }
+/// }
+/// ```
+///
+/// Call contract: no IRQ-disabling lock (`FRAME_ALLOCATOR`, `DSO_CACHE`,
+/// `process.lock()`, ...) may be held -- `shootdown_common` keeps IRQs
+/// enabled and waits for acks. Returns true when it is safe to free: the
+/// knob is off (current behaviour) or every target acked the flush.
+pub fn dso_evict_flush() -> bool {
+    if !dso_evict_flush_enabled() {
+        return true;
+    }
+    flush_tlb_all_cores()
 }

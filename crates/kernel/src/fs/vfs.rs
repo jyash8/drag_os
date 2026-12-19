@@ -570,6 +570,61 @@ pub fn standalone_dso_id() -> u64 {
     (1u64 << 48) | next_dso_id()
 }
 
+// ── Filesystem device ids (st_dev) ──────────────────────────────────────────
+//
+// glibc's dynamic loader dedups loaded objects on `(st_dev, st_ino)`
+// (`_dl_map_object_from_fd`): a second library whose fstat matches an already
+// loaded one is never mapped. Inode numbers are unique only *within* one
+// filesystem, so two filesystems that both number from one alias -- the guest
+// has the root image, disk2.img and the initrd mounted at once -- and the
+// second library silently loses. Every filesystem instance therefore takes a
+// device id from this counter, unique for the kernel's life, and reports it as
+// `st_dev`; the `(dev, ino)` pair is then unique by construction.
+//
+// The counter is shared across filesystem types on purpose: per-type majors
+// (proc=0:5, ext4=8:x) would only look like Linux -- no block object backs a
+// file-backed mount -- and would need a second minor allocator per major to
+// drift. Pair uniqueness is all the dedup needs. Two mounts of the same image
+// get different ids: each mount builds an independent instance with its own
+// cache, so a shared id could let the loader dedup a stale copy. The cost of a
+// too-unique id is a possible double map, never a wrong one.
+//
+// Reserved values below the counter start name the synthetic VNode kinds that
+// have no filesystem instance (fsio/stat.rs fills them). Raw ids are valid
+// Linux `dev_t` encodings, so `decode_dev`/statx decode them as usual.
+pub const DEV_ANON: u64 = 0;
+pub const DEV_INITRD: u64 = 1;
+pub const DEV_BLOCK: u64 = 2;
+pub const DEV_USB_BLOCK: u64 = 3;
+pub const DEV_TTY: u64 = 4;
+pub const DEV_SOCK: u64 = 5;
+pub const DEV_PROC: u64 = 0x10;
+pub const DEV_SYSFS: u64 = 0x11;
+pub const DEV_DEVTMPFS: u64 = 0x12;
+pub const DEV_CGROUP: u64 = 0x13;
+pub const DEV_TMPFS: u64 = 0x20;
+
+static NEXT_FS_DEV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
+
+/// A fresh filesystem device id, unique for the rest of the kernel's life.
+pub fn next_fs_dev() -> u64 {
+    NEXT_FS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u64
+}
+
+/// Decode a Linux `dev_t` (see `encode_dev`/`makedev` in `linux/kdev_t.h`:
+/// major in bits 8..20 and 32.., minor in bits 0..8 and 12..) into
+/// `(major, minor)`.
+///
+/// The kernel stores st_dev/st_rdev in this same encoding (the
+/// `(maj << 8) | minor` sites in `fill_stat_from_vnode`, and the raw ids from
+/// `next_fs_dev`), so decoding here is the exact inverse for every value this
+/// kernel produces.
+pub fn decode_dev(dev: u64) -> (u32, u32) {
+    let major = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+    let minor = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
+    (major, minor)
+}
+
 /// Stable DSO-cache identity for a vnode, or None for non-cacheable kinds.
 pub fn vnode_cache_id(v: &VNode) -> Option<u64> {
     match v {
@@ -945,6 +1000,12 @@ impl VNode {
                 // A tty write is console output, not a log line. Anything that
                 // genuinely wants both should say so explicitly.
                 crate::graphics::vt::with_vt(target, |v| v.write_str(text));
+                // Repaint the VT the bytes went to: write(2) only mutated the
+                // cell buffer, so a program's output (login's prompt) sat
+                // invisible until some unrelated kernel print flushed. Same
+                // sequence as the line-discipline echo path (tty/mod.rs:411):
+                // VT lock released, then WRITER -> VT.
+                crate::graphics::terminal::WRITER.lock().flush_vt(target);
                 crate::print!("{}", text);
                 Ok(buf.len())
             }
@@ -1394,10 +1455,6 @@ impl OpenFile {
                 }
             }
             if read_bytes > 0 {
-                // ponytail: TEMP-DIAG reader identity — with per-device
-                // streams this should show each pid draining its own node.
-                let pid = crate::tasks::current_thread().map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0);
-                crate::dprintln!("[input-drain] pid={} dev={} events={}", pid, dev, read_bytes / event_size);
                 return Ok(read_bytes);
             }
             if nonblock {

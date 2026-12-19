@@ -743,12 +743,8 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             let dropped = crate::drivers::keyboard::INPUT_DROPPED.load(Relaxed);
             let consumed = crate::drivers::keyboard::INPUT_CONSUMED.load(Relaxed);
             let ps2k = crate::drivers::keyboard::PS2K_IRQ.load(Relaxed);
-            let krep = crate::drivers::usb::xhci::KBD_REPORT_COUNT.load(Relaxed);
-            let kdrop = crate::drivers::usb::xhci::KBD_REPORT_DROP.load(Relaxed);
             let mirq = crate::drivers::ps2_mouse::IRQ_COUNT.load(Relaxed);
             let mpkt = crate::drivers::ps2_mouse::PACKET_COUNT.load(Relaxed);
-            let mrep = crate::drivers::usb::xhci::MOUSE_REPORT_COUNT.load(Relaxed);
-            let trep = crate::drivers::usb::xhci::TABLET_REPORT_COUNT.load(Relaxed);
             let mut snap = [(usize::MAX, 0usize, 0usize); 8];
             let mut nn = 0usize;
             {
@@ -761,7 +757,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
                     nn += 1;
                 }
             }
-            crate::dprintln!("[input-stats] pushed={} dropped={} consumed={} nodes={} ps2k={} kbdrep={}/{} ps2m={}/{} mrep={} trep={}", pushed, dropped, consumed, nn, ps2k, krep, kdrop, mirq, mpkt, mrep, trep);
+            crate::dprintln!("[input-stats] pushed={} dropped={} consumed={} nodes={} ps2k={} ps2m={}/{}", pushed, dropped, consumed, nn, ps2k, mirq, mpkt);
             for (dev, d, r) in snap.iter().take(nn) {
                 crate::dprintln!("[input-ev{dev}] depth={d} readers={r}");
             }

@@ -21,7 +21,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use smoltcp::{
     iface::{Config, Interface, SocketSet, SocketStorage},
@@ -94,11 +94,21 @@ pub fn ensure_netns_stack(netns: &NetNamespace) {
         return;
     }
     if !iface_ready {
+        // Resolve the MAC before taking the interface lock: own_mac() reads
+        // the WiFi link (a leaf) and no net path nests a net lock over it.
+        let mac = own_mac();
         let mut guard = netns.iface.lock();
         if guard.is_none() {
             let now = Instant::from_millis(crate::time::TICKS.load(Ordering::Relaxed) as i64);
-            let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(own_mac())));
-            let mut device = VirtioNetDevice { ns_tag: netns.id, root: false };
+            let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+            // A child namespace owns no NIC: the WiFi link belongs to the
+            // initial namespace, so its device never routes through it.
+            let mut device = VirtioNetDevice {
+                ns_tag: netns.id,
+                root: false,
+                wlan: false,
+                mac,
+            };
             let mut iface = Interface::new(config, &mut device, now);
             iface.update_ip_addrs(|addrs| {
                 // Loopback only: 127/8 and ::1 are the addresses a fresh
@@ -342,6 +352,15 @@ struct VirtioNetDevice {
     /// drops everything that is not locally delivered, RX never touches
     /// the driver.
     root: bool,
+    /// True when the initial namespace's wlan0 link is associated: RX drains
+    /// the WiFi handoff first and TX goes to the WiFi data path with no
+    /// wired fallback (the interface is bound to the active link). See the
+    /// wlan0 section above.
+    wlan: bool,
+    /// The interface's link-layer address for this pass (wlan0's while
+    /// associated, the wired NIC's otherwise). Resolved once per poll so no
+    /// frame path re-reads the WiFi link state.
+    mac: [u8; 6],
 }
 
 struct VirtioRxToken {
@@ -354,6 +373,10 @@ struct VirtioRxToken {
 struct VirtioTxToken {
     ns_tag: u64,
     root: bool,
+    /// wlan0 is the active link (see `VirtioNetDevice::wlan`).
+    wlan: bool,
+    /// The interface's link-layer address for this pass.
+    mac: [u8; 6],
 }
 
 /// LinuxKPI oracle glue (stage-1 poll transport, `oracle-net` only):
@@ -368,6 +391,18 @@ fn oracle_dev() -> *mut crate::linuxkpi::netdevice::NetDevice {
 /// Shared by `init` and the loopback shunt so synthesized frames always
 /// carry the address ingress will accept.
 fn own_mac() -> [u8; 6] {
+    // The active link decides the address: while wlan0 is associated the
+    // interface speaks as the WiFi station (see the wlan0 section below),
+    // otherwise as the wired NIC.
+    if crate::drivers::wifi::is_connected() {
+        return wlan_mac();
+    }
+    own_mac_wired()
+}
+
+/// The wired NIC's link-layer address (or the QEMU default when no driver
+/// reported one).
+fn own_mac_wired() -> [u8; 6] {
     #[cfg(feature = "oracle-net")]
     {
         let dev = oracle_dev();
@@ -449,6 +484,77 @@ fn nic_send(buf: &[u8]) -> bool {
     } else {
         crate::drivers::virtio::net::send(buf)
     }
+}
+
+// ── wlan0 (WiFi) link ───────────────────────────────────────────────────────
+//
+// The WiFi driver (`drivers/wifi`) keeps the associated BSS in its LINK
+// state, exposed as `wifi::connected_bss()`/`wifi::is_connected()`. This
+// stack has ONE smoltcp Interface per namespace, so the connected wlan0 link
+// is folded into that interface instead of getting a second one: while wlan0
+// is associated the interface adopts the WiFi MAC (`own_mac`) and its device
+// routes TX/RX through the WiFi link first. A second Interface would be dead
+// storage today - every socket is attached to the namespace's single
+// SocketSet, and polling one SocketSet from two Interfaces would let each
+// interface race the other's socket state (source-address selection and the
+// neighbor cache are per interface).
+//
+// The radio surface (`drivers/wifi/scan.rs:MgmtRadio`) carries 802.11
+// *management* frames only, so no Ethernet data frame can leave or arrive
+// yet: TX calls the driver's `send` (a stub returning false) and RX drains
+// the KPI receive queue (nothing feeds it from wlan0). Frames are dropped
+// and counted - never fabricated. The exact missing pieces are listed in
+// artifacts/ports/WIFI-NET-IMPL.md.
+//
+// Locking (AGENTS.md §1): the WiFi LINK lock is a leaf. This module never
+// holds it while taking a net lock; the only nesting is NET -> LINK when a
+// poll path resolves `own_mac()`, and the WiFi driver never takes a net lock
+// (associate/disconnect touch only the WIFI_* locks), so there is no cycle.
+
+/// wlan0's link-layer address: the interface MAC once firmware/NVM has read
+/// it, else the locally administered placeholder the WiFi driver itself uses
+/// as its scan source (`drivers/wifi/mod.rs` `scan_source_mac`:
+/// `02:00:00:00:00:01`, bit 1 = local, bit 0 = unicast).
+pub fn wlan_mac() -> [u8; 6] {
+    crate::drivers::wifi::mac().unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])
+}
+
+/// TX frames the WiFi link refused (diagnostic counter; the radio cannot
+/// carry data frames yet).
+pub static WLAN_TX_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Refused wlan0 TX frames since boot.
+pub fn wlan_tx_dropped() -> u32 {
+    WLAN_TX_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Hand one Ethernet frame to the connected wlan0 link. Returns false when
+/// the frame was not transmitted.
+///
+/// TODO(wlan-data-path): `drivers/wifi::send` is the driver's wired-shaped TX
+/// entry and is a stub returning false (crates/kernel/src/drivers/wifi/mod.rs
+/// `send`). The 802.11 data path does not exist: no LLC/SNAP encapsulation, no
+/// data-frame codec (`ieee80211.rs` has management subtypes only), no
+/// encryption, and `MgmtRadio::transmit` accepts management subtypes only
+/// (the synthetic medium refuses everything else with EOPNOTSUPP). Until the
+/// driver grows it, every frame is a counted drop.
+fn wlan_tx_frame(frame: &[u8]) -> bool {
+    if crate::drivers::wifi::send(frame) {
+        true
+    } else {
+        WLAN_TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+/// One Ethernet frame received on wlan0, if any. This is the KPI receive
+/// queue (`netif_receive_skb` handoff): a WiFi RX path converts the 802.11
+/// data frame to Ethernet and calls `netif_receive_skb(wlan0, skb)`, exactly
+/// as mac80211 would. Nothing produces frames today: `wifi::poll_rx` has no
+/// buffer accessor (it returns `Option<(buf_id, len)>` with no
+/// `with_rx_buf`), so the driver-side hook is the KPI call, not that function.
+fn wlan_rx() -> Option<alloc::vec::Vec<u8>> {
+    crate::linuxkpi::netdevice::pop_rx()
 }
 
 #[cfg(feature = "oracle-net")]
@@ -554,9 +660,10 @@ impl TxToken for VirtioTxToken {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf[..len]);
         // LinuxKPI oracle owns the NIC in oracle-net builds (initial
-        // namespace only - a child namespace never reaches the NIC).
+        // namespace only - a child namespace never reaches the NIC), unless
+        // wlan0 is the active link (handled after the loopback shunts).
         #[cfg(feature = "oracle-net")]
-        if self.root && oracle_send(&buf[..len]) {
+        if self.root && !self.wlan && oracle_send(&buf[..len]) {
             return r;
         }
         // Loopback shunt (127/8), on the Rust-driver path only. smoltcp
@@ -571,7 +678,7 @@ impl TxToken for VirtioTxToken {
         // Ethernet header is 14 B: ARP sha/spa/tha/tpa live at
         // 22/28/32/38, IPv4 dst at 30.
         if buf.len() >= 42 && buf[12] == 0x08 && buf[13] == 0x06 && is_loopback_v4(&buf[38..42]) {
-            let own = own_mac();
+            let own = self.mac;
             let mut requester_sha = [0u8; 6];
             requester_sha.copy_from_slice(&buf[22..28]);
             let mut requester_spa = [0u8; 4];
@@ -634,6 +741,14 @@ impl TxToken for VirtioTxToken {
                 return r;
             }
         }
+        // The associated wlan0 link owns the interface: hand the frame to
+        // the WiFi data path and never fall back to the wired NIC (the
+        // frame carries wlan0's addresses). A refusal is a counted drop -
+        // the radio carries management frames only today (wlan_tx_frame).
+        if self.wlan {
+            let _ = wlan_tx_frame(&buf[..len]);
+            return r;
+        }
         // virtio-net adds its own header internally; e1000 needs none.
         // A child namespace has no NIC: anything not locally delivered
         // is dropped.
@@ -694,8 +809,29 @@ impl Device for VirtioNetDevice {
                 VirtioTxToken {
                     ns_tag: self.ns_tag,
                     root: self.root,
+                    wlan: self.wlan,
+                    mac: self.mac,
                 },
             ));
+        }
+        // The associated wlan0 link is the interface's active link: frames
+        // handed up by the WiFi RX path (netif_receive_skb) enter here.
+        if self.wlan {
+            if let Some(frame) = wlan_rx() {
+                return Some((
+                    VirtioRxToken {
+                        buf_id: 0,
+                        len: 0,
+                        oracle_frame: Some(frame),
+                    },
+                    VirtioTxToken {
+                        ns_tag: self.ns_tag,
+                        root: self.root,
+                        wlan: true,
+                        mac: self.mac,
+                    },
+                ));
+            }
         }
         if !self.root {
             // Loopback-only namespace: no NIC, no oracle.
@@ -712,6 +848,8 @@ impl Device for VirtioNetDevice {
                 VirtioTxToken {
                     ns_tag: self.ns_tag,
                     root: true,
+                    wlan: self.wlan,
+                    mac: self.mac,
                 },
             ));
         }
@@ -725,6 +863,8 @@ impl Device for VirtioNetDevice {
             VirtioTxToken {
                 ns_tag: self.ns_tag,
                 root: self.root,
+                wlan: self.wlan,
+                mac: self.mac,
             },
         ))
     }
@@ -733,6 +873,8 @@ impl Device for VirtioNetDevice {
         Some(VirtioTxToken {
             ns_tag: self.ns_tag,
             root: self.root,
+            wlan: self.wlan,
+            mac: self.mac,
         })
     }
 
@@ -774,9 +916,13 @@ pub fn init() {
     let mac_bytes = own_mac();
     let hw = HardwareAddress::Ethernet(EthernetAddress(mac_bytes));
     let config = Config::new(hw);
+    // The boot interface starts on the wired link; poll_inner() switches it
+    // to wlan0's MAC while that link is associated.
     let mut device = VirtioNetDevice {
         ns_tag: ROOT_NS_TAG,
         root: true,
+        wlan: false,
+        mac: mac_bytes,
     };
     let mut iface = Interface::new(config, &mut device, Instant::from_millis(0));
     iface
@@ -927,14 +1073,28 @@ fn poll_inner() {
     // below would bail out).
     #[cfg(feature = "oracle-net")]
     oracle_poll();
+    // wlan0 link snapshot for this pass. The WiFi LINK lock is a leaf: it is
+    // taken and released here, before NET/SOCKETS, so this path adds no lock
+    // nesting (AGENTS.md §1; the WiFi driver never takes a net lock).
+    let wlan = crate::drivers::wifi::is_connected();
+    let active_mac = if wlan { wlan_mac() } else { own_mac_wired() };
     // timer holds no locks — NET/SOCKETS are innermost, safe; try_lock avoids deadlock if re-entered
     let Some(mut net_guard) = NET.try_lock() else { return };
     let Some(iface) = net_guard.as_mut() else { return };
+    // Follow the active link: the interface's hardware address must match the
+    // frames' (associate/disconnect change wlan0's MAC). Idempotent - the
+    // comparison keeps the common case a read.
+    let hw = HardwareAddress::Ethernet(EthernetAddress(active_mac));
+    if iface.hardware_addr() != hw {
+        iface.set_hardware_addr(hw);
+    }
     let Some(mut sock_guard) = SOCKETS.try_lock() else { return };
     let Some(sockets) = sock_guard.as_mut() else { return };
     let mut device = VirtioNetDevice {
         ns_tag: ROOT_NS_TAG,
         root: true,
+        wlan,
+        mac: active_mac,
     };
     let activity = poll_drain(iface, sockets, &mut device, true);
     // DHCPv4 client (`net-dhcp` only): apply lease events to the
@@ -1193,6 +1353,9 @@ pub fn poll_ns(netns: &NetNamespace) {
         return;
     }
     let _span = crate::prof::span(crate::prof::P::Softirq);
+    // Resolve the MAC before the interface/socket guards: own_mac() reads the
+    // WiFi link (a leaf) and this path must not nest net locks over it.
+    let mac = own_mac();
     let activity = {
         let Some(mut iface_guard) = netns.iface.try_lock() else { return };
         let Some(iface) = iface_guard.as_mut() else { return };
@@ -1201,6 +1364,8 @@ pub fn poll_ns(netns: &NetNamespace) {
         let mut device = VirtioNetDevice {
             ns_tag: netns.id,
             root: false,
+            wlan: false,
+            mac,
         };
         poll_drain(iface, sockets, &mut device, false)
     };

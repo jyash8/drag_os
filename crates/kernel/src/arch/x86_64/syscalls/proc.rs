@@ -1761,8 +1761,10 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // non-running erased siblings, else at the exit tail for
     // boundary deaths. No locks held across the spin; IF stays 1
     // (sti slices) so same-CPU siblings preempt in via timer and
-    // shootdown acks can land. Bounded: on exhaustion we proceed —
-    // the flush-before-destroy belt below covers the residue.
+    // shootdown acks can land. Bounded: on exhaustion we proceed but
+    // LEAK the old AS below — a flush before freeing cannot cover a
+    // sibling still walking the old tables (audit H3).
+    let mut sibling_barrier_timed_out = false;
     if !sibling_handles.is_empty() {
         let mut spins: u64 = 0;
         while sibling_handles.iter().any(|h| {
@@ -1776,7 +1778,8 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             core::hint::spin_loop();
             spins += 1;
             if spins > 20_000_000 {
-                crate::print!("[execve] sibling barrier timeout, proceeding\n");
+                sibling_barrier_timed_out = true;
+                crate::print!("[execve] sibling barrier timeout, proceeding (old AS will leak)\n");
                 break;
             }
         }
@@ -2026,22 +2029,54 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
 
     crate::print!("[execve] pid={} destroying old cr3={:?}...\n", crate::tasks::get_current_pid(), old_cr3_to_destroy);
     if old_cr3_to_destroy != shared::memory::address::PhysAddr(0) {
-        // Belt-and-suspenders (exec W1): flush every core's TLB for
-        // the OLD cr3 BEFORE freeing its frames. The barrier above
-        // is the load-bearing guarantee (no sibling can run in the
-        // old AS); this covers any residue (barrier timeout path).
-        // flush_tlb_all_cores is unconditional (legacy pml4==0 path
-        // in the shootdown handler flushes regardless of CR3 match).
+        // Barrier success (every sibling purge_done: none can execute
+        // in the old AS) -> flushed destroy: walk, flush every other
+        // online CPU, THEN free frames (audit H3; the former
+        // pre-destroy flush raced a sibling re-walk). The legacy
+        // all-cores flush is unconditional (pml4==0 handler path
+        // flushes the CPU's current context regardless of CR3 match).
+        // Barrier timeout -> leak the old AS untouched: a
+        // boundary-class sibling may still walk it, and its
+        // purge_killed thread-only exit never destroys it, so the
+        // leaked tables/frames stay valid and can never be handed to
+        // the new image under a stale entry.
         let cr3_shared = {
             let table = crate::tasks::PROCESS_TABLE.lock();
             table.values().any(|p| p.lock().cr3 == old_cr3_to_destroy)
         };
         if !cr3_shared {
-            crate::smp::flush_tlb_all_cores();
-            crate::memory::space::destroy_address_space_with_vmas(old_cr3_to_destroy, pre_exec_vmas.as_ref());
+            if sibling_barrier_timed_out {
+                crate::print!(
+                    "[execve] sibling barrier timed out: leaking old cr3={:?} (not destroying under live siblings)\n",
+                    old_cr3_to_destroy
+                );
+            } else {
+                crate::memory::space::destroy_address_space_flushed(old_cr3_to_destroy, pre_exec_vmas.as_ref());
+            }
         }
     }
     crate::print!("[execve] pid={} destroyed old cr3, jumping to user\n", crate::tasks::get_current_pid());
+    // TEMP-DIAG (firefox startup): arm the per-process syscall trace for
+    // firefox and its children (gfxtest, glxtest helpers, ...).
+    if path.contains("firefox") {
+        let pid = crate::tasks::get_current_pid();
+        for slot in crate::arch::x86_64::syscalls::TRACE_PIDS.iter() {
+            if slot
+                .compare_exchange(
+                    0,
+                    pid,
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break;
+            }
+            if slot.load(core::sync::atomic::Ordering::Relaxed) == pid {
+                break;
+            }
+        }
+    }
 
     // CLONE_VFORK: the child has a new image — release the suspended
     // parent now (audit C1): after cloexec teardown and old-CR3 free,
@@ -2311,11 +2346,23 @@ fn kill_global(pid: i64, sig: i32) -> u64 {
     if sig < 0 || sig > crate::tasks::NSIG {
         return EINVAL;
     }
+    // Sender identity (pid, pgid, pidns), or None for a kernel-internal
+    // sender. Kernel callers -- the tty hangup on fd teardown
+    // (pty_release -> sys_kill_pgrp) -- can run AFTER the exiting thread
+    // cleared its per-CPU current (`exit_thread_internal`'s
+    // set_current_thread(None)), where `with_current_process` panics
+    // "syscall with no current thread" and halts the CPU forever. Linux
+    // models kernel sends as SEND_SIG_PRIV: pid 0, initial namespace.
+    let sender = crate::tasks::current_thread().map(|t| {
+        let proc = t.lock().process.clone();
+        let g = proc.lock();
+        (g.pid, g.pgid, Arc::clone(&g.namespaces.pidns))
+    });
     if pid < 0 {
         if pid == -1 {
             // Linux: every process the caller may signal except itself
             // (PID-1 protection inside kill_global covers the init case).
-            let me = with_current_process(|pp| pp.pid);
+            let me = sender.as_ref().map(|s| s.0).unwrap_or(0);
             let mut all = alloc::vec::Vec::new();
             {
                 let table = PROCESS_TABLE.lock();
@@ -2337,8 +2384,9 @@ fn kill_global(pid: i64, sig: i32) -> u64 {
     }
     if pid == 0 {
         // Linux: kill(0, sig) targets the caller's own process group.
-        let pgid = with_current_process(|pp| pp.pgid as i64);
-        return sys_kill_pgrp(pgid, sig);
+        // A kernel sender has no process group: nothing to signal.
+        let Some(s) = sender.as_ref() else { return 0 };
+        return sys_kill_pgrp(s.1 as i64, sig);
     }
     // Existence probe (Linux kill(pid, 0)): success iff the process
     // exists — zombies count as existing until reaped — ESRCH otherwise.
@@ -2347,12 +2395,12 @@ fn kill_global(pid: i64, sig: i32) -> u64 {
         let table = PROCESS_TABLE.lock();
         return if table.contains_key(&(pid as u64)) { 0 } else { ESRCH };
     }
-    let my_pid = with_current_process(|pp| pp.pid);
+    let my_pid = sender.as_ref().map(|s| s.0).unwrap_or(0);
     // Sender pidns for the PID-1 predicate (spec §4): cloned under the
     // current process's lock, dropped before returning — the predicate
     // locks the target itself, so no process lock may be held across
-    // the call (AGENTS.md §1).
-    let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
+    // the call (AGENTS.md §1). None for a kernel sender (see above).
+    let sender_ns = sender.as_ref().map(|s| Arc::clone(&s.2));
     let table = PROCESS_TABLE.lock();
     let mut resumed = false;
     // Save ppid before dropping p, for waking parent's waitpid(WCONTINUED)
@@ -2392,7 +2440,7 @@ fn kill_global(pid: i64, sig: i32) -> u64 {
         // the ptrace branch below — a traced init must not bypass it
         // via the queue-and-stop shortcut. A dropped signal returns
         // success, matching Linux's silent-ignore from the sender.
-        if !crate::tasks::signal_permitted_to(proc, sig, &sender_ns) {
+        if !crate::tasks::signal_permitted_to(proc, sig, sender_ns.as_ref()) {
             return 0;
         }
         let mut p = proc.lock();
@@ -2660,7 +2708,7 @@ pub(super) fn sys_sigqueue(pid: i64, sig: i32, value: i64) -> u64 {
     // ns cloned-and-dropped, predicate locks the target alone (§1).
     // Dropped signals return success, this site's convention.
     let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
-    if !crate::tasks::signal_permitted_to(&proc, sig, &sender_ns) {
+    if !crate::tasks::signal_permitted_to(&proc, sig, Some(&sender_ns)) {
         return 0;
     }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_QUEUE, value);
@@ -2703,7 +2751,7 @@ pub(super) fn sys_rt_sigqueueinfo(pid: i64, sig: i32, uinfo: u64) -> u64 {
     // ns cloned-and-dropped, predicate locks the target alone (§1).
     // Dropped signals return success, this site's convention.
     let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
-    if !crate::tasks::signal_permitted_to(&proc, sig, &sender_ns) {
+    if !crate::tasks::signal_permitted_to(&proc, sig, Some(&sender_ns)) {
         return 0;
     }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_QUEUE, value);
@@ -2971,7 +3019,7 @@ pub(super) fn sys_rt_tgsigqueueinfo(tgid: i64, tid: i64, sig: i32, uinfo: u64) -
         }
         // PID-1 protection (spec §4). Dropped signals return success,
         // this site's convention.
-        if !crate::tasks::signal_permitted_to(proc, sig, &sender_ns) {
+        if !crate::tasks::signal_permitted_to(proc, sig, Some(&sender_ns)) {
             drop(table);
             return 0;
         }
@@ -3059,7 +3107,7 @@ fn tgkill_global(tgid: u64, tid: Option<u64>, sig: i32) -> u64 {
     // target alone (AGENTS.md §1). sys_tkill delegates here, so both
     // entry points are covered. Dropped signals return success.
     let sender_ns = with_current_process(|pp| Arc::clone(&pp.namespaces.pidns));
-    if !crate::tasks::signal_permitted_to(&proc, sig, &sender_ns) {
+    if !crate::tasks::signal_permitted_to(&proc, sig, Some(&sender_ns)) {
         return 0;
     }
     queue_signal_ptrace(&proc, sig, my_pid, crate::tasks::SI_USER, 0);

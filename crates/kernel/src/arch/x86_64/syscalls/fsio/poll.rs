@@ -31,6 +31,7 @@ fn vnode_tag(v: &VNode) -> &'static str {
         VNode::SignalFd(_) => "signalfd",
         VNode::TimerFd(_) => "timerfd",
         VNode::Inotify(_) => "inotify",
+        VNode::Epoll(_) => "epoll",
         VNode::IoUring { .. } => "io_uring",
         VNode::TtyDevice { .. } => "tty",
         VNode::SerialDevice => "serial",
@@ -116,6 +117,10 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
             let efd = efd as usize;
 
             let pid = trace_pid;
+            // Set when this entry is an epoll fd: its readiness is probed
+            // only after the OpenFile guard below drops (see the probe
+            // after this if/else).
+            let mut probe_epoll = false;
             if let Some(poll_rev) = epoll::check_poll_fd(pid, entry.fd, entry.events) {
                 revents = poll_rev;
                 trace_tag = "special-fd";
@@ -462,6 +467,15 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
                                     }
                                 }
                             }
+                            VNode::Epoll(_) => {
+                                // Nested epoll: readiness is probed after
+                                // this OpenFile guard drops. check_fd_readiness
+                                // takes the process lock and try_locks
+                                // OpenFiles (epoll.rs), so calling it here
+                                // would re-enter this same OpenFile on this
+                                // CPU (same-CPU reentry) or invert the order.
+                                probe_epoll = true;
+                            }
                             _ => {
                                 if entry.events & POLLIN != 0 {
                                     revents |= POLLIN;
@@ -472,6 +486,25 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
                             }
                         }
                     }
+                }
+            }
+            if probe_epoll {
+                // Nested epoll readiness, propagated level-triggered like
+                // Linux. No OpenFile guard is held here: check_fd_readiness
+                // takes the process lock and locks/try_locks the fd table's
+                // OpenFiles itself (epoll.rs check_fd_readiness_depth).
+                let nested = epoll::check_fd_readiness(pid, entry.fd);
+                // EPOLL and POLL numbers coincide for IN/OUT/ERR/HUP/RDHUP,
+                // so the readiness mask needs no translation. ERR/HUP are
+                // always reported, as in Linux poll.
+                let requested = (entry.events as u16) as u32;
+                revents |= (nested & (requested | EPOLLERR | EPOLLHUP)) as i16;
+                if revents == 0 {
+                    // Nested readiness is not covered by FD_ACTIVITY_GEN
+                    // (epoll.rs is_nested_epoll_fd): park on the broad
+                    // queue so member activity rescans, mirroring
+                    // epoll_wait's sticky has_nested_epoll.
+                    watch_pipe = true;
                 }
             }
             entry.revents = revents;

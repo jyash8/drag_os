@@ -1,4 +1,4 @@
-use crate::arch::x86_64::cpu::{cli, hlt};
+use crate::arch::x86_64::cpu::{cli, hlt, read_rsp};
 use crate::serial_macro::COM1_PORT;
 use core::panic::PanicInfo;
 
@@ -38,14 +38,24 @@ pub unsafe fn force_unlock_kernel_locks() {
 fn panic(info: &PanicInfo) -> ! {
     // Snapshot RSP first: the dump below must walk the FAULTING
     // call chain, not the panic printer's own frames.
-    let panic_rsp: u64;
-    unsafe {
-        core::arch::asm!("mov {}, rsp", out(reg) panic_rsp, options(nomem, nostack));
-    }
+    let panic_rsp: u64 = read_rsp();
     // Disable interrupts immediately.
     // We don't want a timer interrupt to context-switch away from our panic,
     // and we don't want hardware interrupts muddying the state.
     cli();
+
+    // This CPU is halting forever: clear its online bit so later TLB
+    // shootdowns stop targeting it. A halted CPU never ticks
+    // (heartbeat frozen), never acks an IPI (IF=0), and its bit is
+    // otherwise never cleared -- every all-cores shootdown from the
+    // surviving CPUs then burns the full spin budget before
+    // TIMEOUT-PROCEED. Only here, never on a timeout: a timed-out
+    // target may be a live CPU in a long IF=0 section that must keep
+    // receiving flushes.
+    crate::smp::CPU_ONLINE_MASK.fetch_and(
+        !(1u64 << crate::smp::current_cpu_id() as usize),
+        core::sync::atomic::Ordering::SeqCst,
+    );
 
     unsafe {
         force_unlock_serial();

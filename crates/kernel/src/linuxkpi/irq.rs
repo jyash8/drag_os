@@ -409,14 +409,14 @@ macro_rules! kpi_irq_entry {
         /// acknowledged.
         extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame) {
             // DF=0 kernel invariant (see interrupts.rs handlers).
-            unsafe { core::arch::asm!("cld", options(nostack, preserves_flags)) };
+            crate::arch::x86_64::cpu::cld();
             let from_user = (stack_frame.code_segment & 3) == 3;
             if from_user {
                 // SAFETY: x86-interrupt ABI does not swapgs
                 // (AGENTS.md §4b); this balances the swapgs the
                 // return to user below performs. Same asm as
                 // interrupts.rs handlers.
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                unsafe { crate::arch::x86_64::cpu::swapgs() };
             }
             dispatch_irq($vec);
             crate::arch::x86_64::apic::lapic_eoi();
@@ -424,7 +424,7 @@ macro_rules! kpi_irq_entry {
                 // SAFETY: mirror of the entry swapgs above; every
                 // return path of this handler passes through here
                 // exactly once (panicking paths halt, §4b).
-                unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+                unsafe { crate::arch::x86_64::cpu::swapgs() };
             }
         }
     };

@@ -539,6 +539,13 @@ pub struct DrmDevice {
     pub next_id: u32,
     /// PID of the current DRM master (None = no master / restored to text mode).
     pub master_pid: Option<u64>,
+    /// Open-file id of the current DRM master, Linux's per-`drm_file` master
+    /// (`file_priv`). Permission checks compare the CALLER's file id, which
+    /// is what makes an fd passed between processes (seatd -> compositor via
+    /// SCM_RIGHTS) stay master: it is the same open file. `master_pid` alone
+    /// misattributed that case and every ALLOW_MODESET commit from the
+    /// receiving process got EPERM.
+    pub master_file: Option<u64>,
     /// Previous keyboard mode before the master switched to graphics (KD_GRAPHICS=1).
     /// Restored on DROP_MASTER or process exit.
     pub prev_kb_mode: i32,
@@ -587,6 +594,7 @@ pub fn new() -> Self {
             property_blobs: BTreeMap::new(),
             next_id: 1,
             master_pid: None,
+            master_file: None,
             prev_kb_mode: 0,
             prev_vt_mode: 0,
             atomic_enabled: false,
