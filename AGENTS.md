@@ -888,6 +888,20 @@ hand-copied models — not compiled or linked
 against the kernel binary (audit C1) — with hand-copied constants pinned against kernel
 values by `scripts/verify-verus-pins.sh` (44 checked, 0 mismatched as of
 2026-12-13, including virtqueue/slab constants).
+Modules verified after the list above (counts from their own verus runs;
+the §13 total predates them - re-run every module for a current total):
+`syncobj.rs` (32, syncobj timeline/wait/signal/eventfd), `vma_gap.rs` (5,
+mmap gap search: in-bounds, disjoint, no starvation), `mm_rwlock.rs` (22,
+mm reader table incl. the full acquire/release/reclaim algebra),
+`shootdown.rs` (26, now covering the real completion protocol: round-tagged
+acks, sticky completion, dirty-slot freezing, seqlock payload, pcid/gen
+packing - plus the original PCID-slot invariant), `dsocache_lifetime.rs` (16,
+DSO cache frame lifetime + flush-before-free: F4 deferred puts, F2 round
+tags, I2 eviction, I4 timeout leak, with witness traces refuting the pre-fix
+designs), `tty_canon.rs` (13, canonical line discipline
+delivery/wake invariant). Note `sheaf.rs` and `slab.rs` have also grown
+since the counts above (49 and 22 at last run).
+
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.
 
 **Rules:**

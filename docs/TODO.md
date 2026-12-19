@@ -538,3 +538,56 @@ Plan (do not half-apply):
 - disk.img staging: QEMU snapshot=on (guest writes discarded), sentinel
   checked sync with one retry, no stamp on a broken image. /bin on disk is a
   curated 16-file set by design, not a partial mirror.
+
+## 2D shadow scanout for the virtio-gpu display (planned 2026-12-18)
+
+Why: `[xfer-diag]` proves the 3D scanout host texture holds the composited
+frame (`nonzero=1024000/1024000 first=ff141218`), yet the user sees black -
+the residual fault is QEMU's GTK/virgl UI blit (see
+`artifacts/qemu-src/UI-BLIT-PROPOSAL.md`; HMP screendump under egl-headless
+answers `no surface`). The text console proves the virtio-gpu 2D scanout
+displays correctly, so mirroring the 3D frame into a 2D scanout renders.
+
+Plan (kernel, `drivers/drm/virtgpu_plane.rs` + `drm/mod.rs`):
+1. Lazy per-output shadow state: `{ rid: u32, w: u32, h: u32 }` in a static,
+   allocated from the DRM id allocator on first 3D present.
+2. Create the 2D resource once (`VirtioGpuDriver::create_resource_2d`,
+   gpu.rs:1008) with the dumb 2D format and ATTACH_BACKING of the SAME guest
+   frames as the 3D dumb buffer (`db.phys`, `db.pages`) - no extra memory,
+   no memcpy: after TRANSFER_FROM_HOST_3D the pages hold the frame.
+3. Per 3D present: `transfer_from_host_3d(rid3d, full, 0, 0, pitch, 0)`
+   (proven working), then `transfer_to_host_2d(shadow, full, 0)` (2D upload
+   from the aliased pages), `set_scanout(output, shadow_rid, rect)` (once,
+   or on size change), `flush_resource(shadow_rid, full)`.
+4. Gate behind the existing 3D branch; keep the 3D flush for the GL path.
+5. Verify with `mywima_apps_virgl --gl`: the window must show the desktop
+   (2D scanout), not black. Remove the [xfer-diag] bounded diag afterwards.
+Risks: QEMU may reject a second resource aliasing attached pages (test);
+scanout id ownership when switching between 3D and shadow resources must be
+strictly serialized under GLOBAL_VIRTIO_GPU (already held at the commit).
+
+## Page-fault GPR capture (planned 2026-12-18)
+
+Goal: `[ffsegvdiag]` should print the faulting instruction's source registers
+(rdx/rax/rdi/rsi) and classify each against the VMA dump, to pin the shared
+wild-pointer crash (mywima JIT + non-JIT libgallium `movss`, firefox).
+
+Why it is not a one-line diag: `page_fault_handler` is a plain
+`extern "x86-interrupt"` fn (interrupts.rs:570) with no naked GPR-saving stub,
+so the interrupted GPRs live in compiler-chosen prologue slots, not a known
+layout.
+
+Plan (sensitive entry point - do as its own reviewed change, with boots):
+1. Add a naked `page_fault_entry` in interrupts.rs mirroring the timer stub
+   (time.rs): push the 15 GPRs (r15..rax, AGENTS §4 order) ON TOP of the #PF
+   error code slot, then `mov rdi, rsp` and call the Rust inner handler.
+2. Inner handler takes `*mut CpuContext`, reconstructs the InterruptStackFrame
+   from the iretq frame at `ctx + 15*8 + error-code word`, and keeps the
+   existing swapgs discipline (`from_user` from the saved CS).
+3. Port every `stack_frame` use in the current handler to the reconstructed
+   frame; keep behaviour byte-identical for the resolve path.
+4. In `[ffsegvdiag]`, print rdx/rax/rdi/rsi from the context and run the same
+   VMA classification used for cr2.
+Verification: boot the shadow-enabled desktop, archive the first wild-pointer
+crash, and check that the `.text` bytes at rip still decode to the same
+instruction with the new dump.
