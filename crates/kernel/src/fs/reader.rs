@@ -7,7 +7,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::FileNode;
 
 /// A sector-addressable byte source.
@@ -158,7 +158,7 @@ impl SectorReader for FileReader {
 /// failure into one string. Callers that need the numeric errno (vfat maps
 /// reader failures to `EIO`) still see a failure, never a fake success.
 fn errno_label(errno: u64) -> &'static str {
-    use crate::arch::x86_64::syscalls::{EACCES, EINVAL, EIO, ENOMEM, EROFS};
+    use crate::errno::sys::{EACCES, EINVAL, EIO, ENOMEM, EROFS};
     /// `ENOSPC` (28), not in `syscalls::mod`'s table (same shape as
     /// `vfat::ENOSPC`).
     const ENOSPC: u64 = (-28i64) as u64;

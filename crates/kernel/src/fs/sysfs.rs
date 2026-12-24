@@ -2,8 +2,8 @@
 //! expect (`/sys/dev/char/<maj>:<min>/uevent`, class aliases). This is what
 //! libudev-zero (and therefore libinput) reads instead of a real udev daemon.
 
-use crate::arch::sync::spinlock::SpinLock;
-use crate::arch::x86_64::syscalls::Stat;
+use crate::sync::spinlock::SpinLock;
+use crate::syscalls::Stat;
 use crate::drivers::sound;
 use crate::fs::vfs::FileNode;
 use alloc::sync::Arc;
@@ -179,6 +179,8 @@ fn stat_node(is_dir: bool, size: usize) -> Stat {
     let mut st = Stat::default();
     st.st_mode = if is_dir { 0o40755 } else { 0o100644 };
     st.st_size = size as i64;
+    // Linux convention (see procfs): 1 link for files, 2 for directories.
+    st.st_nlink = if is_dir { 2 } else { 1 };
     st
 }
 

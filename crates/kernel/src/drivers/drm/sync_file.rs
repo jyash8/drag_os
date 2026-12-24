@@ -24,7 +24,7 @@ const O_CLOEXEC: u64 = 0o2000000;
 /// Install `fence` as a new sync_file fd in the caller's fd table.
 pub fn create_fd(fence: Arc<DmaFence>, cloexec: bool) -> Result<i32, u64> {
     let flags = if cloexec { O_CLOEXEC } else { 0 };
-    let (_, fd) = crate::arch::x86_64::syscalls::epoll::alloc_fd_for_vnode(
+    let (_, fd) = crate::syscalls::epoll::alloc_fd_for_vnode(
         VNode::SyncFile { fence },
         flags,
     )?;
@@ -47,7 +47,7 @@ pub fn fence_from_fd(fd: i32) -> Option<Arc<DmaFence>> {
 }
 
 /// The syncobj behind `fd` if it is a syncobj file, else None.
-pub fn syncobj_from_fd(fd: i32) -> Option<Arc<crate::arch::sync::spinlock::SpinLock<crate::drivers::drm::syncobj::SyncObj>>> {
+pub fn syncobj_from_fd(fd: i32) -> Option<Arc<crate::sync::spinlock::SpinLock<crate::drivers::drm::syncobj::SyncObj>>> {
     if fd < 0 {
         return None;
     }

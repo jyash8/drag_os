@@ -89,7 +89,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::linuxkpi::fence::DmaFence;
 use crate::tasks::{PendingBlock, block_current_thread};
 

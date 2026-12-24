@@ -2,7 +2,7 @@
 
 use alloc::{collections::{BTreeMap, BTreeSet}, sync::Arc, vec::Vec};
 use core::mem::size_of;
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::drm::resv::{DmaResv, DmaResvUsage};
 use crate::drivers::linuxkpi::fence::DmaFence;
 use drm_uapi::{

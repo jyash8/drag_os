@@ -14,12 +14,13 @@
 #![allow(unused)]
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::{PAGE_SIZE, PhysAddr};
 use shared::memory::allocator::FrameAllocator;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::memory::FRAME_ALLOCATOR;
 use crate::drivers::virtio::gpu::{
     VirtioGpuBox, VirtioGpuResourceCreate3d, GLOBAL_VIRTIO_GPU,
@@ -401,28 +402,109 @@ fn vr_read(ptr: u64, size: usize) -> bool {
 
 // ── DRM_IOCTL_VIRTGPU_GETPARAM ───────────────────────────────────────────────
 
+/// Bits in the cached device-capability word (see [`gpu_caps`]).
+const CAP_HAS_VIRGL: u32 = 1 << 0;
+const CAP_HAS_RESOURCE_BLOB: u32 = 1 << 1;
+const CAP_HAS_BLOB_ALIGNMENT: u32 = 1 << 2;
+const CAP_HAS_CONTEXT_INIT: u32 = 1 << 3;
+const CAP_HAS_RESOURCE_UUID: u32 = 1 << 4;
+const CAP_HAS_HOSTMEM: u32 = 1 << 5;
+
+/// Cached snapshot of the immutable device capabilities GETPARAM reports.
+///
+/// Set at most once, by the first [`gpu_caps`] call that finds the device
+/// present. `GPU_CAPS_VALID` is stored last (Release) and loaded first
+/// (Acquire), so a reader that sees it also sees the two values below it.
+static GPU_CAPS_VALID: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static GPU_CAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static GPU_BLOB_ALIGNMENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `(capability bits, blob alignment)` for GETPARAM, without the device lock
+/// after the first call.
+///
+/// Every field answered here lives in `VirtioGpuDriver` and is written exactly
+/// once during probe, before `GLOBAL_VIRTIO_GPU` is published (`virtio/gpu.rs`
+/// `probe`), and nothing mutates them afterwards. Taking `GLOBAL_VIRTIO_GPU`
+/// just to read them put every client's init-time parameter probe behind
+/// whatever the device lock was doing -- including a synchronous control-queue
+/// submit spinning on a host round trip with interrupts masked
+/// (`virtio/mod.rs:wait_for_budget`, `virtio/gpu.rs:SUBMIT_SPIN_BUDGET`), which
+/// is an unbounded wait from the client's point of view (a `SpinLock`
+/// acquisition has no bound of its own, AGENTS.md §1). Snapshot once, then
+/// answer from atomics.
+fn gpu_caps() -> (u32, u32) {
+    if GPU_CAPS_VALID.load(core::sync::atomic::Ordering::Acquire) {
+        return (
+            GPU_CAPS.load(core::sync::atomic::Ordering::Relaxed),
+            GPU_BLOB_ALIGNMENT.load(core::sync::atomic::Ordering::Relaxed),
+        );
+    }
+    let (caps, alignment) = {
+        let g = GLOBAL_VIRTIO_GPU.lock();
+        match g.as_ref() {
+            // No device yet: answer with defaults and cache nothing, so a
+            // later call (after probe) can still take the real snapshot.
+            None => return (0, 0),
+            Some(dev) => {
+                let mut caps = 0u32;
+                if dev.has_virgl {
+                    caps |= CAP_HAS_VIRGL;
+                }
+                if dev.has_resource_blob {
+                    caps |= CAP_HAS_RESOURCE_BLOB;
+                }
+                if dev.has_blob_alignment {
+                    caps |= CAP_HAS_BLOB_ALIGNMENT;
+                }
+                if dev.has_context_init {
+                    caps |= CAP_HAS_CONTEXT_INIT;
+                }
+                if dev.has_resource_assign_uuid {
+                    caps |= CAP_HAS_RESOURCE_UUID;
+                }
+                // `HOST_VISIBLE` answers whether the device exposes a
+                // host-visible (Venus HOST3D / hostmem) window: the BAR-4
+                // hostmem window is present iff `hostmem_base` is.
+                if dev.hostmem_base.is_some() {
+                    caps |= CAP_HAS_HOSTMEM;
+                }
+                (caps, dev.blob_alignment)
+            }
+        }
+    };
+    GPU_BLOB_ALIGNMENT.store(alignment, core::sync::atomic::Ordering::Relaxed);
+    GPU_CAPS.store(caps, core::sync::atomic::Ordering::Relaxed);
+    GPU_CAPS_VALID.store(true, core::sync::atomic::Ordering::Release);
+    (caps, alignment)
+}
+
 /// Query VirtIO-GPU driver parameters (capabilities, 3D support).
 pub fn handle_virtgpu_getparam(argp: u64) -> u64 {
     if !vr_write(argp, core::mem::size_of::<DrmVirtgpuGetparam>()) {
         return EFAULT;
     }
     let p = unsafe { &mut *(argp as *mut DrmVirtgpuGetparam) };
-    let has_virgl = {
-        let g = GLOBAL_VIRTIO_GPU.lock();
-        g.as_ref().map(|dev| dev.has_virgl).unwrap_or(false)
-    };
-    // `HOST_VISIBLE` answers whether the device exposes a host-visible (Venus
-    // HOST3D / hostmem) window. `GLOBAL_VIRTIO_GPU` records this as the BAR-4
-    // hostmem window (`hostmem_base` present). Probing it keeps the answer tied
-    // to what the device actually negotiated rather than a literal constant.
-    let has_hostmem = {
-        let g = GLOBAL_VIRTIO_GPU.lock();
-        g.as_ref().map(|dev| dev.hostmem_base.is_some()).unwrap_or(false)
-    };
+    // One snapshot, then no device lock: GETPARAM is on every DRM client's
+    // init path and must not queue behind a host round trip (`gpu_caps`).
+    let (caps, blob_alignment) = gpu_caps();
+    let has_virgl = caps & CAP_HAS_VIRGL != 0;
+    let has_hostmem = caps & CAP_HAS_HOSTMEM != 0;
+    let has_blob = caps & CAP_HAS_RESOURCE_BLOB != 0;
+    let has_blob_alignment = caps & CAP_HAS_BLOB_ALIGNMENT != 0;
+    let has_ctx_init = caps & CAP_HAS_CONTEXT_INIT != 0;
+    let has_cross_device = caps & CAP_HAS_RESOURCE_UUID != 0;
     // ponytail: Linux ABI passes a *pointer* in value (Mesa reads the result
-    // through it, low 32 bits); integer-style readers use the field itself.
-    // Save the pointer first, then serve both — never dereference small
-    // values (legacy probes pass 0).
+    // through it, low 32 bits). Save the pointer first and never dereference
+    // small values (legacy probes pass 0).
+    //
+    // Integer-style readers that pass 0 and expect the answer mirrored back in
+    // this field are NOT served: upstream leaves the field untouched, and
+    // writing it back destroys the caller's pointer for a client that re-reads
+    // the struct (commit 51dcfb8 removed that mirror; §5 B12). The in-tree
+    // `initrd/virglprobe.c` is such a reader -- it prints `gp.value` after
+    // passing 0, so it reports `VIRGL_3D=0` even when the device has 3D. That
+    // probe needs the pointer form (`&value`), not a kernel-side mirror.
     let out_ptr = p.value;
     // Linux, virtio_gpu_getparam_ioctl (virtgpu_ioctl.c:88-131):
     //
@@ -448,29 +530,18 @@ pub fn handle_virtgpu_getparam(argp: u64) -> u64 {
     // The param table is the translated `virtgpu_ioctl::getparam`, so the
     // unknown-param rule (EINVAL, never a silent 0) and the BLOB_ALIGNMENT
     // ENOENT-vs-EINVAL distinction are stated once and unit-tested.
-    let has_blob = {
-        let g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
-        g.as_ref().map(|dev| dev.has_resource_blob).unwrap_or(false)
-    };
-    // Distinct from `has_blob`: RESOURCE_BLOB is bit 3, BLOB_ALIGNMENT is bit 5.
-    let (has_blob_alignment, blob_alignment) = {
-        let g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
-        g.as_ref()
-            .map(|dev| (dev.has_blob_alignment, dev.blob_alignment))
-            .unwrap_or((false, 0))
-    };
     use crate::drivers::drm::virtgpu_ioctl::{Param, ParamError};
-    // CONTEXT_INIT and CROSS_DEVICE come from probed device state, not
-    // hardcoded constants (see `divergences::I1`).
-    let (has_ctx_init, has_cross_device) = {
-        let g = GLOBAL_VIRTIO_GPU.lock();
-        (
-            g.as_ref().map(|dev| dev.has_context_init).unwrap_or(false),
-            g.as_ref().map(|dev| dev.has_resource_assign_uuid).unwrap_or(false),
-        )
-    };
     let param = match p.param {
-        VIRTGPU_PARAM_3D_FEATURES => Param::ThreeDFeatures { has_virgl },
+        VIRTGPU_PARAM_3D_FEATURES => {
+            let dev_virgl = GLOBAL_VIRTIO_GPU
+                .try_lock()
+                .and_then(|g| g.as_ref().map(|d| d.has_virgl));
+            crate::dprintln!(
+                "[virtgpu-getparam] 3d caps={:#x} has_virgl={} dev={:?}",
+                caps, has_virgl, dev_virgl
+            );
+            Param::ThreeDFeatures { has_virgl }
+        }
         VIRTGPU_PARAM_CAPSET_QUERY_FIX => Param::CapsetQueryFix,
         VIRTGPU_PARAM_RESOURCE_BLOB => Param::ResourceBlob { supported: has_blob },
         VIRTGPU_PARAM_HOST_VISIBLE => Param::HostVisible { supported: has_hostmem },
@@ -632,19 +703,20 @@ pub fn handle_virtgpu_resource_create(argp: u64, file_id: u64) -> u64 {
 
     let (res_id, bo_handle) = {
         let mut drm = GLOBAL_DRM.lock();
-        let dev = match drm.as_mut() {
-            Some(d) => d,
-            None => {
-                // The pages were allocated above; returning without them
-                // hands the frame allocator a permanent leak (the blob path
-                // frees at this same point).
-                unsafe {
-                    FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
-                }
-                res_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                return ENOMEM;
+        if drm.is_none() {
+            // Deadlock fix F2 (artifacts/deadlock-rca3 §1.7): drop the DRM lock
+            // before FRAME_ALLOCATOR (opposite order in sys_munmap).
+            drop(drm);
+            // The pages were allocated above; returning without them
+            // hands the frame allocator a permanent leak (the blob path
+            // frees at this same point).
+            unsafe {
+                FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
             }
-        };
+            res_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return ENOMEM;
+        }
+        let dev = drm.as_mut().unwrap();
         let handle = dev.alloc_id();
 
         let mut mgr = VIRTGPU_MANAGER.lock();
@@ -1237,14 +1309,31 @@ fn signal_out_syncobjs(objs: &[OutSyncobj]) {
 /// it would never close (libvirgl only adopts `fence_fd` when the ioctl
 /// returns 0). A guard rather than a close at each return site, because this
 /// handler has many error paths and a missed one is a silent leak.
+/// Out-fence export flavour for `VIRTGPU_EXECBUF_FENCE_FD_OUT`.
+///
+/// Linux installs a `sync_file` (`virtio_gpu_install_out_fence_fd`), and
+/// `sync_file` now exists in this tree (`drm/sync_file.rs`, used by
+/// SYNCOBJ_HANDLE_TO_FD). DragOS has always installed an eventfd, and in-tree
+/// clients rely on that shape -- `initrd/virglprobe.c` `read()`s the counter --
+/// so the eventfd stays the default. The sync_file path is implemented (the
+/// same `DmaFence` the reservation objects already carry, exported through
+/// `sync_file::create_fd`) but off until those clients are audited: a
+/// sync_file in-fence round-trips correctly already
+/// (`virtgpu_submit::wait_in_fence_fd`), which is exactly what an eventfd
+/// cannot do -- a consumed eventfd reads as unsignalled forever, PARITY (a) #2.
+const OUT_FENCE_SYNC_FILE: bool = false;
+
 struct OutFence {
     efd: i32,
+    /// True when `efd` is a `sync_file` fd for the submit's `DmaFence` rather
+    /// than the legacy signal eventfd.
+    sync_file: bool,
     /// Set once ownership has transferred to the client.
     handed_over: bool,
 }
 
 impl OutFence {
-    const NONE: Self = Self { efd: -1, handed_over: false };
+    const NONE: Self = Self { efd: -1, sync_file: false, handed_over: false };
 
     /// The fd to signal on completion, or -1 when there is none.
     ///
@@ -1254,12 +1343,25 @@ impl OutFence {
     fn fd(&self) -> i32 {
         self.efd
     }
+
+    /// The eventfd to raise on completion, or -1.
+    ///
+    /// A sync_file out-fence is signalled through its `DmaFence`
+    /// (`PendingFence::dma_fence`), never by raising the fd -- the fd is a
+    /// file, not an eventfd counter.
+    fn signal_efd(&self) -> i32 {
+        if self.sync_file {
+            -1
+        } else {
+            self.efd
+        }
+    }
 }
 
 impl Drop for OutFence {
     fn drop(&mut self) {
         if !self.handed_over && self.efd >= 0 {
-            crate::arch::x86_64::syscalls::fsio::close_opened_fd(self.efd);
+            crate::syscalls::fsio::close_opened_fd(self.efd);
         }
     }
 }
@@ -1278,6 +1380,12 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
     };
     if !has_virgl_3d {
         return ENOSYS;
+    }
+
+    // A suspended device accepts no work: the host queue it would submit to
+    // is gone until a resume replays it (PM hooks at the bottom of this file).
+    if pm_is_frozen() {
+        return EBUSY;
     }
 
     // S1 — reject unknown flags before anything else.
@@ -1338,7 +1446,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
     // from another driver/context, and it is false for the async path: the
     // ioctl now returns before the host has finished the work.
     let mut out_fence = OutFence::NONE;
-    if req.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
+    if req.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 && !OUT_FENCE_SYNC_FILE {
         // Create the signal eventfd with counter 0. It is raised only after a
         // successful submit, so a poller cannot see a fence fire for work
         // that failed. (It used to be created pre-armed at 1 and never
@@ -1350,11 +1458,14 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
         // writing to it now would both leak the fd on every error return and
         // hand the client a descriptor the failing ioctl never promised.
         // `req.fence_fd` is written only on the success path.
-        let efd = crate::arch::x86_64::syscalls::epoll::sys_eventfd(0, 0);
+        //
+        // With OUT_FENCE_SYNC_FILE the fd is a sync_file for the submit's
+        // DmaFence and is created next to that fence below.
+        let efd = crate::syscalls::epoll::sys_eventfd(0, 0);
         if efd > 0x8000_0000_0000_0000 {
             return efd;
         }
-        out_fence = OutFence { efd: efd as i32, handed_over: false };
+        out_fence = OutFence { efd: efd as i32, sync_file: false, handed_over: false };
     }
 
     if req.size == 0 || req.command == 0 {
@@ -1810,6 +1921,17 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
         // virtio_gpu_array_add_fence at submit time (virtgpu_vq.c:348-355).
         let dma_fence =
             alloc::sync::Arc::new(crate::drivers::linuxkpi::fence::DmaFence::new());
+        // Out-fence export (OUT_FENCE_SYNC_FILE): the same DmaFence the
+        // reservation objects get, wrapped in a sync_file fd. The fd is owned
+        // by `out_fence` until the ioctl succeeds, exactly like the eventfd.
+        if OUT_FENCE_SYNC_FILE && out_fence.efd < 0 {
+            match crate::drivers::drm::sync_file::create_fd(dma_fence.clone(), true) {
+                Ok(fd) => {
+                    out_fence = OutFence { efd: fd, sync_file: true, handed_over: false }
+                }
+                Err(e) => return e,
+            }
+        }
         {
             let mut drm = crate::drivers::drm::GLOBAL_DRM.lock();
             if let Some(dev) = drm.as_mut() {
@@ -1826,7 +1948,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
         // could insert the entry lazily.
         PENDING_FENCES.lock().push(PendingFence {
             id: fid,
-            efd: out_fence.fd(),
+            efd: out_fence.signal_efd(),
             dma_fence: Some(dma_fence),
             out_syncobjs: out_syncobjs.clone(),
             res_ids: handles_for_fence.clone(),
@@ -1852,63 +1974,94 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
     crate::drivers::drm::diag_trace_submit(&trace, cmd_len as u64);
     let mut direct_head: Option<u16> = None;
     let mut deferred = false;
+    let mut defer_rejected = false;
     let mut sync_result: Option<(bool, Option<u64>)> = None;
     {
-        let ctx_busy = ctx_slot(ctx_id)
-            .map(|s| CTX_BUSY[s].load(core::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(false);
-        let mut pushed = false;
-        // The async/parked path needs a fence to park on, and a ctx slot
-        // for the busy/defer bookkeeping; without either, fall through to
-        // the synchronous submit below (same semantics as before).
-        if my_fence_id.is_some() && ctx_slot(ctx_id).is_some() && !ctx_busy {
+        // Slot state is an *owner* id now, not a boolean: two distinct
+        // contexts can hash to the same CTX_BUSY slot (ctx ids are global and
+        // monotonic for the whole boot), and a bare flag would let a
+        // colliding context believe it owns the slot -- or let one context's
+        // retire clear another's in-flight mark.
+        let owner = ctx_owner(ctx_id);
+        // A context with a submit already queued must not jump ahead of it:
+        // the host executes a context's commands in submission order, so a
+        // direct or synchronous submit issued while an earlier one sits in
+        // DEFERRED would reorder the client's work. (The check races a drain
+        // that has just taken the item out; that residual window is
+        // documented in EXECBUF-HANG-IMPL.md.)
+        let queued = ctx_has_deferred(ctx_id);
+        // The async/parked path needs a fence to park on and a free slot.
+        // A slot owned by a *different* context is a hash collision, not our
+        // own in-flight work: such a submit must not be deferred behind it
+        // (unbounded) and instead takes the synchronous path below.
+        let mut head_exhausted = false;
+        if my_fence_id.is_some() && owner == 0 && !queued {
             let mut gpu = GLOBAL_VIRTIO_GPU.lock();
-            // Re-check under the device lock: the busy flag is set under
-            // this same lock, so two submitters racing the outer check
-            // cannot both push to one context.
-            let busy_inside = ctx_slot(ctx_id)
-                .map(|s| CTX_BUSY[s].load(core::sync::atomic::Ordering::Relaxed))
-                .unwrap_or(true);
-            if !busy_inside {
-                if let Some(g) = gpu.as_mut() {
-                    if let Some(h) =
-                        g.submit_3d_async(ctx_id, ring_idx, req.command, cmd_len, my_fence_id)
-                    {
-                        if let Some(s) = ctx_slot(ctx_id) {
-                            CTX_BUSY[s].store(true, core::sync::atomic::Ordering::Relaxed);
+            // Claim is a CAS, so two submitters racing this check cannot both
+            // win the slot. The device lock still serialises the queue push.
+            if ctx_try_claim_free(ctx_id) {
+                match gpu.as_mut() {
+                    Some(g) => match g.submit_3d_async(
+                        ctx_id,
+                        ring_idx,
+                        req.command,
+                        cmd_len,
+                        my_fence_id,
+                    ) {
+                        Some(h) => {
+                            direct_head = Some(h);
                         }
-                        direct_head = Some(h);
-                        pushed = true;
+                        None => {
+                            // Nothing was queued: release the claim so this
+                            // context is not marked busy forever, and let the
+                            // deferred path retry on a later tick.
+                            ctx_release(ctx_id);
+                            head_exhausted = true;
+                        }
+                    },
+                    None => ctx_release(ctx_id),
+                }
+            }
+        }
+        let pushed = direct_head.is_some();
+        if !pushed && my_fence_id.is_some() {
+            // Defer only behind this context's own in-flight submit (or
+            // when no descriptor head was available -- the drain retries).
+            // The command must be copied: req.command is a user pointer
+            // that may not outlive this ioctl.
+            let own = ctx_owner(ctx_id);
+            let may_defer = own == ctx_id || (own == 0 && head_exhausted) || queued;
+            if may_defer {
+                if let Some(mut dmabuf) = crate::drivers::virtio::DmaBuf::new(cmd_len) {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            req.command as *const u8,
+                            dmabuf.as_mut_ptr(),
+                            cmd_len,
+                        );
+                    }
+                    let mut d = DEFERRED.lock();
+                    // Bounded: behind a wedged context every later submit
+                    // would otherwise queue here for the life of the boot.
+                    if d.len() < MAX_DEFERRED {
+                        d.push(DeferredSubmit {
+                            ctx_id,
+                            ring_idx,
+                            cmd: dmabuf,
+                            cmd_len,
+                            fence_id: my_fence_id,
+                        });
+                        deferred = true;
+                    } else {
+                        defer_rejected = true;
                     }
                 }
             }
         }
-        if !pushed && my_fence_id.is_some() && ctx_slot(ctx_id).is_some() {
-            // Defer behind the context's in-flight submit. The command
-            // must be copied: req.command is a user pointer that may not
-            // outlive this ioctl.
-            if let Some(mut dmabuf) = crate::drivers::virtio::DmaBuf::new(cmd_len) {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        req.command as *const u8,
-                        dmabuf.as_mut_ptr(),
-                        cmd_len,
-                    );
-                }
-                DEFERRED.lock().push(DeferredSubmit {
-                    ctx_id,
-                    ring_idx,
-                    cmd: dmabuf,
-                    cmd_len,
-                    fence_id: my_fence_id,
-                });
-                deferred = true;
-            }
-        }
-        if !pushed && !deferred {
-            // Synchronous fallback (spin): no fence to park on, or the
-            // deferred copy could not be allocated. Semantics unchanged
-            // from the pre-async path.
+        if !pushed && !deferred && !defer_rejected {
+            // Synchronous fallback (spin): no fence to park on, a slot
+            // collision, or the deferred copy could not be allocated.
+            // Semantics unchanged from the pre-async path.
             let mut gpu = GLOBAL_VIRTIO_GPU.lock();
             sync_result = Some(match gpu.as_mut() {
                 Some(g) => g.submit_3d(ctx_id, ring_idx, req.command, cmd_len, my_fence_id),
@@ -1919,6 +2072,24 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
         // compositor submitted nothing" stays distinguishable from "the
         // compositor submitted and the host refused it".
         crate::drivers::drm::diag_note_submit(cmd_len as u64);
+    }
+    if defer_rejected {
+        // The deferred queue is full (bounded growth). Fail fast instead of
+        // queueing work that could never be distinguished from a hang, and
+        // disarm the pre-registered fence first: the OutFence guard closes
+        // the eventfd on return, so a late completion must not signal the
+        // freed descriptor number. The entry stays (like the sync-failure
+        // path) so a same-context completion can still clear it.
+        if let Some(fid) = my_fence_id {
+            note_fence_unsignalled(fid, out_fence.fd());
+        }
+        crate::dprintln!(
+            "[defer] queue full ({}); rejecting submit ctx={} fid={:?}",
+            MAX_DEFERRED,
+            ctx_id,
+            my_fence_id
+        );
+        return EBUSY;
     }
     let async_parked = direct_head.is_some() || deferred;
     if async_parked {
@@ -1982,7 +2153,7 @@ pub fn handle_virtgpu_execbuffer(argp: u64, file_id: u64) -> u64 {
                 // command" would tell the client the GPU is done when it is
                 // not. The cascade's out-syncobjs are signalled inside
                 // release_fence exactly once, so they are not repeated here.
-                let raised = release_fence(sig, id, out_fence.fd(), Some((ctx_id, ring_idx)));
+                let raised = release_fence(sig, id, out_fence.signal_efd(), Some((ctx_id, ring_idx)));
                 if crate::drivers::drm::trace() {
                     crate::dprintln!(
                         "[VIRTGPU] fence {sig} signalled by host; raised {raised} out-fence(s) for fd={}",
@@ -2141,6 +2312,11 @@ pub(crate) fn fence_resolved_try(id: u64) -> bool {
 /// `VIRTGPU_WAIT` stays truthful about exactly those buffers, and a later
 /// completion in the same context clears it (the `release_fence` retain).
 fn abandon_fence(id: u64) {
+    // A submit still queued behind this fence must not run later: the ioctl
+    // has failed and the client's fence fd is about to be closed. The drain
+    // re-checks liveness before submitting too, so this retain and that check
+    // together close the race where the drain already took the item.
+    DEFERRED.lock().retain(|d| d.fence_id != Some(id));
     let found = {
         let mut pending = PENDING_FENCES.lock();
         let found = pending
@@ -2164,6 +2340,15 @@ fn abandon_fence(id: u64) {
         });
     }
 }
+
+/// One park slice of an execbuffer fence wait, in TICKS (~1 ms each).
+///
+/// The wait's real deadline is 30 s, but its expiry is serviced by CPU0's
+/// timer wheel / the idle loop's `wake_expired_waiters`, and a busy system
+/// can delay both. Each park is therefore bounded by a slice: every wake
+/// re-checks the real deadline itself, so a delayed or lost full-deadline
+/// service can extend the wait by at most one slice, not indefinitely.
+const FENCE_WAIT_SLICE_TICKS: u64 = 100;
 
 /// Park (without the GPU lock) until the reaper resolves `fid`.
 /// Returns the host outcome: true = command accepted by the host,
@@ -2202,6 +2387,12 @@ fn wait_for_fence_outcome(fid: u64) -> bool {
         }
         let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
         if now >= deadline {
+            // Close the race with the reaper: an outcome recorded between
+            // the check above and here is still ours to take; only then
+            // abandon the fence.
+            if let Some(ok) = take_fence_outcome(fid) {
+                return ok;
+            }
             crate::dprintln!("[vfence] TIMEOUT fid={} pid={}", fid, pid);
             // Never leave a pending entry whose eventfd the failing ioctl is
             // about to close, and never lose the buffer association the way a
@@ -2209,9 +2400,13 @@ fn wait_for_fence_outcome(fid: u64) -> bool {
             abandon_fence(fid);
             return false;
         }
+        // Sleep in slices: the park deadline is the earlier of the next
+        // slice boundary and the real deadline, so this loop re-checks the
+        // deadline even when nothing services the full 30 s one.
+        let slice_deadline = now.saturating_add(FENCE_WAIT_SLICE_TICKS).min(deadline);
         crate::tasks::block_current_thread(crate::tasks::PendingBlock::VirtgpuFence {
             fence_id: fid,
-            deadline,
+            deadline: slice_deadline,
             pid,
         });
     }
@@ -2240,11 +2435,28 @@ pub struct DeferredSubmit {
     pub fence_id: Option<u64>,
 }
 
-/// Contexts with a submit still in flight. One flag per context, so a submit can
-/// be deferred only against its own context rather than globally.
+/// Contexts with a submit still in flight.
+///
+/// One slot per `ctx_id % MAX_CTX`. Context ids are global and monotonic for
+/// the whole boot, so indexing by the raw id silently disabled the async and
+/// deferred paths after the 16th context ever created (`ctx_slot` returned
+/// `None`, forcing every later submit onto the synchronous spin).
+///
+/// A slot stores the *owning* context id, not a boolean (0 = free; context
+/// ids start at 1). Hashing means two contexts can share a slot, so only the
+/// owner may clear it, and a non-owner that finds it taken must not defer
+/// behind it -- it takes the synchronous path instead.
 const MAX_CTX: usize = 16;
-static CTX_BUSY: [core::sync::atomic::AtomicBool; MAX_CTX] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CTX];
+static CTX_BUSY: [core::sync::atomic::AtomicU32; MAX_CTX] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CTX];
+
+/// Upper bound on queued deferred submits.
+///
+/// Each entry holds one execbuffer's copied command buffer; behind a wedged
+/// context they would otherwise accumulate for the life of the boot. At the
+/// bound the submit is rejected with EBUSY (visible to the client) instead of
+/// growing without bound.
+const MAX_DEFERRED: usize = 16;
 
 /// Submits waiting for their context to go idle.
 ///
@@ -2254,9 +2466,54 @@ static CTX_BUSY: [core::sync::atomic::AtomicBool; MAX_CTX] =
 /// chain in AGENTS.md 1 entirely.
 static DEFERRED: SpinLock<alloc::vec::Vec<DeferredSubmit>> = SpinLock::new(alloc::vec::Vec::new());
 
+/// Hashed busy slot for a context. `None` for id 0, which is not a context
+/// (ids start at 1) and doubles as the free marker.
 fn ctx_slot(ctx_id: u32) -> Option<usize> {
-    let i = ctx_id as usize;
-    if i < MAX_CTX { Some(i) } else { None }
+    if ctx_id == 0 {
+        return None;
+    }
+    Some(ctx_id as usize % MAX_CTX)
+}
+
+/// The context currently owning `ctx_id`'s hashed slot (0 = free).
+fn ctx_owner(ctx_id: u32) -> u32 {
+    ctx_slot(ctx_id)
+        .map(|s| CTX_BUSY[s].load(core::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
+/// Claim `ctx_id`'s slot iff it is free. The CAS is the ownership gate: with
+/// hashing, a plain store could overwrite another context's mark.
+fn ctx_try_claim_free(ctx_id: u32) -> bool {
+    match ctx_slot(ctx_id) {
+        Some(slot) => CTX_BUSY[slot]
+            .compare_exchange(
+                0,
+                ctx_id,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok(),
+        None => false,
+    }
+}
+
+/// Release `ctx_id`'s slot, but only if this context still owns it: a
+/// colliding context's retire must never clear someone else's mark.
+fn ctx_release(ctx_id: u32) {
+    if let Some(slot) = ctx_slot(ctx_id) {
+        let _ = CTX_BUSY[slot].compare_exchange(
+            ctx_id,
+            0,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// True if `ctx_id` already has a submit queued in `DEFERRED`.
+fn ctx_has_deferred(ctx_id: u32) -> bool {
+    DEFERRED.lock().iter().any(|d| d.ctx_id == ctx_id)
 }
 
 /// Issue submits whose context has gone idle.
@@ -2266,6 +2523,11 @@ fn ctx_slot(ctx_id: u32) -> Option<usize> {
 /// pool, because the 1ms tick already gives us a context that can observe
 /// completions.
 pub fn drain_deferred_submits() {
+    // A frozen device must not run queued work: the host is gone until the
+    // resume path replays it (see pm_freeze/pm_restore).
+    if PM_FROZEN.load(Ordering::Acquire) {
+        return;
+    }
     let mut pending: alloc::vec::Vec<DeferredSubmit> = {
         let Some(mut d) = DEFERRED.try_lock() else { return; };
         if d.is_empty() {
@@ -2276,16 +2538,28 @@ pub fn drain_deferred_submits() {
 
     let mut still_busy = alloc::vec::Vec::new();
     let mut issued = 0u32;
+    let mut stale = 0u32;
     for item in pending.drain(..) {
-        let slot = match ctx_slot(item.ctx_id) {
-            Some(s) => s,
-            None => continue, // no such context; drop
-        };
-        if CTX_BUSY[slot].load(core::sync::atomic::Ordering::Relaxed) {
+        // A fence abandoned by its waiter (timeout) must not be submitted
+        // later: the ioctl already failed and the client's fence fd is gone.
+        // This re-check (not only abandon's retain) closes the race where the
+        // drain had already taken the item when the waiter gave up.
+        if let Some(fid) = item.fence_id {
+            if fence_is_unsignalled(fid) {
+                stale += 1;
+                continue;
+            }
+        }
+        if ctx_slot(item.ctx_id).is_none() {
+            continue; // no such context; drop
+        }
+        // Claim only a free slot. A slot owned by this context means its
+        // previous head is still in flight; owned by another context is a hash
+        // collision. Both requeue -- the waiter's 30 s deadline bounds it.
+        if !ctx_try_claim_free(item.ctx_id) {
             still_busy.push(item);
             continue;
         }
-        CTX_BUSY[slot].store(true, core::sync::atomic::Ordering::Relaxed);
         let src = item.cmd.virt_addr().0;
         let head = {
             let mut gpu = GLOBAL_VIRTIO_GPU.lock();
@@ -2306,7 +2580,7 @@ pub fn drain_deferred_submits() {
                 // Could not queue (no descriptor slot). Release the mark and put
                 // it back so the next tick retries rather than dropping work the
                 // client believes was accepted.
-                CTX_BUSY[slot].store(false, core::sync::atomic::Ordering::Relaxed);
+                ctx_release(item.ctx_id);
                 if let Some(id) = item.fence_id {
                     crate::dprintln!("[defer] re-queueing submit for ctx {}", id);
                 }
@@ -2319,15 +2593,25 @@ pub fn drain_deferred_submits() {
         let mut d = DEFERRED.lock();
         d.append(&mut still_busy);
     }
-    if issued > 0 {
-        crate::dprintln!("[defer] issued {} deferred submit(s), {} still queued", issued, {
-            let d = DEFERRED.lock();
-            d.len()
-        });
+    if issued > 0 || stale > 0 {
+        crate::dprintln!(
+            "[defer] issued {} deferred submit(s), {} stale dropped, {} still queued",
+            issued,
+            stale,
+            {
+                let d = DEFERRED.lock();
+                d.len()
+            }
+        );
     }
 }
 
 pub fn reap_gpu_fences() {
+    // No completions can arrive while the device is suspended, and touching
+    // the host queue in that state is what a PM core exists to prevent.
+    if PM_FROZEN.load(Ordering::Acquire) {
+        return;
+    }
     // Called every 1ms from the timer tick. Bail out before touching
     // `GLOBAL_VIRTIO_GPU` when nothing is outstanding -- otherwise this would
     // serialise against the compositor's flip path a thousand times a second.
@@ -2350,11 +2634,11 @@ pub fn reap_gpu_fences() {
         }
     }
     // Release the contexts whose submits have now retired. This is what lets a
-    // submit deferred behind them run -- see drain_deferred_submits.
+    // submit deferred behind them run -- see drain_deferred_submits. Ownership
+    // is checked by ctx_release: a hashed slot shared with another context is
+    // only freed by the context that actually held the in-flight head.
     for ctx in ctxs {
-        if let Some(slot) = ctx_slot(ctx) {
-            CTX_BUSY[slot].store(false, core::sync::atomic::Ordering::Relaxed);
-        }
+        ctx_release(ctx);
     }
     // Raise outside the device lock. Each id cascades: raising it also raises
     // every earlier pending fence **of the same fence context**, exactly as
@@ -2367,26 +2651,35 @@ pub fn reap_gpu_fences() {
         // every waiter in this context's cascade set resolves successfully.
         // Scoped by the completed fence's own (ctx, ring): a completion on one
         // ring must not resolve another ring's waiters (§5 B3).
-        let cascade: alloc::vec::Vec<u64> = {
+        //
+        // No pending entry means no waiter owns this id any more (abandoned on
+        // timeout, or already resolved by an earlier cascade in this same
+        // list): recording an outcome here would leave an entry nothing ever
+        // consumes, growing the table for the life of the boot.
+        let (scope, cascade): (Option<(u32, u8)>, alloc::vec::Vec<u64>) = {
             let pending = PENDING_FENCES.lock();
             let scope = pending
                 .iter()
                 .find(|p| p.id == id)
                 .map(|p| (p.ctx_id, p.ring_idx));
             match scope {
-                Some(s) => pending
-                    .iter()
-                    .filter(|p| p.id <= id && (p.ctx_id, p.ring_idx) == s)
-                    .map(|p| p.id)
-                    .collect(),
-                None => alloc::vec::Vec::new(),
+                Some(s) => (
+                    Some(s),
+                    pending
+                        .iter()
+                        .filter(|p| p.id <= id && (p.ctx_id, p.ring_idx) == s)
+                        .map(|p| p.id)
+                        .collect(),
+                ),
+                None => (None, alloc::vec::Vec::new()),
             }
         };
+        let Some(scope) = scope else { continue; };
         for cid in &cascade {
             record_fence_outcome(*cid, true);
         }
         record_fence_outcome(id, true);
-        release_fence(id, id, -1, None);
+        release_fence(id, id, -1, Some(scope));
         for cid in cascade {
             crate::tasks::wake_virtgpu_fence_waiters_exact(cid);
         }
@@ -2402,6 +2695,11 @@ pub fn reap_gpu_fences() {
     // rate is known -- a host that never echoes would trade this silent
     // success for a 30 s stall then EINVAL.
     for id in unconfirmed {
+        // No pending entry means the waiter already gave up (abandon): an
+        // outcome recorded now would never be consumed.
+        if !fence_is_pending(id) {
+            continue;
+        }
         record_fence_outcome(id, true);
         note_fence_unsignalled(id, -1);
         crate::tasks::wake_virtgpu_fence_waiters_exact(id);
@@ -2409,6 +2707,9 @@ pub fn reap_gpu_fences() {
     // Host rejected the command: resolve the waiter as failure so the
     // ioctl returns EINVAL instead of hanging on a fence that never comes.
     for id in failed {
+        if !fence_is_pending(id) {
+            continue;
+        }
         record_fence_outcome(id, false);
         note_fence_unsignalled(id, -1);
         crate::dprintln!("[VIRTGPU] host rejected async submit fence={id}");
@@ -2418,6 +2719,133 @@ pub fn reap_gpu_fences() {
     // only when a completion counter changed since the last line. This is the
     // existing periodic site (the 1 ms tick), so an idle desktop logs nothing.
     crate::drivers::virtio::gpu::print_completion_diag();
+}
+
+// ── Power-management hooks ──────────────────────────────────────────────────
+//
+// Linux's virtio-gpu has freeze/restore/thaw plus a hibernation restore
+// (virtgpu_drv.c PM ops). DragOS has no platform PM core at all -- there is no
+// suspend path in the tree and `/sys/power/state` is only a string
+// (fs/sysfs.rs) -- so these are the hook surface, not a working suspend. The
+// freeze/thaw halves are real; restore is deliberately refused until the host
+// replay exists (see below).
+
+/// Guest-side inventory saved across a suspend.
+///
+/// The host forgets every context and resource when the device is reset; the
+/// guest-side `VIRTGPU_MANAGER` survives in memory, so this is what a resume
+/// would have to replay against a re-probed device.
+struct PmSnapshot {
+    contexts: usize,
+    resources: usize,
+    /// Packed scanout key (`rid<<32 | scan_w<<16 | scan_h`), see `HOST_SCANOUT`.
+    scanout: u64,
+    /// Fences still pending at freeze time. Always 0 in a snapshot: freeze
+    /// refuses a busy device, the field records the invariant.
+    pending: usize,
+}
+
+static PM_FROZEN: AtomicBool = AtomicBool::new(false);
+static PM_SNAPSHOT: SpinLock<Option<PmSnapshot>> = SpinLock::new(None);
+
+/// True while the driver is suspended (no submissions, reaping or draining).
+pub fn pm_is_frozen() -> bool {
+    PM_FROZEN.load(Ordering::Acquire)
+}
+
+/// Freeze hook -- Linux `virtio_gpu_freeze` / the `.freeze` PM op.
+///
+/// TODO(pm-core): nothing calls this yet. When a platform suspend path exists
+/// it must call `pm_freeze` before quiescing devices, `pm_restore` after a
+/// successful resume, and `pm_thaw` when suspend is aborted or fails.
+///
+/// Returns 0 when frozen, EBUSY when host work is still in flight: a
+/// suspended host loses its queue, so a fence that is never confirmed would
+/// leave its waiter parked until the 30 s deadline. Draining first is what
+/// makes a clean freeze possible; refusing is the honest answer otherwise.
+///
+/// The caller must have quiesced userspace already (that is the PM core's
+/// job): a submit racing the frozen check is only excluded by that, not by
+/// this function.
+pub fn pm_freeze() -> u64 {
+    if pm_is_frozen() {
+        return 0;
+    }
+    reap_gpu_fences();
+    if fence_outstanding() {
+        return EBUSY;
+    }
+    let pending = {
+        let p = PENDING_FENCES.lock();
+        let u = UNSIGNALLED_FENCES.lock();
+        p.len() + u.len()
+    };
+    let (contexts, resources) = {
+        let mgr = VIRTGPU_MANAGER.lock();
+        (mgr.contexts.len(), mgr.resources.len())
+    };
+    let scanout = crate::drivers::drm::HOST_SCANOUT.load(Ordering::Relaxed);
+    *PM_SNAPSHOT.lock() = Some(PmSnapshot { contexts, resources, scanout, pending });
+    PM_FROZEN.store(true, Ordering::Release);
+    crate::dprintln!(
+        "[VIRTGPU] pm: frozen (contexts={} resources={} scanout={:#x} pending={})",
+        contexts,
+        resources,
+        scanout,
+        pending
+    );
+    0
+}
+
+/// Restore hook after resume -- Linux `virtio_gpu_restore` / `.restore`.
+///
+/// Returns ENOSYS on purpose: a resumed host has lost every context, resource
+/// and scanout, and replaying them needs the virtio-gpu probe and the KMS
+/// backend, neither of which is reachable from this file. Clearing PM_FROZEN
+/// here would report a working device while the host holds none of its
+/// objects (a black display and a wedged first submit).
+///
+/// TODO(pm-core + virtio-gpu + KMS): before this can return 0,
+///   1. re-read the virtio config and re-negotiate features
+///      (`drivers/virtio/gpu.rs` probe path);
+///   2. recreate each `VIRTGPU_MANAGER` context and re-attach its resources
+///      (`ctx_create` / `ctx_attach_resource`);
+///   3. repost the scanout from `HOST_SCANOUT` (SET_SCANOUT + flush), or the
+///      display stays blank.
+/// Until then the suspend path must treat ENOSYS as "device not restored" and
+/// call `pm_thaw` only if it resumes in a degraded, GPU-less mode.
+pub fn pm_restore() -> u64 {
+    if !pm_is_frozen() {
+        return EINVAL;
+    }
+    let snap = {
+        let guard = PM_SNAPSHOT.lock();
+        guard.as_ref().map(|s| (s.contexts, s.resources, s.scanout, s.pending))
+    };
+    let Some(snap) = snap else {
+        return EINVAL;
+    };
+    crate::dprintln!(
+        "[VIRTGPU] pm: restore requested (contexts={} resources={} scanout={:#x} pending={}) -- host replay not implemented",
+        snap.0,
+        snap.1,
+        snap.2,
+        snap.3
+    );
+    ENOSYS
+}
+
+/// Thaw hook (suspend aborted or failed) -- Linux `virtio_gpu_thaw` / `.thaw`.
+///
+/// Drops the snapshot and un-freezes. Unlike restore this needs no host
+/// state: the device was never suspended, or the resume is abandoned.
+pub fn pm_thaw() -> u64 {
+    let had = PM_SNAPSHOT.lock().take().is_some();
+    PM_FROZEN.store(false, Ordering::Release);
+    if had {
+        crate::dprintln!("[VIRTGPU] pm: thawed");
+    }
+    0
 }
 
 /// Collect and raise completions, called from the submit path before a
@@ -2552,7 +2980,7 @@ fn release_fence(signalled_id: u64, own_id: u64, own_efd: i32, scope: Option<(u3
     }
 
     for efd in raised.iter() {
-        crate::arch::x86_64::syscalls::epoll::eventfd_signal_fd(*efd);
+        crate::syscalls::epoll::eventfd_signal_fd(*efd);
     }
     for f in raised_resv {
         f.signal();
@@ -2746,6 +3174,31 @@ pub fn handle_virtgpu_wait(argp: u64, file_id: u64) -> u64 {
 
 // ── DRM_IOCTL_VIRTGPU_GET_CAPS ───────────────────────────────────────────────
 
+/// One `GET_CAPSET_INFO` answer, cached for the boot.
+#[derive(Clone, Copy)]
+struct CapsetInfoSlot {
+    /// The host has been asked about this index. A miss (`id == 0`) is cached
+    /// too: an absent capset is as immutable as a present one.
+    probed: bool,
+    id: u32,
+    version: u32,
+    max_size: u32,
+}
+
+/// Per-boot cache of the host capset table, indexed as `GET_CAPSET_INFO` is.
+///
+/// The table is immutable for the life of the device, but the probe loop below
+/// used to re-query every index for every client -- and each query is a
+/// synchronous control-queue round trip taken under `GLOBAL_VIRTIO_GPU`
+/// (`virtio/gpu.rs:get_capset_info` -> `send_command_raw` -> `push_wait_alloc`
+/// -> `wait_for_budget`). Mesa queries the capset on every EGL init, so the
+/// first client of a boot fills this and later ones find their capset without
+/// re-probing. Leaf lock: only taken to read or fill one slot, never held
+/// across a host command.
+static CAPSET_INFO: SpinLock<[CapsetInfoSlot; 8]> = SpinLock::new(
+    [CapsetInfoSlot { probed: false, id: 0, version: 0, max_size: 0 }; 8],
+);
+
 /// Query a capset's raw data block (VirGL or Venus capabilities report).
 pub fn handle_virtgpu_get_caps(argp: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<DrmVirtgpuGetCaps>()) {
@@ -2792,16 +3245,39 @@ pub fn handle_virtgpu_get_caps(argp: u64) -> u64 {
         };
         let mut found = None;
         for idx in 0..8 {
-            if let Some((id, ver, sz)) = g.get_capset_info(idx) {
-                if id == req.name {
-                    found = Some((ver, sz));
-                    break;
+            // One probe per index per boot: the host capset table cannot
+            // change, so a cached answer is used instead of a synchronous
+            // round trip under the device lock.
+            let cached = CAPSET_INFO.lock()[idx as usize];
+            let info = if cached.probed {
+                if cached.id == 0 {
+                    None
+                } else {
+                    Some((cached.id, cached.version, cached.max_size))
                 }
-                if id == 0 {
-                    break;
-                }
+            } else if let Some(v) = g.get_capset_info(idx) {
+                CAPSET_INFO.lock()[idx as usize] = CapsetInfoSlot {
+                    probed: true,
+                    id: v.0,
+                    version: v.1,
+                    max_size: v.2,
+                };
+                Some(v)
             } else {
-                break;
+                // Host failure: do not cache, so a later call retries.
+                None
+            };
+            match info {
+                Some((id, ver, sz)) => {
+                    if id == req.name {
+                        found = Some((ver, sz));
+                        break;
+                    }
+                    if id == 0 {
+                        break;
+                    }
+                }
+                None => break,
             }
         }
         match found {
@@ -3051,14 +3527,15 @@ pub fn handle_virtgpu_resource_create_blob(argp: u64, file_id: u64) -> u64 {
 
     let (res_id, bo_handle) = {
         let mut drm = GLOBAL_DRM.lock();
-        let dev = match drm.as_mut() {
-            Some(d) => d,
-            None => {
-                free_pages(phys, pages);
-                blob_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                return ENOMEM;
-            }
-        };
+        if drm.is_none() {
+            // Deadlock fix F2 (artifacts/deadlock-rca3 §1.7): drop the DRM lock
+            // before FRAME_ALLOCATOR (opposite order in sys_munmap).
+            drop(drm);
+            free_pages(phys, pages);
+            blob_create_enomem.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return ENOMEM;
+        }
+        let dev = drm.as_mut().unwrap();
         let handle = dev.alloc_id();
 
         let mut mgr = VIRTGPU_MANAGER.lock();

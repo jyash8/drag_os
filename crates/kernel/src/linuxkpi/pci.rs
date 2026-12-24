@@ -93,7 +93,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc::vec::Vec;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// Mirror of `struct dev_pm_info` (device.h subset): the wakeup state the
 /// device model keeps per device. Linux stores both as bitfields; the KPI

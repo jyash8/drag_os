@@ -447,7 +447,7 @@ pub fn wait_in_syncobjs(
 /// signal.
 fn eventfd_state(
     fd: i32,
-) -> Option<alloc::sync::Arc<crate::arch::sync::spinlock::SpinLock<crate::fs::vfs::EventFdState>>> {
+) -> Option<alloc::sync::Arc<crate::sync::spinlock::SpinLock<crate::fs::vfs::EventFdState>>> {
     if fd < 0 {
         return None;
     }

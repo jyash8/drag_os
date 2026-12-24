@@ -20,13 +20,26 @@
 //! only briefly via try_lock for VMA lookups AFTER taking mm read;
 //! fork takes mm write before its existing process+frame locks).
 //!
-//! Implementation: a tiny spin RW-lock whose *wait* loops run with
-//! interrupts ENABLED. This is deliberate: a waiter must never spin
-//! with IF=0, because the holder may be a preempted thread on the
-//! same core — masking the timer would starve it forever (the same
-//! lesson as the TLB shootdown lock in smp.rs). State changes are
-//! guarded by a short-lived SpinLock so the counter updates are
-//! atomic; the wait itself holds nothing.
+//! Implementation: a tiny spin RW-lock. The *wait* loops are IF-aware
+//! (F12): a waiter that entered with IF=1, or that holds no known cli
+//! lock, spins with interrupts ENABLED. This is deliberate: such a
+//! waiter must never spin with IF=0, because the holder may be a
+//! preempted thread on the same core -- masking the timer would
+//! starve it forever (the same lesson as the TLB shootdown lock in
+//! smp.rs). A waiter that entered with IF=0 while holding a cli lock
+//! never enables IF (that would make the lock holder preemptible and
+//! freeze every peer spinning on it): it spins IF=0 and makes progress
+//! three ways, in order of preference: (1) it services a pending
+//! TLB-shootdown IPI in place by running the IPI handler synchronously
+//! (`int 0xFE`, IF still 0; that handler is lock-free), so a masked IPI
+//! cannot outlive the shootdown budget because of this loop; (2) every
+//! bounded number of rounds it requests a controlled reschedule
+//! (`int 0x81`, IF still 0) when the held lock does not intersect the
+//! reschedule path; (3) if neither has worked for a much longer bound
+//! it panics with the named IF0-WEDGE signature instead of silently
+//! wedging the machine. State changes are guarded by a short-lived
+//! SpinLock so the counter updates are atomic; the wait itself holds
+//! nothing.
 //!
 //! Writer preference: once a writer queues, new readers wait
 //! (except a thread that already holds a read re-entering, see
@@ -40,7 +53,7 @@
 //! increments a nesting count. Any other reentry (reader→writer
 //! upgrade) would self-deadlock and is a caller bug.
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::tasks::ThreadHandle;
 use alloc::sync::Arc;
 
@@ -219,53 +232,508 @@ fn my_tid() -> u64 {
     crate::tasks::fault_tid()
 }
 
-/// Spin briefly with interrupts enabled so a preempted holder on
-/// this core can be scheduled by the timer and make progress.
-fn wait_spin(was_enabled: bool) {
-    if was_enabled {
-        for _ in 0..1000 {
-            core::hint::spin_loop();
+/// Spin hints per wait round (the historical 1000-iteration budget).
+const WAIT_ROUND_SPINS: u32 = 1000;
+
+/// In the IF=0 wait branch, rounds between controlled reschedules
+/// (1 round = `WAIT_ROUND_SPINS` spin hints, so 1000 rounds = 1M spins).
+const WAIT_ROUNDS_PER_YIELD: u64 = 1000;
+
+/// In the IF=0 wait branch, rounds between TLB-shootdown IPI service
+/// polls (64 rounds = 64_000 spin hints).
+///
+/// The shootdown initiator gives a wedged target
+/// `TLB_SHOOTDOWN_MAX_SPINS` (500M) + `TLB_SHOOTDOWN_CONFIRM_SPINS`
+/// (100M) = 600M spin hints before it decides (smp.rs). Both loops count
+/// `spin_loop()` hints, so the ratio is exact regardless of how fast a
+/// hint retires: a pending IPI is picked up within
+/// 64_000/600_000_000 = 0.0107% of the shootdown budget -- and, using
+/// the "1M spins ~ a few ms" estimate from the shootdown comment in
+/// smp.rs, within ~0.3 ms, less than one timer tick (1 tick = 1 ms).
+/// The resend interval (1M hints), one yield interval (1M hints) and the
+/// whole confirmation window (100M hints) are ~15.6x, ~15.6x and
+/// ~1562.5x larger than one service poll period.
+const IF0_SERVICE_ROUNDS: u64 = 64;
+
+/// In the IF=0 branch, rounds an unserved pending shootdown IPI may stay
+/// pending before the waiter panics with the named IPI-STARVED signature.
+/// 50_000 rounds = 50M spin hints = half of the confirmation window
+/// (`TLB_SHOOTDOWN_CONFIRM_SPINS`), so the panic names the wedge before
+/// the initiator's own timeout can fire. This clock runs only while the
+/// IPI cannot be serviced in place (interrupt in service: the waiter is
+/// inside another IRQ handler); the normal case is bounded far tighter
+/// by `IF0_SERVICE_ROUNDS`.
+const IF0_IPI_STARVE_ROUNDS: u64 = 50_000;
+
+/// In the IF=0 branch, rounds tolerated with no IPI service and no
+/// reschedule before the waiter panics with the named IF0-WEDGE
+/// signature. 1_000_000 rounds = 1B spin hints (seconds) -- far past any
+/// legitimate mm critical section (a fork copy of a large address space
+/// is tens of ms), so reaching it means the caller holds a scheduler
+/// lock across an mm wait and the mm holder cannot run (an AGENTS.md §1
+/// order violation), the one state this branch cannot leave on its own.
+const IF0_WEDGE_ROUNDS: u64 = 1_000_000;
+
+/// Longest IF=0 mm wait observed this boot, in timer ticks (1 tick =
+/// 1 ms; `time::TICKS` is advanced by CPU0's timer). Diagnostic only:
+/// TICKS does not advance on a CPU that is itself IF=0, so when the
+/// waiter is CPU0 the value is a lower bound; on an AP it is exact as
+/// long as CPU0 keeps ticking. Printed in [mm-wait] lines.
+static MM_WAIT_IF0_TICKS_MAX: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn if0_now_ticks() -> u64 {
+    crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64
+}
+
+/// Fold `now - start` into the boot-wide IF=0 maximum; returns the
+/// elapsed interval (`now - start`) in ticks.
+fn if0_record(start: u64) -> u64 {
+    use core::sync::atomic::Ordering;
+    let d = if0_now_ticks().saturating_sub(start);
+    let mut cur = MM_WAIT_IF0_TICKS_MAX.load(Ordering::Relaxed);
+    while d > cur {
+        match MM_WAIT_IF0_TICKS_MAX.compare_exchange_weak(
+            cur,
+            d,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(c) => cur = c,
         }
+    }
+    d
+}
+
+/// In-place TLB-shootdown services executed from an IF=0 mm wait
+/// (`int 0xFE` with interrupts still masked). Measurement only: nonzero
+/// proves the wait loop converted a pending shootdown IPI into a
+/// flush+ack without an IF=1 window; zero over a boot that hit a
+/// shootdown timeout means the service never ran where it was needed.
+pub use crate::smp::{SD_SERVED_INPLACE, SD_SERVICE_MISSED};
+use crate::smp::{IpiService, service_shootdown_inplace, shootdown_ipi_pending};
+
+/// xAPIC register layout (mirrors apic.rs; `lapic_read` there is private,
+/// the base is public).
+/// Prerequisite if x2APIC is ever enabled: route through an `apic::irr_pending(vector)`
+/// helper reading MSR `0x820..0x827` instead of MMIO.
+const LAPIC_ISR_BASE: u64 = 0x100;
+const LAPIC_REG_STRIDE: u64 = 0x10;
+
+#[inline]
+fn lapic_word(base: u64, vector: u32) -> u32 {
+    let off = base + (vector / 32) as u64 * LAPIC_REG_STRIDE;
+    // SAFETY: the LAPIC is an MMIO window mapped through HHDM for the
+    // life of the kernel (apic.rs::lapic_base_virt); this is a volatile
+    // 32-bit register read at a documented xAPIC offset with no effect
+    // on IF, the IDT, or kernel memory.
+    unsafe {
+        core::ptr::read_volatile(
+            (crate::arch::x86_64::apic::lapic_base_virt().0 + off) as *const u32,
+        )
+    }
+}
+
+/// True while any interrupt is in service (ISR nonempty). Diagnostic only under V2
+/// (`service_shootdown_inplace` never EOIs).
+fn interrupt_in_service() -> bool {
+    (0..8u32).any(|w| lapic_word(LAPIC_ISR_BASE, w * 32) != 0)
+}
+
+#[inline]
+fn service_shootdown_ipi() -> IpiService {
+    service_shootdown_inplace()
+}
+
+// Bit flags for `outer_holder_mask`: the cli locks whose holder tags
+// this file can observe without taking any lock. This is NOT a general
+// held-lock registry -- a lock not listed here is invisible (there is
+// no per-CPU held-lock depth counter; adding one would live in
+// arch/sync/spinlock.rs, outside this unit).
+const OUTER_FRAME_ALLOCATOR: u32 = 1 << 0;
+const OUTER_SCHEDULER: u32 = 1 << 1;
+const OUTER_PROCESS_TABLE: u32 = 1 << 2;
+const OUTER_CPUS_ME: u32 = 1 << 3;
+const OUTER_RQS_ME: u32 = 1 << 4;
+const OUTER_DSO_CACHE: u32 = 1 << 5;
+const OUTER_KBD_WQ: u32 = 1 << 6;
+const OUTER_CHILD_WQ: u32 = 1 << 7;
+const OUTER_PIPE_WQ: u32 = 1 << 8;
+const OUTER_FUTEX_WQ: u32 = 1 << 9;
+const OUTER_INPUT_WQ: u32 = 1 << 10;
+
+/// Locks that forbid an `int 0x81` reschedule while held: the
+/// scheduler queue, this CPU's slot, this CPU's run queue, and the wait
+/// queues its wake/expiry paths can reach (PROCESS_TABLE is included
+/// conservatively). FRAME_ALLOCATOR is included too, for a different
+/// reason: the exit funnel asserts it empty before diverging
+/// (`tasks.rs` exit-funnel check), so rescheduling while holding it
+/// could turn a diagnostic into a false-positive panic if the picked
+/// thread exits. DSO_CACHE is the only probed lock for which a
+/// reschedule is attempted today; any new probe must be classified
+/// here explicitly.
+const YIELD_UNSAFE: u32 = OUTER_SCHEDULER
+    | OUTER_PROCESS_TABLE
+    | OUTER_CPUS_ME
+    | OUTER_RQS_ME
+    | OUTER_FRAME_ALLOCATOR
+    | OUTER_KBD_WQ
+    | OUTER_CHILD_WQ
+    | OUTER_PIPE_WQ
+    | OUTER_FUTEX_WQ
+    | OUTER_INPUT_WQ;
+
+/// Is `l` held by the CPU with index `cpu`? Plain atomic loads only.
+/// `cpu` is passed in so a multi-lock probe reads the LAPIC id once.
+/// Best-effort by nature (holder tags are diagnostics): a lock acquired
+/// by another CPU in the window between its `is_locked` CAS and its
+/// `holder_cpu` store can read a stale holder -- the same race the
+/// per-lock `is_locked_by_current_cpu` has always had.
+#[inline]
+fn held_by_me<T>(l: &SpinLock<T>, cpu: u8) -> bool {
+    l.is_locked() && l.holder_cpu() == cpu
+}
+
+/// Snapshot of the cli locks held by THIS CPU that this file can see.
+/// Used twice: by the debug/diag order probe at acquire entry, and once
+/// per wait (IF=0 caller only) by the wait policy. Must be called with
+/// no lock held that could make `current_cpu_id` ambiguous -- it takes
+/// nothing (plain atomic loads; LAPIC id read).
+fn outer_holder_mask(my_tid: u64) -> u32 {
+    let cpu = crate::smp::current_cpu_id() as usize;
+    let cpu8 = cpu as u8;
+    let mut m = 0u32;
+    // FRAME_ALLOCATOR is a RawSpinLock: its holder restores IF after
+    // acquiring and can therefore be descheduled. A holder on THIS CPU may
+    // be a different thread -- then it is not an outer lock of ours (the mm
+    // corollary only forbids taking mm under a lock WE hold), and letting
+    // the wait reschedule is exactly what lets that holder run and release
+    // it. Compare holder_tid (mm-wedge-rca §5.1); fall back to the
+    // conservative CPU check only when our identity is unknown.
+    let frame_is_mine = if my_tid != 0 {
+        // tid identity is stronger than the CPU check: a peer thread's hold
+        // on this CPU must not count as ours.
+        crate::memory::FRAME_ALLOCATOR.is_locked()
+            && crate::memory::FRAME_ALLOCATOR.holder_tid() == my_tid
     } else {
-        crate::interrupts::enable_interrupts();
-        for _ in 0..1000 {
+        // Unknown identity: stay conservative.
+        crate::memory::FRAME_ALLOCATOR.is_locked_by_current_cpu()
+    };
+    if frame_is_mine {
+        m |= OUTER_FRAME_ALLOCATOR;
+    }
+    if held_by_me(&crate::tasks::SCHEDULER, cpu8) {
+        m |= OUTER_SCHEDULER;
+    }
+    if held_by_me(&crate::tasks::PROCESS_TABLE, cpu8) {
+        m |= OUTER_PROCESS_TABLE;
+    }
+    if crate::smp::CPUS
+        .get(cpu)
+        .map_or(false, |l| held_by_me(l, cpu8))
+    {
+        m |= OUTER_CPUS_ME;
+    }
+    if crate::sched::RQS
+        .get(cpu)
+        .map_or(false, |l| held_by_me(&**l, cpu8))
+    {
+        m |= OUTER_RQS_ME;
+    }
+    if crate::memory::dsocache::DSO_CACHE.is_locked_by_current_cpu() {
+        m |= OUTER_DSO_CACHE;
+    }
+    if held_by_me(&crate::tasks::KEYBOARD_WAIT_QUEUE, cpu8) {
+        m |= OUTER_KBD_WQ;
+    }
+    if held_by_me(&crate::tasks::CHILD_WAIT_QUEUE, cpu8) {
+        m |= OUTER_CHILD_WQ;
+    }
+    if held_by_me(&crate::tasks::PIPE_WAIT_QUEUE, cpu8) {
+        m |= OUTER_PIPE_WQ;
+    }
+    if held_by_me(&crate::tasks::FUTEX_WAIT_QUEUE, cpu8) {
+        m |= OUTER_FUTEX_WQ;
+    }
+    if held_by_me(&crate::tasks::INPUT_WAIT_QUEUE, cpu8) {
+        m |= OUTER_INPUT_WQ;
+    }
+    m
+}
+
+/// Voluntary `int 0x81` reschedule with IF still 0.
+///
+/// The IDT gate is an interrupt gate, so the handler runs with IF=0 and
+/// the saved RFLAGS restores IF=0 when this thread resumes: the caller's
+/// outer cli locks are never held in a preemptible state. The thread
+/// stays Runnable (this is a yield, not a park), so it is guaranteed to
+/// be scheduled again without any waker -- a bounded,
+/// waker-independent reschedule in the AGENTS.md §16.16 sense.
+///
+/// Before yielding, charge this thread's own vruntime (the RawSpinLock
+/// wait precedent) so the scheduler prefers the descheduled mm holder
+/// over the yielding waiter. try_lock only: this runs under arbitrary
+/// outer locks, so it must never block on the Thread lock.
+fn reschedule_under_lock(round: u64) {
+    if let Some(me) = crate::tasks::current_thread() {
+        if let Some(mut g) = me.try_lock() {
+            g.vruntime = g.vruntime.saturating_add(4096u64 << round.min(6));
+        }
+    }
+    // SAFETY: 0x81 is the kernel's voluntary-yield vector (IDT interrupt
+    // gate, DPL 0); the handler saves and restores this thread's full
+    // frame, and the asm makes no register or memory assumption.
+    unsafe {
+        crate::arch::x86_64::cpu::yield_now_keep_if();
+    }
+}
+
+/// Wait-loop state for `read()`/`write()`: the outer-holder snapshot is
+/// taken lazily (only an IF=0 caller pays for it) and reused for every
+/// round, plus the counters that drive IPI service, the reschedule
+/// cadence, the wedge bound and the diagnostic.
+struct WaitPolicy {
+    was_enabled: bool,
+    /// Waiting thread identity, diagnostics only.
+    tid: u64,
+    outer: Option<u32>,
+    rounds: u64,
+    /// TICKS at the first IF=0 round. Never reset: IF is never enabled in
+    /// this branch, so the whole wait is one IF=0 interval.
+    if0_start: Option<u64>,
+    /// Round at which an unserved pending IPI was first seen while the
+    /// in-place service was blocked (interrupt in service); None while
+    /// no such IPI is waiting. This is the explicit cumulative bound on
+    /// pending-IPI time (see IF0_IPI_STARVE_ROUNDS).
+    pending_since: Option<u64>,
+    /// Round of the last successful service or reschedule, for the wedge
+    /// bound.
+    last_progress_round: u64,
+    /// TICKS of the last [mm-wait] report (rate limit).
+    last_report_tick: u64,
+}
+
+impl WaitPolicy {
+    fn new(was_enabled: bool, tid: u64) -> Self {
+        Self {
+            was_enabled,
+            tid,
+            outer: None,
+            rounds: 0,
+            if0_start: None,
+            pending_since: None,
+            last_progress_round: 0,
+            last_report_tick: 0,
+        }
+    }
+
+    /// One wait step. Two branches, each with its own liveness argument:
+    ///
+    /// * **Preemptible wait** (`was_enabled || outer == 0`): unchanged
+    ///   behavior -- IF is enabled around the spin. Deadlock-free because
+    ///   a holder preempted on this core can be scheduled by the timer,
+    ///   and no known cli lock is held (or the caller was already
+    ///   preemptible, e.g. a RawSpinLock holder, which restores IF after
+    ///   acquiring).
+    /// * **IF=0 wait under a cli lock** (`!was_enabled && outer != 0`):
+    ///   `spin_if0` -- IF is never enabled here.
+    fn wait(&mut self) {
+        let was_enabled = self.was_enabled;
+        let outer = match self.outer {
+            Some(m) => m,
+            None => {
+                let m = if was_enabled { 0 } else { outer_holder_mask(self.tid) };
+                self.outer = Some(m);
+                m
+            }
+        };
+        self.rounds = self.rounds.wrapping_add(1);
+        if was_enabled || outer == 0 {
+            if !was_enabled {
+                crate::interrupts::enable_interrupts();
+            }
+            for _ in 0..WAIT_ROUND_SPINS {
+                core::hint::spin_loop();
+            }
+            if !was_enabled {
+                crate::interrupts::disable_interrupts();
+            }
+            return;
+        }
+        self.spin_if0(outer);
+    }
+
+    /// The IF=0 wait branch (F12): IF is never enabled while a probed cli
+    /// lock is held. Enabling it would make this thread preemptible while
+    /// it holds `outer`'s locks; every peer spinning on those stays IF=0
+    /// and freezes its heartbeat (F12), the precondition for a TLB
+    /// shootdown TIMEOUT-PROCEED and for outliving the holder.
+    ///
+    /// The bound that matters for the shootdown is the *pending-IPI* time,
+    /// not the cumulative IF=0 time: an IPI is serviced the moment it can
+    /// be run in place, however long the wait lasts. Progress, in order of
+    /// preference, at every `IF0_SERVICE_ROUNDS` checkpoint:
+    ///  1. Service a pending shootdown IPI in place (`int 0xFE`, IF
+    ///     still 0): bounded by one poll period, 64k spin hints =
+    ///     0.0107% of the 600M-hint shootdown budget.
+    ///  2. If an unserved IPI is pending but cannot be serviced (ISR
+    ///     busy: inside another handler), the pending clock runs and the
+    ///     IPI-STARVED panic names it after `IF0_IPI_STARVE_ROUNDS`
+    ///     (50M hints, half the confirmation window).
+    ///  3. If the held mask is YIELD-safe, the controlled `int 0x81`
+    ///     reschedule runs every `WAIT_ROUNDS_PER_YIELD` rounds, so a
+    ///     holder preempted on this core can get the CPU back without
+    ///     ever exposing the outer lock to an asynchronous preemption.
+    ///     A reschedule is a service *opportunity*, not a service: the
+    ///     pending clock above does not stop for it.
+    ///  4. If no reschedule is possible at all (`YIELD_UNSAFE`) and no IPI
+    ///     can be serviced for `IF0_WEDGE_ROUNDS`, panic with the named
+    ///     IF0-WEDGE signature: the caller holds a lock the reschedule
+    ///     path needs, and the mm holder cannot run.
+    ///
+    /// The service (step 1) runs before the YIELD_SAFE/YIELD_UNSAFE split
+    /// below, so BOTH branches reach it -- verified in
+    /// artifacts/coherence-audit/MM-WAIT-IPI2.md §1.
+    fn spin_if0(&mut self, outer: u32) {
+        if self.if0_start.is_none() {
+            self.if0_start = Some(if0_now_ticks());
+            self.last_progress_round = self.rounds;
+        }
+        for _ in 0..WAIT_ROUND_SPINS {
             core::hint::spin_loop();
         }
-        crate::interrupts::disable_interrupts();
+        if self.rounds % IF0_SERVICE_ROUNDS != 0 {
+            return;
+        }
+        let waited = if0_record(self.if0_start.unwrap_or_else(if0_now_ticks));
+        // 1. In-place IPI service, shared by both branches below.
+        match service_shootdown_ipi() {
+            IpiService::Serviced => {
+                self.last_progress_round = self.rounds;
+                self.pending_since = None;
+                return;
+            }
+            IpiService::Blocked => {
+                let first = self.pending_since.is_none();
+                let start = *self.pending_since.get_or_insert(self.rounds);
+                if first {
+                    SD_SERVICE_MISSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+                if self.rounds.wrapping_sub(start) >= IF0_IPI_STARVE_ROUNDS {
+                    panic!(
+                        "[mm-wait] IPI-STARVED tid={} rounds={} pending_rounds={} outer={:#x} if0_ticks={} mm_wait_if0_ticks_max={} sd_served_inplace={} sd_service_missed={} -- TLB-shootdown IPI pending but not serviceable (inside another interrupt handler); the initiator is about to time out",
+                        self.tid,
+                        self.rounds,
+                        self.rounds.wrapping_sub(start),
+                        outer,
+                        waited,
+                        MM_WAIT_IF0_TICKS_MAX.load(core::sync::atomic::Ordering::Relaxed),
+                        SD_SERVED_INPLACE.load(core::sync::atomic::Ordering::Relaxed),
+                        SD_SERVICE_MISSED.load(core::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+            }
+            IpiService::Nothing => {
+                self.pending_since = None;
+            }
+        }
+        if outer & YIELD_UNSAFE == 0 {
+            if self.rounds % WAIT_ROUNDS_PER_YIELD == 0 {
+                reschedule_under_lock(self.rounds / WAIT_ROUNDS_PER_YIELD);
+                self.last_progress_round = self.rounds;
+            }
+        } else {
+            // The reschedule path itself takes a lock this thread holds:
+            // the documented mm-outermost violation.
+            let stuck = self.rounds.wrapping_sub(self.last_progress_round);
+            if stuck >= IF0_WEDGE_ROUNDS {
+                panic!(
+                    "[mm-wait] IF0-WEDGE tid={} rounds={} outer={:#x} if0_ticks={} mm_wait_if0_ticks_max={} isr_busy={} pending_ipi={} sd_served_inplace={} sd_service_missed={} -- IF=0 wait with no reschedule path and no IPI service; caller holds an outer cli lock across mm acquire (AGENTS.md \u{00a7}1)",
+                    self.tid,
+                    self.rounds,
+                    outer,
+                    waited,
+                    MM_WAIT_IF0_TICKS_MAX.load(core::sync::atomic::Ordering::Relaxed),
+                    interrupt_in_service(),
+                    shootdown_ipi_pending(),
+                    SD_SERVED_INPLACE.load(core::sync::atomic::Ordering::Relaxed),
+                    SD_SERVICE_MISSED.load(core::sync::atomic::Ordering::Relaxed),
+                );
+            }
+        }
+        if waited >= self.last_report_tick.saturating_add(50) {
+            self.last_report_tick = waited;
+            static REPORTED: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::dprintln!(
+                    "[mm-wait] tid={} rounds={} outer={:#x} if0_ticks={} mm_wait_if0_ticks_max={} yield_safe={} pending_ipi={} sd_served_inplace={} sd_service_missed={} -- IF=0 wait on mm (mm holder must release)",
+                    self.tid,
+                    self.rounds,
+                    outer,
+                    waited,
+                    MM_WAIT_IF0_TICKS_MAX.load(core::sync::atomic::Ordering::Relaxed),
+                    outer & YIELD_UNSAFE == 0,
+                    shootdown_ipi_pending(),
+                    SD_SERVED_INPLACE.load(core::sync::atomic::Ordering::Relaxed),
+                    SD_SERVICE_MISSED.load(core::sync::atomic::Ordering::Relaxed),
+                );
+            }
+        }
+    }
+
+    /// End-of-wait audit, called once the mm guard is acquired. A wait
+    /// that leaves with an unserved shootdown IPI still pending pushes
+    /// the service obligation onto the next IF=0 section (the hardware
+    /// cannot deliver while IF stays 0), so make one last in-place
+    /// attempt here -- the caller is still IF=0 and holds no state lock.
+    /// Only waits that actually entered `spin_if0` pay the IRR read.
+    fn finish(&mut self) {
+        if self.if0_start.is_none() || !shootdown_ipi_pending() {
+            return;
+        }
+        match service_shootdown_ipi() {
+            IpiService::Serviced | IpiService::Nothing => {}
+            IpiService::Blocked => {
+                SD_SERVICE_MISSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
 
 /// Best-effort F12 order probe for mm read/write acquire; compiled only
 /// into debug or `diag` builds.
 ///
-/// `wait_spin` re-enables interrupts while the caller may hold a cli
-/// lock, so an mm acquire under such a lock makes the caller
-/// preemptible mid-critical-section: peer cores then spin IF=0 on that
-/// lock and freeze their heartbeats. The only cheap signal that *some*
-/// lock is held is IF=0 -- but IF=0 alone proves nothing and must not
-/// be asserted on: interrupt-gate entry (page fault, timer) starts
-/// with IF=0 and the fault path is this lock's main legitimate caller;
-/// several syscall helpers also return with IF=0 after dropping their
-/// lock (`with_current_process` ends with `cli()`). What is checked
-/// here instead is this CPU's holder tag on the specific locks whose
-/// acquisition before mm would be a documented order violation
-/// (AGENTS.md §1 -- mm_lock is outermost: never under
+/// An mm acquire under a cli lock can make the caller preemptible
+/// mid-critical-section in the preemptible wait branch: peer cores then
+/// spin IF=0 on that lock and freeze their heartbeats. The only cheap
+/// signal that *some* lock is held is IF=0 -- but IF=0 alone proves
+/// nothing and must not be asserted on: interrupt-gate entry (page
+/// fault, timer) starts with IF=0 and the fault path is this lock's
+/// main legitimate caller; several syscall helpers also return with
+/// IF=0 after dropping their lock (`with_current_process` ends with
+/// `cli()`). What is checked here instead is this CPU's holder tag on
+/// the specific locks whose acquisition before mm would be a documented
+/// order violation (AGENTS.md §1 -- mm_lock is outermost: never under
 /// FRAME_ALLOCATOR, SCHEDULER, CPUS[k] or PROCESS_TABLE).
 ///
-/// Limits: any other `SpinLock` held by the caller is invisible --
-/// there is no per-CPU held-lock registry, so only a lock-depth
-/// counter inside `spinlock.rs` could make this complete; and once
-/// `wait_spin` has re-enabled IF, even the IF=0 hint is gone.
+/// `outer_holder_mask` also feeds the wait policy (see `WaitPolicy`),
+/// which is why it additionally probes RQS[this], DSO_CACHE and the wait
+/// queues -- those do not assert here, they only decide whether an IF=0
+/// wait may reschedule.
+///
+/// Limits: any lock not in `outer_holder_mask` is invisible -- there is
+/// no per-CPU held-lock registry, so only a lock-depth counter inside
+/// `spinlock.rs` could make this complete; and once a wait has entered
+/// the preemptible branch, even the IF=0 hint is gone.
 #[cfg(any(debug_assertions, feature = "diag"))]
-fn mm_acquire_order_probe(what: &str, caller: &core::panic::Location<'static>) {
-    let cpu = crate::smp::current_cpu_id() as usize;
-    let frame = crate::memory::FRAME_ALLOCATOR.is_locked_by_current_cpu();
-    let sched = crate::tasks::SCHEDULER.is_locked_by_current_cpu();
-    let ptab = crate::tasks::PROCESS_TABLE.is_locked_by_current_cpu();
-    let cpus = crate::smp::CPUS
-        .get(cpu)
-        .map_or(false, |l| l.is_locked_by_current_cpu());
-    if frame || sched || ptab || cpus {
+fn mm_acquire_order_probe(what: &str, caller: &core::panic::Location<'static>, my_tid: u64) {
+    let m = outer_holder_mask(my_tid);
+    const ORDER: u32 =
+        OUTER_FRAME_ALLOCATOR | OUTER_SCHEDULER | OUTER_PROCESS_TABLE | OUTER_CPUS_ME;
+    if m & ORDER != 0 {
+        let cpu = crate::smp::current_cpu_id() as usize;
         crate::dprintln!(
             "[mm-order] mm {} acquire at {}:{} cpu={} if={} held_by_this_cpu: FRAME_ALLOCATOR={} SCHEDULER={} PROCESS_TABLE={} CPUS[{}]={}",
             what,
@@ -273,11 +741,11 @@ fn mm_acquire_order_probe(what: &str, caller: &core::panic::Location<'static>) {
             caller.line(),
             cpu,
             crate::interrupts::interrupts_enabled(),
-            frame,
-            sched,
-            ptab,
+            m & OUTER_FRAME_ALLOCATOR != 0,
+            m & OUTER_SCHEDULER != 0,
+            m & OUTER_PROCESS_TABLE != 0,
             cpu,
-            cpus
+            m & OUTER_CPUS_ME != 0
         );
         debug_assert!(false, "mm acquire under an outer cli lock (see [mm-order])");
     }
@@ -330,13 +798,23 @@ fn holder_provably_dead(h: &ThreadHandle) -> bool {
     if crate::sched_rq::state_of(h) != crate::sched_rq::ST_DEAD {
         return false;
     }
-    let procs: alloc::vec::Vec<_> = crate::tasks::PROCESS_TABLE
-        .lock()
-        .values()
-        .cloned()
-        .collect();
+    // try_lock only, never a blocking acquire: this runs from the mm wait
+    // loop, which may be IF=0 under arbitrary outer locks. A blocking
+    // PROCESS_TABLE/process acquire here is an unbounded IF=0 section in
+    // which a pending shootdown IPI cannot be serviced -- exactly the
+    // delivery-block shape the wait-loop service exists to prevent
+    // (artifacts/coherence-audit/MM-WAIT-IPI2.md §3). Busy means "not
+    // provably dead": the caller keeps waiting and retries on a later
+    // pass, so only the reclaim is delayed, never the liveness decision.
+    let procs: alloc::vec::Vec<_> = match crate::tasks::PROCESS_TABLE.try_lock() {
+        Some(t) => t.values().cloned().collect(),
+        None => return false,
+    };
     for p in procs {
-        let threads: alloc::vec::Vec<_> = p.lock().threads.values().cloned().collect();
+        let threads: alloc::vec::Vec<_> = match p.try_lock() {
+            Some(t) => t.threads.values().cloned().collect(),
+            None => return false,
+        };
         for t in threads {
             if Arc::ptr_eq(&t, h) {
                 return false;
@@ -453,8 +931,9 @@ impl MmLock {
         let caller = core::panic::Location::caller();
         let tid = my_tid();
         let was_enabled = crate::interrupts::interrupts_enabled();
+        let mut wait = WaitPolicy::new(was_enabled, tid);
         #[cfg(any(debug_assertions, feature = "diag"))]
-        mm_acquire_order_probe("read", caller);
+        mm_acquire_order_probe("read", caller, tid);
         // TEMP-DIAG: lost-holder watchdog (v71 FORKCOW wedge: all CPUs
         // spinning in read()). Prints owner tids after ~3000 failed
         // iterations; distinguishes lost WRITE holder (writer=true)
@@ -495,6 +974,9 @@ impl MmLock {
             // Outside the state lock: an Arc the table did not store.
             drop(spare);
             if acquired {
+                // Last-chance IPI service before leaving the wait with
+                // IF still 0 (see WaitPolicy::finish).
+                wait.finish();
                 return MmReadGuard {
                     lock: self,
                     tid: eff_tid,
@@ -514,7 +996,7 @@ impl MmLock {
                     }
                 }
             }
-            wait_spin(was_enabled);
+            wait.wait();
         }
     }
 
@@ -524,8 +1006,9 @@ impl MmLock {
         // Caller of this acquire, for the read->write upgrade panic below.
         let caller = core::panic::Location::caller();
         let was_enabled = crate::interrupts::interrupts_enabled();
+        let mut wait = WaitPolicy::new(was_enabled, tid);
         #[cfg(any(debug_assertions, feature = "diag"))]
-        mm_acquire_order_probe("write", caller);
+        mm_acquire_order_probe("write", caller, tid);
         // TEMP-DIAG: see read() watchdog.
         let mut diag_iter: u32 = 0;
         // Owner-death recovery throttle (see reclaim_if_dead): the liveness
@@ -553,6 +1036,10 @@ impl MmLock {
                 if s.writer && s.write_owner == eff_tid {
                     s.writers_waiting -= 1;
                     s.write_count += 1;
+                    drop(s);
+                    // Last-chance IPI service before leaving the wait
+                    // with IF still 0 (see WaitPolicy::finish).
+                    wait.finish();
                     return MmWriteGuard { lock: self };
                 }
                 // H5a detector (mm-lock read->write upgrade): a thread
@@ -601,6 +1088,10 @@ impl MmLock {
                         s.writer = true;
                         s.write_owner = eff_tid;
                         s.write_count = 1;
+                        drop(s);
+                        // Last-chance IPI service before leaving the wait
+                        // with IF still 0 (see WaitPolicy::finish).
+                        wait.finish();
                         return MmWriteGuard { lock: self };
                     }
                 }
@@ -687,7 +1178,7 @@ impl MmLock {
                     }
                 }
             }
-            wait_spin(was_enabled);
+            wait.wait();
         }
     }
 

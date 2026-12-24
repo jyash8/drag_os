@@ -19,8 +19,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
-use crate::arch::x86_64::syscalls::Stat;
+use crate::sync::spinlock::SpinLock;
+use crate::syscalls::Stat;
 use crate::fs::vfs::FileNode;
 use crate::tasks::{PROCESS_TABLE, Process};
 
@@ -406,11 +406,11 @@ pub fn dir_node_for(cg: Arc<Cgroup>) -> Arc<dyn FileNode> {
 
 impl FileNode for CgroupDirNode {
     fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize, u64> {
-        Err(crate::arch::x86_64::syscalls::EISDIR)
+        Err(crate::errno::sys::EISDIR)
     }
 
     fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize, u64> {
-        Err(crate::arch::x86_64::syscalls::EISDIR)
+        Err(crate::errno::sys::EISDIR)
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn FileNode>, u64> {
@@ -423,7 +423,7 @@ impl FileNode for CgroupDirNode {
                 kind,
             }));
         }
-        Err(crate::arch::x86_64::syscalls::ENOENT)
+        Err(crate::errno::sys::ENOENT)
     }
 
     fn create(
@@ -435,14 +435,14 @@ impl FileNode for CgroupDirNode {
         _gid: u32,
     ) -> Result<Arc<dyn FileNode>, u64> {
         if !is_dir {
-            return Err(crate::arch::x86_64::syscalls::EACCES);
+            return Err(crate::errno::sys::EACCES);
         }
         if name.is_empty() || name.contains('/') || CgFile::from_name(name).is_some() {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         let mut children = self.cg.children.lock();
         if children.contains_key(name) {
-            return Err(crate::arch::x86_64::syscalls::EEXIST);
+            return Err(crate::errno::sys::EEXIST);
         }
         let child = Arc::new(Cgroup::new(name, Some(Arc::downgrade(&self.cg))));
         children.insert(name.to_string(), child.clone());
@@ -450,7 +450,7 @@ impl FileNode for CgroupDirNode {
     }
 
     fn truncate(&self, _size: usize) -> Result<(), u64> {
-        Err(crate::arch::x86_64::syscalls::EINVAL)
+        Err(crate::errno::sys::EINVAL)
     }
 
     fn stat(&self) -> Stat {
@@ -489,17 +489,17 @@ impl FileNode for CgroupDirNode {
                 Some(c) => c.clone(),
                 None => {
                     if CgFile::from_name(name).is_some() {
-                        return Err(crate::arch::x86_64::syscalls::EINVAL);
+                        return Err(crate::errno::sys::EINVAL);
                     }
-                    return Err(crate::arch::x86_64::syscalls::ENOENT);
+                    return Err(crate::errno::sys::ENOENT);
                 }
             }
         };
         if !child.children.lock().is_empty() {
-            return Err(crate::arch::x86_64::syscalls::ENOTEMPTY);
+            return Err(crate::errno::sys::ENOTEMPTY);
         }
         if !child.direct_pids().is_empty() {
-            return Err(crate::arch::x86_64::syscalls::EBUSY);
+            return Err(crate::errno::sys::EBUSY);
         }
         self.cg.children.lock().remove(name);
         Ok(())
@@ -626,7 +626,7 @@ impl CgroupFileNode {
 
     fn do_write(&self, data: &[u8]) -> Result<usize, u64> {
         if !self.kind.writable() {
-            return Err(crate::arch::x86_64::syscalls::EACCES);
+            return Err(crate::errno::sys::EACCES);
         }
         let text = String::from_utf8_lossy(data);
         let trimmed = text.trim();
@@ -644,7 +644,7 @@ impl CgroupFileNode {
                         (true, tok)
                     };
                     let Some(bit) = controller_bit(name) else {
-                        return Err(crate::arch::x86_64::syscalls::EINVAL);
+                        return Err(crate::errno::sys::EINVAL);
                     };
                     if on {
                         if mask & bit == 0 {
@@ -657,23 +657,23 @@ impl CgroupFileNode {
                 }
                 if enabling && !cg.direct_pids().is_empty() {
                     // no-internal-process rule (root included, as Linux)
-                    return Err(crate::arch::x86_64::syscalls::EINVAL);
+                    return Err(crate::errno::sys::EINVAL);
                 }
                 cg.subtree_control.store(mask, Ordering::Relaxed);
             }
             CgFile::Procs => {
                 let pid = parse_u64(trimmed.split_whitespace().next().unwrap_or(""))
-                    .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                    .ok_or(crate::errno::sys::EINVAL)?;
                 let proc = {
                     let table = PROCESS_TABLE.lock();
                     table.get(&pid).cloned()
                 };
-                let proc = proc.ok_or(crate::arch::x86_64::syscalls::ESRCH)?;
+                let proc = proc.ok_or(crate::errno::sys::ESRCH)?;
                 proc.lock().cgroup = cg.clone();
             }
             CgFile::Threads => {
                 let tid = parse_u64(trimmed.split_whitespace().next().unwrap_or(""))
-                    .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                    .ok_or(crate::errno::sys::EINVAL)?;
                 let procs: Vec<Arc<SpinLock<Process>>> = {
                     let table = PROCESS_TABLE.lock();
                     table.values().cloned().collect()
@@ -688,12 +688,12 @@ impl CgroupFileNode {
                     }
                 }
                 if !found {
-                    return Err(crate::arch::x86_64::syscalls::ESRCH);
+                    return Err(crate::errno::sys::ESRCH);
                 }
             }
             CgFile::Kill => {
                 if trimmed != "1" {
-                    return Err(crate::arch::x86_64::syscalls::EINVAL);
+                    return Err(crate::errno::sys::EINVAL);
                 }
                 for pid in cg.subtree_pids() {
                     // Clone first: scrutinee guard would hold
@@ -708,49 +708,49 @@ impl CgroupFileNode {
             CgFile::Freeze => match trimmed {
                 "1" => cg.frozen.store(true, Ordering::Relaxed),
                 "0" => cg.frozen.store(false, Ordering::Relaxed),
-                _ => return Err(crate::arch::x86_64::syscalls::EINVAL),
+                _ => return Err(crate::errno::sys::EINVAL),
             },
             CgFile::PidsMax => {
                 if trimmed == "max" {
                     cg.pids_max.store(-1, Ordering::Relaxed);
                 } else {
                     let v = parse_u64(trimmed)
-                        .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                        .ok_or(crate::errno::sys::EINVAL)?;
                     cg.pids_max.store(v as i64, Ordering::Relaxed);
                 }
             }
             CgFile::MemoryMax => {
                 let v = parse_mem_size(trimmed)
-                    .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                    .ok_or(crate::errno::sys::EINVAL)?;
                 cg.mem_max.store(v, Ordering::Relaxed);
             }
             CgFile::CpuWeight => {
                 let v = parse_u64(trimmed)
-                    .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                    .ok_or(crate::errno::sys::EINVAL)?;
                 if !(1..=10000).contains(&v) {
-                    return Err(crate::arch::x86_64::syscalls::EINVAL);
+                    return Err(crate::errno::sys::EINVAL);
                 }
                 cg.cpu_weight.store(v as u32, Ordering::Relaxed);
             }
             CgFile::CpuMax => {
                 let mut toks = trimmed.split_whitespace();
-                let q_tok = toks.next().ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                let q_tok = toks.next().ok_or(crate::errno::sys::EINVAL)?;
                 let quota: i64 = if q_tok == "max" {
                     -1
                 } else {
                     let v = parse_u64(q_tok)
-                        .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                        .ok_or(crate::errno::sys::EINVAL)?;
                     if v == 0 {
-                        return Err(crate::arch::x86_64::syscalls::EINVAL);
+                        return Err(crate::errno::sys::EINVAL);
                     }
                     v as i64
                 };
                 cg.cpu_quota.store(quota, Ordering::Relaxed);
                 if let Some(p_tok) = toks.next() {
                     let p = parse_u64(p_tok)
-                        .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                        .ok_or(crate::errno::sys::EINVAL)?;
                     if p == 0 {
-                        return Err(crate::arch::x86_64::syscalls::EINVAL);
+                        return Err(crate::errno::sys::EINVAL);
                     }
                     cg.cpu_period.store(p, Ordering::Relaxed);
                 }
@@ -775,13 +775,13 @@ impl FileNode for CgroupFileNode {
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
         if offset != 0 {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         self.do_write(buf)
     }
 
     fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
-        Err(crate::arch::x86_64::syscalls::ENOTDIR)
+        Err(crate::errno::sys::ENOTDIR)
     }
 
     fn create(
@@ -792,11 +792,11 @@ impl FileNode for CgroupFileNode {
         _uid: u32,
         _gid: u32,
     ) -> Result<Arc<dyn FileNode>, u64> {
-        Err(crate::arch::x86_64::syscalls::EACCES)
+        Err(crate::errno::sys::EACCES)
     }
 
     fn truncate(&self, _size: usize) -> Result<(), u64> {
-        Err(crate::arch::x86_64::syscalls::EINVAL)
+        Err(crate::errno::sys::EINVAL)
     }
 
     fn stat(&self) -> Stat {
@@ -817,6 +817,6 @@ impl FileNode for CgroupFileNode {
     }
 
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
-        Err(crate::arch::x86_64::syscalls::ENOTDIR)
+        Err(crate::errno::sys::ENOTDIR)
     }
 }

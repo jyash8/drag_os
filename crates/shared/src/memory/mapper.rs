@@ -3,6 +3,7 @@ use crate::memory::{
     allocator::FrameAllocator,
     error::AllocError,
     flags::PageTableFlags,
+    ops::PageTableOps,
     page::{PageTable, PageTableEntry, PhysPage, VirtPage},
 };
 
@@ -412,6 +413,35 @@ impl<'a> Mapper<'a> {
     }
 }
 
+impl<'a> PageTableOps for Mapper<'a> {
+    fn map_page<A: FrameAllocator>(
+        &mut self,
+        allocator: &mut A,
+        virt: VirtAddr,
+        phys: PhysAddr,
+        flags: PageTableFlags,
+    ) -> Result<(), AllocError> {
+        self.map_4k(allocator, virt, phys, flags)
+    }
+
+    fn unmap_page(&mut self, virt: VirtAddr) -> Result<(), AllocError> {
+        self.unmap_4k(virt)
+    }
+
+    fn translate(&self, virt: VirtAddr) -> Option<PhysAddr> {
+        Mapper::translate(self, virt)
+    }
+
+    fn update_flags(&mut self, virt: VirtAddr, flags: PageTableFlags) -> Result<(), AllocError> {
+        self.update_prot_4k(virt, flags)
+    }
+
+    fn root_phys(&self) -> PhysAddr {
+        // Inverse of `table_from_phys`: virt = phys + phys_offset.
+        PhysAddr((self.pml4 as *const PageTable as u64).wrapping_sub(self.phys_offset))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +647,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mapper.translate(v2m + PAGE_SIZE_2M), Some(PhysAddr(0x7000)));
+    }
+
+    #[test]
+    fn page_table_ops_trait_roundtrip() {
+        fn exercise<T: PageTableOps>(ops: &mut T, alloc: &mut BumpAllocator) {
+            let v = virt_low(16);
+            let p = PhysAddr(0x8000);
+            assert_eq!(ops.translate(v), None);
+            ops.map_page(
+                alloc,
+                v,
+                p,
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER,
+            )
+            .unwrap();
+            assert_eq!(ops.translate(v), Some(p));
+            assert_eq!(ops.translate(v + 0x42), Some(p + 0x42));
+            ops.update_flags(v, PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE)
+                .unwrap();
+            assert_eq!(ops.translate(v), Some(p));
+            ops.unmap_page(v).unwrap();
+            assert_eq!(ops.translate(v), None);
+            assert_ne!(ops.root_phys(), PhysAddr(0));
+        }
+
+        let (mut mapper, mut alloc) = test_mapper();
+        let expected_root = PhysAddr(mapper.pml4 as *const PageTable as u64);
+        assert_eq!(PageTableOps::root_phys(&mapper), expected_root);
+        exercise(&mut mapper, &mut alloc);
     }
 }

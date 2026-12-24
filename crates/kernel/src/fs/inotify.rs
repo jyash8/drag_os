@@ -43,8 +43,8 @@ use alloc::{
 };
 
 use crate::{
-    arch::sync::spinlock::SpinLock,
-    arch::x86_64::syscalls::{EACCES, EAGAIN, EEXIST, EINTR, EINVAL, ENOENT, ENOTDIR},
+    sync::spinlock::SpinLock,
+    errno::sys::{EACCES, EAGAIN, EEXIST, EINTR, EINVAL, ELOOP, ENOENT, ENOTDIR},
     fs::{
         canonicalize_path, canonicalize_user,
         vfs::{FileNode, InotifyState, VNode},
@@ -524,6 +524,7 @@ pub fn add_watch(state: &StateArc, path: &str, mask: u32) -> Result<i32, u64> {
                 Ok(VNode::Directory { .. }) => (Some((0, hash_path(&canon))), true),
                 Ok(_) => (Some((0, hash_path(&canon))), false),
                 Err(LookupError::Denied) => return Err(EACCES),
+                Err(LookupError::Loop) => return Err(ELOOP),
                 Err(_) => return Err(ENOENT),
             },
         }
@@ -535,6 +536,7 @@ pub fn add_watch(state: &StateArc, path: &str, mask: u32) -> Result<i32, u64> {
             Ok(VNode::Directory { .. }) => (Some((0, hash_path(&canon))), true),
             Ok(_) => (Some((0, hash_path(&canon))), false),
             Err(LookupError::Denied) => return Err(EACCES),
+            Err(LookupError::Loop) => return Err(ELOOP),
             Err(_) => return Err(ENOENT),
         }
     };

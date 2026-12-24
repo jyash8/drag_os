@@ -5,58 +5,21 @@ use core::{
 
 use shared::memory::address::PhysAddr;
 
-use crate::arch::x86_64::{
-    gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
+use crate::{
+    arch::x86_64::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
     syscalls::SHELL_CTX,
 };
 
+// Pure instruction primitives moved to `kernel-arch` (ARCH SEAM tail).
+// Re-exported so every `crate::arch::x86_64::cpu::...` path is unchanged.
+pub use kernel_arch::cpu::{
+    active_pml4_phys, cld, cli, flush_current_context, fxsave, fxrstor, hlt, init_fpu_sse, out32,
+    read_cr0, read_cr3, read_cr3_raw, read_cr4, read_flags, read_rsp, read_stack_top,
+    read_stack_words_8, read_tsc, sti, swapgs, without_interrupts, write_cr0, write_cr3, write_cr4,
+    xrstor, xsaveopt,
+};
+
 pub static mut KERNEL_CR3: PhysAddr = PhysAddr(0);
-
-/// Halts the CPU until the next interrupt arrives.
-#[inline(always)]
-pub fn hlt() {
-    unsafe {
-        asm!("hlt", options(nomem, nostack, preserves_flags));
-    }
-}
-
-/// Disables hardware interrupts (Clears the Interrupt Flag).
-#[inline(always)]
-pub fn cli() {
-    unsafe {
-        asm!("cli", options(nomem, nostack));
-    }
-}
-
-/// Enables hardware interrupts (Sets the Interrupt Flag).
-#[inline(always)]
-pub fn sti() {
-    unsafe {
-        asm!("sti", options(nomem, nostack));
-    }
-}
-
-/// Executes `f` with hardware interrupts disabled, restoring the previous
-/// interrupt-enable state (`RFLAGS.IF`) upon return.
-#[inline]
-pub fn without_interrupts<F, R>(f: F) -> R
-where
-    F: FnOnce() -> R,
-{
-    let rflags: u64;
-    unsafe {
-        asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
-    }
-    let was_enabled = (rflags & (1 << 9)) != 0;
-    if was_enabled {
-        cli();
-    }
-    let ret = f();
-    if was_enabled {
-        sti();
-    }
-    ret
-}
 
 /// Waits for PS/2 controller to not be busy (bit 1 of port 0x64).
 /// Returns false on timeout — with QEMU `-machine i8042=off` (or hardware
@@ -126,72 +89,6 @@ unsafe fn ps2_wait_for_ack() -> bool {
         if n >= 100_000 {
             return false;
         }
-    }
-}
-
-#[inline(always)]
-pub unsafe fn out32(port: u16, value: u32) {
-    unsafe {
-        asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-pub fn active_pml4_phys() -> u64 {
-    let cr3: u64;
-    unsafe {
-        core::arch::asm!(
-            "mov {}, cr3",
-            out(reg) cr3,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    // The lower 12 bits of CR3 are used for configuration flags.
-    // We mask them out to get the pure, 4KB-aligned physical address.
-    cr3 & 0x000F_FFFF_FFFF_F000
-}
-
-/// Reads the physical address of the active PML4 table from the CR3 register
-pub fn read_cr3() -> PhysAddr {
-    let cr3: u64;
-    unsafe {
-        asm!(
-            "mov {}, cr3",
-            out(reg) cr3,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    PhysAddr::new(cr3 & 0x000F_FFFF_FFFF_F000)
-}
-
-pub unsafe fn write_cr3(addr: PhysAddr) {
-    let cr3_val = addr.as_u64();
-
-    // No need to mask lower bits, hardware ensures that
-    unsafe {
-        asm!(
-            "mov cr3, {}",
-            in(reg) cr3_val,
-            options(nostack, preserves_flags)
-        )
-    }
-}
-
-/// Flush the CURRENT PCID context by reloading CR3 with its own tag.
-/// With CR4.PCIDE a MOV to CR3 only invalidates entries of the PCID in the
-/// new value (SDM 4.10.4.1); the masked `read_cr3()` drops the tag, so
-/// `write_cr3(read_cr3())` would flush PCID 0 and leave the running
-/// context's tagged entries live while callers assume a full flush --
-/// and the shadow `pcid_gen` state then marks them clean, so a later
-/// NOFLUSH switch can reactivate them over freed/reused frames.
-pub unsafe fn flush_current_context() {
-    let raw: u64;
-    // SAFETY: plain CR3 read; the write restores the same value with the
-    // no-flush bit (63) clear, which the CPU treats as a flush of the
-    // running context.
-    unsafe {
-        asm!("mov {}, cr3", out(reg) raw, options(nomem, nostack, preserves_flags));
-        write_cr3(shared::memory::address::PhysAddr(raw));
     }
 }
 
@@ -276,73 +173,6 @@ pub unsafe fn execute_and_resume(entry: u64, stack: u64) {
     }
 }
 
-pub fn read_cr0() -> u64 {
-    let out: u64;
-    unsafe {
-        asm!("mov {}, cr0", out(reg) out, options(nomem, preserves_flags));
-    }
-    out
-}
-
-pub unsafe fn write_cr0(val: u64) {
-    asm!("mov cr0, {}", in(reg) val, options(nostack, preserves_flags));
-}
-
-pub fn read_cr4() -> u64 {
-    let out: u64;
-    unsafe {
-        asm!("mov {}, cr4", out(reg) out, options(nomem, preserves_flags));
-    }
-    out
-}
-
-pub unsafe fn write_cr4(val: u64) {
-    asm!("mov cr4, {}", in(reg) val, options(nostack, preserves_flags));
-}
-
-/// Initialize FPU, MMX, and SSE capabilities on the current CPU core.
-/// Enables hardware FPU instructions, FXSAVE/FXRSTOR, and SSE exception handling.
-pub unsafe fn init_fpu_sse() {
-    // CR0: Set MP (bit 1), NE (bit 5), clear EM (bit 2), clear TS (bit 3)
-    let mut cr0 = read_cr0();
-    cr0 |= (1 << 1) | (1 << 5); // MP, NE
-    cr0 &= !((1 << 2) | (1 << 3)); // Clear EM, TS
-    write_cr0(cr0);
-
-    // CR4: Set OSFXSR (bit 9), OSXMMEXCPT (bit 10), PGE (bit 7)
-    let mut cr4 = read_cr4();
-    cr4 |= (1 << 7) | (1 << 9) | (1 << 10);
-
-    // Enable XSAVE/AVX if the CPU supports it (CPUID.1:ECX bits 26 and 28).
-    // Without OSXSAVE + XCR0 configured, any VEX-encoded instruction (#UD in
-    // user mode) — libatomic.so uses vmovdqa for 16-byte atomics.
-    let xsave_avx = {
-        let res = crate::arch::x86_64::cpuid::cpuid(1);
-        let has_xsave = (res.ecx & (1 << 26)) != 0;
-        let has_avx   = (res.ecx & (1 << 28)) != 0;
-        has_xsave && has_avx
-    };
-    if xsave_avx {
-        cr4 |= 1 << 18; // OSXSAVE
-    }
-    write_cr4(cr4);
-
-    if xsave_avx {
-        // XCR0: enable x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
-        let xcr0: u64 = 0x7;
-        asm!("xsetbv",
-             in("ecx") 0u32,
-             in("eax") (xcr0 as u32),
-             in("edx") ((xcr0 >> 32) as u32),
-             options(nostack));
-    }
-
-    // Initialize FPU state with fninit and standard MXCSR (0x1f80)
-    asm!("fninit", options(nomem, nostack));
-    let mxcsr: u32 = 0x1f80; // Default mask all exceptions
-    asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
-}
-
 pub unsafe fn return_to_shell() -> ! {
     let ctx_ptr = addr_of!(SHELL_CTX);
 
@@ -366,48 +196,6 @@ pub unsafe fn return_to_shell() -> ! {
     }
 }
 
-/// Reads the current RFLAGS word (`pushfq; pop`).
-#[inline(always)]
-pub fn read_flags() -> u64 {
-    let flags: u64;
-    unsafe {
-        asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
-    }
-    flags
-}
-
-/// Reads the current stack pointer.
-#[inline(always)]
-pub fn read_rsp() -> u64 {
-    let rsp: u64;
-    unsafe {
-        asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
-    }
-    rsp
-}
-
-/// Clears the direction flag. Handlers run Rust with DF=0 even when the
-/// interrupted context carried DF=1; `iretq` restores the frame's DF.
-#[inline(always)]
-pub fn cld() {
-    unsafe {
-        asm!("cld", options(nostack, preserves_flags));
-    }
-}
-
-/// Exchanges GS with KERNEL_GS_BASE (the per-CPU pointer pair).
-///
-/// # Safety
-/// Only valid in kernel context with the user/kernel GS pair in the state
-/// the entry/exit discipline expects; an unbalanced `swapgs` corrupts the
-/// per-CPU pointer (AGENTS.md §4b).
-#[inline(always)]
-pub unsafe fn swapgs() {
-    unsafe {
-        asm!("swapgs", options(nostack, preserves_flags));
-    }
-}
-
 /// `sti; int 0x81`: enables interrupts and requests a voluntary reschedule.
 /// `sti` takes effect after the next instruction, so the saved RFLAGS of the
 /// yield carry IF=1 and interrupts can fire again once the thread is resumed.
@@ -422,16 +210,6 @@ pub unsafe fn enable_irqs_and_yield() {
     }
 }
 
-/// Reads CR3 exactly as hardware holds it, PCID tag and all (no masking).
-#[inline(always)]
-pub fn read_cr3_raw() -> u64 {
-    let cr3: u64;
-    unsafe {
-        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-    }
-    cr3
-}
-
 /// Entry for both LAPIC timer ticks and voluntary `int 0x81` yields.
 /// Discriminates by return address (`[rsp]` at entry): yield iff the return
 /// address is within `YIELD_CALL_WINDOW` past `yield_rust_handler`'s start
@@ -443,12 +221,12 @@ pub fn read_cr3_raw() -> u64 {
 pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
     core::arch::naked_asm!(
         "mov rsi, qword ptr [rsp]",
-        "mov rcx, {yield_handler}",
+        "lea rcx, [rip + {yield_handler}]",
         "sub rsi, rcx",
         "cmp rsi, {win}",
         "jae 1f",
         "mov rax, qword ptr [rsp]",
-        "mov rcx, {timer_handler}",
+        "lea rcx, [rip + {timer_handler}]",
         "sub rax, rcx",
         "cmp rax, {win}",
         "jb 1f",
@@ -470,6 +248,13 @@ pub extern "C" fn timer_tick_on_core(_current_stack_ptr: u64) -> u64 {
 #[unsafe(naked)]
 pub extern "C" fn cpu_idle_loop(_my_id: usize) -> ! {
     core::arch::naked_asm!(
+        // Keep IF=0 while switching off the caller's (parked/exiting
+        // thread's) kernel stack: a tick before `mov rsp, rax` runs on
+        // that stack after `current` is None and the thread may be picked
+        // on another CPU (probe22/28/29 all faulted at top - 0x10d0 after
+        // being interrupted at `mov rsp, rax`). `cpu_idle_loop_inner`
+        // re-enables IRQs once safely on the private per-CPU idle stack.
+        "cli",
         "call {cpu_id}",
         "mov rdi, rax",
         "call {idle_top}",
@@ -481,5 +266,288 @@ pub extern "C" fn cpu_idle_loop(_my_id: usize) -> ! {
         idle_top = sym crate::smp::idle_stack_top_for,
         cpu_id2 = sym crate::smp::current_cpu_id_for_idle,
         inner = sym crate::smp::cpu_idle_loop_inner,
+    );
+}
+
+/// Software interrupt `int 0x81` without modifying `RFLAGS.IF`.
+///
+/// # Safety
+/// 0x81 is the kernel's voluntary-yield vector (IDT interrupt gate, DPL 0);
+/// the handler saves and restores this thread's full frame, and the asm makes
+/// no register or memory assumption. Callers must satisfy the boundedness
+/// contract in `crate::tasks::mm_lock::reschedule_under_lock`.
+#[inline(always)]
+pub unsafe fn yield_now_keep_if() {
+    unsafe {
+        asm!("int 0x81");
+    }
+}
+
+/// Self-sends the TLB shootdown interrupt vector (`int 0xFE`).
+///
+/// # Safety
+/// 0xFE is the shootdown vector, a DPL-0 interrupt gate, and callers must be
+/// at ring 0. The handler preserves the interrupted register state
+/// (`x86-interrupt` prologue/epilogue) and `iretq` restores `RFLAGS`.
+#[inline(always)]
+pub unsafe fn raise_tlb_shootdown_ipi() {
+    unsafe {
+        asm!("int 0xFE");
+    }
+}
+
+/// Switches `RSP` to `stack_ptr`, runs `finish_switch` and `fz_tail_check`,
+/// pops all 15 GPRs, balances `swapgs` if returning to ring 3, and executes
+/// `iretq`.
+///
+/// # Safety
+/// `stack_ptr` must point to a valid `CpuContext` + `iretq` frame matching
+/// AGENTS.md §4 on a live kernel stack. Never returns.
+#[unsafe(naked)]
+pub unsafe extern "C" fn switch_to_stack_and_iretq(stack_ptr: u64) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, rdi",
+        // finish_switch handoff (see timer/yield naked handlers): rsp is
+        // on the target stack; enqueue any stashed prev here.
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call finish_switch",
+        "add rsp, rbx",
+        // Last-chance frame check (diag: fz_tail_check reports; non-diag:
+        // empty). rdi = the CpuContext about to be popped; all GPRs are
+        // restored from it below, so clobbering them here is free. rbx is
+        // callee-saved, so it survives the call for the realignment.
+        "mov rdi, rsp",
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call fz_tail_check",
+        "add rsp, rbx",
+        "pop rax",
+        "pop rbx",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "pop rbp",
+        "pop r8",
+        "pop r9",
+        "pop r10",
+        "pop r11",
+        "pop r12",
+        "pop r13",
+        "pop r14",
+        "pop r15",
+        // Check if we are returning to User mode
+        "test qword ptr [rsp + 8], 3",
+        "jz 1f",
+        "swapgs",
+        "1:",
+        "iretq",
+    );
+}
+
+/// Naked LAPIC timer interrupt stub (vector 0x20). Saves all 15 GPRs in the
+/// AGENTS.md §4 layout, calls `crate::time::timer_rust_handler`, switches to
+/// the returned stack, runs `finish_switch`/`fz_tail_check`, restores GPRs,
+/// balances `swapgs`, and returns via `iretq`.
+#[unsafe(naked)]
+pub extern "C" fn timer_interrupt_handler() {
+    core::arch::naked_asm!(
+        "cld", // DF=0 kernel invariant (see SFMASK note)
+        // On entry, stack looks like:
+        // RSP+0: RIP
+        // RSP+8: CS
+        // ...
+        // We need to check if CS is User mode (CS & 3 == 3).
+        "test qword ptr [rsp + 8], 3",
+        "jz 1f",
+        "swapgs",
+        "1:",
+        "push r15",
+        "push r14",
+        "push r13",
+        "push r12",
+        "push r11",
+        "push r10",
+        "push r9",
+        "push r8",
+        "push rbp",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push rbx",
+        "push rax",
+        "mov rdi, rsp",
+        "call timer_rust_handler",
+        "mov rsp, rax",
+        // finish_switch handoff: rsp is now on next's stack and this
+        // CPU never touches prev's stack again; enqueue prev here
+        // (alignment trampoline: rbx is callee-saved scratch, all
+        // other regs are next's to be popped below).
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call finish_switch",
+        "add rsp, rbx",
+        // Last-chance frame check (diag: fz_tail_check reports; empty
+        // otherwise). rdi = the CpuContext about to be popped, checked
+        // after every funnel and every mutation. All GPRs are restored
+        // from the frame below, so clobbering them here is free; rbx is
+        // callee-saved across the call.
+        "mov rdi, rsp",
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call fz_tail_check",
+        "add rsp, rbx",
+        "pop rax",
+        "pop rbx",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "pop rbp",
+        "pop r8",
+        "pop r9",
+        "pop r10",
+        "pop r11",
+        "pop r12",
+        "pop r13",
+        "pop r14",
+        "pop r15",
+        // Check if we are returning to User mode
+        "test qword ptr [rsp + 8], 3",
+        "jz 1f",
+        "swapgs",
+        "1:",
+        "iretq",
+    );
+}
+
+/// Naked voluntary software-yield interrupt stub (vector 0x81). Same frame
+/// layout and handoff as [`timer_interrupt_handler`], dispatching to
+/// `crate::time::yield_rust_handler`.
+#[unsafe(naked)]
+pub extern "C" fn yield_interrupt_handler() {
+    core::arch::naked_asm!(
+        "cld", // DF=0 kernel invariant (see SFMASK note)
+        "test qword ptr [rsp + 8], 3",
+        "jz 1f",
+        "swapgs",
+        "1:",
+        "push r15",
+        "push r14",
+        "push r13",
+        "push r12",
+        "push r11",
+        "push r10",
+        "push r9",
+        "push r8",
+        "push rbp",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push rbx",
+        "push rax",
+        "mov rdi, rsp",
+        "call yield_rust_handler",
+        "mov rsp, rax",
+        // finish_switch handoff (see timer handler).
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call finish_switch",
+        "add rsp, rbx",
+        // Last-chance frame check (diag: fz_tail_check reports; empty
+        // otherwise). rdi = the CpuContext about to be popped, checked
+        // after every funnel and every mutation. All GPRs are restored
+        // from the frame below, so clobbering them here is free; rbx is
+        // callee-saved across the call.
+        "mov rdi, rsp",
+        "mov rbx, rsp",
+        "and rbx, 15",
+        "sub rsp, rbx",
+        "call fz_tail_check",
+        "add rsp, rbx",
+        "pop rax",
+        "pop rbx",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "pop rbp",
+        "pop r8",
+        "pop r9",
+        "pop r10",
+        "pop r11",
+        "pop r12",
+        "pop r13",
+        "pop r14",
+        "pop r15",
+        // Check if we are returning to User mode
+        "test qword ptr [rsp + 8], 3",
+        "jz 1f",
+        "swapgs",
+        "1:",
+        "iretq",
+    );
+}
+
+/// Cooperative callee-saved context switch between two `CpuContext` snapshots.
+///
+/// Saves SysV callee-saved registers (`rbx`, `rbp`, `r12`–`r15`), `cs`, `ss`,
+/// `rflags`, the caller's `rsp`, and the return address (`rip`) into `prev`,
+/// then restores the corresponding fields from `next` and jumps to `next.rip`.
+/// Does not replace the preemptive `switch_to_stack_and_iretq` path used by
+/// the timer/yield interrupt handlers.
+///
+/// # Safety
+/// - `prev` must be a valid, writable pointer to a `CpuContext`.
+/// - `next` must be a valid, readable pointer to a `CpuContext` prepared by
+///   `cooperative_ctx_switch` or `Arch::ctx_init` with a live kernel stack.
+#[unsafe(naked)]
+pub unsafe extern "C" fn cooperative_ctx_switch(
+    prev: *mut crate::tasks::CpuContext,
+    next: *const crate::tasks::CpuContext,
+) {
+    core::arch::naked_asm!(
+        // Save callee-saved GPRs into `prev` (rdi). Offsets match #[repr(C)]
+        // CpuContext (pinned via const offset_of! asserts in arch/x86_64/seam.rs).
+        "mov [rdi + 0x08], rbx",
+        "mov [rdi + 0x30], rbp",
+        "mov [rdi + 0x58], r12",
+        "mov [rdi + 0x60], r13",
+        "mov [rdi + 0x68], r14",
+        "mov [rdi + 0x70], r15",
+        // Save return address (rip), rflags, caller rsp, cs, ss.
+        "mov rax, [rsp]",
+        "mov [rdi + 0x78], rax",
+        "pushfq",
+        "pop rax",
+        "mov [rdi + 0x88], rax",
+        "lea rax, [rsp + 8]",
+        "mov [rdi + 0x90], rax",
+        "mov ax, cs",
+        "movzx rax, ax",
+        "mov [rdi + 0x80], rax",
+        "mov ax, ss",
+        "movzx rax, ax",
+        "mov [rdi + 0x98], rax",
+        // Restore callee-saved GPRs, rflags, rsp, and jump to rip from `next` (rsi).
+        "mov rbx, [rsi + 0x08]",
+        "mov rbp, [rsi + 0x30]",
+        "mov r12, [rsi + 0x58]",
+        "mov r13, [rsi + 0x60]",
+        "mov r14, [rsi + 0x68]",
+        "mov r15, [rsi + 0x70]",
+        "mov rax, [rsi + 0x88]",
+        "push rax",
+        "popfq",
+        "mov rsp, [rsi + 0x90]",
+        "jmp qword ptr [rsi + 0x78]",
     );
 }

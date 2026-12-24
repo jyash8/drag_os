@@ -193,6 +193,18 @@ if [ -f "$CHROME_SRC/chromium" ]; then
             cp -L "$lib" "$STAGING/lib/$(basename "$lib")" 2>/dev/null || true
         fi
     done
+    # NSS loads softokn/freebl/nssckbi with dlopen, so ldd misses them. Stage
+    # them for Chromium's NSS init (crypto/nss_util.cc) and root cert trust.
+    for lib in /usr/lib/libsoftokn3.so /usr/lib/libfreebl3.so /usr/lib/libfreeblpriv3.so /usr/lib/libnssckbi.so; do
+        if [ -f "$lib" ]; then
+            cp -L "$lib" "$STAGING/usr/lib/$(basename "$lib")" 2>/dev/null || true
+            cp -L "$lib" "$STAGING/lib/$(basename "$lib")" 2>/dev/null || true
+        fi
+    done
+    if [ -f /usr/lib/pkcs11/p11-kit-trust.so ]; then
+        mkdir -p "$STAGING/usr/lib/pkcs11"
+        cp -L /usr/lib/pkcs11/p11-kit-trust.so "$STAGING/usr/lib/pkcs11/p11-kit-trust.so" 2>/dev/null || true
+    fi
     echo "[build-fs] chromium staged (trimmed, artifacts/chromium_pkg)"
 else
     echo "[build-fs] WARNING: artifacts/chromium_pkg missing -- chromium_probe will fail at exec" >&2
@@ -761,13 +773,23 @@ fi
 mkdir -p "$STAGING/usr/local/bin"
 cat << 'WRAP' > "$STAGING/usr/local/bin/firefox"
 #!/bin/sh
-# virpipe: GPU GL over virtio-gpu (llvmpipe's JIT crashes firefox, softpipe
-# is too slow). Preloads: the atk bridge (libgtk-3 references
-# atk_bridge_adaptor_init lazily) and libXdamage (libgdk-3 NEEDs it but
-# XPCOMGlueLoad resolves libmozgtk with immediate binding, so a
-# dlopen-local dependency scope reports "undefined symbol: XDamageCreate").
-GALLIUM_DRIVER=virpipe
+# virgl (NOT virpipe): virpipe selects Mesa's vtest transport, which needs a
+# virgl render server socket at /tmp/.virgl_test - absent in this guest, so
+# any GL client aborted on the vtest handshake (SOCK-ENOTSOCK-RCA). `virgl` is
+# the DRM-based Gallium driver that talks to our virtio-gpu directly.
+# Preloads: the atk bridge (libgtk-3 references atk_bridge_adaptor_init
+# lazily) and the X helper set (dlopen-local dependency scope otherwise
+# reports undefined X symbols at XPCOMGlueLoad).
+GALLIUM_DRIVER=${FIREFOX_GALLIUM:-virgl}
 export GALLIUM_DRIVER
+# WAYLAND_DEBUG for firefox only (the compositor shares libwayland and
+# would flood the log): FIREFOX_WLDEBUG=client traces the protocol.
+# Read the debug toggle here as well: the env chain through login/mywima
+# has proven unreliable, the file is the durable channel.
+WAYLAND_DEBUG=1
+export WAYLAND_DEBUG  # DIAG: hardcoded one run (revert after the trace)
+[ -z "$HOME" ] && HOME=/root && export HOME
+echo "[wrapper] gallium=$GALLIUM_DRIVER wldebug=${WAYLAND_DEBUG:-none} wayland=${WAYLAND_DISPLAY:-unset} home=$HOME" >/dev/ttyS0
 # Prefer firefox's own bundled library set (NSS/NSPR/sqlite/xul ...) over
 # the system copies in /usr/lib: they ship as a matched set, and mixing the
 # two trips ld.so's _dl_check_map_versions assertion (dl-version.c:204
@@ -1669,6 +1691,18 @@ if [ -f "$ROOT/initrd/usb_storage_probe.c" ] && command -v gcc >/dev/null 2>&1; 
   fi
 fi
 
+# msc_hotplug_probe: USB mass-storage /dev/sda read+write probe.
+if [ -f "$ROOT/initrd/msc_hotplug_probe.c" ] && command -v gcc >/dev/null 2>&1; then
+  if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/msc_hotplug_probe" "$ROOT/initrd/msc_hotplug_probe.c" 2>/dev/null; then
+    chmod +x "$ROOT/initrd/msc_hotplug_probe"
+    cp -p "$ROOT/initrd/msc_hotplug_probe" "$STAGING/usr/bin/msc_hotplug_probe" 2>/dev/null || true
+    cp -p "$ROOT/initrd/msc_hotplug_probe" "$STAGING/msc_hotplug_probe" 2>/dev/null || true
+    echo "[build-fs] msc_hotplug_probe built from source"
+  else
+    echo "[build-fs] WARNING: could not build msc_hotplug_probe" >&2
+  fi
+fi
+
 # nginx 1.26.3 (built on the host with --without-http_rewrite_module
 # --without-pcre --without-http_gzip_module; see handoff.md §1.6).
 #
@@ -1735,6 +1769,21 @@ fi
 # webkit_mini: WebKitGTK launcher -- DYNAMIC on purpose (WebKit ships no
 # static libs), so it cannot go through the static probe loop below.
 # Runs on the mywima Wayland session; see artifacts/ports/WEBKIT-MINI-IMPL.md.
+# gtk_mini: minimal GTK3 window client (dynamic, like webkit_mini).
+if [ -f "$ROOT/initrd/gtk_mini.c" ] && command -v gcc >/dev/null 2>&1 \
+   && pkg-config --exists gtk+-3.0 2>/dev/null; then
+  if gcc -O2 -o /tmp/opencode/gtk_mini "$ROOT/initrd/gtk_mini.c" \
+       $(pkg-config --cflags --libs gtk+-3.0) 2>/dev/null; then
+    chmod +x /tmp/opencode/gtk_mini
+    cp -p /tmp/opencode/gtk_mini "$ROOT/initrd/gtk_mini"
+    cp -p /tmp/opencode/gtk_mini "$STAGING/usr/bin/gtk_mini"
+    cp -p /tmp/opencode/gtk_mini "$STAGING/gtk_mini"
+    stage_bin_with_libs /tmp/opencode/gtk_mini
+    echo "[build-fs] gtk_mini built from source (host gcc, dynamic)"
+  else
+    echo "[build-fs] WARNING: could not build gtk_mini" >&2
+  fi
+fi
 if [ -f "$ROOT/initrd/webkit_mini.c" ] && command -v gcc >/dev/null 2>&1 \
    && pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null; then
   if gcc -O2 -o /tmp/opencode/webkit_mini "$ROOT/initrd/webkit_mini.c" \
@@ -1749,7 +1798,7 @@ if [ -f "$ROOT/initrd/webkit_mini.c" ] && command -v gcc >/dev/null 2>&1 \
     echo "[build-fs] WARNING: could not build webkit_mini" >&2
   fi
 fi
-for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe; do
+for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -pthread -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -2083,7 +2132,7 @@ if [ -f /tmp/inputtest ]; then
   chmod +x "$STAGING"/bin/inputtest 2>/dev/null || true
 fi
 # Standard tests and demo utilities into /usr/bin
-for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe tmux mounttest mntns_test mountapi_test bwrap_test ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe; do
+for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe tmux mounttest mntns_test mountapi_test bwrap_test ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe; do
     if [ -f "/home/jyash8/Projects/drag_os/initrd/$b" ]; then
         cp -p "/home/jyash8/Projects/drag_os/initrd/$b" "$STAGING/usr/bin/$b"
         # Root compatibility alias
@@ -2471,7 +2520,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null \
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap filecheck epoll_nest login start-session webkit_mini; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap filecheck epoll_nest login start-session webkit_mini gtk_mini; do
       # Symlinks must be created as symlinks: debugfs write materializes
       # the target content as a regular file, breaking /proc/self/exe
       # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
@@ -2553,6 +2602,35 @@ for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.
       done
     done
   fi >> "$BATCH"
+# Fedora 43 chromium (with matching debuginfo kept on the host) as a
+# symbolized browser for bring-up: one self-contained tree carrying its
+# whole dependency closure. Optional - the artifact lives under
+# artifacts/ (gitignored), assembled by artifacts/chromium-fedora
+# (fill_closure_files.py resolves the closure by file ownership).
+# disk.img is patched file-by-file, so generate a debugfs batch: rm first
+# so rebuilds are idempotent, then write (debugfs preserves the mode).
+FEDORA_CHROMIUM="$ROOT/artifacts/chromium-fedora/guest"
+if [ -d "$FEDORA_CHROMIUM/opt/fedora-chromium" ]; then
+    FBATCH=$(mktemp)
+    {
+        echo "mkdir /opt"
+        echo "mkdir /opt/fedora-chromium"
+        ( cd "$FEDORA_CHROMIUM/opt/fedora-chromium"
+          find . -mindepth 1 -type d | while read -r d; do
+              echo "mkdir /opt/fedora-chromium/${d#./}"
+          done
+          find . -type f | while read -r f; do
+              echo "rm /opt/fedora-chromium/${f#./}"
+              echo "write $FEDORA_CHROMIUM/opt/fedora-chromium/${f#./} /opt/fedora-chromium/${f#./}"
+          done )
+        echo "rm /usr/bin/fedora-chromium"
+        echo "write $FEDORA_CHROMIUM/usr/bin/fedora-chromium /usr/bin/fedora-chromium"
+    } > "$FBATCH"
+    debugfs -w -f "$FBATCH" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    rm -f "$FBATCH"
+    echo "[build-fs] fedora chromium staged into disk.img"
+fi
+
   debugfs -w -f "$BATCH" "$ROOT/disk.img" >/dev/null 2>&1 || true
   rm -f "$BATCH"
 
@@ -2587,10 +2665,10 @@ _manifest_sig_new() {
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
-           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
+           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe syncfile_probe vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test mountapi_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe alsa_core_probe shebang_probe.sh nginx; do
+           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe alsa_core_probe shebang_probe.sh nginx tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
@@ -3165,7 +3243,7 @@ if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null; then
       echo "rm /usr/lib/locale/locale-archive"
       echo "write $STAGING/usr/lib/locale/locale-archive /usr/lib/locale/locale-archive"
     fi
-for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap login start-session webkit_mini input_r4_probe; do
+for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.py mp_nb_probe.py draginit mywima zellij foot sdl_vulkan_test pure_vulkan_test firefox dbus-daemon dbus-send xdg-portal aplay arecord amixer speaker-test pipewire wireplumber pipewire-pulse pw-cat pw-cli bwrap login start-session webkit_mini gtk_mini input_r4_probe; do
       # Symlinks must be created as symlinks: debugfs write materializes
       # the target content as a regular file, breaking /proc/self/exe
       # resolution (Firefox XPCOMGlueLoad derives libxul's dir from it).
@@ -3253,8 +3331,8 @@ for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.
            libinput_test libevdev_test input_test epoll_input_test vfstest \
            mmap_test eventfd_test epoll_test timerfd_test \
            mprotect_fault_test fpu_concurrency_test efault_security_test \
-           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe syncfile_probe vkprobe drmprobe \
-           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex mounttest mountapi_test flip_test vulkansmoke ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe ipv6_probe camera_probe vfat_probe regs_canary; do
+           ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe syncfile_probe vkprobe drmprobe \
+           ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe mounttest mountapi_test flip_test vulkansmoke ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary eventfd_poll_probe signalfd_poll_probe coh_lifetime_probe exe_probe xul_probe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)

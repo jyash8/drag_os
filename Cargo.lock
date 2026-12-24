@@ -262,7 +262,12 @@ dependencies = [
  "fs-core",
  "goblin",
  "hwmon",
+ "kernel-arch",
+ "kernel-drivers",
  "kernel-hal",
+ "kernel-ipc",
+ "kernel-sched",
+ "kernel-sync",
  "linuxkpi",
  "nerdfont-bitmap",
  "shared",
@@ -270,11 +275,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel-arch"
+version = "0.1.0"
+dependencies = [
+ "kernel-hal",
+ "kernel-sync",
+ "shared",
+]
+
+[[package]]
+name = "kernel-drivers"
+version = "0.1.0"
+dependencies = [
+ "kernel-hal",
+ "kernel-sync",
+ "shared",
+]
+
+[[package]]
 name = "kernel-hal"
 version = "0.1.0"
 
 [[package]]
+name = "kernel-ipc"
+version = "0.1.0"
+dependencies = [
+ "kernel-sync",
+]
+
+[[package]]
+name = "kernel-sched"
+version = "0.1.0"
+dependencies = [
+ "kernel-sync",
+]
+
+[[package]]
 name = "kernel-spec"
+version = "0.1.0"
+
+[[package]]
+name = "kernel-sync"
 version = "0.1.0"
 
 [[package]]

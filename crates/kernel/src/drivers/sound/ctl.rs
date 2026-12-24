@@ -20,7 +20,7 @@
 //! is the last subscriber's mask shared by all of them (documented limit).
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicU32, Ordering};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::errno::*;
 use super::uaccess;
 use super::wait::wait_until;
@@ -157,17 +157,27 @@ pub enum ElementKind {
     /// Read-only HDMI ELD blob of an HDMI/display pin (BYTES element, the
     /// payload is read by `Element::read_bytes`, not `Element::read`).
     HdaHdmiEld,
+    /// HDA widget amplifier volume: `nid` is the codec widget, `output`
+    /// selects the output (playback) amp over the input (capture) amp, and
+    /// `index` is the amp instance inside the widget. Backed by
+    /// `sound::hda::widget_volume`/`set_widget_volume`.
+    HdaWidgetVolume { nid: u8, output: bool, index: u8 },
+    /// HDA widget amplifier switch (mute), same identity as the volume.
+    /// Backed by `sound::hda::widget_switch`/`set_widget_switch`.
+    HdaWidgetSwitch { nid: u8, output: bool, index: u8 },
     /// Read-only presence detect of a virtio-snd jack. `index` is the
     /// device jack id (the id jack events carry and `jack_present`
     /// matches), not the ALSA element index.
     VirtioJackPresent { index: u32 },
     /// A virtio-snd control element driven as an INTEGER volume. `index`
-    /// is the device control-element id. The value is not accessible yet:
-    /// `VIRTIO_SND_R_CTL_READ/WRITE` are missing in virtio_snd.rs, so
-    /// `read` reports 0 and `write` answers EINVAL (see the TODO arms).
+    /// is the device control-element id; `read`/`write` call
+    /// `virtio_snd::ctl_read`/`ctl_write` (`VIRTIO_SND_R_CTL_READ/WRITE`).
+    /// `Element` carries one i32, so only single-member 32-bit controls map
+    /// onto it; a multi-member or 64-bit/bytes/IEC958 control is not
+    /// expressible here (SOUND-CTL-RW §4).
     VirtioCtlVolume { index: u32 },
     /// A virtio-snd control element driven as a BOOLEAN switch (`index`
-    /// as for `VirtioCtlVolume`).
+    /// as for `VirtioCtlVolume`; BOOLEAN values are 32-bit words too).
     VirtioCtlSwitch { index: u32 },
 }
 
@@ -188,6 +198,7 @@ impl Element {
             self.kind,
             ElementKind::HdaMasterSwitch
                 | ElementKind::HdaJackPresent
+                | ElementKind::HdaWidgetSwitch { .. }
                 | ElementKind::Ac97MasterSwitch
                 | ElementKind::VirtioJackPresent { .. }
                 | ElementKind::VirtioCtlSwitch { .. }
@@ -198,8 +209,8 @@ impl Element {
     /// (jack presence, the ELD blob) are read-only, as on Linux. Virtio
     /// control elements are not listed: their read/write permission is the
     /// device's VIRTIO_SND_CTL_ACCESS_* bitmap, which `Element` does not
-    /// carry -- they stay RW here and `write` answers EINVAL until a value
-    /// accessor exists in virtio_snd.rs.
+    /// carry -- they stay RW here and a write the device does not allow
+    /// fails with the device status (EIO), never a silent success.
     fn is_readonly(&self) -> bool {
         matches!(
             self.kind,
@@ -213,8 +224,9 @@ impl Element {
     }
 
     /// Number of values (or bytes) this element reports in ELEM_INFO.
-    /// Only the HDA ELD is a BYTES element; every virtio kind (jack
-    /// presence, control volume/switch) reports one integer value.
+    /// Only the HDA ELD is a BYTES element; every HDA widget and virtio
+    /// kind (jack presence, control volume/switch) reports one integer
+    /// value.
     fn count(&self) -> u32 {
         if self.is_bytes() {
             crate::drivers::audio::hda::ELD_MAX_SIZE as u32
@@ -276,18 +288,31 @@ impl Element {
             // (the element is read-only, so the write-change compare in
             // `elem_write` cannot reach it either).
             ElementKind::HdaHdmiEld => 0,
+            ElementKind::HdaWidgetVolume { nid, output, index } => {
+                super::hda::widget_volume(nid, output, index)
+            }
+            ElementKind::HdaWidgetSwitch { nid, output, index } => {
+                super::hda::widget_switch(nid, output, index)
+            }
             ElementKind::VirtioJackPresent { index } => {
                 // Same "absent device reads 0" contract as the HDA jack:
                 // `jack_present` returns None before registration or for a
                 // jack whose info query failed.
                 super::virtio_snd::jack_present(index).map(|p| p as i32).unwrap_or(0)
             }
-            // TODO(virtio ctl value): no control-value accessor exists in
-            // virtio_snd.rs yet. VIRTIO_SND_R_CTL_READ needs a
-            // device-writable value descriptor, which the current
-            // one-out/one-in `control()` helper cannot express. Report 0
-            // rather than a fabricated device value; `write` answers EINVAL.
-            ElementKind::VirtioCtlVolume { .. } | ElementKind::VirtioCtlSwitch { .. } => 0,
+            // A BOOLEAN or INTEGER member is one 32-bit word in
+            // `virtio_snd_ctl_value`: `ctl_read` validates the id and the
+            // element's value size before sending. `read` returns i32, not
+            // KResult, so a failed read reports 0 (the absent-device
+            // contract of the jack arms); a multi-member control fails the
+            // size check here and reads 0 too (SOUND-CTL-RW §4).
+            ElementKind::VirtioCtlVolume { index } | ElementKind::VirtioCtlSwitch { index } => {
+                let mut value = [0u8; 4];
+                match super::virtio_snd::ctl_read(index, &mut value) {
+                    Ok(_) => i32::from_le_bytes(value),
+                    Err(_) => 0,
+                }
+            }
         }
     }
 
@@ -306,8 +331,13 @@ impl Element {
     }
 
     /// Apply `value` (clamped to the element's range) to the hardware.
-    /// Each arm takes exactly one device lock and drops it before returning,
-    /// so no ALSA-internal lock is ever nested inside it (AGENTS.md §1).
+    /// No ALSA-internal lock is held across the driver call: the HDA arms
+    /// take `GLOBAL_HDA` (a leaf) inside the accessor, and the virtio arms
+    /// call `virtio_snd` accessors that take only their own leaf locks, in
+    /// order (`VIRTIO_SND` -> `mixer` -> `ctl_mutex`/control queue; the
+    /// control wait parks between polls with no spinlock held, process
+    /// context only). `elem_write` queues its event afterwards, so `EVENTS`
+    /// is never held across a device round trip (AGENTS.md §1).
     pub fn write(&self, value: i32) -> KResult<()> {
         if self.is_readonly() {
             return Err(EPERM);
@@ -350,13 +380,21 @@ impl Element {
                     h.mute(v == 0);
                 }
             }
+            ElementKind::HdaWidgetVolume { nid, output, index } => {
+                super::hda::set_widget_volume(nid, output, index, v)?
+            }
+            ElementKind::HdaWidgetSwitch { nid, output, index } => {
+                super::hda::set_widget_switch(nid, output, index, v)?
+            }
             ElementKind::HdaJackPresent | ElementKind::HdaHdmiEld | ElementKind::VirtioJackPresent { .. } => {
                 return Err(EPERM)
             }
-            // TODO(virtio ctl value): VIRTIO_SND_R_CTL_WRITE is not
-            // implemented in virtio_snd.rs (see the read arm); EINVAL until
-            // it is, never a fake success.
-            ElementKind::VirtioCtlVolume { .. } | ElementKind::VirtioCtlSwitch { .. } => return Err(EINVAL),
+            // One 32-bit word, like the read arm; `ctl_write` requires
+            // exactly the element's value size, so a multi-member control
+            // fails with EINVAL instead of a partial write.
+            ElementKind::VirtioCtlVolume { index } | ElementKind::VirtioCtlSwitch { index } => {
+                super::virtio_snd::ctl_write(index, &(v as u32).to_le_bytes())?;
+            }
         }
         Ok(())
     }
@@ -474,7 +512,8 @@ fn elem_write(card: &Card, arg: u64) -> KResult<i64> {
     let (numid, e) = find(card, &id).ok_or(ENOENT)?;
     let raw: i64 = uaccess::read(arg.checked_add(72).ok_or(EFAULT)?)?;
     // Linux notifies only when the put callback reports a change; compare
-    // the old hardware value first (each access takes one device lock).
+    // the old hardware value first (each access takes its device locks and
+    // releases them before returning, so no lock spans the compare).
     let old = e.read();
     e.write(raw as i32)?;
     let new = e.read();

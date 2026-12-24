@@ -4,7 +4,7 @@
 //! background writeback, deferred device cleanups, and driver bottom-half handlers.
 
 use alloc::{boxed::Box, collections::VecDeque};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 type WorkFn = Box<dyn FnOnce() + Send + 'static>;
 

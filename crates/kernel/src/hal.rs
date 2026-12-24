@@ -15,6 +15,7 @@ use crate::arch::x86_64::ioapic::{
     DeliveryMode, DestinationMode, Polarity, RedirectionEntry, TriggerMode,
 };
 use crate::arch::x86_64::pci::PciAddress;
+use crate::arch::{Arch, Current};
 
 fn debug_print(args: core::fmt::Arguments<'_>) {
     crate::debugcon::_dprint(args);
@@ -28,16 +29,22 @@ fn cpu_count() -> usize {
     crate::smp::CPU_COUNT.load(Ordering::Relaxed)
 }
 
+// arch-seam: MSRs are x86_64-only (model-specific registers); no `trait Arch`
+// equivalent exists for AArch64.
 unsafe fn rdmsr(msr: u32) -> u64 {
     // SAFETY: forwarded from the caller (valid MSR on this CPU).
     unsafe { crate::arch::x86_64::msr::rdmsr(msr) }
 }
 
+// arch-seam: MSRs are x86_64-only (model-specific registers); no `trait Arch`
+// equivalent exists for AArch64.
 unsafe fn wrmsr(msr: u32, value: u64) {
     // SAFETY: forwarded from the caller (valid MSR + value on this CPU).
     unsafe { crate::arch::x86_64::msr::wrmsr(msr, value) }
 }
 
+// arch-seam: CPUID is an x86_64 instruction returning EAX/EBX/ECX/EDX leaves;
+// `kernel_hal::CpuidResult` encodes that x86-specific register layout.
 fn cpuid(leaf: u32) -> kernel_hal::CpuidResult {
     let r = crate::arch::x86_64::cpuid::cpuid(leaf);
     kernel_hal::CpuidResult {
@@ -50,12 +57,12 @@ fn cpuid(leaf: u32) -> kernel_hal::CpuidResult {
 
 unsafe fn inb(port: u16) -> u8 {
     // SAFETY: forwarded from the caller (port safe to read).
-    unsafe { crate::arch::x86_64::io::inb(port) }
+    unsafe { Current::inb(port) }
 }
 
 unsafe fn outb(port: u16, value: u8) {
     // SAFETY: forwarded from the caller (port safe to write).
-    unsafe { crate::arch::x86_64::io::outb(port, value) }
+    unsafe { Current::outb(port, value) }
 }
 
 fn ticks_ms() -> u64 {
@@ -79,18 +86,17 @@ fn free_page(phys: u64) {
 }
 
 fn pci_read32(bus: u8, device: u8, function: u8, register: u16) -> u32 {
-    // SAFETY: port-based config access on this machine is always valid
-    // (the PCI config mechanism is present); the address is only a
-    // bus/device/function/register selector, which cannot fault.
-    unsafe { PciAddress::new(bus, device, function).read_config_u32(register as u32) }
+    Current::pci_config().read_u32(bus, device, function, register)
 }
 
 fn pci_write32(bus: u8, device: u8, function: u8, register: u16, value: u32) {
-    // SAFETY: as in pci_read32; writing config space of a device this
-    // caller owns is the caller's responsibility.
-    unsafe { PciAddress::new(bus, device, function).write_config_u32(register as u32, value) }
+    // SAFETY: writing config space of a device this caller owns is the
+    // caller's responsibility.
+    unsafe { Current::pci_config().write_u32(bus, device, function, register, value) }
 }
 
+// arch-seam: BAR mapping (`PciAddress::map_bar`) is not yet part of
+// `seam::PciConfig` / `trait Arch` and remains backed by `arch::x86_64::pci`.
 fn pci_map_bar(bus: u8, device: u8, function: u8, bar: u32) -> Option<(u64, usize)> {
     PciAddress::new(bus, device, function)
         .map_bar(bar)
@@ -108,6 +114,10 @@ fn irq_enable() {
     crate::interrupts::enable_interrupts();
 }
 
+// arch-seam: `ioapic::RedirectionEntry` encodes explicit ActiveLow/Level
+// polarity/trigger and raw APIC destination ID; `Current::irq_route` uses
+// logical CPU IDs and `ioapic_route_irq` defaults, so this stays x86-specific
+// until `KernelOps` adopts `seam::IrqRoute`.
 fn ioapic_route(gsi: u8, vector: u8, dest_cpu: u8) -> bool {
     let entry = RedirectionEntry {
         vector,
@@ -124,7 +134,7 @@ fn ioapic_route(gsi: u8, vector: u8, dest_cpu: u8) -> bool {
 }
 
 fn ioapic_mask(gsi: u8) {
-    crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi);
+    Current::irq_mask(gsi as u32);
 }
 
 static OPS: KernelOps = KernelOps {

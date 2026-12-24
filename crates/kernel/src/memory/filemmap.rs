@@ -12,18 +12,20 @@
 //!   4. zero-fill the remainder (partial last page / beyond-EOF),
 //!   5. install the PTE with the FILE_CACHE bit set.
 //!
-//! ## MAP_FIXED limitation
-//! MAP_FIXED + overlapping existing VMA → EINVAL.
-//! Full POSIX MAP_FIXED semantics (silently tear down overlapping VMAs) are
-//! not yet implemented.
+//! ## MAP_FIXED
+//! MAP_FIXED replaces any existing mapping in the range: the covered VMAs are
+//! removed and their PTEs torn down under the mm write lock before the new VMA
+//! is inserted (mseal: a sealed overlap is EPERM and nothing is replaced).
 //!
 //! ## MAP_SHARED
 //! MAP_SHARED file pages map the shared cached frame writable in place. Dirty
-//! pages (hardware PTE DIRTY bit set by a write) are written back to the file
-//! on last unmap / address-space destroy (`release_file_page_from_frame_dirty`).
+//! pages (hardware PTE DIRTY bit set by a write) are queued by the unmap /
+//! teardown walks and flushed outside the mm lock (`space::drain_deferred_
+//! writebacks` -> `writeback_file_page`); msync(2) writes them back
+//! synchronously (`msync_writeback_range`).
 
 use alloc::sync::Arc;
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::{vnode_cache_id, OpenFile, VNode};
 use crate::memory::dsocache;
 use crate::memory::space::{
@@ -73,8 +75,8 @@ pub fn mmap_file(
     fd: u32,
     offset: u64,
 ) -> u64 {
-    use crate::arch::x86_64::syscalls::{EINVAL, EBADF, ENOMEM, EEXIST, EPERM};
-    use crate::memory::vma::{PROT_READ, PROT_WRITE, PROT_EXEC, MAP_FIXED};
+    use crate::syscalls::{EINVAL, EBADF, ENOMEM, EEXIST, EPERM, EACCES};
+    use crate::memory::vma::{PROT_READ, PROT_WRITE, PROT_EXEC, MAP_FIXED, MAP_SHARED};
 
     // ponytail: no per-mmap log (every frame/process startup spams serial).
     if len == 0 {
@@ -84,6 +86,13 @@ pub fn mmap_file(
     // Validate prot — only defined bits are accepted.
     let valid_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     if prot & !valid_prot != 0 {
+        return EINVAL;
+    }
+    // Linux do_mmap: `switch (flags & MAP_TYPE) { ... default: return
+    // -EINVAL; }` (MAP_TYPE = 0x3). Neither MAP_SHARED nor MAP_PRIVATE
+    // is EINVAL, for file-backed and anonymous mappings alike; the
+    // probe's mmap06 case maps a valid fd with flags == 0.
+    if flags & 0x3 == 0 {
         return EINVAL;
     }
     if flags & 0x40000 != 0 {
@@ -114,6 +123,30 @@ pub fn mmap_file(
     // Reject dirs / pipes / char devices.
     if !is_regular_vnode(&file.lock().vnode) {
         return EINVAL;
+    }
+
+    // mmap(2) access-mode check, matching Linux do_mmap's MAP_TYPE switch:
+    // the requested protection must be backed by the descriptor's open
+    // mode (f_mode). MAP_SHARED + PROT_WRITE needs FMODE_WRITE; every file
+    // mapping needs FMODE_READ, because even a private writable mapping
+    // reads the file to fill its pages. This is why mmap(PROT_READ) on an
+    // O_WRONLY fd is EACCES at call time, not a successful mapping that
+    // faults later (LTP mmap06).
+    let access = {
+        let f = file.lock();
+        if f.is_path_handle() {
+            // O_PATH has f_mode == 0: no data access at all (EBADF).
+            return EBADF;
+        }
+        f.flags & 0o3
+    };
+    if (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 && access == 0 {
+        // O_RDONLY fd, shared writable mapping: Linux EACCES.
+        return EACCES;
+    }
+    if access == 1 {
+        // O_WRONLY fd: no FMODE_READ -> EACCES for any file mapping.
+        return EACCES;
     }
 
     // Record the VMA under mm-WRITE, held across the VMA-list mutation,
@@ -226,9 +259,7 @@ pub fn mmap_file(
         // flush (audit H2).
         let _ = cr3;
         // SAFETY: reload of the running CR3, same context.
-        unsafe {
-            crate::arch::x86_64::cpu::flush_current_context();
-        }
+        <crate::arch::Current as crate::arch::Arch>::flush_all();
     }
     // mm-write guard drops here (end of scope): MAP_POPULATE prefaulting
     // faults take mm-read and must not run under our own write lock.
@@ -790,8 +821,13 @@ enum Preloaded {
     /// Nothing preloaded (Mapped arm, or a fault-around neighbour
     /// install): the install phase may only take the cache-hit path.
     None,
-    /// Preload failed (beyond EOF, read error, OOM): the fault must fail.
+    /// Preload failed (read error, OOM): the fault must fail.
     Failed,
+    /// The faulting file offset is at/after EOF. The mapping is legal;
+    /// the access is not -- Linux's filemap_fault returns VM_FAULT_SIGBUS
+    /// here, so the page-fault handler must raise SIGBUS (not SIGSEGV,
+    /// which is what a generic failure produces).
+    Bus,
 }
 
 /// Loads the faulting page into the DSO cache (cacheable vnode) or into
@@ -819,7 +855,7 @@ fn preload_file_page(snap: &FileSnap, cr2: u64) -> Preloaded {
     let Some(cache_id) = vnode_cache_id(&file.lock().vnode) else {
         // Non-cacheable vnode: read the page directly, outside the guard.
         if (file_off as u64) >= file_size_of(file) {
-            return Preloaded::Failed;
+            return Preloaded::Bus;
         }
         let mut data = alloc::vec![0u8; 4096];
         return match read_file_page(file, file_off, &mut data) {
@@ -833,14 +869,15 @@ fn preload_file_page(snap: &FileSnap, cr2: u64) -> Preloaded {
     if let Some(frame) = dsocache::lookup_and_retain(cache_id, page_offset) {
         return Preloaded::Cached { cache_id, page_offset, frame };
     }
-    // Beyond-EOF fault: Linux delivers SIGBUS; we fail the fault
-    // (handler delivers SIGSEGV — closest available signal). A
-    // page starting at/after EOF must not become a zero page.
-    // Partial last pages still zero-fill via read_file_page.
+    // Beyond-EOF fault: the mapping is legal, the access is not. Linux's
+    // filemap_fault returns VM_FAULT_SIGBUS for a page at/after i_size,
+    // and do_sigbus raises SIGBUS/BUS_ADRERR. A page starting at/after
+    // EOF must not become a zero page; partial last pages still
+    // zero-fill via read_file_page.
     let fsize = file_size_of(file);
     if (file_off as u64) >= fsize {
         crate::dprintln!("[filefault] beyond-eof cr2={:#x} off={:#x} fsize={:#x}", cr2, file_off, fsize);
-        return Preloaded::Failed;
+        return Preloaded::Bus;
     }
 
     // Miss: read the block (may park here, no mm lock held), allocate a
@@ -927,6 +964,17 @@ fn preload_file_page(snap: &FileSnap, cr2: u64) -> Preloaded {
     Preloaded::Cached { cache_id, page_offset, frame: canonical }
 }
 
+/// Outcome of one file-backed page install.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileFault {
+    Handled,
+    Failed,
+    /// Faulting offset is at/after EOF: the mapping is legal, the access
+    /// is not. Linux's filemap_fault returns VM_FAULT_SIGBUS and
+    /// do_sigbus raises SIGBUS/BUS_ADRERR -- never SIGSEGV.
+    Bus,
+}
+
 fn file_demand_paging_fault(
     mm: &Arc<crate::memory::vma::Mm>,
     snap: &FileSnap,
@@ -935,7 +983,7 @@ fn file_demand_paging_fault(
     cr2: u64,
     verify: bool,
     pre: &Preloaded,
-) -> bool {
+) -> FileFault {
     // File-THP v1 (gated identically to anon THP inside
     // `space::try_huge_file_install`, which checks THP_ENABLED
     // first): an aligned private fault may be served by one PMD
@@ -946,12 +994,12 @@ fn file_demand_paging_fault(
         if let Preloaded::Cached { cache_id, page_offset, .. } = pre {
             drop_cache_ref(*cache_id, *page_offset);
         }
-        return true;
+        return FileFault::Handled;
     }
     if let FileSnap::Mapped { inode, vma_off, page } = snap {
         let page_byte_off = match page.checked_mul(PAGE_SIZE as u64) {
             Some(v) => v,
-            None => return false,
+            None => return FileFault::Failed,
         };
         let page_offset = align_down(vma_off.saturating_add(page_byte_off), PAGE_SIZE);
         // MAP_PRIVATE pages must NEVER be installed writable on the shared
@@ -978,7 +1026,7 @@ fn file_demand_paging_fault(
             if verify && !reverified(mm, cr2, snap) {
                 crate::dprintln!("[filefault] mapped hit reverify failed cr2={:#x}", cr2);
                 drop_cache_ref(*inode, page_offset);
-                return false;
+                return FileFault::Failed;
             }
             match demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
                 1 => {
@@ -988,37 +1036,37 @@ fn file_demand_paging_fault(
                     if is_private && (prot & crate::memory::vma::PROT_WRITE) != 0 {
                         mark_cow(cr2, HHDM_BASE.0);
                     }
-                    return true;
+                    return FileFault::Handled;
                 }
                 // Resident private/COW frame already correct: drop our
                 // cache ref and succeed (Linux finish_fault semantics).
                 2 => {
                     drop_cache_ref(*inode, page_offset);
-                    return true;
+                    return FileFault::Handled;
                 }
                 _ => {
                     crate::dprintln!("[filefault] mapped install failed cr2={:#x}", cr2);
                     drop_cache_ref(*inode, page_offset);
-                    return false;
+                    return FileFault::Failed;
                 }
             }
         }
         crate::dprintln!("[filefault] mapped cache miss cr2={:#x} inode={} off={:#x}", cr2, inode, page_offset);
-        return false;
+        return FileFault::Failed;
     }
 
     let FileSnap::File { file, vma_off, page } = snap else {
-        return false;
+        return FileFault::Failed;
     };
 
     // Overflow-checked file offset: vma_off + page * PAGE_SIZE.
     let page_byte_off = match page.checked_mul(PAGE_SIZE as u64) {
         Some(v) => v,
-        None => return false,
+        None => return FileFault::Failed,
     };
     let file_off = match vma_off.checked_add(page_byte_off) {
         Some(v) => v as usize,
-        None => return false,
+        None => return FileFault::Failed,
     };
 
     let cache_id = vnode_cache_id(&file.lock().vnode);
@@ -1042,7 +1090,7 @@ fn file_demand_paging_fault(
             if verify && !reverified(mm, cr2, snap) {
                 crate::dprintln!("[filefault] hit reverify failed cr2={:#x} off={:#x}", cr2, file_off);
                 drop_cache_ref(cache_id, page_offset);
-                return false;
+                return FileFault::Failed;
             }
             match demand_paging_fault_use_frame(cr2, frame, flags, HHDM_BASE.0) {
                 1 => {
@@ -1052,31 +1100,31 @@ fn file_demand_paging_fault(
                     if is_cow {
                         mark_cow(cr2, HHDM_BASE.0);
                     }
-                    return true;
+                    return FileFault::Handled;
                 }
                 // Resident private/COW frame already correct (sibling
                 // thread broke COW first): drop our ref, succeed.
                 2 => {
                     drop_cache_ref(cache_id, page_offset);
-                    return true;
+                    return FileFault::Handled;
                 }
                 _ => {
                     crate::dprintln!("[filefault] cache install failed cr2={:#x} off={:#x}", cr2, file_off);
                     drop_cache_ref(cache_id, page_offset);
-                    return false;
+                    return FileFault::Failed;
                 }
             }
         }
 
-        // Beyond-EOF fault: Linux delivers SIGBUS; we fail the fault
-        // (handler delivers SIGSEGV — closest available signal). A
-        // page starting at/after EOF must not become a zero page.
-        // Partial last pages still zero-fill via read_file_page.
+        // Beyond-EOF fault: the mapping is legal, the access is not.
+        // Linux filemap_fault: VM_FAULT_SIGBUS -> SIGBUS/BUS_ADRERR. A
+        // page starting at/after EOF must not become a zero page;
+        // partial last pages still zero-fill via read_file_page.
         {
             let fsize = file_size_of(file);
             if (file_off as u64) >= fsize {
                 crate::dprintln!("[filefault] beyond-eof cr2={:#x} off={:#x} fsize={:#x}", cr2, file_off, fsize);
-                return false;
+                return FileFault::Bus;
             }
         }
 
@@ -1090,29 +1138,32 @@ fn file_demand_paging_fault(
             crate::dprintln!("[filefault] preload identity mismatch before install cr2={:#x} off={:#x}", cr2, file_off);
             drop_cache_ref(*cid, *off);
         }
-        return false;
+        return FileFault::Failed;
     }
 
     // Non-cacheable vnode: the page bytes were read by
     // `preload_file_page` outside the guard; install them here under the
     // read. A neighbour install (Preloaded::None) has nothing to install.
     let Preloaded::Direct { data, len } = pre else {
-        return false;
+        return match pre {
+            Preloaded::Bus => FileFault::Bus,
+            _ => FileFault::Failed,
+        };
     };
     if verify && !reverified(mm, cr2, snap) {
-        return false;
+        return FileFault::Failed;
     }
     let ok = demand_paging_fault_with_source(Some(mm), cr2, HHDM_BASE.0, Some(&data[..*len]));
 
     if !ok {
-        return false;
+        return FileFault::Failed;
     }
 
     if is_private {
         mark_cow(cr2, HHDM_BASE.0);
     }
 
-    true
+    FileFault::Handled
 }
 
 /// Outcome of a file-backed demand dispatch. `Failed` (a file VMA was
@@ -1188,7 +1239,24 @@ pub fn dispatch_demand_fault(
         crate::dprintln!("[filefault] dispatch reverify failed cr2={:#x}", cr2);
         return DispatchRes::Failed;
     }
-    if file_demand_paging_fault(mm, &snap, prot, is_private, cr2, true, &pre) {
+    let file_res = file_demand_paging_fault(mm, &snap, prot, is_private, cr2, true, &pre);
+    if file_res == FileFault::Bus {
+        // Beyond-EOF access in a legal file mapping: Linux raises SIGBUS
+        // (VM_FAULT_SIGBUS from filemap_fault -> do_sigbus, si_code
+        // BUS_ADRERR), never SIGSEGV. Drop the mm read guard explicitly
+        // before diverging: exit_signal does not unwind this frame
+        // (AGENTS.md §16.16) and the exit teardown takes mm write.
+        drop(_mm_guard);
+        // A real user fault gets the signal; validate_user_range contexts
+        // (mm_opt None, e.g. the MAP_POPULATE prefault) just fail to
+        // populate and keep running, like Linux's populate error return.
+        if mm_opt.is_some() {
+            crate::print!("[ffbus] pid={} cr2={:#x}\n", crate::tasks::get_current_pid(), cr2);
+            crate::tasks::exit_signal(7); // SIGBUS
+        }
+        return DispatchRes::Failed;
+    }
+    if file_res == FileFault::Handled {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
         // of the 64 KiB block containing the faulting page. Sequential
         // access (the common case) turns 16 faults + driver round-trips
@@ -1211,7 +1279,7 @@ pub fn dispatch_demand_fault(
             // fault stash), and the mm-read lock held across this
             // install phase keeps prot/presence stable.
             if crate::memory::space::probe_leaf_pte(
-                crate::arch::x86_64::cpu::read_cr3(),
+                <crate::arch::Current as crate::arch::Arch>::root(),
                 addr,
             )
             .map_or(false, |(flags, _)| flags & 1 != 0)
@@ -1284,7 +1352,7 @@ pub fn dispatch_demand_fault(
                 FileSnap::Mapped { .. } => false,
             };
             if !past_eof
-                && !file_demand_paging_fault(
+                && file_demand_paging_fault(
                     mm,
                     use_snap,
                     prot2,
@@ -1295,7 +1363,7 @@ pub fn dispatch_demand_fault(
                     // cache miss must skip (best-effort) rather than read
                     // (AGENTS.md §16.16).
                     &Preloaded::None,
-                )
+                ) != FileFault::Handled
             {
                 #[cfg(feature = "dsp_verbose")]
                 crate::dprintln!("[filefault] neighbour install failed pid={} addr={:#x}", crate::tasks::get_current_pid(), addr);
@@ -1312,19 +1380,17 @@ pub fn dispatch_demand_fault(
     }
 }
 
-/// Drops the DSO-cache refcount for the FILE_CACHE page at `cr2`. Returns the
-/// frame to dealloc when refs reached 0; the caller deallocs it with its
-/// already-held FRAME_ALLOCATOR (this lock is non-reentrant).
 /// Frame-based FILE_CACHE writeback (shared-dirty only; see the
 /// poisoning note in the body). Drops NO reference: callers
 /// put_page the PTE reference separately (unified PageMeta refcount).
 ///
 /// NOTE (AGENTS.md §16.16): `node.write_at` below can park on the
 /// journal, so callers must not hold the mm lock across this call.
-/// Outstanding violations outside this file: `space.rs:2565`
-/// (`cow_write_fault` holds mm READ) and `space.rs:582` /
-/// `space.rs:4039` (mm WRITE held in teardown / unmap). Tracked in
-/// `artifacts/mm-hold-fix/REPORT.md`.
+/// Both current caller shapes satisfy it: `cow_write_fault` drops its
+/// mm READ and the leaf ptl before calling, and the teardown/unmap
+/// walks only queue the page (`space::defer_file_writeback`) --
+/// the idle loop's `drain_deferred_writebacks` runs this with no mm
+/// lock held.
 pub fn writeback_file_page(frame: u64, dirty: bool) {
     let Some((inode, page_offset)) = crate::memory::dsocache::FRAME_TO_KEY.lock().get(&frame).copied()
     else {
@@ -1356,13 +1422,35 @@ pub fn writeback_file_page(frame: u64, dirty: bool) {
             }
         };
         if let Some((node, eframe)) = writeback {
-            let buf = unsafe {
-                core::slice::from_raw_parts((eframe.0 + HHDM_BASE.0) as *const u8, PAGE_SIZE as usize)
+            // Clamp the write to the file's current size: writeback never
+            // extends a file (Linux block_write_full_page stops at i_size;
+            // bytes past EOF in a shared mapping are discarded). The last
+            // page of a file is partial, and writing the whole page back
+            // grows a 12-byte file to 4096 -- LTP mmap01 requires bytes
+            // past EOF not to be written back.
+            let fsize = node.size() as u64;
+            let n = if page_offset < fsize {
+                ((fsize - page_offset) as usize).min(PAGE_SIZE as usize)
+            } else {
+                0
+            };
+            let wrote = if n > 0 {
+                let buf = unsafe {
+                    // SAFETY: the DSO entry's frame is live for this call
+                    // (the caller holds its PTE/cache reference) and HHDM
+                    // maps all physical memory (AGENTS.md §16.5).
+                    core::slice::from_raw_parts((eframe.0 + HHDM_BASE.0) as *const u8, n)
+                };
+                node.write_at(page_offset as usize, buf).is_ok()
+            } else {
+                // Page wholly at/after EOF: nothing to write (and nothing
+                // to retry later either).
+                true
             };
             // Written back now: clear the flag so eviction does not
             // rewrite it later (e.g. after the node was truncated).
             // On failure leave it set — eviction retries the write.
-            if node.write_at(page_offset as usize, buf).is_ok() {
+            if wrote {
                 if let Some(e) = crate::memory::dsocache::DSO_CACHE.lock().get_mut(&(inode, page_offset)) {
                     if e.frame == eframe {
                         e.dirty = false;
@@ -1373,6 +1461,57 @@ pub fn writeback_file_page(frame: u64, dirty: bool) {
             // Not shared (or no backing node): never write back.
             e.dirty = false;
         }
+    }
+}
+
+/// msync(MS_SYNC) writeback for the shared DSO-cache pages of `inode` in
+/// `[start_off, end_off)`, clamped to the file's current size.
+///
+/// `dsocache::writeback_range` writes the full PAGE_SIZE through
+/// `node.write_at`. That is wrong at EOF: Linux writeback never extends a
+/// file. A page straddling EOF (the file's last, partial page) is written
+/// only up to i_size, and a page wholly at/after EOF is not written at
+/// all. Without the clamp, dirtying the tail of a mmap'd 12-byte file and
+/// calling msync grows it to a full page (LTP mmap01).
+pub fn msync_writeback_range(inode: u64, start_off: u64, end_off: u64) {
+    let entries: alloc::vec::Vec<(u64, PhysAddr, Option<Arc<dyn crate::fs::vfs::FileNode>>)> = {
+        let cache = dsocache::DSO_CACHE.lock();
+        cache
+            .iter()
+            // msync writeback is for MAP_SHARED pages only (Linux msync
+            // on a private mapping flushes nothing).
+            .filter(|((ino, off), e)| *ino == inode && *off >= start_off && *off < end_off && e.shared)
+            .map(|((_, off), e)| {
+                // Writeback reference UNDER the cache lock (same rule as
+                // dsocache::writeback_range): eviction removes an entry
+                // only at refcount == 1 under this same lock.
+                crate::memory::frame::page_ref_add(e.frame.0 >> 12, 1);
+                (*off, e.frame, e.node.clone())
+            })
+            .collect()
+    };
+    for (off, frame, node) in entries {
+        if let Some(node) = &node {
+            let fsize = node.size() as u64;
+            if off < fsize {
+                let n = ((fsize - off) as usize).min(PAGE_SIZE as usize);
+                let buf = unsafe {
+                    // SAFETY: the writeback reference taken above keeps the
+                    // frame allocated and unreusable for as long as it is
+                    // held, and HHDM maps all of physical memory
+                    // (AGENTS.md §16.5).
+                    core::slice::from_raw_parts((frame.0 + HHDM_BASE.0) as *const u8, n)
+                };
+                let _ = node.write_at(off as usize, buf);
+            }
+        }
+        if let Some(e) = dsocache::DSO_CACHE.lock().get_mut(&(inode, off)) {
+            if e.frame == frame {
+                e.dirty = false;
+            }
+        }
+        // Drop the writeback reference only after the write completed.
+        crate::memory::frame::page_ref_sub(frame.0 >> 12);
     }
 }
 

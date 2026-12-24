@@ -34,14 +34,14 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::arch::x86_64::syscalls::{
-    EACCES, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS, Stat,
-};
+use crate::sync::spinlock::SpinLock;
+use crate::syscalls::Stat;
+use crate::errno::sys::{EACCES, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS};
 use crate::fs::mount::{Filesystem, MountSource};
 use crate::fs::reader::SectorReader;
 use crate::fs::vfs::FileNode;
@@ -57,6 +57,10 @@ const ENOSPC: u64 = (-28i64) as u64;
 const EFBIG: u64 = (-27i64) as u64;
 /// `ENAMETOOLONG` (36): a name longer than VFAT's 255 UTF-16 units.
 const ENAMETOOLONG: u64 = (-36i64) as u64;
+/// `ESTALE` (116): the node no longer names the live directory entry of the
+/// live mount instance. Linux returns the same for a file handle the
+/// filesystem cannot resolve any more.
+const ESTALE: u64 = (-116i64) as u64;
 
 // ── Directory-entry attribute bits (Linux <linux/msdos_fs.h>) ─────────────
 
@@ -576,6 +580,81 @@ fn find_free_run(img: &DirImage, need: usize) -> Option<(usize, bool)> {
 
 // ── Filesystem handle ──────────────────────────────────────────────────────
 
+// ── Mount identity / stale-node guard ─────────────────────────────────────
+//
+// A VFAT node caches the cluster-chain head of one directory entry. After
+// the entry is unlinked (its chain freed) or the image is remounted (a
+// second `VfatFs` instance over the same medium), that cached head can name
+// a chain now owned by another file: reads return another file's data and
+// writes/truncates extend or free it. Every node therefore carries the
+// generation of the mount instance that created it, and every operation
+// first proves (a) that generation is still the newest one for the medium
+// and (b) the directory entry still names the node's cluster head.
+//
+// (a) is lock-free on the I/O path: the newest generation of a medium lives
+// in a shared atomic slot (`live_gen`), and mounting the same medium again
+// bumps it. The registry below only maps a medium to its newest slot and is
+// touched at mount time only -- it never holds a VFAT lock, and no VFAT lock
+// is held while it is taken.
+
+/// Identity of the medium a VFAT instance was mounted from: the backing
+/// file's `(st_dev, st_ino)` for loopback mounts, or a fixed key for the boot
+/// block device (`GlobalReader` always names that one device).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BackingId {
+    kind: u8,
+    dev: u64,
+    ino: u64,
+}
+
+impl BackingId {
+    const BLOCK: Self = Self {
+        kind: 0,
+        dev: 0,
+        ino: 0,
+    };
+
+    /// `kind = 1` keeps a file key distinct from `BLOCK` even when the
+    /// backing filesystem's `stat` is a stub that reports zeros.
+    fn file(node: &Arc<dyn FileNode>) -> Self {
+        let st = node.stat();
+        Self {
+            kind: 1,
+            dev: st.st_dev,
+            ino: st.st_ino,
+        }
+    }
+}
+
+/// Newest live generation per backing medium. Weak, so a closed mount leaves
+/// nothing behind; entries are pruned on every mount.
+static VFAT_LIVE: SpinLock<Vec<(BackingId, Weak<AtomicU64>)>> = SpinLock::new(Vec::new());
+
+/// Register a new mount of `backing`: returns its generation and the shared
+/// slot holding the newest generation for that medium.
+///
+/// The generation is allocated *under* the registry lock, so registration
+/// order and generation order cannot disagree -- two concurrent mounts of
+/// one medium can never both consider themselves newest. Every previous
+/// slot for the medium is bumped to the new generation, staling all of its
+/// nodes at their next check; the registry then keeps only the new slot.
+fn register_mount(backing: BackingId) -> (u64, Arc<AtomicU64>) {
+    let mut live = VFAT_LIVE.lock();
+    live.retain(|(_, w)| w.strong_count() > 0);
+    let generation = crate::fs::mount::alloc_mount_id();
+    for (k, w) in live.iter() {
+        if *k == backing {
+            if let Some(slot) = w.upgrade() {
+                slot.store(generation, Ordering::Release);
+            }
+        }
+    }
+    live.retain(|(k, _)| *k != backing);
+    let slot = Arc::new(AtomicU64::new(generation));
+    live.push((backing, Arc::downgrade(&slot)));
+    (generation, slot)
+}
+
 pub struct VfatFs {
     reader: Arc<dyn SectorReader>,
     /// BPB units: bytes per logical sector (512/1024/2048/4096).
@@ -618,6 +697,13 @@ pub struct VfatFs {
     /// files. A per-instance id from `vfs::next_fs_dev` is unique by
     /// construction.
     dev_id: u64,
+    /// Generation of the mount that created this instance (from the same
+    /// monotonic, never-reused space as `Mount::id`).
+    mount_gen: u64,
+    /// Newest generation mounted from the same backing medium; a later mount
+    /// bumps it (see `VFAT_LIVE`). A node is stale once its own generation
+    /// no longer equals this slot.
+    live_gen: Arc<AtomicU64>,
 }
 
 impl VfatFs {
@@ -794,12 +880,39 @@ impl VfatFs {
             dirty: AtomicBool::new(false),
             read_only: false,
             dev_id: crate::fs::vfs::next_fs_dev(),
+            mount_gen: 0,
+            live_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
     fn with_read_only(mut self, ro: bool) -> Self {
         self.read_only = ro;
         self
+    }
+
+    /// Stamp the instance with its mount generation and the shared
+    /// newest-generation slot of its backing medium (see `VFAT_LIVE`).
+    fn with_mount_identity(mut self, mount_gen: u64, live_gen: Arc<AtomicU64>) -> Self {
+        self.mount_gen = mount_gen;
+        self.live_gen = live_gen;
+        self
+    }
+
+    /// True while `generation` is still the newest mount generation of this
+    /// instance's backing medium.
+    fn is_live(&self, generation: u64) -> bool {
+        generation == self.mount_gen && self.live_gen.load(Ordering::Acquire) == generation
+    }
+
+    /// First cluster named by the live directory entry at `(sector, offset)`.
+    /// `None` when the slot was deleted (`0xE5`), is past the directory end
+    /// (`0x00`), or cannot be read -- each meaning the node's entry is gone.
+    fn live_entry_start(&self, sector: u64, offset: usize) -> Option<u32> {
+        let e = self.read_entry(sector, offset)?;
+        if e[0] == 0 || e[0] == DELETED_FLAG {
+            return None;
+        }
+        Some(get_start(&e))
     }
 
     fn lba_per_sector(&self) -> u64 {
@@ -1636,6 +1749,9 @@ impl VfatFs {
 
 pub struct VfatDir {
     pub fs: Arc<VfatFs>,
+    /// Generation of the mount this node was created under; operations fail
+    /// with `ESTALE` once a newer mount of the same medium exists.
+    pub mount_gen: u64,
     /// This directory's own cluster (0 for the FAT12/16 root).
     pub first_cluster: u32,
     pub is_root: bool,
@@ -1651,6 +1767,9 @@ pub struct VfatDir {
 
 pub struct VfatFile {
     pub fs: Arc<VfatFs>,
+    /// Generation of the mount this node was created under; operations fail
+    /// with `ESTALE` once a newer mount of the same medium exists.
+    pub mount_gen: u64,
     pub first_cluster: AtomicU32,
     pub parent_cluster: AtomicU32,
     pub size: AtomicUsize,
@@ -1667,14 +1786,58 @@ impl VfatDir {
         } else {
             0
         };
+        let mount_gen = fs.mount_gen;
         VfatDir {
             fs,
+            mount_gen,
             first_cluster: first,
             is_root: true,
             parent_cluster: AtomicU32::new(first),
             entry_sector: AtomicU64::new(0),
             entry_offset: AtomicUsize::new(0),
             attr: ATTR_DIR,
+        }
+    }
+
+    /// The node still names a live entry of the live mount instance.
+    ///
+    /// The mount check catches a node kept across a remount of the medium;
+    /// the entry check catches a node whose entry was unlinked (FAT has no
+    /// nlink to keep the chain alive) or whose slot was reused. The root has
+    /// no directory entry, so only the mount check applies to it.
+    fn check_live(&self) -> Result<(), u64> {
+        if !self.fs.is_live(self.mount_gen) {
+            return Err(ESTALE);
+        }
+        if self.is_root {
+            return Ok(());
+        }
+        let sec = self.entry_sector.load(Ordering::SeqCst);
+        let off = self.entry_offset.load(Ordering::SeqCst);
+        match self.fs.live_entry_start(sec, off) {
+            Some(start) if start == self.first_cluster => Ok(()),
+            _ => Err(ESTALE),
+        }
+    }
+}
+
+impl VfatFile {
+    /// The node still names a live entry of the live mount instance.
+    ///
+    /// The entry's first cluster is the file's identity: FAT has no nlink,
+    /// so a deleted entry is only recognisable by its slot going dead or
+    /// being reused. `first_cluster` is kept in sync with the entry by every
+    /// write/truncate, so a mismatch means the entry now describes something
+    /// else (or nothing).
+    fn check_live(&self) -> Result<(), u64> {
+        if !self.fs.is_live(self.mount_gen) {
+            return Err(ESTALE);
+        }
+        let sec = self.entry_sector.load(Ordering::SeqCst);
+        let off = self.entry_offset.load(Ordering::SeqCst);
+        match self.fs.live_entry_start(sec, off) {
+            Some(start) if start == self.first_cluster.load(Ordering::SeqCst) => Ok(()),
+            _ => Err(ESTALE),
         }
     }
 }
@@ -1692,6 +1855,7 @@ impl VfatFs {
         if e.attr & ATTR_DIR != 0 {
             Some(Arc::new(VfatDir {
                 fs: fs.clone(),
+                mount_gen: fs.mount_gen,
                 first_cluster: e.first_cluster,
                 is_root: false,
                 parent_cluster: AtomicU32::new(parent_cluster),
@@ -1702,6 +1866,7 @@ impl VfatFs {
         } else {
             Some(Arc::new(VfatFile {
                 fs: fs.clone(),
+                mount_gen: fs.mount_gen,
                 first_cluster: AtomicU32::new(e.first_cluster),
                 parent_cluster: AtomicU32::new(parent_cluster),
                 size: AtomicUsize::new(e.size as usize),
@@ -1731,6 +1896,7 @@ impl FileNode for VfatDir {
         Err(EISDIR)
     }
     fn lookup(&self, name: &str) -> Result<Arc<dyn FileNode>, u64> {
+        self.check_live()?;
         let img = self.fs.read_dir_image(self.first_cluster)?;
         let e = find_entry(&img, name).ok_or(ENOENT)?;
         self.fs
@@ -1745,6 +1911,7 @@ impl FileNode for VfatDir {
         _uid: u32,
         _gid: u32,
     ) -> Result<Arc<dyn FileNode>, u64> {
+        self.check_live()?;
         self.fs.writable()?;
         validate_name(name)?;
         if self.attr & ATTR_RO != 0 {
@@ -1848,6 +2015,7 @@ impl FileNode for VfatDir {
         if is_dir {
             Ok(Arc::new(VfatDir {
                 fs: self.fs.clone(),
+                mount_gen: self.fs.mount_gen,
                 first_cluster: dir_cluster,
                 is_root: false,
                 parent_cluster: AtomicU32::new(self.first_cluster),
@@ -1858,6 +2026,7 @@ impl FileNode for VfatDir {
         } else {
             Ok(Arc::new(VfatFile {
                 fs: self.fs.clone(),
+                mount_gen: self.fs.mount_gen,
                 first_cluster: AtomicU32::new(0),
                 parent_cluster: AtomicU32::new(self.first_cluster),
                 size: AtomicUsize::new(0),
@@ -1871,6 +2040,12 @@ impl FileNode for VfatDir {
         Err(EISDIR)
     }
     fn stat(&self) -> Stat {
+        // `stat` has no errno channel: a stale node reports an empty Stat
+        // (mode 0, nlink 0) rather than metadata from a chain it no longer
+        // owns. Callers that need the error use a fallible operation.
+        if self.check_live().is_err() {
+            return Stat::default();
+        }
         let mut st = Stat::default();
         st.st_mode = VfatFs::dir_mode(self.attr);
         st.st_nlink = 2;
@@ -1895,7 +2070,13 @@ impl FileNode for VfatDir {
                     u16::from_le_bytes([e[14], e[15]]),
                 ) as u64;
             }
-            st.st_ino = ((self.parent_cluster.load(Ordering::SeqCst) as u64) << 32) | (off as u64);
+            // (sector, offset) names one directory slot exactly (offset is
+            // < 512), so it is unique across the volume on its own. The old
+            // parent<<32|offset packing collided for two entries at the same
+            // within-sector offset in different sectors of one directory --
+            // the (st_dev, st_ino) alias the per-mount dev_id above exists to
+            // prevent (glibc's loader dedups loaded objects on the pair).
+            st.st_ino = (sec << 9) | off as u64;
         }
         // nlink = 2 + subdirectories; blocks = the directory's own chain.
         if let Ok(img) = self.fs.read_dir_image(self.first_cluster) {
@@ -1915,13 +2096,37 @@ impl FileNode for VfatDir {
         0
     }
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
+        self.check_live()?;
         let img = self.fs.read_dir_image(self.first_cluster)?;
         Ok(parse_entries(&img)
             .into_iter()
             .map(|e| (e.name, e.attr & ATTR_DIR != 0))
             .collect())
     }
+    /// The FAT attribute byte is the type: directories have ATTR_DIR, every
+    /// other live entry is a regular file (FAT has no symlinks/devices; the
+    /// volume label is already skipped by `parse_entries`). Overriding the
+    /// trait's default matters twice: the default resolves each entry with
+    /// `lookup`, and every VFAT lookup re-reads the whole directory cluster
+    /// chain from disk (O(n^2) sectors for one getdents), and for an entry
+    /// whose lookup fails it can only report DT_UNKNOWN.
+    fn list_dir_types(&self) -> Result<Vec<(String, u8)>, u64> {
+        self.check_live()?;
+        let img = self.fs.read_dir_image(self.first_cluster)?;
+        Ok(parse_entries(&img)
+            .into_iter()
+            .map(|e| {
+                let dt = if e.attr & ATTR_DIR != 0 {
+                    crate::fs::dirent::DT_DIR
+                } else {
+                    crate::fs::dirent::DT_REG
+                };
+                (e.name, dt)
+            })
+            .collect())
+    }
     fn unlink(&self, name: &str) -> Result<(), u64> {
+        self.check_live()?;
         self.fs.writable()?;
         if name.is_empty() || name == "." || name == ".." {
             return Err(EINVAL);
@@ -1950,6 +2155,7 @@ impl FileNode for VfatDir {
         new_name: &str,
         target_parent_cluster: Option<u32>,
     ) -> Result<(), u64> {
+        self.check_live()?;
         if self.is_root {
             return Err(EBUSY);
         }
@@ -1998,6 +2204,7 @@ impl FileNode for VfatDir {
         Ok(())
     }
     fn set_times(&self, atime: Option<(i64, u32)>, mtime: Option<(i64, u32)>) -> Result<(), u64> {
+        self.check_live()?;
         if self.is_root {
             return Ok(());
         }
@@ -2040,6 +2247,7 @@ fn self_name_at(fs: &VfatFs, sector: u64, offset: usize) -> String {
 
 impl FileNode for VfatFile {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        self.check_live()?;
         let size = self.size.load(Ordering::SeqCst);
         if offset >= size || buf.is_empty() {
             return Ok(0);
@@ -2080,6 +2288,7 @@ impl FileNode for VfatFile {
         Ok(done)
     }
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
+        self.check_live()?;
         self.fs.write_wrap(self, offset, buf)
     }
     fn lookup(&self, _: &str) -> Result<Arc<dyn FileNode>, u64> {
@@ -2096,9 +2305,15 @@ impl FileNode for VfatFile {
         Err(ENOTDIR)
     }
     fn truncate(&self, size: usize) -> Result<(), u64> {
+        self.check_live()?;
         self.fs.truncate_wrap(self, size)
     }
     fn stat(&self) -> Stat {
+        // No errno channel here (see VfatDir::stat): a stale node reports an
+        // empty Stat instead of metadata from a chain it no longer owns.
+        if self.check_live().is_err() {
+            return Stat::default();
+        }
         let mut st = Stat::default();
         st.st_mode = VfatFs::file_mode(self.attr);
         st.st_nlink = 1;
@@ -2107,7 +2322,9 @@ impl FileNode for VfatFile {
         st.st_dev = self.fs.dev_id;
         let sec = self.entry_sector.load(Ordering::SeqCst);
         let off = self.entry_offset.load(Ordering::SeqCst);
-        st.st_ino = ((self.parent_cluster.load(Ordering::SeqCst) as u64) << 32) | (off as u64);
+        // Same slot identity as VfatDir::stat: (sector, offset) is unique
+        // across the volume, so (st_dev, st_ino) is unique by construction.
+        st.st_ino = (sec << 9) | off as u64;
         if let Some(e) = self.fs.read_entry(sec, off) {
             st.st_mode = VfatFs::file_mode(e[11]);
             st.st_atime = fat_to_unix(u16::from_le_bytes([e[18], e[19]]), 0) as u64;
@@ -2144,6 +2361,7 @@ impl FileNode for VfatFile {
         new_name: &str,
         target_parent_cluster: Option<u32>,
     ) -> Result<(), u64> {
+        self.check_live()?;
         let leaf = new_name
             .trim_end_matches('/')
             .rsplit('/')
@@ -2186,6 +2404,7 @@ impl FileNode for VfatFile {
         Ok(())
     }
     fn set_times(&self, atime: Option<(i64, u32)>, mtime: Option<(i64, u32)>) -> Result<(), u64> {
+        self.check_live()?;
         let sec = self.entry_sector.load(Ordering::SeqCst);
         let off = self.entry_offset.load(Ordering::SeqCst);
         self.fs.mark_dirty();
@@ -2225,10 +2444,15 @@ impl Filesystem for VfatFilesystem {
     }
     fn mount(&self, source: MountSource, flags: u64) -> Result<Arc<dyn FileNode>, u64> {
         let ro_flag = flags & crate::fs::mount::MS_RDONLY != 0;
-        let (reader, read_only): (Arc<dyn SectorReader>, bool) = match source {
-            MountSource::Block => (Arc::new(crate::fs::reader::GlobalReader), ro_flag),
+        let (reader, read_only, backing): (Arc<dyn SectorReader>, bool, BackingId) = match source {
+            MountSource::Block => (
+                Arc::new(crate::fs::reader::GlobalReader),
+                ro_flag,
+                BackingId::BLOCK,
+            ),
             MountSource::File(node) => {
                 let size = node.size() as u64;
+                let backing = BackingId::file(&node);
                 // FileReader writes through to the backing file (see
                 // fs/reader.rs), so a loopback-file mount honors the
                 // caller's MS_RDONLY flag exactly like a block-device
@@ -2236,15 +2460,16 @@ impl Filesystem for VfatFilesystem {
                 (
                     Arc::new(crate::fs::reader::FileReader::new(node, size)),
                     ro_flag,
+                    backing,
                 )
             }
             _ => return Err(EINVAL),
         };
-        let fs = Arc::new(
-            VfatFs::open(reader)
-                .ok_or(EINVAL)?
-                .with_read_only(read_only),
-        );
+        // Only after the image proved mountable: a failed mount must not
+        // invalidate the instance that is already mounted.
+        let fs = VfatFs::open(reader).ok_or(EINVAL)?.with_read_only(read_only);
+        let (mount_gen, live_gen) = register_mount(backing);
+        let fs = Arc::new(fs.with_mount_identity(mount_gen, live_gen));
         *crate::fs::MOUNTED_VFAT.lock() = Some(fs.clone());
         Ok(Arc::new(VfatDir::root(fs)))
     }

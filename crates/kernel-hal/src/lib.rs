@@ -20,6 +20,10 @@ pub type VirtAddr = u64;
 
 /// Result of one CPUID leaf (`eax/ebx/ecx/edx`), owned by the HAL so
 /// both sides of the seam agree without sharing a kernel type.
+///
+/// `kernel-arch`'s raw `cpuid` re-exports this same type, so the x86_64
+/// instruction wrapper and the `KernelOps` service cannot drift into two
+/// layout-identical copies.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuidResult {
     pub eax: u32,

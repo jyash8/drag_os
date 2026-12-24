@@ -1,10 +1,15 @@
 [workspace]
 members = [
     "crates/kernel",
+    "crates/kernel-sync",
+    "crates/kernel-ipc",
+    "crates/kernel-sched",
+    "crates/kernel-drivers",
     "crates/tools",
     "crates/fs-core",
     "crates/kernel-spec",
     "crates/kernel-hal",
+    "crates/kernel-arch",
     "crates/hwmon",
     "crates/drivers-net",
     "crates/linuxkpi",

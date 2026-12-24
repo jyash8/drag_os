@@ -89,7 +89,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::interrupts::interrupts_enabled;
 
 /// Mirror of `work_func_t` in `include/linux/workqueue.h`.

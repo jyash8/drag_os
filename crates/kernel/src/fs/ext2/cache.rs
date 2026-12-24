@@ -2,7 +2,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::arch::sync::spinlock::{SleepMutex, SpinLock};
+use crate::sync::spinlock::{SleepMutex, SpinLock};
 use crate::fs::reader::SectorReader;
 
 // 4096 blocks * 4KiB = 16 MiB cache. In a 2GB RAM system with a 256 MiB kernel heap,

@@ -58,7 +58,7 @@ use alloc::vec::Vec;
 
 use shared::memory::address::{PAGE_SIZE, PhysAddr, VirtAddr};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::memory::mmio::{map_device_memory, unmap_device_memory};
 
 /// Physical-to-HHDM translation for `phys_to_virt` (and only that): it is
@@ -393,12 +393,13 @@ pub extern "C" fn memset_io(dst: *mut c_void, value: c_int, count: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn inb(port: u16) -> u8 {
     // SAFETY: caller contract above; the arch primitive is a plain `in`.
-    unsafe { crate::arch::x86_64::io::inb(port) }
+    unsafe { <crate::arch::Current as crate::arch::Arch>::inb(port) }
 }
 
 /// `u16 inw(unsigned short port)` (asm/io.h) — one word from an I/O port.
 #[unsafe(no_mangle)]
 pub extern "C" fn inw(port: u16) -> u16 {
+    // arch-seam: inw is not on trait Arch.
     // SAFETY: caller contract as `inb`.
     unsafe { crate::arch::x86_64::io::inw(port) }
 }
@@ -407,7 +408,7 @@ pub extern "C" fn inw(port: u16) -> u16 {
 #[unsafe(no_mangle)]
 pub extern "C" fn inl(port: u16) -> u32 {
     // SAFETY: caller contract as `inb`.
-    unsafe { crate::arch::x86_64::io::inl(port) }
+    unsafe { <crate::arch::Current as crate::arch::Arch>::inl(port) }
 }
 
 /// `void outb(u8 value, unsigned short port)` (asm/io.h) — one byte to
@@ -415,13 +416,14 @@ pub extern "C" fn inl(port: u16) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn outb(value: u8, port: u16) {
     // SAFETY: caller contract as `inb`.
-    unsafe { crate::arch::x86_64::io::outb(port, value) }
+    unsafe { <crate::arch::Current as crate::arch::Arch>::outb(port, value) }
 }
 
 /// `void outw(u16 value, unsigned short port)` (asm/io.h) — one word to
 /// an I/O port.
 #[unsafe(no_mangle)]
 pub extern "C" fn outw(value: u16, port: u16) {
+    // arch-seam: outw is not on trait Arch.
     // SAFETY: caller contract as `inb`.
     unsafe { crate::arch::x86_64::io::outw(port, value) }
 }
@@ -431,7 +433,7 @@ pub extern "C" fn outw(value: u16, port: u16) {
 #[unsafe(no_mangle)]
 pub extern "C" fn outl(value: u32, port: u16) {
     // SAFETY: caller contract as `inb`.
-    unsafe { crate::arch::x86_64::io::outl(port, value) }
+    unsafe { <crate::arch::Current as crate::arch::Arch>::outl(port, value) }
 }
 
 /// `void ioread16_rep(void *addr, void *buf, unsigned long count)`

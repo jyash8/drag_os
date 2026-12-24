@@ -53,7 +53,7 @@ use core::ffi::{c_int, c_void};
 
 use alloc::collections::BTreeMap;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 const EINVAL: c_int = 22;
 const ENOMEM: c_int = 12;

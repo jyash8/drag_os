@@ -5,4 +5,4 @@
 
 #![allow(unused)]
 
-pub mod fence;
+pub use kernel_drivers::linuxkpi::fence;

@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::VNode;
 
 #[derive(Debug)]

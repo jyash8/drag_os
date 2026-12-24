@@ -225,10 +225,11 @@ machinery (`ptrace_stop`/`ptrace_resume`, job-control park):
   Seccomp early-return paths bypass the exit stop (documented).
 - **`PTRACE_GETFPREGS`/`SETFPREGS`** — copy the 512-byte fxsave image
   to/from the stopped tracee's per-thread FPU buffer.
-- **`PTRACE_SINGLESTEP` remains `EIO`** — there is no #DB/TF path in
-  the kernel (exception vectors panic); implementing it needs a
-  debug-exception handler that converts TF traps into ptrace stops.
-  Documented divergence.
+- **`PTRACE_SINGLESTEP` — FIXED (post-audit)** — implemented via `#DB`/TF:
+  `crates/kernel/src/syscalls/misc.rs:3268,3322,3436-3464` (`PTRACE_SINGLESTEP`
+  arms `X86_EFLAGS_TF`; `ptrace_resume()` clears TF on CONT/SYSCALL/DETACH) and
+  `crates/kernel/src/interrupts.rs:266-287,478-496`. *(was: returned `EIO` with no
+  `#DB`/TF path.)*
 - **Descendant tracing:** traced children inherit the parent's tracer
   *and* its `ptrace_flags` (options follow the tracer relationship), are
   appended to the tracer's wait set so `waitpid` reports their FORK/EXIT
@@ -255,28 +256,50 @@ machinery (`ptrace_stop`/`ptrace_resume`, job-control park):
   under the device lock; converting them to IRQ-driven parking is
   future work alongside MSI-X delivery for the LinuxKPI transport.
 
-## 9. Remaining Ferrite features (not yet ported, prioritized)
+## 9. Remaining Ferrite features
 
-From the 2026-12-08 remaining-features audit, in implementation order
-(ptrace options are done — see §7):
+Refreshed 2026-12-20 against the tree. The 2026-12-08 audit that shaped
+the old priority list was overtaken by the USB, sound, media and net
+ports; per-driver detail lives in `artifacts/ports/` (`MSC-*.md`,
+`SOUND-*.md`, `V4L2-*.md`, `UVC-*.md`).
 
-1. **USB mass storage** — Ferrite `usb/msc.rs` (186 lines) over its
-   xHCI bulk transfers; DragOS xHCI currently supports control +
-   interrupt-IN (HID) only, so bulk endpoint configuration/transfer
-   support is the prerequisite work. QEMU-testable (`usb-storage`).
-2. **Sound completion** — Ferrite `sound/` (HDA, virtio-snd, USB
-   audio, ALSA ctl/pcm ≈ 4 600 lines). DragOS has AC97 + partial HDA.
-   Order: virtio-snd (QEMU `virtio-sound-pci`) and HDA completion
-   (QEMU `intel-hda`) first, USB audio class next, ALSA surface last.
-3. **UVC webcam + V4L2** — Ferrite `usb/uvc.rs` bundles its own V4L2
-   `/dev/video*` layer; DragOS has no V4L2. No QEMU webcam device in
-   the current build, so verification would be compile-only.
-4. **IGC NIC** — Ferrite `net/igc.rs`. No IGC device in this QEMU
-   build to test against; the user's hardware is Realtek (r8169),
-   for which a clean-room minimal driver via LinuxKPI (the
-   virtio-net-oracle pattern) is the better-targeted port.
-5. **NVIDIA modeset** — Ferrite `nvidia/` + `nv_rs/`. Untestable
-   under QEMU (no NVIDIA emulation); defer to a bare-metal phase.
-6. **Dev-only instrumentation** — Ferrite LLVM PGO runtime
-   (`/proc/pgo`) and cycle-counter profiler (`/proc/prof`). Skipped:
-   zero user value.
+### Already covered in DragOS
+
+- **USB mass storage** (Ferrite `usb/msc.rs`) — xHCI bulk transfers,
+  BOT/SCSI and `/dev/sd<a>`; see `artifacts/ports/MSC-*.md`.
+- **Sound** (Ferrite `sound/`) — ALSA core plus AC97, HDA, virtio-snd
+  and USB audio; see `artifacts/ports/SOUND-*.md`.
+- **UVC webcam + V4L2** (Ferrite `usb/uvc.rs` and its V4L2 layer) —
+  V4L2 `/dev/video*`, UVC isochronous capture, testcam and mmap
+  buffers; see `artifacts/ports/V4L2-*.md` and `UVC-HARDEN-IMPL.md`.
+- **IGC NIC** (Ferrite `net/igc.rs`) — Intel I225 in
+  `crates/drivers-net/src/igc.rs`, wired from PCI init; compile-only
+  (no IGC model in QEMU).
+
+### Still missing
+- **Dev-only instrumentation** (Ferrite LLVM PGO runtime `/proc/pgo`) —
+  deliberately skipped, zero user value. (`/proc/prof` is not missing:
+  the cycle-counter profiler was ported to `crates/kernel/src/prof.rs`,
+  feature `prof`, off by default.)
+- **Driver tails** — the remaining-work sections of each driver's IMPL
+  report are authoritative (e.g. MSC latency and SCSI limits, HDA
+  stream IRQs and mixer depth, USB-audio feedback, ALSA timer/seq
+  nodes, UVC hardware-only verification, V4L2 sizing/alt details).
+
+### Deliberate divergences
+
+- **aarch64 port** (`crates/kernel/src/arch/aarch64/mod.rs:128-331`,
+  `unimplemented!` M5–M7 stubs) — deferred by project decision; scaffold
+  only and not part of the x86-64 ABI backlog.
+
+- **NVIDIA modeset** (Ferrite `nvidia/` + `nv_rs/`) - deliberately
+  rejected, not deferred: it cannot be tested without real hardware, and
+  NVIDIA support is planned through the LinuxKPI route instead (the
+  `drm-kpi`/`nvidia` scoping work; `nvdriver` is the Rust reference
+  implementation). Intel, the nearer target, is scoped in
+  `artifacts/intel-gpu/SCOPE.md` (xe with `DISPLAY=n` before i915).
+
+- See §8 for the kept divergences (OOM panic, `flock` on non-regular
+  files, `/proc/kmsg` snapshot, VFAT scope, synchronous virtio waits).
+- kexec (320 `kexec_file_load`) remains unimplemented by project
+  decision (see the document intro).

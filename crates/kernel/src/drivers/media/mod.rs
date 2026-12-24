@@ -21,7 +21,7 @@ pub mod videodev;
 
 use alloc::sync::Arc;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::errno::*;
 
 /// Fixed registry capacity. Like the input-device and sound-card tables, the

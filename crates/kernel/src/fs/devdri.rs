@@ -13,7 +13,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::arch::x86_64::syscalls::{Stat, EINVAL, EISDIR, ENOENT, ENOTDIR};
+use crate::syscalls::Stat;
+use crate::errno::sys::{EINVAL, EISDIR, ENOENT, ENOTDIR};
 use crate::fs::dirent::{DT_CHR, DT_DIR};
 use crate::fs::vfs::FileNode;
 

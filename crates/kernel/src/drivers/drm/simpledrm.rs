@@ -31,7 +31,7 @@ use super::types::{
     DrmModeResolution, DrmPlaneState, FirmwareFb,
 };
 use super::GLOBAL_DRM;
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// The firmware framebuffer captured at registration.
 ///

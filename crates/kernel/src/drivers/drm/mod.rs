@@ -23,12 +23,10 @@ pub mod syncobj;
 pub mod resv;
 pub mod types;
 pub mod virtgpu;
-pub mod virtgpu_display;
-pub mod virtgpu_drv;
-pub mod virtgpu_fence;
-pub mod virtgpu_gem;
+pub use kernel_drivers::drm::{
+    virtgpu_display, virtgpu_drv, virtgpu_fence, virtgpu_gem, virtgpu_object,
+};
 pub mod virtgpu_ioctl;
-pub mod virtgpu_object;
 pub mod virtgpu_plane;
 pub mod virtgpu_submit;
 pub mod virtgpu_vq;
@@ -38,8 +36,8 @@ use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::{PAGE_SIZE, PhysAddr};
 use shared::memory::allocator::FrameAllocator;
 
-use crate::arch::sync::spinlock::SpinLock;
-use crate::arch::x86_64::syscalls::EBADF;
+use crate::sync::spinlock::SpinLock;
+use crate::syscalls::EBADF;
 use crate::fs::vfs::VNode;
 use crate::memory::FRAME_ALLOCATOR;
 use crate::tasks::{current_thread, set_current_thread};
@@ -156,6 +154,147 @@ const _: () = assert!(DRM_IOCTL_MODE_GETFB == 0xC01C64AD);
 const _: () = assert!(DRM_IOCTL_MODE_GETFB2 == 0xC06864CE);
 const _: () = assert!(DRM_IOCTL_MODE_CLOSEFB == 0xC00864D0);
 const _: () = assert!(DRM_IOCTL_MODE_OBJ_SETPROPERTY == 0xC01864BA);
+
+// ── Legacy core / lease requests not (yet) exported by `drm-uapi` ───────────
+//
+// Same rule as the block above: every number is the `_IOC` encoding of the
+// real payload struct, pinned to the value `<drm/drm.h>` / `<drm/drm_mode.h>`
+// expands to (verified with the C preprocessor against the host headers).
+// When `drm-uapi` grows them, move this block there and delete it -- never
+// hand-write the hex literal at a use site (AGENTS §0).
+
+/// `_IOR('d', nr, size)` -- read-only direction (GET_MAGIC).
+const fn ioc_r(nr: u32, size: u32) -> u64 {
+    ((IOC_READ << IOC_DIRSHIFT)
+        | ((b'd' as u32) << IOC_TYPESHIFT)
+        | (nr << IOC_NRSHIFT)
+        | (size << IOC_SIZESHIFT)) as u64
+}
+
+/// `struct drm_unique` (`<drm/drm.h>`): buffer capacity + userspace pointer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmUnique {
+    unique_len: usize,
+    unique: u64,
+}
+
+/// `struct drm_auth` (`<drm/drm.h>`): one magic.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmAuth {
+    magic: u32,
+}
+
+/// `struct drm_gem_flink` (`<drm/drm.h>`): handle in, global name out.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmGemFlink {
+    handle: u32,
+    name: u32,
+}
+
+/// `struct drm_gem_open` (`<drm/drm.h>`): global name in, handle + size out.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmGemOpen {
+    name: u32,
+    handle: u32,
+    size: u64,
+}
+
+/// `struct drm_mode_connector_set_property` (`<drm/drm_mode.h>`): the legacy
+/// MODE_SETPROPERTY payload. `value` is `__u64`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeConnectorSetProperty {
+    value: u64,
+    prop_id: u32,
+    connector_id: u32,
+}
+
+/// `struct drm_mode_create_lease` (`<drm/drm_mode.h>`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeCreateLease {
+    object_ids: u64,
+    object_count: u32,
+    flags: u32,
+    lessee_id: u32,
+    fd: u32,
+}
+
+/// `struct drm_mode_list_lessees` (`<drm/drm_mode.h>`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeListLessees {
+    count_lessees: u32,
+    pad: u32,
+    lessees_ptr: u64,
+}
+
+/// `struct drm_mode_get_lease` (`<drm/drm_mode.h>`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeGetLease {
+    count_objects: u32,
+    pad: u32,
+    objects_ptr: u64,
+}
+
+/// `struct drm_mode_revoke_lease` (`<drm/drm_mode.h>`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeRevokeLease {
+    lessee_id: u32,
+}
+
+const DRM_IOCTL_GET_UNIQUE: u64 = ioc_rw(0x01, core::mem::size_of::<DrmUnique>() as u32);
+const DRM_IOCTL_GET_MAGIC: u64 = ioc_r(0x02, core::mem::size_of::<DrmAuth>() as u32);
+const DRM_IOCTL_GEM_FLINK: u64 = ioc_rw(0x0a, core::mem::size_of::<DrmGemFlink>() as u32);
+const DRM_IOCTL_GEM_OPEN: u64 = ioc_rw(0x0b, core::mem::size_of::<DrmGemOpen>() as u32);
+const DRM_IOCTL_MODE_SETPROPERTY: u64 =
+    ioc_rw(0xAB, core::mem::size_of::<DrmModeConnectorSetProperty>() as u32);
+const DRM_IOCTL_MODE_CREATE_LEASE: u64 =
+    ioc_rw(0xC6, core::mem::size_of::<DrmModeCreateLease>() as u32);
+const DRM_IOCTL_MODE_LIST_LESSEES: u64 =
+    ioc_rw(0xC7, core::mem::size_of::<DrmModeListLessees>() as u32);
+const DRM_IOCTL_MODE_GET_LEASE: u64 =
+    ioc_rw(0xC8, core::mem::size_of::<DrmModeGetLease>() as u32);
+const DRM_IOCTL_MODE_REVOKE_LEASE: u64 =
+    ioc_rw(0xC9, core::mem::size_of::<DrmModeRevokeLease>() as u32);
+
+const _: () = assert!(DRM_IOCTL_GET_UNIQUE == 0xC0106401);
+const _: () = assert!(DRM_IOCTL_GET_MAGIC == 0x80046402);
+const _: () = assert!(DRM_IOCTL_GEM_FLINK == 0xC008640A);
+const _: () = assert!(DRM_IOCTL_GEM_OPEN == 0xC010640B);
+const _: () = assert!(DRM_IOCTL_MODE_SETPROPERTY == 0xC01064AB);
+const _: () = assert!(DRM_IOCTL_MODE_CREATE_LEASE == 0xC01864C6);
+const _: () = assert!(DRM_IOCTL_MODE_LIST_LESSEES == 0xC01064C7);
+const _: () = assert!(DRM_IOCTL_MODE_GET_LEASE == 0xC01064C8);
+const _: () = assert!(DRM_IOCTL_MODE_REVOKE_LEASE == 0xC00464C9);
+
+// ── DRM capability numbers not (yet) exported by the `drm-uapi` crate ────────
+//
+// Same rule as the ioctl numbers above: named after the `<drm/drm.h>` macro,
+// never a bare literal at the use site. Values checked against the host's
+// `/usr/include/drm/drm.h` (0x6, 0x7, 0x8, 0x9, 0x10, 0x11). When `drm-uapi`
+// grows them, move this block there and delete it.
+const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+const DRM_CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
+const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
+const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
+const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+const DRM_CAP_PAGE_FLIP_TARGET: u64 = 0x11;
+
+/// Maximum cursor image extent.
+///
+/// The cursor plane is created with exactly this size (`drm_init` below) and
+/// `DRM_CAP_CURSOR_WIDTH`/`HEIGHT` report it, so the plane list and the
+/// capability cannot disagree. Linux reports `mode_config.cursor_width/height`
+/// and defaults to 64 when a driver set nothing (`drm_mode_getcap`).
+const CURSOR_MAX_W: u32 = 64;
+const CURSOR_MAX_H: u32 = 64;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -637,15 +776,19 @@ static DRM_EVENTS: SpinLock<alloc::collections::VecDeque<DrmEventVblank>> =
 /// matches what a client expects: a vblank per frame, plus the completion for
 /// the flip it was waiting on.
 pub fn queue_flip_event(crtc_id: u32, user_data: u64) {
-    let ns = crate::time::realtime_nanos();
+    // CLOCK_MONOTONIC, matching DRM_CAP_TIMESTAMP_MONOTONIC = 1 (Linux fills
+    // drm_event_vblank from ktime_get, not ktime_get_real). This used to read
+    // realtime_nanos -- a wall clock that an NTP step can move backwards,
+    // which a compositor using the timestamp for frame pacing cannot use.
+    let ns = crate::time::monotonic_nanos_precise();
     static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
     let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     {
         let mut q = DRM_EVENTS.lock();
         if q.len() < 64 {
             let len = core::mem::size_of::<DrmEventVblank>() as u32;
-            let tv_sec = (ns.div_euclid(1_000_000_000) as u64) as u32;
-            let tv_usec = ns.rem_euclid(1_000_000_000) as u32 / 1000;
+            let tv_sec = (ns / 1_000_000_000) as u32;
+            let tv_usec = ((ns % 1_000_000_000) / 1000) as u32;
             // VBLANK first: it is what drives the compositor's slot release, and
             // a client draining events in order should make progress on buffer
             // recycling before it handles the completion it is waiting on.
@@ -737,6 +880,37 @@ pub fn drm_init() {
     // Build-time display offset (DRAGOS_SCANOUT_OFF), default 0,0.
     virtgpu_plane::init_scanout_offset();
 
+    // `dev->unique` for GET_UNIQUE, captured once here (Linux fills it from
+    // the bus at drm_dev_register): the virtio-gpu PCI location in Linux's
+    // "pci:domain:bus:slot.func" form, or the platform name for simpledrm.
+    // Captured at init, not per ioctl: concurrent PCI config cycles from two
+    // CPUs are not atomic, and this value never changes after boot.
+    {
+        let gpu_present = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().is_some();
+        let addr = if gpu_present {
+            crate::arch::x86_64::pci::find_device(
+                crate::drivers::virtio::gpu::VIRTIO_GPU_VENDOR_ID,
+                crate::drivers::virtio::gpu::VIRTIO_GPU_DEVICE_ID,
+            )
+        } else {
+            None
+        };
+        let unique: alloc::string::String = match addr {
+            Some(a) => alloc::format!(
+                "pci:0000:{:02x}:{:02x}.{:x}",
+                a.bus, a.device, a.function
+            ),
+            // GPU present but not found on the bus (cannot happen when
+            // GLOBAL_VIRTIO_GPU is set) -- still unique per driver.
+            None if gpu_present => alloc::string::String::from("virtio_gpu"),
+            None => alloc::string::String::from("platform:simpledrm"),
+        };
+        let mut u = DRM_UNIQUE.lock();
+        let n = unique.as_bytes().len().min(u.buf.len());
+        u.buf[..n].copy_from_slice(&unique.as_bytes()[..n]);
+        u.len = n;
+    }
+
     // Driver preference: VirtIO-GPU when present, else the firmware
     // framebuffer via simpledrm. `probe` only answers `Available` while no
     // GPU driver owns the card, so this never shadows the virtio path.
@@ -779,6 +953,11 @@ pub fn drm_init() {
     // EDID detailed-timings block into a mode list is a larger job; the native
     // descriptor is enough to stop anchoring on GOP, and it is the value Linux
     // also prefers.
+    //
+    // The blob itself is kept: Linux exposes the display's EDID as the
+    // connector's EDID property, so the bytes the host returned are also
+    // stored as a property blob below.
+    let mut edid_bytes: Option<alloc::vec::Vec<u8>> = None;
     let edid_native: Option<(u32, u32)> = {
         let mut g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
         match g.as_mut() {
@@ -803,6 +982,7 @@ pub fn drm_init() {
                                 "[drm] EDID: {} bytes, native descriptor {}x{}",
                                 n, w, h
                             );
+                            edid_bytes = Some(buf[..n].to_vec());
                             if w != 0 && h != 0 { Some((w, h)) } else { None }
                         }
                         Some(n) => {
@@ -928,6 +1108,18 @@ pub fn drm_init() {
         modes: DrmDevice::add_standard_modes(fb_w, fb_h),
     });
 
+    // Expose the EDID the display reported as the connector's EDID blob
+    // property (Linux `drm_connector_attach_edid_property` +
+    // `drm_connector_update_edid_property`). The blob lives as long as the
+    // device: in Linux the connector's property holds a reference to it, so
+    // DESTROYPROPBLOB cannot free it while attached (handle_destroy_prop_blob
+    // keeps it for the same reason).
+    if let Some(bytes) = edid_bytes {
+        let blob_id = dev.alloc_id();
+        dev.property_blobs.insert(blob_id, bytes);
+        CONNECTOR_EDID_BLOB.store(blob_id, Ordering::Relaxed);
+    }
+
     // Primary plane id=4
     let primary_plane_id = dev.alloc_id();
     dev.planes.push(DrmPlaneState {
@@ -961,12 +1153,12 @@ pub fn drm_init() {
         fb_id: 0,
         crtc_x: 0,
         crtc_y: 0,
-        crtc_w: 64,
-        crtc_h: 64,
+        crtc_w: CURSOR_MAX_W,
+        crtc_h: CURSOR_MAX_H,
         src_x: 0,
         src_y: 0,
-        src_w: 64 << 16,
-        src_h: 64 << 16,
+        src_w: CURSOR_MAX_W << 16,
+        src_h: CURSOR_MAX_H << 16,
         possible_crtcs: 1 << 0,
         plane_type: DRM_PLANE_TYPE_CURSOR,
         formats: alloc::vec![DRM_FORMAT_ARGB8888],
@@ -1105,7 +1297,9 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
             | DRM_IOCTL_MODE_MAP_DUMB
             | DRM_IOCTL_MODE_DESTROY_DUMB
             | DRM_IOCTL_MODE_CURSOR
-            | DRM_IOCTL_MODE_DIRTYFB => return crate::arch::x86_64::syscalls::EACCES,
+            | DRM_IOCTL_MODE_CURSOR2
+            | DRM_IOCTL_MODE_SETPROPERTY
+            | DRM_IOCTL_MODE_DIRTYFB => return crate::syscalls::EACCES,
             _ => {}
         }
     }
@@ -1117,25 +1311,55 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
     if is_virtgpu_only_ioctl(cmd32) {
         let gpu_present = { crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().is_some() };
         if !gpu_present {
-            return crate::arch::x86_64::syscalls::ENOTTY;
+            return crate::syscalls::ENOTTY;
+        }
+    }
+    // Lessee files are restricted like Linux's `drm_ioctl_permit`: a lease
+    // holder may drive the objects it leased but not administer the device.
+    if is_lessee(file_id) {
+        if is_revoked_lessee(file_id) {
+            // A revoked lease keeps the fd open but useless (Linux tears the
+            // lessee master down). Introspection stays available.
+            if !matches!(cmd32, DRM_IOCTL_VERSION | DRM_IOCTL_GET_CAP) {
+                return crate::syscalls::EACCES;
+            }
+        } else if matches!(
+            cmd32,
+            DRM_IOCTL_SET_MASTER
+                | DRM_IOCTL_DROP_MASTER
+                | DRM_IOCTL_AUTH_MAGIC
+                | DRM_IOCTL_MODE_CREATE_LEASE
+                | DRM_IOCTL_MODE_LIST_LESSEES
+                | DRM_IOCTL_MODE_REVOKE_LEASE
+        ) {
+            return crate::syscalls::EACCES;
         }
     }
     let ret = match cmd32 {
         DRM_IOCTL_VERSION => handle_version(argp),
+        DRM_IOCTL_GET_UNIQUE => handle_get_unique(argp),
+        DRM_IOCTL_GET_MAGIC => handle_get_magic(argp, file_id),
         DRM_IOCTL_GET_CAP => handle_get_cap(argp),
         DRM_IOCTL_SET_CLIENT_CAP => handle_set_client_cap(argp),
         DRM_IOCTL_SET_MASTER => handle_set_master(argp, file_id),
         DRM_IOCTL_DROP_MASTER => handle_drop_master(argp, file_id),
         DRM_IOCTL_AUTH_MAGIC => handle_auth_magic(argp, file_id),
-        DRM_IOCTL_MODE_GETRESOURCES => handle_get_resources(argp),
+        DRM_IOCTL_GEM_FLINK => handle_gem_flink(argp, file_id),
+        DRM_IOCTL_GEM_OPEN => handle_gem_open(argp, file_id),
+        DRM_IOCTL_MODE_SETPROPERTY => handle_mode_set_property(argp, file_id),
+        DRM_IOCTL_MODE_CREATE_LEASE => handle_create_lease(argp, file_id, minor),
+        DRM_IOCTL_MODE_LIST_LESSEES => handle_list_lessees(argp, file_id),
+        DRM_IOCTL_MODE_GET_LEASE => handle_get_lease(argp, file_id),
+        DRM_IOCTL_MODE_REVOKE_LEASE => handle_revoke_lease(argp, file_id),
+        DRM_IOCTL_MODE_GETRESOURCES => handle_get_resources(argp, file_id),
         DRM_IOCTL_MODE_GETCRTC => handle_get_crtc(argp),
         DRM_IOCTL_MODE_SETCRTC => handle_set_crtc(argp),
         DRM_IOCTL_MODE_GETENCODER => handle_get_encoder(argp),
         DRM_IOCTL_MODE_GETCONNECTOR => handle_get_connector(argp),
-        DRM_IOCTL_MODE_GETGAMMA => crate::arch::x86_64::syscalls::ENOTTY,
-        DRM_IOCTL_MODE_SETGAMMA => crate::arch::x86_64::syscalls::ENOTTY,
-        DRM_IOCTL_MODE_OBJ_GETPROPERTIES => handle_obj_get_properties(argp),
-        DRM_IOCTL_MODE_OBJ_SETPROPERTY => handle_obj_set_property(argp),
+        DRM_IOCTL_MODE_GETGAMMA => handle_get_gamma(argp),
+        DRM_IOCTL_MODE_SETGAMMA => handle_set_gamma(argp),
+        DRM_IOCTL_MODE_OBJ_GETPROPERTIES => handle_obj_get_properties(argp, file_id),
+        DRM_IOCTL_MODE_OBJ_SETPROPERTY => handle_obj_set_property(argp, file_id),
         DRM_IOCTL_MODE_GETPROPERTY => handle_get_property(argp),
         DRM_IOCTL_MODE_GETPROPBLOB => handle_get_prop_blob(argp),
         DRM_IOCTL_MODE_CREATEPROPBLOB => handle_create_prop_blob(argp),
@@ -1152,6 +1376,7 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
         DRM_IOCTL_MODE_PAGE_FLIP => handle_page_flip(argp),
         DRM_IOCTL_MODE_DIRTYFB => handle_dirtyfb(argp),
         DRM_IOCTL_MODE_CURSOR => handle_mode_cursor(argp, file_id),
+        DRM_IOCTL_MODE_CURSOR2 => handle_mode_cursor2(argp, file_id),
         DRM_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(argp, file_id),
         DRM_IOCTL_MODE_MAP_DUMB => handle_map_dumb(argp, file_id),
         DRM_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(argp, file_id),
@@ -1199,6 +1424,15 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
             // libdrm report "Invalid argument" for requests that were in fact
             // simply not supported, which sent clients down the wrong
             // recovery path.
+            //
+            // WAIT_VBLANK is deliberately in this set even though
+            // virtgpu::handle_wait_vblank exists and is unit-tested: its
+            // sequence/timestamp come from `record_vblank`, which is only
+            // called from unit tests (drivers/virtio/gpu.rs), so in
+            // production it would answer sequence 0 / time 0 forever. A
+            // client that waits on the sequence would spin or mis-pace; the
+            // honest answer is ENOTTY until a real vblank source exists.
+            //
             // Log the payload too: the request number alone does not identify
             // the call. But read it through `vr`, which validates the userspace
             // range first -- an unhandled ioctl can carry a NULL or bogus
@@ -1217,7 +1451,7 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
                 "[DRM] UNHANDLED IOCTL cmd={:#x} argp={:#x} payload={payload:?} -> ENOTTY",
                 other, argp
             );
-            crate::arch::x86_64::syscalls::ENOTTY
+            crate::syscalls::ENOTTY
         }
     };
     ret
@@ -1268,12 +1502,303 @@ pub const PROP_SRC_H: u32 = 11;
 pub const PROP_ACTIVE: u32 = 12;
 pub const PROP_MODE_ID: u32 = 13;
 pub const PROP_IN_FENCE_FD: u32 = 14;
+/// Hotspot properties (`drm_plane_create_hotspot_properties` in upstream):
+/// the active pixel inside a cursor image, fed by `MODE_CURSOR2` and the
+/// atomic plane state. Next free ids after IN_FENCE_FD.
+pub const PROP_HOTSPOT_X: u32 = 15;
+pub const PROP_HOTSPOT_Y: u32 = 16;
 
-fn handle_obj_get_properties(argp: u64) -> u64 {
+/// Per-plane cursor hotspot (`drm_plane_state.hotspot_x/y`).
+///
+/// `DrmPlaneState` lives in `types.rs` and carries no hotspot fields, so the
+/// state is kept here keyed by plane id. Lock order: `GLOBAL_DRM` first, this
+/// leaf second -- every access (property get/set, atomic parse) already runs
+/// under `GLOBAL_DRM`, and no path takes it before `GLOBAL_DRM`. Four slots
+/// cover the two planes this driver exposes.
+static PLANE_HOTSPOT: SpinLock<[(u32, u32, u32); 4]> =
+    SpinLock::named("PLANE_HOTSPOT", [(0, 0, 0); 4]);
+
+/// `(hot_x, hot_y)` currently stored for `plane_id`.
+fn hotspot_get(plane_id: u32) -> (u32, u32) {
+    let t = PLANE_HOTSPOT.lock();
+    match t.iter().find(|e| e.0 == plane_id) {
+        Some(e) => (e.1, e.2),
+        None => (0, 0),
+    }
+}
+
+/// Apply a hotspot update and return the resulting pair.
+///
+/// `None` leaves that coordinate unchanged. Values are clamped to the signed
+/// range the property advertises: the wire value is a `u64`, but the kernel
+/// type is `__s32`, so a negative hotspot arrives as a huge `u64`.
+fn hotspot_apply(plane_id: u32, hot_x: Option<u32>, hot_y: Option<u32>) -> (u32, u32) {
+    let mut t = PLANE_HOTSPOT.lock();
+    let slot = match t.iter().position(|e| e.0 == plane_id) {
+        Some(i) => Some(i),
+        None => t.iter().position(|e| e.0 == 0),
+    };
+    let Some(i) = slot else { return (0, 0) };
+    if t[i].0 != plane_id {
+        t[i] = (plane_id, 0, 0);
+    }
+    if let Some(x) = hot_x {
+        t[i].1 = x.min(i32::MAX as u32);
+    }
+    if let Some(y) = hot_y {
+        t[i].2 = y.min(i32::MAX as u32);
+    }
+    (t[i].1, t[i].2)
+}
+
+// ── Plane FB_DAMAGE_CLIPS state ──────────────────────────────────────────────
+
+/// Per-plane `FB_DAMAGE_CLIPS` blob id (0 = no damage information, which
+/// means "full damage").
+///
+/// `DrmPlaneState` (`types.rs`) carries no field for it, so it is kept here
+/// keyed by plane id -- the same pattern as `PLANE_HOTSPOT`. Lock order:
+/// `GLOBAL_DRM` first, this leaf second -- every access (property get/set,
+/// atomic parse/commit, blob destroy) already runs under `GLOBAL_DRM`, and no
+/// path takes this before it.
+static PLANE_DAMAGE_CLIPS: SpinLock<[(u32, u32); 4]> =
+    SpinLock::named("PLANE_DAMAGE_CLIPS", [(0, 0); 4]);
+
+/// Current `FB_DAMAGE_CLIPS` blob id for `plane_id`.
+fn damage_clips_get(plane_id: u32) -> u32 {
+    let t = PLANE_DAMAGE_CLIPS.lock();
+    match t.iter().find(|e| e.0 == plane_id) {
+        Some(e) => e.1,
+        None => 0,
+    }
+}
+
+/// Store a new `FB_DAMAGE_CLIPS` blob id for `plane_id`; returns the value now
+/// in effect.
+fn damage_clips_set(plane_id: u32, blob_id: u32) -> u32 {
+    let mut t = PLANE_DAMAGE_CLIPS.lock();
+    let slot = match t.iter().position(|e| e.0 == plane_id) {
+        Some(i) => Some(i),
+        None => t.iter().position(|e| e.0 == 0),
+    };
+    let Some(i) = slot else { return blob_id };
+    if t[i].0 != plane_id {
+        t[i] = (plane_id, 0);
+    }
+    t[i].1 = blob_id;
+    t[i].1
+}
+
+/// Drop every plane reference to `blob_id`, returning how many were cleared.
+///
+/// Called from `DESTROYPROPBLOB`. Linux's blob has a refcount and the plane
+/// state keeps its own reference, so a client destroying its id does not free
+/// a blob still committed on a plane. There is no blob refcount here, so the
+/// plane state is cleared first: 0 means "no damage information" = full
+/// damage, which is always safe, and no plane is left naming a freed blob.
+fn damage_clips_forget(blob_id: u32) -> usize {
+    let mut n = 0;
+    let mut t = PLANE_DAMAGE_CLIPS.lock();
+    for e in t.iter_mut() {
+        if blob_id != 0 && e.1 == blob_id {
+            e.1 = 0;
+            n += 1;
+        }
+    }
+    n
+}
+
+// ── Connector properties: EDID blob, DPMS, scaling mode ─────────────────────
+//
+// `DrmConnectorState` (types.rs, outside this worker's globs) carries only
+// crtc_id/connected/type/encoder/modes, so the property values live here,
+// keyed by connector id -- the same pattern as PLANE_HOTSPOT above. This
+// driver exposes one connector (multi-connector is a documented deliberate
+// gap), so one slot is enough; a second connector would reinitialise it,
+// exactly like GAMMA_LUT.
+
+/// Next free property ids after HOTSPOT_X/Y.
+pub const PROP_EDID: u32 = 17;
+pub const PROP_DPMS: u32 = 18;
+pub const PROP_SCALING_MODE: u32 = 19;
+/// Plane damage clips (`drm_plane_enable_fb_damage_clips`): a blob property
+/// whose value is a property-blob id holding `struct drm_mode_rect` entries.
+/// Next free id after SCALING_MODE.
+pub const PROP_FB_DAMAGE_CLIPS: u32 = 20;
+
+/// `DRM_MODE_DPMS_*` (`<drm/drm_mode.h>`); DPMS is an enum property.
+const DRM_MODE_DPMS_ON: u32 = 0;
+const DRM_MODE_DPMS_STANDBY: u32 = 1;
+const DRM_MODE_DPMS_SUSPEND: u32 = 2;
+const DRM_MODE_DPMS_OFF: u32 = 3;
+
+/// `drm_mode_create_scaling_mode_property` enum values
+/// (`<drm/drm_connector.h>`): none, full, center, full aspect.
+const DRM_MODE_SCALE_NONE: u32 = 0;
+const DRM_MODE_SCALE_FULL: u32 = 1;
+const DRM_MODE_SCALE_CENTER: u32 = 2;
+const DRM_MODE_SCALE_ASPECT: u32 = 3;
+
+/// Connector property values that `DrmConnectorState` has no fields for.
+#[derive(Clone, Copy)]
+struct ConnectorProps {
+    connector_id: u32,
+    dpms: u32,
+    scaling: u32,
+}
+
+static CONNECTOR_PROPS: SpinLock<ConnectorProps> = SpinLock::named(
+    "CONNECTOR_PROPS",
+    ConnectorProps {
+        connector_id: 0,
+        dpms: DRM_MODE_DPMS_ON,
+        scaling: DRM_MODE_SCALE_NONE,
+    },
+);
+
+/// Current `(DPMS, scaling mode)` for `connector_id`.
+///
+/// Lock order: taken under `GLOBAL_DRM` from the property paths (same leaf
+/// rule as PLANE_HOTSPOT), and alone from GETPROPERTY -- no path takes it
+/// before `GLOBAL_DRM`.
+fn connector_props_get(connector_id: u32) -> (u32, u32) {
+    let t = CONNECTOR_PROPS.lock();
+    if t.connector_id == connector_id {
+        (t.dpms, t.scaling)
+    } else {
+        (DRM_MODE_DPMS_ON, DRM_MODE_SCALE_NONE)
+    }
+}
+
+/// Apply a connector property update; `None` leaves that value unchanged.
+/// Returns the resulting `(DPMS, scaling mode)`.
+fn connector_props_set(
+    connector_id: u32,
+    dpms: Option<u32>,
+    scaling: Option<u32>,
+) -> (u32, u32) {
+    let mut t = CONNECTOR_PROPS.lock();
+    if t.connector_id != connector_id {
+        *t = ConnectorProps {
+            connector_id,
+            dpms: DRM_MODE_DPMS_ON,
+            scaling: DRM_MODE_SCALE_NONE,
+        };
+    }
+    if let Some(v) = dpms {
+        t.dpms = v;
+    }
+    if let Some(v) = scaling {
+        t.scaling = v;
+    }
+    (t.dpms, t.scaling)
+}
+
+/// Blob id behind the connector's EDID property (Linux
+/// `connector->edid_blob_ptr`), created once at init from the EDID the
+/// display reported; 0 when the display had none. Read-only after init.
+static CONNECTOR_EDID_BLOB: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// `dev->unique`, the string GET_UNIQUE reports, captured once at init.
+struct DrmUniqueString {
+    buf: [u8; 32],
+    len: usize,
+}
+
+static DRM_UNIQUE: SpinLock<DrmUniqueString> = SpinLock::named(
+    "DRM_UNIQUE",
+    DrmUniqueString { buf: [0; 32], len: 0 },
+);
+
+// ── CRTC gamma LUT (DRM_IOCTL_MODE_GETGAMMA / SETGAMMA) ──────────────────────
+
+/// Legacy CRTC gamma LUT size.
+///
+/// `handle_get_crtc` reports it as `DrmModeCrtc.gamma_size`, which is what
+/// libdrm passes back in `DrmModeCrtcLut.gamma_size`. 256 is the legacy
+/// driver default (`drm_mode_crtc_set_gamma_size(crtc, 256)`).
+const GAMMA_LUT_SIZE: usize = 256;
+
+/// Per-CRTC legacy gamma store, Linux's `drm_crtc.gamma_store`.
+///
+/// The virtio-gpu interface has no gamma command, so the LUT is state only:
+/// SETGAMMA stores it and GETGAMMA reads it back -- the round-trip clients use
+/// it for. It is never applied to scanout; a host interface with gamma would
+/// consume it from the commit path.
+///
+/// One CRTC (multi-CRTC is a documented deliberate gap), so one slot: a request
+/// naming another CRTC reinitialises it, which cannot happen while this driver
+/// exposes a single CRTC.
+#[derive(Clone, Copy)]
+struct GammaLut {
+    crtc_id: u32,
+    red: [u16; GAMMA_LUT_SIZE],
+    green: [u16; GAMMA_LUT_SIZE],
+    blue: [u16; GAMMA_LUT_SIZE],
+}
+
+impl GammaLut {
+    /// Identity ramp: entry `i` maps to `i * 0xffff / 255`, the only LUT that
+    /// is a no-op. The kernel's `gamma_store` starts zeroed and the driver's
+    /// `gamma_set` fills it; identity is the honest default for a store with
+    /// no hardware behind it.
+    const fn identity(crtc_id: u32) -> Self {
+        let mut red = [0u16; GAMMA_LUT_SIZE];
+        let mut green = [0u16; GAMMA_LUT_SIZE];
+        let mut blue = [0u16; GAMMA_LUT_SIZE];
+        let mut i = 0;
+        while i < GAMMA_LUT_SIZE {
+            let v = ((i as u32) * 0xffff / (GAMMA_LUT_SIZE as u32 - 1)) as u16;
+            red[i] = v;
+            green[i] = v;
+            blue[i] = v;
+            i += 1;
+        }
+        Self { crtc_id, red, green, blue }
+    }
+}
+
+/// Leaf lock: taken without `GLOBAL_DRM` held (only crtc-id existence is
+/// checked under `GLOBAL_DRM`, and that guard is dropped first).
+static GAMMA_LUT: SpinLock<Option<GammaLut>> = SpinLock::named("GAMMA_LUT", None);
+
+/// Current LUT for `crtc_id` (identity if never set).
+fn gamma_lut_read(
+    crtc_id: u32,
+) -> (
+    [u16; GAMMA_LUT_SIZE],
+    [u16; GAMMA_LUT_SIZE],
+    [u16; GAMMA_LUT_SIZE],
+) {
+    let mut slot = GAMMA_LUT.lock();
+    if slot.as_ref().map(|l| l.crtc_id) != Some(crtc_id) {
+        *slot = Some(GammaLut::identity(crtc_id));
+    }
+    let l = slot.as_ref().expect("GAMMA_LUT initialised above");
+    (l.red, l.green, l.blue)
+}
+
+/// Replace the LUT for `crtc_id`.
+fn gamma_lut_write(
+    crtc_id: u32,
+    red: [u16; GAMMA_LUT_SIZE],
+    green: [u16; GAMMA_LUT_SIZE],
+    blue: [u16; GAMMA_LUT_SIZE],
+) {
+    *GAMMA_LUT.lock() = Some(GammaLut { crtc_id, red, green, blue });
+}
+
+fn handle_obj_get_properties(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeObjGetProperties>()) {
         return EFAULT;
     }
     let p = unsafe { &mut *(argp as *mut DrmModeObjGetProperties) };
+    // A lessee may only inspect the objects its lease covers (Linux resolves
+    // the object in the lessee master's idr).
+    if !lease_may_use(file_id, p.obj_id) {
+        return EACCES;
+    }
     let dev = GLOBAL_DRM.lock();
     let d = match dev.as_ref() {
         Some(d) => d,
@@ -1289,6 +1814,7 @@ fn handle_obj_get_properties(argp: u64) -> u64 {
 
     let (prop_ids, prop_vals): (alloc::vec::Vec<u32>, alloc::vec::Vec<u64>) =
         if let Some(plane) = d.planes.iter().find(|pl| pl.id == p.obj_id) {
+            let hotspot = hotspot_get(plane.id);
             (
                 alloc::vec![
                     PROP_TYPE,
@@ -1303,6 +1829,9 @@ fn handle_obj_get_properties(argp: u64) -> u64 {
                     PROP_SRC_W,
                     PROP_SRC_H,
                     PROP_IN_FENCE_FD,
+                    PROP_HOTSPOT_X,
+                    PROP_HOTSPOT_Y,
+                    PROP_FB_DAMAGE_CLIPS,
                 ],
                 alloc::vec![
                     plane.plane_type as u64,
@@ -1317,6 +1846,9 @@ fn handle_obj_get_properties(argp: u64) -> u64 {
                     plane.src_w as u64,
                     plane.src_h as u64,
                     u64::MAX, // -1: no in-fence
+                    hotspot.0 as u64,
+                    hotspot.1 as u64,
+                    damage_clips_get(plane.id) as u64,
                 ],
             )
         } else if let Some(crtc) = d.crtcs.iter().find(|c| c.id == p.obj_id) {
@@ -1325,9 +1857,15 @@ fn handle_obj_get_properties(argp: u64) -> u64 {
                 alloc::vec![if crtc.active { 1 } else { 0 }, crtc.mode_blob_id as u64],
             )
         } else if let Some(conn) = d.connectors.iter().find(|c| c.id == p.obj_id) {
+            let (dpms, scaling) = connector_props_get(conn.id);
             (
-                alloc::vec![PROP_CRTC_ID],
-                alloc::vec![conn.crtc_id as u64],
+                alloc::vec![PROP_CRTC_ID, PROP_EDID, PROP_DPMS, PROP_SCALING_MODE],
+                alloc::vec![
+                    conn.crtc_id as u64,
+                    CONNECTOR_EDID_BLOB.load(Ordering::Relaxed) as u64,
+                    dpms as u64,
+                    scaling as u64,
+                ],
             )
         } else {
             p.count_props = 0;
@@ -1393,6 +1931,12 @@ fn is_known_property(prop_id: u32) -> bool {
             | PROP_ACTIVE
             | PROP_MODE_ID
             | PROP_IN_FENCE_FD
+            | PROP_HOTSPOT_X
+            | PROP_HOTSPOT_Y
+            | PROP_EDID
+            | PROP_DPMS
+            | PROP_SCALING_MODE
+            | PROP_FB_DAMAGE_CLIPS
     )
 }
 
@@ -1409,8 +1953,8 @@ fn is_known_property(prop_id: u32) -> bool {
 /// and logged without effect, matching MODE_ATOMIC.
 // TEMP-DIAG (mywima connector disable): log each MODE_OBJ_SETPROPERTY
 // call and its return so the failing property set is named.
-fn handle_obj_set_property(argp: u64) -> u64 {
-    let ret = handle_obj_set_property_inner(argp);
+fn handle_obj_set_property(argp: u64, file_id: u64) -> u64 {
+    let ret = handle_obj_set_property_inner(argp, file_id);
     static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
         crate::dprintln!("[drmio-setprop] ret={:#x}", ret);
@@ -1418,12 +1962,17 @@ fn handle_obj_set_property(argp: u64) -> u64 {
     ret
 }
 
-fn handle_obj_set_property_inner(argp: u64) -> u64 {
+fn handle_obj_set_property_inner(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeObjSetProperty>()) {
         return EFAULT;
     }
     // SAFETY: vr validated a full DrmModeObjSetProperty; it is POD.
     let req = unsafe { &mut *(argp as *mut DrmModeObjSetProperty) };
+    // A lessee may only touch the objects its lease covers (Linux resolves
+    // the object in the lessee master's idr).
+    if !lease_may_use(file_id, req.obj_id) {
+        return EACCES;
+    }
     let value = req.value;
     let prop_id = req.prop_id;
     {
@@ -1438,6 +1987,12 @@ fn handle_obj_set_property_inner(argp: u64) -> u64 {
 
     let mut drm = GLOBAL_DRM.lock();
     let Some(dev) = drm.as_mut() else { return ENOSYS };
+
+    // BLOB property values are object ids (u32). A wider value must not
+    // truncate into a different blob's id.
+    if prop_id == PROP_FB_DAMAGE_CLIPS && value > u32::MAX as u64 {
+        return EINVAL;
+    }
 
     let target = match req.obj_type {
         DRM_MODE_OBJECT_CRTC => match dev.crtcs.iter().position(|c| c.id == req.obj_id) {
@@ -1529,6 +2084,13 @@ fn handle_obj_set_property_inner(argp: u64) -> u64 {
                 PROP_CRTC_ID if value != 0 && !dev.crtcs.iter().any(|c| c.id == value as u32) => {
                     return ENOENT;
                 }
+                // drm_property_change_valid_get: a BLOB property value that
+                // names no blob object is ENOENT; 0 clears the property.
+                PROP_FB_DAMAGE_CLIPS
+                    if value != 0 && !dev.property_blobs.contains_key(&(value as u32)) =>
+                {
+                    return ENOENT;
+                }
                 _ => {}
             }
             let plane = &mut dev.planes[i];
@@ -1548,6 +2110,25 @@ fn handle_obj_set_property_inner(argp: u64) -> u64 {
                 PROP_IN_FENCE_FD => {
                     crate::dprintln!("[DRM] setproperty: IN_FENCE_FD={} accepted, not modelled", value as i32);
                 }
+                PROP_FB_DAMAGE_CLIPS => {
+                    // Persisted as plane state (0 = clear); consumed by the
+                    // next atomic commit that includes this plane.
+                    damage_clips_set(plane.id, value as u32);
+                }
+                PROP_HOTSPOT_X | PROP_HOTSPOT_Y => {
+                    // Signed-range property validation (drm_atomic_uapi.c):
+                    // the state field is __s32, so anything above S32_MAX is
+                    // a negative hotspot and out of the advertised range.
+                    if value > i32::MAX as u64 {
+                        return EINVAL;
+                    }
+                    let plane_id = plane.id;
+                    if prop_id == PROP_HOTSPOT_X {
+                        hotspot_apply(plane_id, Some(value as u32), None);
+                    } else {
+                        hotspot_apply(plane_id, None, Some(value as u32));
+                    }
+                }
                 _ => return EINVAL,
             }
         }
@@ -1558,6 +2139,21 @@ fn handle_obj_set_property_inner(argp: u64) -> u64 {
                 }
                 dev.connectors[i].crtc_id = value as u32;
             }
+            PROP_DPMS | PROP_SCALING_MODE => {
+                // Enum properties: only the values the property advertises.
+                if value > 3 {
+                    return EINVAL;
+                }
+                let cid = dev.connectors[i].id;
+                if prop_id == PROP_DPMS {
+                    connector_props_set(cid, Some(value as u32), None);
+                } else {
+                    connector_props_set(cid, None, Some(value as u32));
+                }
+            }
+            // The EDID blob is IMMUTABLE (the display's EDID, not the
+            // client's): Linux has no atomic setter for it either.
+            PROP_EDID => return EINVAL,
             _ => return EINVAL,
         },
         // Encoders expose no properties in this driver.
@@ -1577,6 +2173,13 @@ fn handle_get_property(argp: u64) -> u64 {
         let mut name = [0u8; 32];
         name[..name_bytes.len()].copy_from_slice(name_bytes);
         p.name = name;
+    };
+
+    // Enum entry name: the fixed 32-byte, NUL-padded array the ABI carries.
+    let enum_name = |s: &[u8]| {
+        let mut n = [0u8; 32];
+        n[..s.len()].copy_from_slice(s);
+        n
     };
 
     let mut values_buf = [0u64; 8];
@@ -1685,6 +2288,61 @@ fn handle_get_property(argp: u64) -> u64 {
             values_buf[1] = i32::MAX as u32 as u64;
             num_values = 2;
         }
+        PROP_HOTSPOT_X | PROP_HOTSPOT_Y => {
+            // drm_plane_create_hotspot_properties: signed range, a hotspot
+            // names a pixel so it cannot be negative.
+            set_prop_name(p, if p.prop_id == PROP_HOTSPOT_X { b"HOTSPOT_X" } else { b"HOTSPOT_Y" });
+            p.flags = DRM_MODE_PROP_SIGNED_RANGE;
+            values_buf[0] = 0;
+            values_buf[1] = i32::MAX as u64;
+            num_values = 2;
+        }
+        PROP_EDID => {
+            // drm_connector_attach_edid_property: blob, immutable. The value
+            // is the blob id OBJ_GETPROPERTIES reports, never a raw buffer.
+            set_prop_name(p, b"EDID");
+            p.flags = DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE;
+            num_values = 0;
+        }
+        PROP_DPMS => {
+            // drm_connector_attach_dpms_property: enum On/Standby/Suspend/Off.
+            set_prop_name(p, b"DPMS");
+            p.flags = DRM_MODE_PROP_ENUM;
+            values_buf[0] = DRM_MODE_DPMS_ON as u64;
+            values_buf[1] = DRM_MODE_DPMS_STANDBY as u64;
+            values_buf[2] = DRM_MODE_DPMS_SUSPEND as u64;
+            values_buf[3] = DRM_MODE_DPMS_OFF as u64;
+            num_values = 4;
+            enums_buf[0] = DrmModePropertyEnum { value: DRM_MODE_DPMS_ON as u64, name: enum_name(b"On") };
+            enums_buf[1] = DrmModePropertyEnum { value: DRM_MODE_DPMS_STANDBY as u64, name: enum_name(b"Standby") };
+            enums_buf[2] = DrmModePropertyEnum { value: DRM_MODE_DPMS_SUSPEND as u64, name: enum_name(b"Suspend") };
+            enums_buf[3] = DrmModePropertyEnum { value: DRM_MODE_DPMS_OFF as u64, name: enum_name(b"Off") };
+            num_enums = 4;
+        }
+        PROP_SCALING_MODE => {
+            // drm_mode_create_scaling_mode_property:
+            // None / Full / Center / Full aspect.
+            set_prop_name(p, b"scaling mode");
+            p.flags = DRM_MODE_PROP_ENUM;
+            values_buf[0] = DRM_MODE_SCALE_NONE as u64;
+            values_buf[1] = DRM_MODE_SCALE_FULL as u64;
+            values_buf[2] = DRM_MODE_SCALE_CENTER as u64;
+            values_buf[3] = DRM_MODE_SCALE_ASPECT as u64;
+            num_values = 4;
+            enums_buf[0] = DrmModePropertyEnum { value: DRM_MODE_SCALE_NONE as u64, name: enum_name(b"None") };
+            enums_buf[1] = DrmModePropertyEnum { value: DRM_MODE_SCALE_FULL as u64, name: enum_name(b"Full") };
+            enums_buf[2] = DrmModePropertyEnum { value: DRM_MODE_SCALE_CENTER as u64, name: enum_name(b"Center") };
+            enums_buf[3] = DrmModePropertyEnum { value: DRM_MODE_SCALE_ASPECT as u64, name: enum_name(b"Full aspect") };
+            num_enums = 4;
+        }
+        PROP_FB_DAMAGE_CLIPS => {
+            // drm_plane_enable_fb_damage_clips: a blob property, not
+            // immutable. The value is the blob id OBJ_GETPROPERTIES reports
+            // (0 = no damage information), never a raw buffer.
+            set_prop_name(p, b"FB_DAMAGE_CLIPS");
+            p.flags = DRM_MODE_PROP_BLOB;
+            num_values = 0;
+        }
         _ => return EINVAL,
     }
 
@@ -1779,11 +2437,23 @@ fn handle_destroy_prop_blob(argp: u64) -> u64 {
         return EFAULT;
     }
     let p = unsafe { &*(argp as *const DrmModeDestroyBlob) };
+    // The connector's EDID property holds a reference to this blob in Linux
+    // (drm_property_blob_get), so a client destroying the id only drops its
+    // own reference: the blob stays alive and the connector keeps reporting
+    // the same id. There is no blob refcount here, so keep the entry.
+    if p.blob_id != 0 && p.blob_id == CONNECTOR_EDID_BLOB.load(Ordering::Relaxed) {
+        return 0;
+    }
     let mut dev = GLOBAL_DRM.lock();
     let d = match dev.as_mut() {
         Some(d) => d,
         None => return ENOSYS,
     };
+    // A plane's FB_DAMAGE_CLIPS state references this blob in Linux
+    // (drm_property_blob_get). There is no blob refcount here, so clear those
+    // references first -- 0 means "no damage information" = full damage,
+    // always safe -- and then free it, so no plane state names a dead blob.
+    let _ = damage_clips_forget(p.blob_id);
     if d.property_blobs.remove(&p.blob_id).is_some() {
         0
     } else {
@@ -1908,45 +2578,199 @@ fn handle_set_plane(argp: u64) -> u64 {
     let fb_id = p.fb_id;
     let crtc_id = p.crtc_id;
 
-    let (old_plane, new_plane) = if let Some(pl) = d.planes.iter_mut().find(|pl| pl.id == plane_id) {
-        let old_p = crate::drivers::drm::virtgpu_plane::PlaneState {
-            fb: if pl.fb_id > 0 { Some(pl.fb_id) } else { None },
-            src_w: pl.src_w >> 16,
-            src_h: pl.src_h >> 16,
-            src_x: pl.src_x >> 16,
-            src_y: pl.src_y >> 16,
-            crtc_w: pl.crtc_w,
-            crtc_h: pl.crtc_h,
-            crtc_x: pl.crtc_x as u32,
-            crtc_y: pl.crtc_y as u32,
-        };
-        pl.fb_id = fb_id;
-        pl.crtc_id = crtc_id;
-        pl.crtc_x = p.crtc_x;
-        pl.crtc_y = p.crtc_y;
-        pl.crtc_w = p.crtc_w;
-        pl.crtc_h = p.crtc_h;
-        pl.src_x = p.src_x;
-        pl.src_y = p.src_y;
-        pl.src_w = p.src_w;
-        pl.src_h = p.src_h;
+    let (old_plane, new_plane, plane_type) =
+        if let Some(idx) = d.planes.iter().position(|pl| pl.id == plane_id) {
+            // ── validation, before any state changes ────────────────────────
+            //
+            // drm_mode_setplane resolves the CRTC and framebuffer first
+            // (ENOENT for an unknown id) and then plane->funcs->update_plane
+            // runs drm_atomic_plane_check: format vs the plane's format list,
+            // source coordinates inside the fb, and a destination that
+            // intersects the CRTC. Validating here means a rejected request
+            // leaves no half-applied plane state behind.
+            let crtc_mode = if crtc_id != 0 {
+                match d.crtcs.iter().position(|c| c.id == crtc_id) {
+                    Some(ci) => {
+                        // The plane must be usable on that CRTC: possible_crtcs
+                        // is a bitmask of CRTC *indices*, not ids.
+                        if d.planes[idx].possible_crtcs != 0
+                            && (d.planes[idx].possible_crtcs & (1 << ci)) == 0
+                        {
+                            crate::dprintln!(
+                                "[DRM] setplane: plane {} not possible on crtc {} (mask {:#x})",
+                                plane_id,
+                                crtc_id,
+                                d.planes[idx].possible_crtcs
+                            );
+                            return EINVAL;
+                        }
+                        d.crtcs[ci].mode.map(|m| (m.width, m.height))
+                    }
+                    None => return ENOENT,
+                }
+            } else {
+                None
+            };
+            if fb_id != 0 {
+                let fb = match d.framebuffers.get(&fb_id) {
+                    Some(f) => *f,
+                    None => return ENOENT,
+                };
+                // drm_plane_check_pixel_format: the fb's fourcc must be one
+                // the plane advertises.
+                if !d.planes[idx].formats.contains(&fb.pixel_format) {
+                    crate::dprintln!(
+                        "[DRM] setplane: plane {} does not support format {:#x} (fb {})",
+                        plane_id,
+                        fb.pixel_format,
+                        fb_id
+                    );
+                    return EINVAL;
+                }
+                // Crop must fit the fb; destination must intersect the CRTC.
+                if let Err(e) = crate::drivers::drm::virtgpu_plane::check_plane_request(
+                    fb.width,
+                    fb.height,
+                    p.src_x,
+                    p.src_y,
+                    p.src_w,
+                    p.src_h,
+                    p.crtc_x,
+                    p.crtc_y,
+                    p.crtc_w,
+                    p.crtc_h,
+                    crtc_mode,
+                ) {
+                    crate::dprintln!(
+                        "[DRM] setplane: plane {} fb {} rejected: {:?} (src {}.{} {}x{} crtc {}.{} {}x{} mode {:?})",
+                        plane_id,
+                        fb_id,
+                        e,
+                        p.src_x >> 16,
+                        p.src_y >> 16,
+                        p.src_w >> 16,
+                        p.src_h >> 16,
+                        p.crtc_x,
+                        p.crtc_y,
+                        p.crtc_w,
+                        p.crtc_h,
+                        crtc_mode
+                    );
+                    return EINVAL;
+                }
+            }
 
-        let new_p = crate::drivers::drm::virtgpu_plane::PlaneState {
-            fb: if fb_id > 0 { Some(fb_id) } else { None },
-            src_w: p.src_w >> 16,
-            src_h: p.src_h >> 16,
-            src_x: p.src_x >> 16,
-            src_y: p.src_y >> 16,
-            crtc_w: p.crtc_w,
-            crtc_h: p.crtc_h,
-            crtc_x: p.crtc_x as u32,
-            crtc_y: p.crtc_y as u32,
+            let pl = &mut d.planes[idx];
+            let old_p = crate::drivers::drm::virtgpu_plane::PlaneState {
+                fb: if pl.fb_id > 0 { Some(pl.fb_id) } else { None },
+                src_w: pl.src_w >> 16,
+                src_h: pl.src_h >> 16,
+                src_x: pl.src_x >> 16,
+                src_y: pl.src_y >> 16,
+                crtc_w: pl.crtc_w,
+                crtc_h: pl.crtc_h,
+                crtc_x: pl.crtc_x as u32,
+                crtc_y: pl.crtc_y as u32,
+            };
+            pl.fb_id = fb_id;
+            pl.crtc_id = crtc_id;
+            pl.crtc_x = p.crtc_x;
+            pl.crtc_y = p.crtc_y;
+            pl.crtc_w = p.crtc_w;
+            pl.crtc_h = p.crtc_h;
+            pl.src_x = p.src_x;
+            pl.src_y = p.src_y;
+            pl.src_w = p.src_w;
+            pl.src_h = p.src_h;
+
+            let new_p = crate::drivers::drm::virtgpu_plane::PlaneState {
+                fb: if fb_id > 0 { Some(fb_id) } else { None },
+                src_w: p.src_w >> 16,
+                src_h: p.src_h >> 16,
+                src_x: p.src_x >> 16,
+                src_y: p.src_y >> 16,
+                crtc_w: p.crtc_w,
+                crtc_h: p.crtc_h,
+                crtc_x: p.crtc_x as u32,
+                crtc_y: p.crtc_y as u32,
+            };
+            (old_p, new_p, pl.plane_type)
+        } else {
+            // drm_mode_setplane: an unknown plane id is ENOENT. Treating it as
+            // a default plane used to fall through to the scanout path below.
+            return ENOENT;
         };
-        (old_p, new_p)
-    } else {
-        (Default::default(), Default::default())
-    };
     drop(dev);
+
+    // Universal-plane cursor: SETPLANE on the cursor plane is the same
+    // operation as the atomic cursor branch, and must never reach the
+    // scanout path below (which would program the cursor image as the
+    // primary scanout). fb_id == 0 disables the plane -> hide.
+    if plane_type == DRM_PLANE_TYPE_CURSOR {
+        if fb_id == 0 {
+            let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+            let Some(g) = gpu.as_mut() else { return crate::syscalls::ENOTTY };
+            let output = crate::drivers::drm::virtgpu_plane::OutputState {
+                index: 0,
+                active: true,
+                needs_modeset: false,
+            };
+            let state = crate::drivers::drm::virtgpu_plane::CursorState {
+                x: 0,
+                y: 0,
+                hot_x: 0,
+                hot_y: 0,
+            };
+            return if crate::drivers::drm::virtgpu_plane::cursor_plane_update(
+                g, &output, &state, 0, true,
+            ) {
+                0
+            } else {
+                EINVAL
+            };
+        }
+        let db = {
+            let dev = GLOBAL_DRM.lock();
+            match dev.as_ref().and_then(|d| {
+                d.framebuffers
+                    .get(&fb_id)
+                    .and_then(|fb| d.find_dumb(fb.handle).copied())
+            }) {
+                Some(db) => db,
+                None => return ENOENT,
+            }
+        };
+        let (rid, img_w, img_h) = match db.virtio_rid {
+            Some(rid) => (rid, db.width, db.height),
+            None => return ENOSYS,
+        };
+        let mut gpu = GLOBAL_VIRTIO_GPU.lock();
+        let Some(g) = gpu.as_mut() else { return crate::syscalls::ENOTTY };
+        if !db.blob {
+            let rect = VirtioGpuRect { x: 0, y: 0, width: db.width, height: db.height };
+            g.transfer_to_host_2d(rid, rect, 0);
+            g.flush_resource(rid, rect);
+        }
+        let (hot_x, hot_y) = hotspot_get(plane_id);
+        let output = crate::drivers::drm::virtgpu_plane::OutputState {
+            index: 0,
+            active: crtc_id != 0,
+            needs_modeset: false,
+        };
+        let state = crate::drivers::drm::virtgpu_plane::CursorState {
+            x: p.crtc_x.max(0) as u32,
+            y: p.crtc_y.max(0) as u32,
+            hot_x: clamp_hotspot(hot_x.min(i32::MAX as u32) as i32, img_w),
+            hot_y: clamp_hotspot(hot_y.min(i32::MAX as u32) as i32, img_h),
+        };
+        return if crate::drivers::drm::virtgpu_plane::cursor_plane_update(
+            g, &output, &state, rid, true,
+        ) {
+            0
+        } else {
+            EINVAL
+        };
+    }
 
     if fb_id > 0 {
         let (db_opt, fb_meta) = {
@@ -2210,6 +3034,11 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
         src_y: Option<u32>,
         src_w: Option<u32>,
         src_h: Option<u32>,
+        /// HOTSPOT_X/Y of the plane (cursor planes only consume them).
+        hot_x: Option<u32>,
+        hot_y: Option<u32>,
+        /// FB_DAMAGE_CLIPS blob id (BLOB property; 0 = full damage).
+        damage_clips: Option<u32>,
     }
 
     struct AtomicCrtcUpdate {
@@ -2221,6 +3050,10 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
     struct AtomicConnUpdate {
         conn_id: u32,
         crtc_id: Option<u32>,
+        /// DPMS and scaling mode: connector property state (see
+        /// CONNECTOR_PROPS); the EDID blob is immutable and never settable.
+        dpms: Option<u32>,
+        scaling: Option<u32>,
     }
 
     let mut plane_updates: alloc::vec::Vec<AtomicPlaneUpdate> = alloc::vec::Vec::new();
@@ -2233,6 +3066,12 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
     let mut prop_offset: usize = 0;
     for i in 0..count_objs {
         let obj_id = objs[i];
+        // A lessee may only name objects its lease covers (Linux resolves
+        // each id through the lessee master's idr in drm_mode_object_find).
+        if !lease_may_use(file_id, obj_id) {
+            atomic_diag!("EACCES object {} not leased to this file", obj_id);
+            return EACCES;
+        }
         let n_props = count_props[i] as usize;
         let p_ids = &all_props[prop_offset..prop_offset + n_props];
         let p_vals = &all_values[prop_offset..prop_offset + n_props];
@@ -2282,6 +3121,9 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
                         src_y: None,
                         src_w: None,
                         src_h: None,
+                        hot_x: None,
+                        hot_y: None,
+                        damage_clips: None,
                     };
                     for j in 0..n_props {
                         match p_ids[j] {
@@ -2306,6 +3148,38 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
                                 if fd != -1 {
                                     in_fence_fds.push(fd);
                                 }
+                            }
+                            PROP_HOTSPOT_X | PROP_HOTSPOT_Y => {
+                                // Signed-range validation, same rule as
+                                // MODE_OBJ_SETPROPERTY: the state field is
+                                // __s32, so a huge u64 is a negative value.
+                                if p_vals[j] > i32::MAX as u64 {
+                                    atomic_diag!(
+                                        "EINVAL plane {} hotspot {:#x}",
+                                        obj_id,
+                                        p_vals[j]
+                                    );
+                                    return EINVAL;
+                                }
+                                if p_ids[j] == PROP_HOTSPOT_X {
+                                    pu.hot_x = Some(p_vals[j] as u32);
+                                } else {
+                                    pu.hot_y = Some(p_vals[j] as u32);
+                                }
+                            }
+                            PROP_FB_DAMAGE_CLIPS => {
+                                // BLOB property: the value is a blob id.
+                                // Reject a value that does not fit instead of
+                                // truncating into another blob's id.
+                                if p_vals[j] > u32::MAX as u64 {
+                                    atomic_diag!(
+                                        "EINVAL plane {} damage_clips {:#x}",
+                                        obj_id,
+                                        p_vals[j]
+                                    );
+                                    return EINVAL;
+                                }
+                                pu.damage_clips = Some(p_vals[j] as u32);
                             }
                             // A property the object does not own is ENOENT
                             // (drm_mode_obj_find_prop_id, drm_atomic_uapi.c).
@@ -2341,15 +3215,40 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
                     let mut co = AtomicConnUpdate {
                         conn_id: obj_id,
                         crtc_id: None,
+                        dpms: None,
+                        scaling: None,
                     };
                     for j in 0..n_props {
-                        if p_ids[j] == PROP_CRTC_ID {
-                            co.crtc_id = Some(p_vals[j] as u32);
-                        } else {
+                        match p_ids[j] {
+                            PROP_CRTC_ID => co.crtc_id = Some(p_vals[j] as u32),
+                            PROP_DPMS | PROP_SCALING_MODE => {
+                                // Enum property: only the advertised values.
+                                if p_vals[j] > 3 {
+                                    atomic_diag!(
+                                        "EINVAL connector {} prop {} value {:#x}",
+                                        obj_id,
+                                        p_ids[j],
+                                        p_vals[j]
+                                    );
+                                    return EINVAL;
+                                }
+                                if p_ids[j] == PROP_DPMS {
+                                    co.dpms = Some(p_vals[j] as u32);
+                                } else {
+                                    co.scaling = Some(p_vals[j] as u32);
+                                }
+                            }
+                            // EDID is IMMUTABLE: no atomic setter exists for it.
+                            PROP_EDID => {
+                                atomic_diag!("EINVAL connector {} EDID is immutable", obj_id);
+                                return EINVAL;
+                            }
                             // A property the connector does not own is ENOENT
                             // (drm_mode_obj_find_prop_id, drm_atomic_uapi.c).
-                            atomic_diag!("ENOENT connector {} prop {}", obj_id, p_ids[j]);
-                            return ENOENT;
+                            other => {
+                                atomic_diag!("ENOENT connector {} prop {}", obj_id, other);
+                                return ENOENT;
+                            }
                         }
                     }
                     conn_updates.push(co);
@@ -2426,6 +3325,47 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
                     // drm_atomic_plane_set_property: unknown CRTC is EACCES.
                     atomic_diag!("EACCES plane {} crtc {}", pu.plane_id, crtc_id);
                     return EACCES;
+                }
+            }
+            if let Some(blob_id) = pu.damage_clips {
+                if blob_id != 0 {
+                    use crate::drivers::drm::virtgpu_plane::{MAX_DAMAGE_CLIPS, MODE_RECT_SIZE};
+                    match d.property_blobs.get(&blob_id) {
+                        None => {
+                            // drm_property_change_valid_get: a BLOB value that
+                            // names no blob is ENOENT.
+                            atomic_diag!(
+                                "ENOENT plane {} damage blob {}",
+                                pu.plane_id,
+                                blob_id
+                            );
+                            return ENOENT;
+                        }
+                        Some(blob) => {
+                            // drm_atomic_helper_check_plane_damage: the blob
+                            // must be a whole number of drm_mode_rect entries,
+                            // and the per-commit work is capped.
+                            if blob.len() % MODE_RECT_SIZE != 0 {
+                                atomic_diag!(
+                                    "EINVAL plane {} damage blob {} len {}",
+                                    pu.plane_id,
+                                    blob_id,
+                                    blob.len()
+                                );
+                                return EINVAL;
+                            }
+                            if blob.len() / MODE_RECT_SIZE > MAX_DAMAGE_CLIPS {
+                                atomic_diag!(
+                                    "EINVAL plane {} damage blob {} clips {} > {}",
+                                    pu.plane_id,
+                                    blob_id,
+                                    blob.len() / MODE_RECT_SIZE,
+                                    MAX_DAMAGE_CLIPS
+                                );
+                                return EINVAL;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2530,6 +3470,8 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
             if let Some(crtc_id) = co.crtc_id {
                 conn.crtc_id = crtc_id;
             }
+            let cid = conn.id;
+            connector_props_set(cid, co.dpms, co.scaling);
         }
     }
 
@@ -2544,6 +3486,11 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
         fb_meta: crate::drivers::drm::virtgpu_plane::FbMeta,
         crtc_id: u32,
         active: bool,
+        /// Resolved hotspot after applying this request's HOTSPOT_X/Y.
+        hot_x: u32,
+        hot_y: u32,
+        /// Union of this update's FB_DAMAGE_CLIPS (invalid = no damage).
+        damage: crate::drivers::drm::virtgpu_plane::DamageRect,
     }
 
     let mut commits: alloc::vec::Vec<PlaneCommitInfo> = alloc::vec::Vec::new();
@@ -2617,6 +3564,11 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
                 (new_s, pl.crtc_id, pl.fb_id, pl.id, pl.plane_type)
             };
 
+            // Atomic hotspot update, persisted in the per-plane table so a
+            // later commit that omits HOTSPOT_X/Y keeps the values (atomic
+            // properties are state, not one-shot arguments).
+            let (hot_x, hot_y) = hotspot_apply(pl_id, pu.hot_x, pu.hot_y);
+
             let (db, fb_w, fb_h, fb_meta) = if fb_id > 0 {
                 if let Some(fb) = d.framebuffers.get(&fb_id) {
                     (
@@ -2634,6 +3586,45 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
 
             let active = d.crtcs.iter().find(|c| c.id == crtc_id).map(|c| c.active).unwrap_or(true);
 
+            // FB_DAMAGE_CLIPS: resolve the effective blob id (atomic properties
+            // are state, so an omitted property keeps the stored value) and
+            // turn it into the union damage rect for this update. No blob or
+            // clips that no longer describe this buffer => full plane, never a
+            // skip.
+            let clips_id = match pu.damage_clips {
+                Some(id) => damage_clips_set(pl_id, id),
+                None => damage_clips_get(pl_id),
+            };
+            let eff_src_w = if new_s.src_w > 0 { new_s.src_w } else { fb_w };
+            let eff_src_h = if new_s.src_h > 0 { new_s.src_h } else { fb_h };
+            let full_damage = crate::drivers::drm::virtgpu_plane::DamageRect::full_frame(
+                eff_src_w.min(u16::MAX as u32) as u16,
+                eff_src_h.min(u16::MAX as u32) as u16,
+            );
+            let damage = if clips_id == 0
+                || !crate::drivers::drm::virtgpu_plane::damage_clips_usable(&old_s, &new_s)
+            {
+                full_damage
+            } else {
+                match d.property_blobs.get(&clips_id) {
+                    Some(blob) => {
+                        crate::drivers::drm::virtgpu_plane::damage_union_from_clips(
+                            blob,
+                            new_s.src_x,
+                            new_s.src_y,
+                            eff_src_w,
+                            eff_src_h,
+                            fb_w,
+                            fb_h,
+                        )
+                    }
+                    // DESTROYPROPBLOB clears plane references under
+                    // GLOBAL_DRM, so this is defensive only: full damage,
+                    // never an empty skip.
+                    None => full_damage,
+                }
+            };
+
             commits.push(PlaneCommitInfo {
                 plane_id: pl_id,
                 plane_type: pl_type,
@@ -2645,6 +3636,9 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
                 fb_meta,
                 crtc_id,
                 active,
+                hot_x,
+                hot_y,
+                damage,
             });
         }
     }
@@ -2657,10 +3651,100 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
     // flip had landed when the host never accepted it (scanout audit R2).
     let mut plane_fail = false;
     for c in &commits {
+        if c.plane_type == DRM_PLANE_TYPE_CURSOR {
+            // Universal-plane cursor: the atomic analogue of Linux's
+            // virtio_gpu_cursor_plane_update(). Never primary_plane_update:
+            // with fb_id=None that sends SET_SCANOUT(0) and disables the
+            // console surface ("Display output is not active").
+            let mut gpu_guard = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
+            let Some(g) = gpu_guard.as_mut() else { continue };
+            let output = crate::drivers::drm::virtgpu_plane::OutputState {
+                index: 0,
+                active: c.active && c.crtc_id != 0,
+                needs_modeset: false,
+            };
+            // The cursor image: the plane's fb must resolve to a dumb buffer
+            // with a virtio resource. The legacy MODE_CURSOR path answers
+            // ENOSYS when it does not; here it is a plane failure with no
+            // command sent (never a silent hide).
+            let (mut rid, img_w, img_h) = match c.db {
+                Some(db) => match db.virtio_rid {
+                    Some(rid) => (rid, db.width, db.height),
+                    None => {
+                        if c.new_state.fb.is_some() {
+                            if trace() {
+                                crate::dprintln!(
+                                    "[ATOMIC_COMMIT] cursor plane {} fb has no virtio resource",
+                                    c.plane_id
+                                );
+                            }
+                            plane_fail = true;
+                        }
+                        (0, 0, 0)
+                    }
+                },
+                None => {
+                    if c.new_state.fb.is_some() {
+                        plane_fail = true;
+                    }
+                    (0, 0, 0)
+                }
+            };
+            if c.new_state.fb.is_none() || !output.active {
+                // Linux's `!plane->state->fb || !plane->state->crtc ||
+                // !crtc->state->active` arm: hide the cursor.
+                rid = 0;
+            } else if rid == 0 {
+                // Fb present but no host resource: Linux's "Invalid cursor
+                // BO" return -- no command at all, the old cursor stays.
+                continue;
+            } else {
+                if let Some(db) = c.db {
+                    if !db.blob {
+                        // Same upload as the legacy path: the host reads the
+                        // cursor image from the resource backing.
+                        let rect = VirtioGpuRect {
+                            x: 0,
+                            y: 0,
+                            width: db.width,
+                            height: db.height,
+                        };
+                        g.transfer_to_host_2d(rid, rect, 0);
+                        g.flush_resource(rid, rect);
+                    }
+                }
+            }
+            let state = crate::drivers::drm::virtgpu_plane::CursorState {
+                // PlaneState carries these unsigned; the sign is recovered
+                // the way the legacy handler clamps a negative position.
+                x: (c.new_state.crtc_x as i32).max(0) as u32,
+                y: (c.new_state.crtc_y as i32).max(0) as u32,
+                hot_x: clamp_hotspot(c.hot_x.min(i32::MAX as u32) as i32, img_w),
+                hot_y: clamp_hotspot(c.hot_y.min(i32::MAX as u32) as i32, img_h),
+            };
+            let ok = crate::drivers::drm::virtgpu_plane::cursor_plane_update(
+                g, &output, &state, rid, true,
+            );
+            if trace() {
+                crate::dprintln!(
+                    "[ATOMIC_COMMIT] cursor plane_id={} rid={} pos=({}, {}) hot=({}, {}) ok={}",
+                    c.plane_id,
+                    rid,
+                    state.x,
+                    state.y,
+                    state.hot_x,
+                    state.hot_y,
+                    ok
+                );
+            }
+            if !ok {
+                plane_fail = true;
+            }
+            continue;
+        }
+
         if c.plane_type != DRM_PLANE_TYPE_PRIMARY {
-            // Cursor or overlay plane: do not dispatch to primary_plane_update!
-            // Passing fb_id=None to primary_plane_update tells QEMU set_scanout(res=0),
-            // which disables the console scanout surface and shows "Display output is not active."!
+            // Overlay plane: no presentation path exists.
             if trace() {
                 crate::dprintln!("[ATOMIC_COMMIT] skip non-primary plane_id={} type={}", c.plane_id, c.plane_type);
             }
@@ -2684,10 +3768,23 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
         let src_w = if c.new_state.src_w > 0 { c.new_state.src_w } else { c.fb_w };
         let src_h = if c.new_state.src_h > 0 { c.new_state.src_h } else { c.fb_h };
 
-        let damage = crate::drivers::drm::virtgpu_plane::DamageRect::full_frame(
-            src_w.min(u16::MAX as u32) as u16,
-            src_h.min(u16::MAX as u32) as u16,
-        );
+        // Empty damage (every FB_DAMAGE_CLIPS rect empty): Linux's
+        // drm_atomic_helper_damage_merged returns false and the plane update
+        // sends no command at all. The nofb / inactive arm below still has to
+        // run -- it points the scanout at resource 0 -- so only skip when the
+        // plane has a buffer on an active CRTC. `needs_modeset` is excluded
+        // too: a CRTC re-enable must still force SET_SCANOUT even if the
+        // retained plane state carries clips that are empty.
+        if !c.damage.valid && c.new_state.fb.is_some() && c.active && !output.needs_modeset {
+            if trace() {
+                crate::dprintln!(
+                    "[ATOMIC_COMMIT] plane {} empty damage -> skip update",
+                    c.plane_id
+                );
+            }
+            continue;
+        }
+        let damage = c.damage;
 
         let bo = if let Some(ref db) = c.db {
             if let Some(rid) = db.virtio_rid {
@@ -2901,14 +3998,35 @@ fn handle_get_cap(argp: u64) -> u64 {
         DRM_CAP_DUMB_BUFFER => 1, // we support dumb buffers
         DRM_CAP_DUMB_PREFERRED_DEPTH => 32,
         DRM_CAP_DUMB_PREFER_SHADOW => 0, // no shadow needed
-        DRM_CAP_VBLANK_HIGH_CRTC => 0,
+        // Linux's drm_mode_getcap answers 1 unconditionally (the high CRTC in
+        // the vblank event only matters past 32 CRTCs and we have one).
+        DRM_CAP_VBLANK_HIGH_CRTC => 1,
         DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
         DRM_CAP_SYNCOBJ => 1, // binary syncobjs
         DRM_CAP_SYNCOBJ_TIMELINE => 1,
+        // Event timestamps are CLOCK_MONOTONIC (monotonic_nanos_precise, the
+        // TSC-interpolated ns clock), never a wall clock -- see
+        // queue_flip_event. The cap and the payload must agree: a client that
+        // reads 1 here compares the timestamp against CLOCK_MONOTONIC.
+        DRM_CAP_TIMESTAMP_MONOTONIC => 1,
+        // No async page flip: the atomic entry rejects PAGE_FLIP_ASYNC and the
+        // legacy flip presents synchronously.
+        DRM_CAP_ASYNC_PAGE_FLIP => 0,
+        // The cursor plane's extent; see CURSOR_MAX_W/HEIGHT.
+        DRM_CAP_CURSOR_WIDTH => CURSOR_MAX_W as u64,
+        DRM_CAP_CURSOR_HEIGHT => CURSOR_MAX_H as u64,
+        // ADDFB2 carries no modifier support: every fb is treated as linear
+        // (handle_add_fb2 ignores `modifier[]`).
+        DRM_CAP_ADDFB2_MODIFIERS => 0,
+        // No targeted-vblank flips (DRM_MODE_PAGE_FLIP_TARGET_*).
+        DRM_CAP_PAGE_FLIP_TARGET => 0,
         // ponytail: virgl needs PRIME import+export for buffer sharing;
         // Linux 6.6+ always advertises both. Our synthetic fd registry
         // covers the single-process case.
         DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
+        // Unknown capability: Linux leaves the value at 0 and succeeds; it is
+        // never EINVAL, so a newer libdrm probing a cap we lack degrades
+        // gracefully.
         _ => 0,
     };
     0
@@ -2919,7 +4037,7 @@ fn handle_get_cap(argp: u64) -> u64 {
 /// Return counts and ID arrays for CRTCs / encoders / connectors / FBs.
 /// libdrm calls this twice: once with null pointers to get counts, then
 /// again with allocated arrays to get the actual IDs.
-fn handle_get_resources(argp: u64) -> u64 {
+fn handle_get_resources(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeCardRes>()) {
         return EFAULT;
     }
@@ -2931,10 +4049,32 @@ fn handle_get_resources(argp: u64) -> u64 {
         None => return EINVAL,
     };
 
+    // A lessee sees only its leased mode objects (Linux iterates the lessee
+    // master's object idr). Framebuffers are not leasable and stay global.
+    let leased: Option<alloc::vec::Vec<u32>> = lease_of_lessee(file_id).map(|(_, _, objects)| objects);
+    let crtc_ids: alloc::vec::Vec<u32> = dev
+        .crtcs
+        .iter()
+        .map(|c| c.id)
+        .filter(|id| leased.as_ref().map_or(true, |l| l.contains(id)))
+        .collect();
+    let encoder_ids: alloc::vec::Vec<u32> = dev
+        .encoders
+        .iter()
+        .map(|e| e.id)
+        .filter(|id| leased.as_ref().map_or(true, |l| l.contains(id)))
+        .collect();
+    let connector_ids: alloc::vec::Vec<u32> = dev
+        .connectors
+        .iter()
+        .map(|c| c.id)
+        .filter(|id| leased.as_ref().map_or(true, |l| l.contains(id)))
+        .collect();
+
     // Counts
-    let n_crtc = dev.crtcs.len() as u32;
-    let n_encoder = dev.encoders.len() as u32;
-    let n_connector = dev.connectors.len() as u32;
+    let n_crtc = crtc_ids.len() as u32;
+    let n_encoder = encoder_ids.len() as u32;
+    let n_connector = connector_ids.len() as u32;
     let n_fb = dev.framebuffers.len() as u32;
 
     // Resolution bounds (from GOP)
@@ -2956,7 +4096,7 @@ fn handle_get_resources(argp: u64) -> u64 {
         res.crtc_id_ptr,
         res.count_crtcs,
         n_crtc,
-        dev.crtcs.iter().map(|c| c.id),
+        crtc_ids.into_iter(),
     ) {
         return EFAULT;
     }
@@ -2966,7 +4106,7 @@ fn handle_get_resources(argp: u64) -> u64 {
         res.encoder_id_ptr,
         res.count_encoders,
         n_encoder,
-        dev.encoders.iter().map(|e| e.id),
+        encoder_ids.into_iter(),
     ) {
         return EFAULT;
     }
@@ -2976,7 +4116,7 @@ fn handle_get_resources(argp: u64) -> u64 {
         res.connector_id_ptr,
         res.count_connectors,
         n_connector,
-        dev.connectors.iter().map(|c| c.id),
+        connector_ids.into_iter(),
     ) {
         return EFAULT;
     }
@@ -3039,7 +4179,8 @@ fn handle_get_crtc(argp: u64) -> u64 {
     req.fb_id = crtc.fb_id;
     req.x = crtc.x;
     req.y = crtc.y;
-    req.gamma_size = 256;
+    // drm_mode_getcrtc: crtc->gamma_size, the LUT legacy gamma works on.
+    req.gamma_size = GAMMA_LUT_SIZE as u32;
     // drm_mode_getcrtc reports the live state: mode_valid tracks whether the
     // CRTC is enabled with a mode (crtc->state->enable), and the fb comes
     // from the primary plane (mirrored into the CRTC by SETCRTC/ATOMIC).
@@ -3049,6 +4190,106 @@ fn handle_get_crtc(argp: u64) -> u64 {
             req.mode = build_mode_info(mode);
         }
     }
+    0
+}
+
+// ── DRM_IOCTL_MODE_GETGAMMA / SETGAMMA ───────────────────────────────────────
+
+/// Resolve the CRTC a gamma request names. `None` = it exists; otherwise the
+/// errno to return. drm_crtc_find answers ENOENT for an unknown id; with no card
+/// registered GETCRTC answers EINVAL, so follow that.
+fn gamma_crtc_missing(crtc_id: u32) -> Option<u64> {
+    let drm = GLOBAL_DRM.lock();
+    match drm.as_ref() {
+        Some(d) if d.crtcs.iter().any(|c| c.id == crtc_id) => None,
+        Some(_) => Some(ENOENT),
+        None => Some(EINVAL),
+    }
+}
+
+/// `DRM_IOCTL_MODE_GETGAMMA` (drm_mode_gamma_get_ioctl): copy the CRTC's stored
+/// LUT into the caller's three `u16` arrays.
+///
+/// `gamma_size == 0` is a size query -- report the LUT size and copy nothing --
+/// which is how a caller discovers `crtc->gamma_size` before allocating
+/// (libdrm passes the size GETCRTC reported). Any other size must equal the
+/// store's, or EINVAL: a short/long array would not match.
+fn handle_get_gamma(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeCrtcLut>()) {
+        return EFAULT;
+    }
+    // SAFETY: `vr` validated a full DrmModeCrtcLut at argp; it is POD and the
+    // caller's buffer is live for the duration of the ioctl.
+    let lut = unsafe { &mut *(argp as *mut DrmModeCrtcLut) };
+    if let Some(e) = gamma_crtc_missing(lut.crtc_id) {
+        return e;
+    }
+    if lut.gamma_size == 0 {
+        lut.gamma_size = GAMMA_LUT_SIZE as u32;
+        return 0;
+    }
+    if lut.gamma_size as usize != GAMMA_LUT_SIZE {
+        return EINVAL;
+    }
+    let bytes = GAMMA_LUT_SIZE * core::mem::size_of::<u16>();
+    // copy_to_user of three u16 arrays: NULL or unreadable is EFAULT.
+    if lut.red == 0
+        || lut.green == 0
+        || lut.blue == 0
+        || !vr(lut.red, bytes)
+        || !vr(lut.green, bytes)
+        || !vr(lut.blue, bytes)
+    {
+        return EFAULT;
+    }
+    let (r, g, b) = gamma_lut_read(lut.crtc_id);
+    // SAFETY: `vr` validated each destination for GAMMA_LUT_SIZE u16 writes
+    // just above; the caller's arrays live for the duration of the ioctl.
+    unsafe {
+        core::ptr::copy_nonoverlapping(r.as_ptr(), lut.red as *mut u16, GAMMA_LUT_SIZE);
+        core::ptr::copy_nonoverlapping(g.as_ptr(), lut.green as *mut u16, GAMMA_LUT_SIZE);
+        core::ptr::copy_nonoverlapping(b.as_ptr(), lut.blue as *mut u16, GAMMA_LUT_SIZE);
+    }
+    0
+}
+
+/// `DRM_IOCTL_MODE_SETGAMMA` (drm_mode_gamma_set_ioctl): store the caller's LUT
+/// for the CRTC. No size query: the size must be the CRTC's exactly.
+fn handle_set_gamma(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeCrtcLut>()) {
+        return EFAULT;
+    }
+    // SAFETY: `vr` validated a full DrmModeCrtcLut at argp; it is POD and only
+    // read here.
+    let lut = unsafe { &*(argp as *const DrmModeCrtcLut) };
+    if let Some(e) = gamma_crtc_missing(lut.crtc_id) {
+        return e;
+    }
+    if lut.gamma_size as usize != GAMMA_LUT_SIZE {
+        return EINVAL;
+    }
+    let bytes = GAMMA_LUT_SIZE * core::mem::size_of::<u16>();
+    // copy_from_user of three u16 arrays: NULL or unreadable is EFAULT.
+    if lut.red == 0
+        || lut.green == 0
+        || lut.blue == 0
+        || !vr_read(lut.red, bytes)
+        || !vr_read(lut.green, bytes)
+        || !vr_read(lut.blue, bytes)
+    {
+        return EFAULT;
+    }
+    let mut r = [0u16; GAMMA_LUT_SIZE];
+    let mut g = [0u16; GAMMA_LUT_SIZE];
+    let mut b = [0u16; GAMMA_LUT_SIZE];
+    // SAFETY: `vr_read` validated each source for GAMMA_LUT_SIZE u16 reads
+    // just above; the caller's arrays live for the duration of the ioctl.
+    unsafe {
+        core::ptr::copy_nonoverlapping(lut.red as *const u16, r.as_mut_ptr(), GAMMA_LUT_SIZE);
+        core::ptr::copy_nonoverlapping(lut.green as *const u16, g.as_mut_ptr(), GAMMA_LUT_SIZE);
+        core::ptr::copy_nonoverlapping(lut.blue as *const u16, b.as_mut_ptr(), GAMMA_LUT_SIZE);
+    }
+    gamma_lut_write(lut.crtc_id, r, g, b);
     0
 }
 
@@ -3540,21 +4781,42 @@ fn handle_get_connector(argp: u64) -> u64 {
     }
     req.count_modes = n_modes;
 
-    // Property list: the one connector property this driver models, CRTC_ID.
+    // Property list: the connector properties this driver models -- CRTC_ID,
+    // the display's EDID blob, DPMS and the scaling mode. Linux's
     // drm_mode_object_get_properties always writes the count and fills the
     // arrays only when both pointers are set and the caller's count is large
     // enough.
-    const CONN_PROPS: u32 = 1;
-    if req.count_props >= CONN_PROPS && req.props_ptr != 0 && req.prop_values_ptr != 0 {
-        if !vr(req.props_ptr, 4) || !vr(req.prop_values_ptr, 8) {
+    let conn_props: [u32; 4] = [PROP_CRTC_ID, PROP_EDID, PROP_DPMS, PROP_SCALING_MODE];
+    let (dpms, scaling) = connector_props_get(conn.id);
+    let conn_values: [u64; 4] = [
+        conn.crtc_id as u64,
+        CONNECTOR_EDID_BLOB.load(Ordering::Relaxed) as u64,
+        dpms as u64,
+        scaling as u64,
+    ];
+    if req.count_props >= conn_props.len() as u32
+        && req.props_ptr != 0
+        && req.prop_values_ptr != 0
+    {
+        if !vr(req.props_ptr, 4 * conn_props.len())
+            || !vr(req.prop_values_ptr, 8 * conn_props.len())
+        {
             return EFAULT;
         }
         unsafe {
-            *(req.props_ptr as *mut u32) = PROP_CRTC_ID;
-            *(req.prop_values_ptr as *mut u64) = conn.crtc_id as u64;
+            core::ptr::copy_nonoverlapping(
+                conn_props.as_ptr(),
+                req.props_ptr as *mut u32,
+                conn_props.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                conn_values.as_ptr(),
+                req.prop_values_ptr as *mut u64,
+                conn_props.len(),
+            );
         }
     }
-    req.count_props = CONN_PROPS;
+    req.count_props = conn_props.len() as u32;
 
     0
 }
@@ -4003,6 +5265,57 @@ fn handle_page_flip(argp: u64) -> u64 {
 
     let mut drm = GLOBAL_DRM.lock();
     let dev = match drm.as_mut() { Some(d) => d, None => return EINVAL };
+
+    // fb_id == 0 is a blank/disable request: the page-flip analogue of
+    // SETCRTC with fb_id == 0, which handle_set_crtc implements. Linux's
+    // virtio_gpu_crtc_atomic_disable does exactly the same
+    // cmd_set_scanout(output, 0, ...) and turns the CRTC off
+    // (virtgpu_display.c:109-120). Without this the request fell through to
+    // the fb lookup and answered ENOENT -- a valid disable request failing.
+    if req.fb_id == 0 {
+        let crtc_idx = match dev.crtcs.iter().position(|c| c.id == req.crtc_id) {
+            Some(i) => i,
+            None => return ENOENT,
+        };
+        // HOST_SCANOUT may only be cleared when the host actually blanked
+        // the scanout; a failed SET_SCANOUT 0 leaves it programmed (same
+        // rule as handle_set_crtc's disable arm).
+        let mut blank_ok = true;
+        {
+            let mut g = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
+            if let Some(g) = g.as_mut() {
+                blank_ok = g.set_scanout(
+                    0,
+                    0,
+                    VirtioGpuRect { x: 0, y: 0, width: 0, height: 0 },
+                );
+                crate::dprintln!(
+                    "[flip] disable crtc={} -> scanout 0 ({})",
+                    req.crtc_id,
+                    if blank_ok { "sent" } else { "FAILED" }
+                );
+            }
+        }
+        let crtc = &mut dev.crtcs[crtc_idx];
+        crtc.fb_id = 0;
+        // A disabled CRTC leaves no mode behind, exactly as in
+        // handle_set_crtc: GETCRTC must not keep reporting mode_valid=1.
+        crtc.mode = None;
+        crtc.mode_blob_id = 0;
+        crtc.active = false;
+        if blank_ok {
+            HOST_SCANOUT.store(0, Ordering::Relaxed);
+        }
+        drop(drm);
+        mark_scanout_dirty();
+        // The client asked for a completion (PAGE_FLIP_EVENT); the disable is
+        // the flip, so release it the same way a successful fb flip does.
+        queue_flip_event(req.crtc_id, req.user_data);
+        // The CRTC state is disabled either way; a rejected host blank is
+        // logged above but does not undo the disable (set_crtc returns 0 the
+        // same way).
+        return 0;
+    }
 
     // Resolve FB → dumb buffer before mutating CRTC state
     let fb = match dev.framebuffers.get(&req.fb_id) {
@@ -4742,7 +6055,7 @@ fn handle_dirtyfb(argp: u64) -> u64 {
     0
 }
 
-// ── DRM_IOCTL_MODE_CURSOR ─────────────────────────────────────────────────────
+// ── DRM_IOCTL_MODE_CURSOR / DRM_IOCTL_MODE_CURSOR2 ────────────────────────────
 
 /// Hardware cursor plane via the VirtIO-GPU cursor virtqueue.
 /// MOVE repositions a bound cursor; BO binds (or with handle=0, hides) a
@@ -4750,19 +6063,66 @@ fn handle_dirtyfb(argp: u64) -> u64 {
 /// there is no cursor plane at all, so the request is answered ENOTTY -- the
 /// "valid but not supported by this driver" errno clients probe for
 /// (AGENTS §0), never ENOSYS or a fake success.
+///
+/// Legacy request: `drm_mode_cursor` carries no hotspot, so the update is
+/// sent with hotspot (0,0) -- exactly Linux's legacy behaviour.
 fn handle_mode_cursor(argp: u64, file_id: u64) -> u64 {
     if !vr(argp, core::mem::size_of::<DrmModeCursor>()) {
         return EFAULT;
     }
     let req = unsafe { &*(argp as *const DrmModeCursor) };
+    mode_cursor_common(
+        file_id, req.flags, req.x, req.y, req.width, req.height, req.handle, 0, 0,
+    )
+}
 
+/// `DRM_IOCTL_MODE_CURSOR2` (`struct drm_mode_cursor2`): the legacy payload
+/// plus `hot_x`/`hot_y`, the active pixel inside the cursor image. Linux feeds
+/// them to the plane state (`hotspot_x/y`) and the driver puts them on the
+/// UPDATE_CURSOR command; the legacy ioctl has nowhere to carry them.
+fn handle_mode_cursor2(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeCursor2>()) {
+        return EFAULT;
+    }
+    let req = unsafe { &*(argp as *const DrmModeCursor2) };
+    mode_cursor_common(
+        file_id, req.flags, req.x, req.y, req.width, req.height, req.handle, req.hot_x, req.hot_y,
+    )
+}
+
+/// Clamp one userspace hotspot coordinate to `[0, extent)`.
+///
+/// The hotspot names a pixel of the cursor image: a negative value (`__s32`
+/// on the wire) or one past the image would point at nothing. `extent == 0`
+/// clamps to 0; the command builder clamps again to the VirtIO-GPU 64x64
+/// cursor cap.
+fn clamp_hotspot(v: i32, extent: u32) -> u32 {
+    if v <= 0 {
+        0
+    } else {
+        (v as u32).min(extent.saturating_sub(1))
+    }
+}
+
+/// Shared body of the two cursor ioctls; `hot_x/hot_y` are 0 for the legacy one.
+fn mode_cursor_common(
+    file_id: u64,
+    flags: u32,
+    x_raw: i32,
+    y_raw: i32,
+    width: u32,
+    height: u32,
+    handle: u32,
+    hot_x_raw: i32,
+    hot_y_raw: i32,
+) -> u64 {
     // Resolve dumb buffer (BO) before touching the driver lock. A cursor BO
     // is a GEM handle like any other: it must belong to the calling file
     // (drm_gem_object_lookup miss -> ENOENT).
-    let db = if req.flags & DRM_MODE_CURSOR_BO != 0 && req.handle != 0 {
+    let db = if flags & DRM_MODE_CURSOR_BO != 0 && handle != 0 {
         let drm = GLOBAL_DRM.lock();
         match drm.as_ref() {
-            Some(d) if d.file_holds_handle(file_id, req.handle) => match d.find_dumb(req.handle) {
+            Some(d) if d.file_holds_handle(file_id, handle) => match d.find_dumb(handle) {
                 Some(d) => Some(*d),
                 None => return ENOENT,
             },
@@ -4775,17 +6135,25 @@ fn handle_mode_cursor(argp: u64, file_id: u64) -> u64 {
     let mut gpu_guard = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
     let mut g = match gpu_guard.as_mut() {
         Some(g) => g,
-        None => return crate::arch::x86_64::syscalls::ENOTTY,
+        None => return crate::syscalls::ENOTTY,
     };
-    let x = req.x.max(0) as u32;
-    let y = req.y.max(0) as u32;
+    let x = x_raw.max(0) as u32;
+    let y = y_raw.max(0) as u32;
 
-    if req.flags & DRM_MODE_CURSOR_BO != 0 {
+    // This driver exposes one output (the CRTC); scanout 0, as the legacy
+    // handler always passed.
+    let output = crate::drivers::drm::virtgpu_plane::OutputState {
+        index: 0,
+        active: true,
+        needs_modeset: false,
+    };
+
+    if flags & DRM_MODE_CURSOR_BO != 0 {
         // Bind/hide. Cursor images are 64×64 per the VirtIO-GPU spec.
-        let rid = match db {
+        let (rid, img_w, img_h) = match db {
             Some(d) => {
                 // Cursor images are 64×64 max per the VirtIO-GPU spec.
-                if req.width == 0 || req.height == 0 || req.width > 64 || req.height > 64 {
+                if width == 0 || height == 0 || width > 64 || height > 64 {
                     return EINVAL;
                 }
                 match d.virtio_rid {
@@ -4795,16 +6163,36 @@ fn handle_mode_cursor(argp: u64, file_id: u64) -> u64 {
                             g.transfer_to_host_2d(rid, rect, 0);
                             g.flush_resource(rid, rect);
                         }
-                        rid
+                        // The hotspot is an offset into the image: clamp it
+                        // to the pixels the bound buffer actually has.
+                        (rid, d.width, d.height)
                     }
                     None => return ENOSYS,
                 }
             }
-            _ => 0, // handle=0 → hide
+            // handle=0 → hide; no image, so no hotspot either.
+            _ => (0, 0, 0),
         };
-        if g.update_cursor(rid, 0, x, y) { 0 } else { EINVAL }
-    } else if req.flags & DRM_MODE_CURSOR_MOVE != 0 {
-        if g.move_cursor(0, x, y) { 0 } else { EINVAL }
+        let state = crate::drivers::drm::virtgpu_plane::CursorState {
+            x,
+            y,
+            hot_x: clamp_hotspot(hot_x_raw, img_w),
+            hot_y: clamp_hotspot(hot_y_raw, img_h),
+        };
+        if crate::drivers::drm::virtgpu_plane::cursor_plane_update(g, &output, &state, rid, true) {
+            0
+        } else {
+            EINVAL
+        }
+    } else if flags & DRM_MODE_CURSOR_MOVE != 0 {
+        // MOVE carries only the position: the host keeps the image and its
+        // hotspot from the last UPDATE_CURSOR, so the hot pair is not sent.
+        let state = crate::drivers::drm::virtgpu_plane::CursorState { x, y, hot_x: 0, hot_y: 0 };
+        if crate::drivers::drm::virtgpu_plane::cursor_plane_update(g, &output, &state, 0, false) {
+            0
+        } else {
+            EINVAL
+        }
     } else {
         EINVAL
     }
@@ -4828,32 +6216,62 @@ fn is_current_master(file_id: u64) -> bool {
     }
 }
 
-// ── DRM_IOCTL_AUTH_MAGIC ─────────────────────────────────────────────────────
+// ── DRM_IOCTL_GET_MAGIC / DRM_IOCTL_AUTH_MAGIC ───────────────────────────────
 //
-// Linux: DRM_IOCTL_AUTH_MAGIC is registered with the DRM_MASTER flag
-// (drm_ioctl.c `drm_ioctls[]`), so `drm_ioctl_permit` rejects a caller that is
-// not the current master with EACCES before the handler runs. The handler
-// (`drm_authmagic`, drm_auth.c) looks the magic up in the master's magic_map
-// -- ids start at 1 (`idr_init_base(&master->magic_map, 1)`), so 0 is never
-// valid -- marks the owning file authenticated, and replaces the entry with
-// NULL: the same magic authenticates exactly once and a second call is EINVAL.
+// Linux: GET_MAGIC allocates a per-open-file magic from the master's
+// `magic_map` (`idr_init_base(..., 1)`, so 0 is never valid) and returns it.
+// AUTH_MAGIC is registered with DRM_MASTER (drm_ioctl.c `drm_ioctls[]`), so
+// `drm_ioctl_permit` rejects a caller that is not the current master with
+// EACCES before the handler runs. The handler (`drm_authmagic`, drm_auth.c)
+// looks the magic up, marks the *owning* file authenticated and replaces the
+// entry with NULL: one magic authenticates exactly once, and a second call is
+// EINVAL.
 //
-// We never issue magics (no GET_MAGIC), so the honest emulation is the
-// bookkeeping half: a nonzero magic from the master authenticates the calling
-// file once. Magic 0, an already-consumed magic, or an already-authenticated
-// file is EINVAL. The state is per open file and pruned at its last close
-// (`release_file_resources`), like drm_master_release dropping the magic.
+// The table is per open file (`VNode::DrmDevice::file_id`) and pruned at the
+// file's last close (`release_file_resources`), like `drm_master_release`.
 struct DrmAuthState {
-    /// file_id -> the magic it consumed (Linux's magic_map entry turned NULL).
-    files: alloc::collections::BTreeMap<u64, u32>,
+    /// file_id -> the magic GET_MAGIC issued it (Linux `file_priv->magic`).
+    magic_of: alloc::collections::BTreeMap<u64, u32>,
+    /// File ids AUTH_MAGIC has authenticated (the consumed magics).
+    authenticated: alloc::collections::BTreeSet<u64>,
+    /// Next magic; starts at 1 like Linux's idr base.
+    next_magic: u32,
 }
 
 static DRM_AUTH: SpinLock<DrmAuthState> = SpinLock::named(
     "DRM_AUTH",
-    DrmAuthState { files: alloc::collections::BTreeMap::new() },
+    DrmAuthState {
+        magic_of: alloc::collections::BTreeMap::new(),
+        authenticated: alloc::collections::BTreeSet::new(),
+        next_magic: 1,
+    },
 );
 
-/// `struct drm_auth` (`<drm/drm.h>`): a single magic.
+/// `DRM_IOCTL_GET_MAGIC` (drm_getmagic): this file's magic, allocated on the
+/// first call. Repeated calls see the same number.
+fn handle_get_magic(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmAuth>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmAuth at argp; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmAuth) };
+    let mut auth = DRM_AUTH.lock();
+    let magic = match auth.magic_of.get(&file_id) {
+        Some(m) => *m,
+        None => {
+            let m = auth.next_magic;
+            auth.next_magic = auth.next_magic.wrapping_add(1).max(1);
+            auth.magic_of.insert(file_id, m);
+            m
+        }
+    };
+    req.magic = magic;
+    0
+}
+
+/// `DRM_IOCTL_AUTH_MAGIC` (drm_authmagic): the master consumes a magic issued
+/// by GET_MAGIC and authenticates its owner. Magic 0, an unknown magic, an
+/// already-consumed magic, or an already-authenticated file is EINVAL.
 fn handle_auth_magic(argp: u64, file_id: u64) -> u64 {
     if !vr_read(argp, core::mem::size_of::<u32>()) {
         return EFAULT;
@@ -4872,13 +6290,476 @@ fn handle_auth_magic(argp: u64, file_id: u64) -> u64 {
     }
 
     let mut auth = DRM_AUTH.lock();
-    let already = auth.files.contains_key(&file_id)
-        || auth.files.values().any(|consumed| *consumed == magic);
-    if already {
+    // The magic's owner is authenticated, not the caller (the caller is the
+    // master; the owner is the client that asked for the magic).
+    let owner = auth
+        .magic_of
+        .iter()
+        .find(|(_, m)| **m == magic)
+        .map(|(f, _)| *f);
+    let Some(owner) = owner else { return EINVAL };
+    if !auth.authenticated.insert(owner) {
+        // Already consumed: Linux replaced the magic_map entry with NULL.
         return EINVAL;
     }
-    auth.files.insert(file_id, magic);
     0
+}
+
+// ── DRM_IOCTL_GET_UNIQUE ─────────────────────────────────────────────────────
+
+/// `drm_getunique` (drm_ioctl.c): copy `dev->unique` out, Linux-exactly --
+/// the buffer is written only when the caller's capacity is at least the
+/// string length, and `unique_len` always reports the required length (no
+/// NUL terminator is counted).
+fn handle_get_unique(argp: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmUnique>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmUnique at argp; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmUnique) };
+    let u = DRM_UNIQUE.lock();
+    let len = u.len;
+    if req.unique_len >= len && len > 0 {
+        if !vr(req.unique, len) {
+            return EFAULT;
+        }
+        // SAFETY: vr validated `len` writable bytes at req.unique.
+        unsafe {
+            core::ptr::copy_nonoverlapping(u.buf.as_ptr(), req.unique as *mut u8, len);
+        }
+    }
+    req.unique_len = len;
+    0
+}
+
+// ── DRM_IOCTL_GEM_FLINK / DRM_IOCTL_GEM_OPEN ─────────────────────────────────
+//
+// Linux's global name table is `drm_device.object_name_idr`: a name is a
+// device-wide alias for a GEM object and holds no reference (it vanishes when
+// the object is freed -- see release_handle's name cleanup). Handle numbers
+// are already global in this driver, so GEM_OPEN adds a hold on the same
+// number to the calling file's namespace instead of minting a new handle id.
+
+struct GemNameTable {
+    /// name -> global handle.
+    names: alloc::collections::BTreeMap<u32, u32>,
+    /// Next name; starts at 1 like Linux's idr base.
+    next: u32,
+}
+
+static GEM_NAMES: SpinLock<GemNameTable> = SpinLock::named(
+    "GEM_NAMES",
+    GemNameTable { names: alloc::collections::BTreeMap::new(), next: 1 },
+);
+
+/// Size of the object behind `handle` across the three object tables, or
+/// `None` when it is gone. Caller holds `GLOBAL_DRM`; the manager lock nests
+/// inside it (established order).
+fn gem_object_size(dev: &DrmDevice, handle: u32) -> Option<u64> {
+    if let Some(d) = dev.find_dumb(handle) {
+        return Some(d.size);
+    }
+    if let Some(g) = dev.gem_objects.get(&handle) {
+        return Some(g.size);
+    }
+    crate::drivers::drm::virtgpu::VIRTGPU_MANAGER
+        .lock()
+        .resources
+        .get(&handle)
+        .map(|r| r.size)
+}
+
+/// `drm_gem_flink_ioctl`: name a handle this file holds. The name is stable
+/// for the object's lifetime (a second flink returns the same name).
+fn handle_gem_flink(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmGemFlink>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmGemFlink; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmGemFlink) };
+
+    let mut drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_mut() else { return EINVAL };
+    // The handle comes out of this file's object_idr (drm_gem_object_lookup).
+    if !dev.file_holds_handle(file_id, req.handle) {
+        return ENOENT;
+    }
+    if gem_object_size(dev, req.handle).is_none() {
+        return ENOENT;
+    }
+    let mut t = GEM_NAMES.lock();
+    if let Some((&name, _)) = t.names.iter().find(|(_, h)| **h == req.handle) {
+        req.name = name;
+        return 0;
+    }
+    let name = t.next;
+    t.next = t.next.wrapping_add(1).max(1);
+    t.names.insert(name, req.handle);
+    req.name = name;
+    crate::dprintln!("[DRM] gem_flink handle={} name={}", req.handle, name);
+    0
+}
+
+/// `drm_gem_open_ioctl`: turn a global name back into a handle for this file.
+fn handle_gem_open(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmGemOpen>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmGemOpen; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmGemOpen) };
+
+    let mut drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_mut() else { return EINVAL };
+    let handle = {
+        let t = GEM_NAMES.lock();
+        match t.names.get(&req.name) {
+            Some(h) => *h,
+            None => return ENOENT,
+        }
+    };
+    let Some(size) = gem_object_size(dev, handle) else {
+        // The object died while the name lingered; Linux drops the name with
+        // the object, so this is a miss. Clean the stale entry up.
+        GEM_NAMES.lock().names.remove(&req.name);
+        return ENOENT;
+    };
+    // A GEM_OPEN handle is a real second reference in Linux. Only
+    // manager-backed objects have a refcount here; for the rest the hold is
+    // an alias and lifetime stays with the creator -- documented gap (the
+    // counter lives in VirtgpuResource3d.refcount, and DrmDevice /
+    // FileHandleTable in types.rs have no per-object reference count).
+    let has_mgr = {
+        let mut mgr = crate::drivers::drm::virtgpu::VIRTGPU_MANAGER.lock();
+        match mgr.resources.get_mut(&handle) {
+            Some(r) => {
+                r.refcount = r.refcount.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    };
+    if has_mgr {
+        dev.file_handle_acquire(file_id, handle);
+    } else {
+        dev.file_handle_acquire_alias(file_id, handle);
+    }
+    req.handle = handle;
+    req.size = size;
+    crate::dprintln!(
+        "[DRM] gem_open name={} -> handle={} size={} mgr={}",
+        req.name,
+        handle,
+        size,
+        has_mgr
+    );
+    0
+}
+
+// ── DRM_IOCTL_MODE_SETPROPERTY (legacy connector property setter) ───────────
+//
+// `drm_mode_connector_property_set_ioctl` (drm_crtc.c) predates MODE_OBJ_
+// SETPROPERTY and only addresses connectors. Validation order matches
+// upstream: the connector must exist (ENOENT), the property must belong to it
+// (ENOENT), then the value is validated (EINVAL; the EDID blob is immutable).
+fn handle_mode_set_property(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeConnectorSetProperty>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmModeConnectorSetProperty; it is POD.
+    let req = unsafe { &*(argp as *const DrmModeConnectorSetProperty) };
+    // DRM_MASTER in drm_ioctl.c's table.
+    if !is_current_master(file_id) {
+        return EACCES;
+    }
+    let mut drm = GLOBAL_DRM.lock();
+    let Some(dev) = drm.as_mut() else { return ENOSYS };
+    let Some(i) = dev.connectors.iter().position(|c| c.id == req.connector_id) else {
+        return ENOENT;
+    };
+    match req.prop_id {
+        PROP_CRTC_ID => {
+            if req.value != 0 && !dev.crtcs.iter().any(|c| c.id == req.value as u32) {
+                return ENOENT;
+            }
+            dev.connectors[i].crtc_id = req.value as u32;
+            0
+        }
+        PROP_DPMS | PROP_SCALING_MODE => {
+            // Enum properties: only the values the property advertises.
+            if req.value > 3 {
+                return EINVAL;
+            }
+            let cid = dev.connectors[i].id;
+            if req.prop_id == PROP_DPMS {
+                connector_props_set(cid, Some(req.value as u32), None);
+            } else {
+                connector_props_set(cid, None, Some(req.value as u32));
+            }
+            0
+        }
+        // The EDID blob is immutable (drm_connector_set_property has no case
+        // for it), and an unknown property is not attached to the connector.
+        PROP_EDID => EINVAL,
+        _ => ENOENT,
+    }
+}
+
+// ── DRM mode leases ─────────────────────────────────────────────────────────
+//
+// Linux models a lease as a restricted drm_master: objects move from the
+// lessor's idr into the lessee master's idr and the lessee is a separate open
+// file. The object tables here (types.rs) have no owner field, so a lease is
+// an explicit record -- which open file holds it, which objects it covers,
+// and whether it was revoked -- and CREATE_LEASE installs a real DRM file
+// (fresh `VNode::DrmDevice::file_id`) in the caller's fd table, the same way
+// the PRIME export installs a dma-buf fd.
+//
+// Enforcement, and its documented gap: a lessee file is denied master/auth/
+// lease administration, and the property/atomic/resource paths check that the
+// objects it names are leased to it. The legacy object-addressed ioctls
+// (GETCRTC/SETCRTC/GETCONNECTOR/GETENCODER/GETPLANE/SETPLANE/PAGE_FLIP/GAMMA)
+// do not do that object check yet: it needs the file id threaded through every
+// handler and an owner field on each mode object (types.rs).
+
+struct ModeLease {
+    lessee_id: u32,
+    lessor_file: u64,
+    lessee_file: u64,
+    objects: alloc::vec::Vec<u32>,
+    /// A revoked lease stays recorded until the lessee file closes: dropping
+    /// the record would silently restore full access to that fd.
+    revoked: bool,
+}
+
+struct LeaseTable {
+    leases: alloc::vec::Vec<ModeLease>,
+    next_lessee_id: u32,
+}
+
+static DRM_LEASES: SpinLock<LeaseTable> = SpinLock::named(
+    "DRM_LEASES",
+    LeaseTable { leases: alloc::vec::Vec::new(), next_lessee_id: 1 },
+);
+
+/// The lease `file_id` holds as lessee: `(lessee_id, revoked, objects)`.
+fn lease_of_lessee(file_id: u64) -> Option<(u32, bool, alloc::vec::Vec<u32>)> {
+    let t = DRM_LEASES.lock();
+    t.leases
+        .iter()
+        .find(|l| l.lessee_file == file_id)
+        .map(|l| (l.lessee_id, l.revoked, l.objects.clone()))
+}
+
+fn is_lessee(file_id: u64) -> bool {
+    lease_of_lessee(file_id).is_some()
+}
+
+fn is_revoked_lessee(file_id: u64) -> bool {
+    matches!(lease_of_lessee(file_id), Some((_, true, _)))
+}
+
+/// May `file_id` use mode object `obj_id`? True for every file that is not a
+/// lessee; for a lessee, only its leased objects (`0` = no object named).
+fn lease_may_use(file_id: u64, obj_id: u32) -> bool {
+    match lease_of_lessee(file_id) {
+        None => true,
+        Some((_, revoked, objects)) => !revoked && (obj_id == 0 || objects.contains(&obj_id)),
+    }
+}
+
+/// `drm_mode_create_lease_ioctl`: master-only. Validates every object, then
+/// hands out a new DRM fd that is scoped to them.
+fn handle_create_lease(argp: u64, file_id: u64, minor: u32) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeCreateLease>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmModeCreateLease; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmModeCreateLease) };
+    // Leases exist only on the primary node: a render node has no master and
+    // no KMS objects (drm_ioctl.c marks the lease ioctls DRM_MASTER).
+    if minor >= 128 || !is_current_master(file_id) {
+        return EACCES;
+    }
+    // Only the flag-less form exists today (drm_mode_create_lease_ioctl).
+    if req.flags != 0 {
+        return EINVAL;
+    }
+    let count = req.object_count as usize;
+    // Bounded: the ids are copied to a Vec and the lease is small by nature.
+    const LEASE_MAX_OBJECTS: usize = 32;
+    if count == 0 || count > LEASE_MAX_OBJECTS {
+        return EINVAL;
+    }
+    if !vr_read(req.object_ids, count * 4) {
+        return EFAULT;
+    }
+    // SAFETY: vr_read validated `count` readable u32s at object_ids.
+    let ids = unsafe { core::slice::from_raw_parts(req.object_ids as *const u32, count) };
+
+    // Every id must be an existing mode object, and no id may repeat or be
+    // leased already (drm_mode_create_lease_ioctl -> drm_lease_create).
+    // Encoders exist but are not leasable (drm_mode_object_lease_required
+    // accepts only CRTC, connector and plane).
+    {
+        let dev = GLOBAL_DRM.lock();
+        let Some(d) = dev.as_ref() else { return ENOSYS };
+        for id in ids {
+            let exists = d.crtcs.iter().any(|c| c.id == *id)
+                || d.connectors.iter().any(|c| c.id == *id)
+                || d.encoders.iter().any(|e| e.id == *id)
+                || d.planes.iter().any(|p| p.id == *id);
+            if !exists {
+                return ENOENT;
+            }
+            if d.encoders.iter().any(|e| e.id == *id) {
+                return EINVAL;
+            }
+        }
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if ids[..i].contains(id) {
+            return EINVAL;
+        }
+    }
+    if DRM_LEASES
+        .lock()
+        .leases
+        .iter()
+        // A revoked lease no longer holds its objects (Linux returns them to
+        // the lessor), so only live leases block a new one.
+        .any(|l| !l.revoked && ids.iter().any(|id| l.objects.contains(id)))
+    {
+        return EINVAL;
+    }
+
+    // Install the lessee's fd before recording the lease: a failed install
+    // must not leave a lease no fd can reach.
+    let lessee_file = next_drm_file_id();
+    let Some(t) = current_thread() else { return EINVAL };
+    let open_file = Arc::new(SpinLock::new(crate::fs::vfs::OpenFile {
+        vnode: VNode::DrmDevice { minor, file_id: lessee_file },
+        // A normal O_RDWR open of the primary node.
+        flags: 2,
+        path: alloc::string::String::from("/dev/dri/card0"),
+    }));
+    let fd = {
+        let proc_tmp = t.lock().process.clone();
+        let mut p = proc_tmp.lock();
+        let fd = p.fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+            p.fd_table.push(None);
+            p.fd_cloexec.push(false);
+            p.fd_table.len() - 1
+        });
+        p.fd_table[fd] = Some(open_file);
+        if fd >= p.fd_cloexec.len() {
+            p.fd_cloexec.resize(fd + 1, false);
+        }
+        // Linux: get_unused_fd_flags(O_CLOEXEC).
+        p.fd_cloexec[fd] = true;
+        fd
+    };
+    set_current_thread(Some(t));
+
+    let lessee_id = {
+        let mut table = DRM_LEASES.lock();
+        let id = table.next_lessee_id;
+        table.next_lessee_id = table.next_lessee_id.wrapping_add(1).max(1);
+        table.leases.push(ModeLease {
+            lessee_id: id,
+            lessor_file: file_id,
+            lessee_file,
+            objects: ids.to_vec(),
+            revoked: false,
+        });
+        id
+    };
+    req.lessee_id = lessee_id;
+    req.fd = fd as u32;
+    crate::dprintln!(
+        "[DRM] create_lease lessee_id={} fd={} objects={} lessor={}",
+        lessee_id,
+        fd,
+        count,
+        file_id
+    );
+    0
+}
+
+/// `drm_mode_list_lessees_ioctl`: master-only, lists the lessee ids of the
+/// leases the calling file handed out.
+fn handle_list_lessees(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeListLessees>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmModeListLessees; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmModeListLessees) };
+    if !is_current_master(file_id) {
+        return EACCES;
+    }
+    let ids: alloc::vec::Vec<u32> = {
+        let t = DRM_LEASES.lock();
+        t.leases
+            .iter()
+            .filter(|l| l.lessor_file == file_id && !l.revoked)
+            .map(|l| l.lessee_id)
+            .collect()
+    };
+    let n = ids.len() as u32;
+    if !copy_u32_ids(req.lessees_ptr, req.count_lessees, n, ids.iter().copied()) {
+        return EFAULT;
+    }
+    req.count_lessees = n;
+    0
+}
+
+/// `drm_mode_get_lease_ioctl`: called on the lessee's fd, lists the leased
+/// objects. A normal master owns no leased objects (count 0).
+fn handle_get_lease(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeGetLease>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmModeGetLease; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmModeGetLease) };
+    let objects = match lease_of_lessee(file_id) {
+        Some((_, true, _)) => return EACCES,
+        Some((_, false, objects)) => objects,
+        None => alloc::vec::Vec::new(),
+    };
+    let n = objects.len() as u32;
+    if !copy_u32_ids(req.objects_ptr, req.count_objects, n, objects.iter().copied()) {
+        return EFAULT;
+    }
+    req.count_objects = n;
+    0
+}
+
+/// `drm_mode_revoke_lease_ioctl`: master-only. The lessee's fd stays open but
+/// loses access (Linux tears the lessee master down).
+fn handle_revoke_lease(argp: u64, file_id: u64) -> u64 {
+    if !vr(argp, core::mem::size_of::<DrmModeRevokeLease>()) {
+        return EFAULT;
+    }
+    // SAFETY: vr validated a writable DrmModeRevokeLease; it is POD.
+    let req = unsafe { &mut *(argp as *mut DrmModeRevokeLease) };
+    if !is_current_master(file_id) {
+        return EACCES;
+    }
+    let mut t = DRM_LEASES.lock();
+    // Only leases this file owns are visible (Linux idr_find on the lessor's
+    // lessee_idr): another lessor's lessee id is a miss.
+    match t
+        .leases
+        .iter_mut()
+        .find(|l| l.lessee_id == req.lessee_id && l.lessor_file == file_id)
+    {
+        Some(l) if !l.revoked => {
+            l.revoked = true;
+            crate::dprintln!("[DRM] revoke_lease lessee_id={}", req.lessee_id);
+            0
+        }
+        Some(_) => ENOENT,
+        None => ENOENT,
+    }
 }
 
 pub(crate) fn handle_set_master(_argp: u64, file_id: u64) -> u64 {
@@ -4939,11 +6820,23 @@ pub(crate) fn handle_drop_master(_argp: u64, file_id: u64) -> u64 {
             // so calling it under GLOBAL_DRM adds no lock edge.
             let active = crate::graphics::vt::active_vt_number();
             crate::graphics::vt::release_graphical(active);
-            crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
-            crate::arch::x86_64::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
+            crate::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
+            crate::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
             crate::graphics::terminal::WRITER.lock().clear();
         }
         _ => {}
+    }
+    drop(dev);
+    // Leases hang off the master: dropping it revokes them (drm_lease_revoke
+    // in Linux's master-drop path). The lessee's fd stays open but loses
+    // access until it closes.
+    {
+        let mut t = DRM_LEASES.lock();
+        for l in t.leases.iter_mut() {
+            if l.lessor_file == file_id {
+                l.revoked = true;
+            }
+        }
     }
     0
 }
@@ -5241,6 +7134,10 @@ fn release_handle(handle: u32, consume_close: bool) -> ReleaseOutcome {
     }
 
     // Free path: remove every table entry exactly once.
+    // The flink name dies with the object (Linux removes it from
+    // object_name_idr in drm_gem_object_free). Taken without GLOBAL_DRM: no
+    // path takes GEM_NAMES before GLOBAL_DRM, so there is no cycle.
+    GEM_NAMES.lock().names.retain(|_, h| *h != handle);
     let dumb = {
         let mut drm = GLOBAL_DRM.lock();
         drm.as_mut().and_then(|dev| dev.dumb_buffers.remove(&handle))
@@ -5405,9 +7302,25 @@ pub fn release_file_resources(file_id: u64) {
     if file_id == 0 {
         return;
     }
-    // The file's AUTH_MAGIC bookkeeping dies with it (drm_master_release
+    // The file's magic bookkeeping dies with it (drm_master_release
     // removes the magic from the master's magic_map).
-    DRM_AUTH.lock().files.remove(&file_id);
+    {
+        let mut auth = DRM_AUTH.lock();
+        auth.magic_of.remove(&file_id);
+        auth.authenticated.remove(&file_id);
+    }
+    // Leases: a closing lessor revokes every lease it handed out (Linux
+    // drm_lease_revoke on master release); a closing lessee destroys its
+    // lease and returns the objects to the lessor.
+    {
+        let mut t = DRM_LEASES.lock();
+        for l in t.leases.iter_mut() {
+            if l.lessor_file == file_id {
+                l.revoked = true;
+            }
+        }
+        t.leases.retain(|l| l.lessee_file != file_id);
+    }
     let mut retry: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     let handles: alloc::vec::Vec<u32> = {
         let mut drm = GLOBAL_DRM.lock();
@@ -5555,17 +7468,19 @@ fn handle_gem_create(argp: u64, file_id: u64) -> u64 {
     }
 
     let mut drm = GLOBAL_DRM.lock();
-    let dev = match drm.as_mut() {
-        Some(d) => d,
-        None => {
-            // SAFETY: the pages were just allocated above and have no other
-            // owner or mapping yet (refcount 1), so returning them is sound.
-            unsafe {
-                FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
-            }
-            return EINVAL;
+    if drm.is_none() {
+        // Deadlock fix F2 (artifacts/deadlock-rca3 §1.7): release the DRM lock
+        // BEFORE taking FRAME_ALLOCATOR - sys_munmap's device branch acquires
+        // them in the opposite order (FRAME -> GLOBAL_DRM).
+        drop(drm);
+        // SAFETY: the pages were just allocated above and have no other
+        // owner or mapping yet (refcount 1), so returning them is sound.
+        unsafe {
+            FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
         }
-    };
+        return EINVAL;
+    }
+    let dev = drm.as_mut().unwrap();
 
     // Find a free handle number across every namespace (GEM objects, dumb
     // buffers, virtgpu manager, live reservation objects) so one number never
@@ -5581,6 +7496,10 @@ fn handle_gem_create(argp: u64, file_id: u64) -> u64 {
             || dev.has_dumb(handle)
             || dev.resv_objects.contains_key(&handle)
             || mgr.resources.contains_key(&handle)
+            // A stale alias hold (GEM_OPEN of an object with no manager
+            // entry, whose creator closed first) keeps the number claimed:
+            // reusing it would hand that file a different object.
+            || dev.file_handles.values().any(|t| t.holds(handle))
         {
             handle = handle.wrapping_add(1);
         }
@@ -6538,7 +8457,7 @@ fn handle_syncobj_eventfd(file_id: u64, argp: u64) -> u64 {
     if req.pad != 0 || req.flags & !1 != 0 {
         return EINVAL;
     }
-    if !crate::arch::x86_64::syscalls::epoll::is_eventfd(req.fd) {
+    if !crate::syscalls::epoll::is_eventfd(req.fd) {
         return EINVAL;
     }
     match syncobj::register_eventfd(file_id, req.handle, req.point, req.fd, req.flags & 1 != 0) {
@@ -6594,7 +8513,7 @@ fn handle_syncoff_handle_to_fd(file_id: u64, argp: u64) -> u64 {
         // handle being destroyed, and FD_TO_HANDLE can re-import it).
         let cloexec = req.flags & 4 != 0;
         let flags = if cloexec { 0o2000000u64 } else { 0 };
-        match crate::arch::x86_64::syscalls::epoll::alloc_fd_for_vnode(
+        match crate::syscalls::epoll::alloc_fd_for_vnode(
             crate::fs::vfs::VNode::SyncObjFile { obj: obj_arc },
             flags,
         ) {
@@ -7020,5 +8939,81 @@ pub fn cleanup_process_resources(pid: u64) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod drm_leftover_tests {
+    use super::*;
+
+    /// Connector property state round-trips, and an unknown connector gets
+    /// the defaults (the state is keyed by connector id).
+    #[test]
+    fn connector_props_roundtrip() {
+        let id = 0xdead_0001;
+        assert_eq!(connector_props_get(id), (DRM_MODE_DPMS_ON, DRM_MODE_SCALE_NONE));
+        assert_eq!(
+            connector_props_set(id, Some(DRM_MODE_DPMS_OFF), None),
+            (DRM_MODE_DPMS_OFF, DRM_MODE_SCALE_NONE)
+        );
+        assert_eq!(
+            connector_props_set(id, None, Some(DRM_MODE_SCALE_ASPECT)),
+            (DRM_MODE_DPMS_OFF, DRM_MODE_SCALE_ASPECT)
+        );
+        assert_eq!(connector_props_get(id), (DRM_MODE_DPMS_OFF, DRM_MODE_SCALE_ASPECT));
+    }
+
+    /// A lessee is scoped to its leased objects; revocation removes access
+    /// while keeping the record (so the fd is never silently unrestricted).
+    #[test]
+    fn lease_scope_and_revocation() {
+        let lessor = 0xdead_0002;
+        let lessee = 0xdead_0003;
+        // No lease: unrestricted.
+        assert!(lease_may_use(lessor, 7));
+        assert!(!is_lessee(lessor));
+        {
+            let mut t = DRM_LEASES.lock();
+            t.leases.push(ModeLease {
+                lessee_id: 0xdead_0004,
+                lessor_file: lessor,
+                lessee_file: lessee,
+                objects: alloc::vec![7, 8],
+                revoked: false,
+            });
+        }
+        assert!(is_lessee(lessee));
+        // obj 0 means "no object named" and stays allowed.
+        assert!(lease_may_use(lessee, 0));
+        assert!(lease_may_use(lessee, 7));
+        assert!(!lease_may_use(lessee, 9));
+        {
+            let mut t = DRM_LEASES.lock();
+            for l in t.leases.iter_mut() {
+                if l.lessee_file == lessee {
+                    l.revoked = true;
+                }
+            }
+        }
+        assert!(is_revoked_lessee(lessee));
+        assert!(!lease_may_use(lessee, 7));
+        // Leave the table as found.
+        DRM_LEASES.lock().leases.retain(|l| l.lessee_file != lessee);
+    }
+
+    /// The global name table maps a name back to its handle.
+    #[test]
+    fn gem_name_table_roundtrip() {
+        let handle = 0xdead_0005;
+        let name = {
+            let mut t = GEM_NAMES.lock();
+            let n = t.next;
+            t.next = t.next.wrapping_add(1).max(1);
+            t.names.insert(n, handle);
+            n
+        };
+        assert_eq!(GEM_NAMES.lock().names.get(&name), Some(&handle));
+        GEM_NAMES.lock().names.remove(&name);
+        assert_eq!(GEM_NAMES.lock().names.get(&name), None);
     }
 }

@@ -1,12 +1,25 @@
 //! USB Mass Storage (MSC) — SCSI transparent command set over CBW/CSW.
 //!
 //! Boot-time enumeration probe (INQUIRY / TEST UNIT READY / READ
-//! CAPACITY(10)) + a registered `MscBlock` per attached device, exposed to
-//! userspace as `/dev/sd<a>` (see fs::vfs::UsbBlockDevice). Transfers are
-//! synchronous polls under the XHCI lock, mirroring `ctrl_xfer`. The
-//! registry lock order is MSC_BLOCKS -> XHCI; probe-time registration copies
-//! params out of the XHCI lock scope first (`xhci::take_msc_params`), so the
-//! inverted order is never taken.
+//! CAPACITY(10), then a LUN scan) + one registered `MscBlock` per attached
+//! LUN, exposed to userspace as `/dev/sd<a>` (see fs::vfs::UsbBlockDevice).
+//! Transfers are synchronous polls under the XHCI lock, mirroring
+//! `ctrl_xfer`. The registry lock order is MSC_BLOCKS -> XHCI; probe-time
+//! registration copies params out of the XHCI lock scope first
+//! (`xhci::take_msc_params`), so the inverted order is never taken.
+//!
+//! Multi-LUN: a BOT device may expose several logical units behind one
+//! interface (one pair of bulk pipes). LUN 0 is probed at attach; further
+//! LUNs are scanned at registration time (`scan_extra_luns`, where the
+//! interface number is known) and one `MscBlock` is registered per LUN.
+//! `MSC_BLOCKS` is held for a whole command, so LUNs sharing a pipe pair
+//! can never interleave a CBW/CSW exchange.
+//!
+//! Commands are READ(10)/WRITE(10) while the whole range fits the 32-bit
+//! LBA space; READ(16)/WRITE(16) is used once `lba + count` leaves it or
+//! the device reported more than 2^32 blocks (READ CAPACITY(16) after a
+//! saturated READ CAPACITY(10)). Sector sizes 512, 2048 and 4096 are
+//! accepted; the per-command chunk is byte-based (one xHCI TRB, 64 KiB).
 //!
 //! Protocol: USB Mass Storage Class Bulk-Only Transport (BOT) 1.0 — every
 //! command is a 31-byte CBW OUT, an optional data stage, and a 13-byte CSW
@@ -19,7 +32,7 @@
 
 use alloc::vec::Vec;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::block::BlockDevice;
 
 use super::xhci::{self, MscParams, Xhci};
@@ -46,18 +59,28 @@ const SCSI_READ_CAPACITY10: u8 = 0x25;
 const SCSI_READ10: u8 = 0x28;
 const SCSI_WRITE10: u8 = 0x2A;
 const SCSI_SYNC_CACHE10: u8 = 0x35;
+const SCSI_READ16: u8 = 0x88;
+const SCSI_WRITE16: u8 = 0x8A;
+/// READ CAPACITY(16) is a SERVICE ACTION IN(16) command: opcode 0x9E with
+/// service action 0x10 in the low 5 bits of CDB byte 1 (SBC-3 §5.15).
+const SCSI_READ_CAPACITY16: u8 = 0x9E;
+const READ_CAPACITY16_SA: u8 = 0x10;
 
-/// LUN addressed by every command. The class driver is single-LUN: QEMU
-/// usb-storage exposes LUN 0, and nothing here enumerates further LUNs.
-const LUN: u8 = 0;
+/// Highest LUN a BOT CBW can address (bCBWLUN is 4 bits, BOT §5.1).
+const MAX_LUN: u8 = 15;
 
-/// Sectors per READ(10)/WRITE(10): 128 * 512 = 64 KiB, the largest single
-/// xHCI NORMAL TRB `bulk_xfer` accepts (it rejects larger buffers).
-const MAX_SECTORS_PER_CMD: usize = 128;
+/// Largest data stage for one command: the xHCI NORMAL TRB 17-bit length
+/// field caps a single `bulk_xfer` at 64 KiB (`BULK_MAX_TRB_BYTES`,
+/// xhci.rs), and the driver issues one TRB per phase. The per-command
+/// sector count is this divided by the sector size, so it stays 128 for
+/// 512-byte sectors (the old fixed value) and drops to 32/16 for
+/// 2048/4096-byte sectors.
+const MAX_CMD_BYTES: usize = 65_536;
 
 /// READ(10)/WRITE(10) address at most 2^32 sectors: a 32-bit LBA plus a
-/// 16-bit transfer count. Capacity is clamped to this at probe and every
-/// request range is checked against it before a command is issued.
+/// 16-bit transfer count. A device whose capacity reaches this (READ
+/// CAPACITY(10) saturates at 0xFFFFFFFF) or a request that crosses it is
+/// serviced with READ(16)/WRITE(16) instead.
 const READ10_MAX_SECTORS: u64 = 1 << 32;
 
 /// Sense data is 18 bytes for the fixed-format response (SPC-4 §4.5.3).
@@ -108,6 +131,7 @@ fn parse_csw(raw: &[u8; CSW_LEN]) -> Option<Csw> {
 /// status is an error so the caller can fetch sense data.
 fn scsi_exchange(
     tag: u32,
+    lun: u8,
     cdb: &[u8],
     data_in: bool,
     data: &mut [u8],
@@ -115,7 +139,7 @@ fn scsi_exchange(
     in_dci: u32,
     bulk: &mut dyn FnMut(u32, bool, &mut [u8]) -> Result<usize, &'static str>,
 ) -> Result<usize, &'static str> {
-    let mut cbw = build_cbw(tag, LUN, cdb, data_in, data.len()).ok_or("cdb length")?;
+    let mut cbw = build_cbw(tag, lun, cdb, data_in, data.len()).ok_or("cdb length")?;
     bulk(out_dci, false, &mut cbw).map_err(|_| "cbw out")?;
 
     let mut got = 0usize;
@@ -169,6 +193,7 @@ fn scsi_exchange(
 /// transfer is logged as such, never escalated.
 fn log_sense(
     tag: u32,
+    lun: u8,
     out_dci: u32,
     in_dci: u32,
     bulk: &mut dyn FnMut(u32, bool, &mut [u8]) -> Result<usize, &'static str>,
@@ -177,7 +202,7 @@ fn log_sense(
     let cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, SENSE_LEN as u8, 0];
     // Bound the call first: the sense buffer is mutably borrowed by the
     // exchange and read only afterwards.
-    let res = scsi_exchange(tag, &cdb, true, &mut sense, out_dci, in_dci, bulk);
+    let res = scsi_exchange(tag, lun, &cdb, true, &mut sense, out_dci, in_dci, bulk);
     match res {
         Ok(_) => crate::dprintln!(
             "[USB-MSC] sense response={:#x} key={:#x} asc={:#x} ascq={:#x}",
@@ -233,17 +258,147 @@ fn probe_cmd(
     slot: u8,
     in_dci: u32,
     out_dci: u32,
+    lun: u8,
     tag: u32,
     cdb: &[u8],
     data_in: bool,
     data: &mut [u8],
 ) -> Result<usize, &'static str> {
     let mut bulk = |dci: u32, dir_in: bool, buf: &mut [u8]| hc.bulk_xfer(slot, dci, dir_in, buf);
-    scsi_exchange(tag, cdb, data_in, data, out_dci, in_dci, &mut bulk)
+    scsi_exchange(tag, lun, cdb, data_in, data, out_dci, in_dci, &mut bulk)
 }
 
-/// Enumeration probe: INQUIRY (log-only), TEST UNIT READY (bounded retries,
-/// REQUEST SENSE on failure), READ CAPACITY(10). 512-byte sectors only.
+/// Sector sizes the block path accepts: 512 (USB sticks/disks), 2048
+/// (optical media and 2Kn devices) and 4096 (4Kn disks). Anything else is
+/// rejected at probe with a log line rather than silently mis-addressed.
+fn sector_size_supported(size: u32) -> bool {
+    matches!(size, 512 | 2048 | 4096)
+}
+
+/// READ CAPACITY(10) on `lun`, upgraded to READ CAPACITY(16) when the
+/// 10-byte response saturates at last_lba = 0xFFFFFFFF (SBC-3: the value is
+/// a sentinel meaning ">= 2 TiB, use the 16-byte command"; on a CD it means
+/// "read the full medium"). The 16-byte response carries a 64-bit last LBA
+/// and the block length, so a > 2 TiB device gets its real capacity instead
+/// of the old 2 TiB clamp. If READ CAPACITY(16) fails the clamp is kept (the
+/// device is still usable in the READ(10) space). `bulk` is the caller's
+/// transport (probe: under XHCI; registration: `bulk_xfer_sync`). Returns
+/// (capacity in sectors, logical block size), or None on failure.
+fn read_capacity(
+    slot: u8,
+    lun: u8,
+    out_dci: u32,
+    in_dci: u32,
+    next_tag: &mut dyn FnMut() -> u32,
+    bulk: &mut dyn FnMut(u32, bool, &mut [u8]) -> Result<usize, &'static str>,
+) -> Option<(u64, u32)> {
+    // READ CAPACITY(10) — full 10-byte CDB; 8-byte response (last LBA +
+    // block length).
+    let mut cap = [0u8; 8];
+    let cap_cdb = [SCSI_READ_CAPACITY10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    match scsi_exchange(next_tag(), lun, &cap_cdb, true, &mut cap, out_dci, in_dci, &mut *bulk) {
+        Ok(n) if n == cap.len() => {}
+        Ok(n) => {
+            crate::dprintln!(
+                "[USB-MSC] slot {} lun {}: READ CAPACITY(10) short data {}/8",
+                slot,
+                lun,
+                n
+            );
+            return None;
+        }
+        Err(e) => {
+            crate::dprintln!(
+                "[USB-MSC] slot {} lun {}: READ CAPACITY(10) failed: {}",
+                slot,
+                lun,
+                e
+            );
+            return None;
+        }
+    }
+    let last_lba = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
+    let mut sector_size = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
+    let capacity;
+    if last_lba == u32::MAX as u64 {
+        // SERVICE ACTION IN(16): READ CAPACITY(16), 32-byte response
+        // (8-byte last LBA, 4-byte block length, ...).
+        let mut cap16 = [0u8; 32];
+        let mut cdb16 = [0u8; 16];
+        cdb16[0] = SCSI_READ_CAPACITY16;
+        cdb16[1] = READ_CAPACITY16_SA;
+        cdb16[10..14].copy_from_slice(&(cap16.len() as u32).to_be_bytes());
+        match scsi_exchange(next_tag(), lun, &cdb16, true, &mut cap16, out_dci, in_dci, &mut *bulk) {
+            Ok(n) if n == cap16.len() => {
+                let last = u64::from_be_bytes([
+                    cap16[0], cap16[1], cap16[2], cap16[3], cap16[4], cap16[5], cap16[6],
+                    cap16[7],
+                ]);
+                sector_size =
+                    u32::from_be_bytes([cap16[8], cap16[9], cap16[10], cap16[11]]);
+                match last.checked_add(1) {
+                    Some(c) => capacity = c,
+                    None => {
+                        crate::dprintln!(
+                            "[USB-MSC] slot {} lun {}: READ CAPACITY(16) last LBA overflow",
+                            slot,
+                            lun
+                        );
+                        return None;
+                    }
+                }
+            }
+            Ok(n) => {
+                crate::dprintln!(
+                    "[USB-MSC] slot {} lun {}: READ CAPACITY(16) short data {}/32; clamping to {} sectors",
+                    slot,
+                    lun,
+                    n,
+                    READ10_MAX_SECTORS
+                );
+                capacity = READ10_MAX_SECTORS;
+            }
+            Err(e) => {
+                crate::dprintln!(
+                    "[USB-MSC] slot {} lun {}: READ CAPACITY(16) failed: {}; clamping to {} sectors",
+                    slot,
+                    lun,
+                    e,
+                    READ10_MAX_SECTORS
+                );
+                capacity = READ10_MAX_SECTORS;
+            }
+        }
+    } else {
+        capacity = last_lba + 1;
+    }
+    // Defensive: capacity 0 would silently turn every read/write into a
+    // no-op (or, with the range check, reject everything).
+    if capacity == 0 {
+        crate::dprintln!(
+            "[USB-MSC] slot {} lun {}: READ CAPACITY reported zero capacity",
+            slot,
+            lun
+        );
+        return None;
+    }
+    if !sector_size_supported(sector_size) {
+        crate::dprintln!(
+            "[USB-MSC] slot {} lun {}: unsupported sector size {} (512/2048/4096 only)",
+            slot,
+            lun,
+            sector_size
+        );
+        return None;
+    }
+    Some((capacity, sector_size))
+}
+
+/// Enumeration probe on LUN 0: INQUIRY (log-only), TEST UNIT READY (bounded
+/// retries, REQUEST SENSE on failure), READ CAPACITY(10)/(16). Further LUNs
+/// are scanned at registration time (`scan_extra_luns`, where the interface
+/// number is known); this returns the LUN 0 params for xhci's (single-param)
+/// `MscParams` path.
 pub fn probe(hc: &mut Xhci, slot: u8, in_dci: u32, out_dci: u32) -> Option<MscParams> {
     let mut tag: u32 = 1;
     let mut next_tag = || {
@@ -252,10 +407,10 @@ pub fn probe(hc: &mut Xhci, slot: u8, in_dci: u32, out_dci: u32) -> Option<MscPa
         t
     };
 
-    // INQUIRY (36 bytes) — failure tolerated, identity is log-only.
+    // INQUIRY (36 bytes) on LUN 0 — failure tolerated, identity is log-only.
     let mut inq = [0u8; 36];
     let inq_cdb = [SCSI_INQUIRY, 0, 0, 0, inq.len() as u8, 0];
-    let inq_res = probe_cmd(hc, slot, in_dci, out_dci, next_tag(), &inq_cdb, true, &mut inq);
+    let inq_res = probe_cmd(hc, slot, in_dci, out_dci, 0, next_tag(), &inq_cdb, true, &mut inq);
     match inq_res {
         Ok(_) => crate::dprintln!(
             "[USB-MSC] slot {} inquiry: type={:#x} vendor={:?} product={:?}",
@@ -267,13 +422,13 @@ pub fn probe(hc: &mut Xhci, slot: u8, in_dci: u32, out_dci: u32) -> Option<MscPa
         Err(e) => crate::dprintln!("[USB-MSC] slot {}: INQUIRY failed: {}", slot, e),
     }
 
-    // TEST UNIT READY with bounded retries: a freshly attached device may
-    // answer "unit attention / becoming ready" once. Each failure fetches
-    // sense so the log names the device-side state.
+    // TEST UNIT READY on LUN 0 with bounded retries: a freshly attached
+    // device may answer "unit attention / becoming ready" once. Each
+    // failure fetches sense so the log names the device-side state.
     let tur = [SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
     let mut ready = false;
     for attempt in 0..3 {
-        let tur_res = probe_cmd(hc, slot, in_dci, out_dci, next_tag(), &tur, false, &mut []);
+        let tur_res = probe_cmd(hc, slot, in_dci, out_dci, 0, next_tag(), &tur, false, &mut []);
         match tur_res {
             Ok(_) => {
                 ready = true;
@@ -289,7 +444,7 @@ pub fn probe(hc: &mut Xhci, slot: u8, in_dci: u32, out_dci: u32) -> Option<MscPa
                 let sense_tag = next_tag();
                 let mut bulk =
                     |dci: u32, dir_in: bool, buf: &mut [u8]| hc.bulk_xfer(slot, dci, dir_in, buf);
-                log_sense(sense_tag, out_dci, in_dci, &mut bulk);
+                log_sense(sense_tag, 0, out_dci, in_dci, &mut bulk);
             }
         }
     }
@@ -298,62 +453,17 @@ pub fn probe(hc: &mut Xhci, slot: u8, in_dci: u32, out_dci: u32) -> Option<MscPa
         return None;
     }
 
-    // READ CAPACITY(10) — full 10-byte CDB; 8-byte response (last LBA +
-    // block length).
-    let mut cap = [0u8; 8];
-    let cap_cdb = [SCSI_READ_CAPACITY10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let cap_res = probe_cmd(hc, slot, in_dci, out_dci, next_tag(), &cap_cdb, true, &mut cap);
-    match cap_res {
-        Ok(n) if n == cap.len() => {}
-        Ok(n) => {
-            crate::dprintln!("[USB-MSC] slot {}: READ CAPACITY short data {}/8", slot, n);
-            return None;
-        }
-        Err(e) => {
-            crate::dprintln!("[USB-MSC] slot {}: READ CAPACITY failed: {}", slot, e);
-            return None;
-        }
-    }
-    let last_lba = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
-    let sector_size = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
-    if sector_size != 512 {
-        crate::dprintln!(
-            "[USB-MSC] slot {}: unsupported sector size {} (512 only)",
-            slot,
-            sector_size
-        );
-        return None;
-    }
-    // READ CAPACITY(10) reports the LAST addressable LBA. 0xFFFFFFFF is its
-    // saturation sentinel ("use READ CAPACITY(16)"; on a CD it means "read
-    // the full medium"). Compute in u64 so last_lba + 1 can never wrap to 0,
-    // and clamp to the READ(10) address space: this driver cannot issue an
-    // LBA >= 2^32 anyway, so a larger claim could only turn into device-side
-    // failures for a real 2 TiB+ disk.
-    let capacity = if last_lba == u32::MAX as u64 {
-        crate::dprintln!(
-            "[USB-MSC] slot {}: READ CAPACITY(10) saturated (last_lba=0xFFFFFFFF); clamping to {} sectors",
-            slot,
-            READ10_MAX_SECTORS
-        );
-        READ10_MAX_SECTORS
-    } else {
-        last_lba + 1
+    let (capacity, sector_size) = {
+        let mut bulk = |dci: u32, dir_in: bool, buf: &mut [u8]| hc.bulk_xfer(slot, dci, dir_in, buf);
+        read_capacity(slot, 0, out_dci, in_dci, &mut next_tag, &mut bulk)?
     };
-    // Defensive: u64 arithmetic cannot wrap for a u32 last_lba, but capacity
-    // 0 would silently turn every read/write into a no-op (or, with the range
-    // check, reject everything). Keep the zero case explicit so a future
-    // narrowing back to u32 arithmetic cannot register an empty device.
-    if capacity == 0 {
-        crate::dprintln!("[USB-MSC] slot {}: READ CAPACITY reported zero capacity", slot);
-        return None;
-    }
     crate::dprintln!(
-        "[USB-MSC] slot {}: TUR ok cap={} sectors x {}B",
+        "[USB-MSC] slot {} lun 0: TUR ok cap={} sectors x {}B",
         slot,
         capacity,
         sector_size
     );
+
     Some(MscParams {
         // attach_msc (xhci.rs) knows the interface from the config
         // descriptor and must overwrite this before storing the params;
@@ -368,6 +478,10 @@ pub fn probe(hc: &mut Xhci, slot: u8, in_dci: u32, out_dci: u32) -> Option<MscPa
 
 pub struct MscBlock {
     slot: u8,
+    /// LUN this entry addresses (bCBWLUN). One `MscBlock` per LUN; all LUNs
+    /// of a device share `slot`, `iface` and the two bulk pipes, and
+    /// `MSC_BLOCKS` serializes whole commands so they never interleave.
+    lun: u8,
     /// USB interface number of the mass-storage function (wIndex of the BOT
     /// reset class request). From `MscParams.iface`.
     iface: u8,
@@ -382,23 +496,44 @@ pub struct MscBlock {
 }
 
 impl MscBlock {
-    /// Validate a whole READ(10)/WRITE(10) request (`sector` + `count` is
-    /// the exclusive end LBA) before any command is issued. A request that
-    /// runs past the end of the device is rejected up front: otherwise a
-    /// probe reading past EOF either gets a partial transfer followed by a
+    /// Validate a whole READ/WRITE request (`sector` + `count` is the
+    /// exclusive end LBA) before any command is issued. A request that runs
+    /// past the end of the device is rejected up front: otherwise a probe
+    /// reading past EOF either gets a partial transfer followed by a
     /// device-side error, or stale buffer bytes that look like success.
     fn check_range(&self, sector: u64, count: u64) -> Result<(), &'static str> {
         let end = sector.checked_add(count).ok_or("lba range overflow")?;
         if end > self.capacity {
             return Err("beyond device capacity");
         }
-        // The CDB encodes a 32-bit LBA. capacity is clamped to the READ(10)
-        // space at probe, so this only bites if a future READ CAPACITY(16)
-        // path widens capacity without also moving to READ(16)/WRITE(16).
-        if end > READ10_MAX_SECTORS {
-            return Err("lba beyond READ(10) range");
-        }
         Ok(())
+    }
+
+    /// Build the READ/WRITE CDB for one chunk. READ(10)/WRITE(10) while the
+    /// chunk stays inside the 32-bit LBA space and the device fits it;
+    /// READ(16)/WRITE(16) (8-byte LBA at CDB 2..10, 2-byte count at 10..12)
+    /// once `lba + count` crosses 2^32 or the device reported more than
+    /// 2^32 blocks. Returns the CDB and its used length (10 or 16).
+    fn rw_cdb(&self, op10: u8, op16: u8, lba: u64, count: u16) -> ([u8; 16], usize) {
+        let use16 = self.capacity > READ10_MAX_SECTORS
+            || lba.saturating_add(count as u64) > u32::MAX as u64;
+        let mut cdb = [0u8; 16];
+        if use16 {
+            cdb[0] = op16;
+            cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+            cdb[10..12].copy_from_slice(&count.to_be_bytes());
+            (cdb, 16)
+        } else {
+            cdb[0] = op10;
+            cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
+            cdb[7..9].copy_from_slice(&count.to_be_bytes());
+            (cdb, 10)
+        }
+    }
+
+    /// Sectors per command for this device's sector size: one 64 KiB TRB.
+    fn chunk_sectors(&self) -> usize {
+        (MAX_CMD_BYTES / self.sector_size as usize).max(1)
     }
 
     /// One SCSI command via the lock-taking xHCI wrappers, with sense
@@ -413,6 +548,7 @@ impl MscBlock {
         data: &mut [u8],
     ) -> Result<usize, &'static str> {
         let slot = self.slot;
+        let lun = self.lun;
         let iface = self.iface;
         let in_dci = self.in_dci;
         let out_dci = self.out_dci;
@@ -424,7 +560,7 @@ impl MscBlock {
                 let mut bulk = |dci: u32, dir_in: bool, buf: &mut [u8]| {
                     xhci::bulk_xfer_sync(slot, dci, dir_in, buf)
                 };
-                scsi_exchange(tag, cdb, data_in, data, out_dci, in_dci, &mut bulk).and_then(|got| {
+                scsi_exchange(tag, lun, cdb, data_in, data, out_dci, in_dci, &mut bulk).and_then(|got| {
                     // Runtime path only moves whole sectors: a short data
                     // phase under a good CSW is a transport error worth the
                     // reset+retry, not silent success with a garbage tail.
@@ -440,8 +576,9 @@ impl MscBlock {
                 Err(e) => {
                     last_err = e;
                     crate::dprintln!(
-                        "[USB-MSC] slot {} cmd {:#04x} attempt {} failed: {}",
+                        "[USB-MSC] slot {} lun {} cmd {:#04x} attempt {} failed: {}",
                         slot,
+                        lun,
                         cdb.first().copied().unwrap_or(0),
                         attempt + 1,
                         e
@@ -450,7 +587,7 @@ impl MscBlock {
                         let mut bulk = |dci: u32, dir_in: bool, buf: &mut [u8]| {
                             xhci::bulk_xfer_sync(slot, dci, dir_in, buf)
                         };
-                        log_sense(tag, out_dci, in_dci, &mut bulk);
+                        log_sense(tag, lun, out_dci, in_dci, &mut bulk);
                     }
                     if attempt == 0 {
                         // After a stall/phase error the device is out of
@@ -483,8 +620,9 @@ impl BlockDevice for MscBlock {
         let count = (buf.len() / sec) as u64;
         if let Err(e) = self.check_range(sector, count) {
             crate::dprintln!(
-                "[USB-MSC] slot {}: READ(10) lba={} cnt={} cap={} rejected: {}",
+                "[USB-MSC] slot {} lun {}: READ lba={} cnt={} cap={} rejected: {}",
                 self.slot,
+                self.lun,
                 sector,
                 count,
                 self.capacity,
@@ -492,19 +630,14 @@ impl BlockDevice for MscBlock {
             );
             return Err(e);
         }
+        let max = self.chunk_sectors();
         let mut rem = buf.len() / sec;
         let mut lba = sector;
         let mut off = 0usize;
         while rem > 0 {
-            let cnt = rem.min(MAX_SECTORS_PER_CMD);
-            // READ(10) carries a 32-bit LBA; check_range already proved the
-            // whole request fits, so this can never truncate here.
-            let lba32 = u32::try_from(lba).map_err(|_| "lba beyond READ(10) range")?;
-            let mut cdb = [0u8; 10];
-            cdb[0] = SCSI_READ10;
-            cdb[2..6].copy_from_slice(&lba32.to_be_bytes());
-            cdb[7..9].copy_from_slice(&(cnt as u16).to_be_bytes());
-            self.scsi_locked(&cdb, true, &mut buf[off..off + cnt * sec])?;
+            let cnt = rem.min(max);
+            let (cdb, cdb_len) = self.rw_cdb(SCSI_READ10, SCSI_READ16, lba, cnt as u16);
+            self.scsi_locked(&cdb[..cdb_len], true, &mut buf[off..off + cnt * sec])?;
             lba += cnt as u64;
             off += cnt * sec;
             rem -= cnt;
@@ -522,8 +655,9 @@ impl BlockDevice for MscBlock {
         // a past-EOF write must not issue a device command nor a cache flush.
         if let Err(e) = self.check_range(sector, count) {
             crate::dprintln!(
-                "[USB-MSC] slot {}: WRITE(10) lba={} cnt={} cap={} rejected: {}",
+                "[USB-MSC] slot {} lun {}: WRITE lba={} cnt={} cap={} rejected: {}",
                 self.slot,
+                self.lun,
                 sector,
                 count,
                 self.capacity,
@@ -531,21 +665,19 @@ impl BlockDevice for MscBlock {
             );
             return Err(e);
         }
-        // bulk_xfer takes &mut [u8]; bounce through a scratch buffer.
-        let mut scratch = alloc::vec![0u8; MAX_SECTORS_PER_CMD * sec];
+        // bulk_xfer takes &mut [u8]; bounce through a scratch buffer sized
+        // for the largest chunk (one 64 KiB TRB).
+        let mut scratch = alloc::vec![0u8; MAX_CMD_BYTES];
+        let max = self.chunk_sectors();
         let mut rem = data.len() / sec;
         let mut lba = sector;
         let mut off = 0usize;
         while rem > 0 {
-            let cnt = rem.min(MAX_SECTORS_PER_CMD);
+            let cnt = rem.min(max);
             let nbytes = cnt * sec;
             scratch[..nbytes].copy_from_slice(&data[off..off + nbytes]);
-            let lba32 = u32::try_from(lba).map_err(|_| "lba beyond WRITE(10) range")?;
-            let mut cdb = [0u8; 10];
-            cdb[0] = SCSI_WRITE10;
-            cdb[2..6].copy_from_slice(&lba32.to_be_bytes());
-            cdb[7..9].copy_from_slice(&(cnt as u16).to_be_bytes());
-            self.scsi_locked(&cdb, false, &mut scratch[..nbytes])?;
+            let (cdb, cdb_len) = self.rw_cdb(SCSI_WRITE10, SCSI_WRITE16, lba, cnt as u16);
+            self.scsi_locked(&cdb[..cdb_len], false, &mut scratch[..nbytes])?;
             lba += cnt as u64;
             off += nbytes;
             rem -= cnt;
@@ -567,8 +699,9 @@ impl BlockDevice for MscBlock {
     }
 }
 
-/// Registered MSC block devices, in registration order (`/dev/sd<a>` index).
-/// Callers hold this lock for a whole transfer; the lock order is
+/// Registered MSC block devices, one entry per LUN, in registration order
+/// (`/dev/sd<a>` index: LUNs of a device are registered consecutively, LUN 0
+/// first). Callers hold this lock for a whole transfer; the lock order is
 /// MSC_BLOCKS -> XHCI (registration copies params out of XHCI first).
 pub static MSC_BLOCKS: SpinLock<Vec<MscBlock>> = SpinLock::new(Vec::new());
 
@@ -658,34 +791,135 @@ pub fn write_at(index: usize, offset: usize, buf: &[u8]) -> Result<usize, &'stat
     Ok(want)
 }
 
-/// Tombstone every registry entry for a detached slot. Called from
-/// `service_hotplug` AFTER the XHCI guard is dropped: the lock order is
-/// MSC_BLOCKS -> XHCI, so XHCI must never be held here. Entries are never
-/// removed: open fds hold the index and compacting the Vec would alias a
-/// future device onto them.
-pub fn unregister_slot(slot: u8) {
-    let mut devs = MSC_BLOCKS.lock();
+/// Tombstone matching registry entries. The entry identity is (slot, LUN);
+/// `only_lun` restricts the match to one LUN, `None` covers every LUN of the
+/// slot (whole-device detach). Entries are never removed: open fds hold the
+/// index and compacting the Vec would alias a future device onto them.
+fn tombstone_locked(devs: &mut [MscBlock], slot: u8, only_lun: Option<u8>) {
     for (i, d) in devs.iter_mut().enumerate() {
-        if d.slot == slot && !d.dead {
+        if d.slot == slot && !d.dead && only_lun.map(|l| l == d.lun).unwrap_or(true) {
             d.dead = true;
             crate::dprintln!(
-                "[USB-MSC] unregistered /dev/sd{} slot={} (disconnected)",
+                "[USB-MSC] unregistered /dev/sd{} slot={} lun={} (disconnected)",
                 (b'a' + i as u8) as char,
-                slot
+                slot,
+                d.lun
             );
         }
     }
 }
 
-/// Drain pending enumeration params out of the XHCI lock scope and push
-/// registry entries. Call with NO locks held (init_controller after the
-/// XHCI store; service_hotplug after dropping its guard).
+/// Tombstone one LUN of a device (targeted detach). Returns whether a live
+/// entry matched. Called with no locks held.
+pub fn unregister_lun(slot: u8, lun: u8) -> bool {
+    let mut devs = MSC_BLOCKS.lock();
+    let before = devs.iter().filter(|d| d.slot == slot && d.lun == lun && !d.dead).count();
+    tombstone_locked(&mut devs, slot, Some(lun));
+    before > 0
+}
+
+/// Tombstone every registry entry of a detached slot (all its LUNs).
+/// Called from `service_hotplug` AFTER the XHCI guard is dropped: the lock
+/// order is MSC_BLOCKS -> XHCI, so XHCI must never be held here.
+pub fn unregister_slot(slot: u8) {
+    let mut devs = MSC_BLOCKS.lock();
+    tombstone_locked(&mut devs, slot, None);
+}
+
+/// Probe LUNs 1.. beyond LUN 0 of a freshly enumerated mass-storage device
+/// and collect (LUN, capacity sectors, sector size) per ready LUN.
+///
+/// Runs in registration context: process context with NO locks held. Each
+/// transfer takes the XHCI lock internally (`ctrl_xfer_sync` /
+/// `bulk_xfer_sync`), and the registry lock is not held, so the documented
+/// MSC_BLOCKS -> XHCI order is respected. GET MAX LUN (wIndex = the real
+/// interface from `MscParams`) caps the scan; when it fails (stall or
+/// unsupported) all 15 BOT-addressable LUNs are scanned instead. A LUN is
+/// accepted only after TEST UNIT READY + READ CAPACITY succeed, and the
+/// first failure ends the scan (LUNs are contiguous).
+fn scan_extra_luns(slot: u8, p: &MscParams, out: &mut Vec<(u8, u64, u32)>) {
+    let mut max_lun = MAX_LUN;
+    let mut get_max = [0u8; 1];
+    if xhci::ctrl_xfer_sync(slot, 0xA1, 0xFE, 0, p.iface as u16, 1, &mut get_max) {
+        max_lun = get_max[0].min(MAX_LUN);
+        crate::dprintln!("[USB-MSC] slot {}: GET MAX LUN = {}", slot, max_lun);
+    } else {
+        crate::dprintln!(
+            "[USB-MSC] slot {}: GET MAX LUN failed; scanning LUN 1..={}",
+            slot,
+            MAX_LUN
+        );
+    }
+    let mut tag: u32 = 1;
+    let mut next_tag = || {
+        let t = tag;
+        tag = tag.wrapping_add(1);
+        t
+    };
+    let tur = [SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
+    for lun in 1..=max_lun {
+        let mut bulk =
+            |dci: u32, dir_in: bool, buf: &mut [u8]| xhci::bulk_xfer_sync(slot, dci, dir_in, buf);
+        if let Err(e) = scsi_exchange(
+            next_tag(),
+            lun,
+            &tur,
+            false,
+            &mut [],
+            p.out_dci,
+            p.in_dci,
+            &mut bulk,
+        ) {
+            crate::dprintln!(
+                "[USB-MSC] slot {}: LUN {} absent (TEST UNIT READY: {}); scan stops",
+                slot,
+                lun,
+                e
+            );
+            let sense_tag = next_tag();
+            log_sense(sense_tag, lun, p.out_dci, p.in_dci, &mut bulk);
+            break;
+        }
+        match read_capacity(slot, lun, p.out_dci, p.in_dci, &mut next_tag, &mut bulk) {
+            Some((cap, sec)) => {
+                crate::dprintln!(
+                    "[USB-MSC] slot {}: LUN {} ready cap={} sectors x {}B",
+                    slot,
+                    lun,
+                    cap,
+                    sec
+                );
+                out.push((lun, cap, sec));
+            }
+            None => {
+                crate::dprintln!(
+                    "[USB-MSC] slot {}: LUN {} failed READ CAPACITY; scan stops",
+                    slot,
+                    lun
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Drain pending enumeration params out of the XHCI lock scope, probe the
+/// extra LUNs of each device, and push registry entries. Call with NO locks
+/// held (init_controller after the XHCI store; service_hotplug after
+/// dropping its guard).
+///
+/// Registration order defines the `/dev/sd<a>` letters: device by device in
+/// the drain order, and for each device LUN 0 first, then LUN 1..max. So
+/// device 1 with 2 LUNs is sda/sdb and device 2 starts at sdc.
 pub fn register_pending_from_xhci() {
-    let pending = xhci::take_msc_params();
-    for (slot, p) in pending {
+    for (slot, p) in xhci::take_msc_params() {
+        let mut extras: Vec<(u8, u64, u32)> = Vec::new();
+        scan_extra_luns(slot, &p, &mut extras);
+        let mut registered: Vec<(usize, u8, u64, u32)> = Vec::new();
         let mut devs = MSC_BLOCKS.lock();
         devs.push(MscBlock {
             slot,
+            lun: 0,
             iface: p.iface,
             in_dci: p.in_dci,
             out_dci: p.out_dci,
@@ -694,13 +928,39 @@ pub fn register_pending_from_xhci() {
             tag: 0,
             dead: false,
         });
-        let idx = devs.len() - 1;
+        registered.push((devs.len() - 1, 0, p.capacity, p.sector_size));
+        for (lun, cap, sec) in extras {
+            devs.push(MscBlock {
+                slot,
+                lun,
+                iface: p.iface,
+                in_dci: p.in_dci,
+                out_dci: p.out_dci,
+                capacity: cap,
+                sector_size: sec,
+                tag: 0,
+                dead: false,
+            });
+            registered.push((devs.len() - 1, lun, cap, sec));
+        }
         drop(devs);
-        crate::dprintln!(
-            "[USB-MSC] registered /dev/sd{} slot={} cap={} sectors",
-            (b'a' + idx as u8) as char,
-            slot,
-            p.capacity
-        );
+        for (idx, lun, cap, sec) in registered {
+            // /dev/sd<a> nodes only resolve for a-z (fs/mod.rs); past that
+            // the registry entry exists but userspace cannot name it.
+            if idx > (b'z' - b'a') as usize {
+                crate::dprintln!(
+                    "[USB-MSC] WARNING: registry index {} is beyond 'z'; no /dev node",
+                    idx
+                );
+            }
+            crate::dprintln!(
+                "[USB-MSC] registered /dev/sd{} slot={} lun={} cap={} sectors x {}B",
+                (b'a' + idx as u8) as char,
+                slot,
+                lun,
+                cap,
+                sec
+            );
+        }
     }
 }

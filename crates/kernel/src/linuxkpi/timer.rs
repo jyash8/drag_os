@@ -69,7 +69,7 @@
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// Mirror of the callback type in `struct timer_list` (timer.h):
 /// the callback receives the timer itself.

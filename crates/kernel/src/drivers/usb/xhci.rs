@@ -14,16 +14,17 @@
 
 #![allow(unused)]
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alloc::collections::VecDeque;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::arch::x86_64::pci::{self, PciAddress};
 use crate::drivers::virtio::DmaBuf;
 
 use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::VirtAddr;
+use shared::memory::allocator::FrameAllocator;
 
 // ── Capability registers (mmio base + …) ─────────────────────────────────────
 const CAPLENGTH: usize = 0x00; // u8: op-reg base
@@ -98,6 +99,13 @@ const MAX_ISOC_INFLIGHT: usize = 8;
 /// completed-packet queue the class driver drains.
 const MAX_ISOC_IN_PACKETS: usize = 16;
 const MAX_ISOC_DONE: usize = 32;
+
+/// How long a runtime isoc reconfigure waits for the controller to retire the
+/// TRBs it already owns, in TICKS (1000 Hz). A full staging ring is sixteen
+/// packets -- ~2 ms at high-speed microframe cadence -- so 100 ms is generous
+/// headroom for a loaded controller while still bounding a wedged one. The
+/// wait parks between polls (XHCI released), so the deadline really advances.
+const ISOC_RECONFIG_DRAIN_TICKS: u64 = 100;
 
 const CC_SUCCESS: u8 = 1;
 const CC_SHORT_PACKET: u8 = 13;
@@ -497,6 +505,31 @@ struct IsocInState {
 pub static ISOC_OUT_CONSUMES: [core::sync::atomic::AtomicU64; MAX_SLOTS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_SLOTS];
 
+/// Largest data length one NORMAL TRB can carry: the xHCI TRB length field is
+/// 17 bits but bit 16 is reserved, so 64 KiB is the ceiling (Linux
+/// `TRB_MAX_BUFF_SIZE`). Also the size of each persistent bulk staging buffer.
+const BULK_MAX_TRB_BYTES: usize = 65_536;
+
+/// Deadline for one synchronous bulk transfer, in milliseconds. `TICKS` is
+/// 1000 Hz (`time.rs:7`), so this many TICKS == this many milliseconds. 5 s
+/// matches Linux usb-storage's per-phase BOT timeout and is orders of
+/// magnitude above a healthy 64 KiB bulk transfer.
+const BULK_TIMEOUT_MS: usize = 5_000;
+
+/// Bulk-path diag counters (MSC-PLAN G7). `BULK_XFERS`: transfers attempted;
+/// `BULK_TIMEOUTS`: transfers that hit the deadline; `BULK_MAX_SPIN`: largest
+/// event-poll iteration count seen at a transfer exit. Relaxed: statistics.
+static BULK_XFERS: AtomicUsize = AtomicUsize::new(0);
+static BULK_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+static BULK_MAX_SPIN: AtomicUsize = AtomicUsize::new(0);
+
+/// Isochronous runtime-reconfigure diag counters (UVC alt switching):
+/// `ISOC_RECONFIGURES` successful endpoint reprograms, `ISOC_RECONFIGURE_FAILS`
+/// failed ones (any reason: drain timeout, allocation, Configure Endpoint).
+/// Relaxed: statistics, printed by the `[XHCI]` diag line.
+static ISOC_RECONFIGURES: AtomicUsize = AtomicUsize::new(0);
+static ISOC_RECONFIGURE_FAILS: AtomicUsize = AtomicUsize::new(0);
+
 /// Ring one endpoint doorbell without borrowing the controller.
 #[inline]
 fn ring_doorbell(db_base: usize, target: u32, task: u32) {
@@ -534,6 +567,21 @@ struct UsbDevice {
     bulk_out_ring: Option<Ring>,
     bulk_in_addr: u8,
     bulk_out_addr: u8,
+    /// Persistent 64 KiB staging buffers for the two bulk pipes, installed by
+    /// `attach_msc` and reused by every transfer on this device (the XHCI
+    /// lock serializes them). `DmaBuf` has no free path
+    /// (`drivers/virtio/mod.rs:83-85`), so allocating per transfer leaked a
+    /// whole DMA block per transfer; these are freed explicitly on detach.
+    bulk_in_buf: Option<DmaBuf>,
+    bulk_out_buf: Option<DmaBuf>,
+    /// Quarantine for the staging buffers, one flag per direction: set when a
+    /// transfer ended in error and the RESET_EP/SET_DEQ recovery did not fully
+    /// succeed, because the controller may still own the abandoned TD whose
+    /// TRB points into that buffer. While set, `bulk_xfer` uses a fresh
+    /// (leaked) buffer for that direction; a successful transfer on the same
+    /// direction or a successful recovery clears it.
+    bulk_in_torn: bool,
+    bulk_out_torn: bool,
     msc: Option<MscParams>,
     /// Audio-class parameters captured during enumeration, registered with
     /// the sound core after the XHCI lock is dropped.
@@ -867,13 +915,17 @@ impl Xhci {
     /// Clear a HALT on an endpoint: RESET_ENDPOINT, then SET_DEQUEUE_POINTER
     /// past the dead transfer (the controller rewinds dequeue to the failed
     /// TD on stall — without this, every retry re-executes the stale SETUP).
-    fn recover_ep(&mut self, slot: u8, ep_id: u32, deq: u64) {
+    /// Returns true only if both commands completed with CC_SUCCESS: until
+    /// then the controller may still own the abandoned TD (and the staging
+    /// buffer its TRB points into).
+    fn recover_ep(&mut self, slot: u8, ep_id: u32, deq: u64) -> bool {
         let ctl = (TRB_RESET_EP << 10) | ((slot as u32) << 24) | (ep_id << 16);
         let r1 = self.submit_cmd(0, 0, ctl);
         crate::dprintln!("[XHCI] reset_ep slot={} ep={} -> {:?}", slot, ep_id, r1.map(|(_, c)| c));
         let ctl = (TRB_SET_DEQ << 10) | ((slot as u32) << 24) | (ep_id << 16);
         let r2 = self.submit_cmd(deq & !0xF | (deq & 1), 0, ctl);
         crate::dprintln!("[XHCI] set_deq -> {:?}", r2.map(|(_, c)| c));
+        matches!(r1, Some((_, CC_SUCCESS))) && matches!(r2, Some((_, CC_SUCCESS)))
     }
 
     // ── Isochronous engines ─────────────────────────────────────────────
@@ -1267,9 +1319,21 @@ impl Xhci {
     }
 
     /// Synchronous bulk transfer on endpoint `dci` of `slot`, `ctrl_xfer`-style:
-    /// DmaBuf bounce, one NORMAL TRB with IOC, spin-poll the event ring.
+    /// one NORMAL TRB with IOC into the endpoint's persistent staging buffer,
+    /// then poll the event ring until completion or a wall-clock deadline.
     /// Caller must hold the XHCI lock (method receiver) — never call from
     /// IRQ context. Returns bytes actually transferred.
+    ///
+    /// Lock discipline (AGENTS.md §1; MSC-PLAN G7): the XHCI lock is held
+    /// across the wait, and it has to be. The event ring is the single
+    /// completion mailbox, and every other consumer *discards* bulk transfer
+    /// events it did not submit itself (`drain_events`; `route_async_event`
+    /// returns for bulk endpoints). A concurrent consumer (idle-loop `poll`,
+    /// MSI-X `handle_interrupt`) that reaped our event while the lock was
+    /// dropped would destroy the completion we are waiting for. Releasing the
+    /// lock around the wait is only safe after every event consumer deposits
+    /// unclaimed completions into a per-endpoint slot -- a redesign, not a
+    /// local change.
     pub(crate) fn bulk_xfer(
         &mut self,
         slot: u8,
@@ -1282,13 +1346,50 @@ impl Xhci {
         }
         // One NORMAL TRB carries one TD: cap at 64 KiB (Linux
         // TRB_MAX_BUFF_SIZE). MSC chunks its transfers to this bound.
-        if buf.len() > 65_536 {
+        if buf.len() > BULK_MAX_TRB_BYTES {
             return Err("bulk buffer exceeds one TRB");
         }
-        let stage = DmaBuf::new(buf.len().max(64)).ok_or("bulk dma alloc")?;
+        BULK_XFERS.fetch_add(1, Ordering::Relaxed);
+        // Staging: the persistent per-direction buffer installed by
+        // attach_msc. A bulk user without one gets a one-shot allocation
+        // (leaked -- DmaBuf has no free path) rather than a new failure mode.
+        let mut fallback: Option<DmaBuf> = None;
+        let (stage_ptr, stage_phys) = {
+            let dev = self
+                .devices
+                .get_mut(slot as usize)
+                .and_then(|d| d.as_mut())
+                .ok_or("bulk no slot")?;
+            let torn = if dir_in { dev.bulk_in_torn } else { dev.bulk_out_torn };
+            let persistent = if torn {
+                // A previous transfer may still have a TD owned by the
+                // controller pointing into this direction's buffer: do not
+                // reuse it until recovery is proven (see the quarantine
+                // fields).
+                None
+            } else if dir_in {
+                dev.bulk_in_buf.as_ref()
+            } else {
+                dev.bulk_out_buf.as_ref()
+            };
+            match persistent {
+                Some(b) if b.len() >= buf.len() => (b.as_mut_ptr(), b.phys().0),
+                _ => {
+                    let b = DmaBuf::new(buf.len().max(64)).ok_or("bulk dma alloc")?;
+                    let r = (b.as_mut_ptr(), b.phys().0);
+                    fallback = Some(b);
+                    r
+                }
+            }
+        };
         if !dir_in {
+            // SAFETY: `stage_ptr` is the base of a DMA allocation of at
+            // least `buf.len()` bytes (the persistent buffer is checked
+            // above; the fallback is sized from it), and `buf` is a distinct
+            // caller allocation, so the copy is in bounds and
+            // non-overlapping.
             unsafe {
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), stage.as_mut_ptr(), buf.len())
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), stage_ptr, buf.len())
             };
         }
         let trb = {
@@ -1303,10 +1404,40 @@ impl Xhci {
                 dev.bulk_out_ring.as_mut()
             }
             .ok_or("bulk no ep")?;
-            ring.push_trb(stage.phys().0, buf.len() as u32, (TRB_NORMAL << 10) | F_IOC)
+            ring.push_trb(stage_phys, buf.len() as u32, (TRB_NORMAL << 10) | F_IOC)
         };
         self.doorbell(slot as u32, dci);
-        for _ in 0..50_000_000usize {
+
+        // Deadline: TICKS is the clock of record (1000 Hz, time.rs:7), but
+        // this loop runs with IF=0 under the XHCI spinlock, so on CPU0 the
+        // timer tick that advances TICKS cannot run. The invariant TSC --
+        // the same clock the tick accounts milliseconds with (time.rs:696)
+        // -- closes that hole: elapsed is the larger of the two clocks, both
+        // converted to milliseconds.
+        let start_ticks = crate::time::TICKS.load(Ordering::Relaxed);
+        let start_tsc = <crate::arch::Current as crate::arch::Arch>::cycles();
+        let tsc_khz = crate::prof::tsc_khz().max(1);
+        let mut spins = 0usize;
+        let mut timed_out = false;
+        // Whether the endpoint is proven clean of the abandoned TD; see the
+        // quarantine update after the loop.
+        let mut recovered = true;
+        let result = loop {
+            spins += 1;
+            // Periodic: rdtsc is not free and both clocks have millisecond
+            // resolution.
+            if (spins & 0xFF) == 0 {
+                let ticks_ms = crate::time::TICKS
+                    .load(Ordering::Relaxed)
+                    .wrapping_sub(start_ticks);
+                let tsc_ms = (<crate::arch::Current as crate::arch::Arch>::cycles()
+                    .wrapping_sub(start_tsc)
+                    / tsc_khz) as usize;
+                if ticks_ms.max(tsc_ms) >= BULK_TIMEOUT_MS {
+                    timed_out = true;
+                    break Err("bulk timeout");
+                }
+            }
             if let Some((p, s, c)) = self.next_event() {
                 if (c >> 10) & 0x3F != TRB_TRANSFER_EVENT {
                     continue;
@@ -1339,26 +1470,70 @@ impl Xhci {
                         })
                         .map(|r| r.deq_with_cycle())
                         .unwrap_or(0);
-                    self.recover_ep(slot, dci, deq);
-                    return Err("bulk cc");
+                    recovered = self.recover_ep(slot, dci, deq);
+                    break Err("bulk cc");
                 }
                 let residual = (s & 0x00FF_FFFF) as usize;
                 let done = buf.len().saturating_sub(residual.min(buf.len()));
                 if dir_in {
                     // Copy only what arrived; the tail is stale DMA.
-                    // SAFETY: `done <= buf.len() <= stage.len()` (stage was
-                    // sized from buf), and stage/buf are distinct
-                    // allocations, so a `done`-byte non-overlapping copy is
-                    // in bounds for both.
+                    // SAFETY: `done <= buf.len()` and the staging
+                    // allocation is at least `buf.len()` bytes (see above),
+                    // so a `done`-byte non-overlapping copy is in bounds for
+                    // both distinct allocations.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(stage.as_mut_ptr(), buf.as_mut_ptr(), done)
+                        core::ptr::copy_nonoverlapping(stage_ptr, buf.as_mut_ptr(), done)
                     };
                 }
-                return Ok(done);
+                break Ok(done);
+            }
+        };
+        BULK_MAX_SPIN.fetch_max(spins, Ordering::Relaxed);
+        // The staging fallback (if any) is done being read: release it here.
+        // The persistent buffer stays owned by the device.
+        drop(fallback);
+        if timed_out {
+            BULK_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            crate::dprintln!(
+                "[XHCI] bulk_xfer timeout slot={} ep={} spins={} xfers={} timeouts={} max_spin={}",
+                slot,
+                dci,
+                spins,
+                BULK_XFERS.load(Ordering::Relaxed),
+                BULK_TIMEOUTS.load(Ordering::Relaxed),
+                BULK_MAX_SPIN.load(Ordering::Relaxed)
+            );
+            // Same recovery as a completion error: RESET_EP + SET_DEQ past
+            // the abandoned TRB so the endpoint can be used again.
+            let deq = self
+                .devices
+                .get(slot as usize)
+                .and_then(|d| d.as_ref())
+                .and_then(|d| {
+                    if dir_in {
+                        d.bulk_in_ring.as_ref()
+                    } else {
+                        d.bulk_out_ring.as_ref()
+                    }
+                })
+                .map(|r| r.deq_with_cycle())
+                .unwrap_or(0);
+            recovered = self.recover_ep(slot, dci, deq);
+        }
+        // Buffer quarantine (per direction): reuse is only safe while the
+        // endpoint is known to have dropped every abandoned TD. A successful
+        // completion or a fully successful RESET_EP + SET_DEQ proves that;
+        // otherwise the next transfer on this direction falls back to a fresh
+        // (leaked) buffer so a stale TD can never read or write the live
+        // staging area.
+        if let Some(dev) = self.devices.get_mut(slot as usize).and_then(|d| d.as_mut()) {
+            if dir_in {
+                dev.bulk_in_torn = !recovered;
+            } else {
+                dev.bulk_out_torn = !recovered;
             }
         }
-        crate::dprintln!("[XHCI] bulk_xfer timeout slot={} ep={}", slot, dci);
-        Err("bulk timeout")
+        result
     }
 }
 
@@ -1367,6 +1542,16 @@ impl Xhci {
 pub fn bulk_xfer_sync(slot: u8, dci: u32, dir_in: bool, buf: &mut [u8]) -> Result<usize, &'static str> {
     let mut g = XHCI.lock();
     g.as_mut().ok_or("no xhci")?.bulk_xfer(slot, dci, dir_in, buf)
+}
+
+/// Bulk-path diagnostics snapshot: (transfers attempted, timeouts, max
+/// event-poll iterations observed). Lock-free; for traces and probes.
+pub fn bulk_stats() -> (usize, usize, usize) {
+    (
+        BULK_XFERS.load(Ordering::Relaxed),
+        BULK_TIMEOUTS.load(Ordering::Relaxed),
+        BULK_MAX_SPIN.load(Ordering::Relaxed),
+    )
 }
 
 /// Reset (STOP + SET_DEQ) an endpoint: used by MSC CSW-error recovery.
@@ -1608,6 +1793,155 @@ pub fn isoc_in_stop(slot: u8) {
         return;
     };
     st.started = false;
+}
+
+/// Reconfigure the running isoc IN endpoint for a different streaming
+/// alternate setting (UVC alt switch): quiesce the old ring, reprogram the
+/// endpoint context (max packet size, interval, mult), install a fresh ring
+/// and staging buffer, and restart if the stream was running.
+///
+/// Process context only. The XHCI lock is released around every park, so the
+/// bounded drain can make progress while the controller retires the TRBs it
+/// already owns. Returns false on any failure; the old ring is then left
+/// intact and stopped -- the state is replaced only after the Configure
+/// Endpoint command succeeded, so a failure never leaves the driver
+/// bookkeeping half-matched to the controller's.
+pub fn isoc_in_reconfigure(slot: u8, mps: u16, interval: u8, mult: u8) -> bool {
+    let ok = reconfigure_isoc_in(slot, mps, interval, mult);
+    if ok {
+        let n = ISOC_RECONFIGURES.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::dprintln!(
+            "[XHCI] isoc_in_reconfigure slot={} mps={} interval={} mult={} ok (reconfigures={})",
+            slot, mps, interval, mult, n
+        );
+    } else {
+        let n = ISOC_RECONFIGURE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::dprintln!(
+            "[XHCI] isoc_in_reconfigure slot={} mps={} interval={} mult={} FAILED (fails={})",
+            slot, mps, interval, mult, n
+        );
+    }
+    ok
+}
+
+/// Body of [`isoc_in_reconfigure`]: true only when the new ring is installed.
+fn reconfigure_isoc_in(slot: u8, mps: u16, interval: u8, mult: u8) -> bool {
+    let packet_bytes = (mps as usize & 0x7FF) * ((mult as usize & 3) + 1);
+    if slot as usize >= MAX_SLOTS || packet_bytes == 0 {
+        return false;
+    }
+
+    // Phase 1 -- quiesce. `started = false` stops both doorbell sites (the
+    // arm loop and `isoc_in_complete`'s re-arm); the TRBs the controller
+    // already owns retire into `inflight` as their completion events drain.
+    // The guard is scoped so the park below never holds XHCI.
+    let deadline = crate::time::TICKS.load(Ordering::Relaxed) as u64 + ISOC_RECONFIG_DRAIN_TICKS;
+    let mut was_started = false;
+    loop {
+        let pending = {
+            let mut g = XHCI.lock();
+            let Some(hc) = g.as_mut() else { return false };
+            {
+                let Some(st) = hc
+                    .devices
+                    .get_mut(slot as usize)
+                    .and_then(|d| d.as_mut())
+                    .and_then(|d| d.isoc_in.as_mut())
+                else {
+                    return false;
+                };
+                // A concurrent start during the drain is folded into the
+                // restart: its TRBs are abandoned by the Configure Endpoint
+                // below (old ring), so re-arming afterwards cannot alias its
+                // staging slots.
+                was_started |= st.started;
+                st.started = false; // stop doorbells before draining
+            }
+            hc.drain_events();
+            hc.devices
+                .get_mut(slot as usize)
+                .and_then(|d| d.as_mut())
+                .and_then(|d| d.isoc_in.as_mut())
+                .map(|st| st.inflight.len())
+                .unwrap_or(0)
+        };
+        if pending == 0 {
+            break;
+        }
+        let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+        if now >= deadline {
+            crate::dprintln!(
+                "[XHCI] isoc_in_reconfigure slot={}: drain timeout, {} packet(s) still owned; ring left stopped",
+                slot,
+                pending
+            );
+            return false;
+        }
+        // One-tick slice: the tick sweep wakes Sleep waiters, and the MSI-X
+        // handler / idle poll drain the completions meanwhile.
+        crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep { deadline: now + 1 });
+    }
+
+    // Phase 2 -- reprogram under one guard, so no completion or start can
+    // interleave between the Configure Endpoint command and the state swap.
+    let mut g = XHCI.lock();
+    let Some(hc) = g.as_mut() else { return false };
+    let (speed, dci) = {
+        let Some(dev) = hc.devices.get(slot as usize).and_then(|d| d.as_ref()) else {
+            return false;
+        };
+        let Some(st) = dev.isoc_in.as_ref() else { return false };
+        (dev.speed, st.dci)
+    };
+    let ep_addr = (dci.saturating_sub(1) / 2) as u8;
+    let Some(ring) = Ring::new() else {
+        crate::dprintln!("[XHCI] isoc_in_reconfigure slot={}: ring alloc failed", slot);
+        return false;
+    };
+    let Some(buf) = DmaBuf::new(MAX_ISOC_IN_PACKETS * packet_bytes) else {
+        crate::dprintln!("[XHCI] isoc_in_reconfigure slot={}: staging alloc failed", slot);
+        return false;
+    };
+    if !hc.config_isoc_ep(slot, speed, ep_addr, mps, interval, mult, true, &ring) {
+        crate::dprintln!(
+            "[XHCI] isoc_in_reconfigure slot={}: config_ep failed (mps={} interval={} mult={})",
+            slot, mps, interval, mult
+        );
+        return false;
+    }
+    let db_base = hc.db_base;
+    let Some(st) = hc
+        .devices
+        .get_mut(slot as usize)
+        .and_then(|d| d.as_mut())
+        .and_then(|d| d.isoc_in.as_mut())
+    else {
+        // The device cannot vanish while XHCI is held. If it somehow did, the
+        // freshly configured ring is leaked (DmaBuf has no free path) rather
+        // than freed under the controller.
+        return false;
+    };
+    st.ring = ring;
+    st.buf = buf;
+    st.packet_bytes = packet_bytes;
+    // Configure Endpoint moved the controller's dequeue to the new ring: the
+    // old TRBs are abandoned, and the old ring/buffer leak by design (DmaBuf
+    // has no free path, see the bulk-buffer note). A late completion for one
+    // of them finds no in-flight entry and is logged, never copied from the
+    // old staging buffer.
+    st.inflight.clear();
+    st.done.clear();
+    if was_started {
+        st.started = true;
+        for i in 0..MAX_ISOC_IN_PACKETS {
+            let off = i * st.packet_bytes;
+            let pa = st.buf.phys().0 + off as u64;
+            let trb = st.ring.push_trb(pa, st.packet_bytes as u32, (TRB_NORMAL << 10) | F_IOC | F_SIA);
+            st.inflight.push_back((trb, off, st.packet_bytes as u32));
+        }
+        ring_doorbell(db_base, slot as u32, st.dci);
+    }
+    true
 }
 
 /// Pop one completed isoc IN packet into `out`. Returns the copied length.
@@ -1988,6 +2322,10 @@ fn enumerate_port(hc: &mut Xhci, port: usize) -> bool {
         bulk_out_ring: None,
         bulk_in_addr: 0,
         bulk_out_addr: 0,
+        bulk_in_buf: None,
+        bulk_out_buf: None,
+        bulk_in_torn: false,
+        bulk_out_torn: false,
         msc: None,
         uac: None,
         uvc: None,
@@ -2381,6 +2719,13 @@ fn attach_msc(
         dev.bulk_out_ring = Some(out_ring);
         dev.bulk_in_addr = in_addr;
         dev.bulk_out_addr = out_addr;
+        // Persistent bulk staging: one 64 KiB buffer per direction, reused
+        // by every transfer (bulk_xfer). 64 KiB is the one-TRB cap, and
+        // DmaBuf is page-aligned -- far beyond the 512-byte max bulk MPS
+        // any TRB buffer alignment rule could ask for. Allocation failure
+        // is not fatal: bulk_xfer falls back to a per-transfer buffer.
+        dev.bulk_in_buf = DmaBuf::new(BULK_MAX_TRB_BYTES);
+        dev.bulk_out_buf = DmaBuf::new(BULK_MAX_TRB_BYTES);
     }
     let mut params = match super::msc::probe(hc, slot, in_dci as u32, out_dci as u32) {
         Some(p) => p,
@@ -3210,6 +3555,9 @@ pub fn service_hotplug() {
     // Slots torn down by this pass: their MSC registry entries are
     // tombstoned after the XHCI guard is dropped (lock order MSC -> XHCI).
     let mut removed_slots: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    // Bulk staging buffers of those slots, freed after the guard is dropped
+    // (FRAME_ALLOCATOR is never taken under XHCI).
+    let mut removed_dma: alloc::vec::Vec<DmaBuf> = alloc::vec::Vec::new();
     for port in 0..hc.max_ports {
         let connected = hc.portsc(port) & PSC_CCS != 0;
         let slot = hc
@@ -3231,11 +3579,25 @@ pub fn service_hotplug() {
                     }
                 }
                 removed_slots.push(s as u8);
-                let _ = hc.submit_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | (s as u32) << 24);
+                let disabled = hc
+                    .submit_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | (s as u32) << 24)
+                    .map(|(_, cc)| cc == CC_SUCCESS)
+                    .unwrap_or(false);
                 if let Some(d) = hc.devices[s].take() {
                     if d.evdev_minor != usize::MAX {
                         crate::drivers::keyboard::input_free_node(d.evdev_minor);
                         crate::fs::sysfs::sysfs_unregister(13, 64 + d.evdev_minor as u32);
+                    }
+                    // Only a confirmed slot disable proves the controller
+                    // can no longer read these staging buffers. On a failed
+                    // disable they are dropped (leaked) like the rings.
+                    if disabled {
+                        if let Some(b) = d.bulk_in_buf {
+                            removed_dma.push(b);
+                        }
+                        if let Some(b) = d.bulk_out_buf {
+                            removed_dma.push(b);
+                        }
                     }
                 }
                 unsafe {
@@ -3256,11 +3618,43 @@ pub fn service_hotplug() {
         }
     }
     drop(guard);
+    for b in removed_dma {
+        release_dma(b);
+    }
+    if !removed_slots.is_empty() {
+        let (xfers, timeouts, max_spin) = bulk_stats();
+        crate::dprintln!(
+            "[XHCI] bulk diag: xfers={} timeouts={} max_spin={} isoc_reconfigures={} isoc_reconfigure_fails={}",
+            xfers,
+            timeouts,
+            max_spin,
+            ISOC_RECONFIGURES.load(Ordering::Relaxed),
+            ISOC_RECONFIGURE_FAILS.load(Ordering::Relaxed)
+        );
+    }
     for s in removed_slots {
         crate::drivers::usb::msc::unregister_slot(s);
     }
     crate::drivers::usb::msc::register_pending_from_xhci();
     crate::drivers::usb::uaudio::register_pending_from_xhci();
     crate::drivers::usb::uvc::register_pending_from_xhci();
+}
+
+/// Return a bulk staging buffer's frames to the buddy allocator.
+///
+/// `DmaBuf` deliberately has no `Drop` (`drivers/virtio/mod.rs:83-85`): most
+/// DMA memory here lives for the whole boot. A bulk staging buffer is
+/// per-device and the device can unplug, so its owner frees it explicitly.
+/// Only `DmaBuf::new` results may be freed -- `new_aligned` rounds its
+/// physical base and loses the raw allocation start -- and only once the
+/// controller provably no longer owns the buffer: `service_hotplug` confirms
+/// the slot disable before queueing it here.
+///
+/// Lock order: called with no lock held; takes only `FRAME_ALLOCATOR`.
+fn release_dma(b: DmaBuf) {
+    let pages = b.len() / shared::memory::address::PAGE_SIZE as usize;
+    crate::memory::FRAME_ALLOCATOR
+        .lock()
+        .dealloc_pages(b.phys(), pages);
 }
 

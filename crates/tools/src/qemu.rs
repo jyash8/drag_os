@@ -1,37 +1,117 @@
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-pub fn screendump(path: &str) -> Result<(), String> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    let sock = "/tmp/dragos-qmp.sock";
-    let mut s = UnixStream::connect(sock).map_err(|e| format!("connect {sock}: {e}"))?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
-    let mut buf = [0u8; 4096];
-    let _ = s.read(&mut buf); // QMP greeting
-    s.write_all(b"{\"execute\":\"qmp_capabilities\"}")
-        .map_err(|e| e.to_string())?;
-    let _ = s.read(&mut buf);
-    let cmd = format!(
-        "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{}\"}}}}",
-        path
-    );
-    s.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
-    let n = s.read(&mut buf).map_err(|e| e.to_string())?;
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    if resp.contains("\"error\"") {
-        return Err(format!("screendump failed: {resp}"));
-    }
-    Ok(())
-}
+/// Path of the QMP monitor socket created by `build_command` and used by
+/// every host-side control action (`screendump`, the MSC hotplug test).
+pub const QMP_SOCKET: &str = "/tmp/dragos-qmp.sock";
 
-#[derive(Debug, Clone)]
+/// qdev id of the usb-storage device attached by `DRAGOS_USB_STORAGE=1`.
+/// The MSC hotplug test addresses the device by this id over QMP
+/// (`device_del` / `device_add`); the block backend keeps its own id
+/// (`USB_STORAGE_DRIVE_ID`) so the two ids can never collide.
+pub const USB_STORAGE_DEV_ID: &str = "usbdisk0";
+
+/// Block-backend id of the usb-storage test image (`-drive ...,id=`).
+pub const USB_STORAGE_DRIVE_ID: &str = "usbst0";
+
 /// Capture the current guest screen through QMP (`screendump`) on the
 /// monitor socket of a RUNNING QEMU. In headless GL mode the harness
 /// already selects `egl-headless,gl=on`, which gives QEMU a graphic
 /// console surface, so this works for the 2D console and the virgl
 /// scanout alike (a plain `-display none` has no surface to read).
+pub fn screendump(path: &str) -> Result<(), String> {
+    qmp_execute("screendump", Some(&format!("{{\"filename\":\"{path}\"}}")))?;
+    Ok(())
+}
 
+fn qmp_read_line(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+) -> Result<String, String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("QMP read: {e}"))?;
+    if n == 0 {
+        return Err("QMP connection closed".to_string());
+    }
+    Ok(line)
+}
+
+/// Read QMP replies until `return` or `error`. Asynchronous events (e.g.
+/// `DEVICE_DELETED`) interleave on the same stream and are skipped: they are
+/// not replies to the command.
+fn qmp_wait_reply(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    what: &str,
+) -> Result<String, String> {
+    loop {
+        let line = qmp_read_line(reader)?;
+        if line.contains("\"error\"") {
+            return Err(format!("QMP {what} failed: {}", line.trim()));
+        }
+        if line.contains("\"return\"") {
+            return Ok(line.trim().to_string());
+        }
+    }
+}
+
+/// One QMP command over a fresh connection to the running QEMU.
+/// `-qmp unix:...,server,nowait` accepts one client at a time and every
+/// caller here is a short-lived control action, so connect/execute/close is
+/// simpler than keeping a session alive across threads.
+fn qmp_execute(execute: &str, arguments: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let mut s =
+        UnixStream::connect(QMP_SOCKET).map_err(|e| format!("connect {QMP_SOCKET}: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+    let mut reader = std::io::BufReader::new(
+        s.try_clone()
+            .map_err(|e| format!("clone QMP socket: {e}"))?,
+    );
+    let _greeting = qmp_read_line(&mut reader)?; // QMP greeting
+    s.write_all(b"{\"execute\":\"qmp_capabilities\"}")
+        .map_err(|e| format!("QMP write: {e}"))?;
+    let _caps = qmp_wait_reply(&mut reader, "qmp_capabilities")?;
+    let cmd = match arguments {
+        Some(args) => format!("{{\"execute\":\"{execute}\",\"arguments\":{args}}}"),
+        None => format!("{{\"execute\":\"{execute}\"}}"),
+    };
+    s.write_all(cmd.as_bytes())
+        .map_err(|e| format!("QMP write: {e}"))?;
+    qmp_wait_reply(&mut reader, execute)
+}
+
+/// Unplug a qdev device by id (MSC hotplug test: the guest sees a USB
+/// disconnect and the kernel must unregister the `/dev/sd*` node).
+pub fn qmp_device_del(id: &str) -> Result<(), String> {
+    qmp_execute("device_del", Some(&format!("{{\"id\":\"{id}\"}}")))?;
+    Ok(())
+}
+
+/// Plug a usb-storage device back in, reusing the still-existing block
+/// backend `drive_id` (MSC hotplug test: the kernel must register a new
+/// `/dev/sd*`). QEMU's `device_del` teardown is asynchronous, so a still-busy
+/// backend is retried briefly instead of failing the whole test.
+pub fn qmp_device_add_usb_storage(drive_id: &str, dev_id: &str) -> Result<(), String> {
+    let args =
+        format!("{{\"driver\":\"usb-storage\",\"drive\":\"{drive_id}\",\"id\":\"{dev_id}\"}}");
+    let mut last = String::new();
+    for _ in 0..10 {
+        match qmp_execute("device_add", Some(&args)) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last = e;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    Err(last)
+}
+
+#[derive(Debug, Clone)]
 pub struct QemuConfig {
     pub memory: String,
     pub smp: u32,
@@ -415,7 +495,7 @@ impl QemuConfig {
         // BrokenPipe rather than the second answer. QMP is newline-delimited
         // JSON with a real event stream, so `{"execute":"screendump"}` and
         // `human-monitor-command` are both reliable and scriptable.
-        let qmp_sock = "/tmp/dragos-qmp.sock";
+        let qmp_sock = QMP_SOCKET;
         let _ = std::fs::remove_file(qmp_sock);
         cmd.args(["-qmp", &format!("unix:{},server,nowait", qmp_sock)]);
 
@@ -432,16 +512,37 @@ impl QemuConfig {
             "-no-reboot",
         ]);
         // DRAGOS_USB_STORAGE=1: attach a raw usb-storage image (MSC test rig).
-        // Gate off => argv unchanged.
+        // Gate off => argv unchanged. The device carries an explicit qdev id
+        // so the MSC hotplug test can unplug/replug it over QMP; the drive
+        // backend id is what `device_add` re-attaches to.
         if std::env::var("DRAGOS_USB_STORAGE").ok().as_deref() == Some("1") {
             let usb_img = root.join("usb_storage.img");
             ensure_usb_storage_image(&usb_img);
             cmd.args([
                 "-drive",
-                &format!("file={},format=raw,if=none,id=usbst0", usb_img.display()),
+                &format!(
+                    "file={},format=raw,if=none,id={}",
+                    usb_img.display(),
+                    USB_STORAGE_DRIVE_ID
+                ),
                 "-device",
-                "usb-storage,drive=usbst0",
+                &format!(
+                    "usb-storage,drive={},id={}",
+                    USB_STORAGE_DRIVE_ID, USB_STORAGE_DEV_ID
+                ),
             ]);
+        }
+
+        // DRAGOS_USB_AUDIO=1: attach QEMU's USB audio class device (UAC1,
+        // playback + capture) to the xHCI bus so the uaudio driver
+        // (drivers/usb/uaudio.rs) can be exercised from the guest.
+        // Opt-in so existing boots are unchanged. Like usb-storage it is
+        // added after qemu-xhci: a USB device needs its controller's bus to
+        // exist first. It shares the snd0 backend with AC97/HDA (the null
+        // backend in headless tests); with --no-audio there is no audio
+        // subsystem to attach to, so (like AC97) the device is omitted.
+        if !self.no_audio && std::env::var("DRAGOS_USB_AUDIO").ok().as_deref() == Some("1") {
+            cmd.args(["-device", "usb-audio,audiodev=snd0"]);
         }
 
         // `-d int,cpu_reset` writes QEMU's own view of every interrupt and,

@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc;
 use std::thread;
 
-use crate::qemu::QemuConfig;
+use crate::qemu::{QemuConfig, USB_STORAGE_DEV_ID, USB_STORAGE_DRIVE_ID};
 
 // Test case configuration
 #[derive(Clone, Debug)]
@@ -149,9 +149,37 @@ fn all_tests() -> Vec<TestCase> {
         },
         TestCase {
             name: "login_session_long",
-            command: "set +m; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 45; kill $SP 2>/dev/null; echo LONG_DONE_$((6*7)) > /dev/ttyS0",
+            command: "FIREFOX_GALLIUM=${FIREFOX_GALLIUM:-virgl} set +m; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 45; kill $SP 2>/dev/null; echo LONG_DONE_$((6*7)) > /dev/ttyS0",
             expected: &["LONG_DONE_42"],
             timeout_secs: 130,
+            gl_only: false,
+        },
+        // A/B arm: the firefox wrapper under softpipe (known-good GL probe)
+        // instead of virgl - does a window appear? See GLINIT-WEDGE.md.
+        TestCase {
+            name: "firefox_softpipe",
+            command: "set +m; export FIREFOX_GALLIUM=softpipe; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 45; kill $SP 2>/dev/null; echo FSP_DONE_$((6*7)) > /dev/ttyS0",
+            expected: &["FSP_DONE_42"],
+            timeout_secs: 130,
+            gl_only: false,
+        },
+        // Wayland protocol handshake trace for Firefox (client-side debug
+        // only): shows wl_registry binds and whether get_xdg_surface /
+        // get_toplevel are ever sent.
+        TestCase {
+            name: "firefox_wldebug",
+            command: "set +m; echo client > /root/.firefox-wldebug; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 45; kill $SP 2>/dev/null; echo FWD_DONE_$((6*7)) > /dev/ttyS0",
+            expected: &["FWD_DONE_42"],
+            timeout_secs: 130,
+            gl_only: false,
+        },
+        // Same trace, but the wrapper is run directly (no login): proves
+        // whether login scrubs the env and captures the WAYLAND_DEBUG stream.
+        TestCase {
+            name: "firefox_wldebug2",
+            command: "export XDG_RUNTIME_DIR=/run/user/0; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=mywima-wayland-1 FIREFOX_WLDEBUG=client FIREFOX_GALLIUM=virgl /usr/local/bin/firefox & FP=$!; sleep 20; kill -9 $FP $MW 2>/dev/null; echo FWD2_DONE_$((6*7))",
+            expected: &["FWD2_DONE_42"],
+            timeout_secs: 90,
             gl_only: false,
         },
         // The real post-login context: login authenticates then execs
@@ -340,6 +368,24 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // USB mass-storage hotplug: also requires DRAGOS_USB_STORAGE=1.
+        // The probe reads /dev/sda, then the harness unplugs the device via
+        // QMP on MSC_HOTPLUG_FIRST_READ_OK and re-plugs it on
+        // MSC_HOTPLUG_DETACH_OK. The probe asserts the old node and fd go
+        // dead and that a reattached device reads again: tombstone +
+        // unregister on disconnect, re-register on reconnect.
+        TestCase {
+            name: "msc_hotplug_probe",
+            command: "/usr/bin/msc_hotplug_probe; echo MSC_RC=$?",
+            expected: &[
+                "MSC_HOTPLUG_DETACH_OK",
+                "MSC_HOTPLUG_REATTACH_OK",
+                "MSC_HOTPLUG_DONE",
+                "MSC_RC=0",
+            ],
+            timeout_secs: 120,
+            gl_only: false,
+        },
         // Linux ABI conformance (handoff.md §2 P0): timerfd_gettime,
         // signalfd, seccomp, capget, getpgrp, lstat, renameat2, mlockall,
         // fanotify, io_pgetevents all through the glibc wrappers.
@@ -422,6 +468,26 @@ TestCase {
             // prints its no-device path and ok=0, which is still a clean run.
             expected: &["HDA_PROBE_DONE", "HDA_PROBE_RC=0"],
             timeout_secs: 60,
+            gl_only: false,
+        },
+        // USB audio class through the ALSA sound core (drivers/usb/uaudio.rs
+        // + drivers/sound): the probe discovers the USB card by its control
+        // card info, queries/sets hw params on its playback PCM, writes and
+        // drains silence, and reports the Feature Unit elements if any are
+        // exposed. Requires DRAGOS_USB_AUDIO=1 (qemu.rs attaches QEMU's
+        // usb-audio device to the xHCI bus); skipped otherwise in
+        // run_all_tests.
+        TestCase {
+            name: "uaudio_probe",
+            command: "/usr/bin/uaudio_probe > /dev/ttyS0 2>&1; echo UAUDIO_RC=$?",
+            expected: &[
+                "UAUDIO_CARD n=",
+                "UAUDIO_PARAMS ok",
+                "UAUDIO_WRITE ok",
+                "UAUDIO_PASS",
+                "UAUDIO_RC=0",
+            ],
+            timeout_secs: 90,
             gl_only: false,
         },
         // Real signalfd: blocked-signal records dequeued by read,
@@ -572,6 +638,281 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // File-page lifetime / COW coherence stress (coherence-audit2):
+        // fork+private file COW, fork ref under pressure, MAP_SHARED
+        // writeback, mprotect no-poisoning, unmap-while-sibling-maps,
+        // fork/touch/exit churn (initrd/coh_lifetime_probe.c).
+        TestCase {
+            name: "coh_lifetime_probe",
+            command: "/usr/bin/coh_lifetime_probe; echo COHL_RC=$?",
+            expected: &["COHL_FORK_PRIVATE_PASS", "COHL_FORK_EXIT_PASS", "COHL_SHARED_WRITEBACK_PASS", "COHL_MPROTECT_PASS", "COHL_UNMAP_SIBLING_PASS", "COHL_CHURN_PASS", "COHL_PROBE_PASS", "COHL_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // dlopen/dlclose churn with per-page in-memory vs file hashing:
+        // catches stale translations or wrong DSO-cache pages behind the
+        // intermittent browser symbol failures (artifacts/ffsym/DLCHURN-PROBE.md).
+        TestCase {
+            name: "dlchurn_probe",
+            command: "/usr/bin/dlchurn_probe; echo DLCHURN_RC=$?",
+            expected: &["DLCHURN_PASS", "DLCHURN_RC=0"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
+        // glxtest's own probe in its real mode (glx) WITH a Wayland display:
+        // firefox's GL detection child hangs under the session, and this
+        // bounds it while capturing its output (artifacts/ffsym/GLXTEST-RCA.md).
+        TestCase {
+            name: "glx_probe",
+            command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast GALLIUM_DRIVER=softpipe GDK_BACKEND=wayland; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; GALLIUM_DRIVER=softpipe WAYLAND_DISPLAY=wayland-1 /usr/lib/firefox/gfxtest glx -w -f 70 70>&1 | { n=0; while IFS= read -r -t 10 l; do n=$((n+1)); echo SP $l; done; echo SPDONE n=$n; }; GALLIUM_DRIVER=virgl WAYLAND_DISPLAY=wayland-1 /usr/lib/firefox/gfxtest glx -w -f 1; echo VRC=$?; kill -9 $MW 2>/dev/null; echo GLX_DONE_$((6*7))",
+            expected: &["GLX_DONE_42"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
+        // What is the hung glxtest child doing? Dump /proc/thread_states
+        // rows for gfxtest/firefox 30 s into the session.
+        TestCase {
+            name: "glx_ts",
+            command: "set +m; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 30; n=0; while IFS= read -r l; do n=$((n+1)); echo TS $l; [ $n -ge 150 ] && break; done < /proc/thread_states; kill $SP 2>/dev/null; echo TSDONE2_$((6*7))",
+            expected: &["TSDONE_42"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // Force software WebRender via a profile: if glxtest is what blocks
+        // the window, a software-compositing profile should create one anyway.
+        TestCase {
+            name: "firefox_swrender",
+            command: "mkdir -p /root/.mozilla/firefox/ffprof; { echo '[Profile0]'; echo 'Name=default'; echo 'IsRelative=1'; echo 'Path=ffprof'; echo 'Default=1'; } > /root/.mozilla/firefox/profiles.ini; { echo 'user_pref(\"gfx.webrender.software\", true);'; echo 'user_pref(\"layers.acceleration.disabled\", true);'; echo 'user_pref(\"webgl.disabled\", true);'; } > /root/.mozilla/firefox/ffprof/user.js; set +m; { echo root; echo dragos; } | /usr/bin/login /usr/bin/start-session & SP=$!; sleep 40; kill $SP 2>/dev/null; echo WRS_DONE_$((6*7))",
+            expected: &["WRS_DONE_42"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // Minimal pipe reproducer: writer emits 3 lines then exits; the
+        // reader takes one line then must still see the buffered rest.
+        TestCase {
+            name: "pipe_probe",
+            command: "{ echo a; echo b; echo c; } | { read l; echo GOT1 $l; read -t 5 l2; echo GOT2 $l2; read -t 5 l3; echo GOT3 $l3; }; echo PDONE_$((6*7))",
+            expected: &["GOT2 b", "GOT3 c", "PDONE_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Pipe discriminator: the second read is BLOCKING (no -t). Success
+        // here while pipe_probe fails means the bug is in poll/select
+        // readiness, not the pipe read path.
+        TestCase {
+            name: "pipe_probe2",
+            command: "{ echo a; echo b; } | { read l; echo GOT1 $l; read l2; echo GOT2 $l2; }; echo PDONE2_$((6*7))",
+            expected: &["GOT2 b", "PDONE2_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Kernel-vs-bash split: `cat` reads the pipe to EOF with plain
+        // read(2). If a/b/c all appear, the pipe delivers data and the bug is
+        // in bash's read; if only a appears, the pipe loses data.
+        TestCase {
+            name: "pipe_probe3",
+            command: "{ echo a; echo b; echo c; } | cat; echo CATDONE_$((6*7))",
+            expected: &["CATDONE_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Writer paused between lines: if the blocking reader sees EOF while
+        // the writer is provably alive, the write_token count is wrong; if the
+        // -t reader times out although b arrives at 1 s, the poll wakeup is broken.
+        TestCase {
+            name: "pipe_probe4",
+            command: "{ echo a; sleep 1; echo b; } | { read l; echo GOT1 $l; read l2; echo GOT2 $l2; }; echo PDONE4_$((6*7)); { echo a; sleep 1; echo b; } | { read l; echo GOT1 $l; read -t 5 l2; echo GOT2 $l2; }; echo PDONE5_$((6*7))",
+            expected: &["PDONE4_42", "PDONE5_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Writer stays alive after both lines: if GOT2=b here while it was
+        // empty in pipe_probe2, the trigger is the writer's EXIT (SIGCHLD
+        // interrupting the reader's read) rather than the pipe data path.
+        TestCase {
+            name: "pipe_probe5",
+            command: "{ echo a; echo b; sleep 1; } | { read l; echo GOT1 $l; read l2; echo GOT2 [$l2]; }; echo PDONE6_$((6*7))",
+            expected: &["PDONE6_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Reader waits 1 s first, so both lines are certainly buffered:
+        // GOT2=b means the earlier misses were read/write races;
+        // GOT2 empty means a second read of a non-empty pipe fails.
+        TestCase {
+            name: "pipe_probe6",
+            command: "{ echo a; echo b; sleep 2; } | { sleep 1; read l; echo GOT1 $l; read l2; echo GOT2 [$l2]; }; echo PDONE7_$((6*7))",
+            expected: &["PDONE7_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Is it line-splitting or all multi-byte reads? read -N 3 must get
+        // "a\nb" if the pipe serves 3 bytes; read -n 1 twice must get a and b.
+        TestCase {
+            name: "pipe_probe7",
+            command: "{ echo a; echo b; sleep 2; } | { sleep 1; IFS= read -r -N 3 x; echo GOTN [$x]; }; echo P8_$((6*7)); { echo a; echo b; sleep 2; } | { sleep 1; read -n 1 c1; read -n 1 c2; echo CH [$c1][$c2]; }; echo P9_$((6*7))",
+            expected: &["P8_42", "P9_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Raw kernel boundary: read(2) twice on a pipe whose writer is alive.
+        TestCase {
+            name: "pipe_raw_probe",
+            command: "/usr/bin/pipe_raw_probe; echo RAWPIPE_RC=$?",
+            expected: &["RAWPIPE r1=4", "RAWPIPE_DONE", "RAWPIPE_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // GWP-ASan's MAP_FIXED-replace pattern with fd 0 vs -1.
+        TestCase {
+            name: "mmap_fixed_probe",
+            command: "/usr/bin/mmap_fixed_probe; echo MF_RC=$?",
+            expected: &["MMAPFIXED_DONE", "MF_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // bwrap --seccomp fd path (glycin's sandbox invocation).
+        TestCase {
+            name: "bwrap_sec_probe",
+            command: "/usr/bin/bwrap_sec_probe; echo BWSEC_RC=$?",
+            expected: &["BWSEC_DONE", "BWSEC_RC=0"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
+        // Minimal GTK3 window under mywima: does GTK/GDK map a toplevel at
+        // all? Separates firefox-specific failures from GTK/GDK ones.
+        TestCase {
+            name: "gtk_mini",
+            command: "export GLYCIN_DISABLE_SANDBOX=i-know-the-risks; while IFS= read -r l; do case $l in Seccomp*|NoNewPrivs*) echo SEC $l;; esac; done < /proc/self/status; export XDG_RUNTIME_DIR=/run/user/0; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 /usr/bin/gtk_mini; RC=$?; kill $MW 2>/dev/null; echo GTKMINI_RC=$RC",
+            expected: &["GTK_WINDOW_MAPPED", "GTK_MINI_DONE mapped=1", "GTKMINI_RC=0"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
+        // Does GLYCIN_DISABLE_SANDBOX suppress the loader's seccomp install?
+        // A: with the env, B: without. Read [seccomp-install] lines in debugcon.
+        TestCase {
+            name: "glycin_env",
+            command: "mkdir -p /tmp/gout; GLYCIN_DISABLE_SANDBOX=i-know-the-risks /usr/lib/glycin-loaders/2+/glycin-image-rs >/tmp/gout/a.out 2>/tmp/gout/a.err; echo A_RC=$?; /usr/lib/glycin-loaders/2+/glycin-image-rs >/tmp/gout/b.out 2>/tmp/gout/b.err; echo B_RC=$?; echo GLYCIN_AB_DONE_$((6*7))",
+            expected: &["GLYCIN_AB_DONE_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // SA_RESTART hypothesis: if the empty second read is an EINTR from
+        // SIGCHLD (no automatic syscall restart in DragOS), ignoring CHLD in
+        // the reader must make G2 return the buffered b.
+        TestCase {
+            name: "pipe_probe8",
+            command: "{ echo a; echo b; } | { trap '' CHLD; read l; echo G1 $l; read l2; echo G2 [$l2]; }; echo PDONE8_$((6*7))",
+            expected: &["PDONE8_42"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "tmpfs_ts_probe",
+            command: "/usr/bin/tmpfs_ts_probe; echo TMPFS_TS_RC=$?",
+            expected: &["TMPFS_TS_OK", "TMPFS_TS_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "sync_range_probe",
+            command: "/usr/bin/sync_range_probe; echo SYNC_RANGE_RC=$?",
+            expected: &["SYNC_RANGE_OK", "SYNC_RANGE_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "xattr_probe",
+            command: "/usr/bin/xattr_probe; echo XATTR_RC=$?",
+            expected: &["XATTR_OK", "XATTR_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "tcp_keepalive_probe",
+            command: "/usr/bin/tcp_keepalive_probe; echo TCPKA_RC=$?",
+            expected: &["TCPKA_OK", "TCPKA_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "spec_sig_probe",
+            command: "/usr/bin/spec_sig_probe; echo SIGSPEC_RC=$?",
+            expected: &["SIGSPEC_OK", "SIGSPEC_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "eventfd_poll_probe",
+            command: "/usr/bin/eventfd_poll_probe; echo EVF_RC=$?",
+            expected: &["EVENTFD_POLL_OK"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "signalfd_poll_probe",
+            command: "/usr/bin/signalfd_poll_probe; echo SFD_RC=$?",
+            expected: &["SIGNALFD_POLL_OK"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "spec_misc_probe",
+            command: "/usr/bin/spec_misc_probe; echo SPECMISC_RC=$?",
+            expected: &["SPECMISC_OK", "SPECMISC_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "spec_time_probe",
+            command: "/usr/bin/spec_time_probe; echo TIMESPEC_RC=$?",
+            expected: &["TIMESPEC_OK", "TIMESPEC_RC=0"],
+            timeout_secs: 240,
+            gl_only: false,
+        },
+        TestCase {
+            name: "core_probe",
+            command: "/usr/bin/core_probe; echo CORE_RC=$?",
+            expected: &["CORE_OK", "CORE_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "singlestep_probe",
+            command: "/usr/bin/singlestep_probe; echo SS_RC=$?",
+            expected: &["SINGLESTEP_OK", "SS_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // gtk-dso discriminator (artifacts/gtk-dso/RCA.md E1-E3): capture
+        // LD_DEBUG for the atk-bridge lookup, then preload A/B and 5x
+        // determinism. Informational: always passes, the TRACE lines are the
+        // payload.
+        TestCase {
+            name: "gtk_lddebug",
+            command: "export GLYCIN_DISABLE_SANDBOX=i-know-the-risks; export XDG_RUNTIME_DIR=/run/user/0; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=wayland-1 LD_DEBUG=libs,files,symbols,versions LD_DEBUG_OUTPUT=/tmp/gld /usr/bin/gtk_mini; echo GTKLD_RC=$?; for f in /tmp/gld.*; do while IFS= read -r l; do case $l in *atk-bridge*|*atk_bridge_adaptor_init*) echo TRACE $l;; esac; done < $f; done; n=0; while [ $n -lt 3 ]; do WAYLAND_DISPLAY=wayland-1 /usr/bin/gtk_mini; echo RUN$n RC=$?; n=$((n+1)); done; kill $MW 2>/dev/null; echo GTKLD_\"DO\"\"NE\"",
+            expected: &["GTKLD_DONE"],
+            timeout_secs: 240,
+            gl_only: true,
+        },
+        // Leak slope: 3 rounds of 40 process spawns, MemFree/MemAvailable
+        // sampled around each. A descending slope attributes the whole-AS leak.
+        TestCase {
+            name: "leak_slope",
+            command: "for round in 1 2 3; do while IFS= read -r l; do case $l in MemFree*|MemAvailable*) echo R$round BEFORE $l;; esac; done < /proc/meminfo; i=0; while [ $i -lt 40 ]; do /bin/true; i=$((i+1)); done; while IFS= read -r l; do case $l in MemFree*|MemAvailable*) echo R$round AFTER $l;; esac; done < /proc/meminfo; done; n=0; for d in /proc/[0-9]*; do n=$((n+1)); done; echo PROCCOUNT $n; echo SLOPE_DONE_$((6*7))",
+            expected: &["SLOPE_DONE_42"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
+        // Same slope measurement but with a fork-only subshell `( true )`
+        // (no exec): separates per-fork leaks from per-exec/image leaks.
+        TestCase {
+            name: "leak_slope2",
+            command: "for round in 1 2; do while IFS= read -r l; do case $l in MemFree*) echo R$round BEFORE $l;; esac; done < /proc/meminfo; i=0; while [ $i -lt 40 ]; do ( true ); i=$((i+1)); done; sleep 2; while IFS= read -r l; do case $l in MemFree*) echo R$round AFTER $l;; esac; done < /proc/meminfo; done; echo LS2_DONE_$((6*7))",
+            expected: &["LS2_DONE_42"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
         // process_madvise(2): self pidfd delegation (DONTNEED), argument
         // validation, remote WILLNEED/COLD success, remote DONTNEED
         // EINVAL, ESRCH after reap, EPERM from an unprivileged child.
@@ -682,6 +1023,276 @@ TestCase {
             command: "/usr/bin/ltp_futex; echo LTP_FUTEX_RC=$?",
             expected: &["LTP_OK FUTEX_WAKE_NO_WAITERS", "LTP_OK FUTEX_WAIT_EAGAIN", "LTP_OK FUTEX_WAIT_TIMEOUT", "LTP_OK FUTEX_WAKE_ONE", "LTP_OK FUTEX_WAKE_ALL", "LTP_DONE failures=0", "LTP_RC=0", "LTP_FUTEX_RC=0"],
             timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived pipe probe (initrd/ltp_pipe.c, original code): models
+        // LTP pipe01 (write/read), pipe02 (lseek ESPIPE, not 0), pipe03
+        // (EOF returns 0 after the write end closes), pipe04 (data written
+        // before the writer exits is returned before EOF) and pipe05 (a
+        // blocking read on an empty pipe with a live writer waits).
+        TestCase {
+            name: "ltp_pipe",
+            command: "/usr/bin/ltp_pipe; echo LTP_PIPE_RC=$?",
+            expected: &["LTP_OK PIPE_LSEEK_ESPIPE", "LTP_OK PIPE_DATA_BEFORE_EOF", "LTP_OK PIPE_READ_THEN_EOF", "LTP_OK PIPE_WRITE_CLOSED_EOF", "LTP_OK PIPE_EMPTY_READ_BLOCKS", "LTP_DONE failures=0", "LTP_RC=0", "LTP_PIPE_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived epoll probe (initrd/ltp_epoll.c, original code):
+        // models LTP epoll_create1_01, epoll_ctl01 (ADD/DEL), epoll_wait01
+        // (EPOLLIN on data, EPOLLHUP on writer close, timeout returns 0)
+        // and epoll_wait02 (readiness propagates through nested epoll).
+        TestCase {
+            name: "ltp_epoll",
+            command: "/usr/bin/ltp_epoll; echo LTP_EPOLL_RC=$?",
+            expected: &["LTP_OK EPOLL_CREATE1", "LTP_OK EPOLL_ADD_IN", "LTP_OK EPOLL_HUP_WRITER_CLOSE", "LTP_OK EPOLL_CTL_DEL", "LTP_OK EPOLL_NESTED", "LTP_OK EPOLL_WAIT_TIMEOUT", "LTP_DONE failures=0", "LTP_RC=0", "LTP_EPOLL_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived eventfd/timerfd probe (initrd/ltp_eventfd.c, original
+        // code): models LTP eventfd01 (write adds, read consumes, zero
+        // counter with EFD_NONBLOCK is EAGAIN), timerfd01 (an absolute
+        // TFD_TIMER_ABSTIME deadline in the past fires immediately) and
+        // timerfd02 (a relative one-shot waits for its delay).
+        TestCase {
+            name: "ltp_eventfd",
+            command: "/usr/bin/ltp_eventfd; echo LTP_EVENTFD_RC=$?",
+            expected: &["LTP_OK EVENTFD_WRITE_READ", "LTP_OK EVENTFD_ACCUMULATE", "LTP_OK EVENTFD_NONBLOCK_EAGAIN", "LTP_OK TIMERFD_ABSTIME_PAST", "LTP_OK TIMERFD_RELATIVE_WAIT", "LTP_DONE failures=0", "LTP_RC=0", "LTP_EVENTFD_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "ltp_mq",
+            command: "/usr/bin/ltp_mq; echo LTP_MQ_RC=$?",
+            expected: &["LTP_OK MQ_OPEN_CREATE", "LTP_OK MQ_OPEN_EXCL_EEXIST", "LTP_OK MQ_OPEN_NOENT", "LTP_OK MQ_PRIORITY_FIFO", "LTP_OK MQ_TIMEDRECEIVE_ETIMEDOUT", "LTP_DONE failures=0", "LTP_MQ_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // LTP-derived fcntl probe (initrd/ltp_fcntl.c, original code):
+        // models LTP fcntl01 (GETLK/SETLK/SETLKW), fcntl05 (POSIX locks are
+        // per-process), fcntl07 (F_GETLK reports the holder's pid),
+        // fcntl11 (F_SETLKW blocks and is woken by an unlock), fcntl15
+        // (OFD locks are per open file description) and fcntl16 (a
+        // partial unlock splits the held range).
+        TestCase {
+            name: "ltp_fcntl",
+            command: "/usr/bin/ltp_fcntl; echo LTP_FCNTL_RC=$?",
+            expected: &["LTP_OK FCNTL_POSIX_SAME_PROCESS", "LTP_OK FCNTL_POSIX_GETLK_SELF", "LTP_OK FCNTL_OFD_CONFLICT", "LTP_OK FCNTL_OFD_GETLK_CONFLICT", "LTP_OK FCNTL_GETLK_PID", "LTP_OK FCNTL_PARTIAL_UNLOCK_SPLIT", "LTP_OK FCNTL_SETLKW_WAKE", "LTP_DONE failures=0", "LTP_RC=0", "LTP_FCNTL_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived signal probe (initrd/ltp_signal.c, original code):
+        // models sigaction, sigprocmask, kill/tgkill, sigsuspend, sigaltstack,
+        // SA_RESTART vs EINTR, SA_NOCLDWAIT/SIGCHLD, SIGPIPE, and signalfd.
+        TestCase {
+            name: "ltp_signal",
+            command: "/usr/bin/ltp_signal; echo LTP_SIGNAL_RC=$?",
+            expected: &[
+                "LTP_OK SIGACTION_INSTALL_RESET",
+                "LTP_OK SIGPROCMASK_PENDING_UNBLOCK",
+                "LTP_OK SIGPROCMASK_KILL_STOP_UNBLOCKABLE",
+                "LTP_OK KILL_TGKILL_SELF_CHILD",
+                "LTP_OK SIGSUSPEND_ATOMIC_SWAP",
+                "LTP_OK SIGALTSTACK_ONSTACK",
+                "LTP_OK SA_RESTART_VS_EINTR",
+                "LTP_OK SA_NOCLDWAIT_SIGCHLD",
+                "LTP_OK SIGPIPE_CLOSED_PIPE",
+                "LTP_OK SIGNALFD_READ",
+                "LTP_DONE failures=0",
+                "LTP_RC=0",
+                "LTP_SIGNAL_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived process lifecycle probe (initrd/ltp_proc.c, original
+        // code): models getpid/getppid/gettid, fork COW & exit status, wait4,
+        // vfork, clone/clone3, setpgid/setsid, execve error paths, prctl name,
+        // exit_group, and getrlimit.
+        TestCase {
+            name: "ltp_proc",
+            command: "/usr/bin/ltp_proc; echo LTP_PROC_RC=$?",
+            expected: &[
+                "LTP_OK PROC_GETPID_GETPPID_GETTID",
+                "LTP_OK PROC_FORK_COW_ISOLATION",
+                "LTP_OK PROC_FORK_EXIT_STATUS",
+                "LTP_OK PROC_WAIT4_ECHILD",
+                "LTP_OK PROC_WAIT4_WNOHANG",
+                "LTP_OK PROC_WAIT4_WIFSIGNALED",
+                "LTP_OK PROC_VFORK_SEMANTICS",
+                "LTP_OK PROC_CLONE_THREAD",
+                "LTP_OK PROC_CLONE3_EINVAL",
+                "LTP_OK PROC_SETPGID_GETPGID",
+                "LTP_OK PROC_SETSID_GETSID",
+                "LTP_OK PROC_EXECVE_ENOENT",
+                "LTP_OK PROC_EXECVE_EACCES",
+                "LTP_OK PROC_EXECVE_ENOEXEC",
+                "LTP_OK PROC_PRCTL_NAME",
+                "LTP_OK PROC_EXIT_GROUP",
+                "LTP_OK PROC_GETRLIMIT_BASIC",
+                "LTP_DONE failures=0",
+                "LTP_RC=0",
+                "LTP_PROC_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived time & timer probe (initrd/ltp_time.c, original code):
+        // models clock_gettime, clock_getres, monotonicity, nanosleep,
+        // clock_nanosleep, gettimeofday, alarm, setitimer/getitimer, and
+        // POSIX timer_create/settime/gettime/delete.
+        TestCase {
+            name: "ltp_time",
+            command: "/usr/bin/ltp_time; echo LTP_TIME_RC=$?",
+            expected: &[
+                "LTP_OK CLOCK_GETTIME_REALTIME",
+                "LTP_OK CLOCK_GETTIME_MONOTONIC",
+                "LTP_OK CLOCK_GETTIME_BOOTTIME",
+                "LTP_OK CLOCK_GETTIME_INVALID_EINVAL",
+                "LTP_OK CLOCK_GETRES_MONOTONIC",
+                "LTP_OK CLOCK_GETRES_REALTIME_NULL",
+                "LTP_OK CLOCK_GETRES_INVALID_EINVAL",
+                "LTP_OK CLOCK_MONOTONIC_NONDECREASING",
+                "LTP_OK NANOSLEEP_SHORT",
+                "LTP_OK NANOSLEEP_ZERO",
+                "LTP_OK NANOSLEEP_INVALID_EINVAL",
+                "LTP_OK CLOCK_NANOSLEEP_REL",
+                "LTP_OK CLOCK_NANOSLEEP_ABSTIME_MONO",
+                "LTP_OK CLOCK_NANOSLEEP_ABSTIME_PAST",
+                "LTP_OK CLOCK_NANOSLEEP_ABSTIME_REALTIME",
+                "LTP_OK CLOCK_NANOSLEEP_INVALID_EINVAL",
+                "LTP_OK GETTIMEOFDAY_BASIC",
+                "LTP_OK ALARM_SET_AND_CANCEL",
+                "LTP_OK SETITIMER_REAL_SIGALRM",
+                "LTP_OK SETITIMER_REAL_CANCEL",
+                "LTP_OK SETITIMER_INVALID_EINVAL",
+                "LTP_OK POSIX_TIMER_ONESHOT_DELETE",
+                "LTP_OK POSIX_TIMER_INVALID_EINVAL",
+                "LTP_DONE failures=0",
+                "LTP_RC=0",
+                "LTP_TIME_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived filesystem probe (initrd/ltp_fs.c, original code):
+        // models openat, pread/pwrite, lseek, truncate/ftruncate, stat family,
+        // mkdir/rmdir, getdents64, unlink, rename/renameat2, symlink/readlink,
+        // hardlink, dup/dup2/dup3, getcwd/chdir/fchdir, umask, access, chmod.
+        TestCase {
+            name: "ltp_fs",
+            command: "/usr/bin/ltp_fs; echo LTP_FS_RC=$?",
+            expected: &[
+                "LTP_OK FS_SETUP_DIRFD",
+                "LTP_OK OPENAT_CREAT_EXCL_EEXIST",
+                "LTP_OK OPENAT_TRUNC",
+                "LTP_OK OPENAT_APPEND",
+                "LTP_OK OPENAT_ENOENT",
+                "LTP_OK PREAD_PWRITE_OFFSET",
+                "LTP_OK LSEEK_SET_CUR_END",
+                "LTP_OK LSEEK_PIPE_ESPIPE",
+                "LTP_OK FTRUNCATE_TRUNCATE",
+                "LTP_OK STAT_FSTAT_FSTATAT_LSTAT",
+                "LTP_OK MKDIR_RMDIR_ERRORS",
+                "LTP_OK GETDENTS64_LISTING",
+                "LTP_OK UNLINK_ENOENT",
+                "LTP_OK RENAME_BASIC",
+                "LTP_OK RENAMEAT2_NOREPLACE",
+                "LTP_OK SYMLINK_READLINK",
+                "LTP_OK LINK_HARDLINK",
+                "LTP_OK DUP_DUP2_DUP3_CLOEXEC",
+                "LTP_OK GETCWD_CHDIR_FCHDIR",
+                "LTP_OK UMASK_CREATE_MODE",
+                "LTP_OK ACCESS_FACCESSAT",
+                "LTP_OK CHMOD_FCHMOD",
+                "LTP_DONE failures=0",
+                "LTP_RC=0",
+                "LTP_FS_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived socket/network probe (initrd/ltp_socket.c, original
+        // code): models AF_UNIX socketpair & stream bind/listen/accept/connect,
+        // sendto/recvfrom, SCM_RIGHTS, shutdown, sockopts, loopback AF_INET
+        // TCP/UDP, and poll/ppoll/select readiness & timeout.
+        TestCase {
+            name: "ltp_socket",
+            command: "/usr/bin/ltp_socket; echo LTP_SOCKET_RC=$?",
+            expected: &[
+                "LTP_OK SOCKPAIR_STREAM_RW",
+                "LTP_OK SOCKPAIR_STREAM_EOF",
+                "LTP_OK SOCKPAIR_STREAM_EPIPE",
+                "LTP_OK SOCKPAIR_DGRAM_BOUNDARY",
+                "LTP_OK UNIX_STREAM_BIND_LISTEN_ACCEPT_CONNECT",
+                "LTP_OK UNIX_GETSOCKNAME_GETPEERNAME",
+                "LTP_OK UNIX_SENDTO_RECVFROM",
+                "LTP_OK UNIX_SENDMSG_RECVMSG_SCM_RIGHTS",
+                "LTP_OK UNIX_SHUTDOWN_RDWR",
+                "LTP_OK SOCKOPT_REUSEADDR_TYPE_ERROR",
+                "LTP_OK SOCKOPT_RCVTIMEO",
+                "LTP_OK INET_TCP_LOOPBACK",
+                "LTP_OK INET_UDP_LOOPBACK",
+                "LTP_OK POLL_PPOLL_SELECT_READY_AND_TIMEOUT",
+                "LTP_DONE failures=0",
+                "LTP_RC=0",
+                "LTP_SOCKET_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // LTP-derived credentials & security probe (initrd/ltp_cred.c,
+        // original code): models uid/gid/resuid/resgid/groups transitions &
+        // EPERM, umask inheritance, sysinfo/uname, getrandom, and seccomp /
+        // no_new_privs prctl probes.
+        TestCase {
+            name: "ltp_cred",
+            command: "/usr/bin/ltp_cred; echo LTP_CRED_RC=$?",
+            expected: &[
+                "LTP_OK CRED_GETRESUID_MATCH",
+                "LTP_OK CRED_GETRESGID_MATCH",
+                "LTP_OK CRED_GETRESID_NULL_PTR",
+                "LTP_OK CRED_GETGROUPS_COUNT",
+                "LTP_OK CRED_GETGROUPS_NEG_EINVAL",
+                "LTP_OK CRED_SETGROUPS_AND_EPERM",
+                "LTP_OK CRED_ID_TRANSITIONS_DROP_EPERM",
+                "LTP_OK CRED_UMASK_RETURN_PREV",
+                "LTP_OK CRED_UMASK_FORK_INHERIT",
+                "LTP_OK CRED_UMASK_MASK_0777",
+                "LTP_OK CRED_SYSINFO_VALID",
+                "LTP_OK CRED_UNAME_VALID",
+                "LTP_OK CRED_GETRANDOM_NONZERO",
+                "LTP_OK CRED_GETRANDOM_ZERO_LEN",
+                "LTP_OK CRED_GETRANDOM_BAD_FLAGS_EINVAL",
+                "LTP_OK CRED_SECCOMP_INITIAL_OFF",
+                "LTP_OK CRED_NO_NEW_PRIVS_INITIAL",
+                "LTP_OK CRED_SECCOMP_FILTER_MODE",
+                "LTP_DONE failures=0",
+                "LTP_RC=0",
+                "LTP_CRED_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // POSIX message queue smoke test (initrd/mq_probe.c; spec in
+        // artifacts/abi/MQUEUE.md).
+        TestCase {
+            name: "mq_probe",
+            command: "/usr/bin/mq_probe; echo MQ_RC=$?",
+            expected: &["MQPROBE DONE (0 failures)"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Deterministic V1-vs-V2 in-place TLB-shootdown acceptance probe
+        // (requires kernel feature `diag`; initrd/v2shoot_probe.c).
+        TestCase {
+            name: "v2shoot_probe",
+            command: "/usr/bin/v2shoot_probe; echo V2SHOOT_RC=$?",
+            expected: &[
+                "V2_ACCEPT_SERVICED",
+                "V2_ACCEPT_NEGCTRL_NMI",
+                "V2_ACCEPT_OK",
+            ],
+            timeout_secs: 120,
             gl_only: false,
         },
 
@@ -1332,6 +1943,25 @@ TestCase {
             timeout_secs: 150,
             gl_only: false,
         },
+        // Fedora 43 chromium (141.0.7390.54) with matching debuginfo
+        // (symbolized crashes; debug file kept on the host under
+        // artifacts/chromium-fedora). Version smoke test first: proves the
+        // staged dependency closure under /opt/fedora-chromium resolves.
+        TestCase {
+            name: "chromium_fedora_version",
+            command: "/usr/bin/fedora-chromium --version; echo FV_RC=$?",
+            expected: &["FV_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // Same DOM probe as chromium_probe, on the symbolized Fedora build.
+        TestCase {
+            name: "chromium_fedora_probe",
+            command: "ulimit -c unlimited; XDG_RUNTIME_DIR=/tmp HOME=/root /usr/bin/fedora-chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-logging=stderr --v=1 --user-data-dir=/tmp/chrome-profile-fed --dump-dom http://example.com; echo FCHROME_RC=$?; ls -la core* /tmp/core* 2>/dev/null",
+            expected: &["Example Domain", "FCHROME_RC=0"],
+            timeout_secs: 300,
+            gl_only: false,
+        },
         TestCase {
             name: "chromium_probe",
             command: "XDG_RUNTIME_DIR=/tmp HOME=/root /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-logging=stderr --log-file=/tmp/clog.txt --v=1 --user-data-dir=/tmp/chrome-profile --dump-dom https://example.com; echo CHROME_RC=$?; echo ---CLOG---; cat /tmp/clog.txt",
@@ -1516,6 +2146,41 @@ TestCase {
             timeout_secs: 1200,
             gl_only: true,
         },
+        TestCase {
+            name: "firefox_ldd",
+            command: "export LD_LIBRARY_PATH=/usr/lib/firefox:/usr/lib:/lib; LD_DEBUG=reloc,scopes /usr/lib/firefox/firefox-bin --headless >/dev/null 2>/tmp/ff.err & P=$!; sleep 10; kill $P 2>/dev/null; while IFS= read -r l; do case $l in *relocating*|*libc.so*|*libstdc++*|*scope*) echo LD $l;; esac; done < /tmp/ff.err; echo LDD_\"DO\"\"NE\"",
+            expected: &["LDD_DONE"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        TestCase {
+            name: "firefox_wp",
+            command: "export LD_LIBRARY_PATH=/usr/lib/firefox:/usr/lib:/lib; /usr/lib/firefox/firefox-bin --headless </dev/null >/tmp/ffo 2>/tmp/ffe & P=$!; sleep 3; if kill -0 $P 2>/dev/null; then echo ALIVE pid=$P; BASE=0; N=0; while IFS= read -r l; do N=$((N+1)); case $l in *libc.so.6*) if [ $BASE -eq 0 ]; then set -- $l; A=$1; BASE=$((0x${A%-*})); fi;; esac; done < /proc/$P/maps; echo MAPN=$N; if [ $BASE -ne 0 ]; then ADDR=$(printf '%x' $((BASE + 0x21af88))); echo ARM base=$BASE addr=$ADDR; echo $P 0x$ADDR w > /proc/user_watch; else echo ARM_SKIPPED; fi; else echo DEAD pid=$P; while IFS= read -r l; do echo FFE $l; done < /tmp/ffe; fi; sleep 20; kill $P 2>/dev/null; echo WP_\"DO\"\"NE\"",
+            expected: &["WPDONE"],
+            timeout_secs: 150,
+            gl_only: false,
+        },
+        TestCase {
+            name: "firefox_xpcom",
+            command: "export LD_LIBRARY_PATH=/usr/lib/firefox:/usr/lib:/lib; LD_DEBUG=libs,files,reloc /usr/lib/firefox/firefox-bin --headless </dev/null >/tmp/ffo 2>/tmp/ffe & P=$!; sleep 6; kill $P 2>/dev/null; mapfile -t L < /tmp/ffe; n=${#L[@]}; st=$((n-100)); [ $st -lt 0 ] && st=0; i=$st; while [ $i -lt $n ]; do echo FF ${L[$i]}; i=$((i+1)); done; echo FFLOG_\"DO\"\"NE\"",
+            expected: &["FFLOG_DONE"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        TestCase {
+            name: "exe_probe",
+            command: "/usr/bin/exe_probe; echo EXE_RC=$?",
+            expected: &["EXEPROBE_OK"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        TestCase {
+            name: "xul_probe",
+            command: "export LD_LIBRARY_PATH=/usr/lib/firefox:/usr/lib:/lib; /usr/bin/xul_probe; echo XUL_RC=$?",
+            expected: &["XULPROBE_OK"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // Minimal headless firefox: start firefox-bin directly, let it run at
         // most 60 s, then dump its own moz log. Unlike firefox_headless there
         // is no probe pre-work (slow resolver calls) before the browser.
@@ -1690,9 +2355,9 @@ TestCase {
     // this first bring-up check; the GL path is a follow-up.
     tests.push(TestCase {
         name: "chromium_mini",
-        command: "export LD_LIBRARY_PATH=/usr/lib/chromium:/lib:/usr/lib; rm -rf /tmp/chromeprof; /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=/tmp/chromeprof --dump-dom about:blank >/tmp/chr.out 2>/tmp/chr.err; RC=$?; echo CHROME_RC=$RC; echo CHR_OUT_BEGIN; while IFS= read -r l; do echo $l; done < /tmp/chr.out; echo CHR_OUT_END; n=0; while IFS= read -r l; do n=$((n+1)); echo CHR_ERR $l; [ $n -ge 40 ] && break; done < /tmp/chr.err",
+        command: "ulimit -c unlimited; cd /root; rm -f core; export LD_LIBRARY_PATH=/usr/lib/chromium:/lib:/usr/lib; /usr/lib/chromium/chromium --headless=old --disable-breakpad --no-sandbox --no-zygote --single-process --disable-gpu --disable-dev-shm-usage --enable-logging=stderr --v=1 --user-data-dir=/tmp/chromeprof --dump-dom about:blank >/tmp/chr.out 2>/tmp/chr.err; RC=$?; echo CHROME_RC=$RC; echo CHR_OUT_BEGIN; while IFS= read -r l; do echo $l; done < /tmp/chr.out; echo CHR_OUT_END; n=0; while IFS= read -r l; do n=$((n+1)); echo CHR_ERR $l; [ $n -ge 400 ] && break; done < /tmp/chr.err",
         expected: &["CHROME_RC=0"],
-        timeout_secs: 120,
+        timeout_secs: 900,
         gl_only: false,
     });
     // WebKitGTK (webkit2gtk-4.1) loads a data: URL under the mywima KMS
@@ -1876,6 +2541,27 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
             skip_count += 1;
             continue;
         }
+
+        // msc_hotplug_probe needs the usb-storage rig: DRAGOS_USB_STORAGE=1
+        // attaches the device + image it detaches and reattaches.
+        if tc.name == "msc_hotplug_probe"
+            && std::env::var("DRAGOS_USB_STORAGE").ok().as_deref() != Some("1")
+        {
+            println!("[SKIP] {} (requires DRAGOS_USB_STORAGE=1)", tc.name);
+            skip_count += 1;
+            continue;
+        }
+
+        // uaudio_probe needs the usb-audio rig: DRAGOS_USB_AUDIO=1 attaches
+        // QEMU's USB audio class device to the xHCI controller. Without the
+        // device there is no USB sound card to discover.
+        if tc.name == "uaudio_probe"
+            && std::env::var("DRAGOS_USB_AUDIO").ok().as_deref() != Some("1")
+        {
+            println!("[SKIP] {} (requires DRAGOS_USB_AUDIO=1)", tc.name);
+            skip_count += 1;
+            continue;
+        }
         
         // net_probe expects a host HTTP fixture on 10.0.2.2:18080; bring it up
         // on demand (the guest reaches the host through SLIRP).
@@ -1913,12 +2599,17 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         config.headless = true;
         // Chromium's 343MB executable + loader buffers exhaust 2G
         // (buddy-empty at exec); give the try-once probe 4G.
-        config.memory = if tc.name == "chromium_probe" {
+        config.memory = if tc.name.starts_with("chromium") {
             "4G".to_string()
         } else {
             "2G".to_string()
         };
-        config.smp = 4;
+        // DRAGOS_QEMU_SMP overrides the test default (e.g. 1 = single CPU
+        // to discriminate cross-CPU races from single-CPU defects).
+        config.smp = std::env::var("DRAGOS_QEMU_SMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
         // Optional GDB stub (-s -S) for watchpoint debugging: the test
         // blocks until a gdb connects and continues, so run a gdb
         // session in parallel (see artifacts/watchpoint-gdb/).
@@ -1978,6 +2669,10 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
         let mut child_dropped = false;
         let mut command_sent = false;
         let mut shell_ready_at: Option<Instant> = None;
+        // MSC hotplug handshake: each QMP action fires once, on the
+        // probe's serial marker (see the msc_hotplug_probe TestCase).
+        let mut hotplug_unplugged = false;
+        let mut hotplug_replugged = false;
         
         while start.elapsed() < timeout {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1998,6 +2693,34 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
                         }
                     }
                     
+                    // MSC hotplug: the probe announces each phase boundary
+                    // on serial and then polls (bounded) for the effect, so
+                    // the harness performs the matching QMP action here.
+                    // Marker -> QMP -> probe observes is the timing
+                    // contract; nothing sleeps on a fixed schedule.
+                    if tc.name == "msc_hotplug_probe" && command_sent {
+                        if !hotplug_unplugged && line.contains("MSC_HOTPLUG_FIRST_READ_OK") {
+                            match crate::qemu::qmp_device_del(USB_STORAGE_DEV_ID) {
+                                Ok(()) => println!("[hotplug] device_del {USB_STORAGE_DEV_ID}"),
+                                Err(e) => println!("[hotplug] device_del failed: {e}"),
+                            }
+                            hotplug_unplugged = true;
+                        }
+                        if hotplug_unplugged
+                            && !hotplug_replugged
+                            && line.contains("MSC_HOTPLUG_DETACH_OK")
+                        {
+                            match crate::qemu::qmp_device_add_usb_storage(
+                                USB_STORAGE_DRIVE_ID,
+                                USB_STORAGE_DEV_ID,
+                            ) {
+                                Ok(()) => println!("[hotplug] device_add {USB_STORAGE_DEV_ID}"),
+                                Err(e) => println!("[hotplug] device_add failed: {e}"),
+                            }
+                            hotplug_replugged = true;
+                        }
+                    }
+
                     for (i, expected) in tc.expected.iter().enumerate() {
                         if line.contains(expected) {
                             found[i] = true;

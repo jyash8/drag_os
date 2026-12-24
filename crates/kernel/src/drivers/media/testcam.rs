@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::v4l2::V4L2_PIX_FMT_YUYV;
 use super::{VideoFormat, VideoSource, register_video_source};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// Frame geometry: the one mode the synthetic camera supports.
 pub const WIDTH: u32 = 640;

@@ -13,10 +13,22 @@ use shared::memory::flags::PageTableFlags;
 use shared::memory::mapper::Mapper;
 use shared::memory::page::{PageTable, PageTableEntry};
 
-use crate::arch::sync::spinlock::{SpinLock, SpinLockGuard};
-use crate::arch::x86_64::cpu::{read_cr3, write_cr3};
+use crate::sync::spinlock::{SpinLock, SpinLockGuard};
+use crate::arch::{Arch, Current};
+
+#[inline(always)]
+fn read_cr3() -> PhysAddr {
+    Current::root()
+}
 
 use crate::memory::FRAME_ALLOCATOR;
+
+/// Increment one fork/exit diag counter (see `tasks::fork_diag`).
+macro_rules! diag_add {
+    ($name:ident, $n:expr) => {
+        crate::tasks::diag_add(&crate::tasks::fork_diag::$name, $n)
+    };
+}
 
 pub fn mapper_for(cr3: PhysAddr) -> Mapper<'static> {
     Mapper::new_with_offset(
@@ -113,6 +125,8 @@ pub fn create_address_space(
         *new.entry_mut(i) = *cur.entry(i);
     }
 
+    AS_CREATED.fetch_add(1, Ordering::Relaxed);
+    diag_add!(AS_TABLES_ALLOC, 1); // the PML4 itself
     Ok(pml4_phys)
 }
 
@@ -123,6 +137,18 @@ fn is_device_vaddr(vmas: Option<&crate::memory::vma::VmaList>, vaddr: u64) -> bo
         }
     }
     false
+}
+
+/// True when `t` holds at least one present entry the fork copy would
+/// propagate. Non-present demand placeholders are NOT counted: a PT full of
+/// them is not duplicated, the child re-faults those pages on first access,
+/// saving one frame per empty PT -- the dominant page-table cost on
+/// Chromium-sized sparse address spaces forked under memory pressure.
+/// Skipping an empty subtree is semantically free (a later fault installs
+/// the table through the demand path).
+#[inline]
+fn table_has_copyable_entries(t: &PageTable) -> bool {
+    (0..512).any(|i| t.entry(i).is_present())
 }
 
 pub fn fork_address_space_with_vmas(
@@ -146,6 +172,10 @@ pub fn fork_address_space_with_vmas(
             continue;
         }
         let pdpt = unsafe { &mut *(pml4e.address() + phys_offset).as_mut_ptr::<PageTable>() };
+        // R1 (artifacts/heap-oom-rca §5): do not duplicate an empty subtree.
+        if !table_has_copyable_entries(pdpt) {
+            continue;
+        }
         let child_pdpt_d = match allocator.alloc_pages(1, PAGE_SIZE) {
             Ok(f) => f,
             Err(e) => {
@@ -155,6 +185,8 @@ pub fn fork_address_space_with_vmas(
         };
         let child_pdpt = unsafe { &mut *(child_pdpt_d + phys_offset).as_mut_ptr::<PageTable>() };
         child_pdpt.zero();
+        let mut pdpt_had_child = false;
+        diag_add!(AS_TABLES_ALLOC, 1);
         child.entry_mut(pml4i).set_address(child_pdpt_d);
         child
             .entry_mut(pml4i)
@@ -176,9 +208,14 @@ pub fn fork_address_space_with_vmas(
                     pdpte.address().as_u64() >> 12,
                     (1u64 << 30) / PAGE_SIZE as u64,
                 );
+                pdpt_had_child = true;
                 continue;
             }
             let pd = unsafe { &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>() };
+            // R1: skip PDs with no present entries.
+            if !table_has_copyable_entries(pd) {
+                continue;
+            }
             let child_pd_p = match allocator.alloc_pages(1, PAGE_SIZE) {
                 Ok(f) => f,
                 Err(e) => {
@@ -188,10 +225,13 @@ pub fn fork_address_space_with_vmas(
             };
             let child_pd = unsafe { &mut *(child_pd_p + phys_offset).as_mut_ptr::<PageTable>() };
             child_pd.zero();
+            let mut pd_had_child = false;
+            diag_add!(AS_TABLES_ALLOC, 1);
             child_pdpt.entry_mut(pdpti).set_address(child_pd_p);
             child_pdpt.entry_mut(pdpti).set_flags(
                 PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER,
             );
+            pdpt_had_child = true;
 
             for pdi in 0..512 {
                 let pde = *pd.entry(pdi);
@@ -215,6 +255,15 @@ pub fn fork_address_space_with_vmas(
                 }
                 let pde = *pd.entry(pdi);
                 let pt = unsafe { &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>() };
+                // R1: skip PTs holding no present leaves. Demand-only PTs
+                // (placeholders for pages never touched by the parent) are
+                // NOT duplicated: the child re-faults them on first access.
+                // This saves one frame per empty PT -- the dominant page-table
+                // cost on Chromium-sized sparse address spaces forked under
+                // memory pressure (browser OOM).
+                if !table_has_copyable_entries(pt) {
+                    continue;
+                }
                 let child_pt_p = match allocator.alloc_pages(1, PAGE_SIZE) {
                     Ok(f) => f,
                     Err(e) => {
@@ -225,10 +274,12 @@ pub fn fork_address_space_with_vmas(
                 let child_pt =
                     unsafe { &mut *(child_pt_p + phys_offset).as_mut_ptr::<PageTable>() };
                 child_pt.zero();
+                diag_add!(AS_TABLES_ALLOC, 1);
                 child_pd.entry_mut(pdi).set_address(child_pt_p);
                 child_pd.entry_mut(pdi).set_flags(
                     PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER,
                 );
+                pd_had_child = true;
 
                 for pti in 0..512 {
                     let pte = *pt.entry(pti);
@@ -265,8 +316,10 @@ pub fn fork_address_space_with_vmas(
                     // MAP_SHARED mappings stay shared across fork: copy
                     // the PTE verbatim (writable stays writable in both).
                     // FILE_CACHE frames are dsocache-refcounted; anon
-                    // frames go through COW_COUNTS with COUNTED_SHARED
-                    // marking (sole-owner count 0 -> 2 on first fork).
+                    // frames get one PageMeta ref per child PTE (unified
+                    // refcount -- the old COW_COUNTS/COUNTED_SHARED
+                    // scheme is gone; COUNTED_SHARED is a legacy PTE bit
+                    // nothing sets any more).
                     let found_vma = vmas.and_then(|list| list.find(vaddr));
                     let is_shared_vma = found_vma
                         .map(|v| v.flags & crate::memory::vma::MAP_SHARED != 0)
@@ -306,9 +359,12 @@ pub fn fork_address_space_with_vmas(
                         // the first write consumes one clean private page instead
                         // of modifying the shared DSO frame. `cow_write_fault`
                         // clears COW + FILE_CACHE on a private copy. FILE_CACHE
-                        // frames intentionally carry no COW-table reference
-                        // (`free_leaf` returns early; `cow_write_fault` does not
-                        // decrement when `is_file_cache`), so no `cow_add` here.
+                        // frames carry no separate COW-table count (unified
+                        // PageMeta refcount: this child PTE takes its own ref
+                        // via `retain_from_frame` below, and every removal --
+                        // `free_leaf`, the deferred teardown puts,
+                        // `cow_write_fault`'s copy -- drops exactly one), so
+                        // no `cow_add` here.
                         //
                         // The previous form (a) computed `frame` from `child_pt`,
                         // which is not populated yet in this iteration (-> 0,
@@ -348,6 +404,18 @@ pub fn fork_address_space_with_vmas(
                     }
                     *child_pt.entry_mut(pti) = shared;
                 }
+                // Free an empty child PD: no PT in it held a present leaf
+                // (all were demand-only placeholders, skipped above), so it
+                // would be a wasted frame. Clear the PDPT pointer so the
+                // child never references a freed table.
+                if !pd_had_child {
+                    allocator.dealloc_pages(child_pd_p, 1);
+                    child_pdpt.entry_mut(pdpti).clear();
+                }
+            }
+            if !pdpt_had_child {
+                allocator.dealloc_pages(child_pdpt_d, 1);
+                child.entry_mut(pml4i).clear();
             }
         }
     }
@@ -370,14 +438,10 @@ pub fn fork_address_space_with_vmas(
     // invalidates exactly the running context (SDM 4.10.4.1: a MOV to CR3
     // invalidates entries for the PCID in the new CR3), and is the old full
     // flush on non-PCID CPUs (raw CR3 has no low bits there).
-    let raw_cr3 = crate::arch::x86_64::cpu::read_cr3_raw();
-    debug_assert_eq!(raw_cr3 & 0x000F_FFFF_FFFF_F000, parent_pml4.0);
-    // SAFETY: the write restores the same value with bit 63 clear (CR3
-    // reads never return the no-flush bit), which the CPU treats as a
-    // flush of that context.
-    unsafe {
-        write_cr3(PhysAddr(raw_cr3));
-    }
+    debug_assert_eq!(Current::root().0, parent_pml4.0);
+    // `flush_all` reloads CR3 with its current PCID tag and bit 63 clear,
+    // invalidating all non-global entries for the running context.
+    Current::flush_all();
     Ok(child_pml4)
 }
 
@@ -418,7 +482,30 @@ fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
     // free list this way.
     let frame_pfn = entry.address().as_u64() >> 12;
     if cow_put_page(frame_pfn) {
-        to_free.push(PhysAddr(frame_pfn << 12));
+        to_free_push(to_free, PhysAddr(frame_pfn << 12));
+    }
+}
+
+/// Teardown put for one page-table level (a PDPT/PD/PT page or the
+/// PML4 root): count the level as reached, then put its allocator ref.
+/// A table page is never PTE-mapped, so it holds exactly one ref; a put
+/// that does not retire the page is a leaked ref (or a put skipped by
+/// `free_leaf`'s MMIO/SHARED early returns), recorded as AS_TABLES_HELD.
+fn free_table_level(
+    entry: PageTableEntry,
+    to_free: &mut alloc::vec::Vec<PhysAddr>,
+    pending: &mut u64,
+) {
+    if !entry.is_present() {
+        return;
+    }
+    diag_add!(AS_TABLES_SEEN, 1);
+    let before = to_free.len();
+    free_leaf(entry, to_free);
+    if to_free.len() > before {
+        *pending += 1;
+    } else {
+        diag_add!(AS_TABLES_HELD, 1);
     }
 }
 
@@ -426,20 +513,191 @@ pub fn destroy_address_space(pml4_phys: PhysAddr) {
     destroy_address_space_with_vmas(pml4_phys, None);
 }
 
+// ---- Address-space sharing (CLONE_VM|CLONE_VFORK fast path) ----
+//
+// A vfork/posix_spawn child runs in its parent's address space until it
+// execs or exits, so `sys_clone`/`sys_fork` (syscalls/proc.rs) install the
+// parent's PML4, `Mm` and `MmLock` on the child `Process` instead of
+// copying the whole table skeleton. Two Processes then name one PML4, so
+// the root needs an owner count: without one the first `Process::drop`
+// would tear the tables down under the second, and the second would
+// double-free them.
+//
+// An entry exists only while the root is shared:
+//   * absent     -> exactly one owner (the common, unshared case): a
+//                   claim returns true and the caller destroys as before,
+//   * shares n>1 -> n owners: a claim decrements and returns false,
+//   * shares 0   is never stored: the last claim removes the entry.
+//
+// Every owner claims exactly once: `Process::drop` (directly through
+// `destroy_address_space_with_vmas`, or through
+// `defer_address_space_destroy` which claims eagerly and carries the
+// decision on the queue entry) and the exec tail in syscalls/proc.rs
+// before the pre-exec image is released. `share_address_space` runs under
+// the shared address space's mm WRITE (the fork copy's lock), and the
+// exec-tail claim runs under the same mm WRITE
+// (`claim_address_space_locked`), so a fork can never install a share
+// after the last owner claimed.
+const AS_SHARE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct AsShare {
+    pml4: u64,
+    shares: u32,
+}
+
+static AS_SHARES: SpinLock<[AsShare; AS_SHARE_SLOTS]> =
+    SpinLock::new([AsShare { pml4: 0, shares: 0 }; AS_SHARE_SLOTS]);
+
+/// Register one more Process owner of the address space rooted at
+/// `pml4`. False when the registry is full or the root is already being
+/// torn down; the caller then falls back to the normal table copy
+/// (always safe).
+pub fn share_address_space(pml4: u64) -> bool {
+    if pml4 == 0 {
+        return false;
+    }
+    let mut t = AS_SHARES.lock();
+    for e in t.iter_mut() {
+        if e.pml4 == pml4 {
+            if e.shares == 0 {
+                return false;
+            }
+            e.shares += 1;
+            return true;
+        }
+    }
+    for e in t.iter_mut() {
+        if e.pml4 == 0 {
+            e.pml4 = pml4;
+            e.shares = 2; // the existing owner + the new borrower
+            return true;
+        }
+    }
+    false
+}
+
+/// Release one Process owner of the address space rooted at `pml4`.
+/// True iff this was the last owner: the caller is then the single
+/// destroyer and runs the teardown.
+pub fn claim_address_space(pml4: u64) -> bool {
+    let mut t = AS_SHARES.lock();
+    for e in t.iter_mut() {
+        if e.pml4 == pml4 {
+            if e.shares == 0 {
+                return false;
+            }
+            if e.shares > 1 {
+                e.shares -= 1;
+                return false;
+            }
+            *e = AsShare { pml4: 0, shares: 0 };
+            return true;
+        }
+    }
+    true
+}
+
+/// `claim_address_space` under the current thread's mm WRITE, so it
+/// serialises with the fork share path (which shares under the same
+/// lock). Nesting inside the flushed destroy's own mm write is fine:
+/// `MmLock` allows same-thread write re-entry.
+pub fn claim_address_space_locked(pml4: u64) -> bool {
+    let mm_arc = fault_mm_lock_arc();
+    let _g = mm_arc.as_ref().map(|l| l.write());
+    claim_address_space(pml4)
+}
+
+/// TLB metadata for ONE address space, shared by every `Process` that
+/// names the same PML4.
+///
+/// A `CLONE_VM`/vfork child runs in its parent's address space until it
+/// execs or exits, so both Processes name one PML4 (`Process.cr3`) and
+/// share one VMA table (`Process.mm`). This type is the third thing they
+/// must share: the PCID, the TLB generation and the set of CPUs currently
+/// running the space. Before it, those lived on `Process`, so two
+/// Processes in one address space had two active-CPU masks and two PCIDs:
+/// a mapping change by one side shot down only its own CPUs and left the
+/// other side's PCID-tagged translations stale
+/// (artifacts/oom-fixes/FORK-COST.md §2 gate 2; the multithreaded fix is
+/// artifacts/oom-fixes/VFORK-MT.md).
+///
+/// Rules:
+/// * `pcid` is allocated once per address space and freed by this type's
+///   `Drop` -- exactly once, when the last Process owner drops its `Arc`.
+///   Never free it from a Process.
+/// * `active_cpus` is maintained by `smp::switch_mm_locked` /
+///   `smp::clear_active_mm` through the per-CPU `CpuLocal.active_as`
+///   registration: one bit per CPU currently running the space.
+/// * `tlb_gen` is bumped by `smp::shootdown_others`; each CPU's
+///   `pcid_gen` slot compares against it to decide a NOFLUSH switch.
+pub struct AsTlb {
+    pub pcid: u16,
+    pub tlb_gen: AtomicU64,
+    pub active_cpus: AtomicU64,
+}
+
+impl AsTlb {
+    /// Fresh metadata for a new address space: a PCID (0 when
+    /// unsupported), a unique generation base and an empty CPU mask.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pcid: alloc_pcid(),
+            tlb_gen: AtomicU64::new(next_mm_gen()),
+            active_cpus: AtomicU64::new(0),
+        })
+    }
+}
+
+impl Drop for AsTlb {
+    fn drop(&mut self) {
+        free_pcid(self.pcid);
+    }
+}
+
+/// Invalidate this CPU's TLB entries for the running address space.
+///
+/// The vfork/CLONE_VM parent calls this right after `park_vfork_done`
+/// returns (syscalls/proc.rs). While parked its CPU left the space
+/// (`active_mm_cr3` cleared), so a child mapping change -- or a
+/// shootdown the child issued under the shared PCID -- could not target
+/// it; the child's generation bumps make the resume switch flush in
+/// most cases, and this reload closes the rest (it reloads CR3 with the
+/// current PCID tag, invalidating exactly the running context). Entries
+/// on other CPUs are safe: a CPU not currently running this address
+/// space always takes a flushing CR3 load on its next switch to it
+/// (`active_mm_cr3` is cleared when a CPU leaves). Runs with the
+/// parent's address space loaded; harmless if it was just reloaded.
+pub fn flush_current_tlb_all() {
+    Current::flush_all();
+}
+
 /// Address spaces whose last `Process` reference dropped while the
 /// dropping thread held the mm lock for READ (e.g. inside a fault path
 /// that killed the process). Destroying them there would be a
 /// READ->WRITE upgrade - the self-deadlock `MmLock` panics on - so the
-/// work is queued and drained by the idle loop, which holds no mm lock.
-static DEFERRED_DESTROY: crate::arch::sync::spinlock::SpinLock<
-    Vec<(PhysAddr, Option<crate::memory::vma::VmaList>)>,
-> = crate::arch::sync::spinlock::SpinLock::new(Vec::new());
+/// work is queued and drained by the idle loop, which holds no mm lock,
+/// and by the exit funnel's post-switch hook once the exiting thread's
+/// mm hold is gone (`drain_deferred_destroy_on_exit`).
+///
+/// The third field is the ownership claim taken when the entry was
+/// queued: `true` means this Process was the last owner, so the drain
+/// destroys; `false` means another owner still names the root and will
+/// destroy it, so the drain only discards the entry. Claiming at drain
+/// time instead would be a stale claim that could destroy a root
+/// recycled for a different address space.
+static DEFERRED_DESTROY: crate::sync::spinlock::SpinLock<
+    Vec<(PhysAddr, Option<crate::memory::vma::VmaList>, bool)>,
+> = crate::sync::spinlock::SpinLock::new(Vec::new());
 
 pub fn defer_address_space_destroy(
     pml4_phys: PhysAddr,
     vmas: Option<crate::memory::vma::VmaList>,
 ) {
-    DEFERRED_DESTROY.lock().push((pml4_phys, vmas));
+    let owns_destroy = claim_address_space(pml4_phys.0);
+    DEFERRED_DESTROY
+        .lock()
+        .push((pml4_phys, vmas, owns_destroy));
 }
 
 /// Drain `DEFERRED_DESTROY`. Must run with no mm lock held (idle loop).
@@ -447,7 +705,11 @@ pub fn drain_deferred_address_space_destroy() {
     loop {
         let item = DEFERRED_DESTROY.lock().pop();
         match item {
-            Some((pml4, vmas)) => destroy_address_space_with_vmas(pml4, vmas.as_ref()),
+            Some((pml4, vmas, owns_destroy)) => {
+                if owns_destroy {
+                    destroy_address_space_impl(pml4, vmas.as_ref(), false)
+                }
+            }
             None => break,
         }
     }
@@ -455,6 +717,59 @@ pub fn drain_deferred_address_space_destroy() {
     // this loop holds no mm lock, which is the whole point (see
     // DEFERRED_WRITEBACK).
     drain_deferred_writebacks(WRITEBACKS_PER_IDLE_PASS);
+    // Address spaces retired by an exec sibling-barrier timeout: destroyed
+    // (flushed) once their last sibling has left, so a timeout cannot leak
+    // a whole image permanently.
+    drain_retired_address_spaces();
+    #[cfg(feature = "diag")]
+    as_loss_summary();
+}
+
+/// Exit-path drain of `DEFERRED_DESTROY` (R2, artifacts/heap-oom-rca):
+/// address spaces whose last `Process` reference dropped while a fault
+/// path held the mm lock for READ, queued by `Process::drop` and
+/// otherwise drained only by the idle loop -- so a machine where every
+/// CPU stays runnable keeps whole address spaces live until OOM.
+///
+/// Called from `smp::finish_switch` after the exit funnel's dying-thread
+/// handle drops, i.e. off the victim's stack, on a live stack, with no
+/// locks held, and long after the exit funnel released the victim's mm
+/// read hold (`MmLock::release_read_hold_of`). It never takes mm_lock:
+/// a queued address space is quiescent by construction (its last
+/// `Process` reference is gone, so no thread can run in it), which is
+/// exactly the idle drain's shape when it runs with no current thread.
+/// `destroy_address_space_inner` is used directly instead of the public
+/// wrapper because the wrapper takes the CURRENT thread's mm write --
+/// an unrelated mm here.
+///
+/// Only the address-space queue: the writeback drain can block in disk
+/// I/O and the exit funnel cannot park, and the retire watch is idle
+/// cadence work with its own flush policy.
+pub fn drain_deferred_destroy_on_exit() {
+    // Interrupts are masked across the drain for the same reason as
+    // `drain_retired_address_spaces`: this can run on the idle stack at
+    // idle entry, which `cpu_idle_loop` resets on re-entry, so a timer
+    // preemption mid-destroy would abandon the address space already
+    // popped off the queue (leaked half-torn-down). The flushed destroy
+    // manages its own IRQ window internally (`shootdown_common`).
+    let flags = Current::irq_save();
+    loop {
+        // Statement-scoped guard (AGENTS.md §16.12): released before the
+        // destroy takes any lock of its own.
+        let item = DEFERRED_DESTROY.lock().pop();
+        match item {
+            // `owns_destroy` was decided when the entry was queued (see
+            // DEFERRED_DESTROY): a non-owner entry has nothing left to
+            // tear down -- the other owner's claim will.
+            Some((pml4, vmas, owns_destroy)) => {
+                if owns_destroy {
+                    destroy_address_space_inner(pml4, vmas.as_ref(), true, true)
+                }
+            }
+            None => break,
+        }
+    }
+    Current::irq_restore(flags);
 }
 
 /// Deferred FILE_CACHE writebacks, one `(frame pfn, dirty)` per page.
@@ -543,8 +858,8 @@ fn drain_deferred_writebacks(max: usize) {
     }
 }
 
-/// Deferred FILE_CACHE PTE puts, one `(mm pml4, frame pfn, dirty)` per
-/// page (coherence audit F4).
+/// Deferred FILE_CACHE PTE puts, one `(as_id, frame pfn, dirty)` per
+/// page (coherence audit F4; PML4-ABA fix: artifacts/oom-fixes/PML4-KEY-FIX.md).
 ///
 /// `unmap_user_range` clears a FILE_CACHE leaf and drops its PTE
 /// reference BEFORE its caller's `flush_then_free` performs the remote
@@ -553,61 +868,466 @@ fn drain_deferred_writebacks(max: usize) {
 /// `dsocache::evict_lru` frees on -- while remote stale translations
 /// still map it (REPORT.md F4: wild write into a reallocated frame).
 /// The put is therefore queued here, still holding the PTE reference,
-/// and only run inside `flush_then_free` after the shootdown succeeds.
+/// and only run inside `flush_then_free` (or `destroy_address_space_inner`)
+/// after the covering shootdown succeeds.
 ///
-/// The pml4 tag is the address space the PTE belonged to (`read_cr3()`
-/// at unmap time, `ProcArc.cr3` at drain time): the queue is global and
-/// can hold entries from several mms (two threads unmapping in
-/// different processes), and a drain following a DIFFERENT mm's
-/// shootdown must not release them -- that flush did not cover them.
+/// ABA ARGUMENT (before vs after):
+///   * Before: entries were tagged with the raw physical PML4 address
+///     (`mm_pml4 = read_cr3().0` / `pml4_phys.0`). If Process A timed out
+///     in `flush_then_free` (leaving `(pml4_A, fpfn, dirty)` queued) and
+///     `pml4_A` was later recycled to Process B, B's `flush_then_free` or
+///     `destroy_address_space_flushed` would match `pml4_A` and drop A's
+///     FILE_CACHE references on the strength of B's TLB flush -- which
+///     never invalidated A's stale translations. `count_deferred_cache_puts`
+///     would also misattribute A's stranded entries to B.
+///   * After: entries are tagged with a monotonic, never-reused `as_id`
+///     (`NEXT_AS_ID`, starting at 1; 0 = sentinel / unkeyed). `AS_IDS`
+///     maps each live `pml4_phys` to its current `as_id`.
+///     `destroy_address_space_inner` removes `pml4_phys` from `AS_IDS`
+///     BEFORE freeing the PML4 frame, so a recycled physical PML4 always
+///     receives a strictly greater `as_id` on its next owner (and B's
+///     `flush_then_free` sees `None` until B defers its own puts).
+///     Process B can therefore never match, drain, or count Process A's
+///     pending puts.
+///
+/// Multi-owner note: a FILE_CACHE frame mapped by both A and B holds one
+/// PageMeta refcount per PTE plus one DSO-cache residency ref. Flushing
+/// A's address space only authorizes dropping A's own PTE ref; B's PTE
+/// ref keeps the frame live. Keying by monotonic `as_id` ensures only
+/// A's own flush can drop A's deferred ref.
 ///
 /// A timed-out shootdown leaves its entries queued forever: the frame
 /// stays referenced (leaked) rather than being handed to the allocator
 /// under a possibly-stale entry (same H4 policy as `flush_then_free`'s
 /// leaked frames).
 ///
-/// Lock order: a push happens under mm (`mm -> DEFERRED_CACHE_PUTS`,
+/// Lock order: `AS_IDS` and `DEFERRED_CACHE_PUTS` are pure leaf locks
+/// (never nested with each other, never taken under `FRAME_ALLOCATOR`).
+/// A push/lookup happens under mm (`mm -> AS_IDS`, `mm -> DEFERRED_CACHE_PUTS`,
 /// mirroring `mm -> DEFERRED_WRITEBACK`); the drain pops entries under
-/// this lock alone and releases it before `put_file_cache_page` takes
-/// GLOBAL_ZERO_FRAME / DEFERRED_WRITEBACK or the caller frees frames
-/// under FRAME_ALLOCATOR.
+/// `DEFERRED_CACHE_PUTS` alone and releases it before `put_file_cache_page`
+/// takes `GLOBAL_ZERO_FRAME` / `DEFERRED_WRITEBACK` or the caller frees
+/// frames under `FRAME_ALLOCATOR`.
+static NEXT_AS_ID: AtomicU64 = AtomicU64::new(1);
+static AS_IDS: SpinLock<alloc::collections::BTreeMap<u64, u64>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
 static DEFERRED_CACHE_PUTS: SpinLock<Vec<(u64, u64, bool)>> = SpinLock::new(Vec::new());
 
-/// Queue one FILE_CACHE PTE put for `mm_pml4`. The caller holds the mm
-/// lock; the PTE reference stays owned by the queue entry until the
-/// drain.
-fn defer_cache_put(mm_pml4: u64, frame_pfn: u64, dirty: bool) {
-    DEFERRED_CACHE_PUTS
-        .lock()
-        .push((mm_pml4, frame_pfn, dirty));
+fn next_as_id() -> u64 {
+    NEXT_AS_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Pop one queued put belonging to `mm_pml4`. Statement-scoped guard
-/// (AGENTS.md §16.12): the lock is released before the caller's put
+/// Return the live monotonic `as_id` for `mm_pml4`, assigning one lazily
+/// if absent. Safe outside `FRAME_ALLOCATOR`.
+fn as_id_or_assign(mm_pml4: u64) -> u64 {
+    let mut map = AS_IDS.lock();
+    if let Some(&id) = map.get(&mm_pml4) {
+        return id;
+    }
+    let id = next_as_id();
+    map.insert(mm_pml4, id);
+    id
+}
+
+/// Look up the live monotonic `as_id` for `mm_pml4` without allocating.
+fn as_id_get(mm_pml4: u64) -> Option<u64> {
+    AS_IDS.lock().get(&mm_pml4).copied()
+}
+
+/// Remove and return the `as_id` for `mm_pml4` at address-space teardown,
+/// retiring it permanently before `mm_pml4` can be recycled.
+fn as_id_take(mm_pml4: u64) -> Option<u64> {
+    AS_IDS.lock().remove(&mm_pml4)
+}
+
+/// Queue one FILE_CACHE PTE put for monotonic `as_id`. The caller holds
+/// the mm lock; the PTE reference stays owned by the queue entry until
+/// the drain.
+fn defer_cache_put(as_id: u64, frame_pfn: u64, dirty: bool) {
+    DEFERRED_CACHE_PUTS
+        .lock()
+        .push((as_id, frame_pfn, dirty));
+}
+
+/// Pop one queued put belonging to monotonic `as_id`. Statement-scoped
+/// guard (AGENTS.md §16.12): the lock is released before the caller's put
 /// takes any other lock.
-fn pop_deferred_cache_put(mm_pml4: u64) -> Option<(u64, bool)> {
+fn pop_deferred_cache_put(as_id: u64) -> Option<(u64, bool)> {
     let mut q = DEFERRED_CACHE_PUTS.lock();
-    let i = q.iter().position(|e| e.0 == mm_pml4)?;
+    let i = q.iter().position(|e| e.0 == as_id)?;
     let (_, frame_pfn, dirty) = q.swap_remove(i);
     Some((frame_pfn, dirty))
 }
 
-/// Release the queued puts of `mm_pml4` whose covering shootdown has
-/// completed, appending frames that reached zero to `freed` (the caller
-/// frees them after the flush). `freed` must only receive frames once a
-/// remote flush for `mm_pml4` succeeded.
-fn drain_deferred_cache_puts(mm_pml4: u64, freed: &mut alloc::vec::Vec<PhysAddr>) {
-    while let Some((frame_pfn, dirty)) = pop_deferred_cache_put(mm_pml4) {
+/// Release the queued puts of monotonic `as_id` whose covering shootdown
+/// has completed, appending frames that reached zero to `freed` (the
+/// caller frees them after the flush). `freed` must only receive frames
+/// once a remote flush for `as_id` succeeded.
+fn drain_deferred_cache_puts(as_id: u64, freed: &mut alloc::vec::Vec<PhysAddr>) {
+    while let Some((frame_pfn, dirty)) = pop_deferred_cache_put(as_id) {
         if let Some(frame) = put_file_cache_page(frame_pfn, dirty) {
             freed.push(frame);
         }
     }
 }
 
+// ── [as-loss] whole-address-space loss accounting ─────────────────────
+//
+// A whole-AS loss is an address space orphaned without being torn down:
+// the exec tail skips the destroy (shared CR3, or a sibling barrier
+// timeout) or the teardown's TLB shootdown never completes (H4). Per-leaf
+// missed puts are a different class (the [oom-snap-owners] put stamps);
+// these events strand an entire image, so each is attributed to the PML4
+// that was lost.
+//
+// Event line (one per event):
+//   [as-loss] kind=<kind> pml4=<phys> pages=<n> total=<n> <detail>
+//
+// `pages` is exact only where the AS is provably quiescent (flush-timeout:
+// the collected batch plus the puts still queued for this PML4). For a
+// skip it is 0 = uncounted: walking an AS that a live sibling may still
+// execute in is exactly what the skip exists to avoid.
+//
+// Kinds:
+//   cr3-shared              exec tail: another Process names the old CR3,
+//                           so that Process's drop owns the destroy
+//   sibling-barrier-timeout exec tail: a purged sibling did not leave the
+//                           old AS in time; the AS is handed to the idle
+//                           loop and destroyed once it does (reported as
+//                           `retired` in the summary)
+//   flush-timeout           teardown: shootdown incomplete, batch leaked
+//
+// Counters are always compiled in (the events are rare); the periodic
+// summary is a diag-build line drained by the idle loop. `as_created` /
+// `as_destroyed` make a spawn-N slope self-attributing: a nonzero
+// `as_live` growth after every child is reaped is an AS whose Process
+// never dropped (or a skipped destroy), independent of the rc histogram.
+
+static AS_LOSS_EVENTS: AtomicU64 = AtomicU64::new(0);
+static AS_LOSS_PAGES: AtomicU64 = AtomicU64::new(0);
+static AS_LOSS_CR3_SHARED: AtomicU64 = AtomicU64::new(0);
+static AS_LOSS_SIBLING_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+static AS_LOSS_FLUSH_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+static AS_LOSS_RETIRED: AtomicU64 = AtomicU64::new(0);
+static AS_CREATED: AtomicU64 = AtomicU64::new(0);
+static AS_DESTROYED: AtomicU64 = AtomicU64::new(0);
+
+/// Record one whole-AS loss (or skip) event: bump its kind counter and
+/// the cumulative page total, then print the attributed line. `detail`
+/// is appended verbatim (empty = no extra fields).
+pub fn as_loss_event(kind: &str, pml4: u64, pages: u64, detail: &str) {
+    match kind {
+        "cr3-shared" => {
+            AS_LOSS_CR3_SHARED.fetch_add(1, Ordering::Relaxed);
+        }
+        "sibling-barrier-timeout" => {
+            AS_LOSS_SIBLING_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        }
+        "flush-timeout" => {
+            AS_LOSS_FLUSH_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    AS_LOSS_EVENTS.fetch_add(1, Ordering::Relaxed);
+    let total = AS_LOSS_PAGES.fetch_add(pages, Ordering::Relaxed) + pages;
+    if detail.is_empty() {
+        crate::dprintln!(
+            "[as-loss] kind={} pml4={:#x} pages={} total={}",
+            kind,
+            pml4,
+            pages,
+            total
+        );
+    } else {
+        crate::dprintln!(
+            "[as-loss] kind={} pml4={:#x} pages={} total={} {}",
+            kind,
+            pml4,
+            pages,
+            total,
+            detail
+        );
+    }
+}
+
+/// Number of FILE_CACHE puts still queued for monotonic `as_id` (their PTE
+/// references are stranded if the shootdown never completes).
+fn count_deferred_cache_puts(as_id: u64) -> usize {
+    DEFERRED_CACHE_PUTS
+        .lock()
+        .iter()
+        .filter(|e| e.0 == as_id)
+        .count()
+}
+
+/// `(as_created, as_destroyed, as_loss_events, as_loss_pages, cr3_shared,
+/// sibling_timeout, flush_timeout)` -- for the `[oom-snap]` dump in
+/// `frame.rs` (RCA §5.1) or any other diag line. `as_created -
+/// as_destroyed` is the number of address spaces not yet torn down; at
+/// OOM a large positive delta with no live Process proves a whole-AS leak.
+pub fn as_loss_snapshot() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        AS_CREATED.load(Ordering::Relaxed),
+        AS_DESTROYED.load(Ordering::Relaxed),
+        AS_LOSS_EVENTS.load(Ordering::Relaxed),
+        AS_LOSS_PAGES.load(Ordering::Relaxed),
+        AS_LOSS_CR3_SHARED.load(Ordering::Relaxed),
+        AS_LOSS_SIBLING_TIMEOUT.load(Ordering::Relaxed),
+        AS_LOSS_FLUSH_TIMEOUT.load(Ordering::Relaxed),
+    )
+}
+
+/// Queue lengths for the `[oom-snap-owners]` line:
+/// `(deferred_destroy, deferred_writeback, deferred_cache_puts,
+/// retire_watch)`, each `None` when its `try_lock` failed.
+///
+/// `try_lock` only: the caller runs with `FRAME_ALLOCATOR` held
+/// (`oom_snapshot`), and a queue holder may itself be waiting on a
+/// frame -- exactly how an un-drained queue stays non-empty -- so a
+/// blocking lock here could deadlock. Never allocates; the guards are
+/// statement-scoped temporaries.
+pub fn deferred_lengths() -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
+    (
+        DEFERRED_DESTROY.try_lock().map(|g| g.len()),
+        DEFERRED_WRITEBACK.try_lock().map(|g| g.len()),
+        DEFERRED_CACHE_PUTS.try_lock().map(|g| g.len()),
+        RETIRE_WATCH.try_lock().map(|g| g.len()),
+    )
+}
+
+/// `(as_created, as_destroyed)` for the `[oom-snap-owners]` line: the
+/// difference is the number of address spaces not yet torn down (a
+/// positive delta at OOM with no live Process = whole-AS leak or an
+/// un-drained deferred queue). Lock-free.
+pub fn as_created_destroyed() -> (u64, u64) {
+    (
+        AS_CREATED.load(Ordering::Relaxed),
+        AS_DESTROYED.load(Ordering::Relaxed),
+    )
+}
+
+/// Address space handed to the idle loop by the exec tail after the
+/// sibling barrier timed out: it cannot be freed while a purged sibling
+/// may still execute in it, but it must not be leaked either.
+struct AsRetireEntry {
+    pml4: PhysAddr,
+    /// The old image's VMA snapshot (device leaves must be classified).
+    vmas: Option<crate::memory::vma::VmaList>,
+    /// The barrier set, held WEAKLY: the watcher must not pin a Thread
+    /// (and, through it, the Process) that would otherwise drop. A failed
+    /// upgrade means the Thread is gone and can never run again.
+    handles: Vec<WeakThread>,
+}
+
+type WeakThread = alloc::sync::Weak<crate::sync::spinlock::SpinLock<crate::tasks::Thread>>;
+
+static RETIRE_WATCH: SpinLock<Vec<AsRetireEntry>> = SpinLock::new(Vec::new());
+
+/// Hand the old address space to the idle loop for a flushed destroy once
+/// every purged sibling has left it. The exec tail calls this instead of
+/// destroying when the barrier timed out: `purge_done` is the same gate
+/// the barrier spins on, so the destroy keeps the H3 safety policy (never
+/// free under a possibly-stale sibling) while removing the permanent leak.
+pub fn retire_address_space_after_siblings(
+    pml4: PhysAddr,
+    vmas: Option<crate::memory::vma::VmaList>,
+    handles: &[crate::tasks::ThreadHandle],
+) {
+    RETIRE_WATCH.lock().push(AsRetireEntry {
+        pml4,
+        vmas,
+        handles: handles
+            .iter()
+            .map(|h| alloc::sync::Arc::downgrade(h))
+            .collect(),
+    });
+}
+
+/// Idle-only: destroy retired address spaces whose siblings are all
+/// purge-done. Runs with no mm lock held (the old AS has no users left),
+/// so the flushed destroy here is the same H3/H4 shape as the exec path.
+///
+/// Interrupts are masked across the whole drain: this runs on the per-CPU
+/// idle stack, which `cpu_idle_loop` resets on re-entry, so a timer
+/// preemption here would abandon the remaining entries (their Weak handles
+/// and VMA snapshots would never drop, and the retired AS would never be
+/// destroyed). The flushed destroy manages its own IRQ window internally
+/// (`shootdown_common`, no_preempt).
+fn drain_retired_address_spaces() {
+    let flags = Current::irq_save();
+    let entries = {
+        let mut g = RETIRE_WATCH.lock();
+        if g.is_empty() {
+            Current::irq_restore(flags);
+            return;
+        }
+        core::mem::take(&mut *g)
+    };
+    let mut keep = Vec::new();
+    for e in entries {
+        let ready = e.handles.iter().all(|w| match w.upgrade() {
+            Some(h) => h.lock().purge_done.load(Ordering::Acquire),
+            // The Thread is gone: it can never execute in the old AS.
+            None => true,
+        });
+        if ready {
+            let before = AS_LOSS_FLUSH_TIMEOUT.load(Ordering::Relaxed);
+            destroy_address_space_flushed(e.pml4, e.vmas.as_ref());
+            if AS_LOSS_FLUSH_TIMEOUT.load(Ordering::Relaxed) == before {
+                // No H4 leak during this destroy: the retired image is
+                // really gone (a concurrent flush-timeout elsewhere can
+                // only undercount this diagnostic).
+                AS_LOSS_RETIRED.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(e.handles);
+        } else {
+            keep.push(e);
+        }
+    }
+    if !keep.is_empty() {
+        RETIRE_WATCH.lock().extend(keep);
+    }
+    Current::irq_restore(flags);
+}
+
+/// Periodic [as-loss] summary (diag builds, idle cadence), followed by
+/// the change-gated [fork-diag] lifetime line.
+#[cfg(feature = "diag")]
+fn as_loss_summary() {
+    let forced = as_loss_summary_slow();
+    fork_diag_summary(forced);
+}
+
+/// The 16384-tick [as-loss] block. Returns true when it printed, so the
+/// [fork-diag] line mirrors that cadence as well as printing on change.
+#[cfg(feature = "diag")]
+fn as_loss_summary_slow() -> bool {
+    static LAST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let now = crate::time::TICKS.load(Ordering::Relaxed) as usize;
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 16384 {
+        return false;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let created = AS_CREATED.load(Ordering::Relaxed);
+    let destroyed = AS_DESTROYED.load(Ordering::Relaxed);
+    // One lock at a time (statement-scoped guards): no path holds two of
+    // these queues together, so the summary must not either (AGENTS.md §1).
+    let retire_pending = { RETIRE_WATCH.lock().len() as u64 };
+    let deferred_destroy = { DEFERRED_DESTROY.lock().len() as u64 };
+    let deferred_cache_puts = { DEFERRED_CACHE_PUTS.lock().len() as u64 };
+    crate::dprintln!(
+        "[as-loss] summary events={} pages={} cr3_shared={} sibling_timeout={} flush_timeout={} retired={} as_created={} as_destroyed={} as_live={} retire_pending={} deferred_destroy={} deferred_cache_puts={}",
+        AS_LOSS_EVENTS.load(Ordering::Relaxed),
+        AS_LOSS_PAGES.load(Ordering::Relaxed),
+        AS_LOSS_CR3_SHARED.load(Ordering::Relaxed),
+        AS_LOSS_SIBLING_TIMEOUT.load(Ordering::Relaxed),
+        AS_LOSS_FLUSH_TIMEOUT.load(Ordering::Relaxed),
+        AS_LOSS_RETIRED.load(Ordering::Relaxed),
+        created,
+        destroyed,
+        created.saturating_sub(destroyed),
+        retire_pending,
+        deferred_destroy,
+        deferred_cache_puts,
+    );
+    true
+}
+
+/// Fork/exit lifetime attribution (artifacts/memory/FORK-EXIT-LEAK.md).
+/// Every pair's delta is the number of that object still alive, so a
+/// spawn-N slope names the leaking lifetime directly:
+///   proc_delta   >0 and growing  => Process retained after reap
+///   thread_delta >0 and growing  => Thread retained (pins Process+AS)
+///   kstack_unowned growing      => stack abandoned by a divergent path
+///                                  (exec morph, see the report)
+///   as_tables_held >0            => teardown could not retire a table
+///   heap_used growing           => live kernel-heap bytes (stacks and
+///                                  Process/Thread/VMA/fd objects)
+///
+/// Printed at the [as-loss] cadence and, between those, whenever any
+/// value changed (floor 256 ticks ~= 2.5 s at the 100 Hz tick) so a short
+/// leak run still yields a slope. Idle context only, no locks held.
+#[cfg(feature = "diag")]
+fn fork_diag_summary(forced: bool) {
+    static LAST_TICKS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SIG: AtomicU64 = AtomicU64::new(0);
+    let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+    let last = LAST_TICKS.load(Ordering::Relaxed);
+    if !forced && now < last.saturating_add(256) {
+        return;
+    }
+    let (fork_created, exit_destroyed, threads_alloc, threads_free, kstack_alloc, kstack_free, kstack_skip) =
+        crate::tasks::fork_diag_values();
+    use crate::tasks::fork_diag;
+    let (as_alloc, as_seen, as_free, as_held) = (
+        fork_diag::AS_TABLES_ALLOC.load(Ordering::Relaxed),
+        fork_diag::AS_TABLES_SEEN.load(Ordering::Relaxed),
+        fork_diag::AS_TABLES_FREE.load(Ordering::Relaxed),
+        fork_diag::AS_TABLES_HELD.load(Ordering::Relaxed),
+    );
+    // Tables detached by the unmap reclaim (separate ledger, see
+    // AS_TABLES_RECLAIMED): a nonzero value here with as_tables_alloc
+    // flat proves munmap is returning tables, not just leaves.
+    let as_reclaimed = AS_TABLES_RECLAIMED.load(Ordering::Relaxed);
+    // Change detector for the print gate: a fold, not an identity --
+    // a collision only skips one diag line.
+    let sig = fork_created
+        ^ exit_destroyed.rotate_left(7)
+        ^ threads_alloc.rotate_left(13)
+        ^ threads_free.rotate_left(19)
+        ^ kstack_alloc.rotate_left(25)
+        ^ kstack_free.rotate_left(31)
+        ^ kstack_skip.rotate_left(37)
+        ^ as_alloc.rotate_left(41)
+        ^ as_seen.rotate_left(43)
+        ^ as_free.rotate_left(47)
+        ^ as_held.rotate_left(53)
+        ^ as_reclaimed.rotate_left(59);
+    if !forced && sig == LAST_SIG.load(Ordering::Relaxed) {
+        return;
+    }
+    LAST_TICKS.store(now, Ordering::Relaxed);
+    LAST_SIG.store(sig, Ordering::Relaxed);
+    let threads_live = threads_alloc.saturating_sub(threads_free);
+    // Stacks allocated but owned by no live Thread: per-CPU idle/NMI
+    // stacks (constant) plus any stack a divergent path abandoned.
+    let kstack_unowned = kstack_alloc
+        .saturating_sub(kstack_free)
+        .saturating_sub(threads_live);
+    let proc_table = { crate::tasks::PROCESS_TABLE.lock().len() as u64 };
+    crate::dprintln!(
+        "[fork-diag] fork_created={} exit_destroyed={} proc_delta={} proc_table={} threads_alloc={} threads_free={} thread_delta={} kstack_alloc={} kstack_free={} kstack_skip={} kstack_unowned={} heap_used={} as_tables_alloc={} as_tables_seen={} as_tables_free={} as_tables_held={} as_tables_reclaimed={}",
+        fork_created,
+        exit_destroyed,
+        fork_created as i64 - exit_destroyed as i64,
+        proc_table,
+        threads_alloc,
+        threads_free,
+        threads_alloc as i64 - threads_free as i64,
+        kstack_alloc,
+        kstack_free,
+        kstack_skip,
+        kstack_unowned,
+        crate::memory::slab::heap_used(),
+        as_alloc,
+        as_seen,
+        as_free,
+        as_held,
+        as_reclaimed,
+    );
+}
+
 pub fn destroy_address_space_with_vmas(
     pml4_phys: PhysAddr,
     vmas: Option<&crate::memory::vma::VmaList>,
 ) {
+    // One Process owner at a time: a CLONE_VM|CLONE_VFORK child shares
+    // the root with its parent (AS_SHARES), and only the last owner may
+    // tear it down. No entry = sole owner = destroy, the common case.
+    if !claim_address_space(pml4_phys.0) {
+        return;
+    }
     destroy_address_space_impl(pml4_phys, vmas, false);
 }
 
@@ -626,6 +1346,109 @@ pub fn destroy_address_space_flushed(
     vmas: Option<&crate::memory::vma::VmaList>,
 ) {
     destroy_address_space_impl(pml4_phys, vmas, true);
+}
+
+/// A frame the teardown may dereference as a page table: covered by
+/// `PageMeta` (inside RAM the buddy hands out) and live (nonzero
+/// refcount). A table holds its allocator reference for the whole
+/// walk, so a zero refcount means the page was already returned --
+/// a double destroy or an early free, never a table this walk owns.
+fn live_ram_frame(pfn: u64) -> bool {
+    crate::memory::frame::meta_of(pfn as usize)
+        .map_or(false, |m| m.refcount.load(Ordering::Relaxed) != 0)
+}
+
+/// Push onto the teardown batch only after re-validating the Vec's
+/// control block. `to_free` lives on the kernel stack; a corrupted
+/// walk can free and recycle that stack page, after which the next
+/// push would store through a garbage pointer -- exactly the wild
+/// write this file's guards exist to stop. A corrupted batch is
+/// reported and the frame is leaked: writing through the pointer
+/// would corrupt an unrelated frame.
+fn to_free_push(to_free: &mut alloc::vec::Vec<PhysAddr>, frame: PhysAddr) {
+    let ptr = to_free.as_ptr() as u64;
+    let cap = to_free.capacity();
+    let len = to_free.len();
+    // Vec invariant: capacity 0 keeps the alignment dangling pointer;
+    // a real buffer is either an HHDM alias of buddy memory or in the
+    // vmalloc window (the only two heap sources).
+    let ptr_ok = if cap == 0 {
+        ptr == core::mem::align_of::<PhysAddr>() as u64
+    } else {
+        ptr >= HHDM_BASE.0 || crate::memory::vmalloc::is_vmalloc(ptr)
+    };
+    if len > cap || !ptr_ok {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::dprintln!(
+                "[destroy] to_free control block corrupted: ptr={:#x} cap={} len={} -- dropping frame {:#x} (leaked)",
+                ptr,
+                cap,
+                len,
+                frame.0
+            );
+        }
+        return;
+    }
+    to_free.push(frame);
+}
+
+/// Gate for dereferencing a present NON-LEAF entry as a page table.
+///
+/// Every walk in this file trusts `entry.address()`; nothing checks
+/// it. A corrupted entry -- or a table page that an earlier double
+/// destroy/early free returned to the buddy and something else now
+/// owns -- makes the teardown read a foreign object as PTEs and then
+/// put frames this address space does not own (a kernel stack or the
+/// `to_free` buffer among them). That is the wild-write class this
+/// guard exists for: the fault surfaces far from the corruption.
+/// Requirements: the frame is live RAM, and the entry carries none of
+/// the leaf-only ownership bits (a device/SysV/file-cache page is
+/// never a table). On failure: loud diag, count the table as held,
+/// and let the caller skip the whole subtree -- leak it, never put it.
+fn table_entry_deref_ok(entry: PageTableEntry, level: &'static str) -> bool {
+    let pfn = entry.address().as_u64() >> 12;
+    let flags = entry.flags();
+    let leaf_only = flags.contains(PageTableFlags::MMIO)
+        || flags.contains(PageTableFlags::SHARED)
+        || flags.contains(PageTableFlags::COUNTED_SHARED)
+        || flags.contains(PageTableFlags::FILE_CACHE);
+    let frame_live = live_ram_frame(pfn);
+    if !leaf_only && frame_live {
+        return true;
+    }
+    static BOGUS: AtomicU64 = AtomicU64::new(0);
+    let n = BOGUS.fetch_add(1, Ordering::Relaxed);
+    diag_add!(AS_TABLES_HELD, 1);
+    if n < 8 {
+        crate::dprintln!(
+            "[destroy] bogus table entry: level={} addr={:#x} flags={:#x} pfn={:#x} leaf_only={} frame_live={} -- subtree skipped (leaked)",
+            level,
+            entry.address().as_u64(),
+            flags.bits(),
+            pfn,
+            leaf_only,
+            frame_live
+        );
+    }
+    false
+}
+
+/// Root gate: the PML4 itself must be a live RAM frame before the walk.
+/// A destroy of an address space already handed back (double destroy)
+/// would read whatever now owns the page as PML4 entries and descend
+/// into foreign objects. Same policy as the per-level guard: refuse
+/// loudly rather than walk garbage.
+fn root_deref_ok(pml4_phys: PhysAddr) -> bool {
+    if live_ram_frame(pml4_phys.0 >> 12) {
+        return true;
+    }
+    diag_add!(AS_TABLES_HELD, 1);
+    crate::dprintln!(
+        "[destroy] pml4 root {:#x} is not a live RAM frame -- refusing the walk (double destroy?)",
+        pml4_phys.0
+    );
+    false
 }
 
 fn destroy_address_space_impl(
@@ -656,16 +1479,35 @@ fn destroy_address_space_inner(
     flush_before_free: bool,
 ) {
     let phys_offset = HHDM_BASE.0;
+    if !root_deref_ok(pml4_phys) {
+        return;
+    }
+    // Retire this PML4's monotonic `as_id` BEFORE walking/freeing so any
+    // subsequent process that reuses `pml4_phys` gets a strictly greater
+    // `as_id` and can never drain puts stranded by this teardown (ABA fix).
+    let as_id = if flush_before_free {
+        as_id_take(pml4_phys.0).unwrap_or_else(next_as_id)
+    } else {
+        as_id_take(pml4_phys.0).unwrap_or(0)
+    };
     // Frames are collected and freed in one batch AFTER the walk: never
     // hold FRAME_ALLOCATOR across the loop (a fault taken mid-walk on
     // this CPU reenters it via the COW/demand alloc paths).
     let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
+    // Page-table pages in `to_free`: counted as AS_TABLES_FREE once the
+    // flush (if any) completed, or AS_TABLES_HELD when the batch leaks.
+    let mut tables_pending: u64 = 0;
 
     unsafe {
         let pml4 = &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>();
         for pml4i in 0..256 {
             let pml4e = *pml4.entry(pml4i);
             if !pml4e.is_present() {
+                continue;
+            }
+            // Never dereference a garbage table pointer: see
+            // table_entry_deref_ok (skip = leak the whole subtree).
+            if !table_entry_deref_ok(pml4e, "pml4e") {
                 continue;
             }
             let pdpt = &mut *(pml4e.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -697,9 +1539,14 @@ fn destroy_address_space_inner(
                     for i in 0..(1u64 << 30) / PAGE_SIZE as u64 {
                         let pfn = base_pfn + i;
                         if cow_put_page(pfn) {
-                            to_free.push(PhysAddr(pfn << 12));
+                            to_free_push(&mut to_free, PhysAddr(pfn << 12));
                         }
                     }
+                    continue;
+                }
+                // Never dereference a garbage table pointer (see
+                // table_entry_deref_ok).
+                if !table_entry_deref_ok(pdpte, "pdpte") {
                     continue;
                 }
                 let pd = &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -751,11 +1598,16 @@ fn destroy_address_space_inner(
                         for i in 0..HUGE_PAGES {
                             let pfn = base_pfn + i;
                             if flush_before_free && file_cache {
-                                defer_cache_put(pml4_phys.0, pfn, false);
+                                defer_cache_put(as_id, pfn, false);
                             } else if cow_put_page(pfn) {
-                                to_free.push(PhysAddr(pfn << 12));
+                                to_free_push(&mut to_free, PhysAddr(pfn << 12));
                             }
                         }
+                        continue;
+                    }
+                    // Never dereference a garbage table pointer (see
+                    // table_entry_deref_ok).
+                    if !table_entry_deref_ok(pde, "pde") {
                         continue;
                     }
                     let pt = &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>();
@@ -792,28 +1644,37 @@ fn destroy_address_space_inner(
                                 // (it keeps the DSO residency reference
                                 // pinned) and drain it after the flush
                                 // (audit F4, same as unmap_user_range).
-                                defer_cache_put(pml4_phys.0, fpfn, dirty);
+                                defer_cache_put(as_id, fpfn, dirty);
                             } else if let Some(freed) = put_file_cache_page(fpfn, dirty)
                             {
-                                to_free.push(freed);
+                                to_free_push(&mut to_free, freed);
                             }
                             continue;
                         }
                         free_leaf(pte, &mut to_free);
                     }
-                    free_leaf(pde, &mut to_free);
+                    free_table_level(pde, &mut to_free, &mut tables_pending);
                 }
-                free_leaf(pdpte, &mut to_free);
+                free_table_level(pdpte, &mut to_free, &mut tables_pending);
             }
-            free_leaf(pml4e, &mut to_free);
+            free_table_level(pml4e, &mut to_free, &mut tables_pending);
         }
     }
-    to_free.push(pml4_phys);
+    to_free_push(&mut to_free, pml4_phys);
+    diag_add!(AS_TABLES_SEEN, 1); // the PML4 root
+    tables_pending += 1;
     if flush_before_free && !crate::smp::flush_tlb_all_cores() {
         // Frozen target may still hold a stale entry into this batch:
         // leak it (page tables included) rather than free under it.
         // The frames stay allocated, so a late write through the
         // stale entry lands in memory nobody can be handed (H4).
+        // Attributed with the same counter as the exec skips so the
+        // leak is measurable, not silent: `pages` = the collected
+        // batch + the FILE_CACHE puts still queued for this PML4
+        // (their PTE references are stranded too).
+        let stranded = to_free.len() + count_deferred_cache_puts(as_id);
+        as_loss_event("flush-timeout", pml4_phys.0, stranded as u64, "");
+        diag_add!(AS_TABLES_HELD, tables_pending);
         crate::dprintln!(
             "[destroy] TLB flush incomplete for pml4={:#x}: leaking {} frame(s)",
             pml4_phys.0,
@@ -825,18 +1686,26 @@ fn destroy_address_space_inner(
         // The global flush completed: release the FILE_CACHE puts this
         // walk deferred (audit F4). Appended to the same batch so the
         // chunked free below still bounds the FRAME_ALLOCATOR hold.
-        drain_deferred_cache_puts(pml4_phys.0, &mut to_free);
+        drain_deferred_cache_puts(as_id, &mut to_free);
     }
+    diag_add!(AS_TABLES_FREE, tables_pending);
     // Chunked batch-free: bounding each FRAME hold to 256 frees
     // keeps a preemptible holder's starvation window tiny (the
     // ffh_v38 phase=5 samples were single holds spanning this
     // whole loop for large address spaces).
     for chunk in to_free.chunks(256) {
+        // No-preempt across lock acquire + guard drop (the epilogue window;
+        // same shape as slab.rs buddy_alloc). Without it a timer tick can
+        // deschedule this holder mid-hold, and an IF=0 waiter on FRAME on
+        // the same CPU can never be preempted back -> holder starvation
+        // (proven tid6/tid47 cycle, artifacts/frame-pcp-rca F-A1).
+        let _np = crate::memory::frame::FrameNoPreempt::new();
         let mut allocator = FRAME_ALLOCATOR.lock();
         for f in chunk {
             allocator.dealloc_pages(*f, 1);
         }
     }
+    AS_DESTROYED.fetch_add(1, Ordering::Relaxed);
     // Video capture buffers mapped by this dying address space: their PTEs
     // are gone and the remote flush completed, so release the registry
     // entries (the last release frees the v4l2 frames). Deliberately after
@@ -1279,7 +2148,11 @@ fn ptl_lock_leaf_entry(
 /// it can be trusted (AGENTS §16.14 audit outcome). File-backed
 /// promotion (`try_huge_file_install`, reached from filemmap faults)
 /// checks this same constant first -- one gate for both flavours.
-const THP_ENABLED: bool = true;
+// Held false until the huge-blind mapper audit's semantic must-fixes are
+// gated AND a clean FF exec verdict exists (docs/thp-maprange-audit.md;
+// AGENTS §16.14). Re-flipped to false 2026-12-23 by the coordinator: the
+// committed `true` contradicted the audit's own precondition.
+const THP_ENABLED: bool = false;
 
 const HUGE_SIZE: u64 = crate::memory::vma::HUGE_PAGE_SIZE;
 const HUGE_PAGES: u64 = HUGE_SIZE / PAGE_SIZE;
@@ -1374,6 +2247,7 @@ fn split_pmd_huge_entry(
         Ok(f) => f,
         Err(_) => return false,
     };
+    diag_add!(AS_TABLES_ALLOC, 1);
     // Buddy frames are recycled, not zeroed: clear before publishing.
     // (Every slot is rewritten below regardless; the clear also keeps
     // any set_address/set_flags residue impossible.)
@@ -2556,7 +3430,10 @@ fn cow_tlb_flush_after_clear(cr2: u64) -> bool {
     // the conditional shootdown below (AGENTS.md 16.12 shape).
     let remote_mask = {
         let p = proc.lock();
-        p.active_cpus.load(Ordering::SeqCst) & !my_bit
+        // The address space's shared mask, not the Process's: a
+        // CLONE_VM sibling Process running this same mm on another CPU
+        // must be shot down too (see `AsTlb`).
+        p.as_tlb.active_cpus.load(Ordering::SeqCst) & !my_bit
     };
     if remote_mask != 0 {
         crate::smp::flush_tlb_page_mm(&proc, cr2)
@@ -2862,31 +3739,39 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     drop(_mm_guard);
     // Drop the old frame's PTE reference now: the clear-flush above
     // removed every TLB translation to it (when it completed), so a
-    // hit-zero free is safe immediately (no deferred-free window) —
-    // on a frozen-target timeout, leak the reference instead (H4).
-    // Cache pages write back first (shared-dirty only, inside helper).
-    if is_file_cache {
-        crate::memory::filemmap::writeback_file_page(frame, false);
-    }
+    // hit-zero free is safe immediately (no deferred-free window).
+    //
+    // On a frozen-target TIMEOUT-PROCEED the flush is incomplete: H4
+    // says never free (or write back) under a possibly-stale entry.
+    // A core that resumes still holding the old RO translation can
+    // store into the old frame; those stores are lost regardless (the
+    // frame will never be handed out again) but a writeback racing
+    // them would read a torn page and push it to the file. So the
+    // whole epilogue -- writeback and put -- runs only when the flush
+    // completed; otherwise the PTE reference and the frame are leaked
+    // deliberately (coherence audit F9).
     if flush_complete {
+        // Cache pages write back first (shared-dirty only, inside helper).
+        if is_file_cache {
+            crate::memory::filemmap::writeback_file_page(frame, false);
+        }
         if cow_put_page(frame) {
             FRAME_ALLOCATOR.lock().dealloc_pages(PhysAddr(frame << 12), 1);
         }
     } else {
         crate::dprintln!(
-            "[cow] flush incomplete cr2={:#x}: leaking old frame {:#x}",
+            "[cow] flush incomplete cr2={:#x}: leaking old frame {:#x} (pfn={}) after TLB shootdown timeout (timeouts={})",
             cr2,
-            frame << 12
+            frame << 12,
+            frame,
+            crate::smp::TLB_SHOOTDOWN_TIMEOUTS.load(Ordering::Relaxed)
         );
     }
     CowOutcome::Handled
 }
 
 pub fn invlpg(addr: u64) {
-    // SAFETY: invlpg never faults, even for an unmapped address.
-    unsafe {
-        crate::arch::x86_64::paging::invlpg(addr);
-    }
+    Current::flush_page(VirtAddr(addr));
 }
 
 /// Marks the (present) leaf page at `addr` as COW in place: clears WRITABLE,
@@ -3289,6 +4174,60 @@ pub fn read_user_string_array(ptr: u64) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Linux `stack_guard_gap` default (256 pages = 1 MiB): the maximum
+/// distance a fault may sit below a growable stack VMA's start and
+/// still extend the VMA downward. It is also the fixed growth cap
+/// when RLIMIT_STACK cannot be read.
+const STACK_GUARD_GAP: u64 = 256 * PAGE_SIZE;
+/// Growth budget for a MAP_GROWSDOWN anonymous VMA (pre-existing rule).
+const GROWSDOWN_BUDGET: u64 = 8 * 1024 * 1024;
+
+/// Stack-VMA guard-gap growth eligibility (Linux
+/// `expand_stack_downwards`): `cr2` lies below a `VmaKind::Stack` VMA's
+/// start by at most `STACK_GUARD_GAP`, the stack is writable, the new
+/// extent still fits the soft RLIMIT_STACK (`stack_rlim`; RLIM_INFINITY
+/// skips the check), and no other VMA occupies the gap the VMA would
+/// grow into. Returns the VMA's current start.
+fn stack_grow_candidate(
+    vmas: &[crate::memory::vma::Vma],
+    cr2: u64,
+    page_vaddr: u64,
+    stack_rlim: u64,
+) -> Option<u64> {
+    if page_vaddr == 0 {
+        return None; // never grow over the NULL page
+    }
+    for v in vmas {
+        if v.kind != crate::memory::vma::VmaKind::Stack || cr2 >= v.start {
+            continue;
+        }
+        if v.start - page_vaddr > STACK_GUARD_GAP {
+            continue;
+        }
+        if v.prot & crate::memory::vma::PROT_WRITE == 0 {
+            continue;
+        }
+        // RLIMIT_STACK bounds the stack from its top (v.end), exactly
+        // like Linux's `vma->vm_end - address > rlimit(RLIMIT_STACK)`.
+        if stack_rlim != crate::tasks::RLIM_INFINITY
+            && v.end.saturating_sub(page_vaddr) > stack_rlim
+        {
+            continue;
+        }
+        // The whole [page_vaddr, v.start) gap must be free: a mapping in
+        // it (or a VMA covering cr2 itself) makes this an ordinary fault
+        // for that mapping, not stack growth.
+        if vmas
+            .iter()
+            .any(|o| !core::ptr::eq(o, v) && o.end > page_vaddr && o.start < v.start)
+        {
+            continue;
+        }
+        return Some(v.start);
+    }
+    None
+}
+
 /// Dynamically expands the user stack on demand when a page fault occurs in a Stack VMA.
 pub fn stack_demand_fault(
     mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
@@ -3309,11 +4248,24 @@ pub fn stack_demand_fault(
         },
     };
     let page_vaddr = align_down(cr2, PAGE_SIZE);
-    // Main-thread stack VMA containing cr2, or a MAP_GROWSDOWN anon
-    // VMA just above cr2 (within an 8 MiB growth budget): the latter
-    // extends the VMA start down to the faulted page on success.
-    // VMA reads take only Mm.vmas (mm-read held above excludes mutators).
-    let mut growdown_old_start: Option<u64> = None;
+    // Soft RLIMIT_STACK for the guard-gap bound. `try_lock`, never a
+    // blocking lock: a fault can be taken inside a `process.lock()`
+    // region (with_current_process), where a blocking re-lock is a
+    // same-CPU deadlock. Contended/unavailable falls back to
+    // RLIM_INFINITY, leaving STACK_GUARD_GAP as the fixed cap.
+    let stack_rlim = crate::tasks::fault_process()
+        .and_then(|p| {
+            p.try_lock()
+                .map(|g| g.rlimits[crate::tasks::RLIMIT_STACK].rlim_cur)
+        })
+        .unwrap_or(crate::tasks::RLIM_INFINITY);
+    // Main-thread stack VMA containing cr2, a MAP_GROWSDOWN anon VMA
+    // just above cr2 (within an 8 MiB growth budget), or a Stack VMA
+    // within the guard-gap region below its start (Linux expand_stack):
+    // each of the latter two extends the VMA start down to the faulted
+    // page on success. VMA reads take only Mm.vmas (mm-read held above
+    // excludes mutators).
+    let mut grow_old_start: Option<(u64, u64)> = None;
     let is_stack_vma = {
         let g = mm.vmas.lock();
         if g.vmas
@@ -3325,9 +4277,14 @@ pub fn stack_demand_fault(
             v.kind == crate::memory::vma::VmaKind::Anonymous
                 && v.flags & crate::memory::vma::MAP_GROWSDOWN != 0
                 && cr2 < v.start
-                && v.start - cr2 <= 8 * 1024 * 1024
+                && v.start - cr2 <= GROWSDOWN_BUDGET
         }) {
-            growdown_old_start = Some(v.start);
+            grow_old_start = Some((v.start, page_vaddr));
+            true
+        } else if let Some(old_start) =
+            stack_grow_candidate(&g.vmas, cr2, page_vaddr, stack_rlim)
+        {
+            grow_old_start = Some((old_start, page_vaddr));
             true
         } else {
             false
@@ -3430,17 +4387,23 @@ pub fn stack_demand_fault(
         // (mem.rs/filemmap.rs); holding FRAME across vmas.lock()
         // would be the sole FRAME->vmas inversion of that order.
         drop(allocator);
-        if let Some(old_start) = growdown_old_start {
+        if let Some((old_start, new_start)) = grow_old_start {
             // Best-effort VMA-start lowering only: the page is already
             // installed. Brief Mm.vmas lock (µs list scan); a later fault
-            // re-enters via the 8 MiB growth budget above if missed.
+            // re-enters via the budgets above if missed. `min` keeps a
+            // concurrent fault's deeper extension instead of undoing it;
+            // only growth can have moved the start (mutators need
+            // mm-write, excluded by the read hold), so `start <= old_start
+            // < end` identifies the same VMA.
             let mut g = mm.vmas.lock();
-            if let Some(v) = g
-                .vmas
-                .iter_mut()
-                .find(|v| v.start == old_start && v.kind == crate::memory::vma::VmaKind::Anonymous)
-            {
-                v.start = page_vaddr;
+            if let Some(v) = g.vmas.iter_mut().find(|v| {
+                matches!(
+                    v.kind,
+                    crate::memory::vma::VmaKind::Stack | crate::memory::vma::VmaKind::Anonymous
+                ) && v.start <= old_start
+                    && v.end > old_start
+            }) {
+                v.start = v.start.min(new_start);
             }
         }
         true
@@ -3456,7 +4419,7 @@ pub fn stack_demand_fault(
 /// — the budget distinguishes the two without deadlocking.
 pub(crate) fn try_lock_spin<T>(
     lock: &SpinLock<T>,
-) -> Option<crate::arch::sync::spinlock::SpinLockGuard<'_, T>> {
+) -> Option<crate::sync::spinlock::SpinLockGuard<'_, T>> {
     for _ in 0..100_000 {
         if let Some(g) = lock.try_lock() {
             return Some(g);
@@ -4210,6 +5173,205 @@ pub fn pte_is_cow(addr: u64) -> bool {
         .unwrap_or(false)
 }
 
+// ---- Bottom-up intermediate-table reclaim on unmap ----
+//
+// The leaf walk of an unmap clears PTEs but leaves the PT/PD/PDPT
+// skeleton behind, so every reserved (or once-touched) 2MiB chunk keeps
+// a PT frame for the rest of the address space's life: one table per
+// 2MiB of reservation, unbounded in reserved address space. The
+// [oom-mass-rca] RCA (artifacts/oom-mass-rca §5 R1) measured that as the
+// only magnitude-capable growth path (a 1.38 TiB PROT_NONE reservation
+// alone implies ~706k potential PTs) and sketched this reclaim.
+//
+// Reclaim rule (per table, bottom-up): a child table is detached iff
+// every one of its 512 entries is reclaim-safe (non-present and no
+// address bits). A present entry -- 4K leaf, demand-installed leaf,
+// COW leaf, or a huge PMD/1G leaf -- keeps it. That makes the huge-PMD
+// invariant (AGENTS.md §16.14) structural: a huge PMD is present, so
+// the PD covering it is never reclaimed, and a 1G leaf keeps its PDPT.
+// The transient COW/promotion sentinels keep the old frame address, so
+// they block reclaim too (they are excluded by mm WRITE anyway -- they
+// only exist while a fault holds mm READ).
+//
+// Ownership: callers hold the address space's mm lock WRITE (the
+// `unmap_user_range` contract), which excludes every fault-path writer
+// and VMA mutation, and AS_SHARES reports no second owner of the root
+// (no CLONE_VM|CLONE_VFORK sibling still names it -- see
+// `share_address_space` and `as_sole_owner`). Detached frames are
+// appended to the caller's flush-then-free batch: exactly one put each,
+// freed by the same post-shootdown path as leaf frames, never under mm
+// READ.
+
+/// Table frames the unmap reclaim has returned to the buddy.
+/// Deliberately NOT folded into AS_TABLES_ALLOC/FREE: that pair is the
+/// fork-copy ledger (alloc at create/fork/split, free at destroy) and
+/// demand-installed tables are in neither, so adding reclaim frees
+/// would make its `alloc - free` delta negative and destroy its
+/// meaning. Printed as `as_tables_reclaimed` in [fork-diag].
+static AS_TABLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+
+/// One child-table entry is reclaim-safe when it is non-present and
+/// carries no address bits. That accepts exactly the persistent
+/// non-present forms (a cleared word, or a demand placeholder: addr 0,
+/// DEMAND_PAGING) and rejects every present entry plus every sentinel
+/// that carries an address.
+#[inline]
+fn table_entry_reclaimable(e: PageTableEntry) -> bool {
+    !e.is_present() && e.address().as_u64() == 0
+}
+
+/// True when every entry of `t` is reclaim-safe (see above), i.e. the
+/// table holds no translation, no huge mapping and no sentinel that a
+/// concurrent installer could still be using.
+fn table_reclaimable(t: &PageTable) -> bool {
+    (0..512).all(|i| table_entry_reclaimable(*t.entry(i)))
+}
+
+/// True when no other Process names the address space rooted at
+/// `pml4`. AS_SHARES stores the owner count while the root is shared
+/// (`share_address_space`: `shares = 2` for parent + borrower); a
+/// claim decrements it, so `shares > 1` is the only sharing state and
+/// `shares == 1` is a single remaining owner (the entry itself is
+/// removed by that owner's final claim). Absence is the common,
+/// never-shared case. A strict "any entry" test would disable reclaim
+/// for the whole post-vfork life of every parent, defeating the fix.
+fn as_sole_owner(pml4: u64) -> bool {
+    if pml4 == 0 {
+        return false;
+    }
+    let t = AS_SHARES.lock();
+    !t.iter().any(|e| e.pml4 == pml4 && e.shares > 1)
+}
+
+/// Drop one allocator ref on a just-detached table frame and append it
+/// to the caller's flush-then-free batch iff the put retired it. A table
+/// page is never PTE-mapped, so it holds exactly one ref; a put that
+/// does not retire means a leaked ref (or a double detach) -- count it
+/// held and leak rather than push it twice (same policy as
+/// `free_table_level`).
+fn put_table_frame(frame: PhysAddr, to_free: &mut alloc::vec::Vec<PhysAddr>) -> u64 {
+    if cow_put_page(frame.0 >> 12) {
+        to_free_push(to_free, frame);
+        1
+    } else {
+        diag_add!(AS_TABLES_HELD, 1);
+        0
+    }
+}
+
+/// Bottom-up reclaim of intermediate tables emptied by the unmap of
+/// `[start, end)` in `pml4_phys`. The caller holds mm WRITE and has
+/// already run the leaf walk. Only user-half entries are walked
+/// (PML4 0..256; the shared kernel half is never touched). Appends
+/// detached table frames to `to_free`; the caller must flush remote
+/// TLBs before freeing them (`flush_then_free`). Returns the number of
+/// frames appended.
+fn reclaim_empty_tables(
+    pml4_phys: PhysAddr,
+    start: u64,
+    end: u64,
+    phys_offset: u64,
+    to_free: &mut alloc::vec::Vec<PhysAddr>,
+) -> u64 {
+    let user_top = crate::memory::vma::USER_TOP;
+    let start = start.min(user_top);
+    let end = end.min(user_top);
+    if end <= start {
+        return 0;
+    }
+    let last = end - 1;
+    let mut reclaimed = 0u64;
+    // SAFETY: the root is a live address space's PML4 (the caller just
+    // walked it under mm WRITE); HHDM maps it. Transient use only.
+    let pml4 = unsafe { &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>() };
+    for pml4i in (start >> 39) as usize..=(last >> 39) as usize {
+        let pml4e = *pml4.entry(pml4i);
+        if !pml4e.is_present() || !table_entry_deref_ok(pml4e, "munmap-pml4e") {
+            continue;
+        }
+        // SAFETY: present, non-leaf entry validated by
+        // table_entry_deref_ok; HHDM-mapped table.
+        let pdpt = unsafe { &mut *(pml4e.address() + phys_offset).as_mut_ptr::<PageTable>() };
+        let pdpt_base = (pml4i as u64) << 9;
+        let pdpt_first = core::cmp::max(start >> 30, pdpt_base);
+        let pdpt_last = core::cmp::min(last >> 30, pdpt_base + 511);
+        for pdpti in (pdpt_first & 511) as usize..=(pdpt_last & 511) as usize {
+            let pdpte = *pdpt.entry(pdpti);
+            if !pdpte.is_present()
+                || pdpte.flags().contains(PageTableFlags::HUGE_PAGE)
+                || !table_entry_deref_ok(pdpte, "munmap-pdpte")
+            {
+                continue;
+            }
+            // SAFETY: as above.
+            let pd = unsafe { &mut *(pdpte.address() + phys_offset).as_mut_ptr::<PageTable>() };
+            let pd_base = (pdpt_base | pdpti as u64) << 9;
+            let pd_first = core::cmp::max(start >> 21, pd_base);
+            let pd_last = core::cmp::min(last >> 21, pd_base + 511);
+            for pdi in (pd_first & 511) as usize..=(pd_last & 511) as usize {
+                let pde = pd.entry_mut(pdi);
+                if !pde.is_present()
+                    || pde.flags().contains(PageTableFlags::HUGE_PAGE)
+                    || !table_entry_deref_ok(*pde, "munmap-pde")
+                {
+                    continue;
+                }
+                // SAFETY: as above.
+                let pt = unsafe { &mut *(pde.address() + phys_offset).as_mut_ptr::<PageTable>() };
+                if !table_reclaimable(pt) {
+                    continue;
+                }
+                // Detach THEN put: the frame becomes unreachable from
+                // this AS before its ref is dropped.
+                let frame = pde.address();
+                pde.clear();
+                reclaimed += put_table_frame(frame, to_free);
+            }
+            // All 512 PD entries scanned once, after every child PT of
+            // this iteration had its chance to detach: a PD holding any
+            // present/huge/sentinel entry is kept.
+            if table_reclaimable(pd) {
+                let frame = pdpte.address();
+                pdpt.entry_mut(pdpti).clear();
+                reclaimed += put_table_frame(frame, to_free);
+            }
+        }
+        if table_reclaimable(pdpt) {
+            let frame = pml4e.address();
+            pml4.entry_mut(pml4i).clear();
+            reclaimed += put_table_frame(frame, to_free);
+        }
+    }
+    reclaimed
+}
+
+/// Public entry for the unmap paths: reclaim empty intermediate tables of
+/// `[start, end)` under `pml4_phys`, appending their frames to `to_free`.
+/// Refuses unless the address space is sole-owned (a shared root's tables
+/// belong to the other Process's lifetime too). Returns the count.
+/// Review R3 (known, latent): `as_sole_owner` is checked non-atomically with
+/// the detach, so a concurrent `claim_address_space` (a vfork child execing)
+/// could in principle claim the AS between the check and the clear. All
+/// current callers hold mm WRITE, which excludes the claim sites that take
+/// mm WRITE; the two non-locked `claim_address_space` callers are the gap.
+/// Do not call this without mm WRITE.
+pub fn reclaim_empty_tables_range(
+    pml4_phys: PhysAddr,
+    start: u64,
+    end: u64,
+    phys_offset: u64,
+    to_free: &mut alloc::vec::Vec<PhysAddr>,
+) -> u64 {
+    if !as_sole_owner(pml4_phys.0) {
+        return 0;
+    }
+    let n = reclaim_empty_tables(pml4_phys, start, end, phys_offset, to_free);
+    if n > 0 {
+        crate::tasks::diag_add(&AS_TABLES_RECLAIMED, n);
+    }
+    n
+}
+
 /// Unmap `[start, end)` in the current address space, returning frames.
 ///
 /// CONTRACT: the caller must hold the process's mm-lock **write**
@@ -4219,6 +5381,10 @@ pub fn pte_is_cow(addr: u64) -> bool {
 /// panics in the preempting thread). Callers: `sys_munmap`,
 /// `sys_mmap`/`sys_mmap_file` MAP_FIXED replacement, `sys_brk`
 /// shrink, `sys_shmdt` — all take mm-write first.
+///
+/// The returned batch contains both data frames and the intermediate
+/// table frames the unmap emptied; the caller frees all of it through
+/// the same flush-before-free path (`flush_then_free`).
 pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::Vec<PhysAddr> {
     // PTEs are cleared (local invlpg) and frames COLLECTED, not freed:
     // callers must flush remote TLBs (flush_then_free) before freeing —
@@ -4226,6 +5392,12 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
     // into a frame already reused by someone else (the Firefox
     // wild-write corruption class: freed JIT/arena frames reused
     // while sibling threads kept writable stale entries).
+    // One root for the whole operation (review R1): the huge split, the
+    // leaf walk and the table reclaim must all target the SAME address
+    // space. read_cr3() may be KERNEL_CR3 in some callers (see
+    // sys_munmap), so pinning it once makes the three phases consistent
+    // with each other by construction.
+    let pml4_phys = read_cr3();
     // Split any 2MiB huge PMDs overlapping the range (full and
     // partial unmaps alike) so the per-page loop below sees real
     // leaves; a partial unmap keeps the surviving pages resident as
@@ -4233,7 +5405,7 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
     // lock discipline `split_huge_at` requires.
     let mut chunk = start & !(HUGE_SIZE - 1);
     while chunk < end {
-        split_huge_at(read_cr3(), chunk, phys_offset);
+        split_huge_at(pml4_phys, chunk, phys_offset);
         match chunk.checked_add(HUGE_SIZE) {
             Some(n) => chunk = n,
             None => break,
@@ -4271,11 +5443,13 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
         None => alloc::vec::Vec::new(),
     };
     let is_device_va = |va: u64| device_ranges.iter().any(|&(s, e)| s <= va && va < e);
-    // Address-space tag for deferred FILE_CACHE puts: every PTE cleared
-    // below belongs to the running mm (the walk reads its tables via
-    // read_cr3()), and `flush_then_free` drains only entries matching the
-    // flushed `ProcArc.cr3`. read_cr3 masks the PCID bits.
+    // Monotonic address-space tag for deferred FILE_CACHE puts (ABA fix):
+    // every PTE cleared below belongs to the running mm (read_cr3 masks
+    // PCID bits). `as_id_or_assign` maps this live PML4 to a unique
+    // never-reused `as_id`; `destroy_address_space_inner` removes it
+    // before the PML4 frame can be recycled.
     let mm_pml4 = read_cr3().0;
+    let mm_as_id = as_id_or_assign(mm_pml4);
     let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
     let mut page = start;
     while page < end {
@@ -4317,7 +5491,7 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                     for i in 0..HUGE_PAGES {
                         let pfn = base_pfn + i;
                         if file_cache {
-                            defer_cache_put(mm_pml4, pfn, false);
+                            defer_cache_put(mm_as_id, pfn, false);
                         } else if cow_put_page(pfn) {
                             to_free.push(PhysAddr(pfn << 12));
                         }
@@ -4367,17 +5541,67 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
                     // it under a stale translation. `flush_then_free`
                     // drains it after the flush; a timed-out flush leaves
                     // it queued (leaked, H4 policy).
-                    defer_cache_put(mm_pml4, fpfn, dirty);
+                    defer_cache_put(mm_as_id, fpfn, dirty);
                 } else {
                     free_leaf(e, &mut to_free);
                 }
             }
         }
         if should_unmap {
-            if let Some(entry) = leaf_entry_current(VirtAddr(page), phys_offset) {
+            // Same pinned root as the split and the reclaim below.
+            let root = unsafe { &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>() };
+            if let Some(entry) = leaf_entry_mut(root, VirtAddr(page), phys_offset) {
                 entry.clear();
             }
             invlpg(page);
+        }
+        page += PAGE_SIZE;
+    }
+    // Leaf walk done: detach every intermediate table it emptied and
+    // append the table frames to the same batch (freed by the caller
+    // after its remote flush, exactly like the leaf frames). Sole-owner
+    // check and the AGENTS.md §16.14 huge-PMD rule live in the helper.
+    reclaim_empty_tables_range(pml4_phys, start, end, phys_offset, &mut to_free);
+    to_free
+}
+
+/// Tear down a kernel-owned 4K-mapped range (e.g. a vmap-stack slot) in
+/// the shared high-half page tables, collecting its frames.
+///
+/// Kernel ranges belong to no address space, so no mm lock is taken or
+/// needed: the caller provides exclusion (the stack arena claims its slot
+/// before calling). The walk targets the currently active root -- the
+/// kernel half is shared by every address space (AGENTS.md §16.5), so the
+/// leaf reached is the same object whichever root walks it. Intermediate
+/// tables are NOT reclaimed: the kernel half is shared and long-lived
+/// (`reclaim_empty_tables` only walks the user half in any case).
+///
+/// Returns data frames plus any intermediate table frames that the walk's
+/// puts retired. The caller must flush remote TLBs for the range before
+/// freeing them.
+pub fn unmap_kernel_range(
+    start: u64,
+    end: u64,
+    phys_offset: u64,
+) -> alloc::vec::Vec<PhysAddr> {
+    let pml4_phys = read_cr3();
+    let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
+    let mut page = start;
+    while page < end {
+        if let Some(e) = leaf_entry_current(VirtAddr(page), phys_offset).cloned() {
+            if e.is_present() {
+                free_leaf(e, &mut to_free);
+                // SAFETY: `pml4_phys` is this CPU's live CR3 root and
+                // `phys_offset` is the HHDM direct-map base, so the root
+                // table pointer is valid for this transient walk (same
+                // argument as `leaf_entry_current`).
+                let root =
+                    unsafe { &mut *(pml4_phys + phys_offset).as_mut_ptr::<PageTable>() };
+                if let Some(entry) = leaf_entry_mut(root, VirtAddr(page), phys_offset) {
+                    entry.clear();
+                }
+                invlpg(page);
+            }
         }
         page += PAGE_SIZE;
     }
@@ -4387,8 +5611,7 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
 /// Free collected frames under one FRAME_ALLOCATOR lock. Callers must
 /// have completed remote TLB flushes first (`flush_then_free` enforces
 /// this by leaking on an incomplete flush, audit H4).
-pub fn free_frame_batch(frames: &[PhysAddr]) {
-    if frames.is_empty() {
+pub fn free_frame_batch(frames: &[PhysAddr]) {    if frames.is_empty() {
         return;
     }
     let mut allocator = FRAME_ALLOCATOR.lock();
@@ -4428,9 +5651,11 @@ pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) -> bool 
     // address space, and frames that reach zero are freed only here,
     // after the flush.
     let mm_pml4 = proc.lock().cr3.0;
-    let mut freed: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
-    drain_deferred_cache_puts(mm_pml4, &mut freed);
-    free_frame_batch(&freed);
+    if let Some(as_id) = as_id_get(mm_pml4) {
+        let mut freed: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
+        drain_deferred_cache_puts(as_id, &mut freed);
+        free_frame_batch(&freed);
+    }
     true
 }
 
@@ -4438,8 +5663,11 @@ pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) -> bool 
 //
 // One 12-bit PCID per address space so CR3 switches between processes
 // sharing a generation keep TLB entries (no-flush switches), and
-// shootdowns target only CPUs running that Mm (see smp.rs). PCID 0 is
-// the kernel/no-tag context (always flushed on switch). Allocation
+// shootdowns target only CPUs running that Mm (see smp.rs). The id is
+// owned by `AsTlb` (one per address space, Arc-shared by every Process
+// naming it), allocated when the AsTlb is created and freed in its
+// Drop. PCID 0 is the kernel/no-tag context (always flushed on switch).
+// Allocation
 // flushes the recipient CPU's stale entries for the recycled id; remote
 // CPUs are protected by the generation slot check on their next switch
 // (a recycled id always carries a fresh generation base). CPUs without
@@ -4447,7 +5675,7 @@ pub fn flush_then_free(proc: &crate::smp::ProcArc, frames: &[PhysAddr]) -> bool 
 // everywhere = today's behaviour (see `alloc_pcid` for why no INVPCID
 // means no non-zero PCIDs).
 
-static PCIDS: crate::arch::sync::spinlock::RawSpinLock<[u64; 64]> = crate::arch::sync::spinlock::RawSpinLock::named("PCIDS", [0; 64]);
+static PCIDS: crate::sync::spinlock::RawSpinLock<[u64; 64]> = crate::sync::spinlock::RawSpinLock::named("PCIDS", [0; 64]);
 static HAS_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HAS_INVPCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);
@@ -4498,11 +5726,7 @@ pub fn invpcid_single_ctx(id: u16) {
             crate::arch::x86_64::paging::invpcid_single_ctx(id);
         }
     } else {
-        // SAFETY: reloads the running CR3 with its own PCID tag and bit
-        // 63 clear, which the CPU treats as a flush of that context.
-        unsafe {
-            crate::arch::x86_64::cpu::flush_current_context();
-        }
+        Current::flush_all();
     }
 }
 
@@ -4569,4 +5793,120 @@ pub fn free_pcid(id: u16) {
 /// shootdown bumps take the low bits upward from here).
 pub fn next_mm_gen() -> u64 {
     NEXT_MM_GEN.fetch_add(1, Ordering::Relaxed) << 24
+}
+
+#[cfg(test)]
+mod as_share_tests {
+    use super::{claim_address_space, share_address_space};
+
+    // Impossible PML4 physical addresses (way above any RAM the buddy can
+    // hand out): the registry is process-wide, so tests must never collide
+    // with a real address space (or with each other if the runner
+    // interleaves).
+    const ROOT_A: u64 = 0xDEAD_0000_0000_1000;
+    const ROOT_B: u64 = 0xDEAD_0000_0000_2000;
+    const ROOT_C: u64 = 0xDEAD_0000_0000_3000;
+
+    #[test_case]
+    fn sole_owner_claims_true() {
+        // No entry = one owner: the caller destroys.
+        assert!(claim_address_space(ROOT_A));
+    }
+
+    #[test_case]
+    fn two_owners_claim_once_each() {
+        assert!(share_address_space(ROOT_B)); // 1 implicit owner -> 2
+        assert!(!claim_address_space(ROOT_B)); // first claim: not last
+        assert!(claim_address_space(ROOT_B)); // second claim: last
+    }
+
+    #[test_case]
+    fn last_claim_clears_the_entry() {
+        assert!(share_address_space(ROOT_C));
+        assert!(!claim_address_space(ROOT_C));
+        assert!(claim_address_space(ROOT_C)); // last: entry removed
+        // A stale second claim would now read "sole owner" -- which is why
+        // every owner claims exactly once and a deferred entry carries its
+        // claim decision (DEFERRED_DESTROY) instead of re-claiming.
+    }
+}
+
+#[cfg(test)]
+mod table_reclaim_tests {
+    use super::{claim_address_space, share_address_space, table_reclaimable};
+
+    // Fresh roots, disjoint from as_share_tests' ROOT_A/B/C.
+    const ROOT_D: u64 = 0xDEAD_0000_0000_5000;
+
+    #[test_case]
+    fn empty_and_placeholder_tables_are_reclaimable() {
+        let mut t = shared::memory::page::PageTable::new();
+        assert!(table_reclaimable(&t));
+        // A demand placeholder carries flags but no address: the VMA is the
+        // contract, so the next fault re-installs it. Reclaimable.
+        t.entry_mut(7).set_flags(
+            shared::memory::flags::PageTableFlags::DEMAND_PAGING
+                | shared::memory::flags::PageTableFlags::WRITABLE,
+        );
+        assert!(table_reclaimable(&t));
+    }
+
+    #[test_case]
+    fn present_or_addressed_entries_block_reclaim() {
+        let mut t = shared::memory::page::PageTable::new();
+        t.entry_mut(3)
+            .set_flags(shared::memory::flags::PageTableFlags::PRESENT);
+        assert!(!table_reclaimable(&t));
+        t.entry_mut(3).clear();
+        // Huge PMD: present, so its PD must never be reclaimed (§16.14).
+        t.entry_mut(9).set_address(shared::memory::address::PhysAddr(0x40_0000));
+        t.entry_mut(9).set_flags(
+            shared::memory::flags::PageTableFlags::PRESENT
+                | shared::memory::flags::PageTableFlags::HUGE_PAGE,
+        );
+        assert!(!table_reclaimable(&t));
+        t.entry_mut(9).clear();
+        // Non-present but addressed: the COW/promotion sentinel form.
+        t.entry_mut(0)
+            .set_address(shared::memory::address::PhysAddr(0x1234_5000));
+        t.entry_mut(0)
+            .set_flags(shared::memory::flags::PageTableFlags::COW);
+        assert!(!t.entry(0).is_present());
+        assert!(!table_reclaimable(&t));
+    }
+
+    #[test_case]
+    fn sole_owner_ignores_single_remaining_owner() {
+        assert!(super::as_sole_owner(ROOT_D)); // absent: never shared
+        assert!(share_address_space(ROOT_D)); // 2 owners
+        assert!(!super::as_sole_owner(ROOT_D)); // shared: no reclaim
+        assert!(!claim_address_space(ROOT_D)); // one owner left
+        assert!(super::as_sole_owner(ROOT_D)); // sole again
+        assert!(claim_address_space(ROOT_D)); // last: entry removed
+    }
+
+    #[test_case]
+    fn deferred_cache_put_pml4_reuse_no_aba() {
+        const REUSED_PML4: u64 = 0xDEAD_0000_0000_6000;
+        let id_a = super::as_id_or_assign(REUSED_PML4);
+        super::defer_cache_put(id_a, 0x1234, false);
+        assert_eq!(super::count_deferred_cache_puts(id_a), 1);
+
+        // Simulate A tearing down and retiring REUSED_PML4 (e.g. flush-timeout
+        // leaves id_a's put stranded in DEFERRED_CACHE_PUTS).
+        assert_eq!(super::as_id_take(REUSED_PML4), Some(id_a));
+        assert_eq!(super::as_id_get(REUSED_PML4), None);
+
+        // Process B receives the recycled physical PML4 frame.
+        let id_b = super::as_id_or_assign(REUSED_PML4);
+        assert!(id_b > id_a);
+        assert_eq!(super::count_deferred_cache_puts(id_b), 0);
+        // Popping for B must never touch A's stranded entry.
+        assert!(super::pop_deferred_cache_put(id_b).is_none());
+        assert_eq!(super::count_deferred_cache_puts(id_a), 1);
+
+        // Clean up test entry without invoking put_file_cache_page.
+        assert_eq!(super::pop_deferred_cache_put(id_a), Some((0x1234, false)));
+        assert_eq!(super::as_id_take(REUSED_PML4), Some(id_b));
+    }
 }

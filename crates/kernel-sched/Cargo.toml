@@ -1,0 +1,10 @@
+[package]
+name = "kernel-sched"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+diag = []
+
+[dependencies]
+kernel-sync = { path = "../kernel-sync" }

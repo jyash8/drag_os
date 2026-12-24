@@ -895,11 +895,14 @@ mmap gap search: in-bounds, disjoint, no starvation), `mm_rwlock.rs` (22,
 mm reader table incl. the full acquire/release/reclaim algebra),
 `shootdown.rs` (26, now covering the real completion protocol: round-tagged
 acks, sticky completion, dirty-slot freezing, seqlock payload, pcid/gen
-packing - plus the original PCID-slot invariant), `dsocache_lifetime.rs` (16,
+packing - plus the original PCID-slot invariant), `seccomp_inherit.rs` (21, per-thread seccomp inheritance: clone/fork copy, exec keeps, TSYNC atomic, no cross-thread leakage), `pipe_model.rs` (55, pipe FIFO/data-before-EOF/EOF-iff-empty-and-closed/park-wake/ESPIPE semantics), `teardown_put.rs` (36, address-space teardown ref conservation: puts+leaks==leaves, leak only on failed flush, whole-AS loss witnesses for the ~387k leaked-page modes), `dsocache_lifetime.rs` (16,
 DSO cache frame lifetime + flush-before-free: F4 deferred puts, F2 round
 tags, I2 eviction, I4 timeout leak, with witness traces refuting the pre-fix
 designs), `tty_canon.rs` (13, canonical line discipline
-delivery/wake invariant). Note `sheaf.rs` and `slab.rs` have also grown
+delivery/wake invariant), `mqueue.rs` (63, POSIX mqueue park/wake: no lost
+wake via baseline-before-recheck, no over-provision, FIFO within priority and
+priority order, park holds no lock, timeout/signal escapes; headline
+`trace_keeps_invariants`). Note `sheaf.rs` and `slab.rs` have also grown
 since the counts above (49 and 22 at last run).
 
 Task 7 Step 8 (full verification) remains open and may adjust these deltas.
@@ -995,35 +998,28 @@ discovered but get no `CPUS[]` slot, so `timer_tick_on_core` on them indexes
 past the array — memory corruption whose symptom appears on a *different*
 core than the cause.
 
-### 16.3 The BADRIP kernel-text bounds are a hand-maintained constant
+### 16.3 The BADRIP kernel-text bounds are linker-derived
 
-```rust
-const KTEXT_START: u64 = 0xffffffff80000000;
-const KTEXT_END: u64 = 0xffffffff80160000;   // tasks.rs:1320
-```
-
-Used by **two** call sites (`tasks.rs:1330` and `tasks.rs:1661`) to `panic` on
-a kernel-mode RIP outside the kernel's own text.
-
-Measured: the real kernel image spans `0xffffffff80000000 .. 0xffffffff80911af8`
-(9286 KiB) across its four `PT_LOAD` segments. `.text` ends near
-`0xffffffff80140000`. So `KTEXT_END` covers `.text` with ~128 KiB of slack but
-is far short of the image end — which is correct for its purpose (RIP should
-never be in data), and the slack is what the comment means by "end has slack
-for growth".
+`ktext_bounds()` (`tasks.rs`) reads `__kernel_text_start` / `__kernel_text_end`
+from `kernel.ld` - the same symbols the linker emits - and is used by the
+BADRIP checks (`resume_frame_usable`, the exit funnel) to `panic` on a
+kernel-mode RIP outside the kernel's own text. The old hand-maintained
+`KTEXT_START`/`KTEXT_END` constants were DELETED (2026-12-21): the fallback
+constant was ~2.9 MiB stale, and a stale bound turns every dispatch into a
+BADRIP panic under load.
 
 **Rules:**
-- `KTEXT_END` must be re-derived when `.text` grows past it. The comment says
-  so, but nothing enforces it. A RIP in kernel *data* would start tripping the
-  panic.
+- Never reintroduce a hand-written text bound. If a new address range is
+  needed, add it as a separate accepted range sourced from the linker or the
+  module loader.
 - The window is deliberately the kernel's own `.text` only. A loadable-module
-  window (see `docs/module-system.md` §12.1) must be added as a **separate**
-  accepted range, not by widening this one — widening it would mask a genuine
-  wild pointer into kernel data.
+  window (see `docs/module-system.md` §12.1) must be a **separate** accepted
+  range, not a widening of this one - widening would mask a genuine wild
+  pointer into kernel data.
 - User frames (`cs == 0x23`) are exempt; only `cs == 8` is checked.
 
-**If you break this:** a stale `KTEXT_END` turns every scheduler dispatch into a
-`panic!("BADRIP…")` under load; a too-wide one silently accepts corruption.
+**If you break this:** a stale bound panics every scheduler dispatch; a
+too-wide one silently accepts corruption.
 
 ### 16.4 Slab size classes: allocations over 2048 bytes take a different path
 
@@ -1468,12 +1464,14 @@ Two structural rules for lock holders (Linux's "never sleep holding a lock" and
   variants stay boundary-class and unwind to the user boundary (§8).
   Established: `tasks/wait.rs:364-383`.
 
-Known open violations (do not copy): `dispatch_demand_fault` keeps the mm READ
-across file-backed I/O that can park (`memory/filemmap.rs:1105` →
-`file_demand_paging_fault` → `read_file_page` at `:918` → blk park), and
-`sys_semop` holds `a.values` into its park and re-locks it
-(`ipc/sysv.rs:962,968,984`). Tracked in `docs/TODO.md` and
-`artifacts/lock-discipline/REPORT.md`.
+Formerly-known violations, now closed (keep them closed): `dispatch_demand_fault`
+no longer holds the mm READ across file-backed I/O (mm-read only around the
+snapshot and install phases, `memory/filemmap.rs:1209-1215,1235`), `sys_semop`
+parks guard-free (`ipc/sysv.rs:1382-1501`), and `semctl` GETALL/SETALL copies
+user memory outside `a.values` (`ipc/sysv.rs:1120-1186`). The mm_lock
+READ→WRITE upgrade was reviewed: the per-thread reader table closes the
+attribution leak; a genuine same-thread upgrade stays a fatal self-deadlock by
+design. See `artifacts/coherence-audit/MM-READ-LEAK-FIX.md`.
 
 **If you break this:** a parked holder the waker must lock through wedges the
 machine (the ffh_v8/v10b `BLK_DEV` quiesce); a guard abandoned by a divergent

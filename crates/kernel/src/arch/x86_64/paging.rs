@@ -1,46 +1,12 @@
 //! x86_64 paging primitives: fault-address reads and TLB invalidation.
 //!
-//! Callers outside `arch/` use these instead of raw `asm!` (ARCH SEAM M0).
+//! The pure CR/TLB helpers moved to `kernel-arch` (crate split, final
+//! increment) and are re-exported here so every
+//! `crate::arch::x86_64::paging::...` path is unchanged. The naked
+//! page-fault entry stays in the kernel: it names the kernel's
+//! `interrupts::PF_CAP_*` diagnostic slots and `interrupts::page_fault_handler`.
 
-use core::arch::asm;
-
-/// Reads the page-fault linear address register (CR2).
-#[inline(always)]
-pub fn read_cr2() -> u64 {
-    let cr2: u64;
-    unsafe {
-        asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-    }
-    cr2
-}
-
-/// Invalidates the TLB entry for one page.
-///
-/// # Safety
-/// `invlpg` is a privileged instruction. It is safe for any address the
-/// kernel may name, including an unmapped one (the SDM defines it as a
-/// no-op for non-present translations), but it must run at CPL0.
-#[inline(always)]
-pub unsafe fn invlpg(addr: u64) {
-    unsafe {
-        asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
-    }
-}
-
-/// INVPCID type 2 (single-context): flushes all non-global entries tagged
-/// with `pcid` on this CPU.
-///
-/// # Safety
-/// Requires CPUID.7.0:EBX.10 (callers gate on `has_invpcid()`); the
-/// descriptor built here is the architecturally required two-word form
-/// `[pcid, 0]` for type 2.
-#[inline(always)]
-pub unsafe fn invpcid_single_ctx(pcid: u16) {
-    let desc: [u64; 2] = [pcid as u64, 0];
-    unsafe {
-        asm!("invpcid {}, [{}]", in(reg) 2u64, in(reg) &desc, options(nostack));
-    }
-}
+pub use kernel_arch::paging::{invlpg, invpcid_single_ctx, read_cr2};
 
 /// Naked page-fault entry: stores the fault-time source registers into the
 /// `crate::interrupts::PF_CAP_*` diagnostic slots, then jumps into the
@@ -53,11 +19,19 @@ pub extern "C" fn page_fault_entry() {
         "mov qword ptr [rip + {rax}], rax",
         "mov qword ptr [rip + {rdi}], rdi",
         "mov qword ptr [rip + {rsi}], rsi",
+        "mov qword ptr [rip + {rbx}], rbx",
+        "mov qword ptr [rip + {rcx}], rcx",
+        "mov qword ptr [rip + {r14}], r14",
+        "mov qword ptr [rip + {r15}], r15",
         "jmp {handler}",
         rdx = sym crate::interrupts::PF_CAP_RDX,
         rax = sym crate::interrupts::PF_CAP_RAX,
         rdi = sym crate::interrupts::PF_CAP_RDI,
         rsi = sym crate::interrupts::PF_CAP_RSI,
+        rbx = sym crate::interrupts::PF_CAP_RBX,
+        rcx = sym crate::interrupts::PF_CAP_RCX,
+        r14 = sym crate::interrupts::PF_CAP_R14,
+        r15 = sym crate::interrupts::PF_CAP_R15,
         handler = sym crate::interrupts::page_fault_handler,
     );
 }

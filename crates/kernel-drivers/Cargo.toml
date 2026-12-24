@@ -1,0 +1,9 @@
+[package]
+name = "kernel-drivers"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kernel-hal = { path = "../kernel-hal" }
+kernel-sync = { path = "../kernel-sync" }
+shared = { path = "../shared" }

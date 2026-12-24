@@ -40,7 +40,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::fs::pty::{Termios, WinSize};
 
 /// Sentinel meaning "the reader should see EOF", pushed into the read queue
@@ -723,7 +723,7 @@ pub fn dispatch(action: Action, vt: u16) {
             })
             .unwrap_or(0);
         if pgid > 0 {
-            crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgid as i64, sig);
+            crate::syscalls::proc::sys_kill_pgrp(pgid as i64, sig);
         }
     }
     // Wake parked readers for EVERY action, not just signals. A delivered

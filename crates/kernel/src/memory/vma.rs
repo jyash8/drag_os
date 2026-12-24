@@ -1,5 +1,5 @@
 use alloc::{sync::Arc, vec::Vec};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::OpenFile;
 
 pub const PROT_READ: u64 = 1;

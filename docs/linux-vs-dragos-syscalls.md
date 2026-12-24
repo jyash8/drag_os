@@ -1,5 +1,15 @@
 # DragOS vs Linux — Syscall Table Completeness Audit
 
+> **Reconciliation note (2026-12-21):** the auto-scraped table below is an
+> older snapshot (241 implemented / 145 missing). Re-checking the live dispatch
+> table (`crates/kernel/src/syscalls/mod.rs`) shows **348 match arms** (including
+> private DragOS numbers). See `docs/missing_syscalls.md` for the reconciled
+> post-audit delta (xattr, xattrat, `mq_*`, `sync_file_range`, `restart_syscall`,
+> `recvmmsg`/`sendmmsg`, new mount API, `process_madvise`, `cachestat`, `mseal`,
+> `fchmodat2`, `futex_waitv`, `futex_{wake,wait,requeue}`, `fchroot`) and
+> deliberate divergences (`swapon`/`swapoff`, `kexec_*`, `pkey_*`, `rseq`,
+> `map_shadow_stack`, and deferred `aarch64`).
+
 > Companion to `docs/linux-vs-dragos-compatibility.md`.
 > Reference: Linux `arch/x86/entry/syscalls/syscall_64.tbl` (v6.12/v6.13).
 > Method: scrapped the dispatch table in `crates/kernel/src/arch/x86_64/syscalls/mod.rs`

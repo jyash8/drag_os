@@ -71,6 +71,7 @@ pub const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_ioctl_t::<DrmModeCardRes>(IOC_R
 pub const DRM_IOCTL_MODE_GETCRTC: u64 = drm_ioctl_t::<DrmModeCrtc>(IOC_RW, 0xA1);
 pub const DRM_IOCTL_MODE_SETCRTC: u64 = drm_ioctl_t::<DrmModeSetCrtc>(IOC_RW, 0xA2);
 pub const DRM_IOCTL_MODE_CURSOR: u64 = drm_ioctl_t::<DrmModeCursor>(IOC_RW, 0xA3);
+pub const DRM_IOCTL_MODE_CURSOR2: u64 = drm_ioctl_t::<DrmModeCursor2>(IOC_RW, 0xBB);
 pub const DRM_IOCTL_MODE_GETGAMMA: u64 = drm_ioctl(IOC_RW, 0xA4, 0x20);
 pub const DRM_IOCTL_MODE_SETGAMMA: u64 = drm_ioctl(IOC_RW, 0xA5, 0x20);
 pub const DRM_IOCTL_MODE_GETENCODER: u64 = drm_ioctl_t::<DrmModeEncoder>(IOC_RW, 0xA6);
@@ -180,6 +181,7 @@ abi_pin! {
     DRM_IOCTL_MODE_GETCRTC = 0xC06864A1;
     DRM_IOCTL_MODE_SETCRTC = 0xC06864A2;
     DRM_IOCTL_MODE_CURSOR = 0xC01C64A3;
+    DRM_IOCTL_MODE_CURSOR2 = 0xC02464BB;
     DRM_IOCTL_MODE_GETGAMMA = 0xC02064A4;
     DRM_IOCTL_MODE_SETGAMMA = 0xC02064A5;
     DRM_IOCTL_MODE_GETENCODER = 0xC01464A6;
@@ -708,6 +710,25 @@ pub struct DrmModeCursor {
     pub width: u32,
     pub height: u32,
     pub handle: u32,
+}
+
+/// drm_mode_cursor2 (drm_mode.h:805-816) -- DRM_IOCTL_MODE_CURSOR2 payload.
+///
+/// Exactly `drm_mode_cursor` with `hot_x`/`hot_y` appended: the active pixel
+/// inside the cursor image (the pointer tip). The legacy request has nowhere
+/// to carry it, which is why it could only ever send hotspot (0,0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrmModeCursor2 {
+    pub flags: u32,
+    pub crtc_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub handle: u32,
+    pub hot_x: i32,
+    pub hot_y: i32,
 }
 
 #[repr(C)]
@@ -1269,6 +1290,33 @@ mod abi_regression_tests {
         assert_eq!(core::mem::size_of::<DrmModeAtomic>(), 56);
         assert_eq!(core::mem::align_of::<DrmModeAtomic>(), 8);
         assert_eq!(DRM_IOCTL_MODE_ATOMIC, 0xC03864BC);
+    }
+
+    /// drm_mode.h: struct drm_mode_cursor2 is drm_mode_cursor (28 bytes)
+    /// plus two s32, so 36 bytes -- that size is encoded into the ioctl
+    /// number, and a mismatch would make the kernel read past the client's
+    /// payload (or dispatch on the wrong number).
+    #[test]
+    fn drm_mode_cursor2_is_drm_mode_cursor_plus_hotspot() {
+        assert_eq!(core::mem::size_of::<DrmModeCursor>(), 28);
+        assert_eq!(core::mem::size_of::<DrmModeCursor2>(), 36);
+        assert_eq!(core::mem::align_of::<DrmModeCursor2>(), 4);
+        let c = DrmModeCursor2 {
+            flags: 0,
+            crtc_id: 0,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            handle: 0,
+            hot_x: 0,
+            hot_y: 0,
+        };
+        let base = &c as *const _ as usize;
+        assert_eq!(&c.handle as *const _ as usize - base, 24);
+        assert_eq!(&c.hot_x as *const _ as usize - base, 28);
+        assert_eq!(&c.hot_y as *const _ as usize - base, 32);
+        assert_eq!(DRM_IOCTL_MODE_CURSOR2, 0xC02464BB);
     }
 
     /// dma-buf.h: struct dma_buf_sync is exactly 8 bytes (u64 flags).

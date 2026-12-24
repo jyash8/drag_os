@@ -47,7 +47,7 @@
 use alloc::vec::Vec;
 
 use super::vfs::FileNode;
-use crate::arch::x86_64::syscalls::{EACCES, EPERM};
+use crate::errno::sys::{EACCES, EPERM};
 
 // ── Capabilities ────────────────────────────────────────────────────────────
 //

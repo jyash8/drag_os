@@ -1,5 +1,24 @@
 # Missing syscalls (Linux x86_64 vs DragOS)
 
+> **Reconciliation note (2026-12-21):** the body below is the 2026-12-08 scrape
+> snapshot (122 missing). Re-checking the live dispatch table
+> (`crates/kernel/src/syscalls/mod.rs`) shows **348 match arms**. Items that have
+> **since landed** (no longer missing) include:
+> - `78 getdents` (`mod.rs:1447`), `132 utime` (`mod.rs:1459`), `219 restart_syscall` (`mod.rs:1466`)
+> - `188–199` & `463–466` xattr / xattrat family (`mod.rs:1481-1492,1650-1653`)
+> - `240–245` POSIX `mq_*` (`mod.rs:1298-1306`, `ipc/mqueue.rs:585,689,718,806,895,943`)
+> - `277 sync_file_range` (`mod.rs:1584`, `syscalls/misc.rs:3768`)
+> - `299 recvmmsg` & `307 sendmmsg` (`mod.rs:1630-1631`)
+> - `428–433` mount API (`open_tree`..`fspick`, `mod.rs:1679-1684`) & `457–458` `statmount`/`listmount` (`mod.rs:1685-1686`)
+> - `440 process_madvise` (`mod.rs:1688`), `451 cachestat` (`mod.rs:1689`), `462 mseal` (`mod.rs:1690`)
+> - `449 futex_waitv` (`mod.rs:1446`), `454–456 futex_{wake,wait,requeue}` (`mod.rs:1656-1658`)
+> - `452 fchmodat2` (`mod.rs:1648`), `472 fchroot` (`mod.rs:1396`)
+>
+> **Deliberate divergences (not backlog):** `167/168 swapon/swapoff` (no swap),
+> `246/320 kexec_load/kexec_file_load` (project decision), `329–331 pkey_*` (no MPK,
+> `mod.rs:1639`), `334 rseq` (`CONFIG_RSEQ=n`, `mod.rs:1696`), `453 map_shadow_stack`
+> (no CET, `mod.rs:1655`), and the `aarch64` port scaffold (`arch/aarch64/mod.rs:128-331`).
+
 > Generated from the live dispatch table in
 > `crates/kernel/src/arch/x86_64/syscalls/mod.rs` diffed against the
 > host's `/usr/include/asm/unistd_64.h` (386 Linux numbers). Numbers

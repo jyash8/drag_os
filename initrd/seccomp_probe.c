@@ -8,6 +8,12 @@
  * D: filters are inherited across fork (fork_from used to drop them).
  * E: install gate: without no_new_privs and without CAP_SYS_ADMIN,
  *    FILTER install is EACCES; after PR_SET_NO_NEW_PRIVS it succeeds.
+ * I: per-thread scope: a filter installed by one pthread gates only
+ *    that pthread; the main thread keeps running its syscalls and
+ *    PR_GET_SECCOMP still reports 0 there.
+ * J: SECCOMP_FILTER_FLAG_TSYNC: the same install reaches every thread.
+ * K: PR_GET_SECCOMP reports the MODE (0 none, 2 filter), not a count.
+ * L: RET_KILL_PROCESS terminates the caller with SIGSYS.
  *
  * Every case runs in a forked child so installs never pollute the
  * probe parent. Parent prints SECCOMP_CASE<n>_OK per pass.
@@ -21,6 +27,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
@@ -41,11 +48,17 @@ static void die_case(const char *what, int e)
     _exit(1);
 }
 
-static int install_filter(struct sock_filter *prog, unsigned short len)
+static int install_filter_flags(struct sock_filter *prog, unsigned short len,
+                                unsigned int flags)
 {
     struct sock_fprog pf = { .len = len, .filter = prog };
     /* Raw syscall: glibc's seccomp() wrapper declaration varies. */
-    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &pf);
+    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &pf);
+}
+
+static int install_filter(struct sock_filter *prog, unsigned short len)
+{
+    return install_filter_flags(prog, len, 0);
 }
 
 #define RET_ALLOW_Q SECCOMP_RET_ALLOW
@@ -239,7 +252,7 @@ static int case_g(void)
     struct seccomp_notif_sizes sizes;
     memset(&sizes, 0, sizeof(sizes));
     r = syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes);
-    if (r != 0 || sizes.seccomp_notif != 88 ||
+    if (r != 0 || sizes.seccomp_notif != 80 ||
         sizes.seccomp_notif_resp != 24 || sizes.seccomp_data != 64) {
         printf("SECCOMP_CASE_G_FAIL sizes ret=%ld notif=%u resp=%u data=%u\n",
                r, sizes.seccomp_notif, sizes.seccomp_notif_resp,
@@ -267,23 +280,23 @@ static int install_notif_filter(int *listener_fd_out)
     return 0;
 }
 
-/* Modern (88-byte, with flags) USER_NOTIF ABI layouts, defined
- * locally: host headers may carry the older 80-byte seccomp_notif,
- * which computes different _IOWR numbers than the kernel's. */
-struct notif88 {
+/* Linux UAPI USER_NOTIF layouts (uapi/linux/seccomp.h), defined
+ * locally: struct seccomp_notif is 80 bytes (id, pid, flags, data)
+ * and struct seccomp_notif_resp is 24 bytes (id, val s64, error s32,
+ * flags). */
+struct notif80 {
     unsigned long long id;
     unsigned int pid;
-    unsigned int tid;
-    unsigned long long flags;
+    unsigned int flags;
     struct seccomp_data data;
 };
 struct resp24 {
     unsigned long long id;
+    long long val;
     int error;
-    int val;
     unsigned int flags;
 };
-#define MY_IOCTL_NOTIF_RECV _IOWR('!', 0, struct notif88)
+#define MY_IOCTL_NOTIF_RECV _IOWR('!', 0, struct notif80)
 #define MY_IOCTL_NOTIF_SEND _IOWR('!', 1, struct resp24)
 #define MY_IOCTL_NOTIF_ID_VALID _IOWR('!', 2, unsigned long long)
 
@@ -309,7 +322,7 @@ static int case_f(void)
         kill(pid, SIGKILL);
         return 1;
     }
-    struct notif88 notif;
+    struct notif80 notif;
     memset(&notif, 0, sizeof(notif));
     if (ioctl(lfd, MY_IOCTL_NOTIF_RECV, &notif) != 0) {
         printf("SECCOMP_CASE_F_FAIL recv errno=%d\n", errno);
@@ -382,6 +395,204 @@ static int case_h(void)
     return 0;
 }
 
+/* ── I: per-thread scope ──────────────────────────────────────────────
+ * A pthread installs a filter that allows only getpid/write/exit and
+ * kills everything else. The main thread installed nothing, so its own
+ * syscalls (and PR_GET_SECCOMP) must keep working: Linux stores filters
+ * on task_struct. Under the old process-wide storage the main thread's
+ * next syscall would be killed. */
+static void *perthread_worker(void *arg)
+{
+    int wfd = *(int *)arg;
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_getpid },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_write },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_exit },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_exit_group },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_KILL_PROCESS },
+    };
+    char c = 'E';
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+        install_filter(prog, sizeof(prog) / sizeof(prog[0])) == 0)
+        c = 'A';
+    syscall(SYS_write, wfd, &c, 1);
+    syscall(SYS_exit, c == 'A' ? 0 : 2);
+    return NULL; /* unreachable */
+}
+
+static void case_perthread_child(void)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        die_case("I pipe", errno);
+    pthread_t th;
+    int rc = pthread_create(&th, NULL, perthread_worker, &pfd[1]);
+    if (rc != 0)
+        die_case("I pthread_create", rc);
+    struct pollfd p = { .fd = pfd[0], .events = POLLIN };
+    if (poll(&p, 1, 3000) != 1) {
+        fprintf(stderr, "SECCOMP_FAIL: I worker never reported errno=%d\n",
+                errno);
+        _exit(1);
+    }
+    char c = 0;
+    if (read(pfd[0], &c, 1) != 1 || c != 'A') {
+        fprintf(stderr, "SECCOMP_FAIL: I worker install failed c=%d\n", c);
+        _exit(1);
+    }
+    /* The filter is live on the worker now (it wrote after installing).
+     * This thread never installed it: its syscalls must run. */
+    errno = 0;
+    long pid = syscall(SYS_getpid);
+    if (pid <= 0) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: I main getpid=%ld errno=%d (filter crossed threads)\n",
+                pid, errno);
+        _exit(1);
+    }
+    long m = prctl(PR_GET_SECCOMP);
+    if (m != 0) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: I main PR_GET_SECCOMP=%ld want 0 (filter crossed threads)\n",
+                m);
+        _exit(1);
+    }
+    _exit(0);
+}
+
+/* ── J: TSYNC ────────────────────────────────────────────────────────
+ * A pthread installs with SECCOMP_FILTER_FLAG_TSYNC; afterwards the
+ * main thread's getpid must be gated too (EPERM here). Without TSYNC
+ * the install stays on the installing thread and main's getpid runs.
+ * The flag value is the header's: Linux TSYNC == (1UL << 0) == 1. */
+static void *tsync_worker(void *arg)
+{
+    int wfd = *(int *)arg;
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_getpid },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ERRNO | EPERM },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+    };
+    int res = 0;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        res = errno;
+    } else {
+        for (int i = 0; i < 200; i++) {
+            long r = install_filter_flags(prog, sizeof(prog) / sizeof(prog[0]),
+                                          SECCOMP_FILTER_FLAG_TSYNC);
+            if (r == 0) {
+                res = 0;
+                break;
+            }
+            res = errno;
+            if (res != EBUSY)
+                break;
+            /* A peer thread's task lock was busy: retry. EBUSY installs
+             * push nothing (all threads are pre-locked or it bails). */
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    syscall(SYS_write, wfd, &res, sizeof(res));
+    syscall(SYS_exit, 0);
+    return NULL; /* unreachable */
+}
+
+static void case_tsync_child(void)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        die_case("J pipe", errno);
+    pthread_t th;
+    int rc = pthread_create(&th, NULL, tsync_worker, &pfd[1]);
+    if (rc != 0)
+        die_case("J pthread_create", rc);
+    int res = -1;
+    if (read(pfd[0], &res, sizeof(res)) != (ssize_t)sizeof(res) || res != 0) {
+        fprintf(stderr, "SECCOMP_FAIL: J TSYNC install failed errno=%d\n",
+                res);
+        _exit(1);
+    }
+    errno = 0;
+    long pid = syscall(SYS_getpid);
+    if (!(pid == -1 && errno == EPERM)) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: J main getpid=%ld errno=%d: TSYNC (flag=%lu) did not reach this thread\n",
+                pid, errno, (unsigned long)SECCOMP_FILTER_FLAG_TSYNC);
+        _exit(1);
+    }
+    _exit(0);
+}
+
+/* ── K: PR_GET_SECCOMP returns the MODE ──────────────────────────────
+ * Linux: 0 = disabled, 1 = strict, 2 = filter. It is not the number of
+ * installed filters: one filter must report 2, not 1. */
+static void case_mode_child(void)
+{
+    long m = prctl(PR_GET_SECCOMP);
+    if (m != 0) {
+        fprintf(stderr, "SECCOMP_FAIL: K PR_GET_SECCOMP before=%ld want 0\n",
+                m);
+        _exit(1);
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        die_case("K nnp", errno);
+    struct sock_filter allow = { .code = BPF_RET | BPF_K,
+                                 .k = SECCOMP_RET_ALLOW };
+    if (install_filter(&allow, 1) != 0)
+        die_case("K install", errno);
+    m = prctl(PR_GET_SECCOMP);
+    if (m != 2) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: K PR_GET_SECCOMP after one filter=%ld want 2 (mode, not count)\n",
+                m);
+        _exit(1);
+    }
+    if (install_filter(&allow, 1) != 0)
+        die_case("K install 2", errno);
+    m = prctl(PR_GET_SECCOMP);
+    if (m != 2) {
+        fprintf(stderr,
+                "SECCOMP_FAIL: K PR_GET_SECCOMP after two filters=%ld want 2\n",
+                m);
+        _exit(1);
+    }
+    /* ABI note, not a failure: PR_SET_SECCOMP's second argument is the
+     * MODE, and SECCOMP_MODE_FILTER is 2 (1 is SECCOMP_MODE_STRICT).
+     * A kernel that rejects 2 here is conflating the two. */
+    struct sock_fprog pf = { .len = 1, .filter = &allow };
+    errno = 0;
+    long r = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &pf);
+    if (r != 0)
+        printf("SECCOMP_PRCTL_MODE_WARN ret=%ld errno=%d (PR_SET_SECCOMP mode 2 rejected)\n",
+               r, errno);
+    _exit(0);
+}
+
+/* ── L: RET_KILL_PROCESS ─────────────────────────────────────────────
+ * getpid under a KILL filter must terminate the caller (SIGSYS). */
+static void case_kill_child(void)
+{
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        die_case("L nnp", errno);
+    struct sock_filter prog[] = {
+        { .code = BPF_LD | BPF_W | BPF_ABS, .k = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_getpid },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_KILL_PROCESS },
+        { .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW },
+    };
+    if (install_filter(prog, sizeof(prog) / sizeof(prog[0])) != 0)
+        die_case("L install", errno);
+    (void)syscall(SYS_getpid);
+    _exit(1); /* survived the kill filter: wrong */
+}
+
 static int run_child(void (*fn)(void), const char *name)
 {
     pid_t pid = fork();
@@ -436,6 +647,26 @@ int main(void)
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
         printf("SECCOMP_CASE_E_OK\n");
     else { printf("SECCOMP_CASE_E_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_perthread_child, "I");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_PERTHREAD_OK\n");
+    else { printf("SECCOMP_PERTHREAD_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_tsync_child, "J");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_TSYNC_OK\n");
+    else { printf("SECCOMP_TSYNC_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_mode_child, "K");
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        printf("SECCOMP_MODE_OK\n");
+    else { printf("SECCOMP_MODE_FAIL st=%d\n", st); fails++; }
+
+    st = run_child(case_kill_child, "L");
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS)
+        printf("SECCOMP_KILL_OK\n");
+    else { printf("SECCOMP_KILL_FAIL st=%d\n", st); fails++; }
 
     if (case_g() != 0)
         fails++;

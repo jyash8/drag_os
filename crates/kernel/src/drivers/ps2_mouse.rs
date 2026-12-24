@@ -4,7 +4,8 @@
 //! (EV_KEY BTN_*, EV_REL REL_X/REL_Y) into INPUT_EVENT_QUEUE alongside
 //! keyboard events. Each push targets this mouse's own evdev node.
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::{Arch, Current};
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::keyboard::InputEvent;
 
 // ponytail: TEMP-DIAG counters for the bottom-up input chain. The first
@@ -53,7 +54,7 @@ impl PacketBuf {
 fn wait_write() {
     // Wait until controller input buffer is free (status bit 1 clear).
     let mut n = 0usize;
-    while unsafe { crate::arch::x86_64::io::inb(PORT_STATUS) } & 0x02 != 0 && n < 100_000 {
+    while unsafe { Current::inb(PORT_STATUS) } & 0x02 != 0 && n < 100_000 {
         core::hint::spin_loop();
         n += 1;
     }
@@ -62,20 +63,20 @@ fn wait_write() {
 #[inline]
 fn wait_read() -> Option<u8> {
     let mut n = 0usize;
-    while unsafe { crate::arch::x86_64::io::inb(PORT_STATUS) } & 0x01 == 0 && n < 100_000 {
+    while unsafe { Current::inb(PORT_STATUS) } & 0x01 == 0 && n < 100_000 {
         core::hint::spin_loop();
         n += 1;
     }
     if n >= 100_000 { return None; }
-    Some(unsafe { crate::arch::x86_64::io::inb(PORT_DATA) })
+    Some(unsafe { Current::inb(PORT_DATA) })
 }
 
 /// Send a command byte to the mouse (via controller port 0xD4).
 unsafe fn mouse_send(cmd: u8) -> Option<u8> {
     wait_write();
-    unsafe { crate::arch::x86_64::io::outb(PORT_STATUS, 0xD4) };
+    unsafe { Current::outb(PORT_STATUS, 0xD4) };
     wait_write();
-    unsafe { crate::arch::x86_64::io::outb(PORT_DATA, cmd) };
+    unsafe { Current::outb(PORT_DATA, cmd) };
     wait_read() // ACK (0xFA) or error
 }
 
@@ -87,8 +88,8 @@ pub fn init() -> bool {
         // Drain any stale output (bounded: with no 8042 controller the
         // status port reads 0xFF forever, so bail out like the kbd init).
         let mut drain = 0usize;
-        while crate::arch::x86_64::io::inb(PORT_STATUS) & 0x01 != 0 {
-            crate::arch::x86_64::io::inb(PORT_DATA);
+        while Current::inb(PORT_STATUS) & 0x01 != 0 {
+            Current::inb(PORT_DATA);
             drain += 1;
             if drain >= 1000 {
                 crate::dprintln!("[PS2MOUSE] no 8042 controller, skipping");
@@ -98,16 +99,16 @@ pub fn init() -> bool {
 
         // Enable the auxiliary (mouse) port.
         wait_write();
-        crate::arch::x86_64::io::outb(PORT_STATUS, 0xA8);
+        Current::outb(PORT_STATUS, 0xA8);
 
         // Read config byte, enable IRQ12 + mouse clock.
         wait_write();
-        crate::arch::x86_64::io::outb(PORT_STATUS, 0x20);
+        Current::outb(PORT_STATUS, 0x20);
         let cfg = match wait_read() { Some(b) => b, None => return false };
         wait_write();
-        crate::arch::x86_64::io::outb(PORT_STATUS, 0x60);
+        Current::outb(PORT_STATUS, 0x60);
         wait_write();
-        crate::arch::x86_64::io::outb(PORT_DATA, (cfg | 0x03) & !0x30);
+        Current::outb(PORT_DATA, (cfg | 0x03) & !0x30);
 
         // Reset mouse, expect 0xAA self-test pass then device id.
         if mouse_send(0xFF) != Some(0xFA) { return false; }
@@ -153,11 +154,11 @@ pub fn init() -> bool {
 
 /// IRQ12 handler body. Returns true if a complete packet was decoded.
 pub fn handle_irq() -> bool {
-    let status = unsafe { crate::arch::x86_64::io::inb(PORT_STATUS) };
+    let status = unsafe { Current::inb(PORT_STATUS) };
     if status & 0x01 == 0 || status & 0x20 == 0 {
         return false; // not aux data
     }
-    let byte = unsafe { crate::arch::x86_64::io::inb(PORT_DATA) };
+    let byte = unsafe { Current::inb(PORT_DATA) };
 
     IRQ_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 

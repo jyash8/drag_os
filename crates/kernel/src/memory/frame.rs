@@ -106,9 +106,11 @@ pub struct PageMeta {
     /// is discriminated by which per-CPU list holds the frame
     /// (no second flag; see the PCP section).
     pub in_pcp: core::sync::atomic::AtomicU8,
-    /// Per-frame ownership flags (META_* bits). Currently only
-    /// META_DEVICE_OWNED: set by fork (`space.rs`) on frames whose
-    /// only PTEs are device mappings (see `put_page`).
+    /// Per-frame ownership flags (META_* bits). META_DEVICE_OWNED:
+    /// set by fork (`space.rs`) on frames whose only PTEs are device
+    /// mappings (see `put_page`). In `diag` builds, bits 1-2 also
+    /// record the category of the last put that left the frame at
+    /// refcount 1 (META_PUT_*; cleared on reuse by mark_alloc_range).
     pub flags: core::sync::atomic::AtomicU8,
 }
 
@@ -135,6 +137,16 @@ pub const META_RESERVED: u8 = 2;
 /// frame never inherits a stale mark.
 pub const META_DEVICE_OWNED: u8 = 1;
 
+/// TEMP-DIAG (OOM owner attribution): `PageMeta.flags` bits 1-2 hold
+/// the category of the LAST put that left the frame at refcount 1
+/// (0 = no such put since allocation). Written only in `diag` builds;
+/// `mark_alloc_range` clears them on reuse (its `fetch_and(0x80)`
+/// keeps only the alloc marker bit). This is the LAST put's category,
+/// NOT the original owner: a frame that changes hands is attributed
+/// to whoever dropped the reference that left it at 1.
+pub const META_PUT_SHIFT: u8 = 1;
+pub const META_PUT_MASK: u8 = 0b110;
+
 /// Dynamically placed PageMeta array (see the placement notes on
 /// `PageMeta`): HHDM virtual base of the array and its entry count.
 /// Published once by `BootInfoFrameAllocator::init` before the buddy
@@ -155,6 +167,19 @@ pub static DEALLOC_IDX: [core::sync::atomic::AtomicU32; 8] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 8];
 pub static DEALLOC_PAGES: [core::sync::atomic::AtomicU32; 8] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+
+/// TEMP-DIAG (OOM snapshot rate limit): count of failed buddy
+/// allocations since boot. `alloc_buddy_count` runs the expensive
+/// `[buddy-empty]` print + `oom_snapshot` only when this is 0 or a
+/// power of two, so the diagnostic cost is O(log failures) instead
+/// of O(failures) while the first (most informative) dumps are kept.
+/// This matters because the dump runs under FRAME_ALLOCATOR: a long
+/// holder retrying per page (map_demand_range with the buddy empty)
+/// would otherwise multiply its own hold by the retry count and wedge
+/// every peer waiting on FRAME. Relaxed: a counter only decides
+/// whether a diagnostic runs.
+static OOM_DIAG_EVENTS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 pub fn meta_of(pfn: usize) -> Option<&'static PageMeta> {
     // SAFETY: META/NPAGES are written exactly once, during init on
@@ -310,6 +335,7 @@ pub fn page_ref_add(frame_pfn: u64, delta: u32) {
 /// the count hit zero (caller deallocs after its TLB flush).
 /// Non-buddy frames (state != ALLOC) are ignored -- there is no
 /// reference to drop (non-RAM PTE bits, free/reserved frames).
+#[cfg_attr(feature = "diag", track_caller)]
 pub fn put_page(frame_pfn: u64) -> bool {
     let Some(m) = meta_of(frame_pfn as usize) else {
         return false;
@@ -335,14 +361,142 @@ pub fn put_page(frame_pfn: u64) -> bool {
     if m.flags.load(core::sync::atomic::Ordering::Relaxed) & META_DEVICE_OWNED != 0 {
         return false;
     }
-    ref_dec(m)
+    #[cfg(feature = "diag")]
+    return ref_dec(m, classify_put(core::panic::Location::caller()));
+    #[cfg(not(feature = "diag"))]
+    return ref_dec(m);
+}
+
+/// TEMP-DIAG (OOM owner attribution): which family issued the put that
+/// left a frame at refcount 1. Derived from the immediate caller's
+/// source file (`#[track_caller]`, diag builds only) -- see
+/// `classify_put`. The category describes the LAST put, not the
+/// frame's original owner.
+#[cfg(feature = "diag")]
+#[derive(Clone, Copy)]
+enum PutOwner {
+    /// `memory/space.rs`: address-space walks (destroy/unmap/fork/COW
+    /// breaker) and the deferred-cache drains they drive.
+    As = 1,
+    /// `memory/dsocache.rs`: DSO-cache release / writeback drops.
+    Cache = 2,
+    /// Every other put site (filemmap, ipc, linuxkpi, ...).
+    Other = 3,
+}
+
+/// TEMP-DIAG counters: number of puts that left a frame at refcount 1,
+/// per category. EVENT counts, not pages: one frame can be stamped
+/// more than once over its life (each 2->1 transition). The per-page
+/// stamp in `PageMeta.flags` (META_PUT_*) is the exact page-level
+/// attribution at OOM; these counters show churn.
+#[cfg(feature = "diag")]
+static RC1_AFTER_PUT_AS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static RC1_AFTER_PUT_CACHE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static RC1_AFTER_PUT_OTHER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// TEMP-DIAG: map a put's call site to its owner family by source file.
+/// `ends_with` tolerates both relative ("crates/kernel/src/...") and
+/// absolute paths in `Location::file()`.
+#[cfg(feature = "diag")]
+fn classify_put(loc: &core::panic::Location<'_>) -> PutOwner {
+    let f = loc.file();
+    if f.ends_with("memory/space.rs") {
+        PutOwner::As
+    } else if f.ends_with("memory/dsocache.rs") {
+        PutOwner::Cache
+    } else {
+        PutOwner::Other
+    }
+}
+
+/// TEMP-DIAG: stamp the page (last-put category) and bump the event
+/// counter. Called from `ref_dec` only when the CAS just took the count
+/// 2 -> 1, i.e. the post-put count is exactly 1 and no other reference
+/// can free or reuse the frame until this stamp is read at OOM.
+#[cfg(feature = "diag")]
+fn count_rc1_after_put(m: &PageMeta, cat: PutOwner) {
+    // REPLACE the category bits, never OR them: the categories are not
+    // one-hot under OR (As=0b01, Cache=0b10, Other=0b11), so a Cache put
+    // followed by an As put would decode as `Other` and `Other` would be
+    // absorbing forever -- exactly the wrong attribution this
+    // measurement exists to resolve. Preserve the other flag bits
+    // (META_DEVICE_OWNED, the alloc marker).
+    let bits = (cat as u8) << META_PUT_SHIFT;
+    let mut cur = m.flags.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        match m.flags.compare_exchange_weak(
+            cur,
+            (cur & !META_PUT_MASK) | bits,
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+    let counter = match cat {
+        PutOwner::As => &RC1_AFTER_PUT_AS,
+        PutOwner::Cache => &RC1_AFTER_PUT_CACHE,
+        PutOwner::Other => &RC1_AFTER_PUT_OTHER,
+    };
+    counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// TEMP-DIAG: (as, cache, other) event counts. Relaxed.
+#[cfg(feature = "diag")]
+pub fn rc1_after_put_stats() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        RC1_AFTER_PUT_AS.load(Relaxed),
+        RC1_AFTER_PUT_CACHE.load(Relaxed),
+        RC1_AFTER_PUT_OTHER.load(Relaxed),
+    )
+}
+
+/// TEMP-DIAG (OOM owner attribution): DSO-cache residency split.
+/// Returns (entries, entries whose frame is at refcount 1, entries
+/// pinned above 1, FRAME_TO_KEY entries, busy). try_lock only: this
+/// runs from `oom_snapshot` with FRAME_ALLOCATOR held and must never
+/// block (DSO_CACHE is inner to FRAME_ALLOCATOR in the AGENTS §1
+/// order, but a blocking acquisition would still spin if the holder
+/// is preempted on this CPU). Entries at refcount 1 are reclaimable
+/// by the next eviction; >1 are pinned by a PTE/transient reference.
+#[cfg(feature = "diag")]
+fn dso_snapshot() -> (u64, u64, u64, u64, bool) {
+    let (mut len, mut rc1, mut pinned) = (0u64, 0u64, 0u64);
+    let mut busy = false;
+    match crate::memory::dsocache::DSO_CACHE.try_lock() {
+        Some(cache) => {
+            len = cache.len() as u64;
+            for e in cache.values() {
+                if page_refcount(e.frame.0 >> 12) == 1 {
+                    rc1 += 1;
+                } else {
+                    pinned += 1;
+                }
+            }
+        }
+        None => busy = true,
+    }
+    // Separate acquisition: evict_lru takes DSO_CACHE then
+    // FRAME_TO_KEY, so never nest the reverse here.
+    let f2k = match crate::memory::dsocache::FRAME_TO_KEY.try_lock() {
+        Some(m) => m.len() as u64,
+        None => {
+            busy = true;
+            0
+        }
+    };
+    (len, rc1, pinned, f2k, busy)
 }
 
 /// Decrement-if-positive: returns true iff this dropped 1 -> 0.
 /// A plain fetch_sub wraps 0 -> u32::MAX on a stray extra drop
 /// (e.g. put_page racing pcp_free_one's refcount=0 store before
 /// in_pcp=1 lands); the CAS loop makes the wrap impossible.
-fn ref_dec(m: &PageMeta) -> bool {
+fn ref_dec(m: &PageMeta, #[cfg(feature = "diag")] cat: PutOwner) -> bool {
     let mut cur = m.refcount.load(core::sync::atomic::Ordering::Relaxed);
     loop {
         if cur == 0 {
@@ -354,7 +508,16 @@ fn ref_dec(m: &PageMeta) -> bool {
             core::sync::atomic::Ordering::AcqRel,
             core::sync::atomic::Ordering::Relaxed,
         ) {
-            Ok(_) => return cur == 1,
+            Ok(_) => {
+                // Post-put count is exactly 1: stamp the last-put
+                // category (diag builds only; cheap compare on the CAS
+                // result already in `cur`).
+                #[cfg(feature = "diag")]
+                if cur == 2 {
+                    count_rc1_after_put(m, cat);
+                }
+                return cur == 1;
+            }
             Err(v) => cur = v,
         }
     }
@@ -364,6 +527,7 @@ fn ref_dec(m: &PageMeta) -> bool {
 /// Same guards as put_page: non-ALLOC and PCP-resident frames carry
 /// no live reference to drop and are ignored (never subtracted --
 /// a PCP-resident frame sits at refcount 0 and would wrap).
+#[cfg_attr(feature = "diag", track_caller)]
 pub fn page_ref_sub(frame_pfn: u64) -> bool {
     let Some(m) = meta_of(frame_pfn as usize) else {
         return false;
@@ -374,7 +538,10 @@ pub fn page_ref_sub(frame_pfn: u64) -> bool {
     if m.in_pcp.load(core::sync::atomic::Ordering::Relaxed) != 0 {
         return false;
     }
-    ref_dec(m)
+    #[cfg(feature = "diag")]
+    return ref_dec(m, classify_put(core::panic::Location::caller()));
+    #[cfg(not(feature = "diag"))]
+    return ref_dec(m);
 }
 
 // ---- Per-CPU page cache (PCP; Ferrite mm/frame.rs shape) ----
@@ -451,9 +618,9 @@ struct Pcp {
     huge: [u64; PCP_HUGE_HIGH],
 }
 
-static PCPS: [crate::arch::sync::spinlock::SpinLock<Pcp>; crate::smp::MAX_CPUS] = [
+static PCPS: [crate::sync::spinlock::SpinLock<Pcp>; crate::smp::MAX_CPUS] = [
     const {
-        crate::arch::sync::spinlock::SpinLock::new(Pcp {
+        crate::sync::spinlock::SpinLock::new(Pcp {
             n: 0,
             pfns: [0; PCP_HIGH],
             nhuge: 0,
@@ -543,6 +710,8 @@ pub fn print_pcp_stats() {
         "[pcp-huge] hits={} misses={} refill_ev={} refill_blocks={} drain_ev={} drain_blocks={} frees={}",
         hh, hm, hrev, hrblk, hdev, hdblk, hfrees
     );
+    #[cfg(feature = "diag")]
+    print_quarantine_stats();
 }
 
 /// Initrd adopt range, mirrored as atomics at init so pcp_free_one
@@ -553,7 +722,7 @@ static ADOPT_LO: AtomicU64 = AtomicU64::new(0);
 static ADOPT_HI: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-fn my_pcp() -> Option<&'static crate::arch::sync::spinlock::SpinLock<Pcp>> {
+fn my_pcp() -> Option<&'static crate::sync::spinlock::SpinLock<Pcp>> {
     let cpu = crate::smp::current_cpu_id() as usize;
     if cpu < crate::smp::MAX_CPUS {
         Some(&PCPS[cpu])
@@ -597,6 +766,13 @@ pub struct BootInfoFrameAllocator {
     /// allocator's lifetime (the array is never relocated).
     /// (0,0) until `init` places the array.
     meta_range: (u64, u64),
+    /// DIAG: free tag applied to the next single-page `dealloc_pages`
+    /// (one-shot; reset to OTHER when read). Lets callers that free a
+    /// known frame class -- e.g. address-space teardown releasing page
+    /// tables -- label the quarantine entry without changing the
+    /// `FrameAllocator` trait. Unused in default builds.
+    #[cfg(feature = "diag")]
+    pub free_tag: u8,
 }
 
 /// Usable RAM decomposed eagerly at init up to this many pages
@@ -621,6 +797,8 @@ impl BootInfoFrameAllocator {
             ndeferred: 0,
             deferred_pages: 0,
             meta_range: (0, 0),
+            #[cfg(feature = "diag")]
+            free_tag: FREE_TAG_OTHER,
         }
     }
 
@@ -940,6 +1118,12 @@ impl BootInfoFrameAllocator {
     /// histogram separates no-owner from mapped-without-owner).
     /// try_lock only -- may run with FRAME_ALLOCATOR held, so it must
     /// never block. Delete after the FF audit.
+    ///
+    /// Runs with FRAME_ALLOCATOR held, so its cost is bounded by the
+    /// fixed budgets below. It is invoked log-spaced from
+    /// `alloc_buddy_count` (see `OOM_DIAG_EVENTS`), never once per
+    /// failed allocation: a per-page retry loop under one FRAME hold
+    /// would otherwise repeat the whole scan thousands of times.
     fn oom_snapshot(&self) {
         let buddy_live = self.alloc_count.saturating_sub(self.dealloc_count);
         let mut mapped = 0u64;
@@ -947,7 +1131,11 @@ impl BootInfoFrameAllocator {
         let mut stacks = 0u64;
         let mut procs = 0u64;
         let mut busy = false;
-        let mut budget = 8_000_000u64;
+        // Walk budget for the OOM snapshot (reads, ~512 per PT). 8M was
+        // exactly consumed on chromium-sized address spaces, making
+        // `mapped` a lower bound; 64M reaches ~125k PTs (~64M present
+        // pages) so the count is exact in practice. Paid once, at OOM.
+        let mut budget = 64_000_000u64;
         match crate::tasks::PROCESS_TABLE.try_lock() {
             Some(table) => {
                 for (_pid, p) in table.iter() {
@@ -984,6 +1172,12 @@ impl BootInfoFrameAllocator {
         // rc1 split by PCP residency: a cached-but-free page is not a leak.
         let (mut rc1_pcp, mut rc1_owned) = (0u64, 0u64);
         let (mut mfree, mut mres) = (0u64, 0u64);
+        // TEMP-DIAG (OOM owner attribution): rc1_owned pages bucketed by
+        // the LAST put's category stamp (META_PUT_*), exact per page.
+        // none = never put since allocation (allocated at rc1, leaked).
+        #[cfg(feature = "diag")]
+        let (mut rc1_last_as, mut rc1_last_cache, mut rc1_last_other, mut rc1_last_none) =
+            (0u64, 0u64, 0u64, 0u64);
         let mut pfn = 0usize;
         while let Some(m) = meta_of(pfn) {
             match m.state.load(core::sync::atomic::Ordering::Relaxed) {
@@ -997,6 +1191,16 @@ impl BootInfoFrameAllocator {
                                 rc1_pcp += 1;
                             } else {
                                 rc1_owned += 1;
+                                #[cfg(feature = "diag")]
+                                match (m.flags.load(core::sync::atomic::Ordering::Relaxed)
+                                    & META_PUT_MASK)
+                                    >> META_PUT_SHIFT
+                                {
+                                    1 => rc1_last_as += 1,
+                                    2 => rc1_last_cache += 1,
+                                    3 => rc1_last_other += 1,
+                                    _ => rc1_last_none += 1,
+                                }
                             }
                         }
                         2 => rc2 += 1,
@@ -1035,6 +1239,84 @@ impl BootInfoFrameAllocator {
             mfree,
             mres
         );
+        #[cfg(feature = "diag")]
+        {
+            let (ev_as, ev_cache, ev_other) = rc1_after_put_stats();
+            let (dso_len, dso_rc1, dso_pinned, dso_f2k, dso_busy) = dso_snapshot();
+            let (
+                vpages_by_tag,
+                vranges_by_tag,
+                vmax_pages,
+                vmax_tag,
+                vmax_va,
+                vmax_tick,
+                vmalloc_busy,
+            ) = match crate::memory::vmalloc::diag_live_hist() {
+                Some(h) => (
+                    h.pages,
+                    h.ranges,
+                    h.max_pages,
+                    h.max_tag,
+                    h.max_va,
+                    h.max_tick,
+                    false,
+                ),
+                None => (
+                    [0u64; crate::memory::vmalloc::VMALLOC_TAG_KINDS],
+                    [0u64; crate::memory::vmalloc::VMALLOC_TAG_KINDS],
+                    0,
+                    crate::memory::vmalloc::VmallocTag::Other,
+                    0,
+                    0,
+                    true,
+                ),
+            };
+            use crate::memory::vmalloc::VmallocTag as T;
+            // R2/R3 (artifacts/heap-oom-rca §5): the AS ledger and the
+            // permanent slab carve. All readers are try_lock or atomics
+            // (this runs with FRAME_ALLOCATOR held); a failed try_lock
+            // reports its length as 0 with queues_busy=true, never blocks.
+            let (dd, dw, dcp, rw) = crate::memory::space::deferred_lengths();
+            let queues_busy = dd.is_none() || dw.is_none() || dcp.is_none() || rw.is_none();
+            let (as_created, as_destroyed) = crate::memory::space::as_created_destroyed();
+            crate::dprintln!(
+                "[oom-snap-owners] rc1_last_put as={} cache={} other={} none={} | rc1_put_events as={} cache={} other={} | dso entries={} rc1={} pinned={} frame_to_key={} busy={} | vmalloc_pages_by_tag PageTable={} HeapBlock={} ExecScratch={} Other={} | vmalloc_ranges_by_tag {} {} {} {} | vmalloc_largest va={:#x} tag={:?} pages={} tick={} busy={} | slab_carved_pages={} deferred_destroy={} deferred_writeback={} deferred_cache_puts={} retire_watch={} queues_busy={} as_created={} as_destroyed={} as_live={}",
+                rc1_last_as,
+                rc1_last_cache,
+                rc1_last_other,
+                rc1_last_none,
+                ev_as,
+                ev_cache,
+                ev_other,
+                dso_len,
+                dso_rc1,
+                dso_pinned,
+                dso_f2k,
+                dso_busy,
+                vpages_by_tag[T::PageTable as usize],
+                vpages_by_tag[T::HeapBlock as usize],
+                vpages_by_tag[T::ExecScratch as usize],
+                vpages_by_tag[T::Other as usize],
+                vranges_by_tag[T::PageTable as usize],
+                vranges_by_tag[T::HeapBlock as usize],
+                vranges_by_tag[T::ExecScratch as usize],
+                vranges_by_tag[T::Other as usize],
+                vmax_va,
+                vmax_tag,
+                vmax_pages,
+                vmax_tick,
+                vmalloc_busy,
+                crate::memory::slab::diag_carved_pages(),
+                dd.unwrap_or(0),
+                dw.unwrap_or(0),
+                dcp.unwrap_or(0),
+                rw.unwrap_or(0),
+                queues_busy,
+                as_created,
+                as_destroyed,
+                as_created.saturating_sub(as_destroyed)
+            );
+        }
     }
 
     /// Number of blocks currently on the free lists.
@@ -1304,13 +1586,38 @@ impl BootInfoFrameAllocator {
                 Some(a) => a,
                 None => {
                     // TEMP-DIAG (chromium exec buddy-empty): dump
-                    // freelist counts at exhaustion.
-                    crate::dprintln!(
-                        "[buddy-empty] count={} alloc_count={} dealloc_count={} deferred_pages={} ndeferred={} counts={:?}",
-                        count, self.alloc_count, self.dealloc_count, self.deferred_pages, self.ndeferred, self.counts
-                    );
-                    // TEMP-DIAG (T6): name where the live pages went.
-                    self.oom_snapshot();
+                    // freelist counts at exhaustion -- LOG-SPACED.
+                    //
+                    // This runs with FRAME_ALLOCATOR held. A long
+                    // FRAME holder that retries per page (e.g.
+                    // sys_mmap/sys_brk -> map_demand_range over a
+                    // large range with the buddy empty) used to run
+                    // the full [buddy-empty] print + oom_snapshot
+                    // (PageMeta scan, up to 8M page-table reads,
+                    // dprintln) for EVERY page, turning an O(range)
+                    // hold into O(range * NPAGES) and starving every
+                    // peer on FRAME past its 2B-spin deadlock budget.
+                    // Keep the first dump (n == 0) and then one per
+                    // doubling: O(log failures), so the diagnostic
+                    // stays useful while the hold no longer grows
+                    // with the retry count.
+                    let n = OOM_DIAG_EVENTS
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n == 0 || n.is_power_of_two() {
+                        crate::dprintln!(
+                            "[buddy-empty] count={} alloc_count={} dealloc_count={} deferred_pages={} ndeferred={} counts={:?} oom_events={}",
+                            count, self.alloc_count, self.dealloc_count, self.deferred_pages, self.ndeferred, self.counts, n
+                        );
+                        // TEMP-DIAG (T6): name where the live pages went.
+                        self.oom_snapshot();
+                        // TEMP-DIAG (R3): slab carve occupancy. Carved
+                        // pages are never returned (AGENTS.md §16.10), so
+                        // they are a permanent buddy sink that the
+                        // [oom-snap] slab_pages (live bytes only) cannot
+                        // see. Atomics only -- safe under FRAME_ALLOCATOR.
+                        #[cfg(feature = "diag")]
+                        crate::memory::slab::diag_slab_stats();
+                    }
                     return Err(AllocError::OutOfMemory);
                 }
             };
@@ -1573,6 +1880,9 @@ impl FrameAllocator for BootInfoFrameAllocator {
 
     fn dealloc_pages(&mut self, addr: PhysAddr, pages: usize) {
         let _np = FrameNoPreempt::new();
+        // DIAG: one-shot tag for the quarantine entry (see `free_tag`).
+        #[cfg(feature = "diag")]
+        let qtag = core::mem::replace(&mut self.free_tag, FREE_TAG_OTHER);
         // Absurd-count guard: alloc side caps at the MAX_ORDER pair
         // (2^(MAX_ORDER+1) pages); a larger free means a corrupt
         // Layout/size reached us (stack smash class) -- looping over
@@ -1657,6 +1967,28 @@ impl FrameAllocator for BootInfoFrameAllocator {
                 }
                 #[cfg(feature = "diag")]
                 DEALLOC_PHASE[dph].store(3, core::sync::atomic::Ordering::Relaxed);
+                // DIAG quarantine: a single 4 KiB frame is poisoned and held
+                // instead of buddy-freed. Keep the residency claim
+                // (in_pcp=1) and the ALLOC state -- the exact PCP-resident
+                // shape -- so put_page still sees no live reference to drop
+                // and the double-free guards still see the claim. Any frame
+                // evicted from a full quarantine is released to the buddy
+                // right here because this FRAME guard is already held
+                // (FRAME -> QUARANTINE is the only nesting; the quarantine
+                // lock never takes FRAME).
+                #[cfg(feature = "diag")]
+                {
+                    if pages == 1 {
+                        m.state.store(META_ALLOC, core::sync::atomic::Ordering::Relaxed);
+                        m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
+                        if let Some((evicted, etag)) = quarantine_push(pfn as u64, qtag) {
+                            verify_quarantine_poison(evicted, etag);
+                            self.buddy_drain_one(evicted << 12);
+                        }
+                        DEALLOC_PHASE[dph].store(5, core::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
                 m.state.store(META_RESERVED, core::sync::atomic::Ordering::Relaxed);
                 m.refcount.store(0, core::sync::atomic::Ordering::Relaxed);
                 // Release the claim (see above); state/rc already
@@ -1799,6 +2131,15 @@ fn drain_huge_to_buddy(list: &[u64]) {
 /// buddy with NO PCP lock held, then install and pop. Must NOT be
 /// called with FRAME_ALLOCATOR held.
 pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
+    // DIAG: reuse from the poison quarantine first (verified before the
+    // frame is handed out; see the quarantine section at the end of
+    // this file). Takes only the quarantine leaf lock, never PCP/FRAME.
+    #[cfg(feature = "diag")]
+    {
+        if let Some(f) = quarantine_alloc_one() {
+            return Ok(f);
+        }
+    }
     let Some(pcp) = my_pcp() else {
         PCP_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return crate::memory::FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE);
@@ -1873,6 +2214,15 @@ pub fn pcp_alloc_one() -> Result<PhysAddr, AllocError> {
 /// buddy AFTER releasing the PCP lock. Must NOT be called with
 /// FRAME_ALLOCATOR held.
 pub fn pcp_free_one(addr: PhysAddr) {
+    pcp_free_one_tagged(addr, FREE_TAG_OTHER)
+}
+
+/// `pcp_free_one` with a caller-supplied free tag. The tag is only
+/// recorded by the diag quarantine (see `FREE_TAG_*`); default builds
+/// ignore it.
+pub fn pcp_free_one_tagged(addr: PhysAddr, tag: u8) {
+    #[cfg(not(feature = "diag"))]
+    let _ = tag;
     let phys = addr.as_u64();
     let pfn = (phys >> 12) as usize;
     // Routing only (authoritative guards re-run under the PCP lock):
@@ -1883,13 +2233,26 @@ pub fn pcp_free_one(addr: PhysAddr) {
     let in_coverage = meta_of(pfn).is_some();
     let pcp = my_pcp();
     if !in_coverage || pcp.is_none() {
+        // The buddy trait path (which needs FRAME_ALLOCATOR) quarantines
+        // single-page frees in diag builds as well; it reads `free_tag`
+        // from the allocator, so pass ours through.
+        #[cfg(feature = "diag")]
+        {
+            let mut g = crate::memory::FRAME_ALLOCATOR.lock();
+            g.free_tag = tag;
+            g.dealloc_pages(addr, 1);
+        }
+        #[cfg(not(feature = "diag"))]
         crate::memory::FRAME_ALLOCATOR.lock().dealloc_pages(addr, 1);
         return;
     }
     let pcp = pcp.unwrap();
+    #[cfg(not(feature = "diag"))]
     let mut drain = [0u64; PCP_DRAIN];
+    #[cfg(not(feature = "diag"))]
     let mut nd = 0usize;
     {
+        #[allow(unused_mut)] // `mut` only used by the non-diag push below
         let mut p = pcp.lock();
         // Validate + transition under the PCP lock (serializes PCP
         // membership; in_pcp=1 is the double-free witness).
@@ -1935,27 +2298,50 @@ pub fn pcp_free_one(addr: PhysAddr) {
             }
             None => unreachable!("coverage checked above"),
         }
-        if p.n == PCP_HIGH {
-            // Stage the drain batch out of the list; the buddy hand-off
-            // happens after the PCP guard drops (never PCP → FRAME).
-            for _ in 0..PCP_DRAIN {
-                p.n -= 1;
-                drain[nd] = p.pfns[p.n];
-                nd += 1;
-            }
-        }
-        let idx = p.n;
-        p.pfns[idx] = phys;
-        p.n += 1;
-        PCP_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        PCP_CACHED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if nd > 0 {
-            PCP_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            PCP_DRAIN_PAGES.fetch_add(nd as u64, core::sync::atomic::Ordering::Relaxed);
-        }
         // in_pcp was claimed (0 -> 1) above before refcount=0; state
         // stays ALLOC with refcount 0 while cached.
+        #[cfg(feature = "diag")]
+        {
+            // DIAG: divert the frame into the poison quarantine instead
+            // of the PCP. The claim above stays held, so the frame keeps
+            // the exact PCP-resident shape (ALLOC / in_pcp=1 / rc=0, on
+            // no list) until the quarantine hands it out or releases it.
+            // Drop the PCP guard first: the quarantine push takes its
+            // own leaf lock and, on overflow, releases the oldest frame
+            // back into a PCP -- never nest PCP -> QUARANTINE -> PCP.
+            core::mem::drop(p);
+        }
+        #[cfg(not(feature = "diag"))]
+        {
+            if p.n == PCP_HIGH {
+                // Stage the drain batch out of the list; the buddy hand-off
+                // happens after the PCP guard drops (never PCP → FRAME).
+                for _ in 0..PCP_DRAIN {
+                    p.n -= 1;
+                    drain[nd] = p.pfns[p.n];
+                    nd += 1;
+                }
+            }
+            let idx = p.n;
+            p.pfns[idx] = phys;
+            p.n += 1;
+            PCP_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            PCP_CACHED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if nd > 0 {
+                PCP_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                PCP_DRAIN_PAGES.fetch_add(nd as u64, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
+    #[cfg(feature = "diag")]
+    {
+        if let Some((evicted, etag)) = quarantine_push(pfn as u64, tag) {
+            verify_quarantine_poison(evicted, etag);
+            quarantine_release_to_pcp(evicted);
+        }
+        return;
+    }
+    #[cfg(not(feature = "diag"))]
     drain_order0_to_buddy(&drain[..nd]);
 }
 
@@ -2147,4 +2533,499 @@ pub fn pcp_free_huge(addr: PhysAddr) {
         // page; state stays ALLOC with refcount 0 while cached.
     }
     drain_huge_to_buddy(&drain[..nd]);
+}
+
+// ---- DIAG: 4 KiB frame quarantine, poison-on-free, verify-before-reuse ----
+//
+// A healthy `PageMeta` does NOT rule out aliasing: a frame freed early and
+// reallocated from the LIFO PCP reads ALLOC / rc=1 / in_pcp=0 while a stale
+// PTE or TLB entry keeps writing into it. The quarantine catches exactly
+// that class: every 4 KiB free whose references are gone is held out of
+// circulation for a fixed FIFO window instead of being returned to the
+// PCP/buddy, filled with a deterministic poison word, and verified both when
+// it is handed out again and when it is released after the full window. A
+// mismatch means something wrote to a free frame -- a premature free while
+// still mapped, a stale TLB entry, or a wild pointer -- and the report scans
+// every live PML4 for mappings of that frame before panicking.
+//
+// Cost and behavior are diag-only (cfg(feature = "diag")): default builds
+// compile none of this and the free/alloc paths keep their exact shape.
+//
+// Lock order: `QUARANTINE` is a leaf. It is only ever nested inside
+// `FRAME_ALLOCATOR` (the buddy dealloc path) and is never held while the PCP
+// or `FRAME_ALLOCATOR` is acquired: pushes/pops hold it for the queue splice
+// only, poison fills and verify scans run outside it, and releases back to
+// the PCP/buddy happen after the guard drops.
+
+/// Free-site tags recorded with each quarantined frame: why the frame was
+/// freed. Chosen at the free site where it is known; `pcp_free_one` and the
+/// buddy `dealloc_pages` default to `FREE_TAG_OTHER`.
+pub const FREE_TAG_DSO_EVICT: u8 = 1;
+pub const FREE_TAG_DEFERRED_FILE_PUT: u8 = 2;
+pub const FREE_TAG_ANON_UNMAP: u8 = 3;
+pub const FREE_TAG_PT_FREE: u8 = 4;
+pub const FREE_TAG_KERNEL_STACK: u8 = 5;
+pub const FREE_TAG_SLAB: u8 = 6;
+pub const FREE_TAG_OTHER: u8 = 7;
+
+/// Number of 4 KiB frames the diag quarantine holds (FIFO depth).
+/// 8192 slots = 32 MiB held: a frame is reused only after 8192 later
+/// frees. Shrink (e.g. to 64) to narrow the free -> reuse window when
+/// chasing a specific race: a smaller window reuses frames sooner.
+#[cfg(feature = "diag")]
+pub const QUARANTINE_SLOTS: usize = 8192;
+
+#[cfg(feature = "diag")]
+const HHDM: u64 = shared::boot::boot_info::HHDM_BASE.0;
+
+/// Top-half magic of the poison word: a client that faults on, or
+/// dumps, `0xDEAD...` is touching a quarantined (freed, not yet
+/// reallocated) frame.
+#[cfg(feature = "diag")]
+const POISON_MAGIC: u64 = 0xDEAD_0000_0000_0000;
+#[cfg(feature = "diag")]
+const POISON_MARK: u64 = 0x5A;
+
+/// Deterministic poison word: magic | pfn[31:0] | tag | marker. The low
+/// 32 pfn bits cover every frame on any machine this kernel boots on;
+/// the full pfn is printed from the quarantine entry regardless.
+#[cfg(feature = "diag")]
+#[inline]
+fn poison_word(pfn: u64, tag: u8) -> u64 {
+    POISON_MAGIC | ((pfn & 0xFFFF_FFFF) << 16) | (((tag as u64) & 0xFF) << 8) | POISON_MARK
+}
+
+#[cfg(feature = "diag")]
+fn free_tag_name(tag: u8) -> &'static str {
+    match tag {
+        FREE_TAG_DSO_EVICT => "DSO_EVICT",
+        FREE_TAG_DEFERRED_FILE_PUT => "DEFERRED_FILE_PUT",
+        FREE_TAG_ANON_UNMAP => "ANON_UNMAP",
+        FREE_TAG_PT_FREE => "PT_FREE",
+        FREE_TAG_KERNEL_STACK => "KERNEL_STACK",
+        FREE_TAG_SLAB => "SLAB",
+        _ => "OTHER",
+    }
+}
+
+#[cfg(feature = "diag")]
+#[derive(Clone, Copy)]
+struct QuarantineEntry {
+    pfn: u64,
+    tag: u8,
+}
+
+#[cfg(feature = "diag")]
+const QUARANTINE_EMPTY: QuarantineEntry = QuarantineEntry { pfn: 0, tag: 0 };
+
+#[cfg(feature = "diag")]
+struct Quarantine {
+    head: usize,
+    len: usize,
+    entries: [QuarantineEntry; QUARANTINE_SLOTS],
+}
+
+/// Global FIFO of poisoned frames. Entries keep the PCP-resident shape
+/// (ALLOC / in_pcp=1 / refcount 0, on no allocator list), so every
+/// existing guard -- put_page ignoring resident frames, the in_pcp
+/// double-free claim -- keeps treating them as "free but not reusable".
+#[cfg(feature = "diag")]
+static QUARANTINE: crate::sync::spinlock::SpinLock<Quarantine> =
+    crate::sync::spinlock::SpinLock::new(Quarantine {
+        head: 0,
+        len: 0,
+        entries: [QUARANTINE_EMPTY; QUARANTINE_SLOTS],
+    });
+
+#[cfg(feature = "diag")]
+static Q_DEPTH: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static Q_PUSHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static Q_ALLOCED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static Q_RELEASED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static Q_CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Fill the whole 4 KiB frame through its HHDM alias with the poison
+/// word. Volatile stores: the fill must not be optimized away and must
+/// stay ordered before the queue publish (the queue lock release
+/// orders it for a pop on another CPU).
+#[cfg(feature = "diag")]
+fn poison_frame(pfn: u64, tag: u8) {
+    let base = (HHDM + (pfn << 12)) as *mut u64;
+    let w = poison_word(pfn, tag);
+    for i in 0..512usize {
+        // SAFETY: HHDM maps all RAM (AGENTS §16.5) and the frame is
+        // exclusively owned by the quarantine here (in_pcp claim held,
+        // on no allocator list, no live reference); a raw u64-aligned
+        // volatile store at word i stays inside the frame.
+        unsafe { core::ptr::write_volatile(base.add(i), w) };
+    }
+}
+
+/// Verify every word of a quarantined frame; panics with a live-mapping
+/// scan on the first mismatch.
+#[cfg(feature = "diag")]
+fn verify_quarantine_poison(pfn: u64, tag: u8) {
+    let base = (HHDM + (pfn << 12)) as *const u64;
+    let expected = poison_word(pfn, tag);
+    for i in 0..512usize {
+        // SAFETY: as `poison_frame` -- the frame is quarantine-owned and
+        // nothing else may write it legitimately; the volatile read
+        // observes any foreign store.
+        let actual = unsafe { core::ptr::read_volatile(base.add(i)) };
+        if actual != expected {
+            report_poison_mismatch(pfn, tag, i, expected, actual);
+        }
+    }
+}
+
+/// Push a freed frame (already in PCP-resident shape) onto the FIFO after
+/// poisoning it. Returns the evicted oldest entry when the FIFO was full;
+/// the caller owns its verification and release (to buddy under FRAME, to
+/// the PCP otherwise).
+#[cfg(feature = "diag")]
+fn quarantine_push(pfn: u64, tag: u8) -> Option<(u64, u8)> {
+    poison_frame(pfn, tag);
+    let mut evicted = None;
+    {
+        let mut q = QUARANTINE.lock();
+        if q.len == QUARANTINE_SLOTS {
+            let e = q.entries[q.head];
+            evicted = Some((e.pfn, e.tag));
+            q.head = (q.head + 1) % QUARANTINE_SLOTS;
+            q.len -= 1;
+        }
+        let tail = (q.head + q.len) % QUARANTINE_SLOTS;
+        q.entries[tail] = QuarantineEntry { pfn, tag };
+        q.len += 1;
+        Q_DEPTH.store(q.len as u64, core::sync::atomic::Ordering::Relaxed);
+        Q_PUSHED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    evicted
+}
+
+/// Pop the oldest quarantined frame. The caller must verify and then
+/// either hand it out or release it.
+#[cfg(feature = "diag")]
+fn quarantine_pop() -> Option<(u64, u8)> {
+    let mut q = QUARANTINE.lock();
+    if q.len == 0 {
+        return None;
+    }
+    let e = q.entries[q.head];
+    q.head = (q.head + 1) % QUARANTINE_SLOTS;
+    q.len -= 1;
+    Q_DEPTH.store(q.len as u64, core::sync::atomic::Ordering::Relaxed);
+    Some((e.pfn, e.tag))
+}
+
+/// Allocation hook (from `pcp_alloc_one`, no lock held): pop the oldest
+/// quarantined frame, verify its poison and hand it out with the same
+/// owner-reference shape as `pcp_pop_one`.
+#[cfg(feature = "diag")]
+fn quarantine_alloc_one() -> Option<PhysAddr> {
+    let (pfn, tag) = quarantine_pop()?;
+    verify_quarantine_poison(pfn, tag);
+    if let Some(m) = meta_of(pfn as usize) {
+        // Store the owner reference BEFORE clearing residency so no
+        // observer sees the transient refcount=0/in_pcp=0 window
+        // (same argument as pcp_pop_one).
+        m.refcount.store(1, core::sync::atomic::Ordering::Relaxed);
+        m.in_pcp.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    Q_ALLOCED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Some(PhysAddr(pfn << 12))
+}
+
+/// Release a verified quarantined frame back into this CPU's PCP (the
+/// PCP-resident shape is already set: ALLOC / in_pcp=1 / rc=0). Called
+/// with NO PCP and NO FRAME_ALLOCATOR lock held.
+#[cfg(feature = "diag")]
+fn quarantine_release_to_pcp(pfn: u64) {
+    let phys = pfn << 12;
+    let Some(pcp) = my_pcp() else {
+        crate::memory::FRAME_ALLOCATOR.lock().buddy_drain_one(phys);
+        return;
+    };
+    let mut drain = [0u64; PCP_DRAIN];
+    let mut nd = 0usize;
+    {
+        let mut p = pcp.lock();
+        if p.n == PCP_HIGH {
+            for _ in 0..PCP_DRAIN {
+                p.n -= 1;
+                drain[nd] = p.pfns[p.n];
+                nd += 1;
+            }
+        }
+        let idx = p.n;
+        p.pfns[idx] = phys;
+        p.n += 1;
+        PCP_CACHED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if nd > 0 {
+            PCP_DRAIN_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            PCP_DRAIN_PAGES.fetch_add(nd as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Q_RELEASED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    drain_order0_to_buddy(&drain[..nd]);
+}
+
+/// One-line quarantine summary for OOM/stats dumps.
+#[cfg(feature = "diag")]
+pub fn print_quarantine_stats() {
+    use core::sync::atomic::Ordering::Relaxed;
+    crate::dprintln!(
+        "[frameq] slots={} depth={} pushed={} alloced={} released={} caught={}",
+        QUARANTINE_SLOTS,
+        Q_DEPTH.load(Relaxed),
+        Q_PUSHED.load(Relaxed),
+        Q_ALLOCED.load(Relaxed),
+        Q_RELEASED.load(Relaxed),
+        Q_CAUGHT.load(Relaxed)
+    );
+}
+
+// -- live-PML4 scan (panic path, read-only, best effort) --
+
+#[cfg(feature = "diag")]
+const PTE_PRESENT: u64 = 1;
+#[cfg(feature = "diag")]
+const PTE_HUGE: u64 = 1 << 7;
+#[cfg(feature = "diag")]
+const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000;
+#[cfg(feature = "diag")]
+const PTE_ADDR_1G: u64 = 0x000f_ffff_c000_0000;
+#[cfg(feature = "diag")]
+const PTE_ADDR_2M: u64 = 0x000f_ffff_ffe0_0000;
+
+/// NPAGES (published PageMeta coverage bound), read without creating a
+/// reference to the mutable static. None before init.
+#[cfg(feature = "diag")]
+fn meta_npages() -> Option<usize> {
+    // SAFETY: NPAGES is written exactly once during single-core init
+    // and never changes afterwards (see meta_of); addr_of! only reads.
+    let n = unsafe { core::ptr::addr_of!(NPAGES).read() };
+    if n == 0 { None } else { Some(n) }
+}
+
+/// Is `va` inside the HHDM direct map of RAM? That mapping is a
+/// permanent, legitimate alias of every physical frame, so a scan for
+/// stale mappings must ignore it -- otherwise every freed frame would
+/// "still be mapped" and the diagnostic would be useless.
+#[cfg(feature = "diag")]
+fn hhdm_covers(va: u64) -> bool {
+    match meta_npages() {
+        Some(np) => va >= HHDM && va - HHDM < (np as u64) * PAGE_SIZE,
+        None => false,
+    }
+}
+
+/// Walk one PML4 and report every present leaf -- 4K, 2M or 1G -- that
+/// maps `target_phys`. `user_only` scans just the user half (0..256):
+/// every Process PML4 shares the kernel half with the current address
+/// space (entries 256..512 are copied at creation), so scanning it once
+/// is enough and avoids one duplicate report per process. The HHDM
+/// direct map is skipped per hit (it legitimately aliases all RAM).
+/// Read-only: leaf addresses are compared, never dereferenced, and
+/// every intermediate table address is bounds-checked against PageMeta
+/// coverage before it is read. `budget` bounds the leaf-level volatile
+/// reads so a panic on a huge address space stays bounded. Returns the
+/// number of hits.
+#[cfg(feature = "diag")]
+fn scan_one_pml4(cr3: u64, target_phys: u64, pid: u64, user_only: bool, budget: &mut u64) -> u32 {
+    if cr3 == 0 || meta_of((cr3 >> 12) as usize).is_none() {
+        return 0;
+    }
+    let mut hits = 0u32;
+    let entries = if user_only { 256 } else { 512 };
+    // SAFETY: cr3 is a live PML4 (the current CR3, or a Process's cr3 read
+    // while its lock is held via try_lock); HHDM maps all RAM (AGENTS
+    // §16.5); every table address comes from a present entry and is
+    // bounds-checked against PageMeta coverage before being read; only
+    // present entries are followed; leaf addresses are compared, never
+    // dereferenced. A torn table read under panic can only miss a hit,
+    // never write or fault on an unchecked address.
+    unsafe {
+        let pml4 = (cr3 + HHDM) as *const u64;
+        for i in 0..entries {
+            if *budget == 0 {
+                return hits;
+            }
+            let e1 = core::ptr::read_volatile(pml4.add(i));
+            if e1 & PTE_PRESENT == 0 {
+                continue;
+            }
+            let t2 = e1 & PTE_ADDR;
+            if meta_of((t2 >> 12) as usize).is_none() {
+                continue;
+            }
+            let pdpt = (t2 + HHDM) as *const u64;
+            for j in 0..512usize {
+                let e2 = core::ptr::read_volatile(pdpt.add(j));
+                if e2 & PTE_PRESENT == 0 {
+                    continue;
+                }
+                let va2 = ((i as u64) << 39) | ((j as u64) << 30);
+                if e2 & PTE_HUGE != 0 {
+                    let base = e2 & PTE_ADDR_1G;
+                    let va_hit = va2 + (target_phys.wrapping_sub(base));
+                    if target_phys >= base && target_phys - base < (1 << 30) && !hhdm_covers(va_hit)
+                    {
+                        hits += 1;
+                        crate::dprintln!(
+                            "[frameq] hit cr3={:#x} pid={} kind=1G va={:#x} base={:#x} flags={:#x}",
+                            cr3,
+                            pid,
+                            va_hit,
+                            base,
+                            e2 & !PTE_ADDR
+                        );
+                    }
+                    continue;
+                }
+                let t3 = e2 & PTE_ADDR;
+                if meta_of((t3 >> 12) as usize).is_none() {
+                    continue;
+                }
+                let pd = (t3 + HHDM) as *const u64;
+                for k in 0..512usize {
+                    let e3 = core::ptr::read_volatile(pd.add(k));
+                    if e3 & PTE_PRESENT == 0 {
+                        continue;
+                    }
+                    let va3 = va2 | ((k as u64) << 21);
+                    if e3 & PTE_HUGE != 0 {
+                        let base = e3 & PTE_ADDR_2M;
+                        let va_hit = va3 + (target_phys.wrapping_sub(base));
+                        if target_phys >= base
+                            && target_phys - base < (1 << 21)
+                            && !hhdm_covers(va_hit)
+                        {
+                            hits += 1;
+                            crate::dprintln!(
+                                "[frameq] hit cr3={:#x} pid={} kind=2M va={:#x} base={:#x} flags={:#x}",
+                                cr3,
+                                pid,
+                                va_hit,
+                                base,
+                                e3 & !PTE_ADDR
+                            );
+                        }
+                        continue;
+                    }
+                    let t4 = e3 & PTE_ADDR;
+                    if meta_of((t4 >> 12) as usize).is_none() {
+                        continue;
+                    }
+                    let pt = (t4 + HHDM) as *const u64;
+                    for l in 0..512usize {
+                        if *budget == 0 {
+                            return hits;
+                        }
+                        *budget -= 1;
+                        let e4 = core::ptr::read_volatile(pt.add(l));
+                        if e4 & PTE_PRESENT == 0 {
+                            continue;
+                        }
+                        let va4 = va3 | ((l as u64) << 12);
+                        if e4 & PTE_ADDR == target_phys & PTE_ADDR && !hhdm_covers(va4) {
+                            hits += 1;
+                            crate::dprintln!(
+                                "[frameq] hit cr3={:#x} pid={} kind=4K va={:#x} flags={:#x} raw={:#x}",
+                                cr3,
+                                pid,
+                                va4,
+                                e4 & !PTE_ADDR,
+                                e4
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Scan the current address space plus a fixed-size snapshot of the process
+/// table (try_lock only -- never blocks under panic), reporting every live
+/// mapping of `target_phys`.
+#[cfg(feature = "diag")]
+fn scan_all_live_pml4s(target_phys: u64) -> u32 {
+    let mut hits = 0u32;
+    let mut budget = 8_000_000u64;
+    let cr3 = crate::arch::x86_64::cpu::read_cr3().as_u64();
+    hits += scan_one_pml4(cr3, target_phys, 0, false, &mut budget);
+    // Snapshot (pid, cr3) under try_locks, then scan with nothing held:
+    // the print path must never run under a process/table lock. Shared
+    // PML4s (CLONE_VM/vfork siblings) are recorded once.
+    const MAX_PROCS: usize = 64;
+    let mut pids = [0u64; MAX_PROCS];
+    let mut cr3s = [0u64; MAX_PROCS];
+    let mut n = 0usize;
+    match crate::tasks::PROCESS_TABLE.try_lock() {
+        Some(table) => {
+            for (&pid, proc) in table.iter() {
+                if n == MAX_PROCS {
+                    break;
+                }
+                if let Some(p) = proc.try_lock() {
+                    let pc = p.cr3.as_u64();
+                    if pc != cr3 && !cr3s[..n].contains(&pc) {
+                        pids[n] = pid;
+                        cr3s[n] = pc;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        None => crate::dprintln!("[frameq] PROCESS_TABLE busy: process scan skipped"),
+    }
+    for i in 0..n {
+        hits += scan_one_pml4(cr3s[i], target_phys, pids[i], true, &mut budget);
+    }
+    crate::dprintln!(
+        "[frameq] live-scan current_cr3={:#x} procs={} hits={} budget_left={}",
+        cr3,
+        n,
+        hits,
+        budget
+    );
+    hits
+}
+
+/// Panic report for a poison mismatch: prints pfn/phys/tag/word/expected/
+/// actual, then the live-mapping scan, then panics. Allocation-free.
+#[cfg(feature = "diag")]
+fn report_poison_mismatch(pfn: u64, tag: u8, word: usize, expected: u64, actual: u64) -> ! {
+    Q_CAUGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::dprintln!(
+        "[frameq] POISON MISMATCH pfn={} phys={:#x} tag={}({}) word={}/512 expected={:#x} actual={:#x}",
+        pfn,
+        pfn << 12,
+        tag,
+        free_tag_name(tag),
+        word,
+        expected,
+        actual
+    );
+    let hits = scan_all_live_pml4s(pfn << 12);
+    if hits == 0 {
+        crate::dprintln!(
+            "[frameq] no live PTE maps this frame: stale TLB entry or wild write (not a mapped premature free)"
+        );
+    } else {
+        crate::dprintln!(
+            "[frameq] {} live PTE(s) still map this frame: premature free while mapped",
+            hits
+        );
+    }
+    panic!(
+        "[frameq] poison mismatch pfn={} tag={} word={} expected={:#x} actual={:#x} live_hits={}",
+        pfn, tag, word, expected, actual, hits
+    );
 }

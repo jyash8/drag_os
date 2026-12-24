@@ -1,5 +1,5 @@
 use alloc::collections::{BTreeMap, VecDeque};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

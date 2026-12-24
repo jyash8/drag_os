@@ -1,7 +1,7 @@
 //! Audio Drivers and Infrastructure for Drag OS (PC Speaker, AC97, Intel HDA)
 
 pub mod pcspeaker {
-    use crate::arch::x86_64::io::{inb, outb};
+    use crate::arch::{Arch, Current};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     const PIT_BASE_FREQ: u32 = 1193182;
@@ -30,15 +30,15 @@ pub mod pcspeaker {
 
         unsafe {
             // Set PIT channel 2 to mode 3 (square wave generator)
-            outb(PIT_COMMAND_PORT, 0xB6);
+            Current::outb(PIT_COMMAND_PORT, 0xB6);
             // Set low byte and high byte of divisor
-            outb(PIT_CHANNEL2_PORT, (divisor & 0xFF) as u8);
-            outb(PIT_CHANNEL2_PORT, ((divisor >> 8) & 0xFF) as u8);
+            Current::outb(PIT_CHANNEL2_PORT, (divisor & 0xFF) as u8);
+            Current::outb(PIT_CHANNEL2_PORT, ((divisor >> 8) & 0xFF) as u8);
 
             // Enable speaker output (bits 0 and 1 on port 0x61)
-            let tmp = inb(SPEAKER_PORT);
+            let tmp = Current::inb(SPEAKER_PORT);
             if (tmp & 0x03) != 0x03 {
-                outb(SPEAKER_PORT, tmp | 0x03);
+                Current::outb(SPEAKER_PORT, tmp | 0x03);
             }
         }
     }
@@ -47,8 +47,8 @@ pub mod pcspeaker {
     pub fn stop_tone() {
         BEEP_OFF_TICK.store(0, Ordering::Relaxed);
         unsafe {
-            let tmp = inb(SPEAKER_PORT);
-            outb(SPEAKER_PORT, tmp & !0x03);
+            let tmp = Current::inb(SPEAKER_PORT);
+            Current::outb(SPEAKER_PORT, tmp & !0x03);
         }
     }
 
@@ -82,9 +82,24 @@ pub mod pcspeaker {
 }
 
 pub mod ac97 {
-    use crate::arch::sync::spinlock::SpinLock;
-    use crate::arch::x86_64::io::{inb, inw, outb, outw, outl};
+    use crate::arch::{Arch, Current};
+    use crate::sync::spinlock::SpinLock;
+    // arch-seam: inw/outw are not on trait Arch.
+    use crate::arch::x86_64::io::{inw, outw};
     use crate::arch::x86_64::pci::PciAddress;
+
+    #[inline]
+    unsafe fn inb(port: u16) -> u8 {
+        unsafe { Current::inb(port) }
+    }
+    #[inline]
+    unsafe fn outb(port: u16, val: u8) {
+        unsafe { Current::outb(port, val) }
+    }
+    #[inline]
+    unsafe fn outl(port: u16, val: u32) {
+        unsafe { Current::outl(port, val) }
+    }
     use crate::memory::FRAME_ALLOCATOR;
     use core::sync::atomic::AtomicBool;
     use shared::boot::boot_info::HHDM_BASE;
@@ -2107,8 +2122,8 @@ pub mod hda {
         })
     }
 
-    pub static GLOBAL_HDA: crate::arch::sync::spinlock::SpinLock<Option<HdaDriver>> =
-        crate::arch::sync::spinlock::SpinLock::new(None);
+    pub static GLOBAL_HDA: crate::sync::spinlock::SpinLock<Option<HdaDriver>> =
+        crate::sync::spinlock::SpinLock::new(None);
     pub static HDA_PRESENT: AtomicBool = AtomicBool::new(false);
 }
 

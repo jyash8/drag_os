@@ -1,7 +1,8 @@
 use alloc::{collections::VecDeque, format, sync::Arc};
 
 use crate::{
-    arch::{sync::spinlock::SpinLock, x86_64::syscalls},
+    syscalls,
+    sync::spinlock::SpinLock,
     tasks::{PendingBlock, block_current_thread, wake_pipe_waiters},
 };
 
@@ -107,10 +108,10 @@ impl PipeBuffer {
         // userspace argument (release builds would wrap silently).
         let rounded = match want.div_ceil(4096).checked_mul(4096) {
             Some(v) => v,
-            None => return Err(crate::arch::x86_64::syscalls::EINVAL),
+            None => return Err(crate::errno::sys::EINVAL),
         };
         if rounded < PIPE_BUF || rounded > PIPE_MAX_SIZE || rounded < self.buffer.len() {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         self.capacity = rounded;
         Ok(rounded)
@@ -189,7 +190,19 @@ pub trait FileNode: Send + Sync {
     /// window in which the entry exists with the wrong owner or mode.
     fn create(&self, name: &str, is_dir: bool, mode: u32, uid: u32, gid: u32) -> Result<Arc<dyn FileNode>, u64>;
     fn truncate(&self, size: usize) -> Result<(), u64>;
-    fn stat(&self) -> crate::arch::x86_64::syscalls::Stat;
+    fn stat(&self) -> crate::syscalls::Stat;
+    /// Filesystem statistics for `statfs(2)`/`fstatfs(2)` (FS-M5).
+    ///
+    /// The default describes this inode's filesystem from its `stat`:
+    /// real block size and device identity, but no block accounting. A
+    /// filesystem whose superblock counts blocks/inodes overrides this on
+    /// its mount root (ext4 does in `fs/mount.rs::root_statfs`); a
+    /// pseudo filesystem keeps the honest zero-block default. Returning
+    /// zero counts is deliberate: the previous ABI answer was a
+    /// fabricated geometry (1M blocks, half free) for every mount.
+    fn statfs(&self) -> FsStats {
+        FsStats::for_stat(&self.stat())
+    }
     fn is_dir(&self) -> bool;
     fn size(&self) -> usize;
     /// Returns `(name, is_dir)` for each directory entry.
@@ -230,22 +243,22 @@ pub trait FileNode: Send + Sync {
             .collect())
     }
     /// Remove a child entry (directories must be empty). Default unsupported.
-    fn unlink(&self, _name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
-    fn rename(&self, _new_name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
-    fn rename_child(&self, _old_name: &str, _new_name: &str) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
-    fn link(&self, _name: &str, _target: alloc::sync::Arc<dyn FileNode>) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    fn unlink(&self, _name: &str) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
+    fn rename(&self, _new_name: &str) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
+    fn rename_child(&self, _old_name: &str, _new_name: &str) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
+    fn link(&self, _name: &str, _target: alloc::sync::Arc<dyn FileNode>) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
     /// Downcast hook for filesystems that need their concrete node type
     /// (tmpfs hardlink recovery). Default: opaque unit.
     fn as_any(&self) -> &dyn core::any::Any {
         static UNIT: () = ();
         &UNIT
     }
-    fn symlink(&self, _name: &str, _target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    fn symlink(&self, _name: &str, _target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> { Err(crate::errno::sys::ENOSYS) }
     /// Create a FIFO (named pipe) child. `mode` is the umasked permission
     /// bits only; the implementation supplies the `S_IFIFO` type bits.
     /// `uid`/`gid` are the owner, as with `create`.
     fn create_fifo(&self, _name: &str, _mode: u32, _uid: u32, _gid: u32) -> Result<alloc::sync::Arc<dyn FileNode>, u64> {
-        Err(crate::arch::x86_64::syscalls::ENOSYS)
+        Err(crate::errno::sys::ENOSYS)
     }
     /// True if this inode is a FIFO (named pipe).
     ///
@@ -261,22 +274,107 @@ pub trait FileNode: Send + Sync {
             None
         }
     }
-    fn chmod(&self, _mode: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
-    fn chown(&self, _uid: u32, _gid: u32) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    fn chmod(&self, _mode: u32) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
+    fn chown(&self, _uid: u32, _gid: u32) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
     /// Set atime/mtime (`utimensat`). `None` = leave unchanged (UTIME_OMIT);
     /// the syscall layer resolves UTIME_NOW to a concrete time first.
     /// Default: EPERM (procfs/sysfs/dev nodes have no settable times).
     fn set_times(&self, _atime: Option<(i64, u32)>, _mtime: Option<(i64, u32)>) -> Result<(), u64> {
-        Err(crate::arch::x86_64::syscalls::EPERM)
+        Err(crate::errno::sys::EPERM)
     }
-    fn read_link(&self) -> Result<alloc::string::String, u64> { Err(crate::arch::x86_64::syscalls::EINVAL) }
+    fn read_link(&self) -> Result<alloc::string::String, u64> { Err(crate::errno::sys::EINVAL) }
     /// Stable identity for the DSO cache. Default 0 = not cacheable.
     fn cache_id(&self) -> u64 { 0 }
 
     /// Parent-directory handle exposed by VFAT for cross-directory moves.
     fn vfat_dir_cluster(&self) -> Option<u32> { None }
     fn vfat_fs_ptr(&self) -> u64 { 0 }
-    fn rename_with_target_parent(&self, _new_name: &str, _target_parent_cluster: Option<u32>) -> Result<(), u64> { Err(crate::arch::x86_64::syscalls::ENOSYS) }
+    fn rename_with_target_parent(&self, _new_name: &str, _target_parent_cluster: Option<u32>) -> Result<(), u64> { Err(crate::errno::sys::ENOSYS) }
+}
+
+/// Filesystem statistics: the kernel-side shape of `statfs(2)`/`fstatfs(2)`.
+///
+/// The field names are Linux's `struct kstatfs`, so a filesystem's
+/// accounting reads the same as the on-disk superblock fields it comes
+/// from. `f_fsid` carries the filesystem instance's raw `dev_t` (the same
+/// value its inodes report as `st_dev` -- see the device-id notes below);
+/// `to_statfs` is the single place it is split into the userspace ABI's
+/// opaque `[i32; 2]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsStats {
+    pub f_type: u64,
+    pub f_bsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: u64,
+    pub f_namelen: u64,
+    pub f_frsize: u64,
+    pub f_flags: u64,
+}
+
+impl FsStats {
+    /// A filesystem with no block accounting (pseudo filesystems): page-size
+    /// block granularity, the given type and device identity, every count
+    /// zero.
+    pub const fn pseudo(f_type: u64, f_fsid: u64) -> Self {
+        Self {
+            f_type,
+            f_bsize: 4096,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid,
+            f_namelen: 255,
+            f_frsize: 4096,
+            f_flags: 0,
+        }
+    }
+
+    /// Statistics derivable from one inode's `stat`: block size and device
+    /// identity are real, block/inode counts are unknown (zero).
+    ///
+    /// This is the `FileNode::statfs` default; a filesystem that can count
+    /// its blocks overrides that method instead of extending this guess.
+    pub fn for_stat(st: &crate::syscalls::Stat) -> Self {
+        let bsize = if st.st_blksize > 0 { st.st_blksize as u64 } else { 4096 };
+        Self {
+            f_type: 0,
+            f_bsize: bsize,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: st.st_dev,
+            f_namelen: 255,
+            f_frsize: bsize,
+            f_flags: 0,
+        }
+    }
+
+    /// Write out the userspace ABI struct (`struct statfs`, x86-64).
+    pub fn to_statfs(&self) -> crate::syscalls::fsio::Statfs {
+        let (major, minor) = decode_dev(self.f_fsid);
+        crate::syscalls::fsio::Statfs {
+            f_type: self.f_type,
+            f_bsize: self.f_bsize,
+            f_blocks: self.f_blocks,
+            f_bfree: self.f_bfree,
+            f_bavail: self.f_bavail,
+            f_files: self.f_files,
+            f_ffree: self.f_ffree,
+            f_fsid: [major as i32, minor as i32],
+            f_namelen: self.f_namelen,
+            f_frsize: self.f_frsize,
+            f_flags: self.f_flags,
+            f_spare: [0; 4],
+        }
+    }
 }
 
 #[repr(C, packed)]
@@ -288,6 +386,10 @@ pub struct EpollEvent {
 
 pub struct EpollInstance {
     pub interest: alloc::collections::BTreeMap<i32, EpollEvent>,
+    /// OpenFile Arc identity for each watched fd. Forked children share the
+    /// epoll instance and may close an inherited fd number after the parent
+    /// reused it for a different file; only remove the matching file.
+    pub interest_target: alloc::collections::BTreeMap<i32, usize>,
     pub last_reported_events: alloc::collections::BTreeMap<i32, EpollEvent>,
     /// Per-fd producer generations last reported, as (in_gen, out_gen)
     /// for EPOLLET (see `fd_edge_gens` in syscalls/epoll.rs). Cleared
@@ -526,14 +628,14 @@ pub enum VNode {
     /// paths (the evdev pattern). Direction rides in `sub.meta.stream`.
     SndPcmDevice { sub: Arc<crate::drivers::sound::pcm::Substream> },
     Epoll(Arc<SpinLock<EpollInstance>>),
-    UnixSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::SockInner>>),
-    InetSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::InetInner>>),
-    UdpSocket(Arc<SpinLock<crate::arch::x86_64::syscalls::net::UdpInner>>),
+    UnixSocket(Arc<SpinLock<crate::syscalls::net::SockInner>>),
+    InetSocket(Arc<SpinLock<crate::syscalls::net::InetInner>>),
+    UdpSocket(Arc<SpinLock<crate::syscalls::net::UdpInner>>),
     EventFd(Arc<SpinLock<EventFdState>>),
     TimerFd(Arc<SpinLock<TimerFdState>>),
     SignalFd(Arc<SpinLock<SignalFdState>>),
     /// seccomp USER_NOTIF listener fd (SECCOMP_FILTER_FLAG_NEW_LISTENER).
-    SeccompListener(Arc<crate::arch::x86_64::syscalls::seccomp::SeccompListener>),
+    SeccompListener(Arc<crate::syscalls::seccomp::SeccompListener>),
     Inotify(Arc<SpinLock<InotifyState>>),
     /// `/dev/fuse`: the FUSE (Filesystem in Userspace) communication channel.
     /// Userspace FUSE daemons open this device, then mount and serve a
@@ -643,7 +745,7 @@ impl VNode {
     pub fn rename(&self, new_name: &str) -> Result<(), u64> {
         match self {
             VNode::FsNode { node, .. } => node.rename(new_name),
-            _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+            _ => Err(crate::errno::sys::ENOSYS),
         }
     }
     /// Read the symlink target. For `VNode::Namespace`, returns `ns:[<id>]`.
@@ -662,19 +764,19 @@ impl VNode {
             VNode::Namespace(crate::fs::ns::NamespaceKind::Net(netns)) => {
                 Ok(format!("net:[{}]", netns.id))
             }
-            _ => Err(crate::arch::x86_64::syscalls::EINVAL),
+            _ => Err(crate::errno::sys::EINVAL),
         }
     }
     pub fn link(&self, name: &str, target: alloc::sync::Arc<dyn FileNode>) -> Result<(), u64> {
         match self {
             VNode::FsNode { node, .. } => node.link(name, target),
-            _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+            _ => Err(crate::errno::sys::ENOSYS),
         }
     }
     pub fn symlink(&self, name: &str, target_path: &str) -> Result<alloc::sync::Arc<dyn FileNode>, u64> {
         match self {
             VNode::FsNode { node, .. } => node.symlink(name, target_path),
-            _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+            _ => Err(crate::errno::sys::ENOSYS),
         }
     }
     pub fn chmod(&self, mode: u32) -> Result<(), u64> {
@@ -687,7 +789,7 @@ impl VNode {
                 pty.lock().mode = mode & 0o7777;
                 Ok(())
             }
-            _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+            _ => Err(crate::errno::sys::ENOSYS),
         }
     }
     pub fn chown(&self, uid: u32, gid: u32) -> Result<(), u64> {
@@ -704,7 +806,7 @@ impl VNode {
                 }
                 Ok(())
             }
-            _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+            _ => Err(crate::errno::sys::ENOSYS),
         }
     }
     /// Size of the file this node refers to, in bytes.
@@ -726,14 +828,30 @@ impl VNode {
             VNode::FsNode { node, .. } => node.truncate(size),
             // A pipe/FIFO endpoint has no file contents (Linux ftruncate on a
             // pipe returns EINVAL, not ENOSYS).
-            VNode::Pipe { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
-            _ => Err(crate::arch::x86_64::syscalls::ENOSYS),
+            VNode::Pipe { .. } => Err(crate::errno::sys::EINVAL),
+            _ => Err(crate::errno::sys::ENOSYS),
+        }
+    }
+
+    /// Filesystem statistics for this vnode (see `FileNode::statfs`).
+    ///
+    /// Only filesystem-backed nodes carry a filesystem. Synthetic device,
+    /// socket and pipe kinds answer with the anonymous-device pseudo shape;
+    /// the mount table, not the vnode, is the authority for their `statfs`,
+    /// so path-based callers resolve a mount first (`mount::statfs_for_path`).
+    pub fn statfs(&self) -> FsStats {
+        match self {
+            VNode::FsNode { node, .. } => node.statfs(),
+            // The initrd is a TAR served as VNode::Directory/InitrdFile; it
+            // has no block device of its own.
+            VNode::Directory { .. } => FsStats::pseudo(0, DEV_INITRD),
+            _ => FsStats::pseudo(0, DEV_ANON),
         }
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, u64> {
         if let VNode::UnixSocket(sock) = self {
-            return crate::arch::x86_64::syscalls::net::sock_read(
+            return crate::syscalls::net::sock_read(
                 sock,
                 buf,
                 false,
@@ -741,7 +859,7 @@ impl VNode {
             );
         }
         if let VNode::InetSocket(inet) = self {
-            return crate::arch::x86_64::syscalls::net::inet_read(
+            return crate::syscalls::net::inet_read(
                 inet,
                 buf,
                 false,
@@ -749,7 +867,7 @@ impl VNode {
             );
         }
         if let VNode::UdpSocket(udp) = self {
-            return crate::arch::x86_64::syscalls::net::udp_read(
+            return crate::syscalls::net::udp_read(
                 udp,
                 buf,
                 false,
@@ -801,7 +919,7 @@ impl VNode {
                             .read_sector(*start_sector + sector_offset, &mut bounce)
                             .is_err()
                         {
-                            return Err(crate::arch::x86_64::syscalls::EIO);
+                            return Err(crate::errno::sys::EIO);
                         }
 
                         buf[bytes_read..bytes_read + chunk]
@@ -811,7 +929,7 @@ impl VNode {
                     *cursor += bytes_read;
                     Ok(bytes_read)
                 } else {
-                    Err(crate::arch::x86_64::syscalls::EIO)
+                    Err(crate::errno::sys::EIO)
                 }
             }
             VNode::UsbBlockDevice { index, cursor } => {
@@ -820,7 +938,7 @@ impl VNode {
                         *cursor += n;
                         Ok(n)
                     }
-                    Err(_) => Err(crate::arch::x86_64::syscalls::EIO),
+                    Err(_) => Err(crate::errno::sys::EIO),
                 }
             }
             VNode::FsNode { node, cursor } => match node.read_at(*cursor, buf) {
@@ -830,16 +948,16 @@ impl VNode {
                 }
                 Err(e) => Err(e),
             },
-            VNode::SeccompListener(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            VNode::SeccompListener(_) => Err(crate::errno::sys::EINVAL),
             // signalfd reads are intercepted by epoll::try_read in the
             // sys_read path (record queue + blocking park live there,
             // like eventfd/timerfd); reaching this backstop is a bug in
             // the caller, never a zero-length EOF.
-            VNode::SignalFd(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            VNode::SignalFd(_) => Err(crate::errno::sys::EINVAL),
             // sync_file / syncobj files are poll+ioctl only (Linux fops
             // have no read/write); reads are EINVAL.
-            VNode::SyncFile { .. } | VNode::SyncObjFile { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
-            VNode::Directory { .. } => Err(crate::arch::x86_64::syscalls::EISDIR),
+            VNode::SyncFile { .. } | VNode::SyncObjFile { .. } => Err(crate::errno::sys::EINVAL),
+            VNode::Directory { .. } => Err(crate::errno::sys::EISDIR),
             VNode::DspAudioDevice => crate::drivers::audio::vfs_node::dsp_read(buf),
             VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::NullDevice | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::IoUring { .. } | VNode::DmaBuf(..) | VNode::FuseDevice => Ok(0),
             VNode::ZeroDevice => {
@@ -869,11 +987,11 @@ impl VNode {
             }
             VNode::PtyMaster(pty) => crate::fs::pty::pty_master_read(pty, buf, false),
             VNode::PtySlave(pty) => crate::fs::pty::pty_slave_read(pty, buf, false),
-            VNode::TtyDevice { .. } => crate::arch::x86_64::syscalls::read_stdin_internal(buf),
+            VNode::TtyDevice { .. } => crate::syscalls::read_stdin_internal(buf),
             VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } => {
                 // Unreachable: eventN opens are always wrapped in OpenFile and
                 // read via read_file (per-open stream). EAGAIN, never block.
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                return Err(crate::errno::sys::EAGAIN);
             }
             VNode::FbDevice { cursor } => {
                 let info = unsafe { crate::graphics::FRAMEBUFFER_INFO };
@@ -890,7 +1008,7 @@ impl VNode {
                     *cursor += to_copy;
                     Ok(to_copy)
                 } else {
-                    Err(crate::arch::x86_64::syscalls::ENOSYS)
+                    Err(crate::errno::sys::ENOSYS)
                 }
             }
             VNode::DrmDevice { .. } => {
@@ -899,25 +1017,25 @@ impl VNode {
                 let n = crate::drivers::drm::drain_events(buf);
                 if n == 0 {
                     // Non-blocking semantics; callers poll() first.
-                    return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                    return Err(crate::errno::sys::EAGAIN);
                 }
                 Ok(n)
             }
-            VNode::Namespace(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            VNode::Namespace(_) => Err(crate::errno::sys::EINVAL),
             // fs_context fds carry no data stream; Linux's fs_context file
             // operations answer ENODATA for read().
-            VNode::FsContext(_) => Err(crate::arch::x86_64::syscalls::ENODATA),
+            VNode::FsContext(_) => Err(crate::errno::sys::ENODATA),
             // A mount fd is control-only (statmount/mount_setattr); no read.
-            VNode::MountFd(_) => Err(crate::arch::x86_64::syscalls::EINVAL),
+            VNode::MountFd(_) => Err(crate::errno::sys::EINVAL),
         }
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, u64> {
         if let VNode::InetSocket(inet) = self {
-            return crate::arch::x86_64::syscalls::net::inet_write(inet, buf, false);
+            return crate::syscalls::net::inet_write(inet, buf, false);
         }
         if let VNode::UdpSocket(udp) = self {
-            return crate::arch::x86_64::syscalls::net::udp_write(udp, buf, false);
+            return crate::syscalls::net::udp_write(udp, buf, false);
         }
         match self {
             VNode::UnixSocket(_) => return Ok(0usize), // handled above
@@ -936,7 +1054,7 @@ impl VNode {
                         *cursor += n;
                         Ok(n)
                     }
-                    Err(_) => Err(crate::arch::x86_64::syscalls::EIO),
+                    Err(_) => Err(crate::errno::sys::EIO),
                 }
             }
             VNode::PcSpeakerDevice => crate::drivers::audio::vfs_node::pcspeaker_write(buf),
@@ -951,14 +1069,14 @@ impl VNode {
                     .map(|n| n as usize)
             }
             // ALSA control has no write side (snd_ctl_write does not exist).
-            VNode::SndControlDevice { .. } => Err(crate::arch::x86_64::syscalls::EINVAL),
+            VNode::SndControlDevice { .. } => Err(crate::errno::sys::EINVAL),
             VNode::TtyDevice { vt } => {
                 // Job control: a background process group writing the
                 // controlling terminal gets SIGTTOU and the write is dropped,
                 // rather than being allowed to paint over the foreground job.
                 // Checked here (not in sys_write) so it applies to every write
                 // route into a VT, including pty-backed sessions.
-                if !crate::arch::x86_64::syscalls::tty_write_permitted(*vt) {
+                if !crate::syscalls::tty_write_permitted(*vt) {
                     return Ok(0);
                 }
                 // Output belongs to the VT this descriptor names, not to
@@ -1037,11 +1155,11 @@ impl VNode {
                     *cursor += to_copy;
                     Ok(to_copy)
                 } else {
-                    Err(crate::arch::x86_64::syscalls::ENOSYS)
+                    Err(crate::errno::sys::ENOSYS)
                 }
             }
             VNode::NullDevice | VNode::ZeroDevice | VNode::RandomDevice => Ok(buf.len()), // writes to /dev/null, /dev/zero, /dev/urandom are discarded
-            _ => Err(crate::arch::x86_64::syscalls::EBADF), // Read-only or unsupported
+            _ => Err(crate::errno::sys::EBADF), // Read-only or unsupported
         }
     }
 
@@ -1056,6 +1174,14 @@ impl VNode {
             VNode::UnixSocket(_) => return 0, // not seekable
             VNode::InetSocket(_) | VNode::UdpSocket(_) | VNode::PtyMaster(_) | VNode::PtySlave(_) => return -29, // ESPIPE
             VNode::SerialDevice => return -29, // ESPIPE: a character device, not a file
+            // ESPIPE: a pipe is a byte stream with no file position. Returning
+            // success here broke bash's `read` builtin: it probes
+            // lseek(fd, 0, SEEK_CUR) to decide between unbuffered 1-byte reads
+            // and block reads + a compensating lseek(fd, -surplus, SEEK_CUR)
+            // push-back. A pipe answers 0 (seekable), so bash read a whole
+            // block and the push-back silently no-opped -- every line after
+            // the first was discarded, and the next read saw an empty pipe.
+            VNode::Pipe { .. } => return -29, // ESPIPE
             VNode::IoUring { .. } => return -29, // ESPIPE: a ring is not seekable
             VNode::SyncFile { .. } | VNode::SyncObjFile { .. } => return -29, // ESPIPE: poll/ioctl only
             VNode::DmaBuf(dma_buf) => {
@@ -1151,7 +1277,7 @@ impl VNode {
                     -1
                 }
             }
-            VNode::Directory { .. } | VNode::Pipe { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice { .. } | VNode::SndPcmDevice { .. } | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::SignalFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) | VNode::FsContext(_) | VNode::MountFd(_) => 0,
+            VNode::Directory { .. } | VNode::PcSpeakerDevice | VNode::DspAudioDevice | VNode::TtyDevice { .. } | VNode::InputEventDevice { .. } | VNode::InputMiceDevice { .. } | VNode::NullDevice | VNode::RandomDevice | VNode::ZeroDevice | VNode::DrmDevice { .. } | VNode::SndControlDevice { .. } | VNode::SndPcmDevice { .. } | VNode::Epoll(..) | VNode::EventFd(..) | VNode::TimerFd(..) | VNode::SignalFd(..) | VNode::Inotify(..) | VNode::FuseDevice | VNode::Namespace(_) | VNode::SeccompListener(_) | VNode::FsContext(_) | VNode::MountFd(_) => 0,
         }
     }
 
@@ -1384,10 +1510,22 @@ impl OpenFile {
     /// here so every entry point applies the same rule.
     pub fn require_data_access(&self) -> Result<(), u64> {
         if self.is_path_handle() {
-            Err(crate::arch::x86_64::syscalls::EBADF)
+            Err(crate::errno::sys::EBADF)
         } else {
             Ok(())
         }
+    }
+
+    /// Filesystem statistics for this open file (`fstatfs(2)`).
+    ///
+    /// Resolves through the vnode only. Re-resolving the remembered
+    /// `path` here would take the mount namespace -- and with it the
+    /// process lock -- while the caller already holds this file's lock;
+    /// `mount::statfs_for_path` is the path-based entry point, so a
+    /// caller that wants full mount flags can run it on `self.path`
+    /// before locking the fd.
+    pub fn statfs(&self) -> FsStats {
+        self.vnode.statfs()
     }
 }
 
@@ -1404,7 +1542,7 @@ impl OpenFile {
             return Self::drain_input_events(key, minor, buf, self.flags & 0o4000 != 0);
         }
         if let VNode::UnixSocket(sock) = &self.vnode {
-            return crate::arch::x86_64::syscalls::net::sock_read(
+            return crate::syscalls::net::sock_read(
                 sock,
                 buf,
                 self.flags & 0o4000 != 0,
@@ -1412,7 +1550,7 @@ impl OpenFile {
             );
         }
         if let VNode::InetSocket(inet) = &self.vnode {
-            return crate::arch::x86_64::syscalls::net::inet_read(
+            return crate::syscalls::net::inet_read(
                 inet,
                 buf,
                 self.flags & 0o4000 != 0,
@@ -1458,7 +1596,7 @@ impl OpenFile {
                 return Ok(read_bytes);
             }
             if nonblock {
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                return Err(crate::errno::sys::EAGAIN);
             }
             crate::tasks::block_current_thread(crate::tasks::PendingBlock::Input { reader: key, dev });
         }
@@ -1468,14 +1606,14 @@ impl OpenFile {
         // O_PATH handles have no data access (see `read` above).
         self.require_data_access()?;
         if let VNode::UnixSocket(sock) = &self.vnode {
-            return crate::arch::x86_64::syscalls::net::sock_write(
+            return crate::syscalls::net::sock_write(
                 sock,
                 buf,
                 self.flags & 0o4000 != 0,
             );
         }
         if let VNode::InetSocket(inet) = &self.vnode {
-            return crate::arch::x86_64::syscalls::net::inet_write(
+            return crate::syscalls::net::inet_write(
                 inet,
                 buf,
                 self.flags & 0o4000 != 0,
@@ -1565,13 +1703,13 @@ impl OpenFile {
                 Self::drain_input_events(key, minor, buf, nonblock)
             }
             VNode::UnixSocket(sock) => {
-                crate::arch::x86_64::syscalls::net::sock_read(&sock, buf, nonblock, false)
+                crate::syscalls::net::sock_read(&sock, buf, nonblock, false)
             }
             VNode::InetSocket(inet) => {
-                crate::arch::x86_64::syscalls::net::inet_read(&inet, buf, nonblock, false)
+                crate::syscalls::net::inet_read(&inet, buf, nonblock, false)
             }
             VNode::UdpSocket(udp) => {
-                crate::arch::x86_64::syscalls::net::udp_read(&udp, buf, nonblock)
+                crate::syscalls::net::udp_read(&udp, buf, nonblock)
             }
             VNode::SndPcmDevice { sub } => {
                 if sub.is_playback() {
@@ -1588,7 +1726,7 @@ impl OpenFile {
             // reached with a *fabricated* vnode: a program that probes for a
             // file and gets a directory handle back will loop forever on a
             // read that keeps returning 0.
-            VNode::Directory { .. } => Err(crate::arch::x86_64::syscalls::EISDIR),
+            VNode::Directory { .. } => Err(crate::errno::sys::EISDIR),
             VNode::PtyMaster(pty) => {
                 crate::fs::pty::pty_master_read(&pty, buf, nonblock)
             }
@@ -1600,7 +1738,7 @@ impl OpenFile {
                 // per read, so a process that opened /dev/tty0 follows the user
                 // across a VT switch. Reading drains only this VT's queue, which
                 // is what makes per-VT input independent.
-                crate::arch::x86_64::syscalls::read_tty_vt(vt, buf)
+                crate::syscalls::read_tty_vt(vt, buf)
             }
             VNode::Inotify(state) => {
                 crate::fs::inotify::read_events(&state, buf, nonblock)
@@ -1614,7 +1752,7 @@ impl OpenFile {
                 // creation, not by these open flags.)
                 const O_ACCMODE: u64 = 0o3;
                 if flags & O_ACCMODE == 1 /* O_WRONLY */ {
-                    return Err(crate::arch::x86_64::syscalls::EBADF);
+                    return Err(crate::errno::sys::EBADF);
                 }
                 // Sleeping-lock audit: never hold the OpenFile guard across
                 // vnode.read() -- FsNode read_at parks (ext4 SleepMutex/blk,
@@ -1652,13 +1790,13 @@ impl OpenFile {
                 VNode::write_pipe_impl(shared, end, nonblock, buf)
             }
             VNode::UnixSocket(sock) => {
-                crate::arch::x86_64::syscalls::net::sock_write(&sock, buf, nonblock)
+                crate::syscalls::net::sock_write(&sock, buf, nonblock)
             }
             VNode::InetSocket(inet) => {
-                crate::arch::x86_64::syscalls::net::inet_write(&inet, buf, nonblock)
+                crate::syscalls::net::inet_write(&inet, buf, nonblock)
             }
             VNode::UdpSocket(udp) => {
-                crate::arch::x86_64::syscalls::net::udp_write(&udp, buf, nonblock)
+                crate::syscalls::net::udp_write(&udp, buf, nonblock)
             }
             VNode::PtyMaster(pty) => {
                 crate::fs::pty::pty_master_write(&pty, buf, nonblock)
@@ -1681,7 +1819,7 @@ impl OpenFile {
                 // time but could still modify the file here).
                 const O_ACCMODE: u64 = 0o3;
                 if flags & O_ACCMODE == 0 /* O_RDONLY */ {
-                    return Err(crate::arch::x86_64::syscalls::EBADF);
+                    return Err(crate::errno::sys::EBADF);
                 }
                 // Sleeping-lock audit: same unlocked-clone dispatch as
                 // read_file (write_at parks likewise). O_APPEND applies
@@ -1700,6 +1838,300 @@ impl OpenFile {
                 r
             }
         }
+    }
+}
+
+// ── Extended attributes (xattr) ─────────────────────────────────────────────
+//
+// In-memory only: nothing is written to disk. The VFS "inode" is the
+// `FileNode` trait object, and most filesystems build a fresh node per
+// lookup (ext2/ext4), so the attributes cannot live on the concrete node:
+// they are kept in this table keyed by a stable per-inode identity
+// (`FileNode::cache_id`, falling back to stat's `(st_dev, st_ino)` pair).
+// An attribute set through one lookup is therefore visible through the
+// next, for as long as the kernel runs. A set is dropped when the inode's
+// last directory entry is removed (`xattr_forget`, called from unlink) so a
+// reused inode number cannot inherit stale attributes.
+//
+// Namespace policy mirrors Linux's `xattr_permission`/`xattr_resolve_name`
+// (`fs/xattr.c`): only `user.*` attributes are stored here. `trusted.*` and
+// `security.*` are privileged namespaces with no consumer in this kernel
+// (no LSM, no capability storage), `system.*` needs POSIX ACL support this
+// VFS does not have, and a name without a known prefix has no handler.
+
+/// Linux `XATTR_NAME_MAX`: longest accepted attribute name, in bytes.
+pub const XATTR_NAME_MAX: usize = 255;
+/// Linux `XATTR_SIZE_MAX`: largest single attribute value.
+pub const XATTR_SIZE_MAX: usize = 65536;
+/// Per-inode budget for the sum of every name and value. Linux's limit is
+/// filesystem-specific (one block on ext4); 128 KiB lets any single
+/// `XATTR_SIZE_MAX` value plus its name fit while bounding the table.
+pub const XATTR_TOTAL_MAX: usize = 128 * 1024;
+/// `setxattr(2)` flags (Linux uapi `<linux/xattr.h>`).
+pub const XATTR_CREATE: u32 = 0x1;
+pub const XATTR_REPLACE: u32 = 0x2;
+
+const XATTR_USER_PREFIX: &str = "user.";
+const XATTR_TRUSTED_PREFIX: &str = "trusted.";
+const XATTR_SECURITY_PREFIX: &str = "security.";
+const XATTR_SYSTEM_PREFIX: &str = "system.";
+
+/// Stable identity of one inode for xattr storage.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum XattrKey {
+    /// `FileNode::cache_id`: unique across mounted filesystems and never
+    /// reused within one (tmpfs counter, ext `(fs_id << 32) | ino`).
+    CacheId(u64),
+    /// `(st_dev, st_ino)` for inodes without a cache id (vfat's directory
+    /// slot). Only used when `st_ino` is non-zero -- a stat stub reporting
+    /// zeros everywhere would otherwise alias every node of that
+    /// filesystem into one bucket.
+    DevIno(u64, u64),
+}
+
+struct XattrSet {
+    map: alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>,
+    /// Sum of every stored name length and value length.
+    total: usize,
+}
+
+static XATTR_TABLE: SpinLock<alloc::collections::BTreeMap<XattrKey, Arc<SpinLock<XattrSet>>>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Identity of `node`'s inode for xattr storage, or `None` when it has no
+/// stable identity (pseudo-filesystem singletons): those answer
+/// EOPNOTSUPP, like Linux's pseudo filesystems do for user attributes.
+fn xattr_key(node: &dyn FileNode) -> Option<XattrKey> {
+    let id = node.cache_id();
+    if id != 0 {
+        return Some(XattrKey::CacheId(id));
+    }
+    let st = node.stat();
+    if st.st_ino != 0 {
+        Some(XattrKey::DevIno(st.st_dev, st.st_ino))
+    } else {
+        None
+    }
+}
+
+/// The store of `key`, looked up without creating it.
+fn xattr_lookup(key: XattrKey) -> Option<Arc<SpinLock<XattrSet>>> {
+    XATTR_TABLE.lock().get(&key).cloned()
+}
+
+/// The store of `key`, created on first write. Lock order is
+/// XATTR_TABLE -> XattrSet, never the reverse (the table guard is
+/// released before the set guard is taken).
+fn xattr_store(key: XattrKey) -> Arc<SpinLock<XattrSet>> {
+    let mut table = XATTR_TABLE.lock();
+    if let Some(s) = table.get(&key) {
+        return s.clone();
+    }
+    let s = Arc::new(SpinLock::new(XattrSet { map: alloc::collections::BTreeMap::new(), total: 0 }));
+    table.insert(key, s.clone());
+    s
+}
+
+/// Drop `node`'s xattr set. Called when the last directory entry goes away
+/// so a reused inode number starts clean.
+pub fn xattr_forget(node: &dyn FileNode) {
+    if let Some(key) = xattr_key(node) {
+        XATTR_TABLE.lock().remove(&key);
+    }
+}
+
+/// Whether any inode currently carries attributes. Lets the unlink path
+/// skip its cleanup lookup on the (usual) system where xattrs are unused.
+pub fn xattr_any() -> bool {
+    !XATTR_TABLE.lock().is_empty()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XattrNs {
+    User,
+    Trusted,
+    Security,
+    System,
+    Unknown,
+}
+
+fn xattr_ns(name: &str) -> XattrNs {
+    if name.starts_with(XATTR_USER_PREFIX) {
+        XattrNs::User
+    } else if name.starts_with(XATTR_TRUSTED_PREFIX) {
+        XattrNs::Trusted
+    } else if name.starts_with(XATTR_SECURITY_PREFIX) {
+        XattrNs::Security
+    } else if name.starts_with(XATTR_SYSTEM_PREFIX) {
+        XattrNs::System
+    } else {
+        XattrNs::Unknown
+    }
+}
+
+/// Name validation shared by every op: Linux's `import_xattr_name`
+/// (ERANGE when empty or longer than `XATTR_NAME_MAX`) followed by
+/// `xattr_resolve_name`'s EINVAL for a bare prefix ("user.").
+fn xattr_check_name(name: &str) -> Result<(), u64> {
+    if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        return Err(crate::errno::sys::ERANGE);
+    }
+    if matches!(name, "user." | "trusted." | "security." | "system.") {
+        return Err(crate::errno::sys::EINVAL);
+    }
+    Ok(())
+}
+
+fn privileged() -> bool {
+    crate::fs::perm::current_creds()
+        .map(|c| c.cap_effective & crate::fs::perm::CAP_SYS_ADMIN != 0)
+        .unwrap_or(false)
+}
+
+/// Permission for a write (set/remove): Linux's `xattr_permission(...,
+/// MAY_WRITE)` plus the handler the VFS actually has.
+fn xattr_write_check(node: &dyn FileNode, name: &str) -> Result<(), u64> {
+    let st = node.stat();
+    let kind = st.st_mode & 0o170000;
+    match xattr_ns(name) {
+        XattrNs::User => {
+            // user.* only exists on regular files and directories; a
+            // symlink/device/socket is EPERM on write (Linux, verified).
+            if kind != 0o100000 && kind != 0o040000 {
+                return Err(crate::errno::sys::EPERM);
+            }
+            let Some(creds) = crate::fs::perm::current_creds() else {
+                return Err(crate::errno::sys::EPERM);
+            };
+            // Sticky directory: only the owner (or CAP_FOWNER) may write.
+            if kind == 0o040000
+                && st.st_mode & 0o1000 != 0
+                && creds.uid != st.st_uid
+                && creds.cap_effective & crate::fs::perm::CAP_FOWNER == 0
+            {
+                return Err(crate::errno::sys::EPERM);
+            }
+            let perms = crate::fs::perm::perms_of(node);
+            match crate::fs::perm::check(&perms, &creds, crate::fs::perm::Access::Write) {
+                crate::fs::perm::Decision::Allow => Ok(()),
+                _ => Err(crate::errno::sys::EACCES),
+            }
+        }
+        // Privileged namespaces: CAP_SYS_ADMIN is Linux's gate. Nothing
+        // here consumes them even then, so a privileged caller gets
+        // EOPNOTSUPP -- never a fake success.
+        XattrNs::Trusted | XattrNs::Security => {
+            if privileged() {
+                Err(crate::errno::sys::EOPNOTSUPP)
+            } else {
+                Err(crate::errno::sys::EPERM)
+            }
+        }
+        // system.* needs a filesystem handler (POSIX ACLs) that this VFS
+        // does not have; Linux answers EOPNOTSUPP there too.
+        XattrNs::System | XattrNs::Unknown => Err(crate::errno::sys::EOPNOTSUPP),
+    }
+}
+
+/// Permission for a read (get/list): Linux's `xattr_permission(...,
+/// MAY_READ)`.
+fn xattr_read_check(node: &dyn FileNode, name: &str) -> Result<(), u64> {
+    let st = node.stat();
+    let kind = st.st_mode & 0o170000;
+    match xattr_ns(name) {
+        XattrNs::User => {
+            if kind != 0o100000 && kind != 0o040000 {
+                // Nothing can be stored there (the write path refuses);
+                // Linux answers ENODATA for a read on such an inode.
+                return Err(crate::errno::sys::ENODATA);
+            }
+            let Some(creds) = crate::fs::perm::current_creds() else {
+                return Ok(());
+            };
+            let perms = crate::fs::perm::perms_of(node);
+            match crate::fs::perm::check(&perms, &creds, crate::fs::perm::Access::Read) {
+                crate::fs::perm::Decision::Allow => Ok(()),
+                _ => Err(crate::errno::sys::EACCES),
+            }
+        }
+        // Nothing privileged is stored here: a read is simply "no data"
+        // (Linux also answers ENODATA to an unprivileged trusted.* read).
+        XattrNs::Trusted | XattrNs::Security => Err(crate::errno::sys::ENODATA),
+        XattrNs::System | XattrNs::Unknown => Err(crate::errno::sys::EOPNOTSUPP),
+    }
+}
+
+/// `setxattr`/`fsetxattr` on `node`: store one attribute.
+pub fn xattr_set(node: &dyn FileNode, name: &str, value: &[u8], flags: u32) -> Result<(), u64> {
+    xattr_check_name(name)?;
+    if value.len() > XATTR_SIZE_MAX {
+        return Err(crate::errno::sys::E2BIG);
+    }
+    if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
+        return Err(crate::errno::sys::EINVAL);
+    }
+    xattr_write_check(node, name)?;
+    let key = xattr_key(node).ok_or(crate::errno::sys::EOPNOTSUPP)?;
+    let store = xattr_store(key);
+    let mut set = store.lock();
+    let old = set.map.get(name).map(|v| v.len());
+    if flags & XATTR_CREATE != 0 && old.is_some() {
+        return Err(crate::errno::sys::EEXIST);
+    }
+    if flags & XATTR_REPLACE != 0 && old.is_none() {
+        return Err(crate::errno::sys::ENODATA);
+    }
+    let base = set.total.saturating_sub(name.len() + old.unwrap_or(0));
+    let total = base + name.len() + value.len();
+    if total > XATTR_TOTAL_MAX {
+        return Err(crate::errno::sys::ENOSPC);
+    }
+    set.map.insert(alloc::string::String::from(name), alloc::vec::Vec::from(value));
+    set.total = total;
+    Ok(())
+}
+
+/// `getxattr`/`fgetxattr` on `node`; `ENODATA` when the attribute is absent.
+pub fn xattr_get(node: &dyn FileNode, name: &str) -> Result<alloc::vec::Vec<u8>, u64> {
+    xattr_check_name(name)?;
+    xattr_read_check(node, name)?;
+    let key = xattr_key(node).ok_or(crate::errno::sys::EOPNOTSUPP)?;
+    let Some(store) = xattr_lookup(key) else {
+        return Err(crate::errno::sys::ENODATA);
+    };
+    let set = store.lock();
+    match set.map.get(name) {
+        Some(v) => Ok(v.clone()),
+        None => Err(crate::errno::sys::ENODATA),
+    }
+}
+
+/// `listxattr`/`flistxattr` on `node`: stored names in deterministic order.
+pub fn xattr_list(node: &dyn FileNode) -> alloc::vec::Vec<alloc::string::String> {
+    let Some(key) = xattr_key(node) else {
+        return alloc::vec::Vec::new();
+    };
+    match xattr_lookup(key) {
+        Some(store) => store.lock().map.keys().cloned().collect(),
+        None => alloc::vec::Vec::new(),
+    }
+}
+
+/// `removexattr`/`fremovexattr` on `node`.
+pub fn xattr_remove(node: &dyn FileNode, name: &str) -> Result<(), u64> {
+    xattr_check_name(name)?;
+    xattr_write_check(node, name)?;
+    let key = xattr_key(node).ok_or(crate::errno::sys::EOPNOTSUPP)?;
+    let Some(store) = xattr_lookup(key) else {
+        return Err(crate::errno::sys::ENODATA);
+    };
+    let mut set = store.lock();
+    match set.map.remove(name) {
+        Some(v) => {
+            set.total = set.total.saturating_sub(name.len() + v.len());
+            Ok(())
+        }
+        None => Err(crate::errno::sys::ENODATA),
     }
 }
 

@@ -13,7 +13,9 @@
 //! `Substream::period_elapsed` from its interrupt handler whenever the
 //! position may have moved by a period. That fits both devices that report
 //! position by completing period-sized transfers (virtio-sound) and devices
-//! that expose a DMA position register (Intel HDA's LPIB).
+//! that expose a DMA position register (Intel HDA's LPIB). Period completions
+//! and xruns are also queued as PCM events (SNDRV_PCM_EVENT_*) that
+//! `Substream::read_event_into` drains.
 //!
 //! Locking: `st` (a spinlock, taken in interrupt context too) guards the
 //! runtime; `op` (a sleeping mutex) serialises process-context operations
@@ -21,12 +23,13 @@
 //! (`RtGuard`). Blocking waits (transfers, drain) release `op`, as Linux
 //! releases its stream lock, so DROP, STATUS or PAUSE from another thread
 //! are never held up by them.
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use crate::arch::sync::spinlock::{SpinLock, SpinLockGuard};
+use crate::sync::spinlock::{SpinLock, SpinLockGuard};
 use crate::errno::*;
 use crate::memory::FRAME_ALLOCATOR;
 use shared::boot::boot_info::HHDM_BASE;
@@ -57,6 +60,34 @@ pub const PAUSED: u32 = 6;
 pub const SUSPENDED: u32 = 7;
 pub const DISCONNECTED: u32 = 8;
 const STATE_NAMES: [&str; 9] = ["OPEN", "SETUP", "PREPARED", "RUNNING", "XRUN", "DRAINING", "PAUSED", "SUSPENDED", "DISCONNECTED"];
+
+// ---------------- PCM events ----------------
+//
+// A per-substream event FIFO, the PCM analogue of the control device's queue
+// (ctl.rs): the driver reports what happened to the stream (a completed
+// period, an xrun) and a reader drains it with `Substream::read_event_into`.
+// Linux has no such queue -- PCM state reaches user space through the mmap
+// status page and poll -- so these codes are DragOS-internal and claim no
+// Linux ioctl number (AGENTS.md §0). The VFS read arm for a PCM device is the
+// audio data transfer, not events, so no user-space read reaches the queue
+// yet; poll() reports queued events as readable, and the entry point is ready
+// for an event-read arm or an in-kernel consumer.
+/// A period completed: the device consumed (playback) or produced (capture)
+/// at least one period since the previous report.
+pub const SNDRV_PCM_EVENT_PERIOD_ELAPSED: u32 = 0x0001;
+/// The stream overran/underrun and moved to XRUN. Edge-triggered: queued
+/// exactly once per transition into XRUN.
+pub const SNDRV_PCM_EVENT_XRUN: u32 = 0x0002;
+/// One event on the wire: a little-endian `u32` code.
+pub const PCM_EVENT_SIZE: usize = 4;
+/// Event queue capacity. Past it period events coalesce -- one queued period
+/// event already tells the reader "at least one period elapsed", and the hw
+/// pointer carries the exact position -- while XRUN events are never
+/// coalesced away.
+const EVENT_QUEUE_MAX: usize = 64;
+/// Longest a blocking event read parks before giving up (ctl.rs's
+/// `EVENT_WAIT_NS` analogue): every wait in this kernel is bounded.
+const EVENT_WAIT_NS: u64 = 5_000_000_000;
 
 // ioctls (x86_64 numbers from <sound/asound.h>)
 const IOCTL_PVERSION: u32 = 0x80044100;
@@ -106,7 +137,8 @@ const PROT_WRITE: u32 = 2;
 /// The PCM data area is offset 0. The status and control records are refused
 /// with ENXIO: this runtime keeps them in kernel memory (`Rt`) and alsa-lib
 /// falls back to SYNC_PTR when their mmap fails, which is also why
-/// `INFO_MMAP` stays clear in the advertised info. Both the old and the new
+/// `INFO_MMAP` stays clear in the advertised info (and is masked off in
+/// `Substream::new` even if a backend sets it). Both the old and the new
 /// offset values are listed so the refusal is explicit for either alsa-lib
 /// vintage (asound.h picks old vs new by __KERNEL__).
 pub const MMAP_OFFSET_DATA: u64 = 0;
@@ -267,6 +299,10 @@ struct Rt {
     stop_pending: bool,
     /// waiters to wake once the lock is released (see `RtGuard`)
     wake: bool,
+    /// Queued PCM events (SNDRV_PCM_EVENT_*), FIFO for `read_event_into`.
+    events: VecDeque<u32>,
+    /// Period events merged into an already-queued one (diagnostic).
+    event_coalesced: u64,
     ring: Option<Arc<Ring>>,
     user_pversion: u32,
     owner_pid: i32,
@@ -278,7 +314,8 @@ impl Rt {
             tstamp_mode: 0, tstamp_type: 0, period_step: 1, avail_min: 1, start_threshold: 1, stop_threshold: 0, silence_threshold: 0,
             silence_size: 0, boundary: 0, hw_ptr: 0, appl_ptr: 0, hw_ptr_base: 0, hw_ptr_interrupt: 0, hw_ptr_wrap: 0, hw_ptr_ns: 0,
             hw_ptr_buffer_ns: 0, silence_start: 0, silence_filled: 0, avail_max: 0, overrange: 0, twake: 0, delay: 0, trigger_ns: 0,
-            tstamp_ns: 0, audio_tstamp_ns: 0, stop_pending: false, wake: false, ring: None, user_pversion: 0, owner_pid: 0 }
+            tstamp_ns: 0, audio_tstamp_ns: 0, stop_pending: false, wake: false, events: VecDeque::new(), event_coalesced: 0,
+            ring: None, user_pversion: 0, owner_pid: 0 }
     }
     fn frame_bytes(&self) -> usize { (self.frame_bits / 8) as usize }
     /// How long one wait for the device may take before it counts as
@@ -329,7 +366,15 @@ enum Woke { Ready, Again, State(u32) }
 
 impl Substream {
     pub fn new(meta: Meta, backend: Arc<dyn Backend>) -> Arc<Substream> {
-        let hw = backend.hw();
+        let mut hw = backend.hw();
+        // Never advertise mmap. Only the PCM data area has a kernel mapping
+        // helper (`Substream::mmap`), the status and control records are
+        // refused (MMAP_OFFSET_STATUS*/CONTROL* below), and even the data
+        // mapping has no VFS dispatch caller yet. INFO_MMAP would make
+        // `Constraints::complete` offer the MMAP_* access modes, which
+        // alsa-lib then fails to set up at the first status-page mmap; mask
+        // both bits here so no backend can advertise it by accident.
+        hw.info &= !(params::INFO_MMAP | params::INFO_MMAP_VALID);
         let mut constrs = Constraints::init();
         backend.constrain(&mut constrs);
         constrs.complete(&hw, backend.buffer_bytes_max());
@@ -471,10 +516,13 @@ impl Substream {
         }
         rt.wake = true;
     }
-    /// __snd_pcm_xrun
+    /// __snd_pcm_xrun. The XRUN event is edge-triggered: one per transition
+    /// into XRUN, so a second call while already there changes nothing.
     fn xrun(&self, rt: &mut Rt) {
+        if rt.state == OPEN || rt.state == XRUN { return; }
         if rt.tstamp_mode == TSTAMP_ENABLE { rt.tstamp_ns = self.now_ts(rt); }
         self.stop(rt, XRUN);
+        Self::push_event(rt, SNDRV_PCM_EVENT_XRUN);
     }
     /// Tell the driver about a stop decided earlier.
     fn flush_stop(&self) {
@@ -482,12 +530,118 @@ impl Substream {
         if pending { let _ = self.backend.trigger(Trigger::Stop); }
     }
 
+    // ---------------- PCM event queue ----------------
+
+    /// Queue one event at the back of the FIFO. Called with the runtime lock
+    /// held -- from `period_elapsed`/`xrun`, which can run in interrupt
+    /// context -- so it never sleeps and never blocks.
+    fn push_event(rt: &mut Rt, code: u32) {
+        let at = rt.events.len();
+        Self::push_event_at(rt, code, at);
+    }
+
+    /// Queue one event at logical position `at` (0..=len).
+    ///
+    /// The queue never loses an XRUN event. When it is full:
+    /// - a period event merges with an already-queued period event (one
+    ///   queued period already means "at least one period elapsed"; the hw
+    ///   pointer has the exact position), counted in `event_coalesced`;
+    /// - an XRUN event makes room by removing a queued period event,
+    ///   counted the same way. XRUN events themselves are never removed:
+    ///   in the pathological case of an unread all-XRUN queue it grows by
+    ///   one instead of dropping one.
+    fn push_event_at(rt: &mut Rt, code: u32, at: usize) {
+        let mut at = at.min(rt.events.len());
+        if rt.events.len() >= EVENT_QUEUE_MAX {
+            if let Some(i) = rt.events.iter().position(|e| *e == SNDRV_PCM_EVENT_PERIOD_ELAPSED) {
+                if code == SNDRV_PCM_EVENT_PERIOD_ELAPSED {
+                    rt.event_coalesced += 1;
+                    rt.wake = true;
+                    return;
+                }
+                let _ = rt.events.remove(i);
+                rt.event_coalesced += 1;
+                if i < at { at -= 1; }
+            }
+        }
+        rt.events.insert(at, code);
+        rt.wake = true;
+    }
+
+    /// Drain queued PCM events into `buf` in FIFO order: as many whole
+    /// little-endian `u32` codes as fit, `PCM_EVENT_SIZE` bytes each.
+    /// Returns the bytes written.
+    ///
+    /// An empty queue returns EAGAIN when `nonblock`; a blocking caller
+    /// parks (bounded by `EVENT_WAIT_NS`, in the core's 5 ms slices, so a
+    /// signal returns EINTR) and retries. No lock is held across the park:
+    /// the runtime lock is taken only to pop events and by the predicate.
+    ///
+    /// Reached from kernel diagnostics today: a PCM device's read(2) is the
+    /// audio data transfer, and no ioctl carries events (they are a
+    /// DragOS-internal extension, not ALSA ABI).
+    pub fn read_event_into(&self, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
+        let max = buf.len() / PCM_EVENT_SIZE;
+        if max == 0 { return Err(EINVAL); }
+        // One deadline for the whole blocking read: a stolen event must not
+        // extend the wait forever.
+        let deadline = now_ns() + EVENT_WAIT_NS;
+        loop {
+            let mut n = 0;
+            {
+                let mut rt = self.lock();
+                while n < max {
+                    let Some(ev) = rt.events.pop_front() else { break };
+                    let o = n * PCM_EVENT_SIZE;
+                    buf[o..o + PCM_EVENT_SIZE].copy_from_slice(&ev.to_le_bytes());
+                    n += 1;
+                }
+            }
+            if n > 0 { return Ok(n * PCM_EVENT_SIZE); }
+            if nonblock { return Err(EAGAIN); }
+            wait_until(&[&self.wq], Some(deadline), || {
+                // Scoped guard: no lock temporary may outlive its statement
+                // (AGENTS.md §16.12).
+                let empty = { self.st.lock().events.is_empty() };
+                if empty { None } else { Some(()) }
+            })?;
+        }
+    }
+
+    /// Diagnostics: (queued events, period events coalesced so far). Both
+    /// live in the runtime and reset when the substream is opened.
+    pub fn event_stats(&self) -> (usize, u64) {
+        let rt = self.lock();
+        (rt.events.len(), rt.event_coalesced)
+    }
+
     /// snd_pcm_period_elapsed, for drivers' interrupt handlers. Returns
     /// whether the stream is still running afterwards.
+    ///
+    /// A driver calls this when a period may have completed (and the drain
+    /// and transfer predicates call it to refresh the position). While the
+    /// stream runs, `update_hw_ptr0(in_irq = true)` reconciles the runtime hw
+    /// position with the device pointer and moves `hw_ptr_interrupt` to the
+    /// last completed period boundary; when a boundary was actually crossed,
+    /// one `SNDRV_PCM_EVENT_PERIOD_ELAPSED` is queued (the PCM analogue of
+    /// Linux's period wakeup; skipped under `INFO_NO_PERIOD_WAKEUP`). Gating
+    /// on the boundary keeps repeated position polls from queueing an event
+    /// each, and keeps a shared interrupt -- this is called for both
+    /// directions -- from reporting a period for the stream whose pointer
+    /// did not move. The event is inserted at the pre-update queue mark, so a
+    /// possible XRUN queued by the same update follows it and the FIFO keeps
+    /// time order.
     pub fn period_elapsed(&self) -> bool {
         let (running, flush) = {
             let mut rt = self.lock();
-            if self.running(&rt) { let _ = self.update_hw_ptr0(&mut rt, true); }
+            if self.running(&rt) {
+                let mark = rt.events.len();
+                let at = rt.hw_ptr_interrupt;
+                let _ = self.update_hw_ptr0(&mut rt, true);
+                if rt.hw_ptr_interrupt != at && !rt.no_period_wakeup {
+                    Self::push_event_at(&mut rt, SNDRV_PCM_EVENT_PERIOD_ELAPSED, mark);
+                }
+            }
             (self.running(&rt), rt.stop_pending && !self.backend.nonatomic())
         };
         if flush { self.flush_stop(); }
@@ -509,7 +663,15 @@ impl Substream {
         if self.is_playback() && rt.silence_size > 0 { self.playback_silence(&mut rt, None); }
         drop(rt);
         if let Err(e) = self.backend.trigger(Trigger::Start) {
-            self.lock().state = if e == EPIPE { XRUN } else { PREPARED };
+            let mut rt = self.lock();
+            if e == EPIPE {
+                // A start that underruns is a real XRUN transition: report
+                // it like every other one (state + one edge event).
+                self.xrun(&mut rt);
+            } else {
+                rt.state = PREPARED;
+            }
+            drop(rt);
             let _ = self.backend.trigger(Trigger::Stop);
             return Err(e);
         }
@@ -663,6 +825,34 @@ impl Substream {
             if let Err(e) = self.backend.trigger(Trigger::PauseRelease) { self.lock().state = PAUSED; return Err(e) }
         }
         Ok(0)
+    }
+
+    /// snd_pcm_resume: leave SUSPENDED for the state the stream had before the
+    /// suspend. A stream that was RUNNING restarts (capture always; playback
+    /// only with frames queued, because an empty ring would xrun at once --
+    /// the same gate as `start`); every other state is restored as it was
+    /// (XRUN stays sticky until PREPARE, PAUSED stays for the application to
+    /// release), except DRAINING, whose waiter cannot survive a suspend, and
+    /// a nested SUSPENDED, which cannot resume to itself: both rest at
+    /// PREPARED, the state a resumed stream is usable from.
+    ///
+    /// No driver in this kernel suspends a substream yet (there is no
+    /// SNDRV_PCM_TRIGGER_SUSPEND/RESUME and no card power management), so
+    /// every reachable call answers EBADFD exactly as Linux does for a stream
+    /// that is not suspended. The mapping exists so the ioctl is no longer
+    /// ENOSYS once a suspend path lands.
+    fn resume(&self) -> KResult<i64> {
+        let mut rt = self.lock();
+        if rt.state != SUSPENDED { return Err(EBADFD) }
+        match rt.suspended_state {
+            RUNNING => {
+                rt.state = PREPARED;
+                if !self.is_playback() || self.hw_avail(&rt) > 0 { return self.start(rt, RUNNING).map(|_| 0) }
+                Ok(0)
+            }
+            DRAINING | SUSPENDED => { rt.state = PREPARED; rt.wake = true; Ok(0) }
+            state => { rt.state = state; rt.wake = true; Ok(0) }
+        }
     }
 
     /// do_pcm_hwsync
@@ -931,9 +1121,11 @@ impl Substream {
     fn wait_for_avail(&self, twake: u64) -> KResult<Option<u32>> {
         let is_pb = self.is_playback();
         loop {
-            // Slice-0 DragOS: no device IRQ calls period_elapsed (AC97 has
-            // none here), so the predicates poll the hardware position
-            // themselves on every slice-park wakeup.
+            // Poll the hardware position between park slices as well: a
+            // device IRQ calls period_elapsed, but a parked waiter is only
+            // woken at its slice deadline (WaitQueue bumps a generation;
+            // there is no IRQ-side scheduler wake of Sleep waiters), so the
+            // predicate must re-check the position itself.
             self.period_elapsed();
             let (tout, g) = {
                 let rt = self.lock();
@@ -1057,7 +1249,10 @@ impl Substream {
 
     // ---------------- info ----------------
 
-    /// struct snd_pcm_info
+    /// struct snd_pcm_info. This ABI carries device facts only: the
+    /// SNDRV_PCM_INFO_* capability bitmask is not a field of it -- it rides
+    /// on the hw_params `info` word that HW_REFINE/HW_PARAMS return (see
+    /// `params::fixup`), which is also where the mmap flags are kept clear.
     pub fn info_bytes(&self) -> [u8; 288] {
         let m = &self.meta;
         let mut b = [0u8; 288];
@@ -1151,6 +1346,9 @@ impl Substream {
     /// HW_PARAMS/HW_FREE (Linux's mmap_count) and the `users` reference
     /// keeps the substream busy until the mapping is gone, so a mapped
     /// buffer can neither be re-described nor its substream reopened.
+    /// No VFS path routes a SndPcmDevice mmap here yet (file mmap only
+    /// accepts regular files), so this is the kernel half that dispatch
+    /// still needs -- another reason INFO_MMAP stays clear.
     pub fn mmap(&self, offset: u64, len: u64) -> KResult<(Arc<Ring>, u64)> {
         if offset % MMAP_PAGE != 0 || len == 0 || len % MMAP_PAGE != 0 {
             return Err(EINVAL);
@@ -1259,7 +1457,7 @@ impl Substream {
             IOCTL_START => { let rt = self.lock(); self.start(rt, RUNNING).map(|_| 0) }
             IOCTL_DROP => self.drop_(),
             IOCTL_PAUSE => self.pause(arg != 0),
-            IOCTL_RESUME => Err(ENOSYS),
+            IOCTL_RESUME => self.resume(),
             IOCTL_XRUN => {
                 let mut rt = self.lock();
                 match rt.state { XRUN => Ok(0), RUNNING => { self.xrun(&mut rt); Ok(0) } _ => Err(EBADFD) }
@@ -1314,11 +1512,15 @@ impl Substream {
         let ok = if self.is_playback() { POLLOUT | POLLWRNORM } else { POLLIN | POLLRDNORM };
         let rt = self.st.lock();
         let avail = self.avail(&rt);
-        match rt.state {
+        let mut ready = match rt.state {
             RUNNING | PREPARED | PAUSED => if avail >= rt.avail_min { ok } else { 0 },
             DRAINING => if !self.is_playback() { if avail == 0 { ok | POLLERR } else { ok } } else { 0 },
             _ => ok | POLLERR,
-        }
+        };
+        // Queued PCM events are readable in both directions (a playback fd
+        // polls POLLIN for them); the poll arm masks by the requested bits.
+        if !rt.events.is_empty() { ready |= POLLIN | POLLRDNORM; }
+        ready
     }
 }
 

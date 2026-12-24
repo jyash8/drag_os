@@ -1,6 +1,6 @@
 use alloc::{string::String, vec::Vec};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 pub struct User {
     pub uid: u32,

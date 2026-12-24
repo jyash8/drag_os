@@ -18,7 +18,8 @@ use core::sync::atomic::Ordering;
 use shared::memory::address::{PhysAddr, VirtAddr, PAGE_SIZE};
 use shared::memory::flags::PageTableFlags;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::{Arch, Current};
+use crate::sync::spinlock::SpinLock;
 
 /// Fixed vDSO load address: just below the 8 MiB user stack
 /// (stack limit bottom is 0x7FFF_F7FF_F000), far above the ld.so
@@ -73,7 +74,7 @@ static INFO: SpinLock<Option<VdsoInfo>> = SpinLock::new(None);
 static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn rdtsc() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
+    Current::cycles()
 }
 
 /// Minimal ELF64 dynsym scan for a symbol's st_value in the blob.
@@ -284,7 +285,7 @@ pub fn map_into_current_space(
             None => return false,
         }
     };
-    let mut mapper = crate::memory::space::mapper_for(crate::arch::x86_64::cpu::read_cr3());
+    let mut mapper = crate::memory::space::mapper_for(Current::root());
     let flags = PageTableFlags::PRESENT | PageTableFlags::USER;
     if mapper
         .map_range(

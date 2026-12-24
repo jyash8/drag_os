@@ -13,7 +13,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::tasks::{block_current_thread, wake_pipe_waiters, PendingBlock};
 
 pub const PTY_BUF_CAPACITY: usize = 16384; // 16 KiB buffer per direction
@@ -242,12 +242,12 @@ impl PtyPair {
                 // Slave was opened then closed: Linux master read fails
                 // EIO once the buffered output is drained (never-opened
                 // is EAGAIN/block, handled by the caller loop).
-                return Err(crate::arch::x86_64::syscalls::EIO);
+                return Err(crate::errno::sys::EIO);
             }
             if nonblock {
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                return Err(crate::errno::sys::EAGAIN);
             }
-            return Err(crate::arch::x86_64::syscalls::EAGAIN);
+            return Err(crate::errno::sys::EAGAIN);
         }
     }
 
@@ -468,9 +468,9 @@ impl PtyPair {
                 }
             }
             if nonblock {
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                return Err(crate::errno::sys::EAGAIN);
             }
-            return Err(crate::arch::x86_64::syscalls::EAGAIN);
+            return Err(crate::errno::sys::EAGAIN);
         }
     }
 
@@ -538,18 +538,18 @@ impl PtyPair {
             // VMIN=0,VTIME=0 on a blocking fd: poll-like immediate 0.
             return Ok(0);
         }
-        Err(crate::arch::x86_64::syscalls::EAGAIN)
+        Err(crate::errno::sys::EAGAIN)
     }
 
     pub fn slave_write(&mut self, buf: &[u8], nonblock: bool) -> Result<usize, u64> {
         loop {
             if self.flow_stopped {
                 // IXON: output is stopped by VSTOP — report full, like a pipe.
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                return Err(crate::errno::sys::EAGAIN);
             }
             if !self.master_open {
                 // Linux: slave write after master close fails EIO.
-                return Err(crate::arch::x86_64::syscalls::EIO);
+                return Err(crate::errno::sys::EIO);
             }
             let space = PTY_BUF_CAPACITY.saturating_sub(self.s2m.len());
             if space > 0 {
@@ -571,13 +571,15 @@ impl PtyPair {
                         break;
                     }
                 }
-                wake_pipe_waiters();
+                // Caller (`pty_slave_write`) calls `wake_pipe_waiters()`
+                // after dropping `pty.lock()` (AGENTS.md §1: never hold a
+                // data/pty lock across wake/CPUS locks).
                 return Ok(to_write);
             }
             if nonblock {
-                return Err(crate::arch::x86_64::syscalls::EAGAIN);
+                return Err(crate::errno::sys::EAGAIN);
             }
-            return Err(crate::arch::x86_64::syscalls::EAGAIN);
+            return Err(crate::errno::sys::EAGAIN);
         }
     }
 }
@@ -627,7 +629,7 @@ pub fn register_master_fd(id: u32, flags: u32, pty: Arc<SpinLock<PtyPair>>) -> u
 
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
-        None => return crate::arch::x86_64::syscalls::EBADF,
+        None => return crate::errno::sys::EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
@@ -657,13 +659,13 @@ pub fn master_id(fd: u32) -> Option<u32> {
 pub fn unlock_master(fd: u32) -> u64 {
     let proc = match crate::tasks::current_process() {
         Some(p) => p,
-        None => return crate::arch::x86_64::syscalls::EBADF,
+        None => return crate::errno::sys::EBADF,
     };
     let vnode_arc = {
         let p = proc.lock();
         match p.fd_table.get(fd as usize) {
             Some(Some(f)) => f.clone(),
-            _ => return crate::arch::x86_64::syscalls::EBADF,
+            _ => return crate::errno::sys::EBADF,
         }
     };
     let g = vnode_arc.lock();
@@ -672,7 +674,7 @@ pub fn unlock_master(fd: u32) -> u64 {
             pty.lock().locked = false;
             0
         }
-        _ => crate::arch::x86_64::syscalls::ENOTTY,
+        _ => crate::errno::sys::ENOTTY,
     }
 }
 
@@ -731,8 +733,8 @@ pub fn pty_release(pair: &Arc<SpinLock<PtyPair>>, is_master: bool) {
     if hangup_pgrp > 0 {
         // SIGHUP, then SIGCONT so stopped members can act on the HUP
         // (mirrors do_tty_hangup's order).
-        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(hangup_pgrp as i64, 1); // SIGHUP
-        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(hangup_pgrp as i64, 18); // SIGCONT
+        crate::syscalls::proc::sys_kill_pgrp(hangup_pgrp as i64, 1); // SIGHUP
+        crate::syscalls::proc::sys_kill_pgrp(hangup_pgrp as i64, 18); // SIGCONT
     }
     crate::tasks::wake_pipe_waiters();
     if empty {
@@ -753,7 +755,7 @@ pub fn deliver_pending_sigs(pgrp: i32, sigs: Vec<i32>) {
         return;
     }
     for sig in sigs {
-        crate::arch::x86_64::syscalls::proc::sys_kill_pgrp(pgrp as i64, sig);
+        crate::syscalls::proc::sys_kill_pgrp(pgrp as i64, sig);
     }
 }
 
@@ -780,7 +782,7 @@ pub fn pty_master_read(
             let mut pair = pty.lock();
             match pair.master_read(buf, nonblock) {
                 Ok(n) => return Ok(n),
-                Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {}
+                Err(e) if e == crate::errno::sys::EAGAIN && !nonblock => {}
                 Err(e) => return Err(e),
             }
         }
@@ -806,7 +808,7 @@ pub fn pty_master_write(
         deliver_pending_sigs(pgrp, sigs);
         match res {
             Ok(n) => return Ok(n),
-            Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {}
+            Err(e) if e == crate::errno::sys::EAGAIN && !nonblock => {}
             Err(e) => return Err(e),
         }
         block_current_thread(PendingBlock::PipeWait);
@@ -855,7 +857,7 @@ pub fn pty_slave_read(
             let mut pair = pty.lock();
             match pair.slave_read_inner(buf, nonblock, false) {
                 Ok(n) => return Ok(n),
-                Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {
+                Err(e) if e == crate::errno::sys::EAGAIN && !nonblock => {
                     if let Some(d) = deadline {
                         let now = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
                         let qlen = pair.m2s.len();
@@ -981,13 +983,17 @@ pub fn pty_slave_write(
         wait_until_foreground(pty, crate::arch::x86_64::abi::SIGTTOU);
     }
     loop {
-        {
+        let res = {
             let mut pair = pty.lock();
-            match pair.slave_write(buf, nonblock) {
-                Ok(n) => return Ok(n),
-                Err(e) if e == crate::arch::x86_64::syscalls::EAGAIN && !nonblock => {}
-                Err(e) => return Err(e),
+            pair.slave_write(buf, nonblock)
+        };
+        match res {
+            Ok(n) => {
+                wake_pipe_waiters();
+                return Ok(n);
             }
+            Err(e) if e == crate::errno::sys::EAGAIN && !nonblock => {}
+            Err(e) => return Err(e),
         }
         block_current_thread(PendingBlock::PipeWait);
     }
@@ -1095,7 +1101,7 @@ mod tests {
         assert!(p.flow_stopped);
         assert!(matches!(
             p.slave_write(b"hello", false),
-            Err(crate::arch::x86_64::syscalls::EAGAIN)
+            Err(crate::errno::sys::EAGAIN)
         ));
 
         // VSTART restarts output.

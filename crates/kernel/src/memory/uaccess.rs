@@ -8,7 +8,7 @@
 //! The PF handler consults `fixup_nofault` first (before any demand
 //! dispatch) and `fixup_for` after demand handling has failed.
 
-use crate::arch::x86_64::syscalls::{EFAULT, EINVAL};
+use crate::syscalls::{EFAULT, EINVAL};
 use crate::smp::USER_END;
 
 // The `rep movsb` / `stac` / `clac` stubs live in

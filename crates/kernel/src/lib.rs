@@ -28,10 +28,12 @@ pub mod module;
 pub mod panic;
 pub mod prof;
 pub mod sched;
-pub mod sched_rb;
+pub use kernel_sched::sched_rb;
 pub mod sched_rq;
 pub mod serial_macro;
 pub mod smp;
+pub mod sync;
+pub mod syscalls;
 pub mod net;
 pub mod tasks;
 pub mod time;
@@ -48,10 +50,10 @@ use crate::{
         cpu::{KERNEL_CR3, read_cr3, sti},
         gdt,
         pic::PICS,
-        syscalls::init_syscalls,
     },
     graphics::{Display, terminal::WRITER},
     memory::FRAME_ALLOCATOR,
+    syscalls::init_syscalls,
 };
 use core::sync::atomic::Ordering;
 use shared::boot::boot_info::BootInfo;
@@ -76,6 +78,9 @@ pub fn init(boot_info: *const BootInfo) {
 
     // Publish the kernel-hal service table before any sub-component runs.
     crate::hal::init();
+
+    // Install the kernel-drivers boundary (wake/monotonic-time hooks).
+    crate::drivers::hooks_install::install();
 
     // Frame allocator from the boot memory map.
     {
@@ -301,6 +306,15 @@ pub fn init(boot_info: *const BootInfo) {
 
     // Initialize wall-clock realtime from CMOS RTC
     crate::time::init_realtime_clock();
+
+    // Install the in-place TLB-shootdown service for the kernel-free
+    // `kernel-sync` spin loops (crate split, step 1).
+    crate::sync::once::set_ipi_service(|| {
+        let _ = crate::smp::service_shootdown_inplace();
+    });
+    // kernel-sync hook boundary (crate split): one install site.
+    crate::sync::hooks_install::install();
+    crate::ipc::hooks_install::install();
 
     sti();
 }

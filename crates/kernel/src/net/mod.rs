@@ -30,14 +30,14 @@ use smoltcp::{
     wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address},
 };
 
-use crate::arch::sync::spinlock::{RawSpinLockGuard, SpinLock};
+use crate::sync::spinlock::{RawSpinLockGuard, SpinLock};
 use crate::fs::ns::NetNamespace;
 
-pub static NET: crate::arch::sync::spinlock::RawSpinLock<Option<Interface>> =
-    crate::arch::sync::spinlock::RawSpinLock::new(None);
+pub static NET: crate::sync::spinlock::RawSpinLock<Option<Interface>> =
+    crate::sync::spinlock::RawSpinLock::new(None);
 // ponytail: Option wrapper because SocketSet::new is not const — init() replaces None with Some
-pub static SOCKETS: crate::arch::sync::spinlock::RawSpinLock<Option<SocketSet<'static>>> =
-    crate::arch::sync::spinlock::RawSpinLock::new(None);
+pub static SOCKETS: crate::sync::spinlock::RawSpinLock<Option<SocketSet<'static>>> =
+    crate::sync::spinlock::RawSpinLock::new(None);
 
 // ── Network-namespace storage selection (N10) ──────────────────────────────
 //
@@ -336,7 +336,7 @@ pub fn emit_pending_netlink_events() {
             q.pop_front()
         };
         match ev {
-            Some(ev) => crate::arch::x86_64::syscalls::net::netlink_notify(None, ev),
+            Some(ev) => crate::syscalls::net::netlink_notify(None, ev),
             None => return,
         }
     }
@@ -601,6 +601,52 @@ fn oracle_send(data: &[u8]) -> bool {
     false
 }
 
+/// Why an RX buffer could not be copied out.
+#[derive(Debug)]
+enum RxCopyError {
+    /// The driver lock stayed busy for the whole retry budget. The id may
+    /// still be valid; nothing could be read from it in time.
+    Busy,
+    /// The driver accepted the id but the announced frame range does not
+    /// fit the buffer it handed back (frame length vs buffer length
+    /// disagreement) - retrying cannot help.
+    BadRange,
+}
+
+/// Retry budget for one RX copy-out. `with_rx_buf` is try_lock-based, so a
+/// busy `NET_DEVICE` (held briefly by TX, `mac()`, or another poll on
+/// another CPU) is indistinguishable from an unknown id at the call site.
+/// The contending critical sections are short and never wait on `NET`, so
+/// this only has to outlast a burst of them; the bound keeps a driver that
+/// is gone (or a genuinely stale id) from wedging the stack.
+const RX_COPY_RETRIES: u32 = 100_000;
+
+/// Copy `buf_id`'s frame out, retrying while the driver lock is busy.
+/// `Ok` owns the bytes; the caller reposts the buffer afterwards.
+fn nic_copy_rx(buf_id: usize, hdr: usize, len: usize) -> Result<alloc::vec::Vec<u8>, RxCopyError> {
+    for _ in 0..RX_COPY_RETRIES {
+        match nic_with_rx_buf(buf_id, |buf| buf.get(hdr..len).map(|frame| frame.to_vec())) {
+            // The driver accepted the id and ran the closure.
+            Some(Some(frame)) => return Ok(frame),
+            Some(None) => return Err(RxCopyError::BadRange),
+            // Busy (or no device): back off and retry.
+            None => core::hint::spin_loop(),
+        }
+    }
+    Err(RxCopyError::Busy)
+}
+
+/// RX frames dropped because their buffer could not be copied out before
+/// it had to be reposted (driver lock busy past the retry budget, or a
+/// bogus frame range). Diagnostic: a racy handoff costs one frame, never
+/// the kernel.
+pub static RX_BUF_COPY_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Frames dropped in [`VirtioRxToken::consume`] before the copy-out.
+pub fn rx_buf_copy_dropped() -> u32 {
+    RX_BUF_COPY_DROPPED.load(Ordering::Relaxed)
+}
+
 impl RxToken for VirtioRxToken {
     fn consume<R, F>(self, f: F) -> R
     where
@@ -617,8 +663,35 @@ impl RxToken for VirtioRxToken {
         // Header length is resolved BEFORE taking the driver lock: the
         // dispatch helpers lock the same device lock.
         let hdr = nic_rx_header_len();
-        let mut copied = nic_with_rx_buf(self.buf_id, |buf| buf[hdr..self.len].to_vec())
-            .expect("rx buf invalid");
+        let copy = nic_copy_rx(self.buf_id, hdr, self.len);
+        // Return the buffer BEFORE running the stack. The copy is complete,
+        // so nothing below touches it again; holding the loan across f would
+        // keep this RX descriptor out of the ring for the whole protocol pass
+        // and lose it outright if f never returns normally. Ordering is
+        // strictly copy-then-repost: the device can only reuse the id after
+        // this point, never while the bytes are being copied.
+        nic_repost_rx(self.buf_id);
+        let mut copied = match copy {
+            Ok(copied) => copied,
+            Err(reason) => {
+                let n = RX_BUF_COPY_DROPPED.fetch_add(1, Ordering::Relaxed);
+                if n < 8 {
+                    crate::dprintln!(
+                        "[net] RX buffer {} dropped before copy ({:?}); total_drop={}",
+                        self.buf_id,
+                        reason,
+                        n + 1
+                    );
+                }
+                // Invariant: an id handed out by poll_rx stays valid until it
+                // is reposted. A violation is a bug, but a racy handoff must
+                // not take the kernel down in release builds - the frame is
+                // counted and dropped. smoltcp treats an empty frame as a
+                // processed no-op, so handing it nothing is safe.
+                debug_assert!(false, "RX buffer {} invalid before copy", self.buf_id);
+                return f(&[]);
+            }
+        };
         // TEMP-DIAG (gai dual-query): UDP datagrams that actually reach the
         // stack, with dst port + DNS id, to correlate against [udprx] and
         // the resolver's socket lifetime.
@@ -646,9 +719,7 @@ impl RxToken for VirtioRxToken {
                 }
             }
         }
-        let r = f(&copied);
-        nic_repost_rx(self.buf_id);
-        r
+        f(&copied)
     }
 }
 
@@ -763,27 +834,31 @@ impl TxToken for VirtioTxToken {
 // Documented, not coded. The driver surface this stack consumes is:
 //   poll_rx() -> Option<(buf_id, len)>   len includes the driver's own header
 //   with_rx_buf(buf_id, f)               f sees the whole RX buffer
-//   repost_rx(buf_id)                   called after f returns
+//   repost_rx(buf_id)                   called immediately after the copy
 //   send(&[u8]) -> bool                 TX
 //
 // Buffer-loan contract:
 //  * RX is a copy today, not a loan: VirtioRxToken::consume copies
-//    buf[hdr..len] out while the driver lock is held, releases it, then
-//    runs smoltcp. That ordering is load-bearing - smoltcp may transmit an
-//    ARP/SYN-ACK reply inside consume, and TX takes the same per-device
-//    lock; a loan held across consume would self-deadlock. A zero-copy
-//    loan therefore needs (a) a driver-side lock split so RX buffer
-//    ownership and TX are independent, (b) a guaranteed repost even when
-//    smoltcp drops the frame, and (c) exclusivity for the whole consume.
-//    None exist today; the copy is what keeps the lock order safe.
+//    buf[hdr..len] out while the driver lock is held, releases it, reposts
+//    the buffer, and only then runs smoltcp - strictly copy-then-repost.
+//    The copy is what lets smoltcp run outside the driver lock: inside
+//    consume it may transmit an ARP/SYN-ACK reply, and TX takes the same
+//    per-device lock; a loan held across consume would self-deadlock.
+//    Reposting before smoltcp runs ends the loan at the copy: the
+//    descriptor is back in the ring for the whole protocol pass and no
+//    later step can lose it. A zero-copy loan therefore needs (a) a
+//    driver-side lock split so RX buffer ownership and TX are independent,
+//    (b) a guaranteed repost even when smoltcp drops the frame, and (c)
+//    exclusivity for the whole consume. None exist today; the copy is what
+//    keeps the lock order safe.
 //  * Mergeable RX (VIRTIO_NET_F_MRG_RXBUF): the driver now negotiates it and
 //    reassembles a multi-descriptor chain in place into the head buffer
 //    (artifacts/virtio-offloads2/REPORT.md), keeping the external surface
 //    unchanged. That works because the stack-side contract holds: poll_rx
 //    returns exactly ONE contiguous Ethernet frame, with_rx_buf exposes it
-//    as one &mut [u8], and repost_rx recycles the chain after consume. A
-//    scatter-gather driver API would first need a chain-aware consume in
-//    VirtioRxToken here.
+//    as one &mut [u8], and repost_rx recycles the chain right after the
+//    copy. A scatter-gather driver API would first need a chain-aware
+//    consume in VirtioRxToken here.
 //  * Checksum offload: capabilities() advertises software compute+verify
 //    (Checksum::Both). The virtio-net driver negotiates MRG_RXBUF but no
 //    VIRTIO_NET_F_CSUM/GUEST_CSUM, and e1000/igc program no checksum
@@ -1052,7 +1127,7 @@ pub fn route_rx_interrupt() {
     if back.vector == crate::interrupts::NET_RX_INTERRUPT_ID && !back.masked {
         crate::dprintln!("[virtio-net] intx routed gsi={} vec={:#x}", gsi, back.vector);
     } else {
-        crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi);
+        <crate::arch::Current as crate::arch::Arch>::irq_mask(u32::from(gsi));
         crate::dprintln!("[virtio-net] intx route verify failed gsi={} (got {:?}); tick poll only", gsi, back);
     }
 }
@@ -1254,7 +1329,7 @@ fn poll_inner() {
     // gating this on `activity` made a single miss drop the wake
     // until the next network event (~60s stall shape). Retrying
     // every tick bounds the loss to one tick (~1ms).
-    crate::arch::x86_64::syscalls::net::wake_ready_sockets();
+    crate::syscalls::net::wake_ready_sockets();
 }
 
 /// Ferrite NAPI-style bounded drain (ferrite inet.rs poll_locked):
@@ -1372,5 +1447,5 @@ pub fn poll_ns(netns: &NetNamespace) {
     if activity {
         crate::tasks::wake_pipe_waiters();
     }
-    crate::arch::x86_64::syscalls::net::wake_ready_sockets();
+    crate::syscalls::net::wake_ready_sockets();
 }

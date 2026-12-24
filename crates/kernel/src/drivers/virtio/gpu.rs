@@ -14,17 +14,17 @@ use core::ptr::{read_volatile, write_volatile};
 use shared::memory::address::VirtAddr;
 
 use crate::arch::x86_64::pci::{find_device, PciAddress};
-use crate::arch::sync::spinlock::SpinLock;
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::sync::spinlock::SpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::super::drm::kms::KmsBackend;
 use super::super::drm::types::DrmModeResolution;
 
 use super::{
-    find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_NOTIFY_CFG,
-    REG_DEVICE_FEATURE, REG_DEVICE_FEATURE_SELECT, REG_DEVICE_STATUS, REG_DRIVER_FEATURE,
-    REG_DRIVER_FEATURE_SELECT, REG_QUEUE_ENABLE, REG_QUEUE_SELECT, STATUS_ACKNOWLEDGE, STATUS_DRIVER,
-    STATUS_DRIVER_OK, STATUS_FEATURES_OK, VIRTIO_VENDOR_ID,
+    find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_ISR_CFG,
+    CAP_NOTIFY_CFG, REG_DEVICE_FEATURE, REG_DEVICE_FEATURE_SELECT, REG_DEVICE_STATUS,
+    REG_DRIVER_FEATURE, REG_DRIVER_FEATURE_SELECT, REG_QUEUE_ENABLE, REG_QUEUE_SELECT,
+    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, VIRTIO_VENDOR_ID,
 };
 
 // Single monotonic resource-id allocator shared by the 2D dumb-buffer path
@@ -581,6 +581,236 @@ pub fn any_inflight() -> bool {
     INFLIGHT.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
+// ── Parked completion wait for the synchronous submit path ─────────────────
+//
+// `submit_3d` waits for its head to retire while holding `GLOBAL_VIRTIO_GPU`
+// (the caller's guard). The legacy wait is a `spin_loop` poll of the used ring
+// with interrupts masked, so a slow host burns a core for the whole submit.
+// This replaces that tail with a bounded `Sleep` park, mirroring the validated
+// virtio-blk shape (`blk.rs::wait_head`): the waiter keeps the device lock,
+// re-checks its own head after every wake, and the park is bounded by a timer
+// deadline, so liveness never depends on the wake.
+//
+// Why the waiter can park while holding the lock: the park registers a timer
+// deadline BEFORE the yield (`tasks::block_current_thread` ->
+// `time::register_wait_deadline`), and the wheel is serviced in interrupt
+// context, which never needs `GLOBAL_VIRTIO_GPU`. The counterpart paths that
+// do touch the lock from a tick/idle context are `try_lock`-only
+// (`virtgpu::reap_gpu_fences`). `virtgpu::drain_deferred_submits` does take the
+// lock blocking, which is why parking is additionally gated on there being a
+// second CPU (see `gpu_wait_parkable`).
+//
+// The IRQ half: the device's INTx line, once routed, runs `virtio_gpu_irq`,
+// which only acks the ISR and deposits the parked tid in a deferred-wake slot
+// (`tasks::request_deferred_wake`, lock-free, AGENTS §1 COM1 discipline).
+// The idle service performs the real wake. That is a latency optimisation --
+// the Sleep slice is the liveness guarantee, so a lost wake costs one slice.
+
+/// Tid of the thread parked in the bounded submit wait (0 = none).
+///
+/// Published by `tasks::WaiterSlotGuard` for the duration of the park loop and
+/// read lock-free by the INTx handler. Tids are monotonic and never reused, so
+/// a stale value can only fail to match.
+static GPU_WAITER_TID: AtomicU64 = AtomicU64::new(0);
+
+/// `VirtQueue::last_used` snapshot published by the waiter before each park.
+///
+/// The INTx handler compares the device-written used index against this to
+/// decide whether a completion is waiting. A stale value only causes a
+/// spurious wake (the waiter re-checks the ring and re-parks).
+static GPU_LAST_USED: AtomicU32 = AtomicU32::new(0);
+
+/// Used-ring DMA virtual address, published once by `probe`.
+static GPU_USED_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Control-queue size, published once by `probe` (used-ring slot mask).
+static GPU_QUEUE_SIZE: AtomicU32 = AtomicU32::new(0);
+
+/// ISR config byte mapping, published once by `probe`; reading it acks the
+/// device's interrupt.
+static GPU_ISR_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// PCI INTx GSI from config space 0x3C (`u32::MAX` = none reported).
+static GPU_IRQ_GSI: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// INTx routing attempted (routing runs lazily at the first parkable wait,
+/// because PCI probing precedes IOAPIC initialisation).
+static GPU_IRQ_TRIED: AtomicBool = AtomicBool::new(false);
+
+/// INTx handler registered on a shared-pool vector.
+static GPU_IRQ_ROUTED: AtomicBool = AtomicBool::new(false);
+
+/// Normal completions retire within the fast spin; the park is for the tail.
+/// Same 100k budget as virtio-blk's `FAST_SPINS`.
+const GPU_FAST_SPINS: u32 = 100_000;
+
+/// One park slice (ticks, 1 ms each). Short enough that the waiter re-checks
+/// the ring promptly even with no IRQ wake; the IRQ converts it to immediate.
+const GPU_PARK_SLICE_TICKS: u64 = 2;
+
+/// Total bound on the parked phase, in ticks (30 s). Matches the execbuffer
+/// fence waiter (`virtgpu::wait_for_fence_outcome`) so the synchronous
+/// fallback never times out earlier than the asynchronous path would. The
+/// slice bound above is what keeps the CPU available; this only bounds a
+/// wedged host.
+const GPU_PARK_TIMEOUT_TICKS: u64 = 30_000;
+
+/// Preferred shared-pool vector: net keeps 0x60 and blk 0x61 by legacy
+/// reservation, so the GPU asks for the next entry. Only a hint --
+/// `ioapic_request_shared_irq` joins the line's live vector when one exists.
+const GPU_IRQ_VECTOR: u8 = crate::interrupts::SHARED_IRQ_VECTOR_FIRST + 2;
+
+fn gpu_now_ticks() -> u64 {
+    crate::time::TICKS.load(Ordering::Relaxed) as u64
+}
+
+fn publish_gpu_last_used(queue: &VirtQueue) {
+    GPU_LAST_USED.store(u32::from(queue.last_used), Ordering::Relaxed);
+}
+
+/// Lock-free completion peek for the INTx handler.
+///
+/// Mirrors `blk::blk_completion_peek` minus the outstanding-head mask: any
+/// unconsumed used entry is worth a wake (the waiter re-checks its own head
+/// and re-parks on a mismatch, so a false positive is harmless).
+fn gpu_completion_pending() -> bool {
+    let base = GPU_USED_BASE.load(Ordering::Relaxed);
+    let size = GPU_QUEUE_SIZE.load(Ordering::Relaxed);
+    if base == 0 || size == 0 {
+        return false;
+    }
+    let last = GPU_LAST_USED.load(Ordering::Relaxed) as u16;
+    // SAFETY: `base` is the used-ring DMA virtual address published by
+    // `probe` from the driver's own `VirtQueue` before any INTx route is
+    // armed (and the queue outlives the boot), `+ 2` is the aligned
+    // device-written `used_idx` u16, and the read is volatile -- a peek
+    // only, nothing is consumed or written.
+    let used_idx = unsafe { read_volatile((base + 2) as *const u16) };
+    used_idx != last
+}
+
+/// Shared-line chain member for the virtio-gpu INTx line.
+///
+/// Runs in interrupt-gate context (IF=0, no locks held, the shared dispatcher
+/// owns the EOI and the swapgs pair). It must stay lock-free: the parked
+/// submitter holds `GLOBAL_VIRTIO_GPU`, so anything that takes that lock here
+/// would deadlock against the very waiter this wake targets.
+fn virtio_gpu_irq() -> bool {
+    let isr_base = GPU_ISR_BASE.load(Ordering::Relaxed);
+    if isr_base == 0 {
+        return false;
+    }
+    // SAFETY: isr_base is this device's ISR config BAR mapping, published by
+    // `probe` from the virtio PCI capability. Reading the byte acks the
+    // device interrupt (virtio 1.0 §4.1.4.4).
+    let isr = unsafe { read_volatile(isr_base as *const u8) };
+    if isr & 1 == 0 {
+        return false;
+    }
+    if gpu_completion_pending() {
+        crate::tasks::request_deferred_wake(GPU_WAITER_TID.load(Ordering::Relaxed));
+    }
+    true
+}
+
+/// Route the GPU INTx line through the shared-IRQ registry, once.
+///
+/// Called from the park path while holding `GLOBAL_VIRTIO_GPU` with interrupts
+/// masked, so the IOAPIC lock cannot be taken behind this lock by an
+/// interrupt; nothing in the tree takes `GLOBAL_VIRTIO_GPU` under the IOAPIC
+/// lock. Failure is non-fatal: the Sleep slice alone bounds the wait.
+fn ensure_gpu_irq_routed() {
+    if GPU_IRQ_ROUTED.load(Ordering::Relaxed) || GPU_IRQ_TRIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let gsi = GPU_IRQ_GSI.load(Ordering::Relaxed);
+    if gsi > u32::from(u8::MAX) || GPU_ISR_BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let gsi = gsi as u8;
+    let dest = crate::arch::x86_64::apic::lapic_id() as u8;
+    let Some(vector) = crate::arch::x86_64::ioapic::ioapic_request_shared_irq(
+        gsi,
+        GPU_IRQ_VECTOR,
+        dest,
+        crate::arch::x86_64::ioapic::Polarity::ActiveLow,
+        crate::arch::x86_64::ioapic::TriggerMode::Level,
+    ) else {
+        crate::dprintln!(
+            "[virtio-gpu] intx gsi={} has no joinable shared vector; sleep-slice park only",
+            gsi
+        );
+        return;
+    };
+    if !crate::interrupts::register_shared_irq_handler(vector, virtio_gpu_irq) {
+        crate::dprintln!(
+            "[virtio-gpu] intx vec={:#x} shared chain full; sleep-slice park only",
+            vector
+        );
+        return;
+    }
+    let back = crate::arch::x86_64::ioapic::ioapic_get_redirection(gsi);
+    if back.vector == vector && !back.masked {
+        GPU_IRQ_ROUTED.store(true, Ordering::Relaxed);
+        crate::dprintln!("[virtio-gpu] intx routed gsi={} vec={:#x}", gsi, vector);
+    } else {
+        crate::dprintln!(
+            "[virtio-gpu] intx route verify failed gsi={} vec={:#x} (got {:?}); sleep-slice park only",
+            gsi,
+            vector,
+            back
+        );
+    }
+}
+
+/// True only where parking is meaningful AND cannot wedge the timer wheel.
+///
+/// The first two terms are virtio-blk's selection
+/// (`THREADS_ACTIVE` && a current thread): early boot and IRQ/tick contexts
+/// keep the legacy spin. The third is GPU-specific: the parked submitter
+/// holds `GLOBAL_VIRTIO_GPU`, and `virtgpu::drain_deferred_submits` acquires
+/// that same lock blocking from the idle loop. On one CPU that can leave the
+/// only core spinning with interrupts masked, and `TICKS` -- advanced only by
+/// CPU0's tick -- would freeze, so the Sleep deadline could never expire.
+/// With a second CPU online the parked waiter can be scheduled there.
+fn gpu_wait_parkable() -> bool {
+    crate::tasks::THREADS_ACTIVE.load(Ordering::Relaxed)
+        && crate::tasks::current_thread().is_some()
+        && crate::smp::CPU_COUNT.load(Ordering::Relaxed) >= 2
+}
+
+/// Exit-teardown force-release: a thread can die while parked in
+/// `submit_3d` (the zombie exit inside `tasks::block_current_thread`),
+/// abandoning the `GLOBAL_VIRTIO_GPU` guard held in its syscall frame --
+/// guards never drop on a divergent exit. Without this the device and
+/// every later DRM ioctl wedge forever (AGENTS §16.16).
+///
+/// Mirrors `blk::release_blkdev_if_holder` (`blk.rs:246-253`), but
+/// `GLOBAL_VIRTIO_GPU` is a plain `SpinLock`, which has no
+/// `release_if_holder` (that is a `SleepMutex` API): the guard's release is
+/// reproduced with `force_unlock` after proving this thread is the holder.
+/// The caller is `tasks::exit_thread_internal`.
+pub fn release_gpudev_if_holder(tid: u64) {
+    // Clear the waiter publication first so the INTx path stops queueing
+    // wakes for a dead tid. CAS on the dying tid: tids are monotonic and
+    // never reused, so this can never clobber a live waiter's slot.
+    let _ = GPU_WAITER_TID.compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if tid == 0 || GLOBAL_VIRTIO_GPU.holder_tid() != tid {
+        return;
+    }
+    // SAFETY: `holder_tid == tid` proves the only guard owning this lock
+    // belongs to `tid`, and `tid` is the exiting thread -- its frame is
+    // abandoned, so that guard's Drop can never run and no other thread can
+    // acquire the lock while `is_locked` stays set. Clearing `is_locked`
+    // hands the lock to the next waiter exactly once, mirroring the
+    // release half of `SpinLockGuard::drop`. Its holder metadata is left
+    // stale (there is no public API to clear it); the next successful
+    // acquire overwrites it. Interrupt restore is `SpinLockGuard::drop`'s
+    // job and the dying frame's `saved_interrupt_state` is gone with it --
+    // the next dispatched thread restores its own flags via iretq.
+    unsafe { GLOBAL_VIRTIO_GPU.force_unlock() };
+}
+
 // ── Completion-classification instrumentation ───────────────────────────────
 //
 // Sizes the "unconfirmed completion" population before the resolution policy
@@ -825,6 +1055,17 @@ pub struct VirtioGpuDriver {
     /// The reaper needs the *requested* id to resolve the parked waiter
     /// even when the host's error response carries no fence id.
     head_fence: [u64; crate::drivers::virtio::MAX_INFLIGHT],
+    /// Whether this head contributed one to `INFLIGHT`.
+    ///
+    /// Only the 3D submit paths (`submit_3d`, `submit_3d_async`) increment the
+    /// counter; the synchronous control-queue commands (`send_command` and
+    /// friends, via `push_wait_alloc`) do not. The reaper pops used-ring
+    /// entries for *both*, so an unconditional decrement lets a late
+    /// completion of a timed-out `send_command` head drive the counter under
+    /// zero (wrapping to `usize::MAX`) -- or, with a live 3D submit
+    /// outstanding, down to zero early, which makes `any_inflight()` lie and
+    /// the reaper skip the very completion the parked waiter needs.
+    head_counted: [bool; crate::drivers::virtio::MAX_INFLIGHT],
     /// Device-written length of the most recent response (the used-ring `len`).
     pub last_used_len: u32,
     /// Scratch destination for `probe_rows`. Never used on the ordering path.
@@ -972,6 +1213,10 @@ impl VirtioGpuDriver {
             | VIRTIO_GPU_F_EDID
             | VIRTIO_GPU_F_BLOB_ALIGNMENT;
         let want = crate::drivers::drm::virtgpu_drv::negotiate(dev_lo, driver_features);
+        crate::dprintln!(
+            "[virtio-gpu] dev_lo={:#x} dev_hi={:#x} driver={:#x} want={:#x} virgl={}",
+            dev_lo, dev_hi, driver_features, want, want & VIRTIO_GPU_F_VIRGL != 0
+        );
         unsafe {
             common.write_u32(REG_DRIVER_FEATURE_SELECT, 1);
             common.write_u32(REG_DRIVER_FEATURE, 1); // accept only VIRTIO_F_VERSION_1
@@ -994,6 +1239,28 @@ impl VirtioGpuDriver {
         unsafe { common.write_u16(REG_QUEUE_SELECT, 0) };
         let queue = VirtQueue::new(&common, notify, notify_cap.notify_off_multiplier)?;
         unsafe { common.write_u16(REG_QUEUE_ENABLE, 1) };
+
+        // Completion-wait plumbing (see the park section above): the used-ring
+        // peek triple for the INTx handler, the ISR config mapping the handler
+        // acks with, and the PCI INTx line. Routing happens lazily on the
+        // first parkable submit -- IOAPIC initialisation runs after the PCI
+        // scan that calls this probe.
+        GPU_USED_BASE.store(queue.used.virt_addr().0, Ordering::Relaxed);
+        GPU_QUEUE_SIZE.store(u32::from(queue.size), Ordering::Relaxed);
+        publish_gpu_last_used(&queue);
+        if let Some(isr_cap) = find_cap(&pci_addr, CAP_ISR_CFG) {
+            if let Some(bar) = get_bar(isr_cap.bar) {
+                GPU_ISR_BASE.store(bar.0 + u64::from(isr_cap.offset), Ordering::Relaxed);
+            }
+        }
+        // SAFETY: PCI config-space read of the standard interrupt line/pin
+        // dword (0x3C) on the device this probe was handed by the PCI scan.
+        let pin_line = unsafe { pci_addr.read_config_u32(0x3C) };
+        let (irq_line, irq_pin) = ((pin_line & 0xFF) as u8, ((pin_line >> 8) & 0xFF) as u8);
+        if irq_pin != 0 && irq_line != 0 && irq_line != 0xFF {
+            GPU_IRQ_GSI.store(u32::from(irq_line), Ordering::Relaxed);
+        }
+        crate::dprintln!("[virtio-gpu] intx pin={} line={}", irq_pin, irq_line);
 
         // Set up cursor virtqueue (queue 1) for the hardware cursor plane
         unsafe { common.write_u16(REG_QUEUE_SELECT, 1) };
@@ -1055,6 +1322,7 @@ impl VirtioGpuDriver {
             mem_entry_buf: None,
             head_ctx: [0; crate::drivers::virtio::MAX_INFLIGHT],
             head_fence: [0; crate::drivers::virtio::MAX_INFLIGHT],
+            head_counted: [false; crate::drivers::virtio::MAX_INFLIGHT],
             last_used_len: 0,
             probe_buf: None,
         };
@@ -1854,7 +2122,16 @@ impl VirtioGpuDriver {
                 },
                 None => VirtioGpuCtrlHdr::default(),
             };
-            let ok = classify_response(resp.hdr_type) == RespClass::OkNoData;
+            // A used-ring entry shorter than one control header means the host
+            // wrote no response at all: whatever `resp` holds is a previous
+            // command's bytes in this slot, so it must never be classified as
+            // success (a stale OK would resolve the waiter and hand the client
+            // a fence fd nothing will ever raise). Linux reads the response
+            // only after the callback that knows a response exists; here the
+            // length is the only witness, so it is checked first.
+            // FIX-PLAN2 / COMPLETION-INSTRUMENT decision rule item 6.
+            let ok = used_len as usize >= core::mem::size_of::<VirtioGpuCtrlHdr>()
+                && classify_response(resp.hdr_type) == RespClass::OkNoData;
             if ok {
                 // Only the id WE asked for may enter the cascade. The host
                 // echoes the command header's fence id; a mismatch (or an echo
@@ -1892,10 +2169,22 @@ impl VirtioGpuDriver {
             // Retired either way: a host error still consumed the descriptor, so
             // leaving it counted would strand the counter above zero forever and
             // make every later tick take the slow path for nothing.
+            //
+            // Decrement only heads that actually incremented it: a late
+            // completion of a timed-out synchronous command
+            // (`send_command`/`push_wait_alloc`) retires through this same
+            // drain but never contributed to `INFLIGHT`. Decrementing it
+            // anyway underflows the counter (wraps to `usize::MAX`) or -- with
+            // a real 3D submit still outstanding -- reaches zero early, after
+            // which `any_inflight()` is false and the reaper skips the
+            // completion the parked waiter is waiting for.
             out_ctx.push(self.head_ctx[i]);
             self.head_ctx[i] = 0;
             self.head_fence[i] = 0;
-            INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            if self.head_counted[i] {
+                self.head_counted[i] = false;
+                INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -2817,12 +3106,14 @@ pub fn probe_rows(
         // the push fails.
         self.head_ctx[head as usize] = ctx_id;
         self.head_fence[head as usize] = fence_id.unwrap_or(0);
+        self.head_counted[head as usize] = true;
         INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if queue.push_at(head, &parts).is_err() {
             queue.release_head(head);
             INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             self.head_ctx[head as usize] = 0;
             self.head_fence[head as usize] = 0;
+            self.head_counted[head as usize] = false;
             return None;
         }
         Some(head)
@@ -2936,6 +3227,7 @@ pub fn probe_rows(
         // failed push.
         self.head_ctx[head as usize] = ctx_id;
         self.head_fence[head as usize] = fence_id.unwrap_or(0);
+        self.head_counted[head as usize] = true;
         INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if queue.push_at(head, &parts).is_err() {
             crate::dprintln!("[submit3d] push_at failed head={} len={}", head, cmd_len);
@@ -2943,26 +3235,97 @@ pub fn probe_rows(
             INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             self.head_ctx[head as usize] = 0;
             self.head_fence[head as usize] = 0;
+            self.head_counted[head as usize] = false;
             return (false, None);
         }
-        // Bounded completion poll on the reserved head. This is the
-        // synchronous fallback's wait; the async path (submit_3d_async +
-        // reap_gpu_fences + a parked waiter) is the one that does not burn a
-        // core. It cannot park here: the caller holds GLOBAL_VIRTIO_GPU and the
-        // reaper that would complete us needs that same lock (AGENTS §1).
+        // Completion wait on the reserved head.
         //
-        // Generous budget: host-side processing of a large virgl submit
-        // (full-frame render + transfers, shader compiles) under emulation far
-        // exceeds the block/network default. The budget only bounds how long
-        // this fallback spins; on expiry the reaper owns the head.
-        const SUBMIT_SPIN_BUDGET: u32 = 300_000_000;
+        // Fast spin first: a normal QEMU/host completion retires within this
+        // budget, so the common case never pays a park.
+        //
+        // Then, in process context, a bounded Sleep park (see the park section
+        // near `any_inflight`): the waiter keeps the device lock but hands the
+        // CPU back, re-checking its own head after every wake. The reaper is
+        // NOT the completer here -- it cannot run while we hold the lock -- the
+        // used-ring entry is, and we consume it ourselves. The GPU INTx
+        // handler (`virtio_gpu_irq`) shortens the slice via a deferred wake;
+        // the slice deadline alone is the liveness guarantee, so a lost wake
+        // costs one slice.
+        //
+        // Outside process context (early boot, IRQ/tick context, single CPU)
+        // the legacy bounded spin remains, with its original generous budget:
+        // host-side processing of a large virgl submit (full-frame render +
+        // transfers, shader compiles) under emulation far exceeds the
+        // block/network default. The budget only bounds how long this fallback
+        // spins; on expiry the reaper owns the head.
         let mut completed = false;
-        for _ in 0..SUBMIT_SPIN_BUDGET {
+        let mut parks = 0u32;
+        for _ in 0..GPU_FAST_SPINS {
             if queue.try_retire(head) {
                 completed = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !completed && gpu_wait_parkable() {
+            ensure_gpu_irq_routed();
+            // Publishes this thread's tid so the INTx handler can wake the
+            // park immediately instead of waiting out the slice; cleared on
+            // every exit path, timeout included.
+            let _waiter = crate::tasks::WaiterSlotGuard::publish(&GPU_WAITER_TID);
+            let deadline = gpu_now_ticks().saturating_add(GPU_PARK_TIMEOUT_TICKS);
+            loop {
+                if queue.try_retire(head) {
+                    completed = true;
+                    break;
+                }
+                publish_gpu_last_used(queue);
+                let now = gpu_now_ticks();
+                if now >= deadline {
+                    // Last-chance harvest: a completion that landed in this
+                    // slice is still consumed, not quarantined.
+                    completed = queue.try_retire(head);
+                    break;
+                }
+                // A completion already visible to the lock-free peek needs no
+                // park: re-check the ring instead of paying a slice.
+                if gpu_completion_pending() {
+                    continue;
+                }
+                let wake = now.saturating_add(GPU_PARK_SLICE_TICKS).min(deadline);
+                crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
+                    deadline: wake,
+                });
+                parks += 1;
+            }
+            if parks > 0 {
+                // TEMP-DIAG (rate-limited): proves the parked path was taken
+                // and how many slices it cost. Remove with the other submit
+                // traces once the async submit is the only path.
+                use core::sync::atomic::{AtomicU64, Ordering as AtomOrd};
+                static EPISODES: AtomicU64 = AtomicU64::new(0);
+                static ROUNDS: AtomicU64 = AtomicU64::new(0);
+                let n = EPISODES.fetch_add(1, AtomOrd::Relaxed);
+                let rounds = ROUNDS.fetch_add(u64::from(parks), AtomOrd::Relaxed) + u64::from(parks);
+                if n < 20 || n % 100 == 0 {
+                    crate::dprintln!(
+                        "[submit3d] parked head={} parks={} rounds_total={} done={}",
+                        head,
+                        parks,
+                        rounds,
+                        completed
+                    );
+                }
+            }
+        } else if !completed {
+            const SUBMIT_SPIN_BUDGET: u32 = 300_000_000;
+            for _ in 0..SUBMIT_SPIN_BUDGET {
+                if queue.try_retire(head) {
+                    completed = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
         }
         if !completed {
             // Do NOT release the head and do NOT clear the fence bookkeeping:
@@ -2985,7 +3348,10 @@ pub fn probe_rows(
         // we still hold the device lock, so no reaper can observe the gap.
         self.head_ctx[head as usize] = 0;
         self.head_fence[head as usize] = 0;
-        INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        if self.head_counted[head as usize] {
+            self.head_counted[head as usize] = false;
+            INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
         let resp = unsafe { read_volatile(resp_buf.as_mut_ptr() as *const VirtioGpuCtrlHdr) };
 
         // Linux contract (virtgpu_vq.c:303), now measured to hold on this host

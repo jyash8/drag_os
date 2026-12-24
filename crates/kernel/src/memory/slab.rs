@@ -43,7 +43,7 @@ use shared::memory::{
     address::{PhysAddr, PAGE_SIZE},
     allocator::FrameAllocator,
 };
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 const BLOCK_SIZES: &[usize] = &[16, 32, 64, 128, 256, 512, 1024, 2048];
 const NCLASS: usize = BLOCK_SIZES.len();
@@ -280,6 +280,7 @@ impl Depot {
         let chunk_ptr =
             (shared::boot::boot_info::HHDM_BASE.0 + phys.as_u64()) as *mut u8;
         let num_blocks = alloc_size / block_size;
+        note_carve(index, pages, num_blocks);
         let mut current_node = None;
         for i in (1..num_blocks).rev() {
             let block_ptr = unsafe { chunk_ptr.add(i * block_size) };
@@ -350,6 +351,95 @@ static HEAP_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 pub fn heap_used() -> u64 {
     HEAP_USED.load(core::sync::atomic::Ordering::Relaxed)
 }
+
+// TEMP-DIAG (OOM owner attribution): slab-side counters for the
+// `[oom-snap-owners]` line. All `Relaxed`, all compiled only under
+// `diag`, so a non-diag build's hot path is unchanged.
+// - `CARVED_PAGES`: buddy pages ever carved into slab chunks. There
+//   is no carve-free path (see `Depot::carve_chunk`), so this is the
+//   slab's whole buddy footprint for the boot -- the number the
+//   `slab_carved_pages` field wants (`HEAP_USED` alone counts live
+//   blocks and cannot see parked magazine/barn chunks).
+// - `CARVED_BLOCKS[class]`: blocks ever carved.
+// - `LIVE_BLOCKS[class]`: blocks handed to a caller and not yet
+//   freed. Free = carved - live (blocks parked in magazines, the
+//   barn or the depot overflow list); a block leaked without
+//   `dealloc` stays counted as live.
+#[cfg(feature = "diag")]
+const DIAG_ZERO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static CARVED_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diag")]
+static CARVED_BLOCKS: [core::sync::atomic::AtomicU64; NCLASS] = [DIAG_ZERO; NCLASS];
+#[cfg(feature = "diag")]
+static LIVE_BLOCKS: [core::sync::atomic::AtomicU64; NCLASS] = [DIAG_ZERO; NCLASS];
+
+/// TEMP-DIAG: buddy pages ever carved into slab chunks (the slab's
+/// whole buddy footprint; nothing is ever returned, §16.10).
+/// Lock-free: safe on the `[buddy-empty]` OOM path.
+#[cfg(feature = "diag")]
+pub fn diag_carved_pages() -> usize {
+    CARVED_PAGES.load(core::sync::atomic::Ordering::Relaxed) as usize
+}
+
+/// TEMP-DIAG: per-size-class slab occupancy, printed as `[slab-stats]`
+/// lines. Lock-free (atomics only), so it is safe on the
+/// `[buddy-empty]` OOM path, which can run while this CPU already
+/// holds the depot or a magazine lock (a blocking lock here would
+/// self-deadlock). `used` counts blocks handed out and not yet freed
+/// (a leaked block stays `used`); `free = carved - used` counts
+/// blocks parked in magazines, the barn or the depot overflow list.
+#[cfg(feature = "diag")]
+pub fn diag_slab_stats() {
+    crate::dprintln!(
+        "[slab-stats] carved_pages={} heap_used={}",
+        diag_carved_pages(),
+        heap_used()
+    );
+    for i in 0..NCLASS {
+        let carved = CARVED_BLOCKS[i].load(core::sync::atomic::Ordering::Relaxed);
+        let used = LIVE_BLOCKS[i].load(core::sync::atomic::Ordering::Relaxed);
+        crate::dprintln!(
+            "[slab-stats] class={} block_size={} carved_blocks={} used={} free={}",
+            i,
+            BLOCK_SIZES[i],
+            carved,
+            used,
+            carved.saturating_sub(used)
+        );
+    }
+}
+
+#[cfg(feature = "diag")]
+#[inline]
+fn note_block_alloc(index: usize) {
+    LIVE_BLOCKS[index].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diag"))]
+#[inline]
+fn note_block_alloc(_index: usize) {}
+
+#[cfg(feature = "diag")]
+#[inline]
+fn note_block_free(index: usize) {
+    LIVE_BLOCKS[index].fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diag"))]
+#[inline]
+fn note_block_free(_index: usize) {}
+
+#[cfg(feature = "diag")]
+#[inline]
+fn note_carve(index: usize, pages: usize, blocks: usize) {
+    CARVED_PAGES.fetch_add(pages as u64, core::sync::atomic::Ordering::Relaxed);
+    CARVED_BLOCKS[index].fetch_add(blocks as u64, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diag"))]
+#[inline]
+fn note_carve(_index: usize, _pages: usize, _blocks: usize) {}
 
 fn list_index(layout: &Layout) -> Option<usize> {
     let required_block_size = layout.size().max(layout.align());
@@ -457,6 +547,7 @@ impl PerCpuSlab {
             clear_free_magic(p);
         }
         HEAP_USED.fetch_add(layout.size() as u64, core::sync::atomic::Ordering::Relaxed);
+        note_block_alloc(index);
         p
     }
 }
@@ -467,7 +558,8 @@ unsafe impl GlobalAlloc for PerCpuSlab {
         if layout.size() >= 1024 * 1024 {
             crate::dprintln!("[heap-big] alloc {:#x} bytes", layout.size());
         }
-        let ptr = match list_index(&layout) {
+        let index = list_index(&layout);
+        let ptr = match index {
             Some(index) => {
                 // Fast path: local magazine (main, else spare swap).
                 if let Some(mag) = self.my_mag() {
@@ -482,6 +574,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                             layout.size() as u64,
                             core::sync::atomic::Ordering::Relaxed,
                         );
+                        note_block_alloc(index);
                         return p;
                     }
                     if !g.spare[index].is_empty() {
@@ -498,6 +591,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                             layout.size() as u64,
                             core::sync::atomic::Ordering::Relaxed,
                         );
+                        note_block_alloc(index);
                         return p;
                     }
                     // Both sheaves empty: whole-sheaf exchange with
@@ -530,6 +624,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                         layout.size() as u64,
                         core::sync::atomic::Ordering::Relaxed,
                     );
+                    note_block_alloc(index);
                     return p;
                 }
                 // No magazine (CPU index out of range, pre-GS):
@@ -557,6 +652,10 @@ unsafe impl GlobalAlloc for PerCpuSlab {
         };
         if !ptr.is_null() {
             HEAP_USED.fetch_add(layout.size() as u64, core::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diag")]
+            if let Some(index) = index {
+                note_block_alloc(index);
+            }
         }
         ptr
     }
@@ -595,6 +694,7 @@ unsafe impl GlobalAlloc for PerCpuSlab {
                     }
                     panic!("SLAB DOUBLE FREE ptr={:#x} class={}", ptr as usize, BLOCK_SIZES[index]);
                 }
+                note_block_free(index);
                 let mut pushed = false;
                 if let Some(mag) = self.my_mag() {
                     let mut g = mag.lock();

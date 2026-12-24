@@ -79,8 +79,8 @@ pub fn read_whole(path: &str) -> Result<alloc::vec::Vec<u8>, alloc::string::Stri
 /// signed value (Linux convention) so the caller sees a real errno.
 pub fn load_bytes(data: &[u8]) -> u64 {
     const EBADMSG: u64 = (-74i64) as u64;
-    use crate::arch::x86_64::syscalls::EINVAL;
-    use crate::arch::x86_64::syscalls::ENOMEM;
+    use crate::syscalls::EINVAL;
+    use crate::syscalls::ENOMEM;
     match unsafe { crate::module::loader::load(data) } {
         Ok(loaded) => {
             let r = loaded.init_result;
@@ -99,7 +99,7 @@ pub fn load_bytes(data: &[u8]) -> u64 {
 }
 
 pub fn sys_init_module(image: u64, len: usize, _uargs: u64) -> u64 {
-    use crate::arch::x86_64::syscalls::{EFAULT, EINVAL, EPERM, ESRCH};
+    use crate::syscalls::{EFAULT, EINVAL, EPERM, ESRCH};
     use crate::memory::space::validate_user_read_range;
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
@@ -128,7 +128,7 @@ pub fn sys_init_module(image: u64, len: usize, _uargs: u64) -> u64 {
 /// Read a module blob through an fd-based kernel file path and hand it to the
 /// loader.  Permission check is the opener's; this mostly exists for symmetry.
 pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
-    use crate::arch::x86_64::syscalls::{EACCES, EBADF, EFAULT, EINVAL, ENOMEM, EPERM, ESRCH};
+    use crate::syscalls::{EACCES, EBADF, EFAULT, EINVAL, ENOMEM, EPERM, ESRCH};
     use crate::tasks;
 
     let thread = match tasks::current_thread() {
@@ -187,10 +187,10 @@ pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
 use crate::fs::vfs::FileNode;
 use alloc::sync::Arc;
 use alloc::string::String;
-use crate::arch::x86_64::syscalls::Stat;
+use crate::syscalls::Stat;
 
-pub static LOADED_MODULES: crate::arch::sync::spinlock::SpinLock<alloc::vec::Vec<crate::module::loader::Loaded>> =
-    crate::arch::sync::spinlock::SpinLock::new(alloc::vec::Vec::new());
+pub static LOADED_MODULES: crate::sync::spinlock::SpinLock<alloc::vec::Vec<crate::module::loader::Loaded>> =
+    crate::sync::spinlock::SpinLock::new(alloc::vec::Vec::new());
 
 pub struct LoadedModuleNode;
 

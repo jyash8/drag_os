@@ -40,7 +40,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::linuxkpi::fence::DmaFence;
 use crate::fs::vfs::{EventFdState, VNode};
 

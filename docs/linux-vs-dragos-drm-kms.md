@@ -2,6 +2,7 @@
 
 > Companion to `docs/linux-vs-dragos-compatibility.md`. Focuses on the DRM user-space ABI,
 > KMS mode-setting, GEM, PRIME, and syncobj paths.
+> **Reconciled:** 2026-12-21 against `artifacts/linux-gaps/AUDIT.md` and the live tree.
 
 ## 1. DRM ioctl dispatch — completeness
 
@@ -53,55 +54,54 @@ RESOURCE_CREATE_BLOB 0x4A, CONTEXT_INIT 0x4B, MAP 0x41.
 > Note: Linux has no `VIRTGPU_CONTEXT_CREATE`/`CONTEXT_DESTROY`; contexts are created implicitly
 > via EXECBUFFER (virgl) or CONTEXT_INIT (Venus). Do not invent them.
 
-### Missing ioctls
+### Missing ioctls (reconciled 2026-12-21)
 
-| IOCTL | Nr | Severity | Why it matters |
-|-------|----|----------|----------------|
-| MODE_OBJ_SETPROPERTY | 0xBA | CRITICAL | no general property-setting; atomic property setting no-ops |
-| MODE_GETFB | 0xAD | HIGH | FB metadata introspection |
-| MODE_GETFB2 | 0xCE | HIGH | format-modifier aware FB query |
-| MODE_CLOSEFB | 0xD0 | HIGH | flicker-free multi-process buffer handoff |
-| WAIT_VBLANK | 0x3a | MEDIUM | vblank-synced software rendering |
-| MODE_CURSOR2 | 0xBB | MEDIUM | cursor hotspot (hot_x/hot_y) |
-| SYNCOBJ_TRANSFER | 0xCC | MEDIUM | timeline/multi-syncobj workflows |
-| SYNCOBJ_QUERY | 0xCB | MEDIUM | query syncobj state |
-| SYNCOBJ_TIMELINE_WAIT/SIGNAL | 0xCA/0xCD | MEDIUM | timeline syncobj |
-| SYNCOBJ_EVENTFD | 0xCF | LOW | syncobj→eventfd |
-| MODE_CREATE_LEASE / LIST_LESSEES / GET_LEASE / REVOKE_LEASE | 0xC6–0xC9 | LOW | DRM leasing (multi-client screen sharing) |
-| GEM_FLINK / GEM_OPEN | 0x07/0x0b | LOW | legacy GEM ABI (PRIME used instead); GEM_CREATE at 0x0a is implemented |
-| GET_UNIQUE / GET_MAGIC | 0x01/0x02 | LOW | device id / legacy auth |
-| MODE_GETGAMMA / SETGAMMA | 0xA4/0xA5 | MEDIUM | gamma LUT |
-| MODE_SETPROPERTY | 0xAB | MEDIUM | connector-level property set |
+| IOCTL | Nr | Status | Evidence / Note |
+|-------|----|--------|-----------------|
+| MODE_OBJ_SETPROPERTY | 0xBA | **FIXED** | `drivers/drm/mod.rs:1139,1367` (*was: missing*) |
+| MODE_GETFB | 0xAD | **FIXED** | `drivers/drm/mod.rs:1148-1152` (*was: missing*) |
+| MODE_GETFB2 | 0xCE | **FIXED** | `drivers/drm/mod.rs:1148-1152` (fills linear modifier) |
+| MODE_CLOSEFB | 0xD0 | **FIXED** | `drivers/drm/mod.rs:1148-1152` (*was: missing*) |
+| WAIT_VBLANK | 0x3a | **FIXED** | `drivers/drm/virtgpu.rs:3957` (non-blocking answer only) |
+| MODE_CURSOR2 | 0xBB | **FIXED** | `drivers/drm/mod.rs:1156,4768-4879` (hotspot clamped) |
+| SYNCOBJ_TRANSFER | 0xCC | **FIXED** | `drivers/drm/mod.rs:1189-1196`, `drivers/drm/syncobj.rs` |
+| SYNCOBJ_QUERY | 0xCB | **FIXED** | `drivers/drm/mod.rs:1189-1196`, `drivers/drm/syncobj.rs` |
+| SYNCOBJ_TIMELINE_WAIT/SIGNAL | 0xCA/0xCD | **FIXED** | `drivers/drm/mod.rs:1189-1196`, `drivers/drm/syncobj.rs` |
+| SYNCOBJ_EVENTFD | 0xCF | **FIXED** | `drivers/drm/mod.rs:1189-1196`, `drivers/drm/syncobj.rs` |
+| MODE_GETGAMMA / SETGAMMA | 0xA4/0xA5 | **FIXED** *(post-audit; AUDIT.md listed OPEN ENOTTY)* | `drivers/drm/mod.rs:1361-1362,4011,4052` |
+| MODE_SETPROPERTY | 0xAB | **FIXED** *(post-audit; AUDIT.md listed OPEN)* | `drivers/drm/mod.rs:1351` (`handle_mode_set_property`) |
+| MODE_CREATE_LEASE / LIST_LESSEES / GET_LEASE / REVOKE_LEASE | 0xC6–0xC9 | **OPEN (low)** | not in dispatch → `ENOTTY`; no leasing |
+| GEM_FLINK / GEM_OPEN | 0x07/0x0b | **OPEN (low)** | not in dispatch → `ENOTTY`; PRIME is the supported path |
+| GET_UNIQUE / GET_MAGIC | 0x01/0x02 | **OPEN (low)** | not in dispatch (`AUTH_MAGIC` is handled) |
 
 ## 2. Atomic commit
 
 - Defined flags: `DRM_MODE_ATOMIC_TEST_ONLY`, `NONBLOCK`, `ALLOW_MODESET`, `PAGE_FLIP_EVENT`, `PAGE_FLIP_ASYNC`.
-- `handle_atomic_commit` parses flat property arrays for planes/CRTCs/connectors; TEST_ONLY returns 0.
-- **Missing validation** (Linux `drm_atomic_helper_check`): cross-object consistency, plane/CRTC binding, property range/enum checks, format checks, mode-clock limits. Invalid state is committed silently.
-- **Missing** `DRM_MODE_ATOMIC_ALLOW_MODESET` (`NONBLOCK` handling, `out_fence_ptr` output, plane/CRTC/connector object-type fast lookup (iterates all objects per commit).
+- **Validation — FIXED (residual):** `drivers/drm/mod.rs:2364-2445` runs cross-object/id/blob/fb/crtc validation for both `TEST_ONLY` and commit. *was: `TEST_ONLY` returned 0 with no checks.* Residual: no plane-format or mode-clock check.
+- **IN PROGRESS:** `NONBLOCK` / `out_fence_ptr` output (`drivers/drm/virtgpu_submit.rs:185-218`).
 
 ## 3. Property system
 
-- Implemented: `obj_get_properties`, `get_property`, `create_prop_blob`/`get_prop_blob`/`destroy_prop_blob`.
-- Missing: `MODE_OBJ_SETPROPERTY` (critical), standard EDID blob (connector), DPMS/scale properties, damage-clip plane property (`drm_plane_enable_fb_damage_clips`), preferred-mode blob flag.
+- Implemented: `obj_get_properties`, `get_property`, `MODE_OBJ_SETPROPERTY` (`drivers/drm/mod.rs:1139,1367`), `MODE_SETPROPERTY` (`:1351`), `create_prop_blob`/`get_prop_blob`/`destroy_prop_blob`.
+- **OPEN:** standard EDID blob (connector), DPMS/scale properties, damage-clip plane property (`drm_plane_enable_fb_damage_clips`), preferred-mode blob flag.
 
-## 4. Capabilities (DRM_CAP_*)
+## 4. Capabilities (`DRM_CAP_*`)
 
-- Match: DUMB_BUFFER=1, DUMB_PREFERRED_DEPTH=32, DUMB_PREFER_SHADOW=0, CRTC_IN_VBLANK_EVENT=1, PRIME=IMPORT|EXPORT, SYNCOBJ=1.
-- Mismatch/absent: `VBLANK_HIGH_CRTC` returns 0 (Linux always 1), `TIMESTAMP_MONOTONIC` returns 0 (Linux 1), `SYNCOBJ_TIMELINE`, `ADDFB2_MODIFIERS`, `PAGE_FLIP_TARGET`, `ASYNC_PAGE_FLIP`, `CURSOR_WIDTH/HEIGHT` all absent.
+- **Match / FIXED:** `DUMB_BUFFER=1`, `DUMB_PREFERRED_DEPTH=32`, `DUMB_PREFER_SHADOW=0`, `CRTC_IN_VBLANK_EVENT=1`, `PRIME=IMPORT|EXPORT`, `SYNCOBJ=1`, `VBLANK_HIGH_CRTC=1` (`drivers/drm/mod.rs:3797`, *post-audit; was 0*), `TIMESTAMP_MONOTONIC=1` (`:3805`, *post-audit; was 0*), `CURSOR_WIDTH` (`:3810`, *post-audit; was absent*).
+- **Explicit 0:** `ASYNC_PAGE_FLIP` (`:3808`), `ADDFB2_MODIFIERS` (`:3814`), `PAGE_FLIP_TARGET` (`:3816`).
 
 ## 5. Planes
 
 - Primary plane: 5 formats (XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565).
-- Cursor plane: 1 format (ARGB8888), 64×64 max; **no universal-plane cursor support** (SETPLANE on cursor plane skipped) — legacy `MODE_CURSOR` only, hotspot hardcoded (0,0).
-- `set_plane` does not validate fb format against the plane's formats list, nor src/crtc bounds (`drm_plane_has_format` missing).
-- No SCALING_MODE/SCALING_FILTER/ROTATION properties (not needed on virtio-gpu).
+- Cursor plane: 1 format (ARGB8888), 64×64 max; **OPEN:** no universal-plane cursor support in `SETPLANE` (`drivers/drm/mod.rs:1899-2073`) — legacy `MODE_CURSOR`/`CURSOR2` drive it with hotspot clamping.
+- **OPEN:** `set_plane` does not validate fb format against the plane's formats list, nor full src bounds / damage clips (`drivers/drm/mod.rs:1899-2073`).
+- **DELIBERATE:** No `SCALING_MODE`/`SCALING_FILTER`/`ROTATION` properties (virtio-gpu 2D path offers no scaling).
 
 ## 6. Connectors / CRTCs
 
-- Single CRTC (id=1), one encoder, one HDMI-A connector; mode validation matches Linux (`PREFERRED` within ±16px of native).
-- CRTC disable (fb_id=0) works in `set_crtc` but **not** in `page_flip` (returns ENOENT).
-- Missing EDID blob, DPMS, and scale connector properties.
+- **DELIBERATE:** Single CRTC (id=1), one encoder, one HDMI-A connector (single virtio-gpu output).
+- **FIXED** *(post-audit; AUDIT.md listed OPEN)*: CRTC disable (`fb_id == 0`) works in both `set_crtc` and `handle_page_flip` (`drivers/drm/mod.rs:5054-5079`). *was: `page_flip(fb_id=0)` returned `ENOENT`.*
+- **OPEN:** EDID blob, DPMS, and scale connector properties (EDID is parsed internally for the native mode).
 
 ## 7. GEM
 

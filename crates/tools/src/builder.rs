@@ -9,6 +9,15 @@ pub fn project_root() -> PathBuf {
     while p.ends_with("tools") || p.ends_with("crates") {
         p = p.parent().unwrap().to_path_buf();
     }
+    // `main` resolves the root once at startup, before dispatching any
+    // command, so this is the single builder entry point the `test` path
+    // passes through (`main.rs`: `let root = builder::project_root();` then
+    // `test_runner::run_all_tests`). `tools test` never builds, so warn --
+    // only for `test`, so `build`/`run` are unaffected -- when the artifacts
+    // QEMU boots are older than the tree. See `check_test_freshness`.
+    if std::env::args().nth(1).as_deref() == Some("test") {
+        let _ = check_test_freshness(&p);
+    }
     p
 }
 
@@ -183,5 +192,88 @@ fn verify_image_has_deployed_kernel(root: &Path) -> Result<(), String> {
         ));
     }
     println!("==> [tools] Verified esp_fat32.img kernel matches the deployed kernel");
+    Ok(())
+}
+
+/// File modification time, or `None` if the path is absent/unreadable.
+fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Warn when the artifacts `tools test` boots are older than what is in the
+/// tree. `tools test` does not build: QEMU boots `esp_fat32.img`, which
+/// `build_fs` packed from `esp/efi/boot/` the last time `tools build` ran. If
+/// the kernel or the initrd has been rebuilt since that pack, the suite runs
+/// old code and a failure points at source files that may no longer exist in
+/// that form.
+///
+/// This never fails the run (some tests are host-only), so the `Err` variant
+/// is reserved for a future hard mode and callers may ignore it. Missing
+/// files are treated as "nothing to compare" -- a fresh checkout with no
+/// build artifacts has nothing to warn about.
+///
+/// Called from `project_root` only when the command is `test`.
+pub fn check_test_freshness(root: &Path) -> Result<(), String> {
+    const WARNING: &str = "WARNING: esp image is stale (kernel/initrd newer) - run `cargo run -p tools -- build` first; continuing may test OLD code";
+
+    let esp_boot = root.join("esp/efi/boot");
+    let esp_kernel = esp_boot.join("kernel.elf");
+    let initrd = esp_boot.join("initrd.tar");
+    let image = root.join("esp_fat32.img");
+
+    // The kernel `cargo build` output is `kernel` (not `kernel.elf`) under
+    // `target/x86_64-unknown-none/release/` unless `CARGO_TARGET_DIR` says
+    // otherwise; accept `kernel.elf` too in case a different toolchain
+    // layout produced it, and use whichever is newest.
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => root.join("target"),
+    };
+    let kernel_release = target_dir.join("x86_64-unknown-none/release");
+    let kernel_out = ["kernel.elf", "kernel"]
+        .iter()
+        .map(|name| kernel_release.join(name))
+        .filter_map(|path| mtime(&path).map(|t| (path, t)))
+        .max_by_key(|(_, t)| *t);
+
+    let mut stale: Vec<String> = Vec::new();
+
+    // Kernel built but not deployed into the ESP directory.
+    if let Some((built_path, built_at)) = &kernel_out {
+        match mtime(&esp_kernel) {
+            Some(deployed_at) if *built_at > deployed_at => stale.push(format!(
+                "{} is newer than {}",
+                built_path.display(),
+                esp_kernel.display()
+            )),
+            None => stale.push(format!(
+                "{} is missing but the kernel was built",
+                esp_kernel.display()
+            )),
+            _ => {}
+        }
+    }
+
+    // Staged in esp/efi/boot but not packed into the image QEMU boots.
+    // `build_kernel` also deploys into esp/efi/boot, so a kernel-only build
+    // leaves the deployed kernel newer than the image.
+    for staged in [&esp_kernel, &initrd] {
+        if let (Some(staged_at), Some(image_at)) = (mtime(staged), mtime(&image)) {
+            if staged_at > image_at {
+                stale.push(format!(
+                    "{} is newer than {}",
+                    staged.display(),
+                    image.display()
+                ));
+            }
+        }
+    }
+
+    if !stale.is_empty() {
+        eprintln!("{}", WARNING);
+        for reason in &stale {
+            eprintln!("  stale: {}", reason);
+        }
+    }
     Ok(())
 }

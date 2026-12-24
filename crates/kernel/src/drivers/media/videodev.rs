@@ -25,8 +25,8 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use crate::arch::sync::spinlock::SpinLock;
-use crate::arch::x86_64::syscalls::Stat;
+use crate::sync::spinlock::SpinLock;
+use crate::syscalls::Stat;
 use crate::drivers::media::v4l2::*;
 use crate::drivers::media::{VideoFormat, VideoSource, sys_err, video_source, video_source_name};
 use crate::errno::*;
@@ -39,13 +39,6 @@ use crate::tasks::PendingBlock;
 /// small fixed set keeps the worst-case heap cost bounded. One source with
 /// the buffer set itself (`v4l2::VIDEO_MAX_BUFFERS`).
 pub const MAX_BUFFERS: usize = VIDEO_MAX_BUFFERS;
-
-/// Buffer sizing floor/ceiling. The `VideoSource` trait reports formats but
-/// no stride/bit depth, so the buffer is sized from `width*height*4` (the
-/// worst case for a packed format) clamped to this range. `read(2)` never
-/// uses these buffers and is exact.
-const MIN_BUFFER_BYTES: usize = 64 * 1024;
-const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 const DRIVER_NAME: &[u8] = b"dragos-v4l2";
 const BUS_INFO: &[u8] = b"platform:dragos";
@@ -251,30 +244,6 @@ fn write_cstr(dst: &mut [u8], src: &[u8]) {
     dst[..n].copy_from_slice(&src[..n]);
 }
 
-/// Buffer size for one frame of `f` (see MIN/MAX_BUFFER_BYTES).
-fn frame_bytes(f: VideoFormat) -> usize {
-    let px = (f.width as usize).saturating_mul(f.height as usize);
-    px.saturating_mul(4).clamp(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES)
-}
-
-/// The pix payload G_FMT/S_FMT report. `bytesperline`/`sizeimage` are derived
-/// conservatively because `VideoSource` carries no stride/bit-depth: a 2-byte
-/// pixel is the packed-capture default (YUYV) and the buffer size is the
-/// same `frame_bytes` REQBUFS allocates, so a client sizing from `sizeimage`
-/// is never short.
-fn pix_for(f: VideoFormat) -> V4l2PixFormat {
-    V4l2PixFormat {
-        width: f.width,
-        height: f.height,
-        pixelformat: f.pixelformat,
-        field: V4L2_FIELD_NONE,
-        bytesperline: f.width.saturating_mul(2),
-        sizeimage: frame_bytes(f) as u32,
-        colorspace: V4L2_COLORSPACE_SRGB,
-        ..Default::default()
-    }
-}
-
 /// Human-readable `v4l2_fmtdesc.description`: the FOURCC characters.
 fn write_fourcc_desc(dst: &mut [u8; 32], pixelformat: u32) {
     let bytes = pixelformat.to_le_bytes();
@@ -311,7 +280,7 @@ fn signal_pending() -> bool {
 fn park_slice() {
     const NS_PER_TICK: u64 = 1_000_000;
     const SLICE_NS: u64 = 5_000_000;
-    let now = crate::arch::x86_64::syscalls::epoll::monotonic_now_ns();
+    let now = crate::syscalls::epoll::monotonic_now_ns();
     let now_ticks = crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
     let deadline = (now + SLICE_NS)
         .div_ceil(NS_PER_TICK)
@@ -471,7 +440,10 @@ fn reqbufs(file: &VideoFileHandle, argp: u64) -> u64 {
         }
         (
             core::mem::replace(&mut g.buffers, CaptureBufferSet::new()),
-            frame_bytes(g.format),
+            // Per-format image bound for the negotiated format: the same
+            // value G_FMT reports as `sizeimage` (v4l2::capture_buffer_bytes
+            // clamps it to the capturable range).
+            capture_buffer_bytes(g.format),
         )
     };
     let result = set.reqbufs(req.count, frame);
@@ -618,7 +590,13 @@ fn dqbuf(file: &VideoFileHandle, argp: u64, nonblock: bool) -> u64 {
                 req.memory = info.memory;
                 req.length = info.length;
                 req.sequence = sequence;
-                req.timestamp = V4l2Timeval::default(); // no per-frame clock in the trait
+                // The trait carries no per-frame timestamp yet, so the best
+                // clock we can report is the dequeue-side monotonic one:
+                // `V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC` (set above) promises a
+                // boot-relative CLOCK_MONOTONIC value, which this is. A UVC
+                // source that recorded the exact completion can expose it
+                // later through a trait method (see UVC-WIRING-IMPL.md).
+                req.stamp_monotonic();
                 req.timecode = V4l2Timecode::default();
                 // Whole union written: no uninitialised bytes in the copy-out.
                 req.m = V4l2BufferM { userptr: info.offset as u64 };

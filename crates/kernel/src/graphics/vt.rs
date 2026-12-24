@@ -19,7 +19,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::graphics::color::Color;
 
 /// Number of virtual terminals. Linux uses 64; eight matches the Ctrl+Alt+Fn
@@ -979,7 +979,7 @@ pub fn open_query() -> u16 {
 pub fn take_console_back_from_graphical() -> u16 {
     let taken = GRAPHICAL_VT.swap(0, Ordering::SeqCst);
     if taken != 0 {
-        crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE
+        crate::syscalls::fsio::CONSOLE_KD_MODE
             .store(0, core::sync::atomic::Ordering::SeqCst);
     }
     taken

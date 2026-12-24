@@ -12,7 +12,7 @@ use core::ptr::{copy_nonoverlapping, read_volatile};
 use shared::memory::address::VirtAddr;
 
 use crate::arch::x86_64::pci::find_device;
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 use super::{
     find_cap, CommonCfg, DmaBuf, VirtQueue, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_ISR_CFG,
@@ -25,6 +25,8 @@ use super::{
 
 const RX_BUF_SIZE: usize = 2048; // 1514 + virtio_net_hdr + pad, backed by one page
 const RX_BUFS: usize = 32;
+/// The deferred-repost bitmap is one `AtomicU32`: one bit per RX buffer.
+const _: () = assert!(RX_BUFS <= u32::BITS as usize);
 /// TX descriptor slots, one DMA buffer each (bounded by the advertised
 /// queue size at init). Deep enough for a burst to stay in flight.
 const TX_SLOTS: usize = 8;
@@ -218,6 +220,10 @@ impl NetDevice {
     }
 
     fn poll_rx(&mut self) -> Option<(usize, usize)> {
+        // Re-publish buffers the stack handed back while NET_DEVICE was
+        // busy before harvesting new completions: the repost is deferred
+        // (lock-free) from the consumer, and this is where it lands.
+        self.drain_reposted();
         // Batch boundary: flush TX deferred by the previous poll pass and
         // reclaim retired TX descriptors before harvesting RX.
         self.kick_tx();
@@ -360,15 +366,34 @@ impl NetDevice {
         }
     }
 
-    fn repost_rx(&mut self, buf_id: usize) {
-        if buf_id < self.rx_bufs.len() {
-            self.post_rx(buf_id);
-            self.rx_queue.notify();
-            // The consumer calls this right after the stack processed the
-            // frame: any reply it transmitted is still pending, so this is
-            // also the batch boundary that flushes it.
-            self.kick_tx();
+    /// Return every buffer the stack handed back since the last drain to the
+    /// avail ring. The caller holds NET_DEVICE.
+    ///
+    /// `repost_rx` can run in interrupt context - the timer tick polls the
+    /// net stack (`time.rs` -> `net::poll`) - where waiting for NET_DEVICE is
+    /// unsafe: the interrupted frame on this CPU may be the lock's holder, so
+    /// a blocking (or retrying) wait would wait on itself. It therefore only
+    /// records ids in the lock-free bitmap; this is where that record becomes
+    /// descriptors again. The swap is the sole consumer of a bit and setting a
+    /// bit is idempotent, so even a duplicate hand-back in one generation
+    /// cannot post the same buffer twice.
+    fn drain_reposted(&mut self) {
+        let pending = RX_REPOST_PENDING.swap(0, core::sync::atomic::Ordering::AcqRel);
+        if pending == 0 {
+            return;
         }
+        let mut posted = 0u64;
+        for buf_id in 0..core::cmp::min(self.rx_bufs.len(), u32::BITS as usize) {
+            if pending & (1u32 << buf_id) != 0 {
+                self.post_rx(buf_id);
+                posted += 1;
+            }
+        }
+        if posted > 0 {
+            self.rx_queue.notify();
+            RX_REPOST_DRAINED.fetch_add(posted, core::sync::atomic::Ordering::Relaxed);
+        }
+        // No bit at or above rx_bufs.len() can be set: repost_rx range-checks.
     }
 
     /// Reclaim every TX descriptor the device has retired.
@@ -516,10 +541,35 @@ pub static RX_HIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static TX_STALE_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RX_CHAIN_DROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// RX buffer ids the stack handed back but that are not yet in the avail
+/// ring: bit `id` set = buffer `id` waits for a repost.
+///
+/// This is the lock-free handoff between the consumer (`repost_rx`) and the
+/// driver poll path (`drain_reposted`). A blocking repost was the alternative,
+/// but the consumer can run in interrupt context, so it must never wait for
+/// NET_DEVICE; and a dropped repost leaked the descriptor forever (the ring
+/// shrinks until RX stalls). Recording the id has neither failure mode: the
+/// next poll always drains it, and the device cannot reuse the buffer before
+/// that.
+static RX_REPOST_PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// RX buffers actually returned to the avail ring by a deferred drain
+/// (diagnostic: proves the handoff did not leak).
+static RX_REPOST_DRAINED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Reposts refused because the id names no RX buffer. `poll_rx` range-checks
+/// every id it returns, so this stays 0 unless the bookkeeping lies.
+static RX_REPOST_INVALID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn log_tx_stale_used(slot: usize) {
     let n = TX_STALE_USED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if n < 8 {
         crate::dprintln!("[virtio-net] TX stale used slot={} total={}", slot, n + 1);
+    }
+}
+
+fn log_rx_repost_invalid(buf_id: usize) {
+    let n = RX_REPOST_INVALID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        crate::dprintln!("[virtio-net] RX repost invalid buf_id={} total={}", buf_id, n + 1);
     }
 }
 
@@ -548,12 +598,42 @@ pub fn poll_rx() -> Option<(usize, usize)> {
     dev.poll_rx()
 }
 
+/// Hand an RX buffer back once the stack copied its frame out.
+///
+/// Never waits for NET_DEVICE: the caller (`VirtioRxToken::consume`) can be
+/// reached from the timer tick in interrupt context, where the interrupted
+/// frame on this CPU may hold the lock. The id is recorded lock-free and the
+/// poll path re-publishes it; when the lock happens to be free the drain runs
+/// right here, so the common case is unchanged (including the TX flush).
 pub fn repost_rx(buf_id: usize) {
+    if buf_id >= RX_BUFS {
+        log_rx_repost_invalid(buf_id);
+        return;
+    }
+    RX_REPOST_PENDING.fetch_or(1u32 << buf_id, core::sync::atomic::Ordering::Release);
+    // Opportunistic drain, never a wait. On contention the next poll_rx
+    // drains instead - at the latest the next timer tick.
     if let Some(mut g) = NET_DEVICE.try_lock() {
         if let Some(dev) = g.as_mut() {
-            dev.repost_rx(buf_id);
+            dev.drain_reposted();
+            // The consumer calls this right after the stack processed the
+            // frame: any reply it transmitted is still pending, so this is
+            // also the batch boundary that flushes it.
+            dev.kick_tx();
         }
     }
+}
+
+/// Deferred-repost diagnostics: (buffers drained back into the ring, ids
+/// refused as out of range, buffers still waiting to be drained).
+pub fn rx_repost_stats() -> (u64, u64, u32) {
+    (
+        RX_REPOST_DRAINED.load(core::sync::atomic::Ordering::Relaxed),
+        RX_REPOST_INVALID.load(core::sync::atomic::Ordering::Relaxed),
+        RX_REPOST_PENDING
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .count_ones(),
+    )
 }
 
 pub fn with_rx_buf<R, F: FnOnce(&mut [u8]) -> R>(buf_id: usize, f: F) -> Option<R> {

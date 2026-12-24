@@ -1,56 +1,100 @@
 # DragOS vs Linux — Signals / Threads / Futex Differences
 
 > Companion to `docs/linux-vs-dragos-compatibility.md`.
+> **Reconciled:** 2026-12-21 against `artifacts/linux-gaps/AUDIT.md` and the live tree.
+> Current paths live under `crates/kernel/src/tasks/`, `crates/kernel/src/syscalls/`,
+> and `crates/kernel/src/sched*.rs`.
 
-## CRITICAL
+## Summary
 
-### SIG-C1. Shared futexes never wake across processes
-`wake_futex_waiters` matches waiters by `pid == caller_pid || caller_pid == 0` (`crates/kernel/src/tasks/wait.rs` 228–269). A waiter stores its *own* process pid; `caller_pid` is never 0. So a `FUTEX_WAIT` in process A is never matched by a `FUTEX_WAKE` from process B → the waiter sleeps forever.
+- **0 OPEN** entries remain from the original SIG-C1 / SIG-H1–H2 / SIG-M1–M8 list.
+- Post-audit fixes verified directly in the live tree: **`PTRACE_SINGLESTEP`** (`#DB`/TF)
+  and **`restart_syscall` (219)**.
 
-Linux: `futex_wake` matches by futex word + `hash`/`key` — **not by pid**. `FUTEX_PRIVATE` only switches to a thread-local hash bucket; without it futexes are shared across processes.
+## Fixed (originally CRITICAL / HIGH / MEDIUM)
 
-**Result:** breaks every inter-process futex: `MAP_SHARED` pthread mutexes/condvars, shared-memory synchronization (DBus/Wayland/X). Intra-process (private) futexes work because waiter and waker share a pid — why the test suite passes.
+### SIG-C1. Shared futexes never wake across processes — **FIXED**
+- **Evidence:** `crates/kernel/src/tasks/wait.rs:989`.
+  `pid` gate now applies only to `FUTEX_PRIVATE` (`!private || pid == caller_pid || caller_pid == 0`).
+  Residual: matching is by `uaddr` rather than Linux's `(inode, offset)` key, so cross-process
+  wake works when both processes map the futex at the same VA.
+- *was: `wake_futex_waiters` unconditionally required `pid == caller_pid`.*
 
-## HIGH
+### SIG-H1. `SA_RESTART` defined but never implemented — **FIXED**
+- **Evidence:** `crates/kernel/src/tasks/signal.rs:508-536` (restartable set),
+  `crates/kernel/src/syscalls/mod.rs:1716` (frame rewind). Conservative restartable set
+  excludes `poll`/`select`/`epoll_wait`, matching Linux's never-restart list.
+- *was: `SA_RESTART` was an unused constant.*
 
-### SIG-H1. SA_RESTART defined but never implemented
-`SA_RESTART` is only a constant (`abi.rs` 6). `poll`/`select`/`epoll_wait` return `EINTR` on any pending signal regardless (`poll.rs` 266–279, `epoll.rs` 786–793). Other blocking syscalls return EINTR only via ad-hoc checks (`mod.rs` 1080–1099). Linux decides per-flag via `SA_RESTART`. Partly masked by glibc's EINTR retry loops.
+### SIG-H2. `kill(pid <= 0)` silently no-ops — **FIXED**
+- **Evidence:** `crates/kernel/src/syscalls/proc.rs:2390-2440`.
+  `pid < 0` → pgrp, `0` → caller pgrp, `-1` → all except self; sig 0 is an existence probe.
+- *was: `sys_kill` returned 0 for any `pid <= 0`.*
 
-### SIG-H2. kill(pid <= 0) silently no-ops
-`sys_kill` returns 0 for any `pid <= 0` (`proc.rs` 959–961). `kill(-pgid)`, `kill(0)`, `kill(-1)` all do nothing. Shell job control (`kill -STOP -pgid`, `kill -TERM -pgid`) is a dead end even though `setpgid`/`tcsetpgrp` exist.
+### SIG-M1. `sigaltstack` stored but never used — **FIXED**
+- **Evidence:** `crates/kernel/src/tasks.rs:3889-3964`.
+  `SA_ONSTACK` delivery consults `alt_stack` (including nested/autodisarm handling).
+- *was: `deliver_pending` always used `ctx.rsp`.*
 
-## MEDIUM
+### SIG-M2. `sa_restorer == 0` → signal never delivered — **FIXED**
+- **Evidence:** `crates/kernel/src/tasks.rs:3987-4015` (synthesized `mov eax, 15; syscall`),
+  `:4100-4129` (`fpstate` image), `crates/kernel/src/syscalls/sig.rs:155-180` (`rt_sigreturn`),
+  `crates/kernel/src/arch/x86_64/abi.rs:54-83` (`reserved[8]` present).
+- *was: `deliver_pending` required `sa_restorer != 0` and omitted `uc_fpstate`/`__reserved1`.*
 
-### SIG-M1. sigaltstack stored but never used
-`sys_sigaltstack` saves the stack (`sig.rs` 165–207), but `deliver_pending` always places the sigframe at `ctx.rsp - 128 - RT_SIGFRAME_SIZE` and never consults `t.alt_stack` (`tasks.rs` 1738–1756). A crash handler installed to survive stack overflow runs on the overflowing stack → crash instead of recovery.
+### SIG-M3. `clock_nanosleep` ignores `clockid` and `TIMER_ABSTIME` — **FIXED**
+- **Evidence:** `crates/kernel/src/syscalls/time.rs:690-722`.
+  Validates `clockid` in `{0, 1, 7}`, honors `TIMER_ABSTIME`, writes remainder.
+- *was: forwarded unconditionally to relative `sys_nanosleep`.*
 
-### SIG-M2. sa_restorer == 0 → signal never delivered
-`deliver_pending` requires `action.sa_restorer != 0` and otherwise leaves the signal pending forever (`tasks.rs` 1758–1765). Linux provides a restorer via the vDSO even without `SA_RESTORER`. glibc always sets one (so the common case works), but minimal runtimes/seccomp-filtered binaries never receive signals. The `ucontext` also omits `uc_fpstate` and `__reserved1[8]`; `uc_mcontext.fpstate` is 0.
+### SIG-M4. Real-time signals (33–64) unsupported — **FIXED**
+- **Evidence:** `crates/kernel/src/tasks.rs:580-584` (`sigactions[NSIG_SLOTS]`, `NSIG = 64`).
+- *was: `sigactions: [SigAction; 32]` rejected signals 33–64.*
 
-### SIG-M3. clock_nanosleep ignores clockid and TIMER_ABSTIME
-`sys_clock_nanosleep` forwards to `sys_nanosleep` (`mod.rs` 1104–1106), treating the timespec as relative. Absolute deadlines (`TIMER_ABSTIME`) are misinterpreted — an app sleeping *until* T sleeps *for* T.
+### SIG-M5. Monotonic clock coarse (1ms); `CLOCK_PROCESS_CPUTIME_ID` unsupported — **FIXED**
+- **Evidence:** `crates/kernel/src/time.rs:244-449`, `crates/kernel/src/syscalls/time.rs:70-100`.
+  TSC-interpolated `MONOTONIC`/`REALTIME`/`BOOTTIME` and `PROCESS`/`THREAD_CPUTIME` clocks.
+- *was: `TICKS * 1e6` ns granularity; CPU-time clocks returned `EINVAL`.*
 
-### SIG-M4. Real-time signals (33–64) unsupported
-`sigactions: [SigAction; 32]`, `sigmask: u64`, and `sig < 1 || sig > 31` guards reject all RT signals. glibc's internal SIGCANCEL (32) works; user RT signals cannot be used.
+### SIG-M6. Futex bitset (`val3`) not honored — **FIXED**
+- **Evidence:** `crates/kernel/src/syscalls/misc.rs:931,975`, `crates/kernel/src/tasks/wait.rs:962`.
+  Waiter stores its bitset and wake masks against it.
+- *was: `val3` was only checked nonzero.*
 
-### SIG-M5. Monotonic clock coarse (1ms); CLOCK_PROCESS_CPUTIME_ID unsupported
-`CLOCK_MONOTONIC` returns `TICKS * 1e6` ns = 1ms granularity (`time.rs` 61–63). `clock_getres` reports 1ms. `CLOCK_PROCESS_CPUTIME_ID` → EINVAL.
+### SIG-M7. No core dumps — **FIXED**
+- **Evidence:** `crates/kernel/src/tasks/signal.rs:1041-1399` (`try_core_dump` / `core_dump_inner`).
+  Minimal ELF64 `ET_CORE` (`PT_NOTE` PRSTATUS/PRFPREG + writable `PT_LOAD` runs), bounded by `RLIMIT_CORE`.
+- *was: fatal signals exited with `128 + sig` without writing a core file.*
 
-### SIG-M6. Futex bitset (val3) not honored
-`FUTEX_WAIT_BITSET`/`WAKE_BITSET` only require nonzero val3, never mask-match.
+### SIG-M8. Round-robin timer-tick scheduling instead of CFS — **FIXED**
+- **Evidence:** `crates/kernel/src/sched.rs:560-572`, `crates/kernel/src/sched_rq.rs:7,170-180`.
+  RB-tree ordered by `(vruntime, tid)` with nice weights.
+- *was: FIFO/round-robin dispatch on 1ms tick.*
 
-### SIG-M7. No core dumps
-SIGSEGV→139, SIGILL→132, SIGFPE→136, SIGINT→130, SIGTERM→143, SIGPIPE→141, SIGABRT→134 (all correct 128+sig) but no core file is written.
+## Post-audit fixes (previously OPEN / IN PROGRESS)
 
-### SIG-M8. Round-robin timer-tick scheduling instead of CFS
-`smp.rs` has a "CFS preemption" comment but uses `queue.enqueue`/`pick_next` with no timeslice/quantum or virtual runtime — the scheduler dispatches runnable threads in FIFO/round-robin order and preempts only at the 1ms timer tick. A CPU-bound thread runs until the next tick.
+- **`PTRACE_SINGLESTEP` (`#DB`/TF) — FIXED** *(post-audit; AUDIT.md listed IN PROGRESS)*:
+  `crates/kernel/src/syscalls/misc.rs:3268,3322,3436-3464` (`PTRACE_SINGLESTEP` sets TF;
+  `ptrace_resume()` clears TF on CONT/SYSCALL/DETACH) and
+  `crates/kernel/src/interrupts.rs:266-287,478-496` (`X86_EFLAGS_TF` handling).
+- **`restart_syscall` (219) — FIXED** *(post-audit; AUDIT.md listed OPEN minor)*:
+  dispatched to `crate::tasks::restart_block_take` at `crates/kernel/src/syscalls/mod.rs:1466`.
 
-**Severity: MEDIUM** — works fine for desktop workloads with few apps, but lacks true CFS fairness (nice levels, per-entity vruntime) and can starve lower-priority threads under CPU load. Linux `kernel/sched/fair.c` uses `cfs_rq` + `entity.clock` virtual runtime.
+## Remaining OPEN (not in original SIG-* list)
+
+- **Persistent futex PI ops** (`LOCK_PI`, `UNLOCK_PI`, `TRYLOCK_PI`, `WAIT_REQUEUE_PI`,
+  `CMP_REQUEUE_PI`, `LOCK_PI2`): honest `ENOSYS` (`crates/kernel/src/syscalls/misc.rs:329-357,837-846`).
+- **Shared futex keying residual**: matches by `uaddr` rather than `(inode, offset)` (`tasks/wait.rs:989`).
+
+## Deliberate divergences
+
+- **`rseq` (334)**: returns `ENOSYS` (`crates/kernel/src/syscalls/mod.rs:1696`), matching
+  Linux `CONFIG_RSEQ=n` (glibc falls back cleanly).
 
 ## Verified-correct
 
-- **sigset_t layout**: the kernel's `u64` sigmask matches Linux's internal 8-byte sigset_t; glibc passes `sigsetsize = _NSIG/8 = 8`, so the `!= 8` check in `sys_rt_sigprocmask` is correct (`sig.rs` 123–126).
-- **CLONE_THREAD/tgid model**: threads share the Process (pid/tgid, fd table, sigactions, address space); kill-to-tgid reaches the whole group.
-- **CLONE_PARENT_SETTID / CHILD_SETTID / CHILD_CLEARTID** implemented, including clearing ctid and waking futex waiters on exit → `pthread_join` works.
-- **Signal frame register order** matches Linux `struct sigcontext`; `pretcode → ucontext → siginfo` order matches `struct rt_sigframe`; `rt_sigreturn` reconstructs in matching `CpuContext` order.
+- **sigset_t layout**: `u64` matches Linux's 8-byte `_NSIG/8`.
+- **CLONE_THREAD/tgid model**: threads share Process (pid/tgid, fd table, sigactions, address space).
+- **CLONE_PARENT_SETTID / CHILD_SETTID / CHILD_CLEARTID** implemented (`pthread_join` works).
+- **Signal frame register order** matches Linux `struct sigcontext`; `rt_sigreturn` matches `CpuContext`.
 - **swapgs** on all user-mode interrupt entry/exit; **default signal dispositions** correct.

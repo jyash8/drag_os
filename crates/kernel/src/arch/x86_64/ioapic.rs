@@ -2,6 +2,8 @@
 //!
 //! Provides programmable interrupt routing from hardware IRQ lines to LAPIC vectors.
 
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+
 use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::VirtAddr;
 
@@ -327,6 +329,219 @@ pub fn ioapic_mask_irq(irq: u8) {
 
 pub fn ioapic_unmask_irq(irq: u8) {
     default_ioapic().unmask(irq)
+}
+
+// ── Shared-IRQ vector registry ───────────────────────────────────────────────
+//
+// The I/O APIC has exactly ONE redirection entry per GSI, so every device
+// wired to the same GSI is necessarily delivered on the same IDT vector.
+// Before this registry each driver programmed the entry with its own vector
+// and the last writer won: virtio-blk (0x61) silently replaced virtio-net
+// (0x60) on GSI 11, so the net handler stopped running (proven in
+// artifacts/blk-timeout-rca/RCA.md H5; uefi_debug.log:249-250).
+//
+// The registry makes the GSI the identity of the line:
+//   * the first requester of a GSI claims an IDT vector and programs the
+//     entry once;
+//   * every later requester of the same GSI gets that same vector back and
+//     the entry is NOT rewritten;
+//   * `VECTOR_OWNER` is a CAS-claimed reverse map, so one vector can never be
+//     handed to two different GSIs.
+// Vectors come from the shared-IRQ pool whose chain dispatchers live in
+// `crate::interrupts` (0x60..=0x67): a vector outside that pool has no chain
+// dispatcher, so it is never allocated here. The pool excludes the LinuxKPI
+// device pool (0x50..=0x57) and the diag shootdown vector (0xDF).
+
+/// GSI -> IDT vector (0 = unclaimed). Every pool vector is >= 0x60, so 0 is
+/// a safe sentinel for every GSI, including GSI 0.
+static GSI_VECTOR: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+/// IDT vector -> owning GSI + 1 (0 = free). The +1 represents GSI 0.
+static VECTOR_OWNER: [AtomicU16; 256] = [const { AtomicU16::new(0) }; 256];
+
+/// Claim `vector` for `gsi`; true when `gsi` owns it afterwards (fresh claim
+/// or already its own), false when another GSI owns it.
+fn claim_vector(gsi: u8, vector: u8) -> bool {
+    let want = u16::from(gsi) + 1;
+    match VECTOR_OWNER[vector as usize].compare_exchange(
+        0,
+        want,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => true,
+        Err(owner) => owner == want,
+    }
+}
+
+/// The GSI currently registered on `vector`, if any.
+fn vector_owner(vector: u8) -> Option<u8> {
+    match VECTOR_OWNER[vector as usize].load(Ordering::Acquire) {
+        0 => None,
+        n => Some((n - 1) as u8),
+    }
+}
+
+/// Program one redirection entry and verify it by readback. On mismatch the
+/// entry is masked: an unmasked line pointing at an unexpected vector storms,
+/// a masked one is merely a poll fallback.
+fn program_redirection(
+    gsi: u8,
+    vector: u8,
+    dest_apic_id: u8,
+    polarity: Polarity,
+    trigger_mode: TriggerMode,
+) -> bool {
+    let entry = RedirectionEntry {
+        vector,
+        delivery_mode: DeliveryMode::Fixed,
+        dest_mode: DestinationMode::Physical,
+        polarity,
+        trigger_mode,
+        masked: false,
+        destination: dest_apic_id,
+    };
+    ioapic_set_redirection(gsi, entry);
+    let back = ioapic_get_redirection(gsi);
+    if back.vector == vector && !back.masked && back.destination == dest_apic_id {
+        true
+    } else {
+        ioapic_mask_irq(gsi);
+        crate::dprintln!(
+            "[ioapic] shared route verify failed gsi={} vec={:#x} (got {:?}); masked",
+            gsi,
+            vector,
+            back
+        );
+        false
+    }
+}
+
+/// Claim or join the shared IRQ vector for `gsi`.
+///
+/// * Already live on a shared-pool vector (including a route programmed
+///   directly by a legacy caller such as the net INTx path): return that
+///   vector and leave the entry untouched.
+/// * Already live on a non-pool vector (LinuxKPI device pool, ...): refuse.
+///   That vector has its own dispatcher, so a chain member registered here
+///   would never run; the caller keeps its poll fallback.
+/// * Otherwise claim `preferred` when it is free, else the first free pool
+///   vector, program the entry and verify it.
+///
+/// Returns the line's vector. The caller registers its handler in that
+/// vector's chain (`crate::interrupts::register_shared_irq_handler`) and
+/// must not rewrite the redirection entry afterwards.
+pub fn ioapic_request_shared_irq(
+    gsi: u8,
+    preferred: u8,
+    dest_apic_id: u8,
+    polarity: Polarity,
+    trigger_mode: TriggerMode,
+) -> Option<u8> {
+    if u32::from(gsi) >= ioapic_max_redirection_entries() {
+        return None;
+    }
+
+    // The redirection entry is the hardware truth: adopt a live route
+    // instead of rewriting it.
+    let current = ioapic_get_redirection(gsi);
+    if !current.masked && current.vector != 0 {
+        if !crate::interrupts::shared_irq_vector_valid(current.vector) {
+            crate::dprintln!(
+                "[ioapic] gsi={} already routed to vector {:#x} outside the shared pool; not joining",
+                gsi,
+                current.vector
+            );
+            return None;
+        }
+        if !claim_vector(gsi, current.vector) {
+            crate::dprintln!(
+                "[ioapic] gsi={} joins vector {:#x} registered to gsi={}; sharing anyway",
+                gsi,
+                current.vector,
+                vector_owner(current.vector).unwrap_or(0xFF)
+            );
+        }
+        let _ = GSI_VECTOR[gsi as usize].compare_exchange(
+            0,
+            current.vector,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        return Some(current.vector);
+    }
+
+    // A previous request for this GSI left a (masked) entry behind.
+    let known = GSI_VECTOR[gsi as usize].load(Ordering::Acquire);
+    if known != 0 {
+        return program_redirection(gsi, known, dest_apic_id, polarity, trigger_mode)
+            .then_some(known);
+    }
+
+    // First requester: claim a pool vector, preferring the caller's legacy
+    // vector, then walking the pool in order.
+    let first = crate::interrupts::SHARED_IRQ_VECTOR_FIRST;
+    let count = crate::interrupts::SHARED_IRQ_VECTOR_COUNT;
+    let mut chosen = 0u8;
+    if crate::interrupts::shared_irq_vector_valid(preferred) && claim_vector(gsi, preferred) {
+        chosen = preferred;
+    }
+    if chosen == 0 {
+        for vector in first..first + count {
+            if claim_vector(gsi, vector) {
+                chosen = vector;
+                break;
+            }
+        }
+    }
+    if chosen == 0 {
+        return None;
+    }
+
+    // Another CPU may have claimed this GSI in between: the registry is
+    // first-wins, so release what we claimed and join theirs.
+    match GSI_VECTOR[gsi as usize].compare_exchange(0, chosen, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(existing) => {
+            let _ = VECTOR_OWNER[chosen as usize].compare_exchange(
+                u16::from(gsi) + 1,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Some(existing);
+        }
+    }
+
+    if program_redirection(gsi, chosen, dest_apic_id, polarity, trigger_mode) {
+        Some(chosen)
+    } else {
+        GSI_VECTOR[gsi as usize].store(0, Ordering::Release);
+        let _ = VECTOR_OWNER[chosen as usize].compare_exchange(
+            u16::from(gsi) + 1,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        None
+    }
+}
+
+/// Mask every redirection entry currently pointing at `vector` (spurious
+/// interrupt containment for the shared dispatcher). Returns how many
+/// entries were masked.
+pub fn ioapic_mask_vector(vector: u8) -> u32 {
+    let max = ioapic_max_redirection_entries().min(256);
+    let mut masked = 0;
+    for gsi in 0..max {
+        let gsi = gsi as u8;
+        let e = ioapic_get_redirection(gsi);
+        if !e.masked && e.vector == vector {
+            ioapic_mask_irq(gsi);
+            masked += 1;
+        }
+    }
+    masked
 }
 
 pub unsafe fn init() {

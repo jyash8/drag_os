@@ -10,8 +10,9 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use crate::arch::x86_64::syscalls::{EINVAL, ENOTDIR, Stat};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::syscalls::Stat;
+use crate::errno::sys::{EINVAL, ENOTDIR};
+use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::FileNode;
 
 const RING_CAP: usize = 65536;

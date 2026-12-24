@@ -1,8 +1,9 @@
 pub mod cache;
 pub mod structs;
 
-use crate::arch::sync::spinlock::RawSpinLock;
-use crate::arch::x86_64::syscalls::{EIO, ENOENT, ENOTDIR, Stat};
+use crate::sync::spinlock::RawSpinLock;
+use crate::syscalls::Stat;
+use crate::errno::sys::{EIO, ENOENT, ENOTDIR};
 use crate::fs::reader::SectorReader;
 use crate::fs::vfs::{dirent_type, FileNode};
 use alloc::sync::Arc;

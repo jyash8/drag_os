@@ -14,14 +14,17 @@ use alloc::{
 use shared::memory::address::{PhysAddr, VirtAddr};
 
 use crate::{
-    arch::x86_64::{
-        abi::{
-            RT_SIGFRAME_SIZE, RtSigFrame, SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIG_DFL, SIG_IGN,
-            SIGIO, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SigAction,
+    arch::{
+        Arch, Current,
+        x86_64::{
+            abi::{
+                RT_SIGFRAME_SIZE, RtSigFrame, SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIG_DFL, SIG_IGN,
+                SIGIO, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SigAction,
+            },
+            gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
+            msr::{IA32_FS_BASE, IA32_KERNEL_GS_BASE, wrmsr},
+            tss::set_rsp0,
         },
-        gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR},
-        msr::{IA32_FS_BASE, IA32_KERNEL_GS_BASE, wrmsr},
-        tss::set_rsp0,
     },
     fs::vfs::{OpenFile, SignalFdSiginfo, VNode},
     memory::vma::VmaList,
@@ -43,10 +46,143 @@ pub fn next_tid() -> u64 {
     NEXT_TID.fetch_add(1, Ordering::Relaxed)
 }
 
+// ── Fork/exit lifetime accounting (diag builds) ──────────────────────
+//
+// Decisive counters for the per-fork kernel-memory loss documented in
+// artifacts/memory/FORK-EXIT-LEAK.md. Each alloc/free pair's delta is
+// the number of objects of that kind still alive, so a spawn-N slope
+// attributes the loss to exactly one lifetime (Process, Thread, kernel
+// stack, page table) instead of inferring it from MemFree alone.
+// Increments are one Relaxed add and are compiled out without `diag`
+// (`diag_add` below); the `[fork-diag]` summary line is printed by
+// `memory::space::fork_diag_summary` from the idle loop (same cadence
+// as `[as-loss]`, plus a line whenever a counter changed).
+pub mod fork_diag {
+    use core::sync::atomic::AtomicU64;
+
+    /// Process objects created (Process::new + Process::fork_from).
+    pub static FORK_CREATED: AtomicU64 = AtomicU64::new(0);
+    /// Process objects destroyed (Process::drop).
+    pub static EXIT_DESTROYED: AtomicU64 = AtomicU64::new(0);
+    /// Thread objects created (Thread::new).
+    pub static THREADS_ALLOC: AtomicU64 = AtomicU64::new(0);
+    /// Owning Thread instances destroyed (Thread::drop with stacks_owned).
+    pub static THREADS_FREE: AtomicU64 = AtomicU64::new(0);
+    /// Kernel stacks allocated (alloc_kernel_stack).
+    pub static KSTACK_ALLOC: AtomicU64 = AtomicU64::new(0);
+    /// Kernel stacks returned to the heap (Thread::drop dealloc).
+    pub static KSTACK_FREE: AtomicU64 = AtomicU64::new(0);
+    /// Kernel stacks whose dealloc Thread::drop's range guard refused
+    /// (a bogus stack top: a bug, not a normal event).
+    pub static KSTACK_FREE_SKIP: AtomicU64 = AtomicU64::new(0);
+    /// Page-table pages allocated for an address space (create + fork
+    /// copies + huge splits, all in memory/space.rs).
+    pub static AS_TABLES_ALLOC: AtomicU64 = AtomicU64::new(0);
+    /// Page-table pages reached by a teardown walk.
+    pub static AS_TABLES_SEEN: AtomicU64 = AtomicU64::new(0);
+    /// Page-table pages a teardown walk actually returned to the buddy.
+    pub static AS_TABLES_FREE: AtomicU64 = AtomicU64::new(0);
+    /// Page-table pages a teardown walk could not retire: their
+    /// allocator ref did not reach zero, or the batch was leaked on a
+    /// flush timeout.
+    pub static AS_TABLES_HELD: AtomicU64 = AtomicU64::new(0);
+    /// Dispatches through `run_thread_on_core` (the idle-loop dispatch
+    /// funnel). The pre-fix Process-handle leak was exactly one strong
+    /// ref per dispatch, so this is the growth witness compared against
+    /// `proc_delta` in the `[proc-arc]` line (PROC-ARC-HUNT).
+    pub static IDLE_DISPATCH: AtomicU64 = AtomicU64::new(0);
+}
+
+/// Bump a fork/exit diag counter. Compiles to nothing without `diag`.
+#[inline(always)]
+pub fn diag_add(c: &AtomicU64, n: u64) {
+    #[cfg(feature = "diag")]
+    c.fetch_add(n, Ordering::Relaxed);
+    #[cfg(not(feature = "diag"))]
+    {
+        let _ = (c, n);
+    }
+}
+
+/// Note one idle-loop dispatch (`run_thread_on_core`). The Process handle
+/// that frame used to abandon (PROC-ARC-HUNT) scaled with this count;
+/// kept as the attribution witness for `proc_delta`. No-op without `diag`.
+#[inline(always)]
+pub fn diag_note_idle_dispatch() {
+    diag_add(&fork_diag::IDLE_DISPATCH, 1);
+}
+
+/// Companion to the `[fork-diag]` line (which lives in `memory/space.rs`):
+/// prints the idle-dispatch count beside the Process/Thread deltas so a
+/// retained-Process slope is attributed to the idle dispatch path from
+/// one log. Rate-limited to 256 ticks; called from the idle loop with no
+/// locks held. `PROCESS_TABLE` is try_lock only (never blocks the idler).
+#[cfg(feature = "diag")]
+pub fn diag_proc_arc_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::time::TICKS.load(Ordering::Relaxed) as u64;
+    if now < LAST.load(Ordering::Relaxed).saturating_add(256) {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let (fork_created, exit_destroyed, threads_alloc, threads_free, _, _, _) =
+        fork_diag_values();
+    let table = PROCESS_TABLE
+        .try_lock()
+        .map(|t| t.len() as u64)
+        .unwrap_or(u64::MAX);
+    crate::dprintln!(
+        "[proc-arc] idle_dispatch={} proc_delta={} proc_table={} thread_delta={}",
+        fork_diag::IDLE_DISPATCH.load(Ordering::Relaxed),
+        fork_created as i64 - exit_destroyed as i64,
+        table,
+        threads_alloc as i64 - threads_free as i64,
+    );
+}
+
+/// Increment one `fork_diag` counter: `diag_add!(KSTACK_ALLOC, 1)`.
+macro_rules! diag_add {
+    ($name:ident, $n:expr) => {
+        crate::tasks::diag_add(&crate::tasks::fork_diag::$name, $n)
+    };
+}
+
+/// `(fork_created, exit_destroyed, threads_alloc, threads_free,
+/// kstack_alloc, kstack_free, kstack_free_skip)` for the `[fork-diag]`
+/// summary in `memory::space::as_loss_summary`.
+pub fn fork_diag_values() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        fork_diag::FORK_CREATED.load(Ordering::Relaxed),
+        fork_diag::EXIT_DESTROYED.load(Ordering::Relaxed),
+        fork_diag::THREADS_ALLOC.load(Ordering::Relaxed),
+        fork_diag::THREADS_FREE.load(Ordering::Relaxed),
+        fork_diag::KSTACK_ALLOC.load(Ordering::Relaxed),
+        fork_diag::KSTACK_FREE.load(Ordering::Relaxed),
+        fork_diag::KSTACK_FREE_SKIP.load(Ordering::Relaxed),
+    )
+}
+
 pub static PROCESS_TABLE: SpinLock<BTreeMap<u64, Arc<SpinLock<Process>>>> =
     SpinLock::named("PROCESS_TABLE", BTreeMap::new());
 
 pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
+
+/// The stack arena's slot geometry is the VA side of these sizes
+/// (`memory/vmalloc.rs`): the arena maps exactly one slack page plus the
+/// usable pages above a guard page. Keep them in lockstep -- a mismatch
+/// would silently move the canary off `top - SIZE - SLACK`.
+const _: () = {
+    assert!(
+        KERNEL_STACK_SIZE as u64
+            == crate::memory::vmalloc::STACK_SLOT_USABLE_PAGES
+                * shared::memory::address::PAGE_SIZE
+    );
+    assert!(
+        STACK_GUARD_SLACK as u64
+            == crate::memory::vmalloc::STACK_SLOT_SLACK_PAGES
+                * shared::memory::address::PAGE_SIZE
+    );
+};
 
 // TEMP-DIAG stack-overflow canary (iret-to-garbage panic): magic word at the
 // base of every kernel/syscall stack; checked on every dispatch. A smashed
@@ -66,25 +202,270 @@ pub const STACK_CANARY: u64 = 0xDEADBEEFCAFEBABE;
 /// space inside our own allocation.
 pub const STACK_GUARD_SLACK: usize = 4096;
 
+/// Sentinel word painted over the usable region of every newly allocated
+/// kernel stack under `#[cfg(feature = "diag")]` to measure high-water usage
+/// before replacing `STACK_GUARD_SLACK` with a real guard page.
+/// (`alloc_kernel_stack` has no `tid` parameter, so a fixed non-canonical
+/// pattern is used instead of embedding `tid`.)
+#[cfg(feature = "diag")]
+const STACK_HWM_SENTINEL: u64 = 0xA5A5_5A5A_A5A5_A5A5;
+
+/// Paint `[base + STACK_GUARD_SLACK, base + STACK_GUARD_SLACK + KERNEL_STACK_SIZE)`
+/// with `STACK_HWM_SENTINEL`, leaving `STACK_CANARY` at `base` untouched.
+#[cfg(feature = "diag")]
+#[inline]
+unsafe fn paint_kernel_stack_hwm(base: u64) {
+    let usable = (base + STACK_GUARD_SLACK as u64) as *mut u64;
+    let words = KERNEL_STACK_SIZE / core::mem::size_of::<u64>();
+    for i in 0..words {
+        // SAFETY: caller just allocated `KERNEL_STACK_SIZE + STACK_GUARD_SLACK`
+        // bytes at `base` with 16-byte alignment; `usable + i` stays strictly
+        // inside `[base + STACK_GUARD_SLACK, base + STACK_GUARD_SLACK + KERNEL_STACK_SIZE)`.
+        unsafe { usable.add(i).write_volatile(STACK_HWM_SENTINEL) };
+    }
+}
+
+/// Scan a dying thread's kernel stack from `usable_base` upward to `top` for
+/// the first non-sentinel word (the deepest touched stack slot) and report
+/// `[stack-hwm]` via `dprintln!`. Allocation-free; `diag`-only.
+#[cfg(feature = "diag")]
+unsafe fn report_kernel_stack_hwm(tid: u64, base: u64, top: u64) {
+    let usable_base = base + STACK_GUARD_SLACK as u64;
+    if top <= usable_base {
+        return;
+    }
+    let words = ((top - usable_base) as usize) / core::mem::size_of::<u64>();
+    let ptr = usable_base as *const u64;
+    let mut first_touched = words;
+    for i in 0..words {
+        // SAFETY: `base` points to a live allocation of
+        // `KERNEL_STACK_SIZE + STACK_GUARD_SLACK` bytes being dropped now
+        // (last-Arc drop: no other CPU holds a reference); `i < words` keeps
+        // reads strictly within the usable region.
+        let w = unsafe { ptr.add(i).read_volatile() };
+        if w != STACK_HWM_SENTINEL {
+            first_touched = i;
+            break;
+        }
+    }
+    let used = (words - first_touched) * core::mem::size_of::<u64>();
+    let headroom = first_touched * core::mem::size_of::<u64>();
+    crate::dprintln!(
+        "[stack-hwm] tid={} top={:#x} used={}/{} headroom={}",
+        tid,
+        top,
+        used,
+        KERNEL_STACK_SIZE,
+        headroom
+    );
+}
+
+/// TEMP-DIAG (wild-jump hunt): owner of each live kernel stack, keyed by
+/// its top. At a fault the stack under `rsp` can then be attributed: an
+/// owner different from the running thread means stack aliasing (one
+/// stack used by two threads), which a plain sentinel cannot tell.
+/// Lock-free fixed table, diag builds only. Delete after the hunt.
+#[cfg(feature = "diag")]
+const STACK_OWNER_SLOTS: usize = 512;
+#[cfg(feature = "diag")]
+static STACK_OWNER_TOP: [core::sync::atomic::AtomicU64; STACK_OWNER_SLOTS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; STACK_OWNER_SLOTS];
+#[cfg(feature = "diag")]
+static STACK_OWNER_TID: [core::sync::atomic::AtomicU64; STACK_OWNER_SLOTS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; STACK_OWNER_SLOTS];
+
+#[cfg(feature = "diag")]
+pub fn record_stack_owner(top: u64, tid: u64) {
+    if top == 0 {
+        return;
+    }
+    for i in 0..STACK_OWNER_SLOTS {
+        let t = STACK_OWNER_TOP[i].load(Ordering::Relaxed);
+        if t == top || t == 0 {
+            if STACK_OWNER_TOP[i]
+                .compare_exchange(t, top, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                STACK_OWNER_TID[i].store(tid, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "diag")]
+pub fn clear_stack_owner(top: u64) {
+    for i in 0..STACK_OWNER_SLOTS {
+        if STACK_OWNER_TOP[i].load(Ordering::Relaxed) == top {
+            STACK_OWNER_TID[i].store(0, Ordering::Relaxed);
+            STACK_OWNER_TOP[i].store(0, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+/// Owner tid of the kernel stack containing `sp`, if recorded.
+/// Lock-free (atomics only): safe from the fault/panic path.
+#[cfg(feature = "diag")]
+pub fn stack_owner_of(sp: u64) -> Option<u64> {
+    let span = (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
+    for i in 0..STACK_OWNER_SLOTS {
+        let top = STACK_OWNER_TOP[i].load(Ordering::Relaxed);
+        if top != 0 && sp < top && sp >= top.saturating_sub(span) {
+            return Some(STACK_OWNER_TID[i].load(Ordering::Relaxed));
+        }
+    }
+    None
+}
+
+/// Allocate a 64 KiB kernel stack and return its top.
+///
+/// Primary path: a fixed slot in the vmalloc-window stack arena
+/// (`memory::vmalloc::alloc_stack`), with an unmapped guard page directly
+/// below the canary/slack page, so an overflow faults instead of
+/// corrupting a neighbour. The canary stays at `top - SIZE - SLACK` and
+/// the layout stays `[canary][slack][usable]` from the top down
+/// (AGENTS.md §16.11).
+///
+/// Fallback: when the arena is exhausted (more than
+/// `vmalloc::STACK_SLOTS` live stacks) or a frame allocation fails, the
+/// historical contiguous heap allocation is used. `free_kernel_stack`
+/// tells the two apart by the exact slot-top match.
 pub fn alloc_kernel_stack() -> u64 {
-    let layout =
-        Layout::from_size_align(KERNEL_STACK_SIZE + STACK_GUARD_SLACK, 16).unwrap();
-    let ptr = unsafe { alloc_zeroed(layout) } as u64;
-    assert_ne!(ptr, 0, "Kernel heap exhausted");
-    unsafe { (ptr as *mut u64).write_volatile(STACK_CANARY) };
+    // Arena first; the fallback keeps the old behaviour under exhaustion
+    // instead of panicking on a hard slot cap.
+    let top = match crate::memory::vmalloc::alloc_stack() {
+        Some(top) => top,
+        None => {
+            let layout =
+                Layout::from_size_align(KERNEL_STACK_SIZE + STACK_GUARD_SLACK, 16).unwrap();
+            let ptr = unsafe { alloc_zeroed(layout) } as u64;
+            assert_ne!(ptr, 0, "Kernel heap exhausted");
+            ptr + (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64
+        }
+    };
+    diag_add!(KSTACK_ALLOC, 1);
+    let base = top - (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
+    #[cfg(feature = "diag")]
+    // SAFETY: `base` is the first byte above the stack's guard page (arena
+    // slot) or the base of the heap fallback allocation; either way
+    // `[base, top)` is mapped and owned exclusively by this stack.
+    unsafe {
+        paint_kernel_stack_hwm(base)
+    };
+    // SAFETY: `base` is mapped, 8-aligned and owned by this stack (see
+    // above); the canary word is the §16.11 canary at the slack's base.
+    unsafe { (base as *mut u64).write_volatile(STACK_CANARY) };
     // TEMP-DIAG (stack lifetime): correlate alloc/free pairs for the
     // framezero victim stack. Delete after FF audit.
     #[cfg(feature = "diag")]
     {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 512 {
-            crate::dprintln!(
-                "[stkalloc] top={:#x}",
-                ptr + (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64
-            );
+            crate::dprintln!("[stkalloc] top={:#x}", top);
         }
     }
-    ptr + (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64
+    top
+}
+
+/// Free one kernel stack returned by `alloc_kernel_stack` (only
+/// `Thread::drop` frees stacks). `tid` is diagnostic-only.
+///
+/// Arena tops go back to `vmalloc::free_stack` (unmap, range shootdown,
+/// frames, FIFO tail). Heap-fallback tops go back to the allocator exactly
+/// as before. A top that matches neither is counted in
+/// `KSTACK_FREE_SKIP` (a bogus stack top: a bug, not a normal event).
+pub fn free_kernel_stack(top: u64, tid: u64) {
+    #[cfg(feature = "diag")]
+    clear_stack_owner(top);
+    #[cfg(not(feature = "diag"))]
+    let _ = tid; // diagnostic-only parameter
+    // Never free the stack this thread executes on: the exit funnel stashes
+    // the dying thread's handle so it drops only after the RSP switch
+    // (`tasks.rs` exit-funnel comment, "its kernel stack is the executing
+    // stack"). Unmapping it under ourselves is fatal, so fail loudly.
+    let total = (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
+    let rsp = crate::arch::x86_64::cpu::read_rsp();
+    if top > rsp && rsp >= top.saturating_sub(total) {
+        // Name the owner relationship before dying: is the Thread being
+        // dropped the one this CPU is executing? try_lock only - the
+        // fault/panic path must never re-enter CPUS or a Thread lock.
+        let cpu = crate::smp::current_cpu_id() as usize;
+        let cur_tid = crate::smp::CPUS
+            .get(cpu)
+            .and_then(|l| l.try_lock())
+            .and_then(|g| g.as_ref().and_then(|c| c.current.clone()))
+            .and_then(|h| h.try_lock().map(|t| t.id));
+        // Frame-writer stamps for this stack: tick / exec / deliver / ...
+        dump_frame_writers(rsp, false);
+        // TEMP-DIAG: scan the live stack for kernel-text return addresses
+        // so the caller chain of the offending Thread::drop is recoverable
+        // from the debugcon log.
+        #[cfg(feature = "diag")]
+        {
+            let (lo, hi) = ktext_bounds();
+            let mut a = rsp;
+            let limit = core::cmp::min(top, rsp.saturating_add(0x2000));
+            let mut n = 0;
+            while a + 8 <= limit && n < 96 {
+                // SAFETY: `a` walks the live kernel stack [rsp, top).
+                let w = unsafe { *(a as *const u64) };
+                if w >= lo && w < hi {
+                    crate::dprintln!("[panic-bt] +{:#x} {:#x}", a - rsp, w);
+                    n += 1;
+                }
+                a += 8;
+            }
+        }
+        panic!(
+            "freeing the executing kernel stack: top={:#x} rsp={:#x} tid={} is_current={} cur_tid={:?} cpu={}",
+            top, rsp, tid, cur_tid == Some(tid), cur_tid, cpu
+        );
+    }
+    if crate::memory::vmalloc::is_stack_top(top) {
+        #[cfg(feature = "diag")]
+        {
+            let base = top - (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
+            // SAFETY: arena base..top is mapped (guard is below `base`) and
+            // this is the owning instance's last reference.
+            unsafe { report_kernel_stack_hwm(tid, base, top) };
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 512 {
+                crate::dprintln!("[stkfree] tid={} base={:#x} top={:#x}", tid, base, top);
+            }
+        }
+        crate::memory::vmalloc::free_stack(top);
+        diag_add!(KSTACK_FREE, 1);
+        return;
+    }
+    if top >= total {
+        let base = top - total;
+        // Range guard rejects dummy tops (test threads pass 0): a real
+        // heap block -- small-class slab chunks and >2048B direct-buddy
+        // blocks alike -- is an HHDM pointer.
+        if base >= shared::boot::boot_info::HHDM_BASE.0 && base % 16 == 0 {
+            let layout =
+                Layout::from_size_align(KERNEL_STACK_SIZE + STACK_GUARD_SLACK, 16).unwrap();
+            // TEMP-DIAG (stack lifetime + high-water): see alloc site.
+            #[cfg(feature = "diag")]
+            {
+                // SAFETY: last-Arc drop before `dealloc`; `base` owns
+                // `KERNEL_STACK_SIZE + STACK_GUARD_SLACK` bytes.
+                unsafe { report_kernel_stack_hwm(tid, base, top) };
+                static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 512 {
+                    crate::dprintln!("[stkfree] tid={} base={:#x} top={:#x}", tid, base, top);
+                }
+            }
+            // SAFETY: `base` came from `alloc_zeroed` with this exact layout
+            // (heap fallback in alloc_kernel_stack) and is owned solely by
+            // this dying thread.
+            unsafe { alloc::alloc::dealloc(base as *mut u8, layout) };
+            diag_add!(KSTACK_FREE, 1);
+            return;
+        }
+    }
+    diag_add!(KSTACK_FREE_SKIP, 1);
 }
 
 /// Allocates a small dedicated stack used by `syscall_entry` so that a thread's
@@ -308,11 +689,47 @@ pub struct FpuBuf {
     pub data: [u8; 1024],
 }
 
+// ── rt_sigframe FPU image layout (XSAVE, XCR0 = x87|SSE|AVX) ─────────────
+//
+// `deliver_pending` places the interrupted thread's XSAVE image in a
+// 64-byte-aligned area below the rt_sigframe, points
+// `SigContext.fpstate` (offset 184 in arch/x86_64/abi.rs) at it and
+// advertises it with `uc_flags & UC_FP_XSTATE`; `rt_sigreturn`
+// (syscalls/sig.rs) validates and restores it. XCR0 = 0x7
+// (arch/x86_64/cpu.rs:init_fpu_sse), so the image is the 512-byte legacy
+// FXSAVE area + the 64-byte XSAVE header + the 256-byte YMM area, rounded
+// to FpuBuf's 1024 bytes.
+pub const FP_XSTATE_BYTES: u64 = 1024;
+/// `FP_XSTATE_MAGIC2` ("SXFP") written just past the XSAVE image (Linux
+/// x86 FP_XSTATE_MAGIC2): lets `rt_sigreturn` tell this extended image
+/// from a legacy 512-byte FXSAVE one, and proves delivery wrote the area.
+pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5853;
+pub const FP_XSTATE_MAGIC2_OFF: u64 = FP_XSTATE_BYTES;
+/// XSAVE header offsets inside the image (SDM: the header follows the
+/// 512-byte legacy area): XSTATE_BV, XCOMP_BV, then 48 reserved bytes.
+pub const FP_XSTATE_XSTATE_BV_OFF: u64 = 512;
+pub const FP_XSTATE_XCOMP_BV_OFF: u64 = 520;
+pub const FP_XSTATE_HDR_RESERVED_OFF: u64 = 528;
+pub const FP_XSTATE_HDR_RESERVED_LEN: usize = 48;
+/// MXCSR inside the legacy area. Bits 16..=31 are reserved: XRSTOR raises
+/// #GP when they are set, and a #GP in kernel mode is a kernel panic.
+pub const FP_MXCSR_OFF: u64 = 24;
+pub const FP_MXCSR_RESERVED: u32 = 0xffff_0000;
+/// State components XCR0 enables (x87|SSE|AVX): XSTATE_BV may name no
+/// others, or XRSTOR raises #GP.
+pub const FP_XCR0_SUPPORTED: u64 = 0x7;
+/// `UContext.uc_flags` bits (Linux x86: UC_FP_XSTATE | UC_SIGCONTEXT_SS |
+/// UC_STRICT_RESTORE_SS). Delivery sets all three; `rt_sigreturn` honours
+/// UC_FP_XSTATE when deciding whether `fpstate` is an extended image.
+pub const UC_FP_XSTATE: u64 = 1;
+pub const UC_SIGCONTEXT_SS: u64 = 2;
+pub const UC_STRICT_RESTORE_SS: u64 = 4;
+
 pub fn fpu_save_to(addr: u64) {
     // SAFETY: addr is a 64B-aligned FpuBuf (init/Arc<FpuBuf>); XSAVEOPT
     // requires 64B alignment. XCR0=0x7 set by init_fpu_sse on BSP+APs.
     unsafe {
-        core::arch::asm!("xsaveopt [{}]", in(reg) addr, options(nostack));
+        Current::fpu_save(addr as *mut u8);
     }
 }
 
@@ -320,7 +737,7 @@ pub fn fpu_restore_from(addr: u64) {
     // SAFETY: as fpu_save_to (XRSTOR reads XCR0-selected components;
     // xstate_bv in the buffer header selects saved components).
     unsafe {
-        core::arch::asm!("xrstor [{}]", in(reg) addr, options(nostack));
+        Current::fpu_restore(addr as *const u8);
     }
 }
 
@@ -357,6 +774,14 @@ pub fn default_rlimits() -> [RLimit; RLIM_NLIMITS] {
         rlim_cur: 1024,
         rlim_max: 4096,
     };
+    // Core dumps are opt-in, as on Linux distributions (soft 0, hard
+    // unlimited): a crashing probe must not silently fill the disk, and
+    // a program that wants a core raises the soft limit itself. The
+    // hard limit stays infinity so unprivileged programs can.
+    limits[RLIMIT_CORE] = RLimit {
+        rlim_cur: 0,
+        rlim_max: RLIM_INFINITY,
+    };
     limits
 }
 
@@ -364,15 +789,13 @@ pub struct Process {
     pub pid: u64,
     pub ppid: u64,
     pub cr3: PhysAddr,
-    /// PCID for this address space (0 = kernel/shared context, always
-    /// flushed on switch). Allocated in new/fork_from, freed in Drop.
-    pub pcid: u16,
-    /// TLB generation (Ferrite tlb_gen): bumped by shootdown_others;
-    /// per-CPU pcid_gen slots compare against it to skip flushes.
-    pub tlb_gen: core::sync::atomic::AtomicU64,
-    /// Bitmask of CPUs currently running this address space (Ferrite
-    /// active_cpus): shootdowns target only these.
-    pub active_cpus: core::sync::atomic::AtomicU64,
+    /// TLB metadata of this address space: PCID, generation and the
+    /// mask of CPUs running it. Shared (`Arc`) with every Process that
+    /// names the same PML4 -- `CLONE_VM`/vfork siblings -- so a mapping
+    /// change on either side shoots down every CPU running the space.
+    /// See `memory::space::AsTlb` (and VFORK-MT.md). The PCID is freed
+    /// exactly once, by the last AsTlb owner, never from here.
+    pub as_tlb: alloc::sync::Arc<crate::memory::space::AsTlb>,
     pub heap_brk: VirtAddr,
     pub mmap_base: VirtAddr,
     pub mm: alloc::sync::Arc<crate::memory::vma::Mm>,
@@ -403,6 +826,11 @@ pub struct Process {
     /// a plain `exit_group(code)` leaves it 0, so the raw `exit_code` ABI is
     /// unchanged.
     pub death_signal: i32,
+    /// Core-dump claim for this dying process: 0 = none yet, 1 = a dump is
+    /// in progress (or died inside one). Set by `try_core_dump` before any
+    /// I/O and never reset: the process is dying, and a fault inside the
+    /// dump must not start a second one. See tasks/signal.rs.
+    pub core_dump_state: u8,
     pub children: Vec<Arc<SpinLock<Process>>>,
     // wait_queue removed: child-wait blocking uses the global CHILD_WAIT_QUEUE
     // instead.  Keeping a per-process VecDeque<Thread> created a second
@@ -497,8 +925,6 @@ pub struct Process {
     /// `PR_SET_CHILD_SUBREAPER` — orphaned descendants are reparented here
     /// instead of to PID 1. Set via prctl(36); children do not inherit it.
     pub is_child_subreaper: bool,
-    /// Installed seccomp filters (empty = no filtering).
-    pub seccomp: Vec<alloc::sync::Arc<crate::arch::x86_64::syscalls::seccomp::SeccompFilter>>,
     /// Per-process mm RW lock (mmap_lock analogue): page-fault paths
     /// take it read-shared, fork/exec-teardown/munmap/mprotect take it
     /// write-exclusive. See tasks/mm_lock.rs. Arc so fault paths can
@@ -580,6 +1006,7 @@ pub struct Process {
 
 impl Process {
     pub fn new(pid: u64, ppid: u64, cr3: PhysAddr, priority: u8) -> Self {
+    diag_add!(FORK_CREATED, 1);
     let tty_arc = Arc::new(SpinLock::new(OpenFile {
             vnode: crate::fs::vfs::VNode::TtyDevice { vt: 0 },
             flags: 0,
@@ -589,9 +1016,7 @@ impl Process {
             pid,
             ppid,
             cr3,
-            pcid: crate::memory::space::alloc_pcid(),
-            tlb_gen: core::sync::atomic::AtomicU64::new(crate::memory::space::next_mm_gen()),
-            active_cpus: core::sync::atomic::AtomicU64::new(0),
+            as_tlb: crate::memory::space::AsTlb::new(),
             heap_brk: VirtAddr(0),
             mmap_base: VirtAddr(0x0000_7000_0000_0000),
             fd_table: alloc::vec![Some(tty_arc.clone()), Some(tty_arc.clone()), Some(tty_arc)], // 0: stdin, 1: stdout, 2: stderr
@@ -602,6 +1027,7 @@ impl Process {
             continued: false,
             exit_code: 0,
             death_signal: 0,
+            core_dump_state: 0,
             stopped: core::sync::atomic::AtomicBool::new(false),
             children: Vec::new(),
             // wait_queue removed — see Process struct comment.
@@ -638,7 +1064,6 @@ impl Process {
             no_new_privs: false,
             pdeath_sig: 0,
             is_child_subreaper: false,
-            seccomp: Vec::new(),
             mm_lock: alloc::sync::Arc::new(MmLock::new()),
             exe_path: String::new(),
             cmdline: Vec::new(),
@@ -663,6 +1088,20 @@ impl Process {
     }
 
     pub fn fork_from(&self, child_pid: u64, child_cr3: PhysAddr) -> Self {
+        self.fork_from_with_vmas(child_pid, child_cr3, self.mm.vmas.lock().clone())
+    }
+
+    /// Fork taking the VMA snapshot from the caller: the fork path already
+    /// holds the mm-write lock for its address-space copy, so cloning the
+    /// list again under process.lock() is a redundant 41 KiB allocation in
+    /// a critical section (thread-lock-rca2 fix B).
+    pub fn fork_from_with_vmas(
+        &self,
+        child_pid: u64,
+        child_cr3: PhysAddr,
+        vmas_snap: crate::memory::vma::VmaList,
+    ) -> Self {
+        diag_add!(FORK_CREATED, 1);
         let new_fd_table = self.fd_table.clone();
         for &shmid in &self.shm_attachments {
             crate::ipc::sysv::shm_inc_nattch(shmid);
@@ -671,9 +1110,9 @@ impl Process {
             pid: child_pid,
             ppid: self.pid,
             cr3: child_cr3,
-            pcid: crate::memory::space::alloc_pcid(),
-            tlb_gen: core::sync::atomic::AtomicU64::new(crate::memory::space::next_mm_gen()),
-            active_cpus: core::sync::atomic::AtomicU64::new(0),
+            // A copied address space is a new TLB domain; the
+            // CLONE_VM share path overwrites this with the parent's.
+            as_tlb: crate::memory::space::AsTlb::new(),
             heap_brk: self.heap_brk,
             mmap_base: self.mmap_base,
             fd_table: new_fd_table,
@@ -684,6 +1123,7 @@ impl Process {
             continued: false,
             exit_code: 0,
             death_signal: 0,
+            core_dump_state: 0,
             stopped: core::sync::atomic::AtomicBool::new(false),
             children: Vec::new(),
             // wait_queue removed — see Process struct comment.
@@ -707,7 +1147,7 @@ impl Process {
             sgid: self.sgid,
             fsuid: self.fsuid,
             fsgid: self.fsgid,
-            mm: crate::memory::vma::Mm::from_table(self.mm.vmas.lock().clone()),
+            mm: crate::memory::vma::Mm::from_table(vmas_snap),
             shm_attachments: self.shm_attachments.clone(),
             // A forked child starts in its parent's process group and session,
             // with no controlling terminal of its own. That is the POSIX rule
@@ -727,7 +1167,6 @@ impl Process {
             is_child_subreaper: false,
             // Seccomp filters are inherited across fork/clone (Linux):
             // the Vec<Arc<..>> clone shares the filter programs.
-            seccomp: self.seccomp.clone(),
             // Fresh mm lock for the child's own address space.
             mm_lock: alloc::sync::Arc::new(MmLock::new()),
             exe_path: self.exe_path.clone(),
@@ -914,7 +1353,10 @@ pub(crate) fn init_delivery_verdict(t: &Thread, sig: i32) -> Option<bool> {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        crate::memory::space::free_pcid(self.pcid);
+        diag_add!(EXIT_DESTROYED, 1);
+        // The AsTlb (and with it the PCID) is released after this body,
+        // by its own Drop when the last Process owner drops the Arc --
+        // never here: a CLONE_VM sibling may still be running the space.
         // Detach any shared-memory segments still attached, decrementing their
         // attach count. A segment marked IPC_RMID with zero attaches frees its
         // frames here. The frames themselves are not freed by destroy_address_space
@@ -947,6 +1389,13 @@ pub type ThreadHandle = alloc::sync::Arc<SpinLock<Thread>>;
 pub struct Thread {
     pub id: u64,
     pub process: Arc<SpinLock<Process>>, // Multiple threads can share one process
+    /// A PTRACE_SINGLESTEP resume is pending: arm RFLAGS.TF on the next
+    /// user-return frame (consumed by resume_with_signals).
+    pub ptrace_single_step: bool,
+    /// Per-thread hardware debug-register context (DR0-DR3, DR7; DR6 is
+    /// cleared on restore). Saved/restored across every context switch so
+    /// a watchpoint follows the THREAD, not the CPU (artifacts/frameq).
+    pub dr: [u64; 5],
     /// This process's mm RW-lock Arc, mirrored from
     /// `Process.mm_lock` at construction so fault paths can take the
     /// mm-lock without locking `process` (a fault taken while a
@@ -970,9 +1419,23 @@ pub struct Thread {
     pub stack_limit: u64,       // Lowest valid user/RSP address (guard page base - 1)
     pub kernel_stack_top: u64,  // Top of the thread's Ring 0 stack
     pub syscall_stack_top: u64, // Unused (0): syscalls run on kernel_stack_top (single-stack).
+    /// Tops of kernel stacks this thread used to run on, abandoned by exec
+    /// morphs: `sys_execve_path` installs a freshly built stack and never
+    /// returns to the old one, and `Thread::drop` only frees the current
+    /// top. Entries are freed by the owning instance's `Thread::drop` (which
+    /// runs on a live stack, so the deallocs are safe) using the
+    /// `alloc_kernel_stack` layout. Deferred rather than freed at the morph
+    /// because the morphing thread is still executing on the old stack until
+    /// `switch_to_stack_and_iretq`.
+    pub abandoned_stacks: Vec<u64>,
     pub sigmask: u64,           // Signal mask
     pub pending: u64,
     pub sigqueue: VecDeque<SigInfo>,
+    /// Installed seccomp filters (empty = no filtering). Linux keeps these
+    /// per-thread (task_struct): a filter installed by one thread gates only
+    /// that thread unless SECCOMP_FILTER_FLAG_TSYNC widens it. Storing them
+    /// per-process let an image loader's sandbox kill its host application.
+    pub seccomp: Vec<alloc::sync::Arc<crate::syscalls::seccomp::SeccompFilter>>,
     pub priority: u8,
     pub nice: i32,
     pub vruntime: u64,
@@ -1017,6 +1480,12 @@ pub struct Thread {
     /// empty-check but before the park, and the wake would otherwise be lost.
     /// See `timer_tick_on_core`'s `PipeWait` arm.
     pub pipe_seq_baseline: u64,
+    /// `JOB_CONTROL_SEQ` observed before this thread last tested its
+    /// `JobControl` park predicate (`park_until_stopped_cleared`). The park
+    /// branch compares it after enqueueing on `PIPE_WAIT_QUEUE`: if it
+    /// advanced, a resume ran in the predicate->park window and the thread
+    /// resumes in place instead of sleeping through it.
+    pub job_seq_baseline: u64,
     /// Packed scheduler state word (Ferrite `sched_state` shape):
     /// `(State, on_cpu)` in one AtomicU32 -- the single CAS truth for
     /// sleep/runnable/running/dead transitions. Access only via the
@@ -1057,6 +1526,11 @@ pub struct Thread {
     /// context is the interrupted user state — without it, callee-saved
     /// registers (rbp above all) were zeroed across handler return.
     pub syscall_user_regs: [u64; 15],
+    /// User RSP captured at the same syscall entry as `syscall_user_regs`
+    /// (the syscall ABI passes it nowhere in registers; CpuState.user_stack
+    /// is per-CPU and overwritten by other threads, so per-thread storage is
+    /// the only preemption-safe source).
+    pub syscall_user_rsp: u64,
     /// PTRACE_GET_SYSCALL_INFO snapshot for this thread: op
     /// (0 none, 1 entry, 2 exit), syscall number, entry args, exit
     /// return value, user RIP/RSP at the stop. Written by the syscall
@@ -1108,6 +1582,8 @@ impl Clone for Thread {
         Thread {
             id: self.id,
             process: self.process.clone(),
+            ptrace_single_step: false, // fresh thread: never inherit a pending step
+            dr: [0; 5], // clone: debug registers are per-thread, never inherited
             mm_lock: self.mm_lock.clone(),
             mm: self.mm.clone(),
             fs_base: self.fs_base,
@@ -1116,9 +1592,14 @@ impl Clone for Thread {
             stack_limit: self.stack_limit,
             kernel_stack_top: self.kernel_stack_top,
             syscall_stack_top: self.syscall_stack_top,
+            // Abandoned stacks are owned by the owning instance only
+            // (Drop early-returns for clones, and a clone must never
+            // free a stack the owner still accounts for).
+            abandoned_stacks: Vec::new(),
             sigmask: self.sigmask,
             pending: self.pending,
             sigqueue: self.sigqueue.clone(),
+            seccomp: self.seccomp.clone(),
             priority: self.priority,
             nice: self.nice,
             vruntime: self.vruntime,
@@ -1130,6 +1611,7 @@ impl Clone for Thread {
             ),
             last_syscall_nr: self.last_syscall_nr,
             pipe_seq_baseline: self.pipe_seq_baseline,
+            job_seq_baseline: self.job_seq_baseline,
             // Fresh thread: NEVER copy the parent's sched_state. The
             // parent is Running+ON at clone time; copying it makes
             // the child's initial enqueue (wake-style, preempt=false)
@@ -1175,6 +1657,7 @@ impl Clone for Thread {
             },
             alt_stack: self.alt_stack,
             syscall_user_regs: self.syscall_user_regs,
+            syscall_user_rsp: self.syscall_user_rsp,
             rb: crate::sched_rb::RbLinks::new(),
             syscall_info_op: self.syscall_info_op,
             syscall_info_nr: self.syscall_info_nr,
@@ -1210,6 +1693,9 @@ impl Thread {
             let p = process.lock();
             (p.nice, p.mm_lock.clone(), p.mm.clone())
         };
+        diag_add!(THREADS_ALLOC, 1);
+        #[cfg(feature = "diag")]
+        record_stack_owner(kernel_stack_top, id);
         // INVARIANT: stack_ptr must point inside this thread's kernel stack,
         // at kernel_stack_top - THREAD_FRAME_SIZE (the CpuContext base).
         // A wrong value here corrupts user registers on iretq (e.g. rsp=0x58).
@@ -1223,6 +1709,8 @@ impl Thread {
         Self {
             id,
             process,
+            ptrace_single_step: false,
+            dr: [0; 5],
             mm_lock,
             mm,
             fs_base: 0,
@@ -1231,9 +1719,11 @@ impl Thread {
             stack_limit,
             kernel_stack_top,
             syscall_stack_top,
+            abandoned_stacks: Vec::new(),
             sigmask: 0,
             pending: 0,
             sigqueue: VecDeque::new(),
+            seccomp: Vec::new(),
             priority,
             nice,
             vruntime: 0,
@@ -1243,6 +1733,7 @@ impl Thread {
             purge_done: core::sync::atomic::AtomicBool::new(false),
             last_syscall_nr: 0,
             pipe_seq_baseline: 0,
+            job_seq_baseline: 0,
             sched_state: core::sync::atomic::AtomicU32::new(crate::sched_rq::pack_state(
                 crate::sched_rq::ST_NEW,
                 crate::sched_rq::OC_OFF,
@@ -1259,6 +1750,7 @@ impl Thread {
                 ss_size: 0,
             },
             syscall_user_regs: [0; 15],
+            syscall_user_rsp: 0,
             rb: crate::sched_rb::RbLinks::new(),
             syscall_info_op: 0,
             syscall_info_nr: 0,
@@ -1293,7 +1785,7 @@ impl Thread {
     }
 }
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// Wake/park serialization lock (AGENTS §1 outermost). Payload-less
 /// since P3: the runqueue lives in crate::sched::RQS; this lock only
@@ -1324,16 +1816,13 @@ pub fn current_thread() -> Option<ThreadHandle> {
     // install_current_atomic stores the ptr before dropping the old
     // Arc), so a non-null loaded ptr is always live. Null
     // (transition/early boot) falls back to the locked slot below.
-    let was_enabled = crate::interrupts::interrupts_enabled();
-    if was_enabled {
-        crate::arch::x86_64::cpu::cli();
-    }
+    let irq_flags = Current::irq_save();
     // Stage 1 load via the CPU_STATES index. (GS-relative asm load
     // was tried and reverted: active GS base is 0 during early boot
     // before the first entry swapgs, so gs:[off] faults at bringup;
     // Ferrite's discipline assumes percpu GS from the first call.
     // Revisit only with bringup-time GS_BASE programming.)
-    let raw = crate::smp::with_cpu_state(|st| {
+    let raw = crate::smp::with_cpu_state_ref(|st| {
         st.current_data.load(core::sync::atomic::Ordering::Acquire)
     });
     let out = if raw.is_null() {
@@ -1346,9 +1835,7 @@ pub fn current_thread() -> Option<ThreadHandle> {
         core::mem::forget(a);
         Some(o)
     };
-    if was_enabled {
-        crate::arch::x86_64::cpu::sti();
-    }
+    Current::irq_restore(irq_flags);
     if let Some(o) = out {
         return Some(o);
     }
@@ -1361,6 +1848,71 @@ pub fn current_thread() -> Option<ThreadHandle> {
     match cpu_slot.try_lock() {
         Some(slot) => slot.as_ref().and_then(|c| c.current.clone()),
         None => None,
+    }
+}
+
+/// Panic-path only: release this CPU's current Process SpinLock and the
+/// nested VMA-table lock if this CPU holds them, so peers waiting in
+/// get_current_process()/get_current_pid() do not wedge against a halted
+/// holder (same rationale as FRAME_ALLOCATOR::force_unlock, AGENTS §16.16:
+/// a panic does not unwind, so no guard is ever dropped).
+///
+/// # Safety
+/// Only for the panic handler, after interrupts are disabled on this CPU.
+pub unsafe fn force_unlock_current_process() {
+    let raw = crate::smp::with_cpu_state_ref(|st| {
+        st.current_data.load(core::sync::atomic::Ordering::Acquire)
+    });
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: panic path on this CPU; the slot keeps the Thread alive until
+    // replaced; the reconstructed Arc is forgotten without dropping.
+    let a = unsafe { alloc::sync::Arc::from_raw(raw) };
+    // SAFETY: panic path; data_ptr is the lock-free address of the Thread
+    // behind the SpinLock, kept alive by `a` for the duration.
+    let th = unsafe { &*a.data_ptr() };
+    let proc_ptr = alloc::sync::Arc::as_ptr(&th.process);
+    // SAFETY: proc_ptr is a live SpinLock owned by the Thread in `a`.
+    if unsafe { (*proc_ptr).is_locked_by_current_cpu() } {
+        // SAFETY: held by this CPU; the kernel is halting anyway.
+        unsafe { (*proc_ptr).force_unlock() };
+        if th.mm.vmas.is_locked_by_current_cpu() {
+            // SAFETY: as above, for the VMA table lock nested inside it.
+            unsafe { th.mm.vmas.force_unlock() };
+        }
+    }
+    core::mem::forget(a);
+}
+
+// ── Diag: last futex park per tid ─────────────────────────────────────
+// Names the lock behind a futex wait even when the pending block was later
+// replaced by Sleep timeout slices (the SMP=1 hang shape).
+static FUTEX_D_TID: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; 64];
+static FUTEX_D_ADDR: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+static FUTEX_D_EXP: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+
+pub fn record_futex_park(tid: u64, uaddr: u64, expected: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let slot = (tid as usize) & 63;
+    FUTEX_D_ADDR[slot].store(uaddr, Relaxed);
+    FUTEX_D_EXP[slot].store(expected as u64, Relaxed);
+    FUTEX_D_TID[slot].store(tid, Relaxed);
+}
+
+pub fn futex_park_of(tid: u64) -> Option<(u64, u32)> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let slot = (tid as usize) & 63;
+    if FUTEX_D_TID[slot].load(Relaxed) == tid {
+        Some((
+            FUTEX_D_ADDR[slot].load(Relaxed),
+            FUTEX_D_EXP[slot].load(Relaxed) as u32,
+        ))
+    } else {
+        None
     }
 }
 
@@ -1415,6 +1967,25 @@ pub static FAULT_MMAR: [AtomicU64; crate::smp::MAX_CPUS] =
 pub static FAULT_TID: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
+/// Ownership slot for the two Arcs stashed by [`fault_stash_set_process`].
+/// The raw pointers in FAULT_MM/FAULT_MMAR must stay valid for the whole
+/// stashed region, but the region can outlive any caller-owned clone (a
+/// worker parks and re-pins), so the stash owns its own clones -- and
+/// [`fault_stash_clear`] drops them, instead of `mem::forget` leaking one
+/// MmLock + Mm per set forever (a pinned address space / OOM class).
+struct FaultOwnedSlot(
+    core::cell::UnsafeCell<Option<(alloc::sync::Arc<MmLock>, alloc::sync::Arc<crate::memory::vma::Mm>)>>,
+);
+// SAFETY: per-CPU slot. Only the CPU owning index `me` ever touches it, and
+// only from ordinary thread context in set/clear (never from the fault path,
+// which reads the raw pointer atomics instead). Same-CPU execution is
+// serialized by construction, so no data race exists; the only cross-CPU
+// access would be a bug, and the fields are plain owned Arcs.
+unsafe impl Sync for FaultOwnedSlot {}
+
+static FAULT_OWNED: [FaultOwnedSlot; crate::smp::MAX_CPUS] =
+    [const { FaultOwnedSlot(core::cell::UnsafeCell::new(None)) }; crate::smp::MAX_CPUS];
+
 /// TEMP-DIAG (GOAL s3): stash lifecycle counters + last caller lines, so a
 /// FAULT-NOLOCK dump can say whether the stash was never set (fault outside
 /// any stash region) or set-but-cleared (missing/late clear). Delete with
@@ -1459,11 +2030,27 @@ pub fn fault_stash_set_process(p: &Arc<SpinLock<Process>>) {
         let p = p.lock();
         (p.mm_lock.clone(), p.mm.clone())
     };
-    FAULT_MM[me].store(Arc::as_ptr(&mm) as u64, Ordering::Relaxed);
-    core::mem::forget(mm);
-    FAULT_MMAR[me].store(Arc::as_ptr(&mmstruct) as u64, Ordering::Relaxed);
-    core::mem::forget(mmstruct);
+    // Keep the clones alive in this CPU's owned slot (dropped by
+    // fault_stash_clear) and publish their addresses. The slot can already
+    // hold a pair: consecutive sets without a clear are legal (io_uring
+    // re-pins after each park). Publish the NEW pointers first, then drop
+    // the old pair -- a stale pointer must never be droppable while it is
+    // still visible in FAULT_MM/FAULT_MMAR.
+    // SAFETY: FAULT_OWNED[me] is touched only by this CPU (see FaultOwnedSlot).
+    let prev = unsafe {
+        core::ptr::replace(FAULT_OWNED[me].0.get(), Some((mm, mmstruct)))
+    };
+    // SAFETY: read back the just-stored pair; it lives until the next set or
+    // fault_stash_clear, both on this CPU.
+    let (mm_ptr, mmar_ptr) = unsafe {
+        (*FAULT_OWNED[me].0.get()).as_ref().map(|(m, a)| {
+            (Arc::as_ptr(m) as u64, Arc::as_ptr(a) as u64)
+        }).unwrap()
+    };
+    FAULT_MM[me].store(mm_ptr, Ordering::Relaxed);
+    FAULT_MMAR[me].store(mmar_ptr, Ordering::Relaxed);
     FAULT_TID[me].store(0, Ordering::Relaxed);
+    drop(prev);
 }
 
 /// Clear this CPU's fault stash (see above for discipline).
@@ -1476,6 +2063,12 @@ pub fn fault_stash_clear() {
     FAULT_MM[me].store(0, Ordering::Relaxed);
     FAULT_MMAR[me].store(0, Ordering::Relaxed);
     FAULT_TID[me].store(0, Ordering::Relaxed);
+    // Release the owned clones published above (clearing the pointers first
+    // means nothing can observe them afterwards). Usually refcount-only
+    // drops: the owner Process still holds its own MmLock/Mm.
+    // SAFETY: FAULT_OWNED[me] is touched only by this CPU (see FaultOwnedSlot).
+    let owned = unsafe { core::ptr::replace(FAULT_OWNED[me].0.get(), None) };
+    drop(owned);
 }
 
 /// Mm-lock Arc for fault-path acquisition, without touching
@@ -1610,8 +2203,7 @@ pub fn fault_process() -> Option<Arc<SpinLock<Process>>> {
                 // instead of re-entry-panicking and masking the fault.
                 #[cfg(feature = "diag")]
                 {
-                let mut rsp: u64;
-                unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+                let rsp: u64 = crate::arch::x86_64::cpu::read_rsp();
                 // TEMP-DIAG (GOAL s3): name the fault and the stash history.
                 let (fcr2, frip, ferr, frsp) = crate::interrupts::pf_recent(me);
                 let (htid, hline, hrip, byme) = (
@@ -1620,18 +2212,18 @@ pub fn fault_process() -> Option<Arc<SpinLock<Process>>> {
                     crate::smp::CPUS[me].holder_rip(),
                     crate::smp::CPUS[me].is_locked_by_current_cpu(),
                 );
-                let cur = crate::smp::with_cpu_state(|st| {
+                let cur = crate::smp::with_cpu_state_ref(|st| {
                     st.current_data.load(Ordering::Acquire)
                 }) as usize;
                 // GS-vs-indexed CpuState identity (a mismatch means
                 // install/take and with_cpu_state disagree about which
                 // cell is this CPU's) and the two PTE probes that decide
                 // "demand failing" vs "stale TLB" for the repeating fault.
-                let gs_state = crate::smp::with_cpu_state(|st| st as *const _ as usize);
+                let gs_state = crate::smp::with_cpu_state_ref(|st| st as *const _ as usize);
                 let idx_state = crate::smp::cpu_state_addr(me);
                 let idx_cur = crate::smp::cpu_state_current_data(me);
                 let caller = core::panic::Location::caller().line();
-                let cr3 = crate::arch::x86_64::cpu::read_cr3();
+                let cr3 = Current::root();
                 let (pte_cr2, pte_rip) = (
                     crate::memory::space::probe_leaf_pte(cr3, fcr2),
                     crate::memory::space::probe_leaf_pte(cr3, frip),
@@ -1745,98 +2337,37 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     set_current_thread(Some(first));
 }
 
-#[unsafe(naked)]
-pub unsafe extern "C" fn switch_to_stack_and_iretq(stack_ptr: u64) -> ! {
-    naked_asm!(
-        "mov rsp, rdi",
-        // finish_switch handoff (see time.rs naked handlers): rsp is
-        // on the target stack; enqueue any stashed prev here.
-        "mov rbx, rsp",
-        "and rbx, 15",
-        "sub rsp, rbx",
-        "call finish_switch",
-        "add rsp, rbx",
-        // Last-chance frame check (diag: fz_tail_check reports; non-diag:
-        // empty). rdi = the CpuContext about to be popped; all GPRs are
-        // restored from it below, so clobbering them here is free. rbx is
-        // callee-saved, so it survives the call for the realignment.
-        "mov rdi, rsp",
-        "mov rbx, rsp",
-        "and rbx, 15",
-        "sub rsp, rbx",
-        "call fz_tail_check",
-        "add rsp, rbx",
-        "pop rax",
-        "pop rbx",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "pop rbp",
-        "pop r8",
-        "pop r9",
-        "pop r10",
-        "pop r11",
-        "pop r12",
-        "pop r13",
-        "pop r14",
-        "pop r15",
-        // Check if we are returning to User mode
-        "test qword ptr [rsp + 8], 3",
-        "jz 1f",
-        "swapgs",
-        "1:",
-        "iretq",
-    );
-}
+pub use crate::arch::x86_64::cpu::switch_to_stack_and_iretq;
 
 impl Drop for Thread {
     fn drop(&mut self) {
         if !self.stacks_owned {
             return;
         }
-        // The save-table entries of this stack lifetime can never be
-        // resumed now; consume them so a recycled stack VA cannot fire
-        // them later as a STALE-REUSE false positive.
-        #[cfg(feature = "diag")]
-        crate::smp::fz_consume_stack(self.kernel_stack_top);
-        // Free both stacks to the heap slab (alloc sites:
-        // alloc_kernel_stack / alloc_syscall_stack: Layout
-        // size+STACK_GUARD_SLACK align 16, base = top - (size+slack)).
-        // Only the owning instance frees; value clones carry
-        // stacks_owned=false. Range guard rejects dummy tops (test
-        // threads pass 0): every real heap block -- small-class slab
-        // chunks carved from buddy pages and >2048B direct-buddy
-        // blocks alike -- is an HHDM pointer. Without the guard those
-        // stacks leaked (~112KB per thread lifecycle). Last-Arc drop
-        // implies no dispatch references remain (RQ/waitqueue strong
-        // refs + slot install-before-drop discipline); slab free
-        // lists reuse the blocks, acting as Ferrite's per-CPU kstack
-        // cache.
+        diag_add!(THREADS_FREE, 1);
+        // Free every kernel stack this thread has run on: the current top
+        // plus each stack an exec morph abandoned (`sys_execve_path` pushes
+        // the old top before installing the freshly built stack). Only the
+        // owning instance frees; value clones carry stacks_owned=false and
+        // an empty abandoned list. Last-Arc drop implies no dispatch
+        // references remain (RQ/waitqueue strong refs + slot
+        // install-before-drop discipline).
+        //
+        // Arena stacks are unmapped and their frames returned by
+        // `free_kernel_stack` -> `vmalloc::free_stack`; heap-fallback
+        // stacks keep the historical dealloc. The vmalloc FIFO ring delays
+        // VA reuse, and the arena guard page catches an overflow instead of
+        // a neighbour's corruption (AGENTS.md §16.11).
         unsafe {
-            if self.kernel_stack_top >= (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64 {
-                let base =
-                    self.kernel_stack_top - (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
-                if base >= shared::boot::boot_info::HHDM_BASE.0 && base % 16 == 0 {
-                    let layout = alloc::alloc::Layout::from_size_align(
-                        KERNEL_STACK_SIZE + STACK_GUARD_SLACK,
-                        16,
-                    )
-                    .unwrap();
-                    // TEMP-DIAG (stack lifetime): see alloc site.
-                    #[cfg(feature = "diag")]
-                    {
-                        static N: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 512 {
-                            crate::dprintln!(
-                                "[stkfree] tid={} base={:#x} top={:#x}",
-                                self.id, base, self.kernel_stack_top
-                            );
-                        }
-                    }
-                    alloc::alloc::dealloc(base as *mut u8, layout);
-                }
+            for top in core::iter::once(self.kernel_stack_top)
+                .chain(self.abandoned_stacks.iter().copied())
+            {
+                // The save-table entries of this stack lifetime can never
+                // be resumed now; consume them so a recycled stack VA
+                // cannot fire them later as a STALE-REUSE false positive.
+                #[cfg(feature = "diag")]
+                crate::smp::fz_consume_stack(top);
+                free_kernel_stack(top, self.id);
             }
             if self.syscall_stack_top >= (SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64 {
                 let base =
@@ -1873,7 +2404,23 @@ pub fn exit_group(exit_code: i32) -> ! {
 ///
 /// A fatal signal kills the whole thread group, hence `exit_group` rather
 /// than `exit_current_thread`.
+/// Exit due to a fatal signal from process context (syscall return path).
 pub fn exit_signal(sig: i32) -> ! {
+    exit_signal_ctx(sig, false)
+}
+
+/// Exit due to a fatal signal; `from_irq` is true when called from an
+/// exception/interrupt handler. Core dumps are skipped in that case:
+/// the dump performs synchronous VFS I/O (which can park on BLK_DEV)
+/// and must never run in interrupt context (artifacts/blk-handler-rca).
+pub fn exit_signal_ctx(sig: i32, from_irq: bool) -> ! {
+    // Linux do_coredump() runs before the group exit for a fatal
+    // core-dumping default action, with the mm still installed. Kept
+    // outside the process-lock block below: the dumper takes process/VFS
+    // locks itself (AGENTS §1, non-reentrant).
+    if crate::tasks::sig_default_core(sig) {
+        crate::tasks::try_core_dump_ctx(sig, from_irq);
+    }
     if let Some(t) = current_thread() {
         let (proc, tid) = {
             let g = t.lock();
@@ -1889,7 +2436,42 @@ pub fn exit_signal(sig: i32) -> ! {
         // lost. Delete after the FF SIGSEGV classification.
         static NF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-            crate::dprintln!("[fatal-exit] sig={} pid={} tid={}", sig, pid, tid);
+            // Best-effort provenance: the interrupted user RIP from the
+            // thread's saved frame and the last CR2 (meaningful only for
+            // fault signals - SIGSEGV/SIGBUS/SIGILL/SIGTRAP - but printed
+            // always so an unexpected SIGTRAP/SIGABRT also has context).
+            let user_rip = {
+                let g = t.lock();
+                let sp = g.stack_ptr;
+                // F6: shape-gate the deref (non-zero, 8-aligned, inside this
+                // thread's own kernel stack). A corrupted stack_ptr must
+                // degrade this diagnostic to rip=0, never fault nested.
+                if saved_frame_ptr_ok(sp, g.kernel_stack_top) {
+                    // SAFETY: saved_frame_ptr_ok requires sp to be a
+                    // non-zero, 8-aligned kernel address inside this
+                    // thread's kernel stack -- context_from_stack's contract.
+                    unsafe { crate::tasks::context_from_stack(sp) }.rip
+                } else {
+                    0
+                }
+            };
+            let cr2 = crate::arch::x86_64::paging::read_cr2();
+            // Frame metadata of the faulting address: the ffsegvdiag block is
+            // rate-limited to the first 16 faults per boot, so the fatal line
+            // is the only always-on place to see whether cr2's page is mapped
+            // and whether its frame is aliased (rc>1 / st!=ALLOC / pcp!=0).
+            let page_info = {
+                let p = t.lock().process.clone();
+                let g = p.lock();
+                crate::memory::space::probe_leaf_pte(g.cr3, cr2 & !0xfff).map(|(flags, phys)| {
+                    let meta = crate::memory::frame::page_meta_diag_words((phys >> 12) as usize);
+                    (flags, meta)
+                })
+            };
+            crate::dprintln!(
+                "[fatal-exit] sig={} pid={} tid={} rip={:#x} cr2={:#x} page={:x?}",
+                sig, pid, tid, user_rip, cr2, page_info
+            );
         }
     }
     exit_group(128 + sig)
@@ -2172,6 +2754,10 @@ fn exit_robust_list_walk(head_ptr: u64, tid: u64) {
 fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // Abandoned-frame lock release (see release_blkdev_if_holder).
     crate::drivers::virtio::blk::release_blkdev_if_holder(fault_tid());
+    // Same recovery for a thread that parked holding GLOBAL_VIRTIO_GPU
+    // (the 3D submit park; AGENTS §16.16 - a lock held across a park must
+    // be released by the exit path).
+    crate::drivers::virtio::gpu::release_gpudev_if_holder(fault_tid());
     // Per-CPU `current`, never the global — a thread belongs to exactly one core.
     let old_thread = current_thread().expect("No current thread to exit!");
     // NOTE: voluntary exit does NOT mark sched_state Dead (that is
@@ -2236,7 +2822,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     p.ptrace_eventmsg = ((exit_code as i64) << 8) as u64;
                     p.ptrace_event = 6; // PTRACE_EVENT_EXIT
                 }
-                crate::arch::x86_64::syscalls::ptrace_stop(
+                crate::syscalls::ptrace_stop(
                     &old_proc,
                     crate::arch::x86_64::abi::SIGTRAP,
                 );
@@ -2283,12 +2869,31 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         // list grew monotonically and every later exit believed it had
         // siblings to wait for.
         p.threads.remove(&old_tid);
+        // Break the Process -> Thread -> Process reference cycle a stale
+        // ptrace_thread handle would close once this thread is gone: the
+        // handle keeps the Thread alive, the Thread's `process` field keeps
+        // this Process alive, so Process::drop never runs and the whole
+        // address space leaks (an ownerless image in the rc1 histogram,
+        // never reported by PROCESS_TABLE). Clear only the exiting thread's
+        // own entry here; a stopped sibling's handle stays for its tracer.
+        let ptrace_is_exiting = p
+            .ptrace_thread
+            .as_ref()
+            .map(|h| Arc::ptr_eq(h, &old_thread))
+            .unwrap_or(false);
+        if ptrace_is_exiting {
+            p.ptrace_thread = None;
+        }
         if is_group_exit {
             // The whole group is going. Any thread still queued would keep
             // running against a process already marked dead — the exact state
             // that made zellij's server outlive its client.
             siblings_to_kill = p.threads.values().cloned().collect();
             p.threads.clear();
+            // No thread survives to be inspected: a retained ptrace
+            // handle here would pin one of the killed siblings (and,
+            // through it, this Process) forever.
+            p.ptrace_thread = None;
             p.status = ProcessStatus::Zombie;
             p.exit_code = exit_code;
             p.threads_count = 0;
@@ -2302,6 +2907,9 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             is_last_thread = false;
             ppid = 0;
         } else {
+            // Last thread: nothing is left to inspect, so drop any
+            // remaining ptrace handle (it would cycle with this Process).
+            p.ptrace_thread = None;
             p.status = ProcessStatus::Zombie;
             p.exit_code = exit_code;
             p.threads_count = 0;
@@ -2339,7 +2947,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         crate::drivers::drm::cleanup_process_resources(child_pid);
         // POSIX file locks die with the process (OFD/flock locks are
         // released per-fd in the old_fds loop below at last close).
-        crate::arch::x86_64::syscalls::fsio::release_all_posix_locks(child_pid);
+        crate::syscalls::fsio::release_all_posix_locks(child_pid);
     }
 
     // Remove the dying group's other threads from the run queue *and* every
@@ -2418,7 +3026,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     // live scanout; see artifacts/drm-prime/REPORT.md §5 M1.
                     _ => {}
                 }
-                crate::arch::x86_64::syscalls::fsio::release_ofd_flock_for_openfile(&v, &vnode_kind);
+                crate::syscalls::fsio::release_ofd_flock_for_openfile(&v, &vnode_kind);
             }
         }
     }
@@ -2674,7 +3282,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     } else {
         0
     };
-    let parent_arc: Option<alloc::sync::Arc<crate::arch::sync::spinlock::SpinLock<Process>>> =
+    let parent_arc: Option<alloc::sync::Arc<crate::sync::spinlock::SpinLock<Process>>> =
         if is_last_thread && cur_ppid != 0 {
             PROCESS_TABLE.lock().get(&cur_ppid).cloned()
             // PROCESS_TABLE lock dropped immediately at end of expression
@@ -2743,8 +3351,8 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     device.master_pid = None;
                     device.master_file = None;
                     // Restore VT mode to VT_AUTO (text mode)
-                    crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
-                    crate::arch::x86_64::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
+                    crate::syscalls::fsio::CONSOLE_KD_MODE.store(0, core::sync::atomic::Ordering::SeqCst);
+                    crate::syscalls::fsio::CONSOLE_KB_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
                     crate::graphics::terminal::WRITER.lock().clear();
                     // SAFETY: set once at boot, read-only afterwards.
                     unsafe { crate::graphics::FRAMEBUFFER_INFO }.map(|fb| fb.address.0)
@@ -2917,9 +3525,11 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
         // kernel PCID 0 -- the next NOFLUSH dispatch of the mm would
         // then reuse stale entries whose frames the completed
         // shootdown frees.
-        None => crate::arch::x86_64::cpu::without_interrupts(
-            crate::smp::switch_to_kernel_cr3,
-        ),
+        None => {
+            let _f = Current::irq_save();
+            crate::smp::switch_to_kernel_cr3();
+            Current::irq_restore(_f);
+        }
     }
 
     // TEMP-DIAG (guard leak hunt): this funnel diverges via
@@ -2957,6 +3567,10 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     drop(siblings_to_kill);
     drop(next_proc);
     drop(parent_arc);
+    // `exit_pidns` is not used below and this frame never unwinds
+    // (every arm diverges): without this explicit drop one pidns Arc
+    // leaks per thread exit.
+    drop(exit_pidns);
     crate::smp::stash_dead(old_thread);
 
     match next_stack_ptr {
@@ -2979,10 +3593,16 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 // BEFORE sti (see switch_to_kernel_cr3). active_mm
                 // here is next_proc's, installed by switch_to_process
                 // above; this CPU is parking, not running it.
-                crate::arch::x86_64::cpu::without_interrupts(
-                    crate::smp::switch_to_kernel_cr3,
-                );
-                crate::arch::x86_64::cpu::sti();
+                {
+                    let _f = Current::irq_save();
+                    crate::smp::switch_to_kernel_cr3();
+                    Current::irq_restore(_f);
+                }
+                crate::arch::x86_64::cpu::cli();
+                // The requeued thread now has its own queue ref; this
+                // frame diverges into idle without unwinding, so drop the
+                // local handle explicitly (one Arc per park otherwise).
+                drop(next_thread);
                 crate::smp::cpu_idle_loop(crate::smp::current_cpu_id() as usize);
             }
             {
@@ -2999,10 +3619,24 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // (gated: fires on every thread exit at desktop scale)
             #[cfg(feature = "diag")]
             if cfg!(feature = "dsp_verbose") {
-                let sp0 = next_thread.lock().stack_ptr;
-                let frame_ctx = unsafe { &*(sp0 as *const crate::tasks::CpuContext) };
-                crate::dprintln!("[SIGCHK] frame.cs={:#x} rip={:#x} rsp={:#x} (user={}) stack_ptr={:#x} in_kernel={}",
-                    frame_ctx.cs, frame_ctx.rip, frame_ctx.rsp, (frame_ctx.cs & 3) == 3, sp0, crate::smp::current_cpu_id());
+                // F6: shape-gate the deref, and print after dropping the lock.
+                let frame = {
+                    let g = next_thread.lock();
+                    let sp0 = g.stack_ptr;
+                    if saved_frame_ptr_ok(sp0, g.kernel_stack_top) {
+                        // SAFETY: saved_frame_ptr_ok requires sp0 to be a
+                        // non-zero, 8-aligned kernel address inside this
+                        // thread's kernel stack.
+                        let ctx = unsafe { &*(sp0 as *const crate::tasks::CpuContext) };
+                        Some((ctx.cs, ctx.rip, ctx.rsp, sp0))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((cs, rip, rsp, sp0)) = frame {
+                    crate::dprintln!("[SIGCHK] frame.cs={:#x} rip={:#x} rsp={:#x} (user={}) stack_ptr={:#x} in_kernel={}",
+                        cs, rip, rsp, (cs & 3) == 3, sp0, crate::smp::current_cpu_id());
+                }
             }
             // Deliver pending signals BEFORE taking ownership via set_current_thread.
             // resume_with_signals returns the stack pointer to iretq into, or None
@@ -3014,6 +3648,14 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             };
             match resume_res {
                 Ok(sp) => {
+                    // Keep IF=0 across installing `next_thread` and switching
+                    // RSP off the exiting thread's stack: `set_current_thread`
+                    // drops `CPUS[cpu]` and would otherwise restore IF=1 while
+                    // RSP still points at the old stack, letting a timer tick
+                    // save the old stack pointer into `next_thread.stack_ptr`
+                    // ([framesave-bad]/[stackgate] rip=set_current_thread+0x126).
+                    // `switch_to_stack_and_iretq` restores `next_thread`'s RFLAGS.
+                    crate::arch::x86_64::cpu::cli();
                     set_current_thread(Some(next_thread));
                     crate::smp::assert_no_cpus_leak("exit_current_thread");
                     unsafe { switch_to_stack_and_iretq(sp) }
@@ -3035,10 +3677,15 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     // BEFORE sti (see switch_to_kernel_cr3). active_mm
                     // here is next_proc's, installed by switch_to_process
                     // above; this CPU is parking, not running it.
-                    crate::arch::x86_64::cpu::without_interrupts(
-                        crate::smp::switch_to_kernel_cr3,
-                    );
-                    crate::arch::x86_64::cpu::sti();
+                    {
+                        let _f = Current::irq_save();
+                        crate::smp::switch_to_kernel_cr3();
+                        Current::irq_restore(_f);
+                    }
+                    crate::arch::x86_64::cpu::cli();
+                    // Same abandoned-frame drop as the framegate arm: the
+                    // requeued thread is owned by its run queue now.
+                    drop(next_thread);
                     crate::smp::cpu_idle_loop(crate::smp::current_cpu_id() as usize);
                 }
                 Err(code) => {
@@ -3047,7 +3694,18 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                     // WIFSIGNALED instead of WIFEXITED.
                     // ponytail: restore current first — the callee starts with
                     // current_thread().expect(), and current is None here.
+                    // Hold IF=0 so a tick cannot save the exiting thread's RSP
+                    // into `next_thread.stack_ptr` before exit switches away.
+                    crate::arch::x86_64::cpu::cli();
                     set_current_thread(Some(next_thread));
+                    // Exec-purged sibling (group exit marked it purge_killed):
+                    // thread-only death. Passing -2 to exit_signal decoded to
+                    // sig=-130 and recursed group-wide, tearing down a Process
+                    // whose other threads were still running (smp.rs sites
+                    // already special-case this).
+                    if code == PURGE_KILLED {
+                        exit_current_thread(128 + 9);
+                    }
                     exit_signal(code - 128);
                 }
             }
@@ -3066,9 +3724,11 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             // BEFORE sti; see switch_to_kernel_cr3). The None arm above
             // already ran this; it is idempotent, and repeating it here
             // keeps the window closed on every path into cpu_idle_loop.
-            crate::arch::x86_64::cpu::without_interrupts(
-                crate::smp::switch_to_kernel_cr3,
-            );
+            {
+                let _f = Current::irq_save();
+                crate::smp::switch_to_kernel_cr3();
+                Current::irq_restore(_f);
+            }
             crate::arch::x86_64::cpu::sti();
             // Print the "idle" transition only occasionally: under low-frequency
             // schedulers the old unconditional print made `cargo run -p tools
@@ -3090,23 +3750,18 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
 
 pub fn fxsave_scratch() {
     crate::smp::with_cpu_state(|st| {
+        // SAFETY: st.fpu_scratch is a 16B-aligned 512B FXSAVE buffer owned
+        // exclusively by this CPU while running here.
         unsafe {
-            core::arch::asm!(
-                "fxsave [{}]",
-                in(reg) core::ptr::addr_of!(st.fpu_scratch),
-                options(nostack)
-            );
+            crate::arch::x86_64::cpu::fxsave(core::ptr::addr_of!(st.fpu_scratch) as u64);
         }
     });
 }
 pub fn fxrstor_scratch() {
-    crate::smp::with_cpu_state(|st| {
+    crate::smp::with_cpu_state_ref(|st| {
+        // SAFETY: as fxsave_scratch.
         unsafe {
-            core::arch::asm!(
-                "fxrstor [{}]",
-                in(reg) core::ptr::addr_of!(st.fpu_scratch),
-                options(nostack)
-            );
+            crate::arch::x86_64::cpu::fxrstor(core::ptr::addr_of!(st.fpu_scratch) as u64);
         }
     });
 }
@@ -3122,6 +3777,11 @@ pub fn fxrstor_scratch() {
 /// Lock order: SCHEDULER -> wait-queue, the established order.
 pub fn wake_parked_for_pid(pid: u64) {
     let _sched = SCHEDULER.lock();
+    // Advance the job-control wake sequence before sweeping: a thread that
+    // has tested its stop predicate but not yet enqueued on a wait queue
+    // observes this in the park branch's register-then-recheck instead of
+    // sleeping through the wake (the sweep below only walks queued threads).
+    JOB_CONTROL_SEQ.fetch_add(1, Ordering::Relaxed);
 
     let mut sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
         let mut q = wq.lock();
@@ -3159,6 +3819,11 @@ pub fn wake_parked_for_pid(pid: u64) {
     sweep(&INPUT_WAIT_QUEUE);
     sweep(&KEYBOARD_WAIT_QUEUE);
     sweep(&SYNCOBJ_WAIT_QUEUE);
+    // Clear a waiter of `pid` still installed as a CPU's `current` (park
+    // reason set, wait-queue push not done): the sweeps above cannot see it,
+    // and a ptrace stop / SIGCONT that lands in that window would otherwise
+    // be lost forever.
+    crate::tasks::wake_midpark_cpus_for_pid(pid);
 }
 
 pub fn can_deliver(frame_ptr: u64) -> bool {
@@ -3221,31 +3886,54 @@ fn thread_in_frame_ok(t: &Thread) -> bool {
     }
 }
 
+/// Shape gate for dereferencing `Thread.stack_ptr` in a diagnostic path:
+/// non-zero, 8-aligned, canonical high-half kernel address, and inside the
+/// thread's own kernel-stack allocation.
+///
+/// `stack_ptr` points at the `rax` slot of the saved `CpuContext` at the top
+/// of the thread's kernel stack (AGENTS §4). Diagnostics must never trust it:
+/// a single corrupted field turns a diagnostic into a nested fault, and an
+/// NMI/panic dump is exactly where the corruption is discovered. This gate
+/// supplies the argument `context_from_stack` requires; callers still write
+/// the usual SAFETY comment for the read itself.
+///
+/// Deliberately strict: a thread still executing on the boot stack before its
+/// first switch to its heap-allocated kernel stack is reported as "no frame"
+/// (diag-only false negative, never a fault).
+pub fn saved_frame_ptr_ok(sp: u64, kernel_stack_top: u64) -> bool {
+    if sp == 0 || sp & 7 != 0 || !kernel_ptr_ok(sp) {
+        return false;
+    }
+    let total = (KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64;
+    kernel_stack_top >= total && sp >= kernel_stack_top - total && sp < kernel_stack_top
+}
+
 static INV_VIOLATED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 // TEMP-DIAG BADRIP hunt (iret-to-SCHEDULER panic): kernel .text bounds.
 //
-// These two constants are a FALLBACK. The live bound is `KTEXT_END_RUNTIME`,
-// derived at boot from the kernel's own ELF program headers (see
-// `derive_kernel_text_end`), because a hand-maintained constant silently rots:
-// .text grew from 0x1425a4 to 0x1653cf when the module loader landed, overran
-// this window by ~21 KiB, and every thread preempted in the new code panicked
-// with `BADRIP ... would iretq to data 0xffffffff80165186` -- an address that
-// was perfectly valid kernel text. AGENTS.md §16.3 predicted exactly this and
+// The live bound is `KTEXT_BOUNDS`, derived at boot from the kernel's own
+// linker-provided `.text` symbols (see `init_ktext_bounds`), because a
+// hand-maintained constant silently rots: .text grew from 0x1425a4 to
+// 0x1653cf when the module loader landed, overran the old window by ~21 KiB,
+// and every thread preempted in the new code panicked with
+// `BADRIP ... would iretq to data 0xffffffff80165186` -- an address that was
+// perfectly valid kernel text. AGENTS.md §16.3 predicted exactly this and
 // noted that "nothing enforces it". Now it is enforced by measurement.
 //
-// The fallback is still needed for the window before derivation runs (very
-// early dispatch) and if ELF parsing fails, so keep it >= the real text end.
-const KTEXT_START: u64 = 0xffffffff80000000;
-const KTEXT_END: u64 = 0xffffffff80166000;
+// The pre-init fallback in `ktext_bounds()` reads the same linker symbols
+// directly, so there is no hand-maintained constant left to go stale. (The
+// previous fallback, 0xffffffff80166000, was ~2.9 MiB short of the real text
+// end 0xffffffff804468c6 and would have rejected valid kernel RIPs if
+// derivation had ever failed.)
 
 // Live end of kernel `.text`, supplied by the linker.
 //
 // `kernel.ld` emits `__kernel_text_start` / `__kernel_text_end` around `.text`.
 // Using the linker's answer rather than a Rust constant means the bound cannot
 // go stale when code is added -- which is exactly how the previous constant
-// broke (see the note on `KTEXT_END`).
+// broke (see the note above).
 //
 // Plain `//`, not `///`: extern blocks cannot carry doc comments, so the `///`
 // form attached to nothing and warned as an unused doc comment.
@@ -3281,14 +3969,27 @@ pub unsafe fn init_ktext_bounds() -> (u64, u64) {
     (start, end)
 }
 
-/// `(start, end)` of kernel `.text`, falling back to the compiled-in constants
-/// if [`init_ktext_bounds`] has not run.
-fn ktext_bounds() -> (u64, u64) {
+/// `(start, end)` of kernel `.text`, falling back to the linker symbols
+/// directly if [`init_ktext_bounds`] has not run.
+pub fn ktext_bounds() -> (u64, u64) {
     let packed = KTEXT_BOUNDS.load(Ordering::Relaxed);
     if packed == 0 {
-        return (KTEXT_START, KTEXT_END);
+        // Fallback for the window before `init_ktext_bounds` runs (very early
+        // dispatch) and if derivation is ever skipped. Reading the linker
+        // symbols at runtime is always accurate; a hand-maintained constant
+        // is not (the old one was ~2.9 MiB stale).
+        // SAFETY: `addr_of!` only forms the address of the extern symbols
+        // (link-time addresses in the kernel image); it reads no memory.
+        let start = unsafe { core::ptr::addr_of!(__kernel_text_start) } as u64;
+        let end = unsafe { core::ptr::addr_of!(__kernel_text_end) } as u64;
+        return (start, end);
     }
-    let start = packed >> 32;
+    // Sign-extend BOTH halves: they are code-model=kernel addresses whose
+    // top 32 bits are all ones. Packing kept only the low 32 bits, so a plain
+    // `packed >> 32` yields 0x8000_0000 -- and the resulting window
+    // [0x8000_0000, end) then accepted HHDM pointers and stack sentinels as
+    // "kernel text", silently defeating the BADRIP check (AGENTS.md §16.3).
+    let start = ((packed >> 32) as u32) as i32 as i64 as u64;
     let end32 = (packed & 0xffff_ffff) as u32;
     // Sign-extend, matching init_ktext_bounds. Must not be dropped: without it
     // `end` is 0x8016_56af and no real RIP ever compares less than it.
@@ -3297,7 +3998,7 @@ fn ktext_bounds() -> (u64, u64) {
 }
 
 // Loadable-module window (docs/module-system.md §4). Kept as a SEPARATE range
-// from KTEXT_END rather than widening KTEXT_END: widening would make this
+// from the kernel-text bound rather than widening it: widening would make this
 // check accept a genuine wild pointer into kernel *data*, which is exactly the
 // corruption this diagnostic exists to catch. Two ranges, two meanings.
 //
@@ -3464,6 +4165,11 @@ pub fn check_fatal_signal(sig: i32) {
     if pending == 0 {
         return;
     }
+    // AGENTS §16.16: exit_signal diverges without unwinding this frame.
+    // `t` is the current-thread handle cloned above; the CPU's current slot
+    // still owns the thread, so drop the local instead of leaking one
+    // Thread ref (which would pin its Process and address space forever).
+    drop(t);
     exit_signal(sig);
 }
 
@@ -3494,6 +4200,25 @@ pub fn signal_ready() -> u64 {
 /// exit (e.g. `kill(getpid(), sig)`), using the saved user RIP/RSP/RFLAGS in
 /// `CpuState` and `deliver_pending` + `switch_to_stack_and_iretq`.
 pub fn deliver_self_signal_sync(ret_val: u64) {
+    // Only safe when CpuState still holds THIS thread's user context (the
+    // syscall-exit path restores it under cli). Preemptible callers must
+    // use deliver_self_signal_sync_at with the entry snapshot.
+    let (user_rsp, user_rip, user_rflags) = crate::smp::with_cpu_state_ref(|s| {
+        (s.user_stack, s.user_rip, s.user_rflags)
+    });
+    deliver_self_signal_sync_at(ret_val, user_rip, user_rsp, user_rflags)
+}
+
+/// `deliver_self_signal_sync` with an explicit user context (rip, rsp,
+/// rflags), for callers that run with interrupts enabled and therefore
+/// cannot trust the per-CPU `CpuState` (another thread's syscall on this
+/// CPU may have overwritten it).
+pub fn deliver_self_signal_sync_at(
+    ret_val: u64,
+    user_rip: u64,
+    user_rsp: u64,
+    user_rflags: u64,
+) {
     let t = match current_thread() {
         Some(t) => t,
         None => return,
@@ -3516,12 +4241,17 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
     if !has_custom {
         return;
     }
-    let (user_rsp, user_rip, user_rflags) = crate::smp::with_cpu_state(|s| {
-        (s.user_stack, s.user_rip, s.user_rflags)
-    });
     if user_rip == 0 || user_rsp == 0 {
         return;
     }
+    // Alt-stack pre-fault, BEFORE the thread lock below: delivery builds
+    // the signal frame under that lock, where a demand fault would
+    // self-deadlock, so a SA_ONSTACK frame requires its pages already
+    // mapped+writable. No scheduler/thread/mm lock is held here, so this
+    // is a legal point to fault. Best-effort: a failure leaves delivery
+    // to fall back as before (a no-op unless a SA_ONSTACK handler is
+    // pending and the alt stack is enabled).
+    prefault_altstack_for_delivery(&t, user_rsp);
     // Build a 20-u64 CpuContext + iretq frame on the heap-allocated scratch
     // (or kernel stack) — 160 bytes. GPR slots come from the entry snapshot
     // (slot order [rax,rbx,rcx,rdx,rsi,rdi,rbp,r8..r15]); the previous code
@@ -3549,6 +4279,7 @@ pub fn deliver_self_signal_sync(ret_val: u64) {
         deliver_pending(&mut g, frame_ptr)
     };
     if let Delivery::Handled = delivered {
+        crate::arch::x86_64::cpu::cli();
         set_current_thread(Some(t));
         unsafe { switch_to_stack_and_iretq(frame_ptr) }
     }
@@ -3712,6 +4443,12 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             let nested_altstack = crate::tasks::on_sig_stack(&alt, ctx.rsp);
             let mut entering_altstack = false;
             let mut frame_base = user_rsp;
+            #[cfg(feature = "diag")]
+            crate::dprintln!(
+                "[altstack] flags={:#x} onstack={} sasp={:#x} sasz={:#x} ssflags={:#x} ursp={:#x}",
+                action.sa_flags, nested_altstack, alt.ss_sp, alt.ss_size,
+                alt.ss_flags, user_rsp
+            );
             if action.sa_flags & SA_ONSTACK != 0
                 && crate::tasks::sas_ss_flags(&alt, user_rsp) == 0
             {
@@ -3727,21 +4464,14 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             // the outer context's XMM state (the old single uc_fpu
             // buffer lost it -- corrupted pointers in FF threads
             // taking signals mid-vector-op).
-            const FP_IMG: u64 = 1024;
-            const FP_TRAILER: u64 = 4;
+            const FP_IMG: u64 = FP_XSTATE_BYTES;
+            const FP_TRAILER: u64 = 4; // sizeof(FP_XSTATE_MAGIC2)
             // Guard against integer underflow: if the base is smaller than
             // the frame the subtraction would wrap around into kernel
-            // address space.
-            let layout = |base: u64| -> Option<(u64, u64)> {
-                let aligned = base & !0xF;
-                let fp = aligned
-                    .checked_sub(FP_IMG + FP_TRAILER)
-                    .map(|a| a & !63u64)?;
-                let frame = fp
-                    .checked_sub(RT_SIGFRAME_SIZE)
-                    .map(|a| (a & !15u64).wrapping_sub(8))?;
-                Some((fp, frame))
-            };
+            // address space. The layout itself is `sigframe_layout`
+            // (shared with the alt-stack pre-fault, which must agree on
+            // exactly which pages a delivery touches).
+            let layout = sigframe_layout;
             let (mut fp_addr, mut frame_addr) = match layout(frame_base) {
                 Some(v) => v,
                 None => return Delivery::None,
@@ -3753,22 +4483,36 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             // back to the normal stack instead of losing the signal.
             if entering_altstack {
                 let alt_top = alt.ss_sp.saturating_add(alt.ss_size);
-                let fits = crate::tasks::on_sig_stack_raw(&alt, frame_addr)
-                    && fp_addr
-                        .checked_add(FP_IMG + FP_TRAILER)
-                        .map_or(false, |end| end <= alt_top)
-                    && crate::memory::space::user_pages_mapped_cr3(
-                        p_cr3,
-                        frame_addr,
-                        RT_SIGFRAME_SIZE as usize,
-                        true,
-                    )
-                    && crate::memory::space::user_pages_mapped_cr3(
-                        p_cr3,
-                        fp_addr,
-                        (FP_IMG + FP_TRAILER) as usize,
-                        true,
+                let on_alt = crate::tasks::on_sig_stack_raw(&alt, frame_addr);
+                let fp_fits = fp_addr
+                    .checked_add(FP_IMG + FP_TRAILER)
+                    .map_or(false, |end| end <= alt_top);
+                let fmap = crate::memory::space::user_pages_mapped_cr3(
+                    p_cr3,
+                    frame_addr,
+                    RT_SIGFRAME_SIZE as usize,
+                    true,
+                );
+                let fpmap = crate::memory::space::user_pages_mapped_cr3(
+                    p_cr3,
+                    fp_addr,
+                    (FP_IMG + FP_TRAILER) as usize,
+                    true,
+                );
+                let fits = on_alt && fp_fits && fmap && fpmap;
+                #[cfg(feature = "diag")]
+                {
+                    let raw_f = crate::memory::space::user_page_flags_cr3(p_cr3, frame_addr)
+                        .map(|f| f.bits())
+                        .unwrap_or(0);
+                    let raw_p = crate::memory::space::user_page_flags_cr3(p_cr3, fp_addr)
+                        .map(|f| f.bits())
+                        .unwrap_or(0);
+                    crate::dprintln!(
+                        "[altstack] fits={} onalt={} fpfits={} fmap={} fpmap={} frame={:#x} fp={:#x} cr3={:#x} raw_frame={:#x} raw_fp={:#x}",
+                        fits, on_alt, fp_fits, fmap, fpmap, frame_addr, fp_addr, p_cr3.0, raw_f, raw_p
                     );
+                }
                 if !fits {
                     match layout(user_rsp) {
                         Some(v) => {
@@ -3795,22 +4539,48 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
             {
                 return Delivery::None;
             }
-            // Validate handler and restorer are canonical user addresses.
-            if !crate::memory::space::user_pages_mapped_cr3(p_cr3, handler, 1, false)
-                || action.sa_restorer == 0
-                || !crate::memory::space::user_pages_mapped_cr3(p_cr3, action.sa_restorer, 1, false)
-            {
+            // Validate the handler is a canonical user address.
+            if !crate::memory::space::user_pages_mapped_cr3(p_cr3, handler, 1, false) {
                 crate::println!("BAD-SIG: sig={} handler={:#x} restorer={:#x}",
                     sig, handler, action.sa_restorer);
                 return Delivery::None;
             }
+            // Restorer selection, Linux `setup_rt_frame` shape: the user's
+            // restorer is honoured only when it was installed with
+            // SA_RESTORER; otherwise the kernel supplies one. Linux x86-64
+            // points at the vDSO's `__kernel_rt_sigreturn`; this kernel's
+            // vDSO exports only the time calls (vdso/vdso.lds), so synthesize
+            // the equivalent trampoline
+            //     mov eax, __NR_rt_sigreturn ; syscall
+            // in the siginfo tail of the sigframe (offset 80 of the 128-byte
+            // siginfo; every field the kernel writes ends at 40, so the tail
+            // is padding for all siginfo types). The frame's pages are
+            // already checked mapped+writable above, so the stub slot needs
+            // no separate check -- unlike the fp_addr - 16 alignment gap,
+            // which can sit in an unmapped page when fp_addr is page-aligned
+            // and would defer the signal forever. The stack is executable in
+            // this kernel (stack pages are mapped PRESENT|WRITABLE|USER
+            // without NO_EXECUTE, elf/loader.rs + memory/space.rs
+            // stack_demand_fault), so the handler's `ret` can execute it.
+            // A missing restorer used to refuse delivery outright (BAD-SIG),
+            // losing the signal for every runtime that does not set
+            // SA_RESTORER.
+            let user_restorer = action.sa_restorer != 0
+                && crate::memory::space::user_pages_mapped_cr3(p_cr3, action.sa_restorer, 1, false);
+            let use_synth_restorer =
+                action.sa_flags & crate::arch::x86_64::abi::SA_RESTORER == 0 || !user_restorer;
+            let restorer = if use_synth_restorer {
+                frame_addr + 312 + 80 // &sf.info[80]
+            } else {
+                action.sa_restorer
+            };
             clear_signal_bit(current, p);
             drop(p);
             // TEMP-DIAG (wrong-mm write guard): the sigframe (+FP
             // area) writes below must land in THIS thread's mm.
             // A stale fault stash / mismatched CR3 here would write
             // the frame into another process's stack (same VAs).
-            if crate::arch::x86_64::cpu::read_cr3().0 & !0xfff != p_cr3.0 & !0xfff
+            if Current::root().0 & !0xfff != p_cr3.0 & !0xfff
             {
                 static NCR3: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
@@ -3818,7 +4588,7 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                     crate::dprintln!(
                         "[deliver-cr3] tid={} hw_cr3={:#x} thread_cr3={:#x} frame={:#x}",
                         current.id,
-                        crate::arch::x86_64::cpu::read_cr3().0,
+                        Current::root().0,
                         p_cr3.0,
                         frame_addr
                     );
@@ -3845,7 +4615,19 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                     // also store full 64-bit at 24 for our test's sival_ptr
                     core::ptr::write_unaligned(p.add(32) as *mut u64, info.value as u64);
                 }
-                sf.pretcode = action.sa_restorer;
+                if use_synth_restorer {
+                    // 8-byte trampoline: b8 0f 00 00 00 (mov eax,15)
+                    // 0f 05 (syscall) 90 (nop). rt_sigreturn is syscall 15
+                    // (syscalls/mod.rs dispatch) and reads the frame from
+                    // the user rsp the syscall leaves at frame_addr + 8.
+                    let s = restorer as *mut u8;
+                    core::ptr::write_volatile(s, 0xb8);
+                    core::ptr::write_unaligned(s.add(1) as *mut u32, 15u32);
+                    core::ptr::write_volatile(s.add(5), 0x0f);
+                    core::ptr::write_volatile(s.add(6), 0x05);
+                    core::ptr::write_volatile(s.add(7), 0x90);
+                }
+                sf.pretcode = restorer;
                 let mc = &mut sf.uc.uc_mcontext;
                 mc.r8  = ctx.r8;
                 mc.r9  = ctx.r9;
@@ -3904,14 +4686,14 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                 // deliveries each own their FP snapshot. uc_flags
                 // advertises it (UC_FP_XSTATE|UC_SIGCONTEXT_SS|
                 // UC_STRICT_RESTORE_SS = 7, Linux values).
-                sf.uc.uc_flags = 1 | 2 | 4;
+                sf.uc.uc_flags = UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS;
                 mc.fpstate = fp_addr;
                 core::ptr::copy_nonoverlapping(
                     core::ptr::addr_of!(current.fpu.data) as *const u8,
                     fp_addr as *mut u8,
                     FP_IMG as usize,
                 );
-                (fp_addr as *mut u32).add(FP_IMG as usize / 4).write_unaligned(0x46505853u32); // FP_XSTATE_MAGIC2 trailer
+                (fp_addr as *mut u32).add(FP_IMG as usize / 4).write_unaligned(FP_XSTATE_MAGIC2); // FP_XSTATE_MAGIC2 trailer
                 // Handler entry flags: TF/DF/AC clear (Ferrite shape);
                 // the interrupted context's flags stay in mc.eflags
                 // for sigreturn to restore verbatim.
@@ -3972,8 +4754,8 @@ pub struct DjEntry {
     pub top: u64,
     pub in_range: bool,
 }
-pub static DISPATCH_J: [crate::arch::sync::spinlock::SpinLock<[DjEntry; 8]>; 4] =
-    [const { crate::arch::sync::spinlock::SpinLock::new([DjEntry { tid: u64::MAX, sp: 0, rip: 0, top: 0, in_range: false }; 8]) }; 4];
+pub static DISPATCH_J: [crate::sync::spinlock::SpinLock<[DjEntry; 8]>; 4] =
+    [const { crate::sync::spinlock::SpinLock::new([DjEntry { tid: u64::MAX, sp: 0, rip: 0, top: 0, in_range: false }; 8]) }; 4];
 pub static DISPATCH_JIDX: [core::sync::atomic::AtomicUsize; 4] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 4];
 
@@ -4131,8 +4913,8 @@ pub fn dump_user_ret_snapshot(tid: u64) {
 /// Tids (x2 + stack-kind) whose canary smash was already reported.
 /// Dedupe keeps the harness canary oracle signal clean: one line per
 /// smashed stack, not one per dispatch after the smash.
-static CANARY_REPORTED: crate::arch::sync::spinlock::SpinLock<alloc::collections::BTreeSet<u64>> =
-    crate::arch::sync::spinlock::SpinLock::new(alloc::collections::BTreeSet::new());
+static CANARY_REPORTED: crate::sync::spinlock::SpinLock<alloc::collections::BTreeSet<u64>> =
+    crate::sync::spinlock::SpinLock::new(alloc::collections::BTreeSet::new());
 
 fn canary_report_once(key: u64) -> bool {
     // try_lock: dispatch path (IF=0) must never spin on the report set.
@@ -4177,6 +4959,66 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
     }
 }
 
+/// #DF stack-overflow classifier: if `rsp` or `cr2` lies in the guard page
+/// of a stack-arena slot, print `KERNEL STACK OVERFLOW tid=... slot=...` and
+/// return the slot.
+///
+/// Wiring (diagnostic-only, one line in the double-fault handler; documented
+/// in `artifacts/stackguard/VMAP-STACK.md`): a stack overflow pushes the
+/// #PF frame into the unmapped guard, which faults again and raises #DF on
+/// the IST stack; CR2 then holds the guard address from the second fault,
+/// and the interrupted RSP is somewhere in or under the guard. CR2 is
+/// checked first because a kernel-mode #DF frame's `stack_pointer` field is
+/// not architectural (no RSP push without a privilege change) -- it is only
+/// a secondary hint.
+///
+/// Lock-free by necessity (#DF context): `CPUS` is `try_lock` (a #DF may
+/// interrupt its holder; a busy slot reports tid=0), and the debugcon print
+/// takes no serial lock.
+pub fn report_stack_overflow(rsp: u64, cr2: u64) -> Option<usize> {
+    use crate::memory::vmalloc;
+    let addr = if vmalloc::stack_guard_slot(cr2).is_some() {
+        cr2
+    } else if vmalloc::stack_guard_slot(rsp).is_some() {
+        rsp
+    } else {
+        return None;
+    };
+    let slot = vmalloc::stack_guard_slot(addr)?;
+    // Find the owning CPU/thread WITHOUT touching the LAPIC: CR3 may be
+    // unusable in #DF, so no MMIO (the handler's own caution). The owner is
+    // whichever CPU's current thread has this slot's top as its stack top.
+    let top = vmalloc::stack_slot_top(slot);
+    let mut tid = 0u64;
+    let mut owner_cpu = usize::MAX;
+    for (k, l) in crate::smp::CPUS.iter().enumerate() {
+        let cur = match l.try_lock() {
+            Some(g) => g.as_ref().and_then(|c| c.current.clone()),
+            None => None,
+        };
+        if let Some(t) = cur {
+            if let Some(g) = t.try_lock() {
+                if g.kernel_stack_top == top {
+                    tid = g.id;
+                    owner_cpu = k;
+                    break;
+                }
+            }
+        }
+    }
+    crate::dprintln!(
+        "KERNEL STACK OVERFLOW tid={} cpu={} slot={} rsp={:#x} cr2={:#x} guard={:#x} top={:#x}",
+        tid,
+        owner_cpu,
+        slot,
+        rsp,
+        cr2,
+        vmalloc::stack_slot_base(slot),
+        top
+    );
+    Some(slot)
+}
+
 pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
     // TEMP-DIAG (mm read leak hunt): this is the interrupt/dispatch
     // return-to-user choke point (the syscall-exit check never fired). A
@@ -4207,11 +5049,7 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
                 };
                 if cs & 3 == 3 {
                     // SAFETY: reads the stack pointer only.
-                    let rsp_at_check: u64 = unsafe {
-                        let r: u64;
-                        core::arch::asm!("mov {}, rsp", out(reg) r);
-                        r
-                    };
+                    let rsp_at_check: u64 = crate::arch::x86_64::cpu::read_rsp();
                     let (guard_rsp, site, line) = mm_arc.read_acquire_info();
                     crate::dprintln!(
                         "[mmtrail] TO-USER-RESUME with mm read held tid={} cs={:#x} user_rip={:#x} cur_rsp={:#x} guard_rsp={:#x} unwound={} acquired_at={}:{} purge_killed={}",
@@ -4224,10 +5062,7 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
                     // that leaked the guard. Symbolized offline.
                     // SAFETY: reading below the current stack top is safe
                     // in-frame memory; the dump is bounded and diag-only.
-                    let rsp_now: u64;
-                    unsafe {
-                        core::arch::asm!("mov {}, rsp", out(reg) rsp_now);
-                    }
+                    let rsp_now: u64 = crate::arch::x86_64::cpu::read_rsp();
                     for i in 0..256u64 {
                         // SAFETY: stack memory above rsp is this thread's
                         // own kernel stack; volatile read, diag only.
@@ -4242,8 +5077,7 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
             }
         }
     }
-    // SAFETY: _rdtsc is a bare register read.
-    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let now_tsc = Current::cycles();
     t.last_sched_in_tsc = now_tsc;
     // NOTE: last_account_tsc is deliberately NOT reset here (v84
     // prevwin livelock): resetting on every same-thread dispatch
@@ -4259,6 +5093,17 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
         st.slice_end_tsc = now_tsc + crate::prof::tsc_khz() * 4;
     });
     let sp = t.stack_ptr;
+    #[cfg(feature = "diag")]
+    if sp == 0 || sp < 0xffff_8000_0000_0000 || sp & 7 != 0 {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::dprintln!(
+                "[resume-badsp] tid={} sp={:#x} ktop={:#x} purge={}",
+                t.id, sp, t.kernel_stack_top, t.purge_killed
+            );
+        }
+    }
     // TEMP-DIAG (fz-id): verify the frame against the save table before
     // any frame mutation (BADRIP2 below only reads; signal delivery
     // writes later). Read-only; consumes the entry.
@@ -4281,6 +5126,12 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
     if !can_deliver(sp) {
         return Ok(sp);
     }
+    if t.ptrace_single_step {
+        t.ptrace_single_step = false;
+        // SAFETY: can_deliver(sp) proved sp is an aligned kernel pointer to
+        // a complete CpuContext; this is the frame about to be iretq'd.
+        unsafe { context_from_stack(sp) }.rflags |= crate::interrupts::X86_EFLAGS_TF;
+    }
     // Exec-purged running sibling: die here, at the user boundary,
     // thread-only. Kernel frames never reach this (can_deliver
     // above), so the current syscall always completes first.
@@ -4293,7 +5144,7 @@ pub fn resume_with_signals(t: &mut Thread) -> Result<u64, i32> {
     // (exec-morph window runs on the pre-morph stack). Delete after
     // the FF audit.
     {
-        let no_preempt = crate::smp::with_cpu_state(|st| st.no_preempt);
+        let no_preempt = crate::smp::with_cpu_state_ref(|st| st.no_preempt);
         if t.id != 1 && no_preempt == 0 && t.kernel_stack_top > 69632 {
             let ktop = t.kernel_stack_top;
             if !(sp >= ktop - 69632 && sp < ktop) {

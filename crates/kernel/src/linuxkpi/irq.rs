@@ -83,15 +83,21 @@
 //! - `IRQ_WAKE_THREAD` results count as handled but wake nothing:
 //!   there is no threaded-handler infrastructure yet (named gap,
 //!   not a silent success).
+//! - `request_irq`/`free_irq` additionally notify the virtio PCI
+//!   transport (`linuxkpi/virtio.rs`): a pool vector recorded by
+//!   `kpi_virtio_irq_vector` has its MSI-X table entry armed when a
+//!   handler is registered and masked when the last handler goes away.
+//!   The hook is keyed by vector and is a no-op for every other IRQ.
 //!
 //! Lock order: the registry `SpinLock` is a leaf (innermost,
 //! AGENTS.md §1). It is never held across a handler call, an
-//! allocation, or any other lock acquisition.
+//! allocation, or any other lock acquisition. The transport hook runs
+//! after the registry lock is dropped.
 
 use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::arch::x86_64::idt::{Idt, InterruptStackFrame};
 
 /// Mirror of `irq_handler_t` (`interrupt.h`): the handler receives
@@ -132,6 +138,14 @@ pub const KPI_IRQ_VECTOR_FIRST: u32 = 0x50;
 /// Number of vectors in the reserved KPI pool (0x50..=0x57).
 pub const KPI_IRQ_VECTOR_COUNT: u32 = 8;
 
+/// Explicit reservation: diag vector 0xDF (`interrupts::V2SHOOT_DIAG_VECTOR`)
+/// must never fall inside the dynamically allocated KPI MSI-X/IRQ pool.
+#[cfg(feature = "diag")]
+const _: () = assert!(
+    0xDFu32 < KPI_IRQ_VECTOR_FIRST || 0xDFu32 >= KPI_IRQ_VECTOR_FIRST + KPI_IRQ_VECTOR_COUNT,
+    "diag vector 0xDF overlaps LinuxKPI IRQ vector pool"
+);
+
 /// Pool occupancy bitmap: bit `i` = `KPI_IRQ_VECTOR_FIRST + i` in use.
 /// A leaf atomic, so allocation never takes a spinlock and is safe from
 /// probe/IRQ context.
@@ -170,6 +184,9 @@ pub fn free_irq_vector(vector: u32) {
     }
     let bit = vector - KPI_IRQ_VECTOR_FIRST;
     IRQ_VECTORS_IN_USE.fetch_and(!(1 << bit), Ordering::Release);
+    // Forget any transport state recorded for the vector (linuxkpi/
+    // virtio.rs): a later owner of this vector must start clean.
+    super::virtio::on_vector_freed(vector);
 }
 
 #[derive(Clone, Copy)]
@@ -272,31 +289,38 @@ pub extern "C" fn request_irq(
         return -EOPNOTSUPP;
     }
     let name_copy = copy_name(name);
-    let mut registry = REGISTRY.lock();
-    if registry.position(irq, dev_id).is_some() {
-        return -EBUSY;
+    {
+        let mut registry = REGISTRY.lock();
+        if registry.position(irq, dev_id).is_some() {
+            return -EBUSY;
+        }
+        // A shared line needs IRQF_SHARED from every registrant on it;
+        // a narrow match silently dropping the new handler is the
+        // failure mode this guards (cf. AGENTS.md §0 corollary).
+        let line_taken_unshared = registry.entries[..registry.len]
+            .iter()
+            .any(|e| e.irq == irq && !(e.flags & IRQF_SHARED != 0 && flags & IRQF_SHARED != 0));
+        if line_taken_unshared {
+            return -EBUSY;
+        }
+        if registry.len >= MAX_IRQ_HANDLERS {
+            return -ENOMEM;
+        }
+        let idx = registry.len;
+        registry.entries[idx] = IrqEntry {
+            irq,
+            handler: Some(handler),
+            dev_id,
+            flags,
+            name: name_copy,
+        };
+        registry.len += 1;
     }
-    // A shared line needs IRQF_SHARED from every registrant on it;
-    // a narrow match silently dropping the new handler is the
-    // failure mode this guards (cf. AGENTS.md §0 corollary).
-    let line_taken_unshared = registry.entries[..registry.len]
-        .iter()
-        .any(|e| e.irq == irq && !(e.flags & IRQF_SHARED != 0 && flags & IRQF_SHARED != 0));
-    if line_taken_unshared {
-        return -EBUSY;
-    }
-    if registry.len >= MAX_IRQ_HANDLERS {
-        return -ENOMEM;
-    }
-    let idx = registry.len;
-    registry.entries[idx] = IrqEntry {
-        irq,
-        handler: Some(handler),
-        dev_id,
-        flags,
-        name: name_copy,
-    };
-    registry.len += 1;
+    // Handler registered: a virtio transport vector arms its MSI-X
+    // delivery now (linuxkpi/virtio.rs on_irq_registered - the driver has
+    // finished its device reset by this point, so the per-queue vector
+    // writes survive). No-op for every non-virtio vector.
+    super::virtio::on_irq_registered(irq);
     0
 }
 
@@ -311,14 +335,23 @@ pub extern "C" fn request_irq(
 /// quiesced for the duration of the call.
 #[unsafe(no_mangle)]
 pub extern "C" fn free_irq(irq: u32, dev_id: *mut c_void) {
-    let mut registry = REGISTRY.lock();
-    match registry.position(irq, dev_id) {
-        Some(idx) => registry.remove(idx),
-        None => panic!(
-            "linuxkpi: free_irq(irq={irq}, dev_id={dev_id:p}) has no matching \
-             request_irq registration (double free or wrong cookie?)"
-        ),
-    }
+    let remaining_handlers = {
+        let mut registry = REGISTRY.lock();
+        match registry.position(irq, dev_id) {
+            Some(idx) => registry.remove(idx),
+            None => panic!(
+                "linuxkpi: free_irq(irq={irq}, dev_id={dev_id:p}) has no matching \
+                 request_irq registration (double free or wrong cookie?)"
+            ),
+        }
+        // A shared line may still have other registrants: only the last
+        // free may mask the transport's MSI-X entry.
+        registry.entries[..registry.len].iter().any(|e| e.irq == irq)
+    };
+    // Handler gone: mask a virtio MSI-X entry so the device cannot deliver
+    // to a vector with no registered handler (linuxkpi/virtio.rs
+    // on_irq_freed). No-op for every non-virtio vector.
+    super::virtio::on_irq_freed(irq, remaining_handlers);
 }
 
 /// Number of KPI IRQ handlers currently executing (any irq).
@@ -419,7 +452,7 @@ macro_rules! kpi_irq_entry {
                 unsafe { crate::arch::x86_64::cpu::swapgs() };
             }
             dispatch_irq($vec);
-            crate::arch::x86_64::apic::lapic_eoi();
+            <crate::arch::Current as crate::arch::Arch>::irq_eoi($vec);
             if from_user {
                 // SAFETY: mirror of the entry swapgs above; every
                 // return path of this handler passes through here

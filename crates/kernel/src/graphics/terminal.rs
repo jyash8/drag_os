@@ -15,7 +15,7 @@
 use core::fmt::{self, Write};
 
 use crate::{
-    arch::sync::spinlock::SpinLock,
+    sync::spinlock::SpinLock,
     graphics::{color::Color, font::FontKind, vt},
 };
 
@@ -171,7 +171,7 @@ pub static WRITER: SpinLock<Terminal> = SpinLock::new(Terminal::new());
 
 #[doc(hidden)]
 pub fn _print(args: core::fmt::Arguments) {
-    if crate::arch::x86_64::syscalls::fsio::CONSOLE_KD_MODE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+    if crate::syscalls::fsio::CONSOLE_KD_MODE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
         WRITER.lock().write_fmt(args).unwrap();
     }
 }

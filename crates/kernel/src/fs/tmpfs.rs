@@ -3,15 +3,15 @@
 //!
 //! Supports regular files, directories, symlinks, and device nodes.
 
-use crate::arch::sync::spinlock::SpinLock;
-use crate::arch::x86_64::syscalls::Stat;
+use crate::sync::spinlock::SpinLock;
+use crate::syscalls::Stat;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use crate::fs::vfs::FileNode;
+use crate::fs::vfs::{next_fs_dev, FileNode};
 use crate::memory::dsocache;
 use shared::boot::boot_info::HHDM_BASE;
 
@@ -30,6 +30,19 @@ pub struct TmpFsNode {
     /// then parsed from another file's bytes. An identity from a counter is
     /// never reused, so the cache cannot confuse two files.
     cache_id: u64,
+    /// Device id of the tmpfs instance this node belongs to (`st_dev`).
+    ///
+    /// A mount root (or any standalone tmpfs node: memfd, shm object) takes
+    /// a fresh id from `vfs::next_fs_dev()`; children inherit their parent's
+    /// id at creation (`create`/`resolve`/`symlink`/`create_fifo`). `link`
+    /// keeps the target's id: a hardlink is another name for the same inode,
+    /// so `(st_dev, st_ino)` must not depend on which name reached it.
+    ///
+    /// Together with the never-reused `cache_id` this makes `(dev, ino)`
+    /// unique across mounts. glibc's loader dedups loaded objects on that
+    /// pair, so two tmpfs mounts -- or a tmpfs file and an ext4 file that
+    /// happens to share an inode number -- must not alias.
+    dev_id: u64,
     /// Weak self-reference, registered once wrapped in Arc; lets
     /// link() recover the concrete node from a trait object.
     me: SpinLock<Option<Weak<TmpFsNode>>>,
@@ -37,6 +50,18 @@ pub struct TmpFsNode {
 
 fn next_cache_id() -> u64 {
     crate::fs::vfs::standalone_dso_id()
+}
+
+/// Current wall-clock time as `(sec, nsec)` since the epoch.
+///
+/// This is the kernel's single realtime source (`time.rs`: the CMOS RTC base
+/// advanced by the tick clock), the same one ext4 stamps inodes with
+/// (`ext4::current_time_sec`) and `utimensat` resolves `UTIME_NOW` against
+/// (`fsio::resolve_utime`). Lock-free (atomics only), so it is safe to call
+/// while a tmpfs node lock is held.
+fn now() -> (i64, u32) {
+    let ns = crate::time::realtime_nanos();
+    (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32)
 }
 
 /// Sparse page-granular backing: `ftruncate` only records the logical size
@@ -90,17 +115,25 @@ struct TmpInner {
     /// Owner, as `chown` sets them.
     uid: u32,
     gid: u32,
-    /// Access/modification times as `utimensat` sets them (sec, nsec).
+    /// Access/modification/change times (sec, nsec). `utimensat` writes
+    /// atime/mtime; the kernel stamps them on every data or metadata
+    /// mutation below (`now()` is the same realtime source as ext4's).
     atime_sec: i64,
     atime_nsec: u32,
     mtime_sec: i64,
     mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
 }
 
 impl TmpFsNode {
-    pub fn new_dir(uid: u32, gid: u32, mode: u32) -> Self {
+    pub fn new_dir(dev_id: u64, uid: u32, gid: u32, mode: u32) -> Self {
+        // Fresh inode: all three timestamps start at creation time (Linux
+        // stamps atime/mtime/ctime when the inode is instantiated).
+        let (t_sec, t_nsec) = now();
         Self {
             cache_id: next_cache_id(),
+            dev_id,
             me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Dir,
@@ -112,19 +145,23 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
-                atime_sec: 0,
-                atime_nsec: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
+                atime_sec: t_sec,
+                atime_nsec: t_nsec,
+                mtime_sec: t_sec,
+                mtime_nsec: t_nsec,
+                ctime_sec: t_sec,
+                ctime_nsec: t_nsec,
                 uid,
                 gid,
             })),
         }
     }
 
-    fn new_file(uid: u32, gid: u32, mode: u32) -> Self {
+    fn new_file(dev_id: u64, uid: u32, gid: u32, mode: u32) -> Self {
+        let (t_sec, t_nsec) = now();
         Self {
             cache_id: next_cache_id(),
+            dev_id,
             me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::File,
@@ -136,20 +173,24 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
-                atime_sec: 0,
-                atime_nsec: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
+                atime_sec: t_sec,
+                atime_nsec: t_nsec,
+                mtime_sec: t_sec,
+                mtime_nsec: t_nsec,
+                ctime_sec: t_sec,
+                ctime_nsec: t_nsec,
                 uid,
                 gid,
             })),
         }
     }
 
-    pub fn new_symlink(uid: u32, gid: u32, mode: u32, target: String) -> Self {
+    pub fn new_symlink(dev_id: u64, uid: u32, gid: u32, mode: u32, target: String) -> Self {
         let target_len = target.len();
+        let (t_sec, t_nsec) = now();
         Self {
             cache_id: next_cache_id(),
+            dev_id,
             me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Symlink(target),
@@ -161,19 +202,23 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
-                atime_sec: 0,
-                atime_nsec: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
+                atime_sec: t_sec,
+                atime_nsec: t_nsec,
+                mtime_sec: t_sec,
+                mtime_nsec: t_nsec,
+                ctime_sec: t_sec,
+                ctime_nsec: t_nsec,
                 uid,
                 gid,
             })),
         }
     }
 
-    pub fn new_device(uid: u32, gid: u32, mode: u32, kind: DevKind) -> Self {
+    pub fn new_device(dev_id: u64, uid: u32, gid: u32, mode: u32, kind: DevKind) -> Self {
+        let (t_sec, t_nsec) = now();
         Self {
             cache_id: next_cache_id(),
+            dev_id,
             me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Device(kind),
@@ -185,10 +230,12 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
-                atime_sec: 0,
-                atime_nsec: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
+                atime_sec: t_sec,
+                atime_nsec: t_nsec,
+                mtime_sec: t_sec,
+                mtime_nsec: t_nsec,
+                ctime_sec: t_sec,
+                ctime_nsec: t_nsec,
                 uid,
                 gid,
             })),
@@ -197,9 +244,11 @@ impl TmpFsNode {
 
     /// Persistent FIFO inode (mkfifo). Its open endpoints are pipes; see
     /// `TmpNodeType::Fifo`.
-    fn new_fifo(uid: u32, gid: u32, mode: u32) -> Self {
+    fn new_fifo(dev_id: u64, uid: u32, gid: u32, mode: u32) -> Self {
+        let (t_sec, t_nsec) = now();
         Self {
             cache_id: next_cache_id(),
+            dev_id,
             me: SpinLock::new(None),
             inner: Arc::new(SpinLock::new(TmpInner {
                 node_type: TmpNodeType::Fifo,
@@ -211,10 +260,12 @@ impl TmpFsNode {
                 mode: mode & 0o7777,
                 seals: 0,
                 sealable: true,
-                atime_sec: 0,
-                atime_nsec: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
+                atime_sec: t_sec,
+                atime_nsec: t_nsec,
+                mtime_sec: t_sec,
+                mtime_nsec: t_nsec,
+                ctime_sec: t_sec,
+                ctime_nsec: t_nsec,
                 uid,
                 gid,
             })),
@@ -222,12 +273,12 @@ impl TmpFsNode {
     }
 
     pub fn new_file_node() -> Arc<dyn FileNode> {
-        let n = Arc::new(Self::new_file(0, 0, 0o644));
+        let n = Arc::new(Self::new_file(next_fs_dev(), 0, 0, 0o644));
         register_me(&n);
         n
     }
     pub fn new_dir_node() -> Arc<dyn FileNode> {
-        let n = Arc::new(Self::new_dir(0, 0, 0o755));
+        let n = Arc::new(Self::new_dir(next_fs_dev(), 0, 0, 0o755));
         register_me(&n);
         n
     }
@@ -238,10 +289,10 @@ impl TmpFsNode {
     pub fn add_seals(&self, bits: u32) -> Result<(), u64> {
         let mut inner = self.inner.lock();
         if matches!(inner.node_type, TmpNodeType::Dir | TmpNodeType::Device(_) | TmpNodeType::Fifo) {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         if !inner.sealable {
-            return Err(crate::arch::x86_64::syscalls::EPERM);
+            return Err(crate::errno::sys::EPERM);
         }
         inner.seals |= bits;
         Ok(())
@@ -271,7 +322,7 @@ fn root() -> Arc<TmpFsNode> {
     if let Some(r) = g.as_ref() {
         return r.clone();
     }
-    let r = Arc::new(TmpFsNode::new_dir(0, 0, 0o755));
+    let r = Arc::new(TmpFsNode::new_dir(next_fs_dev(), 0, 0, 0o755));
     register_me(&r);
     *g = Some(r.clone());
     r
@@ -338,7 +389,7 @@ fn resolve_with_depth(
                 // Only auto-create the final component as a file when asked,
                 // intermediate components always as dirs.
                 if !last || create_dirs {
-                    let d = Arc::new(TmpFsNode::new_dir(0, 0, 0o755));
+                    let d = Arc::new(TmpFsNode::new_dir(current.dev_id, 0, 0, 0o755));
                     register_me(&d);
                     {
                         let mut din = d.inner.lock();
@@ -348,7 +399,7 @@ fn resolve_with_depth(
                     current.inner.lock().children.insert(String::from(*part), d.clone());
                     current = d;
                 } else if last && create_file {
-                    let f = Arc::new(TmpFsNode::new_file(0, 0, 0o644));
+                    let f = Arc::new(TmpFsNode::new_file(current.dev_id, 0, 0, 0o644));
                     register_me(&f);
                     {
                         let mut fin = f.inner.lock();
@@ -403,7 +454,17 @@ fn zero_cached_range(cache_id: u64, start: usize, end: usize) {
 
 impl FileNode for TmpFsNode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        // Plain atime update on regular-file reads, before the match so the
+        // node-type borrow below stays immutable. No relatime/noatime policy
+        // is applied (out of scope; documented in
+        // artifacts/abi/TMPFS-TIMESTAMPS.md). A zero-length request skips it,
+        // like Linux's `skip atime` fast path.
+        if !buf.is_empty() && matches!(&inner.node_type, TmpNodeType::File) {
+            let (sec, nsec) = now();
+            inner.atime_sec = sec;
+            inner.atime_nsec = nsec;
+        }
         match &inner.node_type {
             TmpNodeType::Dir => Err(0),
             TmpNodeType::Device(DevKind::Null) => Ok(0),
@@ -426,7 +487,7 @@ impl FileNode for TmpFsNode {
             // A FIFO inode has no data stream of its own: open(2) translates
             // it into a pipe endpoint. Reaching read_at means an O_PATH fd
             // (never translated) -- EINVAL, never a silent EOF.
-            TmpNodeType::Fifo => Err(crate::arch::x86_64::syscalls::EINVAL),
+            TmpNodeType::Fifo => Err(crate::errno::sys::EINVAL),
             TmpNodeType::File => {
                 if offset >= inner.size {
                     return Ok(0);
@@ -470,12 +531,12 @@ impl FileNode for TmpFsNode {
             TmpNodeType::Symlink(_) => Err(0),
             // FIFO writes go through the pipe endpoint installed by open(2);
             // an O_PATH fd never has one. EINVAL, not a swallowed success.
-            TmpNodeType::Fifo => Err(crate::arch::x86_64::syscalls::EINVAL),
+            TmpNodeType::Fifo => Err(crate::errno::sys::EINVAL),
             TmpNodeType::File => {
                 let end = offset.saturating_add(buf.len());
                 if inner.seals & 0x4 != 0 && end > inner.size {
                     // F_SEAL_GROW: extending writes are refused.
-                    return Err(crate::arch::x86_64::syscalls::EINVAL);
+                    return Err(crate::errno::sys::EINVAL);
                 }
                 if end > inner.size {
                     inner.size = end;
@@ -514,6 +575,16 @@ impl FileNode for TmpFsNode {
                     }
                     done += chunk;
                 }
+                if !buf.is_empty() {
+                    // A write changes file data (mtime) and inode metadata
+                    // (ctime); atime is untouched. POSIX: a zero-length write
+                    // has no effect, and refused writes returned above.
+                    let (sec, nsec) = now();
+                    inner.mtime_sec = sec;
+                    inner.mtime_nsec = nsec;
+                    inner.ctime_sec = sec;
+                    inner.ctime_nsec = nsec;
+                }
                 Ok(buf.len())
             }
         }
@@ -533,9 +604,9 @@ impl FileNode for TmpFsNode {
             return Err(0);
         }
         let node = Arc::new(if is_dir {
-            TmpFsNode::new_dir(uid, gid, mode)
+            TmpFsNode::new_dir(self.dev_id, uid, gid, mode)
         } else {
-            TmpFsNode::new_file(uid, gid, mode)
+            TmpFsNode::new_file(self.dev_id, uid, gid, mode)
         });
         register_me(&node);
         {
@@ -544,6 +615,14 @@ impl FileNode for TmpFsNode {
             ni.parent = self.me.lock().clone();
         }
         inner.children.insert(String::from(name), node.clone());
+        // The directory changed: an entry was added (mtime) and its
+        // metadata changed (ctime). The new inode got all three at
+        // construction.
+        let (sec, nsec) = now();
+        inner.mtime_sec = sec;
+        inner.mtime_nsec = nsec;
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(node)
     }
 
@@ -556,9 +635,9 @@ impl FileNode for TmpFsNode {
         // map (the parent Weak upgrade gives us the owning directory).
         let concrete: Arc<TmpFsNode> = {
             let tref = target.as_any().downcast_ref::<TmpFsNode>()
-                .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                .ok_or(crate::errno::sys::EINVAL)?;
             if tref.is_dir() {
-                return Err(crate::arch::x86_64::syscalls::EPERM);
+                return Err(crate::errno::sys::EPERM);
             }
             // Fast path: the node's registered weak self.
             let via_me = tref.me.lock().as_ref().and_then(|w| w.upgrade());
@@ -572,17 +651,32 @@ impl FileNode for TmpFsNode {
                     };
                     let parent = parent_weak
                         .and_then(|w| w.upgrade())
-                        .ok_or(crate::arch::x86_64::syscalls::EINVAL)?;
+                        .ok_or(crate::errno::sys::EINVAL)?;
                     parent.inner.lock().children.get(&tname).cloned()
-                        .ok_or(crate::arch::x86_64::syscalls::ENOENT)?
+                        .ok_or(crate::errno::sys::ENOENT)?
                 }
             }
         };
         let mut inner = self.inner.lock();
         if inner.children.contains_key(name) {
-            return Err(crate::arch::x86_64::syscalls::EEXIST);
+            return Err(crate::errno::sys::EEXIST);
+        }
+        {
+            // A new name for the target inode changes its ctime (Linux
+            // vfs_link -> inode->i_ctime = current_time). Parent -> child
+            // lock order, as in create().
+            let mut ti = concrete.inner.lock();
+            let (sec, nsec) = now();
+            ti.ctime_sec = sec;
+            ti.ctime_nsec = nsec;
         }
         inner.children.insert(String::from(name), concrete);
+        // The directory gained an entry: mtime + ctime.
+        let (sec, nsec) = now();
+        inner.mtime_sec = sec;
+        inner.mtime_nsec = nsec;
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -595,14 +689,14 @@ impl FileNode for TmpFsNode {
         // open, which never reaches here because open translates to a pipe
         // first; ftruncate on a FIFO fd is EINVAL).
         if matches!(inner.node_type, TmpNodeType::Fifo) {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         // memfd seals: SHRINK forbids shrinking, GROW forbids extending.
         if inner.seals & 0x2 != 0 && size < inner.size {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         if inner.seals & 0x4 != 0 && size > inner.size {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         if size < inner.size {
             // Drop fully-truncated pages; zero the tail of a straddled page
@@ -621,6 +715,13 @@ impl FileNode for TmpFsNode {
             zero_cached_range(self.cache_id, size, old_size);
         }
         inner.size = size;
+        // Like Linux's do_truncate: a successful truncate -- even to the
+        // current size -- updates mtime and ctime; atime is untouched.
+        let (sec, nsec) = now();
+        inner.mtime_sec = sec;
+        inner.mtime_nsec = nsec;
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -646,6 +747,8 @@ impl FileNode for TmpFsNode {
             st.st_atime_nsec = inner.atime_nsec as u64;
             st.st_mtime = inner.mtime_sec.max(0) as u64;
             st.st_mtime_nsec = inner.mtime_nsec as u64;
+            st.st_ctime = inner.ctime_sec.max(0) as u64;
+            st.st_ctime_nsec = inner.ctime_nsec as u64;
             let is_dir = matches!(inner.node_type, TmpNodeType::Dir);
             let subdirs = if is_dir {
                 inner
@@ -662,13 +765,12 @@ impl FileNode for TmpFsNode {
         // field doc), which is exactly st_ino semantics for tmpfs. It was
         // previously left 0, which also broke hardlink identity checks.
         st.st_ino = self.cache_id;
-        // Every tmpfs mount shares this device id (phase 1 of the st_dev
-        // plan). That is still alias-free because st_ino above is globally
-        // unique -- the counter is never reused and never collides with
-        // another filesystem's inode numbers. A per-tree id (phase 2) would
-        // have to be inherited by every child at create/insert, so it is
-        // deliberately deferred; nothing keys off st_dev == mount identity.
-        st.st_dev = crate::fs::vfs::DEV_TMPFS;
+        // Per-instance device id: each mount (and each standalone memfd/shm
+        // node) took its own id from vfs::next_fs_dev at creation, and every
+        // child inherited it (see the field doc). Paired with the globally
+        // unique st_ino above, (dev, ino) cannot alias another file -- which
+        // is exactly the pair glibc's loader dedups on.
+        st.st_dev = self.dev_id;
         st.st_nlink = if is_dir {
             // Linux directory nlink = 2 + number of subdirectories.
             2 + subdirs
@@ -697,6 +799,10 @@ impl FileNode for TmpFsNode {
     fn chmod(&self, mode: u32) -> Result<(), u64> {
         let mut inner = self.inner.lock();
         inner.mode = mode & 0o7777;
+        // Mode change is an inode change (Linux notify_change sets ATTR_CTIME).
+        let (sec, nsec) = now();
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -708,6 +814,9 @@ impl FileNode for TmpFsNode {
         if gid != u32::MAX {
             inner.gid = gid;
         }
+        let (sec, nsec) = now();
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -721,6 +830,11 @@ impl FileNode for TmpFsNode {
             inner.mtime_sec = sec;
             inner.mtime_nsec = nsec;
         }
+        // Setting times is itself an inode change (Linux utimes_common ->
+        // notify_change sets ATTR_CTIME).
+        let (sec, nsec) = now();
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -765,12 +879,12 @@ impl FileNode for TmpFsNode {
     fn create_fifo(&self, name: &str, mode: u32, uid: u32, gid: u32) -> Result<Arc<dyn FileNode>, u64> {
         let mut inner = self.inner.lock();
         if !matches!(inner.node_type, TmpNodeType::Dir) {
-            return Err(crate::arch::x86_64::syscalls::ENOTDIR);
+            return Err(crate::errno::sys::ENOTDIR);
         }
         if inner.children.contains_key(name) {
-            return Err(crate::arch::x86_64::syscalls::EEXIST);
+            return Err(crate::errno::sys::EEXIST);
         }
-        let node = Arc::new(TmpFsNode::new_fifo(uid, gid, mode));
+        let node = Arc::new(TmpFsNode::new_fifo(self.dev_id, uid, gid, mode));
         register_me(&node);
         {
             let mut ni = node.inner.lock();
@@ -778,6 +892,11 @@ impl FileNode for TmpFsNode {
             ni.parent = self.me.lock().clone();
         }
         inner.children.insert(String::from(name), node.clone());
+        let (sec, nsec) = now();
+        inner.mtime_sec = sec;
+        inner.mtime_nsec = nsec;
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(node)
     }
 
@@ -797,12 +916,27 @@ impl FileNode for TmpFsNode {
                     return Err(0); // ENOTEMPTY
                 }
             }
-            inner
+            let removed = inner
                 .children
                 .remove(name)
-                .ok_or(crate::arch::x86_64::syscalls::ENOENT)?
+                .ok_or(crate::errno::sys::ENOENT)?;
+            // The directory lost an entry: mtime + ctime.
+            let (sec, nsec) = now();
+            inner.mtime_sec = sec;
+            inner.mtime_nsec = nsec;
+            inner.ctime_sec = sec;
+            inner.ctime_nsec = nsec;
+            removed
         };
-        let is_fifo = matches!(removed.inner.lock().node_type, TmpNodeType::Fifo);
+        // The removed inode's link count changed: ctime. (It may still be
+        // alive through open fds, so stamp the inode itself, not the name.)
+        let is_fifo = {
+            let mut ri = removed.inner.lock();
+            let (sec, nsec) = now();
+            ri.ctime_sec = sec;
+            ri.ctime_nsec = nsec;
+            matches!(ri.node_type, TmpNodeType::Fifo)
+        };
         if is_fifo {
             crate::fs::vfs::fifo_forget(removed.cache_id);
         }
@@ -813,16 +947,16 @@ impl FileNode for TmpFsNode {
         let inner = self.inner.lock();
         match &inner.node_type {
             TmpNodeType::Symlink(target) => Ok(target.clone()),
-            _ => Err(crate::arch::x86_64::syscalls::EINVAL),
+            _ => Err(crate::errno::sys::EINVAL),
         }
     }
 
     fn symlink(&self, name: &str, target: &str) -> Result<Arc<dyn FileNode>, u64> {
         let mut inner = self.inner.lock();
         if inner.children.contains_key(name) {
-            return Err(crate::arch::x86_64::syscalls::EEXIST);
+            return Err(crate::errno::sys::EEXIST);
         }
-        let node = Arc::new(TmpFsNode::new_symlink(0, 0, 0o777, String::from(target)));
+        let node = Arc::new(TmpFsNode::new_symlink(self.dev_id, 0, 0, 0o777, String::from(target)));
         register_me(&node);
         {
             let mut ni = node.inner.lock();
@@ -830,20 +964,38 @@ impl FileNode for TmpFsNode {
             ni.parent = self.me.lock().clone();
         }
         inner.children.insert(String::from(name), node.clone());
+        let (sec, nsec) = now();
+        inner.mtime_sec = sec;
+        inner.mtime_nsec = nsec;
+        inner.ctime_sec = sec;
+        inner.ctime_nsec = nsec;
         Ok(node)
     }
 
     fn rename_child(&self, old_name: &str, new_name: &str) -> Result<(), u64> {
         if old_name.is_empty() || new_name.is_empty() {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         let mut pinner = self.inner.lock();
         let arc = pinner
             .children
             .remove(old_name)
-            .ok_or(crate::arch::x86_64::syscalls::ENOENT)?;
-        arc.inner.lock().name = String::from(new_name);
+            .ok_or(crate::errno::sys::ENOENT)?;
+        {
+            let mut ci = arc.inner.lock();
+            ci.name = String::from(new_name);
+            // Renaming a name of this inode changes its ctime.
+            let (sec, nsec) = now();
+            ci.ctime_sec = sec;
+            ci.ctime_nsec = nsec;
+        }
         pinner.children.insert(String::from(new_name), arc);
+        // The directory's entries changed: mtime + ctime.
+        let (sec, nsec) = now();
+        pinner.mtime_sec = sec;
+        pinner.mtime_nsec = nsec;
+        pinner.ctime_sec = sec;
+        pinner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -853,7 +1005,7 @@ impl FileNode for TmpFsNode {
         // rename, which is the common case).
         let new_base = new_name.rsplit('/').next().unwrap_or(new_name);
         if new_base.is_empty() {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         // Snapshot our current name and parent, then drop our lock before
         // taking the parent's (opposite of the resolve() lock order, so no
@@ -863,15 +1015,28 @@ impl FileNode for TmpFsNode {
             (inner.name.clone(), inner.parent.clone())
         };
         let Some(parent) = parent_opt.and_then(|w| w.upgrade()) else {
-            return Err(crate::arch::x86_64::syscalls::ENOSYS);
+            return Err(crate::errno::sys::ENOSYS);
         };
         let mut pinner = parent.inner.lock();
         let arc = pinner
             .children
             .remove(&old_name)
-            .ok_or(crate::arch::x86_64::syscalls::ENOENT)?;
+            .ok_or(crate::errno::sys::ENOENT)?;
         pinner.children.insert(String::from(new_base), arc);
-        self.inner.lock().name = String::from(new_base);
+        {
+            let mut si = self.inner.lock();
+            si.name = String::from(new_base);
+            // Renaming a name of this inode changes its ctime.
+            let (sec, nsec) = now();
+            si.ctime_sec = sec;
+            si.ctime_nsec = nsec;
+        }
+        // The parent directory's entries changed: mtime + ctime.
+        let (sec, nsec) = now();
+        pinner.mtime_sec = sec;
+        pinner.mtime_nsec = nsec;
+        pinner.ctime_sec = sec;
+        pinner.ctime_nsec = nsec;
         Ok(())
     }
 
@@ -882,13 +1047,13 @@ impl FileNode for TmpFsNode {
 
 // Expose constructors for external use (e.g. mount --dev /dev)
 pub fn new_symlink_node(uid: u32, gid: u32, mode: u32, target: &str) -> Arc<dyn FileNode> {
-    let n = Arc::new(TmpFsNode::new_symlink(uid, gid, mode, target.to_string()));
+    let n = Arc::new(TmpFsNode::new_symlink(next_fs_dev(), uid, gid, mode, target.to_string()));
     register_me(&n);
     n
 }
 
 pub fn new_device_node(uid: u32, gid: u32, mode: u32, kind: DevKind) -> Arc<dyn FileNode> {
-    let n = Arc::new(TmpFsNode::new_device(uid, gid, mode, kind));
+    let n = Arc::new(TmpFsNode::new_device(next_fs_dev(), uid, gid, mode, kind));
     register_me(&n);
     n
 }

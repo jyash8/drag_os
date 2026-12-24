@@ -127,6 +127,23 @@ pub fn lapic_self_nmi() {
     lapic_write(LAPIC_ICR_LOW, 0x44402);
 }
 
+/// Delivers an NMI to another CPU (`dest_lapic_id`) through the ICR.
+///
+/// NMI is the only interrupt RFLAGS.IF cannot block, which is why the
+/// TLB-shootdown timeout path uses it as a last-resort handoff to a
+/// target stuck in a long IF=0 section (IF0-WEDGE-RCA H3). Same ICR
+/// fields as [`lapic_self_nmi`] without the self shorthand: physical
+/// destination, edge trigger, level assert; the vector is ignored for
+/// NMI delivery. Keeps the ICR delivery-status handshake on both sides.
+pub fn lapic_send_nmi(dest_lapic_id: u32) {
+    icr_ready();
+    lapic_write(LAPIC_ICR_HIGH, dest_lapic_id << 24);
+    // low = 0x4402: level=assert(1<<14), delivery=NMI(0b100<<8),
+    // vector=2 (ignored), trigger=edge(0), destination=physical(0).
+    lapic_write(LAPIC_ICR_LOW, 0x4402);
+    icr_ready();
+}
+
 /// Sends an INIT assert followed by an INIT deassert to the target APIC ID.
 ///
 /// The Intel SDM startup sequence is:
@@ -220,7 +237,7 @@ pub fn lapic_timer_rearm(period_us: u32) {
         // Ferrite reprogram_local: skip the MSR write (a VM exit
         // under KVM) when the armed deadline is already earlier;
         // firing early is harmless (handler rearms with fresh state).
-        let armed = crate::smp::with_cpu_state(|st| st.timer_armed_tsc);
+        let armed = crate::smp::with_cpu_state_ref(|st| st.timer_armed_tsc);
         if armed != 0 && dl >= armed {
             return;
         }

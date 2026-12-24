@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::fs::mount::Mount;
 use crate::fs::vfs::{OpenFile, VNode};
 
@@ -255,22 +255,22 @@ const _: () = assert!(core::mem::offset_of!(Statmount, mnt_root) == 104);
 pub fn require_cap_sys_admin() -> Option<u64> {
     match crate::fs::perm::current_creds() {
         Some(c) if c.cap_effective & crate::fs::perm::CAP_SYS_ADMIN != 0 => None,
-        _ => Some(crate::arch::x86_64::syscalls::EPERM),
+        _ => Some(crate::errno::sys::EPERM),
     }
 }
 
 /// The `OpenFile` behind `fd`, as a shared Arc (dup/fork share it).
 pub fn fd_open_file(fd: i32) -> Result<Arc<SpinLock<OpenFile>>, u64> {
     if fd < 0 {
-        return Err(crate::arch::x86_64::syscalls::EBADF);
+        return Err(crate::errno::sys::EBADF);
     }
     let thread = crate::tasks::current_thread()
-        .ok_or(crate::arch::x86_64::syscalls::ESRCH)?;
+        .ok_or(crate::errno::sys::ESRCH)?;
     let proc_tmp = thread.lock().process.clone();
     let p = proc_tmp.lock();
     let file = p.fd_table.get(fd as usize).cloned().flatten();
     drop(p);
-    file.ok_or(crate::arch::x86_64::syscalls::EBADF)
+    file.ok_or(crate::errno::sys::EBADF)
 }
 
 /// Clone the vnode and remembered path of `fd` out of the fd table.
@@ -300,7 +300,7 @@ pub fn set_fd_path(fd: i32, path: &str) -> Result<(), u64> {
 /// the callers.
 pub fn alloc_fd_with_path(vnode: VNode, flags: u64, path: &str) -> Result<u64, u64> {
     let (_, fd) =
-        crate::arch::x86_64::syscalls::epoll::alloc_fd_for_vnode(vnode, flags)?;
+        crate::syscalls::epoll::alloc_fd_for_vnode(vnode, flags)?;
     if !path.is_empty() {
         set_fd_path(fd as i32, path)?;
     }
@@ -315,19 +315,19 @@ pub fn alloc_fd_with_path(vnode: VNode, flags: u64, path: &str) -> Result<u64, u
 pub fn resolve_at(dfd: i32, path: &str, empty_ok: bool) -> Result<String, u64> {
     if path.is_empty() {
         if !empty_ok {
-            return Err(crate::arch::x86_64::syscalls::ENOENT);
+            return Err(crate::errno::sys::ENOENT);
         }
         if dfd == AT_FDCWD {
             return Ok(String::from("/"));
         }
         let (_, base) = fd_vnode_and_path(dfd)?;
         if base.is_empty() || !base.starts_with('/') {
-            return Err(crate::arch::x86_64::syscalls::EBADF);
+            return Err(crate::errno::sys::EBADF);
         }
         return Ok(base);
     }
-    crate::arch::x86_64::syscalls::fsio::resolve_dirfd_path(dfd, path)
-        .ok_or(crate::arch::x86_64::syscalls::EBADF)
+    crate::syscalls::fsio::resolve_dirfd_path(dfd, path)
+        .ok_or(crate::errno::sys::EBADF)
 }
 
 /// Translate a `MOUNT_ATTR_*` word to `MS_*` mount flags.
@@ -397,7 +397,7 @@ pub fn attr_from_ms(ms: u64) -> u64 {
 /// cleared (Linux: atime changes are expressed by setting one of the three
 /// atime values) and setting all three atime bits at once is invalid.
 pub fn validate_mount_attr(attr_set: u64, attr_clr: u64) -> Result<(), u64> {
-    let einval = crate::arch::x86_64::syscalls::EINVAL;
+    let einval = crate::errno::sys::EINVAL;
     if attr_set & !MOUNT_ATTR_ALL != 0 || attr_clr & !MOUNT_ATTR_ALL != 0 {
         return Err(einval);
     }
@@ -419,7 +419,7 @@ pub fn validate_mount_attr(attr_set: u64, attr_clr: u64) -> Result<(), u64> {
 /// (`magic_for_fstype`), reusing the same public `*_MAGIC` constants, so only
 /// the fstype-to-constant table can drift. Keep both tables in sync.
 pub fn magic_for_fstype(fstype: &str) -> u64 {
-    use crate::arch::x86_64::syscalls::fsio::{
+    use crate::syscalls::fsio::{
         CGROUP2_SUPER_MAGIC, EXT4_SUPER_MAGIC, MSDOS_SUPER_MAGIC, PROC_SUPER_MAGIC, SYSFS_MAGIC,
         TMPFS_MAGIC,
     };

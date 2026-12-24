@@ -9,7 +9,7 @@
 //! only after `process.lock()` has been dropped, and never take
 //! `process.lock()` while held.
 
-use crate::arch::sync::spinlock::{RawSpinLock, SpinLock};
+use crate::sync::spinlock::{RawSpinLock, SpinLock};
 use crate::fs::mount::Mount;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -221,11 +221,14 @@ impl MountNamespace {
             let s = src.mounts.lock();
             s.iter().map(|m| Arc::clone(m)).collect()
         };
-        Arc::new(Self {
+        let ns = Arc::new(Self {
             id: NEXT_MNTNS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             mounts: SpinLock::new(mounts),
             owner,
-        })
+        });
+        // Inherit peer groups / masters and join the shared peer lists.
+        crate::fs::mount::clone_namespace_propagation(src, &ns);
+        ns
     }
 
     /// Build a root namespace whose mount table is pre-populated (used by

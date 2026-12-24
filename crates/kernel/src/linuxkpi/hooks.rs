@@ -16,7 +16,7 @@
 //! # Why a side table (spinlock/mutex storage)
 //!
 //! The placeholder layouts are a single `u32` word. DragOS's real
-//! `SpinLock<T>` (`crate::arch::sync::spinlock::SpinLock`) is far
+//! `SpinLock<T>` (`crate::sync::spinlock::SpinLock`) is far
 //! larger: it carries holder-CPU/RIP/file/line diagnostics used by the
 //! same-CPU-reentry and AB-BA deadlock panics, an `SPIN_WAIT_ON` slot,
 //! and the protected payload. There is no faithful way to store that
@@ -86,7 +86,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::interrupts::{disable_interrupts, enable_interrupts, interrupts_enabled};
 
 /// Maximum number of distinct spinlock addresses mapped through the
@@ -642,9 +642,8 @@ pub extern "C" fn kpi_udelay(us: u32) {
     }
     let khz = crate::prof::tsc_khz().max(1);
     let ticks = (us as u64).saturating_mul(khz) / 1000;
-    // SAFETY: `_rdtsc` is a bare register read.
-    let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(ticks);
-    while (deadline.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() })) as i64 > 0 {
+    let deadline = <crate::arch::Current as crate::arch::Arch>::cycles().wrapping_add(ticks);
+    while (deadline.wrapping_sub(<crate::arch::Current as crate::arch::Arch>::cycles())) as i64 > 0 {
         core::hint::spin_loop();
     }
 }

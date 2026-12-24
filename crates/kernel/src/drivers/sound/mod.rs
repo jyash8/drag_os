@@ -6,7 +6,7 @@
 //!
 //! Adapted from Ferrite's sound core to DragOS seams: no trait-object
 //! `Inode` dispatch (the VFS is `VNode`-based, see fs/vfs.rs), spinlocks are
-//! `arch::sync::spinlock`, and waits are slice-parked on
+//! `sync::spinlock`, and waits are slice-parked on
 //! `PendingBlock::Sleep` instead of a generic task wait queue (see `wait`
 //! below). /proc/asound stays procfs-owned (fs/procfs.rs).
 pub mod params;
@@ -19,7 +19,7 @@ pub mod virtio_snd;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::errno::*;
 use pcm::Substream;
 
@@ -40,7 +40,7 @@ pub fn sys_result<T>(r: KResult<T>) -> Result<T, u64> {
 
 /// Monotonic clock in nanoseconds (the only clock the PCM core waits on).
 pub fn now_ns() -> u64 {
-    crate::arch::x86_64::syscalls::epoll::monotonic_now_ns()
+    crate::syscalls::epoll::monotonic_now_ns()
 }
 /// Wall clock in nanoseconds (TSTAMP_TYPE_GETTIMEOFDAY only).
 pub fn realtime_ns() -> u64 {

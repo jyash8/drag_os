@@ -32,11 +32,11 @@ use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::{PhysAddr, PAGE_SIZE};
 use shared::memory::allocator::FrameAllocator;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::errno::*;
 use crate::memory::LockedFrameAllocator;
 
-use super::sys_err;
+use super::{sys_err, VideoFormat};
 
 // ── _IOC encoding (asm-generic/ioctl.h) ─────────────────────────────────────
 const IOC_NRBITS: u32 = 8;
@@ -299,6 +299,34 @@ impl Default for V4l2Buffer {
     }
 }
 
+impl V4l2Timeval {
+    /// Split a monotonic nanosecond value into the `timeval` the uapi
+    /// carries. `V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC` timestamps are
+    /// boot-relative nanoseconds.
+    pub const fn from_ns(ns: u64) -> Self {
+        V4l2Timeval {
+            tv_sec: (ns / 1_000_000_000) as i64,
+            tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
+        }
+    }
+}
+
+impl V4l2Buffer {
+    /// Stamp a just-dequeued buffer with a monotonic nanosecond value: the
+    /// xHCI completion tick when the driver knows it, else
+    /// [`monotonic_now_ns`]. DQBUF calls one of these before copying out;
+    /// the flags must carry [`V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC`] (they
+    /// already do).
+    pub fn stamp_at_ns(&mut self, ns: u64) {
+        self.timestamp = V4l2Timeval::from_ns(ns);
+    }
+
+    /// [`stamp_at_ns`](Self::stamp_at_ns) with the current monotonic clock.
+    pub fn stamp_monotonic(&mut self) {
+        self.stamp_at_ns(monotonic_now_ns());
+    }
+}
+
 // ── ioctl numbers ──────────────────────────────────────────────────────────
 pub const VIDIOC_QUERYCAP: u64 = v4l2_ioctl_t::<V4l2Capability>(IOC_READ, 0);
 pub const VIDIOC_ENUM_FMT: u64 = v4l2_ioctl_t::<V4l2Fmtdesc>(IOC_RW, 2);
@@ -374,6 +402,89 @@ abi_pin! {
     V4L2_BUF_FLAG_DONE = 0x00000004;
     V4L2_BUF_FLAG_ERROR = 0x00000040;
     V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC = 0x00002000;
+}
+
+// ── format geometry, buffer sizing and timestamps ─────────────────────────
+//
+// `VideoSource` reports only `(width, height, FOURCC)`, so stride and image
+// size are derived from the format here instead of assuming a packed 2-byte
+// pixel for every format. The G_FMT/S_FMT/REQBUFS/DQBUF handlers in
+// `videodev` should call these (their local `pix_for`/`frame_bytes` copies
+// predate this section and size every format as `w*h*4`); the exact call
+// sites and the remaining cross-file wiring are in
+// `artifacts/ports/UVC-HARDEN-IMPL.md`.
+
+/// Floor for one capture buffer, before page rounding.
+pub const MIN_CAPTURE_BUFFER_BYTES: usize = 64 * 1024;
+/// Ceiling for one capture buffer: a buffer is a single buddy block.
+pub const MAX_CAPTURE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes per line for `f`.
+///
+/// YUYV packs two pixels into four bytes (`2 * width`), NV12 is one luma byte
+/// per pixel, RGB24 is three. MJPEG is compressed and has no line stride --
+/// Linux's uvcvideo reports 0, and so do we. Unknown formats keep the old
+/// conservative 2-byte-pixel assumption.
+pub fn format_bytesperline(f: VideoFormat) -> u32 {
+    let w = f.width;
+    match f.pixelformat {
+        V4L2_PIX_FMT_YUYV => w.saturating_mul(2),
+        V4L2_PIX_FMT_MJPEG => 0,
+        V4L2_PIX_FMT_NV12 => w,
+        V4L2_PIX_FMT_RGB24 => w.saturating_mul(3),
+        _ => w.saturating_mul(2),
+    }
+}
+
+/// Upper bound on one image of `f`, in bytes.
+///
+/// YUYV/NV12/RGB24 are exact (uncompressed). MJPEG is a bound: the real
+/// compressed maximum is the UVC frame descriptor's
+/// `dwMaxVideoFrameBufferSize` (kept in `UvcFormat::max_frame_bytes`), which
+/// `VideoFormat` does not carry yet; 2 bytes per pixel is the usual MJPEG
+/// worst case and the buffer ceiling clamps it. Unknown formats keep the
+/// conservative 4-byte-pixel bound.
+pub fn format_sizeimage(f: VideoFormat) -> u32 {
+    let px = f.width.saturating_mul(f.height);
+    match f.pixelformat {
+        V4L2_PIX_FMT_YUYV => px.saturating_mul(2),
+        V4L2_PIX_FMT_MJPEG => px.saturating_mul(2),
+        V4L2_PIX_FMT_NV12 => px.saturating_add(px / 2),
+        V4L2_PIX_FMT_RGB24 => px.saturating_mul(3),
+        _ => px.saturating_mul(4),
+    }
+}
+
+/// Bytes to allocate per MMAP buffer for `f` (REQBUFS): the image bound,
+/// clamped to the capture range.
+pub fn capture_buffer_bytes(f: VideoFormat) -> usize {
+    (format_sizeimage(f) as usize).clamp(MIN_CAPTURE_BUFFER_BYTES, MAX_CAPTURE_BUFFER_BYTES)
+}
+
+/// The pix payload G_FMT/S_FMT report for `f`.
+pub fn pix_for(f: VideoFormat) -> V4l2PixFormat {
+    V4l2PixFormat {
+        width: f.width,
+        height: f.height,
+        pixelformat: f.pixelformat,
+        field: V4L2_FIELD_NONE,
+        bytesperline: format_bytesperline(f),
+        sizeimage: format_sizeimage(f),
+        colorspace: V4L2_COLORSPACE_SRGB,
+        ..Default::default()
+    }
+}
+
+/// The monotonic clock in nanoseconds -- the in-kernel `clock_gettime(
+/// CLOCK_MONOTONIC)` equivalent that `v4l2_buffer` timestamps are defined
+/// against (`V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC`).
+pub fn monotonic_now_ns() -> u64 {
+    crate::syscalls::epoll::monotonic_now_ns()
+}
+
+/// [`monotonic_now_ns`] as the `struct timeval` a `v4l2_buffer` carries.
+pub fn monotonic_timeval() -> V4l2Timeval {
+    V4l2Timeval::from_ns(monotonic_now_ns())
 }
 
 // ── mmap(2) capture buffers ───────────────────────────────────────────────

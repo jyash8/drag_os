@@ -44,6 +44,15 @@ chmod 0700 "$runtime" 2>/dev/null || true
 # PATH: login(1) already exported a sane one; only fill it in when absent.
 PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}
 export PATH
+# login(1) may leave HOME unset in the session environment; firefox needs it
+# for its profile directory.
+[ -z "$HOME" ] && export HOME=/root
+# Debug hook: enable libwayland client tracing for firefox only. login scrubs
+# the environment, so the toggle travels as a file created before login.
+if [ -r /root/.firefox-wldebug ]; then
+    FIREFOX_WLDEBUG=$(sed -n 1p /root/.firefox-wldebug)
+    export FIREFOX_WLDEBUG
+fi
 
 # The session bus, when draginit's dbus unit is up (its socket is
 # $runtime/bus). Clients inherit this; mywima itself does not need it.
@@ -83,6 +92,11 @@ export GDK_PIXBUF_MODULE_FILE=/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
 # crashes intermittently; LP_NATIVE_VECTOR_WIDTH=128 keeps the crash rarer.
 export MESA_LOADER_DRIVER_OVERRIDE=swrast
 export GALLIUM_DRIVER=softpipe
+# Glycin (gdk-pixbuf's PNG loader) sandboxes its loader with bwrap, which
+# needs user namespaces DragOS does not provide; its in-process fallback
+# installs a seccomp filter that kills the app on memfd_create. Disable the
+# sandbox: without user namespaces there is no sandbox to have.
+export GLYCIN_DISABLE_SANDBOX=1
 export LP_NATIVE_VECTOR_WIDTH=128
 export MYWIMA_DAMAGE_LOG=1
 

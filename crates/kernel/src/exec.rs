@@ -39,7 +39,10 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::{
-    arch::x86_64::cpu::{execute_and_resume, read_cr3, write_cr3},
+    arch::{
+        Arch, Current,
+        x86_64::cpu::execute_and_resume,
+    },
     elf::loader::load_elf,
     memory::{FRAME_ALLOCATOR, space::create_address_space},
     tasks::register_exec_thread,
@@ -75,13 +78,13 @@ impl LoadError {
     /// The errno Linux returns for this failure.
     pub fn errno(self) -> u64 {
         match self {
-            LoadError::NoSuchFile => crate::arch::x86_64::syscalls::ENOENT,
-            LoadError::NotRegular | LoadError::Unreadable => crate::arch::x86_64::syscalls::ENOEXEC,
-            LoadError::OutOfMemory => crate::arch::x86_64::syscalls::ENOMEM,
-            LoadError::MissingInterpreter => crate::arch::x86_64::syscalls::ENOENT,
-            LoadError::BadInterp => crate::arch::x86_64::syscalls::ENOEXEC,
-            LoadError::PermissionDenied => crate::arch::x86_64::syscalls::EACCES,
-            LoadError::BadElf => crate::arch::x86_64::syscalls::ENOEXEC,
+            LoadError::NoSuchFile => crate::syscalls::ENOENT,
+            LoadError::NotRegular | LoadError::Unreadable => crate::syscalls::ENOEXEC,
+            LoadError::OutOfMemory => crate::syscalls::ENOMEM,
+            LoadError::MissingInterpreter => crate::syscalls::ENOENT,
+            LoadError::BadInterp => crate::syscalls::ENOEXEC,
+            LoadError::PermissionDenied => crate::syscalls::EACCES,
+            LoadError::BadElf => crate::syscalls::ENOEXEC,
         }
     }
 
@@ -112,6 +115,40 @@ pub struct LoadedImage {
     pub new_pml4: PhysAddr,
     /// The CR3 that was active on entry, so a failure can put it back.
     pub old_cr3: PhysAddr,
+}
+
+/// RAII owner of the loader's scratch buffers: the raw executable image and
+/// its `PT_INTERP` interpreter, as read by [`read_whole`].
+///
+/// `load_elf` maps segments from these slices during the call; afterwards they
+/// are dead weight of the whole executable size (343 MB for chromium) and, at
+/// that size, vmalloc ranges. They used to be two bare `Vec`s returned in a
+/// tuple and freed by explicit `drop`s in the callers' success tails -- tails
+/// that morph the thread into the new image and never return, so any
+/// divergence between the load and those drops stranded the whole image.
+/// One guard is one owner: every path that leaves the exec frame through
+/// normal scope exit (return, `?`, an added early return) runs its drop glue
+/// and frees both buffers together, and the morph tail releases it in its
+/// pre-switch drop block instead of two separately-forgettable values.
+#[must_use = "the loader scratch buffers are freed when this guard drops"]
+pub struct ExecScratch {
+    /// The main executable's image.
+    file: Vec<u8>,
+    /// Its interpreter's image (empty when the ELF has no `PT_INTERP`).
+    interp: Vec<u8>,
+}
+
+impl Drop for ExecScratch {
+    fn drop(&mut self) {
+        // The compiler's drop glue would free both Vecs anyway; taking them
+        // explicitly keeps the release one visible step and reads the fields
+        // (the loader never does). For the large exec images these are
+        // vmalloc ranges, so this is where `vfree` runs.
+        let file = core::mem::take(&mut self.file);
+        let interp = core::mem::take(&mut self.interp);
+        drop(file);
+        drop(interp);
+    }
 }
 
 /// Read a whole vnode into a buffer.
@@ -148,6 +185,32 @@ fn read_whole<'a>(
             }
         }
         _ => Err(LoadError::NotRegular),
+    }
+}
+
+/// TEMP-DIAG (OOM owner attribution): refine the vmalloc owner tag of a
+/// loader scratch buffer to `VmallocTag::ExecScratch`.
+///
+/// Large exec images make `file_scratch`/`interp_scratch` exceed the slab's
+/// largest class, so the slab routes them to `vmalloc`, which stamps them by
+/// immediate caller file (`memory/slab.rs` => `HeapBlock`). Without this the
+/// OOM histogram cannot tell an exec image from a slab heap block and only
+/// the largest range's size hints at it.
+///
+/// Takes the returned data slice, not the `Vec`: `read_whole` ties its result
+/// lifetime to the scratch borrow, so the Vec cannot be touched while the
+/// slice lives. The slice always starts at the allocation base (the scratch is
+/// resized to the whole file and read from offset 0), i.e. the vmalloc range
+/// base `tag_range` keys on. The `is_vmalloc` guard keeps initrd-borrowed file
+/// data (HHDM, outside the vmalloc window) and small slab-backed buffers from
+/// even taking the registry lock; `tag_range` itself ignores foreign pointers.
+fn tag_exec_scratch(data: &[u8]) {
+    let p = data.as_ptr() as *mut u8;
+    if !data.is_empty() && crate::memory::vmalloc::is_vmalloc(p as u64) {
+        crate::memory::vmalloc::tag_range(
+            p,
+            crate::memory::vmalloc::VmallocTag::ExecScratch,
+        );
     }
 }
 
@@ -214,7 +277,7 @@ pub fn load_image(
     argv: &[&str],
     envs: &[&str],
     register: impl FnOnce(PhysAddr),
-) -> Result<(LoadedImage, Vec<u8>, Vec<u8>), (LoadError, u64)> {
+) -> Result<(LoadedImage, ExecScratch), (LoadError, u64)> {
     let vnode = crate::fs::lookup(path).ok_or((LoadError::NoSuchFile, 0))?;
     let file_inode = crate::fs::vfs::vnode_cache_id(&vnode);
 
@@ -230,7 +293,7 @@ pub fn load_image(
             {
                 return Err((
                     LoadError::PermissionDenied,
-                    crate::arch::x86_64::syscalls::EACCES,
+                    crate::syscalls::EACCES,
                 ));
             }
         }
@@ -259,6 +322,7 @@ pub fn load_image(
         Ok(d) => d,
         Err(e) => return Err((e, 0)),
     };
+    tag_exec_scratch(file_data);
 
     // Shebang (`#! interpreter [args]`). Linux executes a script by running its
     // interpreter with a rewritten argv:
@@ -294,11 +358,11 @@ pub fn load_image(
         create_address_space(&mut *allocator_guard, HHDM_BASE.0)
             .map_err(|_| (LoadError::OutOfMemory, 0))?
     };
-    let old_cr3 = read_cr3();
+    let old_cr3 = Current::root();
     // Register `new_pml4` on the process *before* switching CR3 so a timer
     // preempt between here and `load_elf` cannot restore `old_cr3`.
     register(new_pml4);
-    unsafe { write_cr3(new_pml4) };
+    unsafe { Current::set_root(new_pml4) };
 
     let interp_path = goblin::elf::Elf::parse(file_data)
         .ok()
@@ -309,7 +373,7 @@ pub fn load_image(
                 Some(n) => n,
                 None => {
                     crate::tprintln!("exec: interpreter not found: {}", ip);
-                    unsafe { write_cr3(old_cr3) };
+                    unsafe { Current::set_root(old_cr3) };
                     return Err((LoadError::MissingInterpreter, 0));
                 }
             };
@@ -321,10 +385,10 @@ pub fn load_image(
                     if !crate::fs::perm::check(&perms, &creds, crate::fs::perm::Access::Execute)
                         .is_allow()
                     {
-                        unsafe { write_cr3(old_cr3) };
+                        unsafe { Current::set_root(old_cr3) };
                         return Err((
                             LoadError::PermissionDenied,
-                            crate::arch::x86_64::syscalls::EACCES,
+                            crate::syscalls::EACCES,
                         ));
                     }
                 }
@@ -334,10 +398,11 @@ pub fn load_image(
                 Ok(d) => {
                     // Re-borrow: `interp_scratch` is borrowed for 'a below.
                     let d: &[u8] = unsafe { core::slice::from_raw_parts(d.as_ptr(), d.len()) };
+                    tag_exec_scratch(d);
                     (Some(d), inode)
                 }
                 Err(_) => {
-                    unsafe { write_cr3(old_cr3) };
+                    unsafe { Current::set_root(old_cr3) };
                     return Err((LoadError::Unreadable, 0));
                 }
             }
@@ -366,12 +431,14 @@ pub fn load_image(
     match loaded {
         Some((entry_point, stack_top, main_bin_end)) => Ok((
             LoadedImage { entry_point, stack_top, main_bin_end, new_pml4, old_cr3 },
-            file_scratch,
-            interp_scratch,
+            // The only construction site: from here the guard is the single
+            // owner of both buffers, so no caller can free one and keep the
+            // other (or forget both on a divergent path).
+            ExecScratch { file: file_scratch, interp: interp_scratch },
         )),
         None => {
             crate::dprintln!("[execve] BadElf path='{}' len={} head={:02x?}", path, file_data.len(), &file_data[..file_data.len().min(8)]);
-            unsafe { write_cr3(old_cr3) };
+            unsafe { Current::set_root(old_cr3) };
             Err((LoadError::BadElf, 0))
         }
     }
@@ -427,7 +494,7 @@ pub fn exec_initrd_args(path: &str, argv: &[&str], uid: u32, gid: u32) {
     // first. This was observed happening — two `register_exec` traces and two
     // `main_entry` values in a single boot.
     loop {
-        crate::arch::x86_64::cpu::hlt();
+        Current::halt();
     }
 }
 
@@ -455,11 +522,19 @@ fn exec_try(path: &str, argv: &[&str], uid: u32, gid: u32) -> bool {
     match load_image(path, argv, &envs, |pml4| {
         register_exec_thread(pml4, uid, gid, path);
     }) {
-        Ok((image, _file, _interp)) => {
+        Ok((image, scratch)) => {
             if let Some(t) = crate::tasks::current_thread() {
                 crate::tasks::thread_process(&t).lock().heap_brk =
                     shared::memory::address::VirtAddr(image.main_bin_end);
             }
+            // Free the loader buffers before entering user mode: the segments
+            // are copied by now, and `execute_and_resume` never returns on the
+            // normal path -- anything still owned here would have its frame
+            // abandoned and never drop (a boot-time exec-image leak, visible
+            // forever in the OOM histogram as a live ExecScratch range). The
+            // same reasoning as proc.rs's success tail. One guard, so both
+            // buffers are freed together.
+            drop(scratch);
             tprintln!("Dropping to Ring 3 at {:#X}...", image.entry_point);
             unsafe {
                 execute_and_resume(image.entry_point, image.stack_top);

@@ -503,5 +503,197 @@ pub proof fn gen48_lossless_within_window(g1: u64, g2: u64)
     assert((g1 & GEN48) == (g2 & GEN48) && (g1 >> 48) == (g2 >> 48)
         ==> g1 == g2) by (bit_vector);
 }
+
+// ═══ Part III: V2 in-place service (artifacts/tlb-structural-rca/V2-DESIGN.md) ═══
+
+/// V2 protocol state extending Part II's `Proto` with EOI/ISR ownership,
+/// monotonic `served` watermarks, and reentrancy/NMI guards.
+pub struct ProtoV2 {
+    pub p: Proto,
+    pub isr: Set<int>,
+    pub served: Map<int, int>,
+    pub in_serve: Set<int>,
+    pub nmi_active: Set<int>,
+}
+
+pub enum EvV2 {
+    Begin { round: int },
+    /// V2 direct call from an IF=0 spin loop (`eoi = false`).
+    Service { round: int, cpu: int, gen: int },
+    /// Real 0xFE IDT wrapper (`eoi = true`, retires vector 0xFE from `isr`).
+    HwHandler { round: int, cpu: int, gen: int },
+    /// NMI entry: sets `nmi_active`, marks `me` dirty on recovery.
+    NmiEnter { cpu: int },
+    /// NMI exit: clears `nmi_active`.
+    NmiExit { cpu: int },
+    Timeout { unacked: Set<int> },
+    Switch { cpu: int },
+}
+
+pub open spec fn v2_apply_body(p: Proto, served: Map<int, int>, round: int, cpu: int, gen: int) -> (Proto, Map<int, int>) {
+    let p2 = step(p, Ev::Handler { round: round, cpu: cpu, gen: gen });
+    let prev = if served.dom().contains(cpu) { served[cpu] } else { 0 };
+    let next_s = if round > prev { round } else { prev };
+    (p2, served.insert(cpu, next_s))
+}
+
+pub open spec fn v2_served_ge(served: Map<int, int>, cpu: int, round: int) -> bool {
+    served.dom().contains(cpu) && served[cpu] >= round
+}
+
+pub open spec fn step_v2(s: ProtoV2, ev: EvV2) -> ProtoV2 {
+    match ev {
+        EvV2::Begin { round } => ProtoV2 {
+            p: step(s.p, Ev::Begin { round: round }),
+            isr: s.isr,
+            served: s.served,
+            in_serve: s.in_serve,
+            nmi_active: s.nmi_active,
+        },
+        EvV2::Service { round, cpu, gen } => {
+            if s.in_serve.contains(cpu) || s.nmi_active.contains(cpu) || v2_served_ge(s.served, cpu, round) {
+                s
+            } else {
+                let (p2, served2) = v2_apply_body(s.p, s.served, round, cpu, gen);
+                ProtoV2 {
+                    p: p2,
+                    isr: s.isr, // V2 never EOIs
+                    served: served2,
+                    in_serve: s.in_serve,
+                    nmi_active: s.nmi_active,
+                }
+            }
+        }
+        EvV2::HwHandler { round, cpu, gen } => {
+            let isr2 = s.isr.remove(0xFE);
+            if s.in_serve.contains(cpu) {
+                // Reentrant hardware delivery: EOI only, no double body.
+                ProtoV2 {
+                    p: s.p,
+                    isr: isr2,
+                    served: s.served,
+                    in_serve: s.in_serve,
+                    nmi_active: s.nmi_active,
+                }
+            } else if v2_served_ge(s.served, cpu, round) {
+                // Already served in place for this round: flush/ack idempotent, EOI retires 0xFE.
+                ProtoV2 {
+                    p: s.p,
+                    isr: isr2,
+                    served: s.served,
+                    in_serve: s.in_serve,
+                    nmi_active: s.nmi_active,
+                }
+            } else {
+                let (p2, served2) = v2_apply_body(s.p, s.served, round, cpu, gen);
+                ProtoV2 {
+                    p: p2,
+                    isr: isr2,
+                    served: served2,
+                    in_serve: s.in_serve,
+                    nmi_active: s.nmi_active,
+                }
+            }
+        }
+        EvV2::NmiEnter { cpu } => ProtoV2 {
+            p: mk(s.p, s.p.gen, s.p.round, s.p.tag, s.p.acked, s.p.dirty || cpu == s.p.me, s.p.slot),
+            isr: s.isr,
+            served: s.served,
+            in_serve: s.in_serve,
+            nmi_active: s.nmi_active.insert(cpu),
+        },
+        EvV2::NmiExit { cpu } => ProtoV2 {
+            p: s.p,
+            isr: s.isr,
+            served: s.served,
+            in_serve: s.in_serve,
+            nmi_active: s.nmi_active.remove(cpu),
+        },
+        EvV2::Timeout { unacked } => ProtoV2 {
+            p: step(s.p, Ev::Timeout { unacked: unacked }),
+            isr: s.isr,
+            served: s.served,
+            in_serve: s.in_serve,
+            nmi_active: s.nmi_active,
+        },
+        EvV2::Switch { cpu } => ProtoV2 {
+            p: step(s.p, Ev::Switch { cpu: cpu }),
+            isr: s.isr,
+            served: s.served,
+            in_serve: s.in_serve,
+            nmi_active: s.nmi_active,
+        },
+    }
+}
+
+/// 1. V2 never EOIs: `isr` is completely unchanged by `EvV2::Service`.
+pub proof fn service_never_eois(s: ProtoV2, round: int, cpu: int, gen: int)
+    ensures step_v2(s, EvV2::Service { round, cpu, gen }).isr == s.isr,
+{}
+
+/// 2. Live round acked by `EvV2::Service` when unguarded and not yet served.
+pub proof fn service_acks_live_round(s: ProtoV2, round: int, cpu: int, gen: int)
+    requires
+        round == s.p.tag,
+        !s.in_serve.contains(cpu),
+        !s.nmi_active.contains(cpu),
+        !v2_served_ge(s.served, cpu, round),
+    ensures step_v2(s, EvV2::Service { round, cpu, gen }).p.acked.contains(cpu),
+{}
+
+/// 3. Late ack from an older round is dropped by `EvV2::Service`.
+pub proof fn service_late_ack_dropped(s: ProtoV2, round: int, cpu: int, gen: int)
+    requires round != s.p.tag,
+    ensures step_v2(s, EvV2::Service { round, cpu, gen }).p.acked == s.p.acked,
+{}
+
+/// 4. Running `EvV2::Service` twice for the same round is idempotent.
+pub proof fn service_idempotent(s: ProtoV2, round: int, cpu: int, gen: int)
+    requires round >= 0,
+    ensures
+        step_v2(step_v2(s, EvV2::Service { round, cpu, gen }), EvV2::Service { round, cpu, gen })
+            == step_v2(s, EvV2::Service { round, cpu, gen }),
+{
+    let s1 = step_v2(s, EvV2::Service { round, cpu, gen });
+    if !s.in_serve.contains(cpu) && !s.nmi_active.contains(cpu) && !v2_served_ge(s.served, cpu, round) {
+        assert(v2_served_ge(s1.served, cpu, round));
+    }
+}
+
+/// 5. In-place service followed by delayed hardware 0xFE produces no double effect,
+/// while still retiring 0xFE from `isr`.
+pub proof fn service_then_hw_no_double_effect(s: ProtoV2, round: int, cpu: int, gen: int)
+    requires
+        round >= 0,
+        !s.in_serve.contains(cpu),
+        !s.nmi_active.contains(cpu),
+        !v2_served_ge(s.served, cpu, round),
+    ensures ({
+        let s1 = step_v2(s, EvV2::Service { round, cpu, gen });
+        let s2 = step_v2(s1, EvV2::HwHandler { round, cpu, gen });
+        s2.p == s1.p && s2.served == s1.served && s2.isr == s.isr.remove(0xFE)
+    }),
+{
+    let s1 = step_v2(s, EvV2::Service { round, cpu, gen });
+    assert(v2_served_ge(s1.served, cpu, round));
+}
+
+/// 6. Reentrant or NMI-active `EvV2::Service` is an exact no-op.
+pub proof fn reentrant_and_nmi_service_noop(s: ProtoV2, round: int, cpu: int, gen: int)
+    requires s.in_serve.contains(cpu) || s.nmi_active.contains(cpu),
+    ensures step_v2(s, EvV2::Service { round, cpu, gen }) == s,
+{}
+
+/// 7. Mid-service NMI marking `me` dirty prevents a subsequent `EvV2::Service`
+/// from restoring `noflush_ok` until `EvV2::Switch`.
+pub proof fn nmi_mid_service_keeps_dirty(s: ProtoV2, round: int, cpu: int, gen: int)
+    requires cpu == s.p.me,
+    ensures ({
+        let s1 = step_v2(s, EvV2::NmiEnter { cpu });
+        let s2 = step_v2(s1, EvV2::NmiExit { cpu });
+        let s3 = step_v2(s2, EvV2::Service { round, cpu, gen });
+        s3.p.dirty && !noflush_ok(s3.p) && s3.p.slot == s.p.slot
+    }),
+{}
 } // verus!
 fn main() {}

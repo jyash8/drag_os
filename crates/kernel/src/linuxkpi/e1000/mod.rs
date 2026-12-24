@@ -251,7 +251,7 @@ pub fn route_irq() {
         return;
     }
     // Keep the line quiet while the driver opens and enables interrupts.
-    crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi as u8);
+    <crate::arch::Current as crate::arch::Arch>::irq_mask(gsi);
     let open_rc = open();
     if open_rc != 0 {
         crate::dprintln!("[kpi-e1000] not routing gsi={gsi}: ndo_open rc={open_rc}");
@@ -273,7 +273,7 @@ pub fn route_irq() {
     if back.vector == vector as u8 && !back.masked {
         crate::println!("[kpi-e1000] intx routed gsi={gsi} vec={vector:#x}");
     } else {
-        crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi as u8);
+        <crate::arch::Current as crate::arch::Arch>::irq_mask(gsi);
         crate::dprintln!(
             "[kpi-e1000] intx route verify failed gsi={gsi} (got {back:?}); poll only"
         );

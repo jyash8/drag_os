@@ -1,4 +1,4 @@
-use crate::{arch::sync::spinlock::SpinLock, memory::frame::BootInfoFrameAllocator};
+use crate::{sync::spinlock::SpinLock, memory::frame::BootInfoFrameAllocator};
 
 pub mod dma;
 pub mod frame;
@@ -20,8 +20,85 @@ pub mod uaccess;
 /// deschedule a holder mid-section) and by the RAWSPIN same-tid
 /// reentry detector naming both sites. Sections must stay short and
 /// allocation-free on their own behalf (HHDM meta touches only).
-pub static FRAME_ALLOCATOR: crate::arch::sync::spinlock::RawSpinLock<BootInfoFrameAllocator> =
-    crate::arch::sync::spinlock::RawSpinLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
+/// Wrapper that makes every `FRAME_ALLOCATOR` hold non-preemptible for the
+/// whole lifetime of its guard, including the acquire and release edges.
+///
+/// A raw `RawSpinLock` restores IF on acquire and leaves the holder
+/// preemptible; a tick can then deschedule the holder while it still owns
+/// the lock, and a page-fault handler on the same CPU spins on it forever
+/// with IF=0 (`RAW SPIN DEADLOCK`, holder_cpu == my_cpu). Scattering
+/// `FrameNoPreempt` after each `.lock()` left the acquire/epilogue window
+/// open (and reversed drop order un-pins before unlock). Pinning before the
+/// CAS and dropping the lock guard before un-pinning closes the class.
+///
+/// Field order matters: `guard` is declared first so it is dropped (and the
+/// lock released) before `_np` decrements `no_preempt`.
+pub struct FrameAllocLock {
+    inner: crate::sync::spinlock::RawSpinLock<BootInfoFrameAllocator>,
+}
+
+pub struct FrameAllocGuard<'a> {
+    guard: crate::sync::spinlock::RawSpinLockGuard<'a, BootInfoFrameAllocator>,
+    _np: crate::memory::frame::FrameNoPreempt,
+}
+
+impl core::ops::Deref for FrameAllocGuard<'_> {
+    type Target = BootInfoFrameAllocator;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for FrameAllocGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl FrameAllocLock {
+    pub const fn named(name: &'static str, data: BootInfoFrameAllocator) -> Self {
+        Self {
+            inner: crate::sync::spinlock::RawSpinLock::named(name, data),
+        }
+    }
+
+    #[track_caller]
+    pub fn lock(&self) -> FrameAllocGuard<'_> {
+        let np = crate::memory::frame::FrameNoPreempt::new();
+        let guard = self.inner.lock();
+        FrameAllocGuard { guard, _np: np }
+    }
+
+    #[track_caller]
+    pub fn try_lock(&self) -> Option<FrameAllocGuard<'_>> {
+        let np = crate::memory::frame::FrameNoPreempt::new();
+        self.inner.try_lock().map(|guard| FrameAllocGuard { guard, _np: np })
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.inner.is_locked()
+    }
+
+    pub fn is_locked_by_current_cpu(&self) -> bool {
+        self.inner.is_locked_by_current_cpu()
+    }
+
+    pub fn holder_tid(&self) -> u64 {
+        self.inner.holder_tid()
+    }
+
+    pub fn holder_line(&self) -> u32 {
+        self.inner.holder_line()
+    }
+
+    /// SAFETY: panic-only; the caller must know the allocator state is lost.
+    pub unsafe fn force_unlock(&self) {
+        unsafe { self.inner.force_unlock() }
+    }
+}
+
+pub static FRAME_ALLOCATOR: FrameAllocLock =
+    FrameAllocLock::named("FRAME_ALLOCATOR", BootInfoFrameAllocator::new());
 
 /// A `FrameAllocator` that acquires the global `FRAME_ALLOCATOR` lock **per call**.
 ///

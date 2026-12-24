@@ -18,8 +18,23 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use crate::arch::sync::spinlock::SpinLock;
-use crate::arch::x86_64::io::{inb, inw, outb, outl, outw};
+use crate::arch::{Arch, Current};
+use crate::sync::spinlock::SpinLock;
+// arch-seam: inw/outw are not on trait Arch.
+use crate::arch::x86_64::io::{inw, outw};
+
+#[inline]
+unsafe fn inb(port: u16) -> u8 {
+    unsafe { Current::inb(port) }
+}
+#[inline]
+unsafe fn outb(port: u16, val: u8) {
+    unsafe { Current::outb(port, val) }
+}
+#[inline]
+unsafe fn outl(port: u16, val: u32) {
+    unsafe { Current::outl(port, val) }
+}
 use crate::errno::*;
 use crate::memory::FRAME_ALLOCATOR;
 use shared::boot::boot_info::HHDM_BASE;

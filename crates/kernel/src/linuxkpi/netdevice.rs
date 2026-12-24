@@ -93,7 +93,7 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// Mirror of `struct netdev_queue` (netdevice.h), field-for-field.
 /// `stopped` nonzero means transmit must not be called; it is

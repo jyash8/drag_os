@@ -1,18 +1,23 @@
 //! Completely Fair Scheduler (CFS) vruntime-based priority scheduling subsystem.
+//!
+//! Policy, formulas and invariants: `artifacts/sched/CFS-POLICY.md`.
+//! The run queue itself is `sched_rq` (per-CPU) over `sched_rb` (intrusive
+//! RB tree keyed by (deadline, vruntime, tid)).
 
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use crate::arch::{Arch, Current};
 use crate::tasks::Thread;
 
 /// Per-CPU run queues (sched_rq): one RB tree per CPU behind a
 /// cache-padded spinlock. `RQ_NONEMPTY` mirrors Ferrite: bit k set ⟺
 /// RQS[k] has ≥1 runnable thread, so idle CPUs find victims without
 /// touching any lock. `MIN_VRUNTIME` is the global placement floor.
-pub static RQS: [crate::arch::sync::spinlock::CachePadded<
-    crate::arch::sync::spinlock::SpinLock<crate::sched_rq::PerCpuRunQueue>,
+pub static RQS: [crate::sync::spinlock::CachePadded<
+    crate::sync::spinlock::SpinLock<crate::sched_rq::PerCpuRunQueue>,
 >; crate::smp::MAX_CPUS] = [
     const {
-        crate::arch::sync::spinlock::CachePadded::new(
-            crate::arch::sync::spinlock::SpinLock::new(crate::sched_rq::PerCpuRunQueue::new()),
+        crate::sync::spinlock::CachePadded::new(
+            crate::sync::spinlock::SpinLock::new(crate::sched_rq::PerCpuRunQueue::new()),
         )
     };
     crate::smp::MAX_CPUS
@@ -63,6 +68,29 @@ pub static CPU_LOAD_TSC: [AtomicU64; crate::smp::MAX_CPUS] = [
 pub const LOAD_SCALE: u64 = 256;
 /// EWMA decay half-life applied on read.
 pub const LOAD_HALF_LIFE_MS: u64 = 10;
+/// CFS scheduling period (`sysctl_sched_latency`): the wall time in
+/// which every runnable thread is entitled to one slice. A thread's
+/// slice in vruntime units is `SCHED_LATENCY_MS * 1024 / weight`.
+pub const SCHED_LATENCY_MS: u64 = 4;
+/// Wakeup preemption granularity (`sysctl_sched_wakeup_granularity`):
+/// a woken thread must beat the runner by MORE than this before it may
+/// preempt inside the MIN_RUN window. Within the granularity the switch
+/// cost dominates, so the runner keeps the CPU (damps wake-storm
+/// ping-pong).
+pub const WAKEUP_GRANULARITY_MS: u64 = 1;
+/// Fixed-point tick scale: one accounted tick is one millisecond of
+/// wall time, and at nice 0 one millisecond is worth 1024 vruntime
+/// units -- so `vruntime += ticks * 1024 / weight * TICK_SCALE`.
+/// 1024 keeps sub-millisecond-tick resolution for heavy threads (at
+/// nice -20 a 1ms tick is 1024*1024/88761 = 11 units, not 0), and
+/// makes one 4ms nice-0 slice exactly 4096 units: the unit the
+/// RawSpinLock/mm-lock yield charges (`4096 << round`, documented as
+/// "one 4ms slice doubling to a 256ms cap") are written in. A uniform
+/// scale factor is order-preserving, so every vruntime comparison in
+/// the tree is unchanged relative to slice 1.
+pub const TICK_SCALE: u64 = 1024;
+/// Period of the `[sched-stat]` dump in `diag` builds (ms).
+pub const SCHED_STAT_PERIOD_MS: u64 = 1000;
 
 /// One EWMA step (`load*7/8 + nr_running/8`, scaled). Pure.
 fn ewma_step(old: u64, nr_running: u64) -> u64 {
@@ -144,9 +172,54 @@ pub fn note_min_vruntime(v: u64) {
     }
 }
 
-/// One 4ms slice in vruntime units at this nice level.
+/// One scheduling period (`SCHED_LATENCY_MS`) in vruntime units at
+/// this nice level: the EEVDF slice grant and the lag window.
 pub fn slice_vruntime(nice: i32) -> u64 {
-    (4 * 1024) / weight(nice).max(1)
+    (SCHED_LATENCY_MS * 1024 * TICK_SCALE) / weight(nice).max(1)
+}
+
+/// Vruntime charged for `ticks` ms of CPU time at `nice`:
+/// `delta * 1024 / weight * TICK_SCALE` -- weight-normalised time, the
+/// CFS core identity. Heavier weight advances vruntime more slowly, so
+/// it earns more real CPU per vruntime unit. Saturating: a wild tick
+/// count must not wrap the RB key.
+pub fn vruntime_delta(ticks: u64, nice: i32) -> u64 {
+    ticks
+        .max(1)
+        .saturating_mul(1024)
+        .saturating_mul(TICK_SCALE)
+        / weight(nice).max(1)
+}
+
+/// Wakeup granularity in vruntime units at `nice`: the weight-scaled
+/// equivalent of `WAKEUP_GRANULARITY_MS` of runtime. At nice 0 this is
+/// `WAKEUP_GRANULARITY_MS * TICK_SCALE` units == one millisecond.
+pub fn wakeup_granularity(nice: i32) -> u64 {
+    (WAKEUP_GRANULARITY_MS * 1024 * TICK_SCALE) / weight(nice).max(1)
+}
+
+/// Preemption rule (`wakeup_preempt_entity`): may a runnable thread at
+/// `candidate_vruntime` preempt a runner that was at `runner_vruntime`
+/// when it was scheduled in? Only when the candidate is ahead by MORE
+/// than one wakeup granularity -- being merely earlier is not enough to
+/// pay for a context switch.
+pub fn wakeup_preempts(runner_vruntime: u64, candidate_vruntime: u64, nice: i32) -> bool {
+    candidate_vruntime.saturating_add(wakeup_granularity(nice)) < runner_vruntime
+}
+
+/// Linux `place_entity`, the placement half: clamp a thread's stored
+/// vruntime to at most one slice behind `min_vruntime` (a long sleeper
+/// must not bank unbounded credit), then apply the wakeup boost as
+/// sleeper credit. `boost_ticks == 0` is the plain enqueue clamp:
+/// `vruntime = max(stored, min_vruntime - slice_vruntime(nice))`.
+/// A woken thread with `stored <= floor` gets `floor - boost`.
+pub fn place_entity(stored_vruntime: u64, min_vruntime: u64, nice: i32, boost_ticks: u64) -> u64 {
+    let floor = min_vruntime.saturating_sub(slice_vruntime(nice));
+    let boost = boost_ticks
+        .saturating_mul(1024)
+        .saturating_mul(TICK_SCALE)
+        / weight(nice).max(1);
+    stored_vruntime.max(floor).saturating_sub(boost)
 }
 
 fn enqueue_on_rq(rq: &mut crate::sched_rq::PerCpuRunQueue, cpu: usize, t: &crate::tasks::ThreadHandle, preempt: bool) {
@@ -192,8 +265,7 @@ fn waker_cpu_busy(waker: usize, t: &crate::tasks::ThreadHandle) -> bool {
     if schedin_tsc == 0 {
         return false;
     }
-    // SAFETY: _rdtsc is a bare register read.
-    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let now_tsc = Current::cycles();
     let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
     now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
 }
@@ -284,8 +356,7 @@ fn pick_wake_cpu(waker: usize, t: &crate::tasks::ThreadHandle) -> usize {
     if idle_mask == 0 {
         return waker;
     }
-    // SAFETY: _rdtsc is a bare register read.
-    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let now_tsc = Current::cycles();
     // Waker side counts its runner (the caller executing this
     // wakeup) via the instantaneous floor in `effective_load`.
     let waker_load = match probe_cpu_load(waker, now_tsc, true) {
@@ -367,16 +438,20 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
         // enqueue path re-clamps at link time for everyone else.
         let st = g.sched_state.load(AtomicOrdering::Relaxed) & 0xff;
         if st == crate::sched_rq::ST_SLEEPING || st == crate::sched_rq::ST_NEW {
-            let boost = (boost_ticks * 1024) / weight(g.nice);
-            // Lag floor (Ferrite): sleepers may lag the global floor by one
-            // slice instead of being clamped all the way to it.
-            let floor = MIN_VRUNTIME
-                .load(AtomicOrdering::Relaxed)
-                .saturating_sub(slice_vruntime(g.nice));
-            // place_entity: normalize to the global floor, then credit the
-            // wakeup boost (never below the floor-boost bound).
-            let placed = g.vruntime.max(floor);
-            g.vruntime = placed.saturating_sub(boost).max(floor.saturating_sub(boost));
+            // place_entity (Linux): clamp to the global lag floor (never
+            // bank more than one slice of sleep credit), then credit the
+            // wakeup boost. The deadline (EEVDF slice end) moves by the
+            // same boost or a boosted sleeper keeps a stale key.
+            let boost = boost_ticks
+                .saturating_mul(1024)
+                .saturating_mul(TICK_SCALE)
+                / weight(g.nice).max(1);
+            g.vruntime = place_entity(
+                g.vruntime,
+                MIN_VRUNTIME.load(AtomicOrdering::Relaxed),
+                g.nice,
+                boost_ticks,
+            );
             if g.sched_deadline != 0 {
                 g.sched_deadline = g.sched_deadline.saturating_sub(boost);
             }
@@ -418,8 +493,7 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
     // above already retired its hlt wait).
     if placed_on_waker {
         if let Some(cur) = crate::tasks::current_thread() {
-            // SAFETY: _rdtsc is a bare register read.
-            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let now_tsc = Current::cycles();
             let min_run_tsc = (crate::prof::tsc_khz() * 750 / 1000).max(1);
             // try_lock (FF SAME-CPU REENTRY at this site): arming is
             // heuristic-only; contention with the interrupted frame's
@@ -427,11 +501,13 @@ pub fn wake_to_local(t: &crate::tasks::ThreadHandle, boost_ticks: u64) {
             let woken_vr = t.try_lock().map(|g| g.vruntime);
             let schedin = cur
                 .try_lock()
-                .map(|g| (g.last_sched_in_tsc, g.vruntime_at_sched_in));
-            if let (Some(woken_vr), Some((schedin_tsc, schedin_vr))) = (woken_vr, schedin) {
+                .map(|g| (g.last_sched_in_tsc, g.vruntime_at_sched_in, g.nice));
+            if let (Some(woken_vr), Some((schedin_tsc, schedin_vr, runner_nice))) =
+                (woken_vr, schedin)
+            {
                 if schedin_tsc != 0
                     && now_tsc.wrapping_sub(schedin_tsc) < min_run_tsc
-                    && woken_vr < schedin_vr
+                    && wakeup_preempts(schedin_vr, woken_vr, runner_nice)
                 {
                     crate::smp::with_cpu_state(|st| st.slice_end_tsc = schedin_tsc + min_run_tsc);
                 }
@@ -488,12 +564,11 @@ pub fn weight(nice: i32) -> u64 {
 /// Advance a thread's virtual runtime based on executed ticks and its nice weight.
 /// Also accounts raw CPU ticks (user mode) for `times`/`getrusage`.
 pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
-    let (delta, proc) = {
+    let (delta, vr, proc) = {
         let mut g = thread.lock();
-        let w = weight(g.nice);
-        let delta = (ticks.max(1) * 1024) / w;
+        let delta = vruntime_delta(ticks, g.nice);
         g.vruntime = g.vruntime.saturating_add(delta);
-        (delta, g.process.clone())
+        (delta, g.vruntime, g.process.clone())
     };
     let _ = delta;
     // try_lock (v99 FF FRAME deadlock): tick context -- the
@@ -516,12 +591,17 @@ pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
         let nr_running = {
             let probed = RQS[cpu].try_lock();
             match probed {
-                Some(rq) => 1 + rq.len() as u64,
+                Some(mut rq) => {
+                    // Linux update_curr: the running entity's vruntime
+                    // feeds the queue floor even while it is unlinked
+                    // (it lives in the CPU slot, not the tree).
+                    rq.update_min_vruntime_with(Some(vr));
+                    1 + rq.len() as u64
+                }
                 None => 2,
             }
         };
-        // SAFETY: _rdtsc is a bare register read.
-        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let now_tsc = Current::cycles();
         let slot = &CPU_LOAD_EWMA[cpu];
         let mut old = slot.load(AtomicOrdering::Relaxed);
         loop {
@@ -538,6 +618,84 @@ pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
         }
         CPU_LOAD_TSC[cpu].store(now_tsc, AtomicOrdering::Relaxed);
     }
+    // `[sched-stat]` periodic dump (diag builds only; the counters it
+    // prints are maintained in every build). Runs in tick context
+    // holding CPUS[cpu]: dump_stats only try_locks RQs and prints after
+    // dropping each guard, so it cannot invert the tick's lock order.
+    #[cfg(feature = "diag")]
+    {
+        static STAT_ACC: [AtomicU64; crate::smp::MAX_CPUS] =
+            [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+        if cpu < crate::smp::MAX_CPUS {
+            let acc = STAT_ACC[cpu]
+                .fetch_add(ticks, AtomicOrdering::Relaxed)
+                .saturating_add(ticks);
+            if acc >= SCHED_STAT_PERIOD_MS {
+                STAT_ACC[cpu].store(0, AtomicOrdering::Relaxed);
+                dump_stats();
+            }
+        }
+    }
+}
+
+/// `[sched-stat]` diagnostic dump: per-CPU run-queue length, vruntime
+/// floor and the vruntime span of every linked thread, plus dispatch
+/// counters (picks = threads handed out, switches = picks that changed
+/// the running thread). `try_lock` only -- it never blocks a running
+/// queue -- and every print happens after the RQ guard is dropped:
+/// dprintln takes the serial lock and must not nest inside RQS on the
+/// dump path (same rule as `tasks::dump_thread_states`).
+/// Called periodically from `sched_account` in `diag` builds; also
+/// ready for the existing thread-state dump to call directly.
+pub fn dump_stats() {
+    let picks: u64 = (0..crate::smp::MAX_CPUS)
+        .map(|c| match RQS[c].try_lock() {
+            Some(rq) => rq.picks,
+            None => 0,
+        })
+        .sum();
+    let switches: u64 = (0..crate::smp::MAX_CPUS)
+        .map(|c| match RQS[c].try_lock() {
+            Some(rq) => rq.switches,
+            None => 0,
+        })
+        .sum();
+    crate::dprintln!("[sched-stat] picks={} switches={}", picks, switches);
+    let ncpus = crate::smp::CPU_COUNT
+        .load(AtomicOrdering::Relaxed)
+        .min(crate::smp::MAX_CPUS);
+    for cpu in 0..ncpus {
+        let snap = match RQS[cpu].try_lock() {
+            Some(rq) => Some(rq.stat_snapshot()),
+            None => None,
+        };
+        match snap {
+            Some(s) => {
+                crate::dprintln!(
+                    "[sched-stat] cpu{} nr_running={} min_vruntime={} vr_min={} vr_max={} picks={} switches={} contended={}",
+                    cpu,
+                    s.nr_running,
+                    s.min_vruntime,
+                    s.vr_min,
+                    s.vr_max,
+                    s.picks,
+                    s.switches,
+                    s.nr_contended,
+                );
+                for t in s.threads.iter() {
+                    crate::dprintln!(
+                        "[sched-stat]   cpu{} tid={} vruntime={} weight={} nice={}",
+                        cpu,
+                        t.tid,
+                        t.vruntime,
+                        t.weight,
+                        t.nice,
+                    );
+                }
+            }
+            None => crate::dprintln!("[sched-stat] cpu{}: <busy>", cpu),
+        }
+    }
 }
 
 // The legacy global-heap runqueue is deleted (P3): RQS (above) is the
@@ -549,7 +707,7 @@ pub fn sched_account(thread: &crate::tasks::ThreadHandle, ticks: u64) {
 mod tests {
     use super::*;
     use crate::tasks::Process;
-    use crate::arch::sync::spinlock::SpinLock;
+    use crate::sync::spinlock::SpinLock;
     use alloc::sync::Arc;
     use shared::memory::address::PhysAddr;
 
@@ -591,23 +749,25 @@ mod tests {
 
     #[test_case]
     fn test_sched_account_utime() {
-        let mut t = mk_thread(3, 0, 0);
-        sched_account(&mut t, 10);
+        let t = crate::tasks::thread_handle(mk_thread(3, 0, 0));
+        sched_account(&t, 10);
         assert_eq!(crate::tasks::thread_process(&t).lock().utime, 10);
-        assert_eq!(t.lock().vruntime, (10 * 1024) / 1024, "nice=0: delta == ticks");
+        assert_eq!(t.lock().vruntime, 10 * TICK_SCALE, "nice=0: 10ms == 10*TICK_SCALE");
     }
 
     #[test_case]
     fn test_sched_account_nice_weight() {
         // nice=19 (weight 15): many more vruntime ticks for the same CPU time.
-        let mut low = mk_thread(1, 19, 0);
-        sched_account(&mut low, 10);
-        assert_eq!(low.vruntime, (10 * 1024) / 15);
+        let low = crate::tasks::thread_handle(mk_thread(1, 19, 0));
+        sched_account(&low, 10);
+        assert_eq!(low.lock().vruntime, (10 * 1024 * TICK_SCALE) / 15);
 
-        // nice=-20 (weight 88761): very few vruntime ticks.
-        let mut high = mk_thread(2, -20, 0);
-        sched_account(&mut high, 10);
-        assert_eq!(high.vruntime, (10 * 1024) / 88761);
+        // nice=-20 (weight 88761): very few vruntime ticks -- and with
+        // TICK_SCALE's resolution, still nonzero for a 1ms tick.
+        let high = crate::tasks::thread_handle(mk_thread(2, -20, 0));
+        sched_account(&high, 10);
+        assert_eq!(high.lock().vruntime, (10 * 1024 * TICK_SCALE) / 88761);
+        assert!(vruntime_delta(1, -20) > 0, "heavy threads must not freeze at 1ms ticks");
     }
 
     #[test_case]
@@ -690,5 +850,57 @@ mod tests {
         assert_eq!(thread_last_cpu(&h), Some(2));
         // Lock-free read agrees through the Thread lock too.
         assert_eq!(h.lock().last_cpu.load(core::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test_case]
+    fn test_vruntime_delta_is_weight_normalised() {
+        // Nice 0: one ms of CPU == TICK_SCALE vruntime units.
+        assert_eq!(vruntime_delta(1, 0), TICK_SCALE);
+        assert_eq!(vruntime_delta(10, 0), 10 * TICK_SCALE);
+        // Heavier (negative nice) charges less per ms; lighter charges more.
+        assert!(vruntime_delta(10, -20) < vruntime_delta(10, 0));
+        assert!(vruntime_delta(10, 19) > vruntime_delta(10, 0));
+        // ticks.max(1): a zero-tick call still charges one tick.
+        assert_eq!(vruntime_delta(0, 0), TICK_SCALE);
+    }
+
+    #[test_case]
+    fn test_slice_matches_sched_latency() {
+        // One nice-0 slice is SCHED_LATENCY_MS of runtime in vruntime units.
+        assert_eq!(slice_vruntime(0), SCHED_LATENCY_MS * TICK_SCALE);
+        // Weight-scaled: higher weight (lower nice) gets a shorter slice.
+        assert!(slice_vruntime(-1) < slice_vruntime(0));
+        assert!(slice_vruntime(1) > slice_vruntime(0));
+    }
+
+    #[test_case]
+    fn test_place_entity_sleeper_credit_clamped() {
+        // Fresh sleeper at 0 is clamped to one slice behind the floor.
+        assert_eq!(place_entity(0, 10_000, 0, 0), 10_000 - slice_vruntime(0));
+        // A sleeper already ahead of the floor keeps its stored value.
+        assert_eq!(place_entity(20_000, 10_000, 0, 0), 20_000);
+        // Wakeup boost is credited on top, in weighted units.
+        assert_eq!(
+            place_entity(0, 10_000, 0, 4),
+            10_000 - slice_vruntime(0) - 4 * TICK_SCALE
+        );
+        // Never underflows below zero on a tiny floor.
+        assert_eq!(place_entity(0, 1, 0, 100), 0);
+    }
+
+    #[test_case]
+    fn test_wakeup_granularity_preemption() {
+        // At nice 0 the granularity is WAKEUP_GRANULARITY_MS of runtime.
+        assert_eq!(wakeup_granularity(0), WAKEUP_GRANULARITY_MS * TICK_SCALE);
+        // Candidate must be ahead by MORE than the granularity.
+        let runner = 10 * TICK_SCALE;
+        assert!(!wakeup_preempts(runner, runner - wakeup_granularity(0), 0));
+        assert!(wakeup_preempts(runner, runner - wakeup_granularity(0) - 1, 0));
+        // Far-ahead candidate always preempts.
+        assert!(wakeup_preempts(runner, 0, 0));
+        // Saturation: a max candidate never wraps into a preemption, and a
+        // later candidate never preempts.
+        assert!(!wakeup_preempts(0, u64::MAX, 0));
+        assert!(!wakeup_preempts(runner, runner + 1, 0));
     }
 }

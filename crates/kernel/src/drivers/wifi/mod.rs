@@ -59,9 +59,9 @@
 //! (registration happens before the device is published).
 
 mod assoc;
-mod csr;
+use kernel_drivers::wifi::csr;
 mod fw;
-mod ieee80211;
+use kernel_drivers::wifi::ieee80211;
 mod scan;
 mod synthetic;
 
@@ -73,7 +73,7 @@ pub use scan::{DataRadio, MgmtRadio, RxData, RxMgmt, ScanResult, ScanStats, Scan
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::arch::x86_64::pci::PciAddress;
 use crate::errno::{EALREADY, ENODEV, ENOENT, ENOTCONN, EOPNOTSUPP, Errno};
 use crate::linuxkpi::netdevice::{

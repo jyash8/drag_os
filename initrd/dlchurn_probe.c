@@ -672,6 +672,10 @@ int main(void) {
                   "XDamageCreate");
         churn_one(round, "/usr/lib/libbrotlicommon.so.1",
                   "libbrotlicommon.so.1", "BrotliTransformDictionaryWord");
+        // libstdc++ is the IFUNC 'Relink' victim: a wrong page here would
+        // garble its dynamic section or the memset reference.
+        churn_one(round, "/usr/lib/libstdc++.so.6", "libstdc++.so.6",
+                  "_ZNSt6localeC1Ev");
         memcpy(aliases_prev, aliases_cur, sizeof aliases_cur);
         memset(aliases_cur, 0, sizeof aliases_cur);
     }

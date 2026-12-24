@@ -1,6 +1,7 @@
-use core::{arch::naked_asm, sync::atomic::{AtomicI64, AtomicUsize}};
+use core::{arch::naked_asm, sync::atomic::{AtomicI64, AtomicU64, AtomicUsize}};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::arch::{Arch, Current};
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::rtc::DateTime;
 
 // This will increment 1000 times a second
@@ -62,9 +63,8 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
             .saturating_sub(now_ticks)
             .saturating_mul(1000)
             .clamp(50, 4000);
-        let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
-        // SAFETY: _rdtsc is a bare register read.
-        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let slice_end = crate::smp::with_cpu_state_ref(|st| st.slice_end_tsc);
+        let now_tsc = Current::cycles();
         let period_us = if slice_end > now_tsc {
             let khz = crate::prof::tsc_khz().max(1);
             let rem_us = ((slice_end - now_tsc) * 1000 / khz).clamp(50, 4000);
@@ -72,6 +72,7 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
         } else {
             delta_us
         };
+        // arch-seam: takes microsecond period_us directly, not Arch::timer_arm deadline_ticks.
         crate::arch::x86_64::apic::lapic_timer_rearm(period_us as u32);
         return;
     }
@@ -104,7 +105,7 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
     // (dirty bit checked in the tick/idle paths) and keep the <=4ms
     // clamp as the latency bound.
     // SAFETY: _rdtsc is a bare register read.
-    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let now_tsc = Current::cycles();
     let per_ms = crate::prof::tsc_khz().max(1) as u64;
     let mut last = LAST_CPU0_WAKE_TSC.load(core::sync::atomic::Ordering::Relaxed);
     loop {
@@ -122,6 +123,7 @@ pub fn register_wait_deadline(t: &crate::tasks::ThreadHandle, deadline: u64) {
         }
     }
     let apic0 = crate::smp::CPU_APIC_IDS[0].load(core::sync::atomic::Ordering::Relaxed);
+    // arch-seam: explicit LAPIC ICR level/assert bit (1 << 14) not exposed on Arch::send_ipi.
     crate::arch::x86_64::apic::lapic_send_ipi(
         apic0,
         (crate::interrupts::TIMER_INTERRUPT_ID as u32) | (1 << 14),
@@ -236,6 +238,222 @@ pub fn datetime_to_unix_seconds(dt: &DateTime) -> i64 {
 /// Returns the current monotonic time in nanoseconds since boot.
 pub fn monotonic_nanos(ticks: usize) -> u128 {
     (ticks as u128) * 1_000_000
+}
+
+// ---------------------------------------------------------------------------
+// Sub-tick monotonic clock (TSC interpolation of the tick clock)
+// ---------------------------------------------------------------------------
+//
+// TICKS advances in whole milliseconds (CPU0's tick, tickless-accounted from
+// the TSC), so the tick clock is a 1 ms staircase. The TSC itself counts at
+// `tsc_khz` and is readable on every CPU. CPU0's tick therefore publishes an
+// anchor pairing the whole-ms TSC boundary it advanced to with the new TICKS
+// value, and readers interpolate between anchors. The anchor is a seqlock:
+// one writer (CPU0's tick -- an interrupt gate, so it cannot nest), many
+// readers (any CPU, any context).
+
+static MONO_SEQ: AtomicU64 = AtomicU64::new(0);
+static MONO_ANCHOR_TSC: AtomicU64 = AtomicU64::new(0);
+static MONO_ANCHOR_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Publish `(tsc, ns)` as the new anchor. CPU0's tick only (single writer).
+///
+/// Monotonicity across rewrites: the tickless accounting advances
+/// `LAST_TICK_TSC` by `elapsed_ms * tsc_khz` and TICKS by exactly
+/// `elapsed_ms`, so consecutive anchors differ by `(d * khz, d * 1e6)` for
+/// an integer d -- the same TSC->ns line. For any TSC x,
+/// `ns + (x - tsc) * 1e6 / khz` is therefore identical before and after the
+/// rewrite, so a reader that catches an old anchor still computes the true
+/// value at x (no back-jump across ticks or CPUs).
+fn publish_mono_anchor(tsc: u64, ns: u64) {
+    let seq = MONO_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+    MONO_SEQ.store(seq.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    MONO_ANCHOR_TSC.store(tsc, core::sync::atomic::Ordering::Relaxed);
+    MONO_ANCHOR_NS.store(ns, core::sync::atomic::Ordering::Relaxed);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    MONO_SEQ.store(seq.wrapping_add(2), core::sync::atomic::Ordering::Release);
+}
+
+/// Seqlock read of the anchor; `None` before the first tick published one.
+/// The TSC must be read *after* this returns (the anchor is always in the
+/// past), which is what keeps the interpolation non-negative.
+fn read_mono_anchor() -> Option<(u64, u64)> {
+    loop {
+        let s1 = MONO_SEQ.load(core::sync::atomic::Ordering::Acquire);
+        if s1 == 0 {
+            return None;
+        }
+        if s1 & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let tsc = MONO_ANCHOR_TSC.load(core::sync::atomic::Ordering::Relaxed);
+        let ns = MONO_ANCHOR_NS.load(core::sync::atomic::Ordering::Relaxed);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        if MONO_SEQ.load(core::sync::atomic::Ordering::Relaxed) == s1 {
+            return Some((tsc, ns));
+        }
+    }
+}
+
+/// Nanoseconds between two TSC values, using the calibrated TSC frequency.
+#[inline]
+fn tsc_delta_ns(now: u64, then: u64) -> u64 {
+    let khz = crate::prof::tsc_khz().max(1) as u128;
+    ((now.saturating_sub(then) as u128) * 1_000_000 / khz) as u64
+}
+
+/// Monotonic nanoseconds since boot with TSC resolution: the tick clock
+/// interpolated between anchors (equal to `TICKS * 1e6` at an anchor, and
+/// never smaller than it between anchors).
+pub fn monotonic_nanos_precise() -> u64 {
+    match read_mono_anchor() {
+        Some((tsc, ns)) => ns.saturating_add(tsc_delta_ns(Current::cycles(), tsc)),
+        None => monotonic_nanos(TICKS.load(core::sync::atomic::Ordering::Relaxed)) as u64,
+    }
+}
+
+/// Wall-clock nanoseconds since the epoch with TSC resolution: the anchor's
+/// tick value mapped through the realtime base (exactly `realtime_nanos`'s
+/// formula) plus the same TSC interpolation.
+pub fn realtime_nanos_precise() -> i64 {
+    match read_mono_anchor() {
+        Some((tsc, ns)) => {
+            let base = BOOT_REALTIME_NS.load(core::sync::atomic::Ordering::Relaxed);
+            let boot = BOOT_TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            let anchor_ticks = ns / 1_000_000;
+            let rt_at_anchor = base.saturating_add(
+                anchor_ticks.saturating_sub(boot).saturating_mul(1_000_000) as i64,
+            );
+            rt_at_anchor.saturating_add(tsc_delta_ns(Current::cycles(), tsc) as i64)
+        }
+        None => realtime_nanos(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU-time clocks (CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID)
+// ---------------------------------------------------------------------------
+//
+// Process CPU time is already accounted in `Process::utime`/`stime` (1 ms
+// ticks charged by `sched::sched_account` from the tick; `stime` is never
+// incremented, so kernel time is folded into `utime`). Thread CPU time is
+// not stored on `Thread`, so this module keeps a fixed-size, allocation-free
+// direct-mapped table (slot = tid & (N-1)) fed from each CPU's tick: the TSC
+// delta since that CPU's previous sample is charged to the thread that ran
+// across it. A live thread's slot is never overwritten, so its clock never
+// runs backwards; a thread colliding with a live occupant reads 0 until the
+// occupant is pruned. Slots are pruned from a THREAD_CPUTIME query (syscall
+// context, never from the tick) against PROCESS_TABLE, keeping memory
+// bounded without adding locks to the tick path.
+
+const THREAD_CPU_SLOTS: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct ThreadCpuSlot {
+    tid: u64,
+    ns: u64,
+}
+
+struct ThreadCpuTable {
+    slots: [ThreadCpuSlot; THREAD_CPU_SLOTS],
+}
+
+static THREAD_CPU_TABLE: SpinLock<ThreadCpuTable> = SpinLock::named(
+    "THREAD_CPU_TABLE",
+    ThreadCpuTable { slots: [ThreadCpuSlot { tid: 0, ns: 0 }; THREAD_CPU_SLOTS] },
+);
+
+/// Earliest TICKS value at which the thread table may be pruned again.
+static THREAD_CPU_PRUNE_AT: AtomicU64 = AtomicU64::new(4096);
+
+/// Last (thread, TSC) sampled on each CPU: the next tick charges the TSC
+/// delta to `CPU_ACCT_TID`.
+static CPU_ACCT_TID: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+static CPU_ACCT_TSC: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+
+/// Tick hook (every CPU): charge the TSC elapsed since this CPU's previous
+/// tick to the thread sampled then. `try_lock` only -- the tick must never
+/// block on the table.
+pub fn sample_thread_cpu(cpu: usize, tid: u64) {
+    if cpu >= CPU_ACCT_TID.len() {
+        return;
+    }
+    let now = Current::cycles();
+    let prev_tsc = CPU_ACCT_TSC[cpu].swap(now, core::sync::atomic::Ordering::Relaxed);
+    let prev_tid = CPU_ACCT_TID[cpu].swap(tid, core::sync::atomic::Ordering::Relaxed);
+    if prev_tid == 0 || prev_tsc == 0 || now <= prev_tsc {
+        return;
+    }
+    let ns = tsc_delta_ns(now, prev_tsc);
+    if ns == 0 {
+        return;
+    }
+    let idx = (prev_tid as usize) & (THREAD_CPU_SLOTS - 1);
+    if let Some(mut t) = THREAD_CPU_TABLE.try_lock() {
+        let slot = &mut t.slots[idx];
+        if slot.tid == prev_tid {
+            slot.ns = slot.ns.saturating_add(ns);
+        } else if slot.tid == 0 {
+            *slot = ThreadCpuSlot { tid: prev_tid, ns };
+        }
+    }
+}
+
+/// Clear table entries whose thread is gone. Runs at most once per 4096
+/// ticks, only from a THREAD_CPUTIME query: PROCESS_TABLE and process locks
+/// are taken in normal syscall context, never from the tick. Tids are
+/// monotonic and never reused, so entries above the snapshot's maximum tid
+/// (a thread created after the snapshot) are left alone, and `keep` (the
+/// caller) is always retained.
+fn prune_thread_cpu_if_due(keep: u64) {
+    let now = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    if now < THREAD_CPU_PRUNE_AT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    THREAD_CPU_PRUNE_AT.store(now.saturating_add(4096), core::sync::atomic::Ordering::Relaxed);
+    let procs: alloc::vec::Vec<_> = {
+        let table = crate::tasks::PROCESS_TABLE.lock();
+        table.values().cloned().collect()
+    };
+    let mut live: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(procs.len());
+    for p in procs {
+        let g = p.lock();
+        live.extend(g.threads.keys().copied());
+    }
+    live.push(keep);
+    let max_tid = live.iter().copied().max().unwrap_or(0);
+    let mut t = THREAD_CPU_TABLE.lock();
+    for slot in t.slots.iter_mut() {
+        if slot.tid != 0 && slot.tid <= max_tid && !live.contains(&slot.tid) {
+            *slot = ThreadCpuSlot { tid: 0, ns: 0 };
+        }
+    }
+}
+
+/// `CLOCK_PROCESS_CPUTIME_ID`: this process's `utime + stime`, in ns.
+pub fn process_cpu_nanos() -> u64 {
+    crate::tasks::current_thread()
+        .map(|t| {
+            let proc = t.lock().process.clone();
+            let p = proc.lock();
+            p.utime.saturating_add(p.stime).saturating_mul(1_000_000)
+        })
+        .unwrap_or(0)
+}
+
+/// `CLOCK_THREAD_CPUTIME_ID`: this thread's sampled CPU time, in ns.
+pub fn thread_cpu_nanos() -> u64 {
+    let Some(t) = crate::tasks::current_thread() else { return 0 };
+    let tid = t.lock().id;
+    prune_thread_cpu_if_due(tid);
+    let table = THREAD_CPU_TABLE.lock();
+    let slot = &table.slots[(tid as usize) & (THREAD_CPU_SLOTS - 1)];
+    if slot.tid == tid { slot.ns } else { 0 }
 }
 
 /// Busy-waits for `ms` milliseconds using a CPU spin loop.
@@ -513,151 +731,22 @@ pub fn expire_posix_timers(now: u64) {
     }
 }
 
-#[unsafe(naked)]
-pub extern "C" fn timer_interrupt_handler() {
-    naked_asm!(
-        "cld", // DF=0 kernel invariant (see SFMASK note)
-        // On entry, stack looks like:
-        // RSP+0: RIP
-        // RSP+8: CS
-        // ...
-        // We need to check if CS is User mode (CS & 3 == 3).
-        "test qword ptr [rsp + 8], 3",
-        "jz 1f",
-        "swapgs",
-        "1:",
-        "push r15",
-        "push r14",
-        "push r13",
-        "push r12",
-        "push r11",
-        "push r10",
-        "push r9",
-        "push r8",
-        "push rbp",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push rcx",
-        "push rbx",
-        "push rax",
-        "mov rdi, rsp",
-        "call timer_rust_handler",
-        "mov rsp, rax",
-        // finish_switch handoff: rsp is now on next's stack and this
-        // CPU never touches prev's stack again; enqueue prev here
-        // (alignment trampoline: rbx is callee-saved scratch, all
-        // other regs are next's to be popped below).
-        "mov rbx, rsp",
-        "and rbx, 15",
-        "sub rsp, rbx",
-        "call finish_switch",
-        "add rsp, rbx",
-        // Last-chance frame check (diag: fz_tail_check reports; empty
-        // otherwise). rdi = the CpuContext about to be popped, checked
-        // after every funnel and every mutation. All GPRs are restored
-        // from the frame below, so clobbering them here is free; rbx is
-        // callee-saved across the call.
-        "mov rdi, rsp",
-        "mov rbx, rsp",
-        "and rbx, 15",
-        "sub rsp, rbx",
-        "call fz_tail_check",
-        "add rsp, rbx",
-        "pop rax",
-        "pop rbx",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "pop rbp",
-        "pop r8",
-        "pop r9",
-        "pop r10",
-        "pop r11",
-        "pop r12",
-        "pop r13",
-        "pop r14",
-        "pop r15",
-        // Check if we are returning to User mode
-        "test qword ptr [rsp + 8], 3",
-        "jz 2f",
-        "swapgs",
-        "2:",
-        "iretq",
-    );
-}
-
-#[unsafe(naked)]
-pub extern "C" fn yield_interrupt_handler() {
-    naked_asm!(
-        "cld", // DF=0 kernel invariant (see SFMASK note)
-        "test qword ptr [rsp + 8], 3",
-        "jz 1f",
-        "swapgs",
-        "1:",
-        "push r15",
-        "push r14",
-        "push r13",
-        "push r12",
-        "push r11",
-        "push r10",
-        "push r9",
-        "push r8",
-        "push rbp",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push rcx",
-        "push rbx",
-        "push rax",
-        "mov rdi, rsp",
-        "call yield_rust_handler",
-        "mov rsp, rax",
-        // finish_switch handoff (see timer handler).
-        "mov rbx, rsp",
-        "and rbx, 15",
-        "sub rsp, rbx",
-        "call finish_switch",
-        "add rsp, rbx",
-        // Last-chance frame check (diag: fz_tail_check reports; empty
-        // otherwise). rdi = the CpuContext about to be popped, checked
-        // after every funnel and every mutation. All GPRs are restored
-        // from the frame below, so clobbering them here is free; rbx is
-        // callee-saved across the call.
-        "mov rdi, rsp",
-        "mov rbx, rsp",
-        "and rbx, 15",
-        "sub rsp, rbx",
-        "call fz_tail_check",
-        "add rsp, rbx",
-        "pop rax",
-        "pop rbx",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "pop rbp",
-        "pop r8",
-        "pop r9",
-        "pop r10",
-        "pop r11",
-        "pop r12",
-        "pop r13",
-        "pop r14",
-        "pop r15",
-        "test qword ptr [rsp + 8], 3",
-        "jz 2f",
-        "swapgs",
-        "2:",
-        "iretq",
-    );
-}
+// arch-seam: x86_64 naked interrupt entry stubs (AGENTS.md §4 frame layout).
+pub use crate::arch::x86_64::cpu::{timer_interrupt_handler, yield_interrupt_handler};
 
 
 
 #[unsafe(no_mangle)]
+/// Software-yield entry (`int 0x81`): does NOT tick or EOI. It funnels into
+/// `timer_tick_on_core`, which may switch this CPU to another thread.
+///
+/// Boundedness contract (see artifacts/coherence-audit/YIELD-WEDGE-RCA.md):
+/// the handler must either return to the interrupted thread or hand the CPU
+/// to a frame the timer can preempt again. Callers that yield with IF=0
+/// (`tasks/mm_lock.rs`, holding cli locks) rely on it; the dispatch-side
+/// enforcement lives in `smp::timer_tick_on_core_inner`.
 pub extern "C" fn yield_rust_handler(current_stack_ptr: u64) -> u64 {
+    crate::interrupts::note_vector(crate::smp::current_cpu_id() as usize, 0x81);
     // Dedicated software yield: does NOT increment TICKS or send APIC EOI
     let r = crate::smp::timer_tick_on_core(current_stack_ptr);
     verify_locks_clear("yield");
@@ -666,7 +755,8 @@ pub extern "C" fn yield_rust_handler(current_stack_ptr: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
-    let tick_start = unsafe { core::arch::x86_64::_rdtsc() };
+    crate::interrupts::note_vector(crate::smp::current_cpu_id() as usize, 0x20);
+    let tick_start = Current::cycles();
     // This CPU's LAPIC deadline just fired: disarm the rearm guard.
     crate::smp::with_cpu_state(|st| st.timer_armed_tsc = 0);
     #[cfg(feature = "prof")]
@@ -705,6 +795,13 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
                 }
             }
         }
+        // Sub-tick monotonic anchor: LAST_TICK_TSC is the whole-ms TSC
+        // boundary TICKS was just advanced to, so every rewrite lies on the
+        // same TSC->ns line (see publish_mono_anchor).
+        publish_mono_anchor(
+            LAST_TICK_TSC.load(core::sync::atomic::Ordering::Relaxed),
+            TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64 * 1_000_000,
+        );
         crate::vdso::tick_update();
         // Ferrite wheel expiry (pop due under one short lock, wake
         // lock-free). Queue-scan expiry remains as idle-service
@@ -798,7 +895,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     }
     // (xhci poll moved to idle-loop service: tick handler must
     // never block pre-EOI on the XHCI lock.)
-    crate::arch::x86_64::apic::lapic_eoi();
+    Current::irq_eoi(crate::interrupts::TIMER_INTERRUPT_ID);
     // APs rearm to the current slice end (<=4ms) instead of the 1ms
     // heartbeat — preemption still lands at slice expiry via the tick
     // handler; CPU0 keeps 1ms for vdso/net/wake_expired cadence.
@@ -813,6 +910,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             let nd = GLOBAL_NEXT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
             let now_ticks = TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64;
             let wheel_us = if nd == u64::MAX || nd <= now_ticks {
+                // arch-seam: no Arch equivalent for baseline LAPIC period in microseconds.
                 crate::arch::x86_64::apic::lapic_period_us()
             } else {
                 (((nd - now_ticks) * 1000) as u32).clamp(50, 4000)
@@ -820,9 +918,9 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             // Slice-end arming (MIN_RUN gate expiry): fire no later
             // than the armed slice end either; APs rearm to slice_end
             // alone (branch below).
-            let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
+            let slice_end = crate::smp::with_cpu_state_ref(|st| st.slice_end_tsc);
             // SAFETY: _rdtsc is a bare register read.
-            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let now_tsc = Current::cycles();
             if slice_end == 0 || slice_end <= now_tsc {
                 wheel_us
             } else {
@@ -831,10 +929,11 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
                 wheel_us.min(rem_us.clamp(50, 4000))
             }
         } else {
-            let slice_end = crate::smp::with_cpu_state(|st| st.slice_end_tsc);
+            let slice_end = crate::smp::with_cpu_state_ref(|st| st.slice_end_tsc);
             // SAFETY: _rdtsc is a bare register read.
-            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let now_tsc = Current::cycles();
             if slice_end == 0 || slice_end <= now_tsc {
+                // arch-seam: no Arch equivalent for baseline LAPIC period in microseconds.
                 crate::arch::x86_64::apic::lapic_period_us()
             } else {
                 let khz = crate::prof::tsc_khz().max(1);
@@ -843,6 +942,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
             }
         }
     };
+    // arch-seam: AGENTS.md §3 EOI -> rearm -> timer_tick_on_core sequence; takes period_us directly.
     crate::arch::x86_64::apic::lapic_timer_rearm(period_us);
     // cgroup v2 cpu.stat accounting: 1 tick = 1ms of runtime charged
     // to the running thread's cgroup (subtree sums computed at read).
@@ -853,7 +953,12 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     if let Some(t) = crate::tasks::current_thread() {
         if let Some(g) = t.try_lock() {
             let proc = g.process.clone();
+            let tid = g.id;
             drop(g);
+            // Per-thread CPU-time sample (CLOCK_THREAD_CPUTIME_ID): the TSC
+            // delta since this CPU's previous tick is charged to the thread
+            // that ran across it (try_lock only).
+            sample_thread_cpu(crate::smp::current_cpu_id() as usize, tid);
             if let Some(p) = proc.try_lock() {
                 let cg = p.cgroup.clone();
                 drop(p);
@@ -867,7 +972,7 @@ pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     // ponytail: TEMP-DIAG tick-cost census, only with dsp_verbose.
     #[cfg(feature = "dsp_verbose")]
     {
-        let dt = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(tick_start);
+        let dt = Current::cycles().saturating_sub(tick_start);
         TICK_NS_SUM.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
         TICK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut max = TICK_MAX.load(core::sync::atomic::Ordering::Relaxed);

@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use shared::memory::address::{PAGE_SIZE, PhysAddr};
 use shared::memory::allocator::FrameAllocator;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 /// Kernel-owned `struct page` record (opaque to C).
 #[repr(C)]

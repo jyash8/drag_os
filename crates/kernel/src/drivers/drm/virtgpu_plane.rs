@@ -64,15 +64,15 @@ pub struct ShadowState {
 pub const MAX_SHADOW_PAGES: usize = 2048;
 
 const SHADOW_SLOTS: usize = 4;
-static SHADOW: crate::arch::sync::spinlock::SpinLock<[ShadowState; SHADOW_SLOTS]> =
-    crate::arch::sync::spinlock::SpinLock::named(
+static SHADOW: crate::sync::spinlock::SpinLock<[ShadowState; SHADOW_SLOTS]> =
+    crate::sync::spinlock::SpinLock::named(
         "SHADOW_SCANOUT",
         [ShadowState { rid: 0, w: 0, h: 0, pages: 0 }; SHADOW_SLOTS],
     );
 
 /// Physical addresses of every shadow frame, `MAX_SHADOW_PAGES` per output.
-static SHADOW_PAGES: crate::arch::sync::spinlock::SpinLock<[[u64; MAX_SHADOW_PAGES]; SHADOW_SLOTS]> =
-    crate::arch::sync::spinlock::SpinLock::named(
+static SHADOW_PAGES: crate::sync::spinlock::SpinLock<[[u64; MAX_SHADOW_PAGES]; SHADOW_SLOTS]> =
+    crate::sync::spinlock::SpinLock::named(
         "SHADOW_PAGES",
         [[0u64; MAX_SHADOW_PAGES]; SHADOW_SLOTS],
     );
@@ -241,6 +241,230 @@ impl DamageRect {
     pub fn full_frame(w: u16, h: u16) -> Self {
         Self { x1: 0, y1: 0, x2: w, y2: h, valid: true }
     }
+}
+
+/// `struct drm_mode_rect` (`include/uapi/drm/drm_mode.h`): one element of an
+/// `FB_DAMAGE_CLIPS` blob.
+///
+/// Coordinates are framebuffer pixels, `x2`/`y2` exclusive. This is the UAPI
+/// layout (`__s32 x1, y1, x2, y2`); [`MODE_RECT_SIZE`] pins it because the blob
+/// is parsed bytewise, never as this struct. `drm-uapi` does not export it
+/// yet; move this definition there when it does.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct ModeRect {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+}
+
+/// `sizeof(struct drm_mode_rect)`.
+pub const MODE_RECT_SIZE: usize = 16;
+
+const _: () = assert!(core::mem::size_of::<ModeRect>() == MODE_RECT_SIZE);
+
+/// Cap on the rectangles accepted in one `FB_DAMAGE_CLIPS` blob.
+///
+/// Linux has no cap of its own (the blob is bounded only by the property-blob
+/// size limit); 64 is far beyond what a compositor sends per frame and keeps
+/// the per-commit work bounded. Larger blobs are rejected with `EINVAL` by the
+/// atomic parse, and [`damage_union_from_clips`] still treats them as full
+/// damage rather than trusting that validation.
+pub const MAX_DAMAGE_CLIPS: usize = 64;
+
+/// Whether a plane's damage clips describe this update.
+///
+/// Clips describe what changed relative to the buffer *already on screen*, so
+/// they are only meaningful while the plane still shows the same buffer with
+/// the same source rectangle. Linux enforces exactly these two conditions:
+/// `virtio_gpu_plane_atomic_check` sets `ignore_damage_clips` when the
+/// framebuffer changed ("uploads are done per-buffer", `virtgpu_plane.c`), and
+/// `drm_atomic_helper_damage_iter_init` discards the clips when the source
+/// rectangle changed (`!drm_rect_equals(&state->src, &old_state->src)`).
+///
+/// When this returns false the caller must use full-plane damage.
+pub fn damage_clips_usable(old: &PlaneState, new: &PlaneState) -> bool {
+    old.fb == new.fb
+        && old.src_x == new.src_x
+        && old.src_y == new.src_y
+        && old.src_w == new.src_w
+        && old.src_h == new.src_h
+}
+
+/// Parse an `FB_DAMAGE_CLIPS` blob into the union damage rectangle.
+///
+/// The blob is an array of [`ModeRect`] in framebuffer coordinates (the unit
+/// the `FB_DAMAGE_CLIPS` property is documented in). Every rectangle is
+/// intersected with the plane's source window -- `[src_x, src_x+src_w)` by
+/// `[src_y, src_y+src_h)` -- and with the framebuffer extent before it is
+/// unioned, so a user rectangle is only ever used after clamping, never
+/// verbatim for indexing or as a transfer size.
+///
+/// Returns `DamageRect::default()` (`valid == false`) when the union is
+/// empty: no clip covers a pixel, which is Linux's "no damage" answer and
+/// makes the plane update a no-op. A malformed blob (length not a multiple of
+/// [`MODE_RECT_SIZE`], or more than [`MAX_DAMAGE_CLIPS`] entries) is treated
+/// as full damage: it may transfer more than needed, never less.
+///
+/// `src_w`/`src_h` are the effective source size (the caller resolves the
+/// ABI's 0 = "full framebuffer").
+pub fn damage_union_from_clips(
+    blob: &[u8],
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    fb_w: u32,
+    fb_h: u32,
+) -> DamageRect {
+    // The source window, clipped to the framebuffer. u64 throughout:
+    // src_x + src_w can exceed u32 for a user-supplied source rectangle.
+    let rx1 = (src_x as u64).min(fb_w as u64);
+    let ry1 = (src_y as u64).min(fb_h as u64);
+    let rx2 = (src_x as u64).saturating_add(src_w as u64).min(fb_w as u64);
+    let ry2 = (src_y as u64).saturating_add(src_h as u64).min(fb_h as u64);
+
+    let full_window = || DamageRect {
+        x1: rx1.min(u16::MAX as u64) as u16,
+        y1: ry1.min(u16::MAX as u64) as u16,
+        x2: rx2.min(u16::MAX as u64) as u16,
+        y2: ry2.min(u16::MAX as u64) as u16,
+        valid: true,
+    };
+
+    if rx2 <= rx1 || ry2 <= ry1 {
+        // Empty source window: the plane covers no pixel, so nothing is
+        // damaged and the update is a no-op (Linux's empty intersection).
+        return DamageRect::default();
+    }
+    if blob.len() % MODE_RECT_SIZE != 0 || blob.len() / MODE_RECT_SIZE > MAX_DAMAGE_CLIPS {
+        return full_window();
+    }
+
+    let mut union: Option<(u64, u64, u64, u64)> = None;
+    for chunk in blob.chunks_exact(MODE_RECT_SIZE) {
+        // Little-endian i32 fields, read bytewise: the blob is a byte slice
+        // (1-aligned), so casting to `*const ModeRect` would be an unaligned
+        // read. i64 holds the full i32 range, so the clamping below cannot
+        // overflow.
+        let x1 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i64;
+        let y1 = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as i64;
+        let x2 = i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as i64;
+        let y2 = i32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) as i64;
+
+        // Clamp to the source window *and* to the non-negative quadrant
+        // before computing extents: a user rect may be i32::MIN..i32::MAX.
+        let cx1 = x1.max(rx1 as i64).max(0) as u64;
+        let cy1 = y1.max(ry1 as i64).max(0) as u64;
+        let cx2 = x2.min(rx2 as i64).max(0) as u64;
+        let cy2 = y2.min(ry2 as i64).max(0) as u64;
+        if cx2 <= cx1 || cy2 <= cy1 {
+            continue;
+        }
+        union = Some(match union {
+            None => (cx1, cy1, cx2, cy2),
+            Some(u) => (u.0.min(cx1), u.1.min(cy1), u.2.max(cx2), u.3.max(cy2)),
+        });
+    }
+
+    match union {
+        None => DamageRect::default(),
+        Some((x1, y1, x2, y2)) => {
+            let r = DamageRect {
+                x1: x1.min(u16::MAX as u64) as u16,
+                y1: y1.min(u16::MAX as u64) as u16,
+                x2: x2.min(u16::MAX as u64) as u16,
+                y2: y2.min(u16::MAX as u64) as u16,
+                valid: true,
+            };
+            if r.x2 > r.x1 && r.y2 > r.y1 {
+                r
+            } else {
+                // The union exists but lies past the u16 coordinate space this
+                // struct carries (a framebuffer wider than 65535 px). Full
+                // damage: transferring more is always safe, losing damage is
+                // not.
+                DamageRect { x1: 0, y1: 0, x2: u16::MAX, y2: u16::MAX, valid: true }
+            }
+        }
+    }
+}
+
+/// Why a legacy SETPLANE request was rejected.
+///
+/// The ioctl handler maps every variant to `EINVAL`, which is what
+/// `drm_atomic_plane_check`/`drm_atomic_helper_check_plane_state` return. The
+/// enum exists so the diagnostic names the failing rule and so the rules are
+/// unit-testable without a live device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlaneCheckError {
+    /// The source (crop) rectangle is empty or exceeds the framebuffer.
+    SrcOutsideFb,
+    /// The destination rectangle is empty or does not intersect the CRTC.
+    DstOutsideCrtc,
+}
+
+/// Validate a legacy SETPLANE geometry against the framebuffer and CRTC.
+///
+/// This is the part of `drm_atomic_plane_check` +
+/// `drm_atomic_helper_check_plane_state` that does not depend on a driver
+/// callback:
+///
+/// - the source (crop) rectangle, 16.16 fixed point, must lie inside the
+///   framebuffer. A zero component means "unset" and defaults to the full fb,
+///   which is how the apply path already treats it (`src_w == 0 -> fb_w`);
+/// - the destination rectangle must be non-empty and intersect the CRTC mode.
+///   Partially off-screen is legal -- the CRTC clips it -- but an empty
+///   intersection is not.
+///
+/// `mode` is the CRTC's current mode, or `None` when the CRTC is disabled:
+/// `can_update_disabled` is true for virtio-gpu (`virtio_gpu_plane_atomic_check`
+/// passes it), so a disabled CRTC skips the destination clip.
+pub fn check_plane_request(
+    fb_w: u32,
+    fb_h: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    crtc_x: i32,
+    crtc_y: i32,
+    crtc_w: u32,
+    crtc_h: u32,
+    mode: Option<(u32, u32)>,
+) -> Result<(), PlaneCheckError> {
+    // Source: 16.16 fixed point, in the same units as the fb extent shifted
+    // up. Computed in u64 so a malicious src_x near u32::MAX cannot wrap.
+    let eff_src_w = if src_w == 0 { (fb_w as u64) << 16 } else { src_w as u64 };
+    let eff_src_h = if src_h == 0 { (fb_h as u64) << 16 } else { src_h as u64 };
+    if eff_src_w == 0 || eff_src_h == 0 {
+        return Err(PlaneCheckError::SrcOutsideFb);
+    }
+    if src_x as u64 + eff_src_w > (fb_w as u64) << 16
+        || src_y as u64 + eff_src_h > (fb_h as u64) << 16
+    {
+        return Err(PlaneCheckError::SrcOutsideFb);
+    }
+
+    // Destination: a zero size means "the crop size", matching the apply
+    // path. A negative position is legal (the plane is clipped), but the
+    // rectangle must still cover some of the CRTC.
+    let eff_w = if crtc_w == 0 { (eff_src_w >> 16) as u32 } else { crtc_w };
+    let eff_h = if crtc_h == 0 { (eff_src_h >> 16) as u32 } else { crtc_h };
+    if eff_w == 0 || eff_h == 0 {
+        return Err(PlaneCheckError::DstOutsideCrtc);
+    }
+    if let Some((mode_w, mode_h)) = mode {
+        let left = crtc_x as i64;
+        let top = crtc_y as i64;
+        let right = left + eff_w as i64;
+        let bottom = top + eff_h as i64;
+        if right <= 0 || bottom <= 0 || left >= mode_w as i64 || top >= mode_h as i64 {
+            return Err(PlaneCheckError::DstOutsideCrtc);
+        }
+    }
+    Ok(())
 }
 
 /// Translation of `virtio_gpu_primary_plane_update()`.
@@ -772,5 +996,239 @@ mod tests {
         let a = st(Some(102), 1280, 800);
         let b = st(Some(102), 1280, 720);
         assert!(a.src_h != b.src_h, "src_h change must re-issue set_scanout");
+    }
+
+    // ── check_plane_request (SETPLANE validation) ──────────────────────────
+
+    #[test]
+    fn plane_check_accepts_full_fb() {
+        // 1280x800 fb, full crop, full destination on a 1280x800 CRTC.
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                0, 0, 1280 << 16, 800 << 16,
+                0, 0, 1280, 800,
+                Some((1280, 800)),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn plane_check_accepts_zero_src_as_full_fb() {
+        // The legacy apply path treats src_w/src_h == 0 as "the whole fb".
+        assert_eq!(
+            check_plane_request(640, 480, 0, 0, 0, 0, 0, 0, 640, 480, Some((1280, 800))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn plane_check_rejects_crop_past_fb_edge() {
+        // 100 px crop starting at x=1200 of a 1280-wide fb: 1300 > 1280.
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                1200 << 16, 0, 100 << 16, 100 << 16,
+                0, 0, 100, 100,
+                Some((1280, 800)),
+            ),
+            Err(PlaneCheckError::SrcOutsideFb)
+        );
+    }
+
+    #[test]
+    fn plane_check_rejects_overflowing_src_x() {
+        // u32 src_x near MAX must not wrap the u64 sum back into bounds.
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                u32::MAX, 0, 1 << 16, 1 << 16,
+                0, 0, 1, 1,
+                Some((1280, 800)),
+            ),
+            Err(PlaneCheckError::SrcOutsideFb)
+        );
+    }
+
+    #[test]
+    fn plane_check_rejects_empty_crop() {
+        // 0x0 fb has no pixels; even a zero (default) crop is empty.
+        assert_eq!(
+            check_plane_request(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
+            Err(PlaneCheckError::SrcOutsideFb)
+        );
+    }
+
+    #[test]
+    fn plane_check_rejects_offscreen_destination() {
+        // x starts past the CRTC's right edge.
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                0, 0, 100 << 16, 100 << 16,
+                1280, 0, 100, 100,
+                Some((1280, 800)),
+            ),
+            Err(PlaneCheckError::DstOutsideCrtc)
+        );
+        // Entirely above the CRTC (negative y, height shorter than |y|).
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                0, 0, 100 << 16, 100 << 16,
+                0, -200, 100, 100,
+                Some((1280, 800)),
+            ),
+            Err(PlaneCheckError::DstOutsideCrtc)
+        );
+    }
+
+    #[test]
+    fn plane_check_accepts_partially_offscreen_destination() {
+        // Overlapping the CRTC edge is legal: the CRTC clips.
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                0, 0, 100 << 16, 100 << 16,
+                -50, -50, 100, 100,
+                Some((1280, 800)),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn plane_check_rejects_empty_destination() {
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                0, 0, 0, 0,
+                0, 0, 0, 0,
+                None,
+            ),
+            Ok(()) // zero src defaults to the full fb, zero dst to the crop
+        );
+        assert_eq!(
+            check_plane_request(1280, 800, 0, 0, 0, 0, 0, 0, 0, 0, Some((0, 0))),
+            Err(PlaneCheckError::DstOutsideCrtc)
+        );
+    }
+
+    #[test]
+    fn plane_check_skips_crtc_clip_when_disabled() {
+        // No mode (CRTC disabled): can_update_disabled skips the clip.
+        assert_eq!(
+            check_plane_request(
+                1280, 800,
+                0, 0, 1280 << 16, 800 << 16,
+                i32::MAX, i32::MAX, 10, 10,
+                None,
+            ),
+            Ok(())
+        );
+    }
+
+    // ── FB_DAMAGE_CLIPS (damage_union_from_clips / damage_clips_usable) ────
+
+    fn clip_bytes(rects: &[(i32, i32, i32, i32)]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for &(x1, y1, x2, y2) in rects {
+            v.extend_from_slice(&x1.to_le_bytes());
+            v.extend_from_slice(&y1.to_le_bytes());
+            v.extend_from_slice(&x2.to_le_bytes());
+            v.extend_from_slice(&y2.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn damage_empty_blob_is_no_damage() {
+        let d = damage_union_from_clips(&[], 0, 0, 1280, 800, 1280, 800);
+        assert!(!d.valid);
+    }
+
+    #[test]
+    fn damage_all_empty_rects_is_no_damage() {
+        // Zero-area and inverted rectangles damage nothing.
+        let b = clip_bytes(&[(10, 10, 10, 20), (5, 5, 4, 6)]);
+        assert!(!damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800).valid);
+    }
+
+    #[test]
+    fn damage_single_rect_exact() {
+        let b = clip_bytes(&[(100, 50, 200, 150)]);
+        let d = damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800);
+        assert!(d.valid);
+        assert_eq!((d.x1, d.y1, d.x2, d.y2), (100, 50, 200, 150));
+    }
+
+    #[test]
+    fn damage_clips_to_source_window() {
+        // Source crops (100,100)-(300,300); a clip spanning the whole fb comes
+        // back as the source window, still in framebuffer coordinates.
+        let b = clip_bytes(&[(0, 0, 1280, 800)]);
+        let d = damage_union_from_clips(&b, 100, 100, 200, 200, 1280, 800);
+        assert_eq!((d.x1, d.y1, d.x2, d.y2), (100, 100, 300, 300));
+    }
+
+    #[test]
+    fn damage_negative_and_overflowing_rects_are_clamped() {
+        let b = clip_bytes(&[(i32::MIN, i32::MIN, i32::MAX, i32::MAX)]);
+        let d = damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800);
+        assert_eq!((d.x1, d.y1, d.x2, d.y2), (0, 0, 1280, 800));
+    }
+
+    #[test]
+    fn damage_rects_outside_the_window_are_dropped() {
+        let b = clip_bytes(&[(-50, -50, -10, -10), (2000, 2000, 2100, 2100)]);
+        assert!(!damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800).valid);
+    }
+
+    #[test]
+    fn damage_union_is_bounding_box() {
+        let b = clip_bytes(&[(10, 10, 20, 20), (100, 100, 110, 110)]);
+        let d = damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800);
+        assert_eq!((d.x1, d.y1, d.x2, d.y2), (10, 10, 110, 110));
+    }
+
+    #[test]
+    fn damage_malformed_blob_is_full_damage() {
+        // A trailing partial drm_mode_rect: cannot be trusted, so do not
+        // silently ignore it.
+        let b = [0u8; MODE_RECT_SIZE + 3];
+        let d = damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800);
+        assert!(d.valid);
+        assert_eq!((d.x1, d.y1, d.x2, d.y2), (0, 0, 1280, 800));
+    }
+
+    #[test]
+    fn damage_too_many_clips_is_full_damage() {
+        let rects = [(0i32, 0, 1, 1); MAX_DAMAGE_CLIPS + 1];
+        let b = clip_bytes(&rects);
+        let d = damage_union_from_clips(&b, 0, 0, 1280, 800, 1280, 800);
+        assert_eq!((d.x1, d.y1, d.x2, d.y2), (0, 0, 1280, 800));
+    }
+
+    #[test]
+    fn damage_empty_source_window_is_no_damage() {
+        // src starts past the fb edge: the plane shows nothing.
+        let b = clip_bytes(&[(0, 0, 1280, 800)]);
+        assert!(!damage_union_from_clips(&b, 1280, 0, 100, 100, 1280, 800).valid);
+    }
+
+    #[test]
+    fn damage_clips_usable_only_for_same_buffer_and_crop() {
+        let a = st(Some(7), 1280, 800);
+        let mut same = a;
+        assert!(damage_clips_usable(&a, &same));
+        same.fb = Some(8);
+        assert!(!damage_clips_usable(&a, &same));
+        let mut moved = a;
+        moved.src_x = 1;
+        assert!(!damage_clips_usable(&a, &moved));
+        let mut resized = a;
+        resized.src_w = 640;
+        assert!(!damage_clips_usable(&a, &resized));
     }
 }

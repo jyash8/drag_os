@@ -1,7 +1,7 @@
 use core::fmt::{self, Write};
 
 use crate::{
-    arch::sync::{lazy::Lazy, spinlock::SpinLock},
+    sync::{lazy::Lazy, spinlock::SpinLock},
     drivers::serial::{COM1, SerialPort},
 };
 

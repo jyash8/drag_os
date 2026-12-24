@@ -9,7 +9,7 @@ use shared::{
 };
 
 use crate::{
-    arch::x86_64::cpu::read_cr3,
+    arch::{Arch, Current},
     memory::{space::mapper_for, FRAME_ALLOCATOR},
 };
 
@@ -24,7 +24,7 @@ pub fn map_device_memory(phys: PhysAddr, len: usize) -> Result<VirtAddr, AllocEr
         return Err(AllocError::InvalidAlignment);
     }
     let virt = KERNEL_MMIO_BASE + MMIO_NEXT.fetch_add(len, Ordering::SeqCst);
-    let mut mapper = mapper_for(read_cr3());
+    let mut mapper = mapper_for(Current::root());
 
     let flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
@@ -44,6 +44,6 @@ pub fn map_device_memory(phys: PhysAddr, len: usize) -> Result<VirtAddr, AllocEr
 
 pub fn unmap_device_memory(virt: VirtAddr, len: usize) {
     let len = (len as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let mut mapper = mapper_for(read_cr3());
+    let mut mapper = mapper_for(Current::root());
     let _ = mapper.unmap_range(virt, len as usize);
 }

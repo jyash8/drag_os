@@ -47,7 +47,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::tasks::{Process, ProcessStatus, Thread, ThreadHandle};
 
 pub mod syscalls;

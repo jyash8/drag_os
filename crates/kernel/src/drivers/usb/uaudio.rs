@@ -22,10 +22,18 @@
 //! a rate the device refuses is `EIO` - the stream is never silently played at
 //! another rate.
 //!
+//! Feedback endpoints of asynchronous isochronous OUT endpoints are parsed
+//! ([`FeedbackEp`]), and the fixed-point sample they carry is decoded and
+//! turned into the next packet length ([`feedback_q16`],
+//! [`feedback_packet_bytes`]). The xHCI isoc engine still submits a fixed
+//! packet length per TRB (`xhci.rs:1012-1045`), so the adjusted length cannot
+//! be applied yet: playback keeps the rate-derived fixed pacing and the
+//! needed engine hook is stated in `artifacts/ports/UAUDIO-COMPLETE.md`.
+//!
 //! Known transport limits (the xHCI isoc engine lives outside this module):
 //! the per-packet length is a fixed integer, so a rate whose bytes-per-packet
 //! is fractional (44100 Hz at 1 ms packets is 176.4 bytes) drifts slightly
-//! against the device clock; there is no feedback-endpoint support. And when
+//! against the device clock unless a feedback endpoint corrects it. And when
 //! the ALSA ring size is not a multiple of the packet length the engine sends
 //! one short packet per ring wrap. Both are reported, not hidden.
 
@@ -35,7 +43,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::errno::*;
 
 use super::xhci::{self, Xhci};
@@ -87,9 +95,17 @@ const EP_ATTR_ISOC: u8 = 0x01;
 /// bmAttributes bits 4:5 - 0 is a data endpoint, 1 feedback, 2 implicit
 /// feedback data. Only data endpoints are programmed.
 const EP_USAGE_MASK: u8 = 0x30;
+/// Usage value 1: an IN endpoint carrying the rate feedback word.
+const EP_USAGE_FEEDBACK: u8 = 0x10;
+/// Usage value 2: the data endpoint itself carries the feedback word.
+const EP_USAGE_IMPLICIT_FB: u8 = 0x20;
+
+// CS_ENDPOINT descriptor subtypes (UAC1 §4.3.2.5, UAC2 §4.7.2).
+const CS_EP_GENERAL: u8 = 0x01;
+const CS_EP_FEEDBACK: u8 = 0x02;
 
 // Terminal types (UAC1 Table A-2 / UAC2 Table A-1).
-const TT_SPEAKER: u16 = 0x0101;
+const TT_SPEAKER: u16 = 0x0301;
 const TT_HEADPHONES: u16 = 0x0302;
 const TT_MICROPHONE: u16 = 0x0201;
 
@@ -102,6 +118,9 @@ const CS_VOLUME: u16 = 0x02;
 // (SET_CUR=0x01, GET_CUR=0x81); UAC2 uses one code with the direction in
 // bmRequestType (CUR=0x01, RANGE=0x02).
 const UAC1_GET_CUR: u8 = 0x81;
+const UAC1_GET_MIN: u8 = 0x82;
+const UAC1_GET_MAX: u8 = 0x83;
+const UAC1_GET_RES: u8 = 0x84;
 const UAC2_GET_CUR: u8 = 0x01;
 const UAC2_GET_RANGE: u8 = 0x02;
 const SET_CUR: u8 = 0x01;
@@ -224,6 +243,28 @@ fn packets_per_sec(speed: u32, interval: u8) -> u32 {
     }
 }
 
+/// Decode one USB-audio feedback sample into Q16.16 samples per packet.
+///
+/// UAC1 (USB Audio 1.0 §3.7.2.2) sends an unsigned 10.14 fixed-point value in
+/// 3 little-endian bytes; UAC2 (USB Audio 2.0 §2.3.1.1, USB 2.0 §5.12.4.2)
+/// sends 16.16 in 4 little-endian bytes. The value is the device's absolute
+/// consumption rate in samples per service interval, not a correction to the
+/// nominal rate. Zero is not a legal rate (a device whose clock is not locked
+/// may still send it), so it is rejected and the caller keeps pacing.
+fn feedback_q16(uac2: bool, raw: &[u8]) -> Option<u32> {
+    let v = if uac2 { le32(raw, 0)? } else { le24(raw, 0)? << 2 };
+    (v != 0).then_some(v)
+}
+
+/// Packet length in bytes for one feedback sample: Q16.16 samples per packet
+/// times the frame size, clamped to the endpoint's wMaxPacketSize span. A
+/// rate below one frame still submits one byte so the packet is never empty
+/// (an empty isoc TRB would be a zero-length packet, not a pace).
+fn feedback_packet_bytes(q16: u32, frame_bytes: usize, max_packet: usize) -> usize {
+    let bytes = ((q16 as u64) * (frame_bytes as u64)) >> 16;
+    (bytes as usize).clamp(1, max_packet.max(1))
+}
+
 /// One terminal described by an AudioControl descriptor.
 #[derive(Clone, Copy)]
 struct Terminal {
@@ -237,13 +278,49 @@ struct Terminal {
     channels: u8,
 }
 
-/// One Feature Unit: `source` -> `id`, with the master-channel control bits
-/// (bit 0 mute, bit 1 volume for both UAC1 and UAC2).
-#[derive(Clone, Copy)]
+/// One Feature Unit: `source` -> `id`, with one bmaControls word per channel
+/// entry. Index 0 is the master channel, index k is channel k (1-based); bit 0
+/// is mute and bit 1 is volume in both UAC1 and UAC2.
+#[derive(Clone)]
 struct FeatureUnit {
     id: u8,
     source: u8,
-    master: u32,
+    controls: Vec<u32>,
+}
+
+impl FeatureUnit {
+    /// Master-channel control bits (0 when the descriptor omitted them).
+    fn master(&self) -> u32 {
+        self.controls.first().copied().unwrap_or(0)
+    }
+    /// Control bits of one channel entry (0 for the master entry).
+    fn channel(&self, ch: usize) -> u32 {
+        self.controls.get(ch).copied().unwrap_or(0)
+    }
+}
+
+/// The feedback endpoint of an asynchronous isochronous OUT stream. It is an
+/// IN endpoint (bmAttributes bits 4:5 = 1) that returns one fixed-point rate
+/// sample per service interval; the data endpoint's packet length follows it.
+#[derive(Clone, Copy)]
+struct FeedbackEp {
+    /// Endpoint address (IN).
+    addr: u8,
+    /// wMaxPacketSize raw (bits 10:0 size, bits 12:11 extra transactions).
+    mps: u16,
+    /// bInterval of the feedback endpoint itself.
+    interval: u8,
+    /// CS_ENDPOINT Feedback Descriptor bRefresh (0 = not described).
+    refresh: u8,
+    /// CS_ENDPOINT Feedback Descriptor bSynchAddress.
+    sync: u8,
+}
+
+impl FeedbackEp {
+    /// Bytes of one feedback sample: UAC1 10.14 is 3 bytes, UAC2 16.16 is 4.
+    fn sample_bytes(&self, uac2: bool) -> usize {
+        if uac2 { 4 } else { 3 }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -286,6 +363,10 @@ struct AsStream {
     dir_in: bool,
     mps: u16,
     interval: u8,
+    /// Feedback endpoint of an asynchronous OUT stream (None = fixed pacing).
+    fb: Option<FeedbackEp>,
+    /// The data endpoint itself carries the feedback word (usage 2).
+    implicit_fb: bool,
 }
 
 impl AsStream {
@@ -308,6 +389,8 @@ impl AsStream {
             dir_in: false,
             mps: 0,
             interval: 1,
+            fb: None,
+            implicit_fb: false,
         }
     }
     fn mult(&self) -> u8 {
@@ -570,22 +653,36 @@ fn parse_config(cfg: &[u8]) -> Option<Scan> {
                     }
                     Some(AC_FEATURE_UNIT) => {
                         if let (Some(id), Some(src)) = (d.get(3).copied(), d.get(4).copied()) {
-                            let master = if scan.version >= 0x0200 {
-                                le32(d, 5).unwrap_or(0)
-                            } else {
+                            let mut controls: Vec<u32> = Vec::new();
+                            if scan.version >= 0x0200 {
+                                // UAC2: a 32-bit bmaControls word for the
+                                // master channel and every channel, starting
+                                // at d[5]; iFeature is the last byte.
+                                for k in 0..((dlen.saturating_sub(6)) / 4).min(33) {
+                                    controls.push(le32(d, 5 + 4 * k).unwrap_or(0));
+                                }
+                            } else if let Some(size) =
+                                d.get(5).map(|s| (*s as usize).min(4))
+                            {
                                 // UAC1: bControlSize at d[5], then one
-                                // bmaControls entry per channel; the first is
-                                // the master channel.
-                                let size = d.get(5).copied().unwrap_or(0).min(4) as usize;
-                                let mut v = 0u32;
-                                for k in 0..size {
-                                    if let Some(b) = d.get(6 + k) {
-                                        v |= (*b as u32) << (8 * k);
+                                // bmaControls entry per channel plus the
+                                // master, starting at d[6]; iFeature is the
+                                // last byte.
+                                if size > 0 {
+                                    for k in 0..((dlen.saturating_sub(7)) / size).min(33) {
+                                        let mut bits = 0u32;
+                                        for b in 0..size {
+                                            if let Some(x) = d.get(6 + k * size + b) {
+                                                bits |= (*x as u32) << (8 * b);
+                                            }
+                                        }
+                                        controls.push(bits);
                                     }
                                 }
-                                v
-                            };
-                            scan.feature_units.push(FeatureUnit { id, source: src, master });
+                            }
+                            if !controls.is_empty() {
+                                scan.feature_units.push(FeatureUnit { id, source: src, controls });
+                            }
                         }
                     }
                     Some(AC_CLOCK_SOURCE) => {
@@ -703,24 +800,50 @@ fn parse_config(cfg: &[u8]) -> Option<Scan> {
                     let addr = d[2];
                     let attr = d[3];
                     let usage = attr & EP_USAGE_MASK;
-                    // First isochronous *data* endpoint of the setting: the
-                    // feedback endpoint (usage 1) is not a PCM pipe and must
-                    // never overwrite the data endpoint.
-                    if attr & 0x03 == EP_ATTR_ISOC && usage == 0 && s.ep == 0 {
-                        s.ep = addr;
-                        s.dir_in = addr & 0x80 != 0;
-                        s.mps = le16(d, 4).unwrap_or(0);
-                        s.interval = d[6];
+                    if attr & 0x03 == EP_ATTR_ISOC {
+                        match usage {
+                            // Feedback endpoint: an IN pipe carrying the
+                            // device's rate sample. It is not a PCM pipe and
+                            // must never overwrite the data endpoint.
+                            EP_USAGE_FEEDBACK => {
+                                let mps = le16(d, 4).unwrap_or(0);
+                                let interval = d[6];
+                                let (refresh, sync) =
+                                    s.fb.map(|f| (f.refresh, f.sync)).unwrap_or((0, 0));
+                                s.fb = Some(FeedbackEp { addr, mps, interval, refresh, sync });
+                            }
+                            // Implicit feedback: the data endpoint's packets
+                            // carry the rate sample after the audio payload.
+                            EP_USAGE_IMPLICIT_FB => s.implicit_fb = true,
+                            // First isochronous data endpoint of the setting.
+                            _ => {
+                                if s.ep == 0 {
+                                    s.ep = addr;
+                                    s.dir_in = addr & 0x80 != 0;
+                                    s.mps = le16(d, 4).unwrap_or(0);
+                                    s.interval = d[6];
+                                }
+                            }
+                        }
                     }
                 }
             }
             DESC_CS_ENDPOINT if cur_class == IFACE_CLASS_AUDIO => {
                 if let Some(s) = cur_as.as_mut() {
-                    // CS_ENDPOINT general: bDescriptorSubtype d[2] == 1,
-                    // bmAttributes d[3]. UAC1 bit 0 is the sampling-frequency
-                    // control; UAC2 keeps the rate control on the clock.
-                    if d.get(2).copied() == Some(1) {
-                        s.ep_attr = d.get(3).copied().unwrap_or(0);
+                    match d.get(2).copied() {
+                        // CS_ENDPOINT general: bmAttributes d[3]. UAC1 bit 0
+                        // is the sampling-frequency control; UAC2 keeps the
+                        // rate control on the clock.
+                        Some(CS_EP_GENERAL) => s.ep_attr = d.get(3).copied().unwrap_or(0),
+                        // CS_ENDPOINT feedback: bRefresh d[3],
+                        // bSynchAddress d[4].
+                        Some(CS_EP_FEEDBACK) => {
+                            if let Some(fb) = s.fb.as_mut() {
+                                fb.refresh = d.get(3).copied().unwrap_or(0);
+                                fb.sync = d.get(4).copied().unwrap_or(0);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -772,6 +895,12 @@ struct StreamInfo {
     /// UAC2 clock source (0 in UAC1).
     clock_id: u8,
     terminal_type: u16,
+    /// Feedback endpoint of an asynchronous OUT stream (None = fixed pacing).
+    fb: Option<FeedbackEp>,
+    /// The OUT data endpoint itself carries the feedback word.
+    implicit_fb: bool,
+    /// UAC2 (16.16 feedback) rather than UAC1 (10.14).
+    uac2: bool,
 }
 
 impl StreamInfo {
@@ -780,6 +909,16 @@ impl StreamInfo {
     }
     fn frame_bytes(&self) -> usize {
         self.channels as usize * self.subframe as usize
+    }
+    /// Packet length for the next OUT packet from one raw feedback sample.
+    /// `None` when the stream has no feedback endpoint (fixed pacing stays)
+    /// or the sample is malformed (zero rate). Clamped to wMaxPacketSize.
+    fn next_packet_bytes(&self, raw: &[u8]) -> Option<usize> {
+        if self.fb.is_none() && !self.implicit_fb {
+            return None;
+        }
+        let q = feedback_q16(self.uac2, raw)?;
+        Some(feedback_packet_bytes(q, self.frame_bytes(), self.max_packet_bytes()))
     }
     /// Smallest useful ALSA period: one packet, at least the floor, rounded
     /// up to a whole frame.
@@ -1024,6 +1163,9 @@ fn make_stream(
         rate_now,
         clock_id,
         terminal_type,
+        fb: s.fb,
+        implicit_fb: s.implicit_fb,
+        uac2: scan.version >= 0x0200,
     })
 }
 
@@ -1035,6 +1177,9 @@ pub struct UacParams {
     iface_ac: u8,
     feature_unit: u8,
     feature_controls: u32,
+    /// Feature Unit controls reduced to mixer elements (see
+    /// [`UacMixerControl`]); empty when the function has no Feature Unit.
+    mixer: Vec<UacMixerControl>,
     out: Option<StreamInfo>,
     in_: Option<StreamInfo>,
 }
@@ -1088,6 +1233,7 @@ pub(crate) fn attach(hc: &mut Xhci, slot: u8, speed: u32, cfg: &[u8]) -> Option<
         iface_ac: scan.ac_iface,
         feature_unit: 0,
         feature_controls: 0,
+        mixer: Vec::new(),
         out: None,
         in_: None,
     };
@@ -1137,6 +1283,23 @@ pub(crate) fn attach(hc: &mut Xhci, slot: u8, speed: u32, cfg: &[u8]) -> Option<
                         alloc::format!(" {:?}", info.rates)
                     }
                 );
+                if let Some(fb) = info.fb {
+                    crate::dprintln!(
+                        "[USB-AUDIO] slot {}: playback feedback ep {:#x} mps {} interval {} refresh {} sync {:#x} ({} fixed-point)",
+                        slot,
+                        fb.addr,
+                        fb.mps & 0x07FF,
+                        fb.interval,
+                        fb.refresh,
+                        fb.sync,
+                        if info.uac2 { "16.16" } else { "10.14" }
+                    );
+                } else if info.implicit_fb {
+                    crate::dprintln!(
+                        "[USB-AUDIO] slot {}: playback uses implicit feedback in the data endpoint",
+                        slot
+                    );
+                }
                 params.out = Some(info);
             }
         }
@@ -1181,28 +1344,265 @@ pub(crate) fn attach(hc: &mut Xhci, slot: u8, speed: u32, cfg: &[u8]) -> Option<
         }
     }
 
-    finish_params(&scan, params)
+    finish_params(hc, &scan, params)
 }
 
-/// Pick the Feature Unit that belongs to the playback (else capture) path and
-/// attach it to the parameters. Returns `None` only when neither stream could
-/// be configured.
-fn finish_params(scan: &Scan, mut params: UacParams) -> Option<UacParams> {
+/// Attach the Feature Units on the configured paths to the parameters, both
+/// as the legacy master init pair and as the ALSA mixer model. Returns `None`
+/// only when neither stream could be configured.
+fn finish_params(hc: &mut Xhci, scan: &Scan, mut params: UacParams) -> Option<UacParams> {
     if params.out.is_none() && params.in_.is_none() {
         return None;
     }
-    let link = params
-        .out
-        .as_ref()
-        .map(|s| s.terminal_link)
-        .or_else(|| params.in_.as_ref().map(|s| s.terminal_link));
-    if let Some(l) = link {
-        if let Some(f) = scan.feature_on_path(l) {
+    let uac2 = params.version >= 0x0200;
+    // Extract (terminal link, terminal type) first: the mixer push below
+    // needs `&mut params`, so no borrow of params may stay alive across it.
+    let paths: [(bool, Option<(u8, u16)>); 2] = [
+        (false, params.out.as_ref().map(|s| (s.terminal_link, s.terminal_type))),
+        (true, params.in_.as_ref().map(|s| (s.terminal_link, s.terminal_type))),
+    ];
+    for (dir_in, path) in paths {
+        let Some((link, terminal_type)) = path else { continue };
+        let Some(f) = scan.feature_on_path(link) else { continue };
+        if params.feature_unit == 0 {
             params.feature_unit = f.id;
-            params.feature_controls = f.master;
+            params.feature_controls = f.master();
         }
+        push_feature_controls(
+            hc,
+            params.slot,
+            params.iface_ac,
+            uac2,
+            f,
+            terminal_type,
+            dir_in,
+            &mut params.mixer,
+        );
     }
     Some(params)
+}
+
+// ── Feature Unit mixer ─────────────────────────────────────────────────────
+
+/// Fallback volume span when the device refuses its own range query:
+/// -96 dB .. 0 dB in 1/256 dB units.
+const VOLUME_FALLBACK: (i32, i32) = (-0x6000, 0);
+
+/// One Feature Unit control reduced to what an ALSA mixer element needs.
+///
+/// `sound/ctl.rs`'s `ElementKind` is a closed enum with no USB-audio variant
+/// (ctl.rs:148-182), so these controls cannot be attached to
+/// `Card::elements` from this module. They are indexed in [`UAC_CONTROLS`]
+/// and reachable through [`feature_ctl_read`]/[`feature_ctl_write`]; the
+/// exact ctl.rs wiring is in `artifacts/ports/UAUDIO-COMPLETE.md`.
+#[derive(Clone, Copy)]
+pub struct UacMixerControl {
+    /// ALSA element name ("PCM Playback Volume", ...).
+    pub name: &'static str,
+    /// ALSA element index: 0 = master channel, k = channel k.
+    pub index: u32,
+    slot: u8,
+    ac_iface: u8,
+    uac2: bool,
+    unit: u8,
+    channel: u8,
+    /// Control selector: CS_MUTE or CS_VOLUME.
+    selector: u16,
+    switch: bool,
+    /// Value bounds (1/256 dB for volume, 0..=1 for mute).
+    pub min: i32,
+    pub max: i32,
+}
+
+impl UacMixerControl {
+    /// wValue = control selector << 8 | channel number (0 is the master
+    /// channel; UAC1 §4.2.2.5, UAC2 §5.2.2.4).
+    fn w_value(&self) -> u16 {
+        (self.selector << 8) | self.channel as u16
+    }
+    /// wIndex = entity id << 8 | interface number (the AudioControl
+    /// interface here; the unit lives on it).
+    fn w_index(&self) -> u16 {
+        ((self.unit as u16) << 8) | self.ac_iface as u16
+    }
+    /// One GET_CUR. UAC1 puts the direction in bRequest (0x81), UAC2 in
+    /// bmRequestType (0xA1) with bRequest 0x01.
+    fn read(&self) -> Option<i32> {
+        let len: usize = if self.switch { 1 } else { 2 };
+        let mut buf = [0u8; 2];
+        if !xhci::ctrl_xfer_sync(
+            self.slot,
+            0xA1,
+            if self.uac2 { UAC2_GET_CUR } else { UAC1_GET_CUR },
+            self.w_value(),
+            self.w_index(),
+            len as u16,
+            &mut buf[..len],
+        ) {
+            return None;
+        }
+        Some(if self.switch { buf[0] as i32 } else { i16::from_le_bytes(buf) as i32 })
+    }
+    /// One SET_CUR, clamped to the element bounds. Mute is one byte; volume
+    /// is a signed 16-bit 1/256 dB value in both UAC1 and UAC2.
+    fn write(&self, value: i32) -> bool {
+        let v = value.clamp(self.min, self.max);
+        let mut buf = [0u8; 2];
+        let len: usize = if self.switch {
+            buf[0] = (v != 0) as u8;
+            1
+        } else {
+            buf = (v as i16).to_le_bytes();
+            2
+        };
+        xhci::ctrl_xfer_sync(
+            self.slot,
+            0x21,
+            SET_CUR,
+            self.w_value(),
+            self.w_index(),
+            len as u16,
+            &mut buf[..len],
+        )
+    }
+}
+
+/// Feature Unit controls of every registered USB audio device, indexed by the
+/// `index` a USB-audio `ElementKind` variant would carry. Appended once per
+/// card at registration, so indices are stable for the kernel's lifetime.
+static UAC_CONTROLS: SpinLock<Vec<UacMixerControl>> = SpinLock::new(Vec::new());
+
+/// Read mixer control `index` (the value a USB-audio `ElementKind::read`
+/// would report). 0 for an unknown index or a failed USB request - the same
+/// absent-device contract as the HDA jack and virtio control arms
+/// (ctl.rs:297-315).
+pub fn feature_ctl_read(index: u32) -> i32 {
+    // Copy out under the registry lock, then drop it before the USB
+    // transfer (lock order: no spinlock held across a device round trip).
+    let c = { UAC_CONTROLS.lock().get(index as usize).copied() };
+    c.and_then(|c| c.read()).unwrap_or(0)
+}
+
+/// Write mixer control `index`. `ENODEV` for an unknown index, `EIO` when the
+/// device rejects the class request.
+pub fn feature_ctl_write(index: u32, value: i32) -> KResult<()> {
+    let c = { UAC_CONTROLS.lock().get(index as usize).copied() }.ok_or(ENODEV)?;
+    if c.write(value) {
+        Ok(())
+    } else {
+        Err(EIO)
+    }
+}
+
+/// ALSA element names for one Feature Unit: the terminal type decides the
+/// prefix (as in Linux's `usb_audio` mixer), the direction decides playback
+/// vs capture.
+fn mixer_names(terminal_type: u16, dir_in: bool) -> (&'static str, &'static str) {
+    match (dir_in, terminal_type) {
+        (false, TT_HEADPHONES) => ("Headphone Playback Volume", "Headphone Playback Switch"),
+        (false, TT_SPEAKER) => ("Speaker Playback Volume", "Speaker Playback Switch"),
+        (true, TT_MICROPHONE) => ("Mic Capture Volume", "Mic Capture Switch"),
+        (true, _) => ("PCM Capture Volume", "PCM Capture Switch"),
+        _ => ("PCM Playback Volume", "PCM Playback Switch"),
+    }
+}
+
+/// Volume bounds (1/256 dB) of one Feature Unit channel: GET_MIN/GET_MAX for
+/// UAC1, GET_RANGE for UAC2. `None` when the device refuses the request.
+fn volume_range(
+    hc: &mut Xhci,
+    slot: u8,
+    ac_iface: u8,
+    unit: u8,
+    channel: u8,
+    uac2: bool,
+) -> Option<(i32, i32)> {
+    let index = ((unit as u16) << 8) | ac_iface as u16;
+    let wvalue = (CS_VOLUME << 8) | channel as u16;
+    if uac2 {
+        // wNumSubRanges (2 bytes) then one (MIN, MAX, RES) triple of
+        // signed 16-bit 1/256 dB values.
+        let mut buf = [0u8; 8];
+        if !hc.ctrl_xfer(slot, 0xA1, UAC2_GET_RANGE, wvalue, index, 8, &mut buf) {
+            return None;
+        }
+        if u16::from_le_bytes([buf[0], buf[1]]) == 0 {
+            return None;
+        }
+        let min = i16::from_le_bytes([buf[2], buf[3]]) as i32;
+        let max = i16::from_le_bytes([buf[4], buf[5]]) as i32;
+        (max >= min).then_some((min, max))
+    } else {
+        let mut lo = [0u8; 2];
+        let mut hi = [0u8; 2];
+        if !hc.ctrl_xfer(slot, 0xA1, UAC1_GET_MIN, wvalue, index, 2, &mut lo)
+            || !hc.ctrl_xfer(slot, 0xA1, UAC1_GET_MAX, wvalue, index, 2, &mut hi)
+        {
+            return None;
+        }
+        let min = i16::from_le_bytes(lo) as i32;
+        let max = i16::from_le_bytes(hi) as i32;
+        (max >= min).then_some((min, max))
+    }
+}
+
+/// One Feature Unit's per-channel controls appended to `out` (master entry
+/// first, then channels 1.. in descriptor order).
+fn push_feature_controls(
+    hc: &mut Xhci,
+    slot: u8,
+    ac_iface: u8,
+    uac2: bool,
+    f: &FeatureUnit,
+    terminal_type: u16,
+    dir_in: bool,
+    out: &mut Vec<UacMixerControl>,
+) {
+    let (vol_name, switch_name) = mixer_names(terminal_type, dir_in);
+    // One range query per selector: channels of one Feature Unit share the
+    // dB scale in practice, and this bounds enumeration to at most two
+    // request pairs instead of two per channel.
+    let mut vol_range: Option<(i32, i32)> = None;
+    let mut range_queried = false;
+    for ch in 0..f.controls.len().min(33) {
+        let bits = f.channel(ch);
+        let channel = ch as u8;
+        if bits & 0x1 != 0 {
+            out.push(UacMixerControl {
+                name: switch_name,
+                index: channel as u32,
+                slot,
+                ac_iface,
+                uac2,
+                unit: f.id,
+                channel,
+                selector: CS_MUTE,
+                switch: true,
+                min: 0,
+                max: 1,
+            });
+        }
+        if bits & 0x2 != 0 {
+            if !range_queried {
+                range_queried = true;
+                vol_range = volume_range(hc, slot, ac_iface, f.id, channel, uac2);
+            }
+            let (min, max) = vol_range.unwrap_or(VOLUME_FALLBACK);
+            out.push(UacMixerControl {
+                name: vol_name,
+                index: channel as u32,
+                slot,
+                ac_iface,
+                uac2,
+                unit: f.id,
+                channel,
+                selector: CS_VOLUME,
+                switch: false,
+                min,
+                max,
+            });
+        }
+    }
 }
 
 // ── PCM backends ───────────────────────────────────────────────────────────
@@ -1245,6 +1645,14 @@ impl UacPlayback {
     }
     fn rate_caps(&self) -> (u32, u32, u32) {
         rate_caps(&self.info.rates, self.info.continuous, self.info.rate_ctl)
+    }
+    /// Packet length for one raw feedback sample, clamped to wMaxPacketSize.
+    /// `None` without a feedback endpoint (fixed pacing) or on a malformed
+    /// sample. The xHCI isoc engine does not call this yet: it submits a fixed
+    /// packet length, so the value is advisory until the hook documented in
+    /// `artifacts/ports/UAUDIO-COMPLETE.md` exists.
+    fn next_packet_bytes(&self, raw: &[u8]) -> Option<usize> {
+        self.info.next_packet_bytes(raw)
     }
 }
 
@@ -1295,10 +1703,20 @@ impl Backend for UacPlayback {
         }
         // Bytes the device consumes per packet at this rate. A fixed integer
         // cannot represent a fractional value (44100 * 4 / 1000 = 176.4), so
-        // the floor is used and the residual drift is the documented limit.
+        // the floor is used; with a feedback endpoint the device-corrected
+        // length would replace it (see `next_packet_bytes`), without one the
+        // residual drift is the documented limit.
         let packet = (s.rate as u64 * s.frame_bytes as u64 / i.pps as u64) as usize;
         if packet == 0 || packet > i.max_packet_bytes() {
             return Err(EINVAL);
+        }
+        if i.fb.is_some() || i.implicit_fb {
+            crate::dprintln!(
+                "[USB-AUDIO] slot {}: OUT has {}feedback; pacing fixed at {} bytes/packet until xhci varies packet length",
+                self.slot,
+                if i.implicit_fb { "implicit " } else { "" },
+                packet
+            );
         }
         // Program the device rate first: a device that rejects it must not be
         // silently played at another rate.
@@ -1642,6 +2060,16 @@ fn substream_meta(card: u32, stream: usize) -> Meta {
 
 fn register_one(slot: u8, p: UacParams) -> Result<(), &'static str> {
     init_feature_unit(&p);
+    // Index the Feature Unit controls for the ctl.rs element variants sketched
+    // in UAUDIO-COMPLETE.md; until that file carries them they are reachable
+    // only through `feature_ctl_read`/`feature_ctl_write`.
+    let mixer_controls = {
+        let mut g = UAC_CONTROLS.lock();
+        for c in &p.mixer {
+            g.push(*c);
+        }
+        g.len()
+    };
     let number = snd::next_card_number();
     let mut streams: [Option<Arc<Substream>>; 2] = [None, None];
     if let Some(info) = p.out.clone() {
@@ -1680,41 +2108,40 @@ fn register_one(slot: u8, p: UacParams) -> Result<(), &'static str> {
         }]),
     });
     crate::dprintln!(
-        "[USB-AUDIO] slot {}: registered card {} ({})",
+        "[USB-AUDIO] slot {}: registered card {} ({}), {} feature-unit mixer control(s) indexed",
         slot,
         number,
-        directions
+        directions,
+        mixer_controls
     );
     Ok(())
 }
 
-/// Put the feature unit in a known state: unmuted, master volume 0 dB, but
-/// only for the controls the descriptor says the unit has. (0 dB is 0 in both
-/// UAC1 and UAC2 1/256 dB units.) Failures are traced, not fatal: a device
-/// without these controls still plays.
+/// Put every Feature Unit control in a known state: unmuted, volume 0 dB
+/// clamped to the element range (0 dB is 0 in both UAC1 and UAC2 1/256 dB
+/// units). Failures are traced, not fatal: a device without these controls
+/// still plays.
 fn init_feature_unit(p: &UacParams) {
-    if p.feature_unit == 0 {
+    if p.mixer.is_empty() {
         return;
     }
-    let index = ((p.feature_unit as u16) << 8) | p.iface_ac as u16;
-    let mut mute_ok = true;
-    let mut vol_ok = true;
-    if p.feature_controls & 0x1 != 0 {
-        // Control selector MUTE, master channel, one byte.
-        let mut mute = [0u8; 1];
-        mute_ok = xhci::ctrl_xfer_sync(p.slot, 0x21, SET_CUR, CS_MUTE << 8, index, 1, &mut mute);
-    }
-    if p.feature_controls & 0x2 != 0 {
-        // Control selector VOLUME, master channel, 16-bit 1/256 dB.
-        let mut vol = [0u8; 2];
-        vol_ok = xhci::ctrl_xfer_sync(p.slot, 0x21, SET_CUR, CS_VOLUME << 8, index, 2, &mut vol);
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for c in &p.mixer {
+        let target = if c.switch { 0 } else { 0.clamp(c.min, c.max) };
+        if c.write(target) {
+            ok += 1;
+        } else {
+            failed += 1;
+        }
     }
     crate::dprintln!(
-        "[USB-AUDIO] slot {}: feature unit {} controls {:#x} init mute={} vol={}",
+        "[USB-AUDIO] slot {}: feature unit {} controls {:#x}: {} mixer control(s), init ok={} failed={}",
         p.slot,
         p.feature_unit,
         p.feature_controls,
-        mute_ok,
-        vol_ok
+        p.mixer.len(),
+        ok,
+        failed
     );
 }

@@ -1,7 +1,7 @@
 //! Common BlockDevice trait for storage devices (VirtIO-blk, AHCI SATA, NVMe).
 
 use alloc::boxed::Box;
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 pub trait BlockDevice: Send {
     /// Read a single 512-byte sector at the specified LBA.

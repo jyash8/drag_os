@@ -10,6 +10,11 @@ goblin = { version = "0.10.7", default-features = false, features = ["alloc", "e
 drivers-net = { path = "../drivers-net" }
 hwmon = { path = "../hwmon" }
 kernel-hal = { path = "../kernel-hal" }
+kernel-arch = { path = "../kernel-arch" }
+kernel-sync = { path = "../kernel-sync", features = [] }
+kernel-sched = { path = "../kernel-sched" }
+kernel-ipc = { path = "../kernel-ipc" }
+kernel-drivers = { path = "../kernel-drivers" }
 shared = { path="../shared" }
 drm-uapi = { path = "../drm-uapi" }
 linuxkpi = { path = "../linuxkpi" }
@@ -61,7 +66,11 @@ oracle-net = []
 # Default OFF: build with `DRAGOS_KERNEL_FEATURES=diag cargo run -p tools
 # -- build-kernel` (or `cargo build -p kernel --features diag ...`) for
 # FF/diag runs that need the hot-path traces.
-diag = []
+diag = ["kernel-sync/diag", "kernel-sched/diag"]
+# Lock dependency checker (src/sync/lockdep.rs). Off by default: the
+# spinlock paths gain lockdep hooks only when this is enabled.
+# Enable with `DRAGOS_KERNEL_FEATURES=lockdep cargo run -p tools -- build`.
+lockdep = ["kernel-sync/lockdep"]
 
 [profile.dev]
 panic = "abort"

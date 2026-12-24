@@ -8,6 +8,8 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::arch::{Arch, Current};
+
 pub const ON: bool = cfg!(feature = "prof");
 
 #[derive(Clone, Copy)]
@@ -58,7 +60,7 @@ pub static SWITCH_AT: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 pub fn tsc() -> u64 {
-    if ON { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 }
+    if ON { Current::cycles() } else { 0 }
 }
 
 /// Lazily calibrated TSC frequency in kHz against the PIT channel-2
@@ -72,29 +74,28 @@ pub(crate) fn tsc_khz() -> u64 {
     static KHZ: AtomicU64 = AtomicU64::new(0);
     let k = KHZ.load(Relaxed);
     if k != 0 { return k; }
-    use crate::arch::x86_64::io::{inb, outb};
     // PIT ch2, mode 0, 11932 counts ≈ 10.000 ms at 1.193182 MHz.
     // SAFETY: standard PIT ch2 programming sequence (command 0xB0 =
     // counter 2, lo/hi byte, mode 0); port 0x61 gate bit set as Intel
     // documents. Runs once at boot before the PC-speaker driver owns
     // ch2, and the gate bit is left as found by the readback poll.
     // SAFETY: port reads/writes as above.
-    let gate_saved = unsafe { inb(0x61) };
+    let gate_saved = unsafe { Current::inb(0x61) };
     unsafe {
-        outb(0x43, 0xB0);
-        outb(0x42, (11932u16 & 0xFF) as u8);
-        outb(0x42, ((11932u16 >> 8) & 0xFF) as u8);
-        outb(0x61, gate_saved | 0x01);
+        Current::outb(0x43, 0xB0);
+        Current::outb(0x42, (11932u16 & 0xFF) as u8);
+        Current::outb(0x42, ((11932u16 >> 8) & 0xFF) as u8);
+        Current::outb(0x61, gate_saved | 0x01);
     }
-    // SAFETY: _rdtsc is a bare register read; inb is a port read.
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let t0 = Current::cycles();
     let mut spins = 0u64;
     loop {
-        let done = unsafe { inb(0x61) } & 0x20 != 0;
+        // SAFETY: read PIT ch2 output status bit on port 0x61.
+        let done = unsafe { Current::inb(0x61) } & 0x20 != 0;
         if done {
             // SAFETY: restore port 0x61 gate byte saved above.
-            unsafe { outb(0x61, gate_saved) };
-            let khz = ((unsafe { core::arch::x86_64::_rdtsc() } - t0) / 10).max(1);
+            unsafe { Current::outb(0x61, gate_saved) };
+            let khz = ((Current::cycles() - t0) / 10).max(1);
             KHZ.store(khz, Relaxed);
             return khz;
         }

@@ -12,7 +12,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::arch::x86_64::syscalls::{Stat, EINVAL, EISDIR, ENOENT, ENOTDIR};
+use crate::syscalls::Stat;
+use crate::errno::sys::{EINVAL, EISDIR, ENOENT, ENOTDIR};
 use crate::fs::dirent::{DT_CHR, DT_DIR, DT_LNK};
 use crate::fs::sysfs::SysSymlink;
 use crate::fs::vfs::FileNode;
@@ -173,7 +174,7 @@ pub struct DevInputNode {
 
 impl FileNode for DevInputNode {
     fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize, u64> {
-        Err(crate::arch::x86_64::syscalls::EAGAIN)
+        Err(crate::errno::sys::EAGAIN)
     }
 
     fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize, u64> {

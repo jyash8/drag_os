@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use shared::memory::address::VirtAddr;
 
-use crate::arch::sync::spinlock::RawSpinLock;
+use crate::sync::spinlock::RawSpinLock;
 use crate::arch::x86_64::pci::find_device;
 
 use super::{
@@ -71,6 +71,64 @@ static BLK_OUTSTANDING_HEADS: AtomicU32 = AtomicU32::new(0);
 /// match a live thread: tids are monotonic and never reused.
 pub static BLK_WAITER_TID: AtomicU64 = AtomicU64::new(0);
 
+/// Throughput counters behind the `[blk]` diag line (see
+/// `blk_diag_line`). Atomics because the INTx side and diag readers
+/// observe them without `BLK_DEV`; every writer already holds it.
+///
+/// - `BLK_REQUESTS`: descriptor chains submitted (one per device
+///   request -- a 512-byte legacy chunk and a 64 KiB batched fill both
+///   count 1).
+/// - `BLK_REQUEST_BYTES`: sum of the data-descriptor lengths of those
+///   requests, so `BLK_REQUEST_BYTES / BLK_REQUESTS` is the mean bytes
+///   per request -- the number the batching is supposed to raise.
+/// - `BLK_PARK_ROUNDS`: bounded `Sleep` parks entered while waiting for
+///   a completion (both the legacy and the pipelined wait loops).
+/// - `BLK_RA_FILLS`: requests issued to fill the sequential read-ahead
+///   window; `BLK_RA_HIT_BYTES`: bytes served from that window without
+///   any device request.
+pub static BLK_REQUESTS: AtomicU64 = AtomicU64::new(0);
+pub static BLK_REQUEST_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static BLK_PARK_ROUNDS: AtomicU64 = AtomicU64::new(0);
+pub static BLK_RA_FILLS: AtomicU64 = AtomicU64::new(0);
+pub static BLK_RA_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Requests between automatic `[blk]` diag lines in `diag` builds.
+#[cfg(feature = "diag")]
+const BLK_DIAG_EVERY: u64 = 1024;
+
+/// Record one submitted request of `bytes` data.
+fn note_blk_request(bytes: usize) {
+    let _n = BLK_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
+    BLK_REQUEST_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    #[cfg(feature = "diag")]
+    if _n % BLK_DIAG_EVERY == 0 {
+        blk_diag_line();
+    }
+}
+
+/// Record one bounded park round in a completion wait loop.
+fn note_blk_park() {
+    BLK_PARK_ROUNDS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Print the `[blk]` throughput counters: requests, parks, mean request
+/// size and read-ahead effectiveness. Emitted every `BLK_DIAG_EVERY`
+/// requests in `diag` builds; also callable directly (tests, dumps).
+/// `park_milli` is parks per 1000 requests.
+pub fn blk_diag_line() {
+    let req = BLK_REQUESTS.load(Ordering::Relaxed);
+    let parks = BLK_PARK_ROUNDS.load(Ordering::Relaxed);
+    let bytes = BLK_REQUEST_BYTES.load(Ordering::Relaxed);
+    let fills = BLK_RA_FILLS.load(Ordering::Relaxed);
+    let hit = BLK_RA_HIT_BYTES.load(Ordering::Relaxed);
+    let avg = bytes.checked_div(req).unwrap_or(0);
+    let park_milli = parks.saturating_mul(1000).checked_div(req).unwrap_or(0);
+    crate::dprintln!(
+        "[blk] req={} parks={} park_milli={} avg_req={} ra_fills={} ra_hit_mib={}",
+        req, parks, park_milli, avg, fills, hit >> 20
+    );
+}
+
 fn mark_blk_outstanding(head: u16) {
     if head < 32 {
         BLK_OUTSTANDING_HEADS.fetch_or(1u32 << head, Ordering::Relaxed);
@@ -129,7 +187,7 @@ pub fn blk_completion_peek() -> bool {
 /// from the IRQ handler): a completion whose waiter timed out (or
 /// exited) sits in the used ring forever, and the level-triggered
 /// INTx line re-fires the handler endlessly -- measured as CPU0
-/// pinned in virtio_blk_handler for 200s+ after the Firefox wrapper
+/// pinned in the blk INTx handler for 200s+ after the Firefox wrapper
 /// died (v103). Consumption needs BLK_DEV exclusivity vs the
 /// transfer path, so this is try_lock-only: when a transfer owns
 /// the device the waiter consumes its own completions (no orphan
@@ -194,16 +252,17 @@ pub fn release_blkdev_if_holder(tid: u64) {
     BLK_DEV.release_if_holder(tid);
 }
 
-/// Route the virtio-blk INTx line through the IOAPIC to the BSP at the
-/// BLK vector. Called from main.rs after init_and_route_legacy()
-/// (IOAPIC live), mirroring net::route_rx_interrupt. On any failure
-/// the entry stays masked, BLK_INTX_ROUTED stays false, and `io()`
-/// keeps the (now unconditional) Sleep-slice park path. Shared-GSI
-/// caveat: if QEMU ever
-/// assigns blk and net the same GSI, the later route wins the single
-/// redirection entry; the losing handler simply never fires and its
-/// existing poll/slice fallback covers it (the blk handler's peek gate
-/// also keeps a foreign device's interrupt from false-waking `io()`).
+/// Route the virtio-blk INTx line through the shared-IRQ registry.
+///
+/// A GSI has exactly one IOAPIC redirection entry, so when another device
+/// already owns the line (QEMU wires virtio-net and virtio-blk to GSI 11)
+/// this joins that vector instead of overwriting it -- the old
+/// last-writer-wins route left the first device's handler dead
+/// (artifacts/blk-timeout-rca/RCA.md H5). Joining only appends this device's
+/// chain member; the entry's vector/polarity/trigger belong to the first
+/// requester and are never rewritten. On any failure the line is left as it
+/// was (never masked here -- it may belong to another device) and the
+/// Sleep-slice park path covers blk.
 pub fn route_blk_interrupt() {
     let gsi = BLK_IRQ_GSI.load(Ordering::Relaxed);
     if gsi == 0xFF {
@@ -215,23 +274,37 @@ pub fn route_blk_interrupt() {
         return;
     }
     let dest = crate::arch::x86_64::apic::lapic_id() as u8;
-    let entry = crate::arch::x86_64::ioapic::RedirectionEntry {
-        vector: crate::interrupts::BLK_INTERRUPT_ID,
-        delivery_mode: crate::arch::x86_64::ioapic::DeliveryMode::Fixed,
-        dest_mode: crate::arch::x86_64::ioapic::DestinationMode::Physical,
-        polarity: crate::arch::x86_64::ioapic::Polarity::ActiveLow,
-        trigger_mode: crate::arch::x86_64::ioapic::TriggerMode::Level,
-        masked: false,
-        destination: dest,
+    let Some(vector) = crate::arch::x86_64::ioapic::ioapic_request_shared_irq(
+        gsi,
+        crate::interrupts::BLK_INTERRUPT_ID,
+        dest,
+        crate::arch::x86_64::ioapic::Polarity::ActiveLow,
+        crate::arch::x86_64::ioapic::TriggerMode::Level,
+    ) else {
+        crate::dprintln!(
+            "[virtio-blk] intx gsi={} has no joinable shared vector; sleep-slice poll only",
+            gsi
+        );
+        return;
     };
-    crate::arch::x86_64::ioapic::ioapic_set_redirection(gsi, entry);
+    if !crate::interrupts::register_shared_irq_handler(vector, crate::interrupts::virtio_blk_irq) {
+        crate::dprintln!(
+            "[virtio-blk] intx vec={:#x} shared chain full; sleep-slice poll only",
+            vector
+        );
+        return;
+    }
     let back = crate::arch::x86_64::ioapic::ioapic_get_redirection(gsi);
-    if back.vector == crate::interrupts::BLK_INTERRUPT_ID && !back.masked {
+    if back.vector == vector && !back.masked {
         BLK_INTX_ROUTED.store(true, Ordering::Relaxed);
-        crate::dprintln!("[virtio-blk] intx routed gsi={} vec={:#x}", gsi, back.vector);
+        crate::dprintln!("[virtio-blk] intx routed gsi={} vec={:#x}", gsi, vector);
     } else {
-        crate::arch::x86_64::ioapic::ioapic_mask_irq(gsi);
-        crate::dprintln!("[virtio-blk] intx route verify failed gsi={} (got {:?}); sleep-slice poll only", gsi, back);
+        crate::dprintln!(
+            "[virtio-blk] intx route verify failed gsi={} vec={:#x} (got {:?}); sleep-slice poll only",
+            gsi,
+            vector,
+            back
+        );
     }
 }
 
@@ -342,6 +415,82 @@ struct Quarantine {
     slot: usize,
 }
 
+/// Sequential read-ahead window, in bytes. Equal to a slot's bounce
+/// buffer, so one window fill is exactly one virtio request (the
+/// 3-descriptor chain header + data + status already supports it).
+const RA_WINDOW: usize = 65536;
+
+/// Tiny sequential read cache in front of the request path.
+///
+/// The VFS and the mmap fault path hand the driver one 512-byte sector at
+/// a time through a stack bounce buffer (`fs/vfs.rs`, `memory/filemmap.rs`,
+/// both outside this driver), so a 4 KiB page used to become eight
+/// synchronous requests, each with its own completion wait. That caller
+/// shape cannot be changed from here, so the driver coalesces instead:
+/// once a reader is sequential (the next request starts where the last
+/// one ended, or continues the cached window), one 64 KiB request fills
+/// the window and the following sector reads are served from it with no
+/// device round trip at all.
+///
+/// Correctness: all disk access is serialized by `BLK_DEV`, so the cache
+/// is only ever touched under `&mut VirtioBlk`. Any write through the
+/// driver invalidates it (`write_sectors`), and the device is the only
+/// writer, so a cached sector can never be stale. A fill is a normal
+/// `transfer` -- failures leave the window invalid (len 0) rather than
+/// serving partial data.
+struct ReadAhead {
+    data: Vec<u8>,
+    start_sector: u64,
+    len: usize,
+    last_end_sector: u64,
+    have_last: bool,
+}
+
+impl ReadAhead {
+    fn new() -> Self {
+        let mut data = Vec::new();
+        data.resize(RA_WINDOW, 0u8);
+        Self {
+            data,
+            start_sector: 0,
+            len: 0,
+            last_end_sector: 0,
+            have_last: false,
+        }
+    }
+
+    /// Drop the window and the sequential history (a write happened).
+    fn invalidate(&mut self) {
+        self.len = 0;
+        self.have_last = false;
+    }
+
+    /// True when `out` for `sector` lies entirely inside the window.
+    fn try_serve(&self, sector: u64, out: &mut [u8]) -> bool {
+        if self.len == 0 || sector < self.start_sector {
+            return false;
+        }
+        let Some(off) = (sector - self.start_sector).checked_mul(SECTOR_SIZE) else {
+            return false;
+        };
+        let Ok(off) = usize::try_from(off) else {
+            return false;
+        };
+        if off.checked_add(out.len()).map_or(true, |end| end > self.len) {
+            return false;
+        }
+        out.copy_from_slice(&self.data[off..off + out.len()]);
+        true
+    }
+
+    /// Remember where this (successful) read ended for sequential
+    /// detection of the next one.
+    fn note_read(&mut self, sector: u64, len: usize) {
+        self.last_end_sector = sector + (len / SECTOR_SIZE as usize) as u64;
+        self.have_last = true;
+    }
+}
+
 pub struct VirtioBlk {
     queue: VirtQueue,
     /// `slots[0]` doubles as the legacy single-flight buffers;
@@ -357,6 +506,8 @@ pub struct VirtioBlk {
     /// would be the only other legitimate clear.
     quarantined: [Option<Quarantine>; BLK_PIPELINE_DEPTH],
     capacity: u64,
+    /// Sequential read-ahead in front of the request path (see `ReadAhead`).
+    ra: ReadAhead,
 }
 
 impl VirtioBlk {
@@ -471,11 +622,19 @@ impl VirtioBlk {
         let cap_hi = unsafe { read_volatile((device_cfg.0 + 4) as *const u32) };
         let capacity = (u64::from(cap_hi) << 32) | u64::from(cap_lo);
 
+        crate::dprintln!(
+            "[blk] queue_size={} slots={} ra_window={}",
+            queue.queue_size(),
+            slots.len(),
+            RA_WINDOW
+        );
+
         Some(Self {
             queue,
             slots,
             quarantined: [None; BLK_PIPELINE_DEPTH],
             capacity,
+            ra: ReadAhead::new(),
         })
     }
 
@@ -590,10 +749,56 @@ impl VirtioBlk {
         if sector + total_sectors > self.capacity {
             return Err("sector out of range");
         }
+        if out.is_empty() {
+            return Ok(());
+        }
+        // Read-ahead hit: the whole request is already in the window.
+        if self.ra.try_serve(sector, out) {
+            BLK_RA_HIT_BYTES.fetch_add(out.len() as u64, Ordering::Relaxed);
+            self.ra.note_read(sector, out.len());
+            return Ok(());
+        }
+        // Miss. A sequential reader (next request starts where the last
+        // ended, or continues the window) gets one full-window fill --
+        // exactly one virtio request -- instead of one request per
+        // caller chunk; anything else fetches exactly what was asked so
+        // random small reads do not over-fetch.
+        let sequential = self.ra.have_last && sector == self.ra.last_end_sector;
+        let continuing =
+            self.ra.len != 0 && sector == self.ra.start_sector + (self.ra.len / sec_sz) as u64;
+        let mut fetch = out.len();
+        if (sequential || continuing) && out.len() <= RA_WINDOW {
+            fetch = RA_WINDOW;
+        }
+        let remaining = ((self.capacity - sector) as usize).saturating_mul(sec_sz);
+        fetch = fetch.min(remaining);
+        fetch -= fetch % sec_sz;
+        if fetch > out.len() {
+            self.ra.len = 0;
+            let ptr = self.ra.data.as_mut_ptr();
+            // SAFETY: `ptr` is the RA window (RA_WINDOW bytes, `fetch`
+            // <= RA_WINDOW) and the read path writes at most `fetch`
+            // bytes through it (see `transfer`).
+            self.transfer(true, sector, ptr, fetch)?;
+            self.ra.start_sector = sector;
+            self.ra.len = fetch;
+            BLK_RA_FILLS.fetch_add(1, Ordering::Relaxed);
+            if !self.ra.try_serve(sector, out) {
+                // Cannot happen: the window starts at `sector` and holds
+                // at least `out.len()` bytes. Fail safe rather than serve
+                // garbage.
+                self.ra.len = 0;
+                return Err("blk read-ahead fill did not cover request");
+            }
+            self.ra.note_read(sector, out.len());
+            return Ok(());
+        }
         // SAFETY: `out` is valid for `out.len()` bytes for the whole
         // call; the read path writes through the pointer, the write
         // path never does (see `transfer`).
-        self.transfer(true, sector, out.as_mut_ptr(), out.len())
+        self.transfer(true, sector, out.as_mut_ptr(), out.len())?;
+        self.ra.note_read(sector, out.len());
+        Ok(())
     }
 
     pub fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
@@ -605,6 +810,10 @@ impl VirtioBlk {
         if sector + total_sectors > self.capacity {
             return Err("sector out of range");
         }
+        // A write may change any sector the read-ahead window holds:
+        // drop it before the device sees the new data (also on error --
+        // a partial write leaves the window untrustworthy either way).
+        self.ra.invalidate();
         // SAFETY: `data` is valid for `data.len()` bytes for the
         // whole call; the write path only reads through the pointer.
         self.transfer(false, sector, data.as_ptr().cast_mut(), data.len())
@@ -831,7 +1040,10 @@ impl VirtioBlk {
             (header_phys + 16, 1, VIRTQ_DESC_F_WRITE),
         ];
         match self.queue.push_at(head, &parts) {
-            Ok(()) => Ok(head),
+            Ok(()) => {
+                note_blk_request(chunk_len);
+                Ok(head)
+            }
             Err(e) => {
                 self.queue.release_head(head);
                 clear_blk_outstanding(head);
@@ -922,7 +1134,13 @@ impl VirtioBlk {
                     self.quarantine_slot(slot, head);
                     return Err("virtio device timeout");
                 }
+                // A completion already visible to the lock-free peek needs
+                // no park: re-check the ring instead of paying a slice.
+                if blk_completion_peek() {
+                    continue;
+                }
                 let wake = now.saturating_add(PARK_SLICE_TICKS).min(*deadline);
+                note_blk_park();
                 crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
                     deadline: wake,
                 });
@@ -1031,6 +1249,7 @@ impl VirtioBlk {
             clear_blk_outstanding(0);
         }
         push_res?;
+        note_blk_request(data.1 as usize);
 
         // Completion wait: short spin, then (process context only) a
         // park loop with the used ring re-checked after every wake.
@@ -1044,7 +1263,7 @@ impl VirtioBlk {
         // with `wait_head`). The routed IoWait park this replaced
         // was unbounded -- IoWait::deadline() is None, so no timer-
         // wheel entry is registered, and its only wake was the
-        // vector-0x61 handler's single lock-free peek evaluated
+        // blk INTx handler's single lock-free peek evaluated
         // after the handler acked the device (ISR read,
         // interrupts.rs). The smp park arm's IO_WAKE_SEQ re-check
         // closes races against a wake_io_waiters call that actually
@@ -1147,7 +1366,13 @@ impl VirtioBlk {
                     self.quarantine_slot(0, 0);
                     return Err("virtio device timeout");
                 }
+                // A completion already visible to the lock-free peek needs
+                // no park: re-check the ring instead of paying a slice.
+                if blk_completion_peek() {
+                    continue;
+                }
                 let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
+                note_blk_park();
                 crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
                     deadline: wake,
                 });
@@ -1217,6 +1442,32 @@ mod tests {
         blk.read_sector(1, &mut got).expect("read failed");
         assert_eq!(&got[..4], &[9, 9, 9, 9]);
     }
+
+    /// Pure host-side model of the read-ahead window: serve only fully
+    /// covered ranges, sequential history tracking, write invalidation.
+    #[test_case]
+    fn read_ahead_window() {
+        let mut ra = ReadAhead::new();
+        let mut out = [0u8; 512];
+        assert!(!ra.try_serve(0, &mut out), "empty window must miss");
+        for (i, b) in ra.data.iter_mut().enumerate() {
+            *b = (i & 0xFF) as u8;
+        }
+        // Pretend sectors 10..20 are cached.
+        ra.start_sector = 10;
+        ra.len = 10 * 512;
+        assert!(ra.try_serve(10, &mut out));
+        assert_eq!(out[0], 0);
+        assert!(ra.try_serve(19, &mut out));
+        assert_eq!(out[0], ((9 * 512) & 0xFF) as u8);
+        assert!(!ra.try_serve(9, &mut out), "before window");
+        assert!(!ra.try_serve(20, &mut out), "past window");
+        ra.note_read(19, 512);
+        assert!(ra.have_last && ra.last_end_sector == 20);
+        ra.invalidate();
+        assert!(!ra.try_serve(10, &mut out));
+        assert!(!ra.have_last);
+    }
 }
 
 
@@ -1227,5 +1478,5 @@ mod tests {
 /// waiters yield-slice to the holder instead. Residual: a same-
 /// THREAD re-entry still deadlocks to the Raw budget (holder ==
 /// waiter) — callers must not re-enter blk I/O under BLK_DEV.
-pub static BLK_DEV: crate::arch::sync::spinlock::SleepMutex<Option<VirtioBlk>> =
-    crate::arch::sync::spinlock::SleepMutex::new(None);
+pub static BLK_DEV: crate::sync::spinlock::SleepMutex<Option<VirtioBlk>> =
+    crate::sync::spinlock::SleepMutex::new(None);

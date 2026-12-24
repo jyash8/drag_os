@@ -32,8 +32,9 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::sync::spinlock::{SleepMutex, SpinLock};
-use crate::arch::x86_64::syscalls::{EIO, EISDIR, ENOENT, ENOTDIR, Stat};
+use crate::sync::spinlock::{SleepMutex, SpinLock};
+use crate::syscalls::Stat;
+use crate::errno::sys::{EIO, EISDIR, ENOENT, ENOTDIR};
 
 /// Write one linear directory entry at `off` in a block buffer.
 fn write_dirent(buf: &mut [u8], off: usize, ino: u32, rec_len: u16, file_type: u8, name: &[u8]) {
@@ -2029,7 +2030,7 @@ impl Ext4Node {
 
     pub(crate) fn add_entry(&self, name: &str, child_ino: u32, file_type: u8) -> Result<(), u64> {
         let parent = self.inode.lock();
-        if !parent.is_dir() { return Err(crate::arch::x86_64::syscalls::ENOTDIR); }
+        if !parent.is_dir() { return Err(crate::errno::sys::ENOTDIR); }
         let bs = self.fs.block_size as usize;
         let parent_size = parent.size() as usize;
         let required_len = ((8 + name.len() + 3) & !3) as u16;
@@ -2491,7 +2492,7 @@ impl FileNode for Ext4Node {
                                     // directory that might have children.
                                     scan.map_err(|_| EIO)?;
                                     if has_entries {
-                                        return Err(crate::arch::x86_64::syscalls::ENOTEMPTY);
+                                        return Err(crate::errno::sys::ENOTEMPTY);
                                     }
                                 }
 
@@ -2550,7 +2551,7 @@ impl FileNode for Ext4Node {
     }
 
     fn truncate(&self, size: usize) -> Result<(), u64> {
-        use crate::arch::x86_64::syscalls::EISDIR;
+        use crate::errno::sys::EISDIR;
         // Cache identity before the inode guard (see write_at).
         let cache_id = self.cache_id();
         let mut inode = self.inode.lock();
@@ -2814,17 +2815,17 @@ impl FileNode for Ext4Node {
         // DragOS vfs.rs doesn't specify. The prompt had `fn rename(&self, new_name: &str)`. 
         // This implies `self` is the file, and we rename it? That requires knowing the parent directory!
         // VFS `rename` is usually `parent.rename(old, new)`. Let's assume VFS does `parent.rename(old, new)`
-        Err(crate::arch::x86_64::syscalls::ENOSYS)
+        Err(crate::errno::sys::ENOSYS)
     }
 
     fn link(&self, name: &str, target: alloc::sync::Arc<dyn crate::fs::vfs::FileNode>) -> Result<(), u64> {
         let target_ino = target.stat().st_ino as u32;
-        if target_ino == 0 { return Err(crate::arch::x86_64::syscalls::EINVAL); }
+        if target_ino == 0 { return Err(crate::errno::sys::EINVAL); }
         
         // Increment link count on target
-        let mut target_inode = self.fs.read_inode(target_ino).map_err(|_| crate::arch::x86_64::syscalls::EIO)?;
+        let mut target_inode = self.fs.read_inode(target_ino).map_err(|_| crate::errno::sys::EIO)?;
         target_inode.links_count += 1;
-        self.fs.write_inode(target_ino, &target_inode).map_err(|_| crate::arch::x86_64::syscalls::EIO)?;
+        self.fs.write_inode(target_ino, &target_inode).map_err(|_| crate::errno::sys::EIO)?;
         
         let file_type = if target.is_dir() { EXT4_FT_DIR } else { EXT4_FT_REG_FILE };
         self.add_entry(name, target_ino, file_type)?;
@@ -2866,7 +2867,7 @@ impl FileNode for Ext4Node {
         let mut inode = self.inode.lock();
         inode.mode = (inode.mode & !0o7777) | (mode as u16 & 0o7777);
         inode.ctime = current_time_sec();
-        self.fs.write_inode(self.ino, &inode).map_err(|_| crate::arch::x86_64::syscalls::EIO)
+        self.fs.write_inode(self.ino, &inode).map_err(|_| crate::errno::sys::EIO)
     }
 
     fn chown(&self, uid: u32, gid: u32) -> Result<(), u64> {
@@ -2874,20 +2875,20 @@ impl FileNode for Ext4Node {
         inode.uid = uid as u16;
         inode.gid = gid as u16;
         inode.ctime = current_time_sec();
-        self.fs.write_inode(self.ino, &inode).map_err(|_| crate::arch::x86_64::syscalls::EIO)
+        self.fs.write_inode(self.ino, &inode).map_err(|_| crate::errno::sys::EIO)
     }
 
     fn read_link(&self) -> Result<alloc::string::String, u64> {
         // ponytail: readlink on non-symlinks must fail EINVAL — without this
         // it returned file content, breaking fontconfig (it readlinks configs).
         if !self.inode.lock().is_symlink() {
-            return Err(crate::arch::x86_64::syscalls::EINVAL);
+            return Err(crate::errno::sys::EINVAL);
         }
         let size = self.size();
         let mut buf = alloc::vec![0u8; size];
-        let n = self.read_at(0, &mut buf).map_err(|_| crate::arch::x86_64::syscalls::EIO)?;
+        let n = self.read_at(0, &mut buf).map_err(|_| crate::errno::sys::EIO)?;
         buf.truncate(n);
-        alloc::string::String::from_utf8(buf).map_err(|_| crate::arch::x86_64::syscalls::EINVAL)
+        alloc::string::String::from_utf8(buf).map_err(|_| crate::errno::sys::EINVAL)
     }
 
     fn cache_id(&self) -> u64 {

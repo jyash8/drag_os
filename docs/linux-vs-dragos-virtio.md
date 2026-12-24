@@ -1,6 +1,7 @@
 # DragOS vs Linux — Virtio / PCI Transport Differences
 
 > Companion to `docs/linux-vs-dragos-compatibility.md`.
+> **Reconciled:** 2026-12-21 against `artifacts/linux-gaps/AUDIT.md` and the live tree.
 
 ## Verified-correct
 
@@ -17,10 +18,14 @@
   - Proper `STATUS_FEATURES_OK` handshake; enables queues before `STATUS_DRIVER_OK`.
 - **The `wait()` id==0 assertion** is correct by design: it is only used by the legacy synchronous net/block path which always uses head 0; the GPU path uses `wait_for`+`consume_used_until` which handles arbitrary descriptor heads.
 
-## Divergence
+## OPEN
 
-### VIRTIO-M1. Polling vs interrupt-driven completion
-`wait()`/`wait_for()` spin up to 100M iterations rather than using used-ring notifications/interrupts like Linux's `virtqueue_get_buf` + worker. This is a CPU-burn/performance issue (can starve other work during long GPU submits) and compounds the synchronous `submit_3d` with interrupts masked (see DRM section). Not a correctness bug in the ring itself.
+### VIRTIO-M1. Polling vs interrupt-driven completion — **OPEN**
+- **Evidence:** `crates/kernel/src/drivers/virtio/gpu.rs:2995-3002`.
+  The synchronous fallback still spins up to `SUBMIT_SPIN_BUDGET = 300_000_000` iterations
+  calling `queue.try_retire(head)` (cannot park while holding `GLOBAL_VIRTIO_GPU`, AGENTS §1).
+  *was: 100M-iteration spin.* The async path (`submit_3d_async` + `reap_gpu_fences`) exists
+  but is not yet the default for `execbuffer`.
 
 ## Verdict
-The virtio transport is largely faithful to Linux — no ring-layout, barrier, or feature-negotiation bug. The real weakness is the CPU-spin completion model coupled with synchronous submit.
+The virtio transport is largely faithful to Linux — no ring-layout, barrier, or feature-negotiation bug. The real weakness is the CPU-spin completion model in the synchronous fallback path.

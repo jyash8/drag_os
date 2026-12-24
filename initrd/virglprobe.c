@@ -77,14 +77,18 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    struct getparam gp = { VIRTGPU_PARAM_3D_FEATURES, 0 };
+    // The ABI's `value` field is a USER POINTER to the answer (upstream
+    // drm_virtgpu_getparam), not an in-struct output slot.
+    uint64_t v3d = 0;
+    struct getparam gp = { VIRTGPU_PARAM_3D_FEATURES, (uint64_t)&v3d };
     if (ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &gp) != 0) return fail("getparam");
-    printf("VIRGL_3D=%llu\n", (unsigned long long)gp.value);
-    if (gp.value != 1) return fail("3d not advertised");
+    printf("VIRGL_3D=%llu\n", (unsigned long long)v3d);
+    if (v3d != 1) return fail("3d not advertised");
 
-    struct getparam gc = { VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS, 0 };
+    uint64_t vcs = 0;
+    struct getparam gc = { VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS, (uint64_t)&vcs };
     if (ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &gc) != 0) return fail("getparam capsets");
-    printf("VIRGL_CAPSETS=%llu\n", (unsigned long long)gc.value);
+    printf("VIRGL_CAPSETS=%llu\n", (unsigned long long)vcs);
 
     static uint8_t caps[4096];
     // sweep explicit versions (0 = kernel auto-discover via INFO)

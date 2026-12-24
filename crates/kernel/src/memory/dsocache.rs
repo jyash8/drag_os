@@ -17,7 +17,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use shared::memory::address::{PhysAddr, PAGE_SIZE};
 use shared::memory::allocator::FrameAllocator;
 use shared::boot::boot_info::HHDM_BASE;
@@ -35,17 +35,27 @@ pub struct CachedPage {
     pub node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>,
 }
 
-pub static DSO_CACHE: crate::arch::sync::spinlock::RawSpinLock<BTreeMap<(u64, u64), CachedPage>> =
-    crate::arch::sync::spinlock::RawSpinLock::new(BTreeMap::new());
+pub static DSO_CACHE: crate::sync::spinlock::RawSpinLock<BTreeMap<(u64, u64), CachedPage>> =
+    crate::sync::spinlock::RawSpinLock::new(BTreeMap::new());
 
 /// Reverse map: frame number (phys >> 12) -> cache key (inode, page_offset).
 /// Lets destroy/unmap resolve the cache key from a frame alone when the
 /// covering process/VMA is already gone.
-pub static FRAME_TO_KEY: crate::arch::sync::spinlock::RawSpinLock<BTreeMap<u64, (u64, u64)>> =
-    crate::arch::sync::spinlock::RawSpinLock::new(BTreeMap::new());
+pub static FRAME_TO_KEY: crate::sync::spinlock::RawSpinLock<BTreeMap<u64, (u64, u64)>> =
+    crate::sync::spinlock::RawSpinLock::new(BTreeMap::new());
 
 /// Temporary observability counter for the DSO cache; removed in Task 10.
 pub static DSO_HITS: SpinLock<u64> = SpinLock::new(0);
+
+/// A/B diagnostic counter (`DSO_EVICT_FLUSH`, PCID-COUNTERS.md §3): frames
+/// evicted from the cache but deliberately NOT returned to the buddy
+/// allocator because the pre-free all-cores TLB flush did not complete (a
+/// halted target may still hold a stale translation naming them). Stays 0
+/// unless the kernel was built with `DSO_EVICT_FLUSH=1` AND a flush timed
+/// out; a lock-free atomic so it can be bumped while `FRAME_ALLOCATOR` is
+/// held without adding a lock to that order.
+pub static DSO_EVICT_LEAKED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Record that `(inode, page_offset)` is mapped by at least one
 /// MAP_SHARED VMA: its dirty contents may be written back. Sticky —
@@ -151,12 +161,44 @@ pub fn retain(inode: u64, page_offset: u64, frame: PhysAddr, node: Option<alloc:
 /// Evict up to `n` cold entries and return their frames to the frame
 /// allocator. Lock order: DSO_CACHE is dropped (inside evict_lru)
 /// before FRAME_ALLOCATOR is taken here.
+///
+/// A/B knob (`DSO_EVICT_FLUSH`, PCID-COUNTERS.md §3, default OFF):
+/// unless the knob is baked in, `crate::smp::dso_evict_flush()` is a
+/// no-op `true` and this is unchanged. With it on, a full all-cores TLB
+/// flush runs before the frames are freed; if it did not complete (a
+/// halted target never acked), the frames are leaked on purpose -- a
+/// stale translation may still name them on that CPU (audit H4) -- and
+/// counted in [`DSO_EVICT_LEAKED`].
+///
+/// Lock order: the flush runs with DSO_CACHE already dropped (evict_lru
+/// returns with it released) and before FRAME_ALLOCATOR is taken;
+/// `shootdown_common` needs IRQs enabled and waits for cross-core acks,
+/// so no IRQ-disabling lock may be held at that point (callers: retain
+/// from the file prefetch/preload paths and the ELF loader -- none holds
+/// one, see artifacts/ffsym/DSO-EVICT-FLUSH-IMPL.md).
 pub fn evict_and_free(n: usize) {
     let frames = evict_lru(n);
     if !frames.is_empty() {
+        // A/B: no-op `true` unless DSO_EVICT_FLUSH=1. No lock may be held
+        // here; FRAME_ALLOCATOR is taken below.
+        let safe = crate::smp::dso_evict_flush();
         let mut alloc = crate::memory::FRAME_ALLOCATOR.lock();
         for fr in &frames {
-            alloc.dealloc_pages(*fr, 1);
+            if safe {
+                alloc.dealloc_pages(*fr, 1);
+            } else {
+                // Leak on purpose: a stale translation may still name
+                // this frame on a CPU that never acked the flush.
+                DSO_EVICT_LEAKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        drop(alloc);
+        if !safe {
+            crate::dprintln!(
+                "[dso-evict] leaked {} frames (all-cores flush unacked) total={}",
+                frames.len(),
+                DSO_EVICT_LEAKED.load(core::sync::atomic::Ordering::Relaxed)
+            );
         }
     }
 }

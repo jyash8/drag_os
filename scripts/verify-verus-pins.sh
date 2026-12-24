@@ -5,13 +5,21 @@
 # guarantee -- these pins turn it back into a check).
 #
 # Checked, per constant, kernel value vs the value in crates/kernel-spec/src/:
-#   signals: SIG*/SA_* in arch/x86_64/abi.rs (plus USER/KERNEL_CODE_SELECTOR
-#            evaluated from arch/x86_64/gdt.rs, e.g. `32 | 3`, plus
+#   signals: SIG*/SA_* in kernel-arch/src/abi.rs (plus USER/KERNEL_CODE_SELECTOR
+#            evaluated from kernel-arch/src/gdt.rs, e.g. `32 | 3`, plus
 #            KERNEL_PTR_OK_MIN vs the `kernel_ptr_ok` threshold in tasks.rs)
 #            vs signals.rs, including the hard-coded numbers in
 #            `sig_default_nonfatal`.
 #   seccomp: SECCOMP_RET_* + ACTION/DATA masks in syscalls/seccomp.rs vs the
-#            literals in seccomp.rs `from_ret` / `action_bits_known`.
+#            literals in seccomp.rs `from_ret` / `action_bits_known`, plus the
+#            filter data size (DATA_LEN) and BPF scratch slots (SCRATCH_SLOTS).
+#   as_share: AS_SHARE_SLOTS in memory/space.rs vs as_share.rs.
+#   shootdown: the 48-bit PCID generation mask (GEN48) in smp.rs vs
+#            shootdown.rs.
+#   pipe_model: PIPE_BUF / default capacity / PIPE_MAX_SIZE in fs/vfs.rs vs
+#            pipe_model.rs.
+#   msgq_wake: MSGMNB (default queue bytes) in kernel-ipc/sysv.rs vs
+#            msgq_wake.rs.
 #   epoll:   EPOLL* consts + the `depth >= 4` literal in syscalls/epoll.rs
 #            vs epoll.rs (DEPTH_LIMIT).
 #   sysv_ipc: IPC_CREAT/EXCL/NOWAIT (octal) in ipc/sysv.rs vs sysv_ipc.rs.
@@ -62,7 +70,7 @@ def check(label, where, got, want):
         failures.append(f"{label}: verus value {got:#x} != kernel value {want:#x} ({where})")
 
 # ---- signals: abi.rs vs verus/signals.rs -----------------------------------
-abi = read("crates/kernel/src/arch/x86_64/abi.rs")
+abi = read("crates/kernel-arch/src/abi.rs")
 vsig = read("crates/kernel-spec/src/signals.rs")
 
 def const_map(src, pat=r"pub const (\w+):\s*\w+\s*=\s*(0x[0-9a-fA-F_]+|[0-9][0-9_]*)\s*;"):
@@ -117,7 +125,7 @@ else:
                 f"{sorted(want)} for {', '.join(names)}")
 
 # Selectors: kernel writes expressions like `32 | 3`; evaluate the OR of ints.
-gdt = read("crates/kernel/src/arch/x86_64/gdt.rs")
+gdt = read("crates/kernel-arch/src/gdt.rs")
 for name in ("USER_CODE_SELECTOR", "KERNEL_CODE_SELECTOR"):
     km = re.search(rf"pub const {name}:\s*u16\s*=\s*([^;]+);", gdt)
     if not km:
@@ -139,7 +147,7 @@ else:
           vabi.get("KERNEL_PTR_OK_MIN"), num(km.group(1)))
 
 # ---- seccomp: syscalls/seccomp.rs vs verus/seccomp.rs ----------------------
-ksec_src = read("crates/kernel/src/arch/x86_64/syscalls/seccomp.rs")
+ksec_src = read("crates/kernel/src/syscalls/seccomp.rs")
 vsec = read("crates/kernel-spec/src/seccomp.rs")
 ksec = const_map(ksec_src, r"pub\(crate\) const (\w+):\s*u32\s*=\s*(0x[0-9a-fA-F_]+)\s*;")
 
@@ -177,8 +185,64 @@ else:
             f"seccomp action_bits_known set: verus {[hex(x) for x in sorted(got)]} "
             f"!= kernel {[hex(x) for x in sorted(want)]}")
 
+# Filter data size and BPF scratch slots (SECCOMP_DATA_LEN / BPF_MEM words).
+km = re.search(r"\[u8; (\d+)\]", ksec_src)
+vm = re.search(r"DATA_LEN: int = (\d+);", vsec)
+check("seccomp DATA_LEN",
+      "crates/kernel-spec/src/seccomp.rs vs syscalls/seccomp.rs",
+      int(vm.group(1)) if vm else None, int(km.group(1)) if km else None)
+km = re.search(r"let mut mem: \[u32; (\d+)\]", ksec_src)
+vm = re.search(r"SCRATCH_SLOTS: int = (\d+);", vsec)
+check("seccomp SCRATCH_SLOTS",
+      "crates/kernel-spec/src/seccomp.rs vs syscalls/seccomp.rs",
+      int(vm.group(1)) if vm else None, int(km.group(1)) if km else None)
+
+# ---- as_share: AS_SHARE_SLOTS vs memory/space.rs ---------------------------
+vash = read("crates/kernel-spec/src/as_share.rs")
+kasp = read("crates/kernel/src/memory/space.rs")
+km = re.search(r"const AS_SHARE_SLOTS: usize = (\d+);", kasp)
+vm = re.search(r"AS_SHARE_SLOTS: int = (\d+);", vash)
+check("AS_SHARE_SLOTS",
+      "crates/kernel-spec/src/as_share.rs vs memory/space.rs",
+      int(vm.group(1)) if vm else None, int(km.group(1)) if km else None)
+
+# ---- shootdown: 48-bit PCID generation mask vs smp.rs ----------------------
+ksmp = read("crates/kernel/src/smp.rs")
+vsho = read("crates/kernel-spec/src/shootdown.rs")
+km = re.search(r"tgen & (0x[0-9a-fA-F_]+)", ksmp)
+vm = re.search(r"pub const GEN48: u64 = (0x[0-9a-fA-F_]+);", vsho)
+check("shootdown GEN48 (PCID generation mask)",
+      "crates/kernel-spec/src/shootdown.rs vs smp.rs",
+      num(vm.group(1)) if vm else None, num(km.group(1)) if km else None)
+
+# ---- pipe_model: PIPE_BUF / default capacity / max size vs fs/vfs.rs -------
+kvfs = read("crates/kernel/src/fs/vfs.rs")
+vpipe = read("crates/kernel-spec/src/pipe_model.rs")
+
+def spec_const_int(src, name):
+    m = re.search(rf"{name}: int = (\d+);", src)
+    return int(m.group(1)) if m else None
+
+km = re.search(r"pub const PIPE_BUF: usize = (\d+);", kvfs)
+check("pipe PIPE_BUF", "crates/kernel-spec/src/pipe_model.rs vs fs/vfs.rs",
+      spec_const_int(vpipe, "PIPE_BUF"), int(km.group(1)) if km else None)
+km = re.search(r"capacity: (\d+),", kvfs)
+check("pipe default capacity", "crates/kernel-spec/src/pipe_model.rs vs fs/vfs.rs",
+      spec_const_int(vpipe, "PIPE_DEFAULT_CAP"), int(km.group(1)) if km else None)
+km = re.search(r"pub const PIPE_MAX_SIZE: usize = 1 << (\d+);", kvfs)
+check("pipe PIPE_MAX_SIZE", "crates/kernel-spec/src/pipe_model.rs vs fs/vfs.rs",
+      spec_const_int(vpipe, "PIPE_MAX_SIZE"), (1 << int(km.group(1))) if km else None)
+
+# ---- msgq_wake: MSGMNB vs ipc/sysv.rs --------------------------------------
+vsysv = read("crates/kernel-ipc/src/sysv.rs")
+vmsgq = read("crates/kernel-spec/src/msgq_wake.rs")
+km = re.search(r"qbytes: (\d+),", vsysv)
+vm = re.search(r"MSGMNB: int = (\d+);", vmsgq)
+check("MSGMNB", "crates/kernel-spec/src/msgq_wake.rs vs kernel-ipc/sysv.rs",
+      int(vm.group(1)) if vm else None, int(km.group(1)) if km else None)
+
 # ---- epoll: syscalls/epoll.rs EPOLL* + depth literal vs verus/epoll.rs -----
-kep_src = read("crates/kernel/src/arch/x86_64/syscalls/epoll.rs")
+kep_src = read("crates/kernel/src/syscalls/epoll.rs")
 kep = const_map(kep_src)
 vep = const_map(read("crates/kernel-spec/src/epoll.rs"))
 for name in ("EPOLLIN", "EPOLLOUT", "EPOLLERR", "EPOLLHUP", "EPOLLRDHUP"):
@@ -199,7 +263,7 @@ def octal_const_map(src):
     return {n: int(v, 8) for n, v in
             re.findall(r"pub const (\w+):\s*\w+\s*=\s*(0o[0-7]+)\s*;", src)}
 
-ksys = octal_const_map(read("crates/kernel/src/ipc/sysv.rs"))
+ksys = octal_const_map(read("crates/kernel-ipc/src/sysv.rs"))
 vsys = octal_const_map(read("crates/kernel-spec/src/sysv_ipc.rs"))
 for name in ("IPC_CREAT", "IPC_EXCL", "IPC_NOWAIT"):
     if name in ksys:
@@ -258,7 +322,7 @@ check("demand_fault PAGE_SIZE (snap_page divisor)",
       int(km.group(1)) if km else None, kernel_const(kalloc, "PAGE_SIZE"))
 
 # ---- sockets: bind backlog default + listen clamp vs syscalls/net.rs ------
-knet = read("crates/kernel/src/arch/x86_64/syscalls/net.rs")
+knet = read("crates/kernel/src/syscalls/net.rs")
 vsock = read("crates/kernel-spec/src/sockets.rs")
 km = re.search(r"backlog: (\d+),", knet)
 vm = re.search(r"backlog: (\d+),", vsock)
@@ -278,7 +342,7 @@ check("sockets listen backlog max",
       int(vmax.group(1)) if vmax else None, int(km.group(2)) if km else None)
 
 # ---- flock_range: PTRACE_GET_SYSCALL_INFO payload lengths vs misc.rs ------
-vmisc = read("crates/kernel/src/arch/x86_64/syscalls/misc.rs")
+vmisc = read("crates/kernel/src/syscalls/misc.rs")
 vfl = read("crates/kernel-spec/src/flock_range.rs")
 km = re.search(r"1 => (\d+),\s*2 => (\d+),\s*_ => (\d+)", vmisc)
 kvals = (int(km.group(1)), int(km.group(2)), int(km.group(3))) if km else (None, None, None)
@@ -309,6 +373,21 @@ vm = re.search(r"legacy_reclen\(name_len: int\) -> int \{\s*\(\((\d+) \+", vpred
 check("predicates legacy dirent header",
       "crates/kernel-spec/src/predicates.rs vs fs/dirent.rs",
       int(vm.group(1)) if vm else None, int(km.group(1)) if km else None)
+
+# ---- mqueue limits: kernel-ipc/mqueue.rs vs verus/mqueue.rs ----------------
+kmq = read("crates/kernel-ipc/src/mqueue.rs")
+vmq = read("crates/kernel-spec/src/mqueue.rs")
+kmap = const_map(kmq)
+# The model declares them as `pub spec const NAME: int = N;`
+vmap = {n: num(v) for n, v in re.findall(
+    r"pub spec const (\w+):\s*\w+\s*=\s*(0x[0-9a-fA-F_]+|[0-9][0-9_]*)\s*;", vmq)}
+for name in ("MQ_MSG_MAX", "MQ_MSGSIZE_MAX"):
+    if name in kmap:
+        check(name, "crates/kernel-spec/src/mqueue.rs vs kernel-ipc/mqueue.rs",
+              vmap.get(name), kmap[name])
+    else:
+        failures.append(f"{name}: missing from kernel-ipc/src/mqueue.rs")
+        checked += 1
 
 # ---- report ------------------------------------------------------------------
 print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")

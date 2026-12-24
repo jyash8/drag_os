@@ -30,7 +30,7 @@
 //! advanced it would waste the remainder of the window on a module that never
 //! loads.
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 
 use super::elf::{MODULE_SECTION_ALIGN, MODULE_WINDOW_BASE, MODULE_WINDOW_END};
 

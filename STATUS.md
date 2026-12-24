@@ -1,48 +1,49 @@
 # STATUS — DragOS (living snapshot, ≤50 lines; detail in docs/TODO.md)
 
 ## Current Focus
-- mywima desktop: input + virtio-gpu render VERIFIED (user-confirmed
-  1280x800 KMS run). Firefox now starts to Wayland, then crashes: next is
-  naming the NULL-DEREF library via the new VMA-path dump.
+- Chromium bring-up: **MAJOR BREAKTHROUGH** — fixed missing `EDX:EAX = 0x7`
+  RFBM in `xsave`/`xrstor` (`crates/kernel-arch/src/cpu.rs`), which had been
+  using the heap address of `FpuBuf` as the xstate mask and silently skipping
+  x87/SSE/AVX save & restore on context switches. Both Chromium builds now
+  run with zero browser crashes.
 
-## Decoded / fixed this session (uncommitted)
-- Exit-path panic `syscall with no current thread` (mod.rs:493): pty hangup
-  during fd teardown -> pty_release -> sys_kill_pgrp -> kill_global ->
-  with_current_process after set_current_thread(None). kill_global now models
-  kernel senders as SEND_SIG_PRIV; panic handler clears CPU_ONLINE_MASK.
-  Effect: TIMEOUT-PROCEED eliminated (was 1-3/boot, now 0 in 6/6 boots).
-- JIT gather crash is llvmpipe AVX2 codegen, NOT a kernel memory bug:
-  256-bit vectors crash 8/8 boots; LP_NATIVE_VECTOR_WIDTH=128 crashes 0/4;
-  smp=1 (DRAGOS_QEMU_SMP=1) still crashes -> not cross-CPU TLB/PCID.
-- Interactive desktop: CPUS/DEBUGCON AB-BA deadlock fixed (IF-safe prints);
-  DRM master now per open file (seatd fd passing works, KMS output
-  initializes as uid 1000); the blocking KMS in-fence wait was the
-  black-frame regression and is now consumed without blocking.
+## Fixed this session (uncommitted)
+- **`xsave`/`xrstor` missing `EDX:EAX = 0x7` (`crates/kernel-arch/src/cpu.rs`):**
+  switched `xsaveopt` to `xsave` and explicitly passed `in("eax") 0x7u32,
+  in("edx") 0u32` (matching `XCR0 = 0x7`). Eliminated all random `pid=4`
+  `SIGSEGV`/`GPF`/ICU-`0xaa` corruptions.
+- **`gpf_entry` live GPR dump (`crates/kernel/src/interrupts.rs`):** naked
+  stub pushing all 15 GPRs in AGENTS.md §4 order (`gpf-live`).
+- **`sys_madvise(MADV_DONTNEED)` TOCTOU (`crates/kernel/src/syscalls/mem.rs`):**
+  acquire `mm_arc.write()` before snapshotting VMAs; handle `prot == 0`.
+- **NSS root certs (`scripts/build-fs.sh` + `disk.img`):** staged
+  `p11-kit-trust.so` + `libnssckbi.so`; HTTPS TLS verification works.
+- Earlier: `/proc/self/exe`, `SCM_CREDENTIALS`, `FrameAllocLock`, Mojo epoll
+  `interest_target`, `libsoftokn3`/`libfreebl*`.
 
-## Working / Verified
-- Gate battery: hda_probe PASS; kms_fault PASS (plain); vfat_probe FAIL 4
-  steps; net_probe e1000 FAIL was the pre-51dcfb8 ioremap=HHDM-alias bug
-  (e1000-kpi audit: README.md -> artifacts/e1000-kpi/AUDIT.md); ioremap now
-  maps the device window, one fresh oracle-net e1000 run still pending.
-- Verus: 24+ models verifying (AGENTS.md §13).
-- Swarm audits verified; TIMEOUT-ROOTCAUSE.md = halted panic CPU (fixed).
+## Latest results (kernel `18c06cf1f0880011da27cd3db137a098`)
+- `probe_run16` (Arch 159): **0 panics, 0 `pid=4` crashes, 0 NSS errors**;
+  fetched & **committed navigation** to `https://example.com`
+  (`ReceiveResponseToCommitNavigation` recorded 2 samples, `Chrome.Headless.Action`
+  recorded 1). Exited `CHROME_RC=147` (`Stopped(SIGSTOP)`) when a renderer
+  hit bad Mojo msg (`memory_instrumentation.mojom.ClientProcess`) and
+  `chrome_crashpad_handler` called `ptrace(PTRACE_ATTACH)`.
+- `fchromium_probe39` (Fedora 141): **0 panics, 0 `pid=4` crashes, 0 ICU
+  `0xaa` GPFs**; ran 150s making live HTTPS calls to Google.
+- `probe_run15` once hit `RAW SPIN DEADLOCK on FRAME_ALLOCATOR`
+  (`space.rs:5617` / `slab.rs:495`, `pid=22 tid=168`) — did not repeat in 16/39.
 
-## Latest gate (this session)
-- Consolidated build green; QEMU PASS: mywima_apps_virgl, demand_probe,
-  mmap_probe, cachestat_probe, usb_storage_probe, coh_probe, wifi_probe,
-  camera_probe_mmap. Verus: shootdown.rs 26/0, dsocache_lifetime.rs 16/0.
-- Browser findings: WebKit wedges inside ld.so dependency loading; Chromium
-  runs its process tree then exhausts the kernel heap (256 MiB) - heap-oom-rca
-  in progress.
+## Temporary diagnostics in tree (remove before finishing)
+- `[poll4-park]`, `[ep4*]`, `[sp4]`, `[cl4]`, `[clrm]`, `[fds]`, nginx debug
+  config, `ulimit -c unlimited` on `chromium_fedora_probe`, earlier diag prints.
 
 ## Next Step
-0. Firefox crash: [NULL-DEREF] rip in an unnamed library VMA. The vma dump
-   now prints each file-backed VMA's path -> next build+session run names it.
-1. Brotli undefined symbol: libbrotlicommon IS in libbrotlidec's lookup scope
-   (LD_DEBUG trace) -> mapping-corruption class (artifacts/ffsym/BROTLI.md);
-   coherence F4 (DSO eviction before flush) / F5 (write bypasses DSO cache)
-   are the leading kernel suspects.
-2. Headless firefox-bin hangs at GL detection (gfxtest spawned, spins).
-3. Driver workers (v4l2-mmap, sound-vsnd, wifi-basic) are editing the tree;
-   ONE queued kernel build then validates them + MSC BOT reset + VMA naming.
-4. Gtk pixbuf abort: glycin loader staged into disk.img; re-check next run.
+1. Stop `chrome_crashpad_handler` from `SIGSTOP`-ing `pid=4` (pass
+   `--disable-crash-reporter` or fix `PTRACE_ATTACH` tracer/waitpid routing
+   in `syscalls/misc.rs`), and see why `probe_run16` didn't emit `Example Domain`
+   to stdout.
+2. Re-run `chromium_probe` (and `chromium_fedora_probe`) to get `CHROME_RC=0`
+   + `Example Domain`.
+3. Investigate occasional `FRAME_ALLOCATOR` `space.rs:5617`/`slab.rs:495`
+   deadlock and `memory_instrumentation` bad Mojo message if still seen.
+4. Remove temp diags, restore nginx config, run `scripts/verify-verus-pins.sh`.

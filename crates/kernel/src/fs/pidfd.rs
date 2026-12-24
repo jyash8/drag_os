@@ -10,7 +10,8 @@
 
 use alloc::sync::Arc;
 
-use crate::arch::x86_64::syscalls::{EINVAL, ENOTDIR, Stat};
+use crate::syscalls::Stat;
+use crate::errno::sys::{EINVAL, ENOTDIR};
 use crate::fs::vfs::FileNode;
 
 pub struct PidFdNode(pub u64);

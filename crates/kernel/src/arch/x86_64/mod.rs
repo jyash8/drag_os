@@ -1,20 +1,16 @@
+// Arch leaf modules now live in `kernel-arch` (crate split, final
+// increment). Re-exported here so every
+// `crate::arch::x86_64::<module>::...` path in the kernel is unchanged.
+pub use kernel_arch::{cpuid, debug, gdt, idt, io, msr, pic, port, tss};
+
 pub mod abi;
 pub mod acpi;
 pub mod apic;
 pub mod cpu;
-pub mod cpuid;
-pub mod debug;
-pub mod gdt;
-pub mod idt;
-pub mod io;
 pub mod ioapic;
-pub mod msr;
 pub mod paging;
 pub mod pci;
-pub mod pic;
-pub mod port;
 pub mod random;
-pub mod syscalls;
+pub mod seam;
 pub mod trampoline;
-pub mod tss;
-pub mod uaccess;
+pub use kernel_arch::uaccess;

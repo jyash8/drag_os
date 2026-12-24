@@ -117,7 +117,7 @@ fn phys_of(virt: u64) -> Option<u64> {
     if virt == 0 {
         return None;
     }
-    let cr3 = crate::arch::x86_64::cpu::read_cr3();
+    let cr3 = <crate::arch::Current as crate::arch::Arch>::root();
     let mapper = crate::memory::space::mapper_for(cr3);
     mapper.translate(VirtAddr(virt)).map(|p| p.as_u64())
 }

@@ -1,4 +1,4 @@
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -52,7 +52,25 @@ pub static MOUNTED_EXT2: SpinLock<Option<Arc<ext2::Ext2Fs>>> = SpinLock::new(Non
 pub static MOUNTED_VFAT: SpinLock<Option<Arc<vfat::VfatFs>>> = SpinLock::new(None);
 
 /// Flush all dirty filesystem blocks and superblocks to disk.
+static SYNC_REQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SYNC_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SYNC_SERIAL: crate::sync::spinlock::SleepMutex<()> =
+    crate::sync::spinlock::SleepMutex::named("fs_sync", ());
+
+/// Coalesced filesystem sync (Linux JBD2 commit-sequence shape):
+/// every caller stamps a monotonic `target` sequence number before taking
+/// `SYNC_SERIAL`. If an earlier caller's flush already ran with
+/// `done_to >= target`, return immediately with zero redundant I/O.
+/// Durability is preserved because every write issued before `sync_all`
+/// entered happened-before the covering flush's drain.
 pub fn sync_all() {
+    use core::sync::atomic::Ordering;
+    let target = SYNC_REQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let _g = SYNC_SERIAL.lock();
+    if SYNC_DONE.load(Ordering::Acquire) >= target {
+        return;
+    }
+    let done_to = SYNC_REQ.load(Ordering::Acquire);
     // Sleeping-lock audit: clone the Arc out under a brief guard first.
     // The old `if let Some(fs) = MOUNTED_*.lock().as_ref()` form kept the
     // scrutinee-temporary guard alive across the whole body (AGENTS.md
@@ -73,6 +91,7 @@ pub fn sync_all() {
     if let Some(fs) = fsv {
         let _ = fs.sync_all();
     }
+    SYNC_DONE.store(done_to, Ordering::Release);
 }
 
 /// Points the initrd at `base + size` in the higher-half direct map.
@@ -206,6 +225,27 @@ pub fn canonicalize_user(path: &str) -> alloc::string::String {
 pub fn resolve_symlink_path(path: &str) -> alloc::string::String {
     let mut cur = canonicalize_path("/", path);
     for _ in 0..40 {
+        // Synthetic procfs symlinks (/proc/self/exe, /proc/<pid>/exe,
+        // /proc/self/fd/N, ...) are not children of an FsNode directory
+        // (lookup("/proc/self") is a plain VNode::Directory), so the
+        // parent-walk below cannot see them. Resolve through procfs first:
+        // without this, execve("/proc/self/exe") stores "/proc/self/exe"
+        // as exe_path, and a later readlink("/proc/self/exe") answers that
+        // literal path, so the process derives its asset directory as
+        // /proc/self and cannot open icudtl.dat (Chromium CHECK-crashes).
+        if let Some(rel) = cur.strip_prefix("/proc/") {
+            if let Some(pf) = procfs::resolve_proc(rel.trim_end_matches('/')) {
+                if let Ok(target) = pf.node.read_link() {
+                    cur = if target.starts_with('/') {
+                        canonicalize_path("/", &target)
+                    } else {
+                        let parent = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
+                        canonicalize_path(if parent.is_empty() { "/" } else { parent }, &target)
+                    };
+                    continue;
+                }
+            }
+        }
         let (parent, name) = match cur.rsplit_once('/') {
             Some((p, n)) => (
                 if p.is_empty() {
@@ -306,6 +346,8 @@ pub enum LookupError {
     NotFound,
     /// A directory on the path is not searchable by this caller.
     Denied,
+    /// More than MAXSYMLINKS links were followed (Linux ELOOP).
+    Loop,
 }
 
 /// Look `path` up relative to `cwd`, discarding the reason for a failure.
@@ -397,12 +439,13 @@ fn lookup_relative_to_checked_inner(
                 return Ok(vnode);
             }
             crate::fs::mount::MountResolve::Denied => return Err(LookupError::Denied),
+            crate::fs::mount::MountResolve::Eloop => return Err(LookupError::Loop),
             crate::fs::mount::MountResolve::Absolute(target) => {
                 // A symlink inside this mount named the process root, which is
                 // outside the mount. Re-enter at the top so mount resolution
                 // runs again for the target.
                 if depth >= 40 {
-                    return Err(LookupError::NotFound);
+                    return Err(LookupError::Loop);
                 }
                 let root_prefix = match crate::tasks::current_thread() {
                     Some(t) => crate::tasks::thread_process(&t).lock().root.clone(),
@@ -416,7 +459,7 @@ fn lookup_relative_to_checked_inner(
                 return lookup_relative_to_checked_inner("/", &resolved, depth + 1);
             }
             crate::fs::mount::MountResolve::NotFound => {
-                if let Some(sock) = crate::arch::x86_64::syscalls::net::has_listener(&canonical) {
+                if let Some(sock) = crate::syscalls::net::has_listener(&canonical) {
                     return Ok(VNode::UnixSocket(sock));
                 }
                 // A devtmpfs/devpts mount's entries are the kernel's synthetic
@@ -670,7 +713,7 @@ fn lookup_relative_to_checked_inner(
         if let Some(thread) = crate::tasks::current_thread() {
             let proc_tmp = thread.lock().process.clone();
             let p = proc_tmp.lock();
-            if !p.exe_path.is_empty() {
+            if !p.exe_path.is_empty() && p.exe_path != "/proc/self/exe" {
                 let path = p.exe_path.clone();
                 drop(p);
                 return lookup(&path).ok_or(LookupError::NotFound);
@@ -774,7 +817,7 @@ fn lookup_relative_to_checked_inner(
         }
     }
 
-    if let Some(sock) = crate::arch::x86_64::syscalls::net::has_listener(&canonical) {
+    if let Some(sock) = crate::syscalls::net::has_listener(&canonical) {
         return Ok(VNode::UnixSocket(sock));
     }
 
@@ -806,7 +849,7 @@ fn lookup_relative_to_checked_inner(
                 if depth >= 40 {
                     // Linux answers ELOOP; a walk that cannot terminate is a
                     // failure either way.
-                    return Err(LookupError::NotFound);
+                    return Err(LookupError::Loop);
                 }
                 let rest = &components[idx + 1..];
                 let mut resolved = String::new();
@@ -1056,7 +1099,7 @@ impl FileNode for WifiScanNode {
     }
 
     fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
-        Err(crate::arch::x86_64::syscalls::ENOTDIR)
+        Err(crate::errno::sys::ENOTDIR)
     }
 
     fn create(
@@ -1067,7 +1110,7 @@ impl FileNode for WifiScanNode {
         _uid: u32,
         _gid: u32,
     ) -> Result<Arc<dyn FileNode>, u64> {
-        Err(crate::arch::x86_64::syscalls::EACCES)
+        Err(crate::errno::sys::EACCES)
     }
 
     fn truncate(&self, _size: usize) -> Result<(), u64> {
@@ -1077,8 +1120,8 @@ impl FileNode for WifiScanNode {
         Ok(())
     }
 
-    fn stat(&self) -> crate::arch::x86_64::syscalls::Stat {
-        let mut st = crate::arch::x86_64::syscalls::Stat::default();
+    fn stat(&self) -> crate::syscalls::Stat {
+        let mut st = crate::syscalls::Stat::default();
         st.st_mode = 0o100644; // S_IFREG | 0644: readable text, owner-writable command surface
         st.st_nlink = 1;
         st.st_blksize = 4096;
@@ -1097,7 +1140,7 @@ impl FileNode for WifiScanNode {
     }
 
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
-        Err(crate::arch::x86_64::syscalls::ENOTDIR)
+        Err(crate::errno::sys::ENOTDIR)
     }
 }
 

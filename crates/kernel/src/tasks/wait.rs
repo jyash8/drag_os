@@ -31,6 +31,19 @@ pub static IO_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// the buffer. Bumped only under `SCHEDULER`, in `wake_pipe_waiters`.
 pub static PIPE_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic count of job-control wakeups (`SIGCONT`/ptrace resume/
+/// `tcsetpgrp`).
+///
+/// A `JobControl` waiter snapshots this *before* testing its park predicate
+/// and stores it on the thread (`Thread::job_seq_baseline`); the park branch
+/// compares it again after enqueueing on `PIPE_WAIT_QUEUE`. If it advanced, a
+/// resume ran in the predicate->park window -- `wake_parked_for_pid` only
+/// walks threads already on a queue, and `JobControl` has no deadline, so
+/// without this the wake would be lost forever. Bumped under `SCHEDULER`,
+/// before the queue sweep, in `wake_parked_for_pid` and
+/// `wake_jobcontrol_waiters`.
+pub static JOB_CONTROL_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Ferrite-style activity generation for epoll_wait: bumped on every
 /// fd-activity wake (pipe/socket/input/keyboard/timer-wheel expiry).
 /// epoll_wait skips its readiness rescan when unchanged since the
@@ -70,16 +83,16 @@ pub enum PendingBlock {
     // woken by targeted socket readiness (net::poll activity scan) or the
     // tick sweep at deadline. id = socket Arc ptr. v1: inet/udp only
     // (unix keeps the broad pipe queue until its send wake is wired).
-    SocketWait { id: u64, deadline: u64 },
+    SocketWait { id: u64, deadline: u64, events: u32 },
     // ponytail: per-open evdev stream key (OpenFile Arc ptr) + device so the
     // park re-checks the same reader the blocked read() drains — Linux-like.
     Input { reader: usize, dev: usize },
-    // Terminal job control (SIGTTIN/SIGTTOU): the thread stopped itself
-    // because it is in a background process group and must sleep until
-    // SIGCONT clears `Process::stopped`. Parked on PIPE_WAIT_QUEUE, which
-    // `wake_parked_for_pid` sweeps on resume. Re-checked on every wake by
-    // `park_until_stopped_cleared`, so a resume that raced the park is not
-    // lost — see that function for why that matters.
+    // Terminal job control (SIGTTIN/SIGTTOU) or a ptrace stop: the thread
+    // stopped itself and must sleep until `Process::stopped` is cleared.
+    // Parked on PIPE_WAIT_QUEUE, which `wake_parked_for_pid` sweeps on
+    // resume. `park_until_stopped_cleared` snapshots `JOB_CONTROL_SEQ`
+    // before testing its predicate; the park branch compares it after
+    // enqueueing, so a resume that raced the park is not lost.
     JobControl,
     // Timer-backed nanosleep: parks on FUTEX_WAIT_QUEUE; the per-tick sweep
     // in wake_expired_waiters wakes the thread when now >= deadline.
@@ -146,6 +159,82 @@ impl PendingBlock {
 /// Print outside every lock: clone each queue under its own guard, drop the
 /// guard, then print. Holding SCHEDULER or a wait-queue lock across a debugcon
 /// write is exactly the lock-order inversion this codebase's invariants forbid.
+/// Read-only, lock-free 4-level page-table walk for a user futex word.
+/// Returns `Some((word, pfn))` when `uaddr` is a 4-byte-aligned user address
+/// mapped present in `cr3_phys` without crossing a page boundary. Never
+/// allocates and never acquires a lock; safe from the blocked-thread dump.
+fn futex_word_and_pfn(cr3_phys: u64, uaddr: u64) -> Option<(u32, u64)> {
+    use shared::boot::boot_info::HHDM_BASE;
+    use shared::memory::flags::PageTableFlags;
+    use shared::memory::page::PageTable;
+
+    if cr3_phys == 0 || (cr3_phys & 0xfff) != 0 {
+        return None;
+    }
+    if uaddr == 0 || uaddr >= 0x0000_8000_0000_0000 || (uaddr & 3) != 0 || (uaddr & 0xfff) > 0xffc {
+        return None;
+    }
+    let hhdm = HHDM_BASE.0;
+    let pml4i = ((uaddr >> 39) & 0x1ff) as usize;
+    let pdpti = ((uaddr >> 30) & 0x1ff) as usize;
+    let pdi = ((uaddr >> 21) & 0x1ff) as usize;
+    let pti = ((uaddr >> 12) & 0x1ff) as usize;
+
+    // SAFETY: `cr3_phys` is a non-zero, 4 KiB-aligned PML4 physical address
+    // snapshotted from a live `Process` via `try_lock`, mapped read-only
+    // through HHDM for the lifetime of the kernel. Each intermediate entry
+    // is checked `is_present()` and 4 KiB-aligned before dereferencing.
+    let phys = unsafe {
+        let pml4 = &*((cr3_phys + hhdm) as *const PageTable);
+        let pml4e = *pml4.entry(pml4i);
+        if !pml4e.is_present() {
+            return None;
+        }
+        let pdpt_pa = pml4e.address().as_u64();
+        if pdpt_pa == 0 || (pdpt_pa & 0xfff) != 0 {
+            return None;
+        }
+        let pdpt = &*((pdpt_pa + hhdm) as *const PageTable);
+        let pdpte = *pdpt.entry(pdpti);
+        if !pdpte.is_present() {
+            return None;
+        }
+        if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+            (pdpte.address().as_u64() & !0x3fff_ffff) + (uaddr & 0x3fff_ffff)
+        } else {
+            let pd_pa = pdpte.address().as_u64();
+            if pd_pa == 0 || (pd_pa & 0xfff) != 0 {
+                return None;
+            }
+            let pd = &*((pd_pa + hhdm) as *const PageTable);
+            let pde = *pd.entry(pdi);
+            if !pde.is_present() {
+                return None;
+            }
+            if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+                (pde.address().as_u64() & !0x1f_ffff) + (uaddr & 0x1f_ffff)
+            } else {
+                let pt_pa = pde.address().as_u64();
+                if pt_pa == 0 || (pt_pa & 0xfff) != 0 {
+                    return None;
+                }
+                let pt = &*((pt_pa + hhdm) as *const PageTable);
+                let pte = *pt.entry(pti);
+                if !pte.is_present() {
+                    return None;
+                }
+                pte.address().as_u64() + (uaddr & 0xfff)
+            }
+        }
+    };
+    let pfn = phys >> 12;
+    // SAFETY: `phys` was resolved from a present leaf PTE in the waiter's
+    // address space; `uaddr` is 4-byte aligned and does not cross a page
+    // boundary, so `(phys + hhdm) as *const u32` is aligned and readable.
+    let word = unsafe { ((phys + hhdm) as *const u32).read_volatile() };
+    Some((word, pfn))
+}
+
 pub(crate) fn dump_thread_states(reason: &str) {
     use alloc::string::ToString;
     fn line(t: &ThreadHandle, class: &str, queue: &str) {
@@ -196,10 +285,18 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::Sleep { deadline }) => {
                 alloc::format!("Sleep{{deadline={deadline}}}")
             }
-            // TEMP-DIAG (GOAL-2): full futex key, not just "Futex" --
-            // the FF hang (uaddr/val/no-deadline) was invisible here.
+            // TEMP-DIAG (GOAL-2): full futex key + live word/PFN via
+            // try_lock + read-only page-table walk (no blocking, no alloc).
             Some(crate::tasks::PendingBlock::Futex { uaddr, expected, deadline, pid, private, bitset }) => {
-                alloc::format!("Futex{{uaddr={uaddr:#x},exp={expected},dl={deadline},pid={pid},priv={private},bs={bitset:#x}}}")
+                let cr3_phys = g.process.try_lock().map(|p| p.cr3.0).unwrap_or(0);
+                match futex_word_and_pfn(cr3_phys, *uaddr) {
+                    Some((word, pfn)) => alloc::format!(
+                        "Futex{{uaddr={uaddr:#x},exp={expected},dl={deadline},pid={pid},priv={private},bs={bitset:#x},word={word:#x},pfn={pfn:#x}}}"
+                    ),
+                    None => alloc::format!(
+                        "Futex{{uaddr={uaddr:#x},exp={expected},dl={deadline},pid={pid},priv={private},bs={bitset:#x},word=?,pfn=?}}"
+                    ),
+                }
             }
             Some(crate::tasks::PendingBlock::EpollWait { deadline }) => {
                 alloc::format!("EpollWait{{dl={deadline}}}")
@@ -207,8 +304,8 @@ pub(crate) fn dump_thread_states(reason: &str) {
             Some(crate::tasks::PendingBlock::PipeWaitDeadline { deadline }) => {
                 alloc::format!("PipeWaitDeadline{{dl={deadline}}}")
             }
-            Some(crate::tasks::PendingBlock::SocketWait { id, deadline }) => {
-                alloc::format!("SocketWait{{id={id:#x},dl={deadline}}}")
+            Some(crate::tasks::PendingBlock::SocketWait { id, deadline, events }) => {
+                alloc::format!("SocketWait{{id={id:#x},ev={events:#x},dl={deadline}}}")
             }
             Some(crate::tasks::PendingBlock::Syncobj { handle, .. }) => {
                 alloc::format!("Syncobj{{handle={handle}}}")
@@ -236,7 +333,35 @@ pub(crate) fn dump_thread_states(reason: &str) {
         let tid = g.id;
         let last_syscall = g.last_syscall_nr;
         let state = g.sched_state.load(core::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diag")]
+        let user_rip: Option<u64> =
+            if crate::tasks::saved_frame_ptr_ok(g.stack_ptr, g.kernel_stack_top) {
+                // SAFETY: `saved_frame_ptr_ok` verifies `g.stack_ptr` is
+                // non-zero, 16-byte aligned, and covers a full `CpuContext`
+                // inside this thread's live kernel stack while `g` is held.
+                Some(unsafe { crate::tasks::context_from_stack(g.stack_ptr).rip })
+            } else {
+                None
+            };
         drop(g);
+        #[cfg(feature = "diag")]
+        let (sm_addr, sm_holder) = crate::sync::spinlock::sleep_wait_of(tid);
+        #[cfg(feature = "diag")]
+        let (fx_addr, fx_exp) = crate::tasks::futex_park_of(tid).unwrap_or((0, 0));
+        #[cfg(feature = "diag")]
+        let sl_line = crate::tasks::wait::sleep_park_of(tid).unwrap_or(0);
+        #[cfg(feature = "diag")]
+        match user_rip {
+            Some(rip) => crate::dprintln!(
+                "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={} state={:#x} user_rip={:#x} sm={:#x}/{} fx={:#x} exp={} sl={}",
+                class, queue, tid, pid, exe, last_syscall, blk, state, rip, sm_addr, sm_holder, fx_addr, fx_exp, sl_line
+            ),
+            None => crate::dprintln!(
+                "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={} state={:#x} user_rip=??",
+                class, queue, tid, pid, exe, last_syscall, blk, state
+            ),
+        }
+        #[cfg(not(feature = "diag"))]
         crate::dprintln!(
             "  [{:<8}] {:<14} tid={} pid={} exe={} last_syscall={} block={} state={:#x}",
             class,
@@ -312,6 +437,103 @@ pub(crate) fn dump_thread_states(reason: &str) {
     dump_q!(SYNCOBJ_WAIT_QUEUE, "SYNCOBJ_WAIT_QUEUE");
     dump_q!(IO_WAIT_QUEUE, "IO_WAIT_QUEUE");
     dump_q!(MUTEX_WAIT_QUEUE, "MUTEX_WAIT_QUEUE");
+    // Per-socket wait queues (SocketWait): not part of the global wait
+    // queues above, so parked pollers would otherwise be invisible in a
+    // hang dump (e.g. a process parked in poll/epoll on a socket).
+    for (id, e) in crate::syscalls::net::socket_wq_snapshot() {
+        let v: Vec<ThreadHandle> = match e.q.try_lock() {
+            Some(g) => g.iter().cloned().collect(),
+            None => alloc::vec::Vec::new(),
+        };
+        if !v.is_empty() {
+            let ready = crate::syscalls::net::sock_entry_events(&e);
+            crate::dprintln!("[threads] blocked in SOCK_WQS id={:#x} ready={:#x}: {}", id, ready, v.len());
+            for t in &v {
+                line(t, "BLOCKED", "SOCK_WQS");
+            }
+        }
+    }
+    // TEMP-DIAG: fd tables for Chromium-related pids (hang attribution:
+    // which pipe/socket each blocked process holds and what its peer
+    // ring state is). try_lock only, all locks released before print.
+    {
+        use alloc::format;
+        let procs: Vec<_> = match crate::tasks::PROCESS_TABLE.try_lock() {
+            Some(t) => t
+                .values()
+                .filter(|p| {
+                    let g = p.try_lock();
+                    matches!(g.as_ref().map(|g| g.pid), Some(4) | Some(7) | Some(8) | Some(11) | Some(12) | Some(13) | Some(15) | Some(17))
+                })
+                .cloned()
+                .collect(),
+            None => alloc::vec::Vec::new(),
+        };
+        for p in procs {
+            let Some(g) = p.try_lock() else { continue };
+            let pid = g.pid;
+            let mut out: Vec<String> = Vec::new();
+            for (i, slot) in g.fd_table.iter().enumerate() {
+                let Some(of) = slot else { continue };
+                let d = match of.try_lock() {
+                    None => "<busy>".to_string(),
+                    Some(ofg) => match &ofg.vnode {
+                        crate::fs::vfs::VNode::UnixSocket(sock) => match sock.try_lock() {
+                            None => "unix <busy>".to_string(),
+                            Some(s) => match &s.kind {
+                                crate::syscalls::net::SockKind::Connected(st, end) => {
+                                    let r = st.bufs[*end].try_lock().map(|b| (b.count, b.msgs.len())).unwrap_or((999, 999));
+                                    let w = st.bufs[*end ^ 1].try_lock().map(|b| (b.count, b.msgs.len())).unwrap_or((999, 999));
+                                    format!(
+                                        "unix-conn st={:#x} end={} r(cnt,msgs)={:?} w={:?} peer_open={} shut={}/{}",
+                                        alloc::sync::Arc::as_ptr(st) as usize,
+                                        end,
+                                        r,
+                                        w,
+                                        st.opened[*end ^ 1].load(core::sync::atomic::Ordering::Relaxed),
+                                        st.shutdown[0].load(core::sync::atomic::Ordering::Relaxed),
+                                        st.shutdown[1].load(core::sync::atomic::Ordering::Relaxed),
+                                    )
+                                }
+                                crate::syscalls::net::SockKind::Listening { backlog, pending, .. } => {
+                                    format!("unix-listen backlog={} pending={}", backlog, pending.len())
+                                }
+                                crate::syscalls::net::SockKind::Unbound => "unix-unbound".to_string(),
+                            },
+                        },
+                        crate::fs::vfs::VNode::Pipe { shared, end, .. } => match shared.try_lock() {
+                            None => "pipe <busy>".to_string(),
+                            Some(b) => format!(
+                                "pipe end={:?} buf={}/{} rtok={} wtok={}",
+                                end,
+                                b.buffer.len(),
+                                b.capacity,
+                                alloc::sync::Arc::strong_count(&b.read_token),
+                                alloc::sync::Arc::strong_count(&b.write_token),
+                            ),
+                        },
+                        crate::fs::vfs::VNode::EventFd(e) => match e.try_lock() {
+                            Some(s) => format!("eventfd counter={}", s.counter),
+                            None => "eventfd <busy>".to_string(),
+                        },
+                        crate::fs::vfs::VNode::Epoll(ep) => match ep.try_lock() {
+                            Some(e) => alloc::format!("epoll({:?})", e.interest.keys().collect::<alloc::vec::Vec<_>>()),
+                            None => "epoll <busy>".to_string(),
+                        },
+                        crate::fs::vfs::VNode::TtyDevice { .. } => "tty".to_string(),
+                        crate::fs::vfs::VNode::PtySlave(_) => "pty-slave".to_string(),
+                        crate::fs::vfs::VNode::PtyMaster(_) => "pty-master".to_string(),
+                        _ => "other".to_string(),
+                    },
+                };
+                out.push(alloc::format!("fd{}={}", i, d));
+            }
+            drop(g);
+            if !out.is_empty() {
+                crate::dprintln!("[fds] pid={} {}", pid, out.join(" | "));
+            }
+        }
+    }
 }
 
 /// Whether a parked thread's `pending_block` variant proves it holds
@@ -535,7 +757,7 @@ pub(crate) fn purge_threads_from_queues(
         // pending_block stayed Some and the enqueue CAS refused DEAD).
         for (h, pb) in &dead_candidates {
             if let Some(PendingBlock::SocketWait { id: sid, .. }) = pb {
-                crate::arch::x86_64::syscalls::net::socket_wq_remove(*sid, h);
+                crate::syscalls::net::socket_wq_remove(*sid, h);
             }
         }
     }
@@ -632,6 +854,44 @@ pub(crate) fn wake_midpark_cpus(matches: impl Fn(u64, &PendingBlock) -> bool) ->
     cleared
 }
 
+/// Pid-filtered [`wake_midpark_cpus`]: clear `pending_block` on a thread of
+/// process `pid` that is still installed as a CPU's `current` -- it has set
+/// its park reason but the yield handler has not pushed it onto a wait queue
+/// yet, so the queue sweeps in `wake_parked_for_pid` cannot find it. Without
+/// this the wake is lost for a thread in that push window.
+///
+/// Only the park variants this path must rescue are matched: `ChildWait` (a
+/// tracer's wait4 on a stopped child) and `JobControl` (a stopped tracee).
+/// Lock order: CPUS[k] -> Thread (try) -> process (try), every probe
+/// non-blocking (the caller may itself be the probed thread; AGENTS §1). A
+/// miss is safe: the park branch's register-then-recheck resumes the thread
+/// on the changed wake sequence.
+pub(crate) fn wake_midpark_cpus_for_pid(pid: u64) -> usize {
+    let mut cleared = 0;
+    for cpu_id in 0..crate::smp::MAX_CPUS {
+        let mut cpu = crate::smp::CPUS[cpu_id].lock();
+        if let Some(cpu_data) = cpu.as_mut() {
+            if let Some(t) = cpu_data.current.as_mut() {
+                if let Some(mut g) = t.try_lock() {
+                    let hit = matches!(
+                        g.pending_block,
+                        Some(PendingBlock::ChildWait | PendingBlock::JobControl)
+                    ) && g
+                        .process
+                        .try_lock()
+                        .map(|p| p.pid == pid)
+                        .unwrap_or(false);
+                    if hit {
+                        g.pending_block = None;
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+    }
+    cleared
+}
+
 pub(crate) fn wake_pipe_waiters() {
     let _sched = SCHEDULER.lock();
     // Woken handles are placed on the waker's local RQ after the drain
@@ -665,6 +925,13 @@ pub(crate) fn wake_pipe_waiters() {
         };
         if claimed {
             woken.push(t);
+        } else {
+            // Stale entry for a thread that already resumed. Dropping it
+            // inline would free the EXECUTING kernel stack if that thread
+            // is us (the guarded-stack arena panicked on exactly this:
+            // notify_child_exit -> wake_pipe_waiters -> Thread::drop).
+            // Defer the drop to the post-switch drain, off the victim stack.
+            crate::smp::stash_dead(t);
         }
     }
     drop(wq);
@@ -1722,7 +1989,7 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     }
     // Per-socket poll deadlines (own queues in net.rs registry).
     {
-        let entries = crate::arch::x86_64::syscalls::net::socket_wq_snapshot();
+        let entries = crate::syscalls::net::socket_wq_snapshot();
         for (sid, entry) in entries {
             let expired = {
                 let q = entry.q.lock();
@@ -1732,7 +1999,7 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
                 })
             };
             if expired {
-                crate::arch::x86_64::syscalls::net::wake_socket_id(sid);
+                crate::syscalls::net::wake_socket_id(sid);
                 woken += 1;
             }
         }
@@ -1762,17 +2029,28 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
 /// `pred` is called with the process locked *not* held — it may take other
 /// locks.
 pub(crate) fn park_until_stopped_cleared<F: FnMut() -> bool>(mut pred: F) {
-    // Publish the park reason on this thread *before* the first condition
-    // test.
-    //
-    // `pred` is what marks the process stopped, and the stop is what a
-    // `SIGCONT`/`tcsetpgrp` acts on. If the reason were set inside
-    // `block_current_thread` (after `pred` ran), a resume landing in that
-    // window would sweep the wait queues, find this thread in none of them,
-    // and return — leaving it to park afterwards with nobody left to wake it.
-    // Setting it first makes the thread findable by every wake that follows.
-    set_current_pending_block(Some(PendingBlock::JobControl));
     loop {
+        // Snapshot the job-control wake sequence BEFORE publishing the park
+        // reason and testing the predicate: a resume that runs after this read
+        // either makes `pred` return true (we return below) or advances the
+        // sequence, which the park branch observes after enqueueing and turns
+        // into an in-place resume. Reading it after `pred` would miss a resume
+        // that ran between the test and the park -- the exact lost wake this
+        // loop exists to survive (`wake_parked_for_pid` walks queued threads
+        // only, and `JobControl` has no deadline).
+        let baseline = JOB_CONTROL_SEQ.load(Ordering::Relaxed);
+        set_current_job_baseline(baseline);
+        // Publish the park reason on this thread before the condition test.
+        //
+        // `pred` is what marks the process stopped, and the stop is what a
+        // `SIGCONT`/`tcsetpgrp` acts on. If the reason were set inside
+        // `block_current_thread` (after `pred` ran), a resume landing in that
+        // window would sweep the wait queues, find this thread in none of
+        // them, and return -- leaving it to park afterwards with nobody left
+        // to wake it. Setting it first makes the thread findable by every
+        // wake that follows, and setting the baseline first keeps a tick that
+        // preempts us in between from parking with a stale baseline.
+        set_current_pending_block(Some(PendingBlock::JobControl));
         if pred() {
             set_current_pending_block(None);
             return;
@@ -1814,6 +2092,18 @@ pub(crate) fn park_vfork_done(done: &Arc<core::sync::atomic::AtomicU32>) {
             set_current_vfork_wait(None);
             exit_current_thread(0);
         }
+        {
+            static NV: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if NV.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::dprintln!(
+                    "[vfork-park] tid={} done={:#x} val={}",
+                    crate::tasks::fault_tid(),
+                    alloc::sync::Arc::as_ptr(done) as u64,
+                    done.load(Ordering::Relaxed)
+                );
+            }
+        }
         block_current_thread(PendingBlock::VforkWait);
     }
     set_current_vfork_wait(None);
@@ -1842,6 +2132,17 @@ fn set_current_vfork_wait(v: Option<Arc<core::sync::atomic::AtomicU32>>) {
 pub(crate) fn release_vfork(proc: &Arc<SpinLock<Process>>) {
     let Some(done) = proc.lock().vfork_done.take() else { return; };
     done.store(1, Ordering::Release);
+    {
+        static NR: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        if NR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::dprintln!(
+                "[vfork-release] done={:#x} by_tid={}",
+                alloc::sync::Arc::as_ptr(&done) as u64,
+                crate::tasks::fault_tid()
+            );
+        }
+    }
     let _sched = SCHEDULER.lock();
     wake_midpark_cpus(|_, p| matches!(p, PendingBlock::VforkWait));
     let mut wq = VFORK_WAIT_QUEUE.lock();
@@ -1882,6 +2183,16 @@ pub(crate) fn set_current_pending_block(pb: Option<PendingBlock>) {
     let cpu_id = crate::smp::current_cpu_id();
     if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
         t.lock().pending_block = pb;
+    }
+}
+
+/// Write the job-control wake-sequence baseline on the thread this CPU is
+/// running (CPUS-slot path, like [`set_current_pending_block`]; a
+/// `current_thread()` clone's field write would be lost, invariant 5).
+fn set_current_job_baseline(baseline: u64) {
+    let cpu_id = crate::smp::current_cpu_id();
+    if let Some(t) = CPUS[cpu_id as usize].lock().as_mut().unwrap().current.as_mut() {
+        t.lock().job_seq_baseline = baseline;
     }
 }
 
@@ -1952,6 +2263,15 @@ pub(crate) fn wake_blocked_for_pid(pid: u64) {
 pub(crate) fn wake_jobcontrol_waiters() {
     {
         let _sched = SCHEDULER.lock();
+        // Advance the wake sequence before the sweep: a waiter that tested
+        // its predicate but has not enqueued yet sees the change in the
+        // park branch's register-then-recheck instead of sleeping through
+        // this wake.
+        JOB_CONTROL_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Clear a still-`current` mid-park waiter (park reason set, push not
+        // yet done): the queue sweep below cannot see it, and its resume
+        // would otherwise be lost.
+        wake_midpark_cpus(|_, p| matches!(p, PendingBlock::JobControl));
         let mut q = PIPE_WAIT_QUEUE.lock();
         let mut kept = VecDeque::with_capacity(q.len());
         while let Some(t) = q.pop_front() {
@@ -2022,14 +2342,39 @@ pub(crate) fn remove_thread_from_wait_queue(cur: &ThreadHandle, target: &Pending
             MUTEX_WAIT_QUEUE.lock().retain(|t| !same(t));
         }
         PendingBlock::SocketWait { id, .. } => {
-            crate::arch::x86_64::syscalls::net::socket_wq_remove(*id, cur);
+            crate::syscalls::net::socket_wq_remove(*id, cur);
         }
         // Input: per-reader queues under INPUT_DEV own cleanup.
         _ => {}
     }
 }
 
+// Diag: producer of the last Sleep slice per tid (caller of the park).
+static SLEEP_D_TID: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; 64];
+static SLEEP_D_LINE: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+
+/// Diag: (tid, caller line) of the last Sleep park by `tid`.
+pub fn sleep_park_of(tid: u64) -> Option<u32> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let slot = (tid as usize) & 63;
+    if SLEEP_D_TID[slot].load(Relaxed) == tid {
+        Some(SLEEP_D_LINE[slot].load(Relaxed))
+    } else {
+        None
+    }
+}
+
+#[track_caller]
 pub(crate) fn block_current_thread(target: PendingBlock) {
+    if matches!(target, PendingBlock::Sleep { .. }) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let tid = crate::tasks::fault_tid();
+        let slot = (tid as usize) & 63;
+        SLEEP_D_LINE[slot].store(core::panic::Location::caller().line(), Relaxed);
+        SLEEP_D_TID[slot].store(tid, Relaxed);
+    }
     let is_zombie = current_thread().map(|t| { let proc = t.lock().process.clone(); proc.lock().status == ProcessStatus::Zombie }).unwrap_or(false);
     if is_zombie {
         exit_current_thread(0);

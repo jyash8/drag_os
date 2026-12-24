@@ -1,4 +1,6 @@
-use crate::arch::x86_64::cpu::{cli, hlt, read_rsp};
+// arch-seam: no `Arch` method for reading the current stack pointer yet.
+use crate::arch::x86_64::cpu::read_rsp;
+use crate::arch::{Arch, Current};
 use crate::serial_macro::COM1_PORT;
 use core::panic::PanicInfo;
 
@@ -30,7 +32,8 @@ pub unsafe fn force_unlock_serial() {
 pub unsafe fn force_unlock_kernel_locks() {
     unsafe {
         crate::memory::FRAME_ALLOCATOR.force_unlock();
-            }
+        crate::tasks::force_unlock_current_process();
+    }
 }
 
 #[cfg(not(test))] // blog_os: separate test-mode panic handler (see test_panic_handler)
@@ -42,7 +45,7 @@ fn panic(info: &PanicInfo) -> ! {
     // Disable interrupts immediately.
     // We don't want a timer interrupt to context-switch away from our panic,
     // and we don't want hardware interrupts muddying the state.
-    cli();
+    let _ = Current::irq_save();
 
     // This CPU is halting forever: clear its online bit so later TLB
     // shootdowns stop targeting it. A halted CPU never ticks
@@ -82,7 +85,19 @@ fn panic(info: &PanicInfo) -> ! {
     // via nm. Mirrors the REENTRY panic stk dump.
     {
         for i in 0..48u64 {
-            let w = unsafe { ((panic_rsp + i * 8) as *const u64).read_volatile() };
+            let a = panic_rsp + i * 8;
+            // Never fault the panic dump: a panic near the top of the
+            // stack would read past the mapped stack into the guard page
+            // and recurse, losing the original panic output.
+            let mapped = crate::memory::space::probe_leaf_pte(Current::root(), a)
+                .map_or(false, |(f, _)| (f & 1) != 0);
+            if !mapped {
+                crate::dprintln!("  [panic stk cutoff at +{:#x}]", i * 8);
+                break;
+            }
+            // SAFETY: probe_leaf_pte confirmed the page is present in this
+            // address space; the slot is inside the live panic stack.
+            let w = unsafe { (a as *const u64).read_volatile() };
             crate::dprintln!("  [panic stk+{:#x}] = {:#x}", i * 8, w);
             crate::println!("  [panic stk+{:#x}] = {:#x}", i * 8, w);
         }
@@ -105,14 +120,14 @@ fn panic(info: &PanicInfo) -> ! {
             crate::dprintln!("PANIC@ {}:{}", location.file(), location.line());
         }
         crate::println!("KERNEL PANIC (test mode): powering off");
-        crate::arch::x86_64::acpi::poweroff();
+        Current::shutdown();
     }
 
     #[cfg(test)]
     crate::test_runner::exit_qemu(crate::test_runner::QemuExitCode::Failed);
 
     loop {
-        hlt();
+        Current::halt();
     }
 }
 
@@ -122,7 +137,7 @@ fn panic(info: &PanicInfo) -> ! {
 /// so `cargo test` reports a red test instead of hanging the machine.
 #[cfg(test)]
 pub fn test_panic_handler(info: &PanicInfo) -> ! {
-    cli();
+    let _ = Current::irq_save();
     unsafe {
         force_unlock_serial();
     }
@@ -131,7 +146,7 @@ pub fn test_panic_handler(info: &PanicInfo) -> ! {
     crate::tprintln!("[failed]\nError: {}\n", info);
     crate::test_runner::exit_qemu(crate::test_runner::QemuExitCode::Failed);
     loop {
-        hlt();
+        Current::halt();
     }
 }
 

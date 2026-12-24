@@ -1,0 +1,10 @@
+[package]
+name = "kernel-arch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kernel-hal = { path = "../kernel-hal" }
+kernel-sync = { path = "../kernel-sync" }
+# Pure address types (`PhysAddr`) for the CR3 accessors; never a kernel edge.
+shared = { path = "../shared" }

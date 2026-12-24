@@ -11,7 +11,7 @@
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
-use crate::arch::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLock;
 use crate::drivers::virtio::gpu::VirtioGpuDriver;
 use super::types::DrmModeResolution;
 
