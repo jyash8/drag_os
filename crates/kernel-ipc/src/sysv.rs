@@ -86,6 +86,7 @@ pub const SHM_DEST: i32 = 0o1000;
 /// Attach with execute permission -- Linux uapi <linux/shm.h> `SHM_EXEC`.
 pub const SHM_EXEC: i32 = 0o100000;
 
+#[allow(non_camel_case_types)]
 pub type key_t = i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,7 +575,6 @@ pub fn sys_msgrcv(msqid: i32, msgp: u64, msgsz: usize, msgtyp: i64, msgflg: i32)
         // sleeping through the wake.
         record_pipe_baseline();
 
-        let mut park = false;
         let mut out: Option<SysvMsg> = None;
         let mut err: Option<u64> = None;
         {
@@ -619,7 +619,7 @@ pub fn sys_msgrcv(msqid: i32, msgp: u64, msgsz: usize, msgtyp: i64, msgflg: i32)
                         // Linux: empty queue + IPC_NOWAIT is ENOMSG.
                         err = Some(ENOMSG);
                     } else {
-                        park = true;
+                        // Fall through to park after releasing mq.
                     }
                 }
             }

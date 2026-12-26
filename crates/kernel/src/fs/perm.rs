@@ -77,6 +77,26 @@ pub const CAP_SYS_ADMIN: u32 = 1 << 7;
 /// Required to add capabilities to the permitted set or to change another
 /// process's capabilities.
 pub const CAP_SETPCAP: u32 = 1 << 8;
+/// Bypass permission checks for sending signals (Linux's `CAP_KILL`).
+pub const CAP_KILL: u32 = 1 << 9;
+/// Bind a socket to privileged ports (< 1024) (Linux's `CAP_NET_BIND_SERVICE`).
+pub const CAP_NET_BIND_SERVICE: u32 = 1 << 10;
+/// Perform network administration operations (Linux's `CAP_NET_ADMIN`).
+pub const CAP_NET_ADMIN: u32 = 1 << 11;
+/// Use RAW and PACKET sockets (Linux's `CAP_NET_RAW`).
+pub const CAP_NET_RAW: u32 = 1 << 12;
+/// Use `chroot(2)` (Linux's `CAP_SYS_CHROOT`).
+pub const CAP_SYS_CHROOT: u32 = 1 << 13;
+/// Trace arbitrary processes using `ptrace(2)` (Linux's `CAP_SYS_PTRACE`).
+pub const CAP_SYS_PTRACE: u32 = 1 << 14;
+/// Adjust process scheduling priority/niceness (Linux's `CAP_SYS_NICE`).
+pub const CAP_SYS_NICE: u32 = 1 << 15;
+/// Override resource limits (Linux's `CAP_SYS_RESOURCE`).
+pub const CAP_SYS_RESOURCE: u32 = 1 << 16;
+/// Create special files using `mknod(2)` (Linux's `CAP_MKNOD`).
+pub const CAP_MKNOD: u32 = 1 << 17;
+/// Write records to the kernel auditing log (Linux's `CAP_AUDIT_WRITE`).
+pub const CAP_AUDIT_WRITE: u32 = 1 << 18;
 
 /// Every capability this kernel knows about.
 pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE
@@ -87,7 +107,168 @@ pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE
     | CAP_SETGID
     | CAP_SETPCAP
     | CAP_SYS_MODULE
-    | CAP_SYS_ADMIN;
+    | CAP_SYS_ADMIN
+    | CAP_KILL
+    | CAP_NET_BIND_SERVICE
+    | CAP_NET_ADMIN
+    | CAP_NET_RAW
+    | CAP_SYS_CHROOT
+    | CAP_SYS_PTRACE
+    | CAP_SYS_NICE
+    | CAP_SYS_RESOURCE
+    | CAP_MKNOD
+    | CAP_AUDIT_WRITE;
+
+/// Process capability sets (zero-allocation, `#![no_std]`).
+///
+/// Mirrors Linux's five capability sets (`effective`, `permitted`,
+/// `inheritable`, `bounding`, `ambient`) using DragOS's internal `CAP_*` bit
+/// layout. Use [`linux_cap_to_dragos`] and [`dragos_to_linux_mask`] at the
+/// `capget`/`capset`/`prctl` syscall boundary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CapabilitySet {
+    /// Capabilities actively checked during permission checks.
+    pub effective: u32,
+    /// Ceiling on what may be raised into `effective`.
+    pub permitted: u32,
+    /// Capabilities preserved across `execve(2)`.
+    pub inheritable: u32,
+    /// Limiting set applied on `execve(2)` and manipulated by `PR_CAPBSET_*`.
+    pub bounding: u32,
+    /// Capabilities preserved across `execve(2)` for unprivileged programs.
+    pub ambient: u32,
+}
+
+impl CapabilitySet {
+    /// Full root capability set: `effective`, `permitted`, and `bounding` set
+    /// to [`CAP_ALL`]; `inheritable` and `ambient` empty.
+    pub const fn new_root() -> Self {
+        Self {
+            effective: CAP_ALL,
+            permitted: CAP_ALL,
+            inheritable: 0,
+            bounding: CAP_ALL,
+            ambient: 0,
+        }
+    }
+
+    /// Completely empty capability set.
+    pub const fn new_empty() -> Self {
+        Self {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+            bounding: 0,
+            ambient: 0,
+        }
+    }
+
+    /// Clear `bit` (a DragOS `CAP_*` mask) from the bounding set.
+    pub fn drop_bounding(&mut self, bit: u32) {
+        self.bounding &= !bit;
+    }
+
+    /// Return whether `bit` is currently present in the effective set.
+    pub const fn has(&self, bit: u32) -> bool {
+        bit != 0 && (self.effective & bit) == bit
+    }
+
+    /// Return the mask of all capabilities known to DragOS ([`CAP_ALL`]).
+    pub const fn cap_all() -> u32 {
+        CAP_ALL
+    }
+}
+
+/// Map a Linux UAPI capability number (`<linux/capability.h>`) to its DragOS
+/// internal `CAP_*` bit mask. Returns `None` for unmapped capability numbers.
+pub const fn linux_cap_to_dragos(linux_cap: u32) -> Option<u32> {
+    match linux_cap {
+        0 => Some(CAP_CHOWN),
+        1 => Some(CAP_DAC_OVERRIDE),
+        2 => Some(CAP_DAC_READ_SEARCH),
+        3 => Some(CAP_FOWNER),
+        5 => Some(CAP_KILL),
+        6 => Some(CAP_SETGID),
+        7 => Some(CAP_SETUID),
+        8 => Some(CAP_SETPCAP),
+        10 => Some(CAP_NET_BIND_SERVICE),
+        12 => Some(CAP_NET_ADMIN),
+        13 => Some(CAP_NET_RAW),
+        16 => Some(CAP_SYS_MODULE),
+        18 => Some(CAP_SYS_CHROOT),
+        19 => Some(CAP_SYS_PTRACE),
+        21 => Some(CAP_SYS_ADMIN),
+        23 => Some(CAP_SYS_NICE),
+        24 => Some(CAP_SYS_RESOURCE),
+        27 => Some(CAP_MKNOD),
+        29 => Some(CAP_AUDIT_WRITE),
+        _ => None,
+    }
+}
+
+/// Convert a DragOS internal `CAP_*` bitmask into a Linux UAPI 64-bit
+/// capability mask (`1u64 << linux_cap`). Unknown bits are ignored.
+pub const fn dragos_to_linux_mask(mask: u32) -> u64 {
+    let mut out = 0u64;
+    if mask & CAP_CHOWN != 0 {
+        out |= 1u64 << 0;
+    }
+    if mask & CAP_DAC_OVERRIDE != 0 {
+        out |= 1u64 << 1;
+    }
+    if mask & CAP_DAC_READ_SEARCH != 0 {
+        out |= 1u64 << 2;
+    }
+    if mask & CAP_FOWNER != 0 {
+        out |= 1u64 << 3;
+    }
+    if mask & CAP_KILL != 0 {
+        out |= 1u64 << 5;
+    }
+    if mask & CAP_SETGID != 0 {
+        out |= 1u64 << 6;
+    }
+    if mask & CAP_SETUID != 0 {
+        out |= 1u64 << 7;
+    }
+    if mask & CAP_SETPCAP != 0 {
+        out |= 1u64 << 8;
+    }
+    if mask & CAP_NET_BIND_SERVICE != 0 {
+        out |= 1u64 << 10;
+    }
+    if mask & CAP_NET_ADMIN != 0 {
+        out |= 1u64 << 12;
+    }
+    if mask & CAP_NET_RAW != 0 {
+        out |= 1u64 << 13;
+    }
+    if mask & CAP_SYS_MODULE != 0 {
+        out |= 1u64 << 16;
+    }
+    if mask & CAP_SYS_CHROOT != 0 {
+        out |= 1u64 << 18;
+    }
+    if mask & CAP_SYS_PTRACE != 0 {
+        out |= 1u64 << 19;
+    }
+    if mask & CAP_SYS_ADMIN != 0 {
+        out |= 1u64 << 21;
+    }
+    if mask & CAP_SYS_NICE != 0 {
+        out |= 1u64 << 23;
+    }
+    if mask & CAP_SYS_RESOURCE != 0 {
+        out |= 1u64 << 24;
+    }
+    if mask & CAP_MKNOD != 0 {
+        out |= 1u64 << 27;
+    }
+    if mask & CAP_AUDIT_WRITE != 0 {
+        out |= 1u64 << 29;
+    }
+    out
+}
 
 // ── The intent ──────────────────────────────────────────────────────────────
 
@@ -351,4 +532,107 @@ pub fn new_file_owner(parent: &FilePerms, creds: &Creds) -> (u32, u32) {
 /// Apply a new file's mode: the requested bits, minus the umask.
 pub fn apply_umask(mode: u32, umask: u32) -> u32 {
     mode & 0o7777 & !(umask & 0o7777)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_PAIRS: [(u32, u32); 19] = [
+        (0, CAP_CHOWN),
+        (1, CAP_DAC_OVERRIDE),
+        (2, CAP_DAC_READ_SEARCH),
+        (3, CAP_FOWNER),
+        (5, CAP_KILL),
+        (6, CAP_SETGID),
+        (7, CAP_SETUID),
+        (8, CAP_SETPCAP),
+        (10, CAP_NET_BIND_SERVICE),
+        (12, CAP_NET_ADMIN),
+        (13, CAP_NET_RAW),
+        (16, CAP_SYS_MODULE),
+        (18, CAP_SYS_CHROOT),
+        (19, CAP_SYS_PTRACE),
+        (21, CAP_SYS_ADMIN),
+        (23, CAP_SYS_NICE),
+        (24, CAP_SYS_RESOURCE),
+        (27, CAP_MKNOD),
+        (29, CAP_AUDIT_WRITE),
+    ];
+
+    #[test]
+    fn existing_cap_bits_unchanged_and_all_distinct() {
+        assert_eq!(CAP_DAC_OVERRIDE, 1 << 0);
+        assert_eq!(CAP_DAC_READ_SEARCH, 1 << 1);
+        assert_eq!(CAP_FOWNER, 1 << 2);
+        assert_eq!(CAP_CHOWN, 1 << 3);
+        assert_eq!(CAP_SETUID, 1 << 4);
+        assert_eq!(CAP_SETGID, 1 << 5);
+        assert_eq!(CAP_SYS_MODULE, 1 << 6);
+        assert_eq!(CAP_SYS_ADMIN, 1 << 7);
+        assert_eq!(CAP_SETPCAP, 1 << 8);
+
+        let mut combined = 0u32;
+        for &(_, bit) in &ALL_PAIRS {
+            assert_eq!(bit.count_ones(), 1);
+            assert_eq!(combined & bit, 0);
+            combined |= bit;
+        }
+        assert_eq!(combined, CAP_ALL);
+        assert_eq!(CAP_ALL, (1u32 << 19) - 1);
+    }
+
+    #[test]
+    fn capability_set_root_and_empty() {
+        let mut root = CapabilitySet::new_root();
+        assert_eq!(root.effective, CAP_ALL);
+        assert_eq!(root.permitted, CAP_ALL);
+        assert_eq!(root.inheritable, 0);
+        assert_eq!(root.bounding, CAP_ALL);
+        assert_eq!(root.ambient, 0);
+        assert_eq!(CapabilitySet::cap_all(), CAP_ALL);
+        assert!(root.has(CAP_SYS_ADMIN));
+        assert!(root.has(CAP_AUDIT_WRITE));
+        assert!(root.has(CAP_KILL | CAP_NET_RAW));
+        assert!(!root.has(0));
+
+        root.drop_bounding(CAP_SYS_CHROOT);
+        assert_eq!(root.bounding & CAP_SYS_CHROOT, 0);
+        assert_ne!(root.bounding & CAP_SYS_ADMIN, 0);
+        // Dropping bounding does not clear effective.
+        assert!(root.has(CAP_SYS_CHROOT));
+
+        let empty = CapabilitySet::new_empty();
+        assert_eq!(empty.effective, 0);
+        assert_eq!(empty.permitted, 0);
+        assert_eq!(empty.inheritable, 0);
+        assert_eq!(empty.bounding, 0);
+        assert_eq!(empty.ambient, 0);
+        assert!(!empty.has(CAP_DAC_OVERRIDE));
+    }
+
+    #[test]
+    fn linux_to_dragos_and_reverse_roundtrip() {
+        let mut expected_linux_all = 0u64;
+        for &(linux_cap, dragos_bit) in &ALL_PAIRS {
+            assert_eq!(linux_cap_to_dragos(linux_cap), Some(dragos_bit));
+            assert_eq!(dragos_to_linux_mask(dragos_bit), 1u64 << linux_cap);
+            expected_linux_all |= 1u64 << linux_cap;
+        }
+        assert_eq!(dragos_to_linux_mask(CAP_ALL), expected_linux_all);
+        assert_eq!(dragos_to_linux_mask(0), 0);
+        // Unknown high bits are ignored cleanly.
+        assert_eq!(dragos_to_linux_mask(1u32 << 31), 0);
+        assert_eq!(
+            dragos_to_linux_mask(CAP_KILL | (1u32 << 30)),
+            1u64 << 5
+        );
+    }
+
+    #[test]
+    fn linux_cap_to_dragos_unmapped_returns_none() {
+        for &unmapped in &[4u32, 9, 11, 14, 15, 17, 20, 22, 25, 26, 28, 30, 31, 40, u32::MAX] {
+            assert_eq!(linux_cap_to_dragos(unmapped), None);
+        }
+    }
 }

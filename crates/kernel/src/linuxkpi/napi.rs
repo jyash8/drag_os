@@ -46,7 +46,7 @@
 //! completion window; the cost is at most one extra poll, the alternative
 //! is a lost RX wake.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::netdevice::{MAX_SKB_FRAGS, NetDevice, Skb};

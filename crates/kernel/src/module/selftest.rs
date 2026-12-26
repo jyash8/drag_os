@@ -282,14 +282,14 @@ pub fn check_load(data: ModuleSource<'_>) -> SelfCheckResult {
         .export("dragos_fixture_probe")
         .ok_or("the module does not export dragos_fixture_probe")?;
     let f: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(probe) };
-    let got = unsafe { f(7) };
+    let got = f(7);
     // The fixture's probe is `bump(x) ^ tally(x)`, where `bump` adds to a
     // counter in the module's `.data` and `tally` is `x * 3`. The counter
     // makes the value depend on the module's *relocated* state, so a probe that
     // returned the right answer for the wrong reason would be caught by
     // calling it twice: the second call must differ by exactly the amount
     // `bump` adds.
-    let got2 = unsafe { f(7) };
+    let got2 = f(7);
     if got == got2 {
         return Err(format!(
             "calling the module's probe twice gave the same value ({got}) -- the \

@@ -303,3 +303,6 @@ ports; per-driver detail lives in `artifacts/ports/` (`MSC-*.md`,
   files, `/proc/kmsg` snapshot, VFAT scope, synchronous virtio waits).
 - kexec (320 `kexec_file_load`) remains unimplemented by project
   decision (see the document intro).
+
+---
+**See also:** [`README.md`](README.md) · [`linux-vs-dragos-compatibility.md`](linux-vs-dragos-compatibility.md) · [`architecture.md`](architecture.md) · [`tooling.md`](tooling.md)

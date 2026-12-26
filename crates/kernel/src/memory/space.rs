@@ -3,7 +3,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use shared::boot::boot_info::HHDM_BASE;
 use shared::memory::address::{PAGE_SIZE, PhysAddr, VirtAddr, align_down};
@@ -3305,6 +3304,19 @@ fn dump_cowfail_vma_ro(
         "[cowfail-dump] cr2={:#x} rip={:#x} pte_flags={:#x} tid={} tick={} mm={:#x}",
         cr2, rip, pte_flags, crate::tasks::fault_tid(), tick, mm_key
     );
+    // TEMP-DIAG (chromium-mp): identify the syscall whose user-buffer write
+    // validation failed (rip==0 == the validate_user_range caller; the PF
+    // handler passes a real rip). REMOVE after diagnosis.
+    if rip == 0 {
+        let t = crate::tasks::current_thread();
+        if let Some(t) = t {
+            let g = t.lock();
+            crate::dprintln!(
+                "[cowfail-dump] via=validate_user_range tid={} last_syscall_nr={}",
+                g.id, g.last_syscall_nr
+            );
+        }
+    }
     // 16 instruction bytes at `rip`, guarded: user-range check inside
     // `read_user_mem_cr3` plus a present+USER leaf probe per page;
     // anything else (kernel rip, rip=0 from the validate path,
@@ -4022,16 +4034,20 @@ pub fn validate_user_range(ptr: u64, len: usize, write: bool) -> bool {
                         Some(f) => f,
                         None => return false,
                     }
-                } else if matches!(
-                    crate::memory::filemmap::dispatch_demand_fault(None, page, write),
-                    crate::memory::filemmap::DispatchRes::Handled
-                ) {
+                } else {
+                    match crate::memory::filemmap::dispatch_demand_fault(None, page, write) {
+                        crate::memory::filemmap::DispatchRes::Handled => {}
+                        crate::memory::filemmap::DispatchRes::Failed => return false,
+                        crate::memory::filemmap::DispatchRes::NotFile => {
+                            if !demand_paging_fault_ext(None, page, write, HHDM_BASE.0) {
+                                return false;
+                            }
+                        }
+                    }
                     match user_page_flags(page) {
                         Some(f) => f,
                         None => return false,
                     }
-                } else {
-                    return false;
                 }
             }
         };
@@ -5385,6 +5401,50 @@ pub fn reclaim_empty_tables_range(
 /// The returned batch contains both data frames and the intermediate
 /// table frames the unmap emptied; the caller frees all of it through
 /// the same flush-before-free path (`flush_then_free`).
+/// Advance `va` past any empty (non-present) PML4 (512 GiB), PDPT (1 GiB),
+/// or PD (2 MiB) subtree within `[va, end)`. Returns `va` itself when a
+/// present 2 MiB/1 GiB leaf or PT table covers it, or `end` when nothing is
+/// mapped in the remainder. Eliminates millions of dead page-table walks on
+/// PartitionAlloc's multi-GiB `PROT_NONE` reservation `munmap`s.
+#[inline]
+fn next_present_pt_va(pml4_phys: PhysAddr, mut va: u64, end: u64, phys_offset: u64) -> u64 {
+    const PML4_SPAN: u64 = 512 * 1024 * 1024 * 1024;
+    const PDPT_SPAN: u64 = 1024 * 1024 * 1024;
+    // SAFETY: `pml4_phys` is the pinned CR3 root for the current mm (caller
+    // holds mm-lock write), and `phys_offset` maps all table frames in HHDM.
+    while va < end {
+        let pml4 = unsafe { &*((pml4_phys + phys_offset).as_ptr::<PageTable>()) };
+        let i4 = ((va >> 39) & 0x1ff) as usize;
+        let e4 = pml4.entry(i4);
+        if !e4.is_present() {
+            va = (va & !(PML4_SPAN - 1)).saturating_add(PML4_SPAN);
+            continue;
+        }
+        if e4.address().as_u64() == 0 {
+            return va;
+        }
+        let pdpt = unsafe { &*((e4.address() + phys_offset).as_ptr::<PageTable>()) };
+        let i3 = ((va >> 30) & 0x1ff) as usize;
+        let e3 = pdpt.entry(i3);
+        if !e3.is_present() {
+            va = (va & !(PDPT_SPAN - 1)).saturating_add(PDPT_SPAN);
+            continue;
+        }
+        if e3.flags().contains(PageTableFlags::HUGE_PAGE) || e3.address().as_u64() == 0 {
+            return va;
+        }
+        let pd = unsafe { &*((e3.address() + phys_offset).as_ptr::<PageTable>()) };
+        let i2 = ((va >> 21) & 0x1ff) as usize;
+        let e2 = pd.entry(i2);
+        if !e2.is_present() {
+            va = (va & !(HUGE_SIZE - 1)).saturating_add(HUGE_SIZE);
+            continue;
+        }
+        return va;
+    }
+    end
+}
+
 pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::Vec<PhysAddr> {
     // PTEs are cleared (local invlpg) and frames COLLECTED, not freed:
     // callers must flush remote TLBs (flush_then_free) before freeing —
@@ -5405,6 +5465,11 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
     // lock discipline `split_huge_at` requires.
     let mut chunk = start & !(HUGE_SIZE - 1);
     while chunk < end {
+        let next = next_present_pt_va(pml4_phys, chunk, end, phys_offset);
+        if next >= end {
+            break;
+        }
+        chunk = next & !(HUGE_SIZE - 1);
         split_huge_at(pml4_phys, chunk, phys_offset);
         match chunk.checked_add(HUGE_SIZE) {
             Some(n) => chunk = n,
@@ -5455,6 +5520,12 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
     while page < end {
         if crate::vdso::is_vdso_range(page) {
             page += PAGE_SIZE;
+            continue;
+        }
+        // Skip empty 512G/1G/2M subtrees in O(1).
+        let next = next_present_pt_va(pml4_phys, page, end, phys_offset);
+        if next != page {
+            page = next;
             continue;
         }
         if let Some((base, huge_flags)) = huge_pmd_cr3(read_cr3(), page) {
@@ -5608,15 +5679,20 @@ pub fn unmap_kernel_range(
     to_free
 }
 
-/// Free collected frames under one FRAME_ALLOCATOR lock. Callers must
-/// have completed remote TLB flushes first (`flush_then_free` enforces
-/// this by leaking on an incomplete flush, audit H4).
-pub fn free_frame_batch(frames: &[PhysAddr]) {    if frames.is_empty() {
+/// Free collected frames under bounded FRAME_ALLOCATOR lock holds (chunked
+/// so tearing down a 343 MiB Chromium address space never starves other CPUs
+/// past the RawSpinLock deadlock detector). Callers must have completed remote
+/// TLB flushes first (`flush_then_free` enforces this by leaking on an
+/// incomplete flush, audit H4).
+pub fn free_frame_batch(frames: &[PhysAddr]) {
+    if frames.is_empty() {
         return;
     }
-    let mut allocator = FRAME_ALLOCATOR.lock();
-    for f in frames {
-        allocator.dealloc_pages(*f, 1);
+    for chunk in frames.chunks(64) {
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        for f in chunk {
+            allocator.dealloc_pages(*f, 1);
+        }
     }
 }
 
@@ -5683,13 +5759,11 @@ static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);
 /// Detect PCID/INVPCID support (CPUID.1:ECX.17 / CPUID.7.0:EBX.10).
 /// BSP-only, once, before any Process is created.
 pub fn detect_pcid() {
-    // SAFETY: __cpuid/__cpuid_count are bare register reads.
-    let (ecx1, ebx7) = unsafe {
-        (
-            core::arch::x86_64::__cpuid(1).ecx,
-            core::arch::x86_64::__cpuid_count(7, 0).ebx,
-        )
-    };
+    // __cpuid/__cpuid_count are bare register reads.
+    let (ecx1, ebx7) = (
+        core::arch::x86_64::__cpuid(1).ecx,
+        core::arch::x86_64::__cpuid_count(7, 0).ebx,
+    );
     let pcid_ok = (ecx1 & (1 << 17)) != 0;
     let invpcid_ok = (ebx7 & (1 << 10)) != 0;
     HAS_PCID.store(pcid_ok, Ordering::Relaxed);

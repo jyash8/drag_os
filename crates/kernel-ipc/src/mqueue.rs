@@ -92,6 +92,7 @@ const SIGEV_THREAD: i32 = 2;
 const SI_MESGQ: i32 = -3;
 
 /// S_IFREG: mq descriptors are regular files in Linux's mqueuefs.
+#[allow(dead_code)]
 const S_IFREG: u32 = 0o100000;
 
 // ===========================================================================

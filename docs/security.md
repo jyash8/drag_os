@@ -115,3 +115,6 @@ and degrade to a no-op/EINVAL instead of `expect`.
   (DRM master + input) — acceptable for now, worth revisiting.
 - Unimplemented DRM ioctls return `ENOTTY`, never success
   (AGENTS.md §0) — a wrong success is worse than an error.
+
+---
+**See also:** [`README.md`](README.md) · [`containers.md`](containers.md) · [`linux-vs-dragos-syscalls.md`](linux-vs-dragos-syscalls.md) · [`debugging-and-audits.md`](debugging-and-audits.md)

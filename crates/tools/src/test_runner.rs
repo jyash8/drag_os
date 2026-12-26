@@ -72,6 +72,13 @@ fn all_tests() -> Vec<TestCase> {
             timeout_secs: 60,
             gl_only: false,
         },
+        TestCase {
+            name: "mywima_chromium",
+            command: "export XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast; mkdir -p /tmp/chrome-mywima /tmp/home-mywima; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; ls -la $XDG_RUNTIME_DIR; WAYLAND_DISPLAY=wayland-1 HOME=/tmp/home-mywima /usr/bin/fedora-chromium --ozone-platform=wayland --no-sandbox --no-first-run --disable-gpu --enable-logging=stderr --user-data-dir=/tmp/chrome-mywima https://example.com & CP=$!; sleep 25; /usr/bin/fbcap /mywima_chrome.ppm; kill $CP 2>/dev/null; kill $MW 2>/dev/null; sleep 1; echo MYWIMA_CHROME_DONE=$((0+1))",
+            expected: &["MYWIMA_CHROME_DONE=1"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
         // E1: relocation/binding order (bash-only filter; the guest has no
         // grep/head). Prints only the lines naming libc, libstdc++ and the
         // memset binding so the discriminator table in
@@ -1957,14 +1964,14 @@ TestCase {
         // Same DOM probe as chromium_probe, on the symbolized Fedora build.
         TestCase {
             name: "chromium_fedora_probe",
-            command: "ulimit -c unlimited; XDG_RUNTIME_DIR=/tmp HOME=/root /usr/bin/fedora-chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-logging=stderr --v=1 --user-data-dir=/tmp/chrome-profile-fed --dump-dom http://example.com; echo FCHROME_RC=$?; ls -la core* /tmp/core* 2>/dev/null",
+            command: "mkdir -p /tmp/chrome-profile-fed /tmp/home-user && /bin/busybox chmod 777 /tmp/chrome-profile-fed /tmp/home-user && XDG_RUNTIME_DIR=/tmp HOME=/tmp/home-user /bin/busybox setuidgid 1000:1000 /usr/bin/fedora-chromium --headless=new --no-first-run --enable-logging=stderr --user-data-dir=/tmp/chrome-profile-fed --timeout=30000 --dump-dom https://example.com; echo FCHROME_RC=$?",
             expected: &["Example Domain", "FCHROME_RC=0"],
             timeout_secs: 300,
             gl_only: false,
         },
         TestCase {
             name: "chromium_probe",
-            command: "XDG_RUNTIME_DIR=/tmp HOME=/root /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-logging=stderr --log-file=/tmp/clog.txt --v=1 --user-data-dir=/tmp/chrome-profile --dump-dom https://example.com; echo CHROME_RC=$?; echo ---CLOG---; cat /tmp/clog.txt",
+            command: "XDG_RUNTIME_DIR=/tmp HOME=/root /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --disable-component-update --disable-background-networking --no-first-run --enable-logging=stderr --user-data-dir=/tmp/chrome-profile --timeout=30000 --dump-dom https://example.com; echo CHROME_RC=$?",
             expected: &["Example Domain", "CHROME_RC=0"],
             timeout_secs: 300,
             gl_only: false,

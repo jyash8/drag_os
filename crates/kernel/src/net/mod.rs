@@ -653,7 +653,7 @@ impl RxToken for VirtioRxToken {
         F: FnOnce(&[u8]) -> R,
     {
         // Oracle path: frame already copied out by netif_receive_skb.
-        if let Some(mut frame) = self.oracle_frame {
+        if let Some(frame) = self.oracle_frame {
             return f(&frame);
         }
         // ponytail: copy out under the driver lock, then RELEASE it before f.
@@ -671,7 +671,7 @@ impl RxToken for VirtioRxToken {
         // strictly copy-then-repost: the device can only reuse the id after
         // this point, never while the bytes are being copied.
         nic_repost_rx(self.buf_id);
-        let mut copied = match copy {
+        let copied = match copy {
             Ok(copied) => copied,
             Err(reason) => {
                 let n = RX_BUF_COPY_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1321,6 +1321,13 @@ fn poll_inner() {
             }
         }
     }
+    // Drop SOCKETS and NET before waking waiters: wake_ready_sockets()
+    // calls try_sockets_for() inside udp_readiness/inet_readiness — holding
+    // sock_guard across it made every root-ns readiness probe return None
+    // (100% lost POLLIN wakeups on UDP/TCP until timeout). It also keeps
+    // NET/SOCKETS outside SCHEDULER (AGENTS.md §1).
+    drop(sock_guard);
+    drop(net_guard);
     if activity {
         crate::tasks::wake_pipe_waiters();
     }

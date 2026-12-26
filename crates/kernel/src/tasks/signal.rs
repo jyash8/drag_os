@@ -406,7 +406,7 @@ pub(crate) fn ptrace_trap(t: &mut Thread, p: &mut Process) -> Option<i32> {
 /// park is caught). A fatal signal terminates immediately via `exit_group`.
 pub(crate) fn apply_pending_signals_sync() {
     loop {
-        let mut t = match current_thread() {
+        let t = match current_thread() {
             Some(t) => t,
             None => return,
         };

@@ -14,11 +14,7 @@ use crate::{
     },
     sync::{lazy::Lazy, spinlock::SpinLock},
     drivers::keyboard::Keyboard,
-    memory::{
-        FRAME_ALLOCATOR,
-        space::cow_write_fault,
-    },
-    println,
+    memory::space::cow_write_fault,
 };
 
 #[inline]
@@ -337,6 +333,18 @@ fn clear_saved_tf(stack_frame: &InterruptStackFrame) {
     // frame (see above); the volatile read-modify-write only clears TF.
     unsafe {
         slot.write_volatile(slot.read_volatile() & !X86_EFLAGS_TF);
+    }
+}
+
+/// Redirect the CPU-pushed saved RIP in the interrupt frame so `iretq`
+/// resumes at `rip`. Uses `write_volatile` for the same reason as
+/// `clear_saved_tf` above: a plain store to the by-value argument is dead
+/// to LLVM and can be eliminated.
+fn set_saved_rip(stack_frame: &InterruptStackFrame, rip: u64) {
+    let slot = &stack_frame.instruction_pointer as *const u64 as *mut u64;
+    // SAFETY: `slot` names the saved RIP word of the live interrupt frame.
+    unsafe {
+        slot.write_volatile(rip);
     }
 }
 
@@ -1542,7 +1550,7 @@ pub static PF_SNAP_W5: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 // (ARCH SEAM M0); it captures the fault-time source registers above
 // and jumps into `page_fault_handler`.
 
-pub(crate) extern "x86-interrupt" fn page_fault_handler(mut stack_frame: InterruptStackFrame, error_code: u64) {
+pub(crate) extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) {
     // DF=0 kernel invariant (see FMASK note in syscalls/mod.rs): a
     // fault taken inside compiler-rt memcpy's std window reaches
     // this Rust handler with DF=1; string ops below must not run
@@ -1649,7 +1657,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(mut stack_frame: Interru
     // stub, which returns the fault flag to the wrapper.
     if !from_user {
         if let Some(fix) = crate::memory::uaccess::fixup_nofault(stack_frame.instruction_pointer) {
-            stack_frame.instruction_pointer = fix;
+            set_saved_rip(&stack_frame, fix);
             return;
         }
     }
@@ -1724,8 +1732,22 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(mut stack_frame: Interru
             }
         }
         // Try file-backed demand paging first (mmap of a regular file).
+        // `dispatch_demand_fault` can acquire `BLK_DEV` (a `SleepMutex`), which
+        // only parks when `IF == 1`. Because the #PF interrupt gate clears IF,
+        // a contended `BLK_DEV` here otherwise spins forever with `IF == 0`,
+        // freezing CPU0 `TICKS` and deadlocking the `blk-park` holder waiting
+        // on `TICKS + 2` (seen live in mp12/mp18). Re-enable IRQs for the call
+        // when the faulting context had `IF == 1`, then `cli()` immediately so
+        // `swapgs` + `iretq` stays atomic (AGENTS.md §4b).
         let _pf_file = crate::prof::span(crate::prof::P::FaultFileRead);
+        let reenable_irqs = (stack_frame.cpu_flags & 0x200) != 0;
+        if reenable_irqs {
+            crate::arch::x86_64::cpu::sti();
+        }
         let dispatch_res = crate::memory::filemmap::dispatch_demand_fault(fault_mm.as_ref(), cr2, is_write);
+        if reenable_irqs {
+            crate::arch::x86_64::cpu::cli();
+        }
         drop(_pf_file);
         match dispatch_res {
             crate::memory::filemmap::DispatchRes::Handled => {
@@ -2428,7 +2450,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(mut stack_frame: Interru
     // fixup stub so the copy returns EFAULT instead of panicking.
     if !from_user {
         if let Some(fix) = crate::memory::uaccess::fixup_for(stack_frame.instruction_pointer) {
-            stack_frame.instruction_pointer = fix;
+            set_saved_rip(&stack_frame, fix);
             return;
         }
     }
@@ -3078,7 +3100,7 @@ extern "C" fn gpf_rust_handler(
         // TEMP-DIAG (GOAL s3): also report the VMA covering the faulting
         // rip -- a stack/anonymous VMA there means a wild branch, not a
         // legitimate code fetch. Delete after classification.
-        let (pid, tid, rip_vma) = match crate::smp::CPUS[cpu as usize].try_lock() {
+        let (pid, tid, _rip_vma) = match crate::smp::CPUS[cpu as usize].try_lock() {
             Some(slot) => match slot.as_ref().and_then(|c| c.current.as_ref()) {
                 Some(t) => {
                     let (tid, proc) = {

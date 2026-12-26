@@ -1,7 +1,6 @@
 #![no_std]
 #![cfg_attr(test, no_main)]
 #![feature(abi_x86_interrupt)]
-#![feature(c_variadic)]
 #![feature(custom_test_frameworks)]
 #![test_runner(crate::test_runner::test_runner)]
 #![reexport_test_harness_main = "test_main"]
@@ -94,7 +93,7 @@ pub fn init(boot_info: *const BootInfo) {
         static mut TABLE_EXCLUDE: [(u64, u64); 4096] = [(0, 0); 4096];
         let exclude: &mut [(u64, u64)] = unsafe { &mut *core::ptr::addr_of_mut!(TABLE_EXCLUDE) };
         let mut n = 0usize;
-        let mut push_excl = |r: (u64, u64), exclude: &mut [(u64, u64)], n: &mut usize| {
+        let push_excl = |r: (u64, u64), exclude: &mut [(u64, u64)], n: &mut usize| {
             if *n < exclude.len() {
                 let a = r.0 & !0xFFFu64;
                 let b = (r.1 + 0xFFF) & !0xFFFu64;

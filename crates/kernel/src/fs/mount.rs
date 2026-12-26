@@ -19,7 +19,7 @@ use crate::syscalls::fsio::{
     CGROUP2_SUPER_MAGIC, EXT4_SUPER_MAGIC, MSDOS_SUPER_MAGIC, PROC_SUPER_MAGIC, SYSFS_MAGIC,
     TMPFS_MAGIC,
 };
-use crate::tasks::{self, PROCESS_TABLE};
+use crate::tasks::PROCESS_TABLE;
 
 // Mount flags (Linux values, from <sys/mount.h>).
 //

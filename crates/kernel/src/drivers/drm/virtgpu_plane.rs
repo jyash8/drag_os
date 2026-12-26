@@ -17,9 +17,6 @@
 //! scanout resource plus a host-side `RESOURCE_COPY_REGION` blit from the
 //! freshly-rendered buffer into it. Linux does neither. See `primary_plane_update`.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::drivers::virtio::gpu::{VirtioGpuDriver, VirtioGpuRect};
 use crate::drivers::drm::virtgpu::VirtgpuResource3d;

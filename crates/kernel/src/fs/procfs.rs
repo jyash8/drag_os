@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::fs::ns::{MountNamespace, PidNamespace};
+use crate::fs::ns::PidNamespace;
 use crate::fs::vfs::{FileNode, VNode};
 use crate::tasks::PROCESS_TABLE;
 
@@ -625,26 +625,24 @@ fn loadavg_content() -> String {
 }
 
 fn cpu_brand() -> String {
-    unsafe {
-        let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
-        if max < 0x8000_0004 {
-            return "DragOS Virtual CPU".to_string();
-        }
-        let mut bytes = [0u8; 48];
-        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
-            let r = core::arch::x86_64::__cpuid(*leaf);
-            bytes[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
-            bytes[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
-            bytes[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
-            bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
-        }
-        let s = String::from_utf8_lossy(&bytes);
-        let s = s.trim_matches(char::from(0)).trim();
-        if s.is_empty() {
-            "DragOS Virtual CPU".to_string()
-        } else {
-            s.to_string()
-        }
+    let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    if max < 0x8000_0004 {
+        return "DragOS Virtual CPU".to_string();
+    }
+    let mut bytes = [0u8; 48];
+    for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+        let r = core::arch::x86_64::__cpuid(*leaf);
+        bytes[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
+        bytes[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
+        bytes[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
+        bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
+    }
+    let s = String::from_utf8_lossy(&bytes);
+    let s = s.trim_matches(char::from(0)).trim();
+    if s.is_empty() {
+        "DragOS Virtual CPU".to_string()
+    } else {
+        s.to_string()
     }
 }
 
@@ -834,14 +832,25 @@ fn status_content(pid: u64, ns: Option<&PidNamespace>) -> Option<String> {
 
 fn maps_content(pid: u64) -> Option<String> {
     let target = proc_by_pid(pid)?;
-    // try_lock: a wedged target must not wedge the reader (observed).
-    let p = target.try_lock()?;
-    let mut vmas: Vec<crate::memory::vma::Vma> = p.mm.vmas.try_lock()?.vmas.clone();
-    // The snapshot is owned (VmaKind::File carries an Arc to the open file):
-    // drop the process guard before touching any inode. Statting under the
-    // target's process lock could invert against a file operation that holds
-    // an inode lock and wants the process.
-    drop(p);
+    // try_lock: a wedged foreign target must not wedge the reader (observed).
+    // Retry briefly so momentary contention in a multi-threaded process (e.g.
+    // Firefox reading /proc/self/maps across multiple read() calls) does not
+    // return an empty string and trigger a premature EOF before `[stack]`.
+    let mut vmas: Option<Vec<crate::memory::vma::Vma>> = None;
+    for _ in 0..1024 {
+        if let Some(p) = target.try_lock() {
+            if let Some(g) = p.mm.vmas.try_lock() {
+                vmas = Some(g.vmas.clone());
+                break;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let Some(mut vmas) = vmas else {
+        #[cfg(feature = "diag")]
+        crate::dprintln!("[maps-miss] pid={} try_lock failed", pid);
+        return None;
+    };
     vmas.sort_by_key(|v| v.start);
     let mut s = String::new();
     for v in &vmas {
@@ -1313,8 +1322,14 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
             } else if parts[1] == "mountinfo" && parts.len() == 2 {
                 let pid = crate::tasks::get_current_pid();
                 Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: true } })
-            } else if parts[1] == "fdinfo" && parts.len() == 3 {
-                parts[2].parse::<i32>().ok().map(|fd| ProcFile { node: ProcNode::SelfFdInfo { fd } })
+            } else if parts[1] == "fdinfo" {
+                if parts.len() == 3 {
+                    parts[2].parse::<i32>().ok().map(|fd| ProcFile { node: ProcNode::SelfFdInfo { fd } })
+                } else if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::SelfFdDir })
+                } else {
+                    None
+                }
             } else if parts[1] == "task" {
                 let pid = crate::tasks::get_current_pid();
                 if parts.len() == 2 {
@@ -1413,8 +1428,14 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 } else {
                     None
                 }
-            } else if parts[1] == "fdinfo" && parts.len() == 3 {
-                parts[2].parse::<i32>().ok().map(|fd| ProcFile { node: ProcNode::PidFdInfo { pid, fd } })
+            } else if parts[1] == "fdinfo" {
+                if parts.len() == 3 {
+                    parts[2].parse::<i32>().ok().map(|fd| ProcFile { node: ProcNode::PidFdInfo { pid, fd } })
+                } else if parts.len() == 2 {
+                    Some(ProcFile { node: ProcNode::PidFdDir { pid } })
+                } else {
+                    None
+                }
             } else if parts[1] == "task" {
                 if parts.len() == 2 {
                     Some(ProcFile { node: ProcNode::PidTaskDir { pid } })
@@ -1807,7 +1828,7 @@ impl FileNode for ProcNode {
         Ok(n)
     }
 
-    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
+    fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize, u64> {
         match self {
             ProcNode::UidMap => {
                 let thread = match crate::tasks::current_thread() {
@@ -1822,7 +1843,15 @@ impl FileNode for ProcNode {
                 // regains its capabilities (bubblewrap's flow).
                 drop(p);
                 let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-                crate::syscalls::proc::recompute_caps(&mut p);
+                // On Linux, writing uid_map never revokes the capabilities
+                // granted to a child user namespace's owner by
+                // unshare/clone(CLONE_NEWUSER) — Chromium maps 1000->1000 and
+                // still needs CAP_SYS_ADMIN/CAP_SYS_CHROOT inside its userns.
+                let owns_child_userns = !p.namespaces.userns.is_root
+                    && p.namespaces.userns.owner_kuid == p.euid;
+                if !owns_child_userns {
+                    crate::syscalls::proc::recompute_caps(&mut p);
+                }
                 Ok(buf.len())
             }
             ProcNode::GidMap => {
@@ -1834,7 +1863,11 @@ impl FileNode for ProcNode {
                 write_id_map(&p.namespaces.userns, buf, true)?;
                 drop(p);
                 let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-                crate::syscalls::proc::recompute_caps(&mut p);
+                let owns_child_userns = !p.namespaces.userns.is_root
+                    && p.namespaces.userns.owner_kuid == p.euid;
+                if !owns_child_userns {
+                    crate::syscalls::proc::recompute_caps(&mut p);
+                }
                 Ok(buf.len())
             }
             ProcNode::SetGroups => {

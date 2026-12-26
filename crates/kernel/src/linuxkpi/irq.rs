@@ -195,6 +195,8 @@ struct IrqEntry {
     handler: Option<IrqHandler>,
     dev_id: *mut c_void,
     flags: usize,
+    /// Diagnostic copy of the registration name (see module docs).
+    #[allow(dead_code)]
     name: [u8; IRQ_NAME_MAX],
 }
 

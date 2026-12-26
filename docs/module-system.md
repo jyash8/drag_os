@@ -650,3 +650,6 @@ know that on day one.
    for `x86_64-unknown-none`. Making it explicit would document the assumption
    that §4's window placement depends on, at the cost of diverging from the
    target default.
+
+---
+**See also:** [`README.md`](README.md) · [`linuxkpi.md`](linuxkpi.md) · [`architecture.md`](architecture.md) · [`tooling.md`](tooling.md)

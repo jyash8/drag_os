@@ -424,7 +424,7 @@ impl BlockCache {
             let blk = first + i;
             let off = (i as usize) * bs;
             let hit = {
-                let mut cache = self.inner.lock();
+                let cache = self.inner.lock();
                 if let Some(cached) = cache.blocks.get(&blk) {
                     buf[off..off + bs].copy_from_slice(&cached.data);
                     true

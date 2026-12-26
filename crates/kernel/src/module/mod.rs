@@ -128,7 +128,7 @@ pub fn sys_init_module(image: u64, len: usize, _uargs: u64) -> u64 {
 /// Read a module blob through an fd-based kernel file path and hand it to the
 /// loader.  Permission check is the opener's; this mostly exists for symmetry.
 pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
-    use crate::syscalls::{EACCES, EBADF, EFAULT, EINVAL, ENOMEM, EPERM, ESRCH};
+    use crate::syscalls::{EACCES, EBADF, EINVAL, ENOMEM, EPERM, ESRCH};
     use crate::tasks;
 
     let thread = match tasks::current_thread() {

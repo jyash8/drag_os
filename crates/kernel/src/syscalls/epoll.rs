@@ -562,9 +562,18 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> u64
     if crate::tasks::current_thread().map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 3 {
         crate::dprintln!("[dbus-epoll-ctl] epfd={} op={} fd={}", epfd, op, fd);
     }
-    if crate::tasks::get_current_pid() == 4 && ((38..=50).contains(&fd) || op == 2) {
+    if crate::tasks::get_current_pid() == 4 && ((30..=200).contains(&fd) || op == 2) {
         let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
-        crate::dprintln!("[ep4ctl] tid={} epfd={} op={} fd={}", tid, epfd, op, fd);
+        let ev = if !validate_user_read_range(event as u64, core::mem::size_of::<EpollEvent>()) {
+            0xFFFFFFFFu32 // unreadable marker
+        } else {
+            unsafe { core::ptr::read_unaligned(event) }.events
+        };
+        crate::dprintln!(
+            "[ep4ctl] tid={} epfd={} op={} fd={} events={:#x} (IN={} OUT={})",
+            tid, epfd, op, fd, ev,
+            ev & 1 != 0, ev & 4 != 0
+        );
     }
     // TEMP-DIAG (ffspin): rate-limited epoll_ctl trace; REMOVE after diagnosis.
     if crate::tasks::get_current_pid() == 8 {
@@ -1088,7 +1097,7 @@ fn epoll_wait_with_mask(
     let new_mask = unsafe { *(mask_ptr as *const u64) };
 
     let saved = match crate::tasks::current_thread() {
-        Some(mut t) => {
+        Some(t) => {
             let saved = t.lock().sigmask;
             // Linux set_user_sigmask(): SIGKILL/SIGSTOP can never be blocked,
             // so a temporary mask carrying their bits is silently filtered.
@@ -1104,7 +1113,7 @@ fn epoll_wait_with_mask(
 
     // Every return path restores the caller's mask, including the ones taken
     // after the wait was parked and resumed.
-    if let Some(mut t) = crate::tasks::current_thread() {
+    if let Some(t) = crate::tasks::current_thread() {
         t.lock().sigmask = saved;
         crate::tasks::set_current_thread(Some(t));
     }
@@ -1256,7 +1265,7 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
         // CPU: `SAME-CPU REENTRY ... epoll.rs:614`, a hard deadlock. It is
         // reproducible whenever a process epolls something whose readiness
         // check touches its own epoll set — zellij's client does.
-        if let Some(mut t) = crate::tasks::current_thread() {
+        if let Some(t) = crate::tasks::current_thread() {
             t.lock().pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
             crate::tasks::set_current_thread(Some(t));
         }
@@ -1397,11 +1406,11 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
                     report = true;
                 }
             }
-            if pid == 4 && (38..=50).contains(&target_fd) {
+            if pid == 4 && (30..=200).contains(&target_fd) {
                 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
                 static NS4: AtomicU64 = AtomicU64::new(0);
                 let n = NS4.fetch_add(1, Relaxed);
-                if n < 2000 {
+                if n < 4000 {
                     let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
                     let last_ev = last_reported.get(&target_fd).map(|e| e.events).unwrap_or(0);
                     let last_g = last_reported_gens.get(&target_fd).copied();

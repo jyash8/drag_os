@@ -19,7 +19,7 @@ use crate::{
     sync::spinlock::SpinLock,
     syscalls::CpuState,
 };
-use crate::tasks::{Thread, THREAD_FRAME_SIZE, PURGE_KILLED, STOPPED};
+use crate::tasks::{PURGE_KILLED, STOPPED};
 
 /// Maximum number of logical CPUs the kernel supports at compile time.
 ///
@@ -88,6 +88,25 @@ pub fn cpu_state_addr(cpu: usize) -> usize {
 /// GS), paired with `cpu_state_addr` for the FAULT-NOLOCK identity check.
 pub fn cpu_state_current_data(cpu: usize) -> usize {
     unsafe { (*CPU_STATES.0[cpu].get()).current_data.load(Ordering::Acquire) as usize }
+}
+
+/// TEMP-DIAG (tick-death hunt): (timer_armed_tsc, slice_end_tsc) of the
+/// given CPU's CpuState, volatile cross-CPU read for the AP-side tick
+/// watchdog (time.rs `tick_watch_cpu0`). Diagnostic only: a torn read
+/// just mislabels the print. Delete after the hunt.
+#[cfg(feature = "diag")]
+pub fn cpu_state_timer_diag(cpu: usize) -> (u64, u64) {
+    let idx = cpu.min(MAX_CPUS - 1);
+    // SAFETY: CpuState cells are per-CPU statics; a racy volatile read
+    // of two u64 fields from a peer CPU cannot tear into UB and is
+    // read-only for us (same precedent as cpu_state_current_data).
+    unsafe {
+        let st = &*CPU_STATES.0[idx].get();
+        (
+            core::ptr::read_volatile(&st.timer_armed_tsc),
+            core::ptr::read_volatile(&st.slice_end_tsc),
+        )
+    }
 }
 
 /// Per-CPU structure. Each core mutates only `CPUS[my_id]` except for reads of
@@ -441,7 +460,7 @@ fn diag_scan_lost_threads(tick_current: u64) {
             break;
         }
         let (pid, threads) = {
-            let g = p.lock();
+            let Some(g) = p.try_lock() else { continue };
             (g.pid, g.threads.values().cloned().collect::<alloc::vec::Vec<_>>())
         };
         if pid == 0 {
@@ -1163,11 +1182,17 @@ fn save_debug_regs_of_current(cpu_slot: &crate::smp::CpuLocal) {
     }
 }
 
+#[track_caller]
 pub(crate) fn install_current_atomic(
     slot: &mut CpuLocal,
     h: Option<crate::tasks::ThreadHandle>,
 ) {
     let cpu = current_cpu_id() as usize;
+    let old_tid_diag: u64 = slot
+        .current
+        .as_ref()
+        .map(|o| unsafe { (*o.data_ptr()).id })
+        .unwrap_or(0);
     // TEMP-DIAG (T5 dispatch-ownership witness): the outgoing thread
     // stops running here; clear its owner if this CPU was it. Lock-free
     // atomic access through data_ptr (the sched_state/last_cpu pattern):
@@ -1200,10 +1225,15 @@ pub(crate) fn install_current_atomic(
             let owner = rc.load(Ordering::Acquire);
             static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 32 {
-                // SAFETY: as above; id read without the lock
+                // SAFETY: as above; id/sched_state read without the lock
                 // (diagnostic only).
                 let tid = unsafe { (*th.data_ptr()).id };
-                crate::dprintln!("[run-cpu] tid={} owner={} new={}", tid, owner, cpu);
+                let sstate = unsafe { (*th.data_ptr()).sched_state.load(Ordering::Relaxed) };
+                let loc = core::panic::Location::caller();
+                crate::dprintln!(
+                    "[run-cpu] tid={} owner={} new={} old_tid={} sstate={:#x} caller={}:{}",
+                    tid, owner, cpu, old_tid_diag, sstate, loc.file(), loc.line()
+                );
             }
             rc.store(cpu as u8, Ordering::Release);
         }
@@ -3543,7 +3573,7 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
             // leaking RQS[k] held into the idle loop (self-deadlock
             // on its first pick lock).
             let block_next = { crate::sched::RQS[cpu_id as usize].lock().pick_next() };
-            if let Some(mut next) = block_next {
+            if let Some(next) = block_next {
                 crate::tasks::check_thread(&next.lock(), "block-pop");
                 if !resume_frame_usable(&next) {
                     { next.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &next, true); }
@@ -3639,7 +3669,7 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
                                 crate::tasks::fault_stash_clear();
                                 { let h = next_opt.take().unwrap(); crate::sched::rq_push(cpu_id as usize, &h, true); }
                                 match { crate::sched::RQS[cpu_id as usize].lock().pick_next() } {
-                                    Some(mut n) => {
+                                    Some(n) => {
                                         if !resume_frame_usable(&n) {
                                             { n.lock().vruntime = crate::sched::MIN_VRUNTIME.load(core::sync::atomic::Ordering::Relaxed); crate::sched::rq_push(cpu_id as usize, &n, true); }
                                             break None; // will idle
@@ -3763,7 +3793,7 @@ extern "C" fn timer_tick_on_core_inner(current_stack_ptr: u64, from_yield: u64) 
             }
         } else {
             // Normal timer tick — CFS preemption
-            let (is_zombie, curr_id, schedin_vr, schedin_tsc, schedin_dl) = {
+            let (is_zombie, curr_id, _schedin_vr, schedin_tsc, schedin_dl) = {
                 let g = current.lock();
                 let proc = g.process.clone();
                 // try_lock (v99 FF deadlock): interrupted syscall

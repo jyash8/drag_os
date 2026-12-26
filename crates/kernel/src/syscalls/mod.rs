@@ -29,9 +29,7 @@ use crate::interrupts::STDIN_BUFFER;
 use crate::memory::FRAME_ALLOCATOR;
 use crate::memory::space::*;
 use crate::memory::vma::*;
-use crate::tasks;
 use crate::tasks::*;
-use crate::trace::TraceId;
 use crate::tprint;
 
 // Standard POSIX error codes
@@ -49,6 +47,7 @@ mod time;
 pub mod epoll;
 pub mod io_uring;
 pub mod net;
+pub mod landlock;
 pub mod seccomp;
 
 pub(crate) use proc::sys_kill;
@@ -58,19 +57,18 @@ pub use fsio::{CONSOLE_KD_MODE, CONSOLE_KB_MODE};
 // --------------------------------------------------------------------
 // Handler import scope for the dispatcher below.
 // --------------------------------------------------------------------
-use self::epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_eventfd, sys_timerfd_create, sys_timerfd_settime, sys_inotify_init1, sys_inotify_add_watch, sys_inotify_rm_watch};
+use self::epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_eventfd, sys_timerfd_create, sys_timerfd_settime};
 use self::io_uring::{sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup};
 use crate::ipc::sysv::{sys_msgctl, sys_msgget, sys_msgsnd, sys_msgrcv, sys_shmctl, sys_shmat, sys_shmdt, sys_shmget, sys_semctl, sys_semget, sys_semop, sys_semtimedop};
 use crate::keyring::{sys_add_key, sys_keyctl, sys_request_key};
 use crate::ipc::mqueue::{sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink};
-use self::fsio::{sys_access, sys_chdir, sys_fchdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_faccessat2, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_mount_setattr, sys_pivot_root, sys_fchmodat, sys_fchmodat2, sys_syncfs, sys_fchroot, sys_umask,
-        sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_openat2, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_sendfile, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_lstat_path, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_utimensat, sys_renameat, sys_renameat2, sys_umount2, sys_write, sys_writev, Statfs,
-        sys_open_tree, sys_move_mount, sys_fsopen, sys_fsconfig, sys_fsmount, sys_fspick, sys_statmount, sys_listmount};
-use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_execveat, sys_fork, sys_pidfd_open, sys_pidfd_send_signal, sys_setfsuid, sys_setfsgid, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_sigqueue, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4, sys_waitid_rusage};
+use self::fsio::{sys_access, sys_chdir, sys_fchdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup2, sys_faccessat, sys_faccessat2, sys_fcntl, sys_fallocate, sys_flock, sys_fstat_fd, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_get_fb_info, sys_getcwd, sys_getdents, sys_getdents64, sys_ioctl, sys_lseek, sys_memfd_create, sys_mkdir, sys_mkdirat, sys_mknodat, sys_mount, sys_pivot_root, sys_fchmodat, sys_umask,
+        sys_posix_openpt, sys_grantpt, sys_unlockpt, sys_ptsname_r, sys_open, sys_openat, sys_openat2, sys_pipe, sys_poll, sys_ppoll, sys_pread64, sys_pwrite64, sys_read, sys_sendfile, sys_readlink, sys_readlinkat, sys_readv, sys_rmdir, sys_lstat_path, sys_stat_path, sys_statfs, sys_statx, sys_sync, sys_truncate, sys_unlink, sys_unlinkat, sys_symlinkat, sys_umount2, sys_write, sys_writev, Statfs};
+use self::proc::{sys_arch_prctl, sys_clone, sys_execve, sys_execveat, sys_fork, sys_pidfd_open, sys_pidfd_send_signal, sys_setfsuid, sys_setfsgid, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_reboot, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_set_tid_address, sys_setdomainname, sys_setgid, sys_setgroups, sys_setpgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid, sys_setreuid, sys_setrlimit, sys_setsid, sys_sethostname, sys_setuid, sys_tgkill, sys_tkill, sys_times, sys_uname, sys_wait4, sys_waitid_rusage};
 use self::mem::{mmap_device, sys_brk, sys_cachestat, sys_madvise, sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_mseal, sys_msync, sys_munmap, sys_process_madvise};
 use self::sig::{sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigtimedwait, sys_rt_sigprocmask, sys_rt_sigreturn, sys_sigaltstack};
 use self::time::{sys_adjtimex, sys_alarm, sys_clock_adjtime, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_clock_settime, sys_getitimer, sys_gettimeofday, sys_nanosleep, sys_setitimer, sys_settimeofday, sys_time, sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime};
-use self::misc::{sys_beep, sys_capget, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
+use self::misc::{sys_beep, sys_capset, sys_futex, sys_get_robust_list, sys_getrandom, sys_membarrier, sys_rseq, sys_set_robust_list, sys_sysinfo};
 
 pub const EPERM: u64 = (-1i64) as u64;
 pub const ENOENT: u64 = (-2i64) as u64;
@@ -478,6 +476,104 @@ pub static TRACE_PIDS: [core::sync::atomic::AtomicU64; 3] = [
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
 ];
+/// TEMP-DIAG (network-service launch): pid of the most recent process that
+/// exec'd `/proc/self/exe` (armed at exec completion by proc.rs).
+pub static TRACE_NET_PID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+// TEMP-DIAG (child exit fate): per-thread ring of the last syscall entries.
+// Dumped by sys_exit_group so a clean child exit names the syscalls of every
+// thread in the process before it dies.
+const SYS_RING_SLOTS: usize = 256;
+const SYS_RING_LEN: usize = 24;
+struct SysRingSlot {
+    tid: core::sync::atomic::AtomicU64,
+    seq: core::sync::atomic::AtomicU64,
+    entries: [core::sync::atomic::AtomicU64; SYS_RING_LEN * 4],
+}
+impl SysRingSlot {
+    const fn new() -> Self {
+        Self {
+            tid: core::sync::atomic::AtomicU64::new(0),
+            seq: core::sync::atomic::AtomicU64::new(0),
+            entries: [const { core::sync::atomic::AtomicU64::new(0) }; SYS_RING_LEN * 4],
+        }
+    }
+}
+static SYS_RINGS: [SysRingSlot; SYS_RING_SLOTS] = [const { SysRingSlot::new() }; SYS_RING_SLOTS];
+
+fn sys_ring_slot(tid: u64, claim: bool) -> Option<&'static SysRingSlot> {
+    use core::sync::atomic::Ordering;
+    let mut fallback: Option<&'static SysRingSlot> = None;
+    for s in &SYS_RINGS {
+        let k = s.tid.load(Ordering::Relaxed);
+        if k == tid {
+            return Some(s);
+        }
+        if k == 0 && fallback.is_none() {
+            fallback = Some(s);
+        }
+    }
+    if claim {
+        if let Some(s) = fallback {
+            if s.tid
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(s);
+            }
+            // Lost the race; retry lookup.
+            return sys_ring_slot(tid, false);
+        }
+    }
+    None
+}
+
+fn sys_ring_record(tid: u64, sys_no: u64, a1: u64, a2: u64, a3: u64) {
+    use core::sync::atomic::Ordering;
+    if let Some(s) = sys_ring_slot(tid, true) {
+        let idx = (s.seq.fetch_add(1, Ordering::Relaxed) as usize) % SYS_RING_LEN;
+        s.entries[idx * 4 + 0].store(sys_no, Ordering::Relaxed);
+        s.entries[idx * 4 + 1].store(a1, Ordering::Relaxed);
+        s.entries[idx * 4 + 2].store(a2, Ordering::Relaxed);
+        s.entries[idx * 4 + 3].store(a3, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn sys_ring_dump_pid(pid: u64) {
+    use core::sync::atomic::Ordering;
+    let tids = match crate::tasks::current_thread() {
+        Some(t) => {
+            let proc = t.lock().process.clone();
+            let p = proc.lock();
+            if p.pid != pid {
+                Vec::new()
+            } else {
+                p.threads.keys().copied().collect::<alloc::vec::Vec<u64>>()
+            }
+        }
+        None => Vec::new(),
+    };
+    for tid in tids {
+        if let Some(s) = sys_ring_slot(tid, false) {
+            let seq = s.seq.load(Ordering::Relaxed);
+            let n = core::cmp::min(seq as usize, SYS_RING_LEN);
+            let start = seq as usize;
+            for i in (start.saturating_sub(n))..start {
+                let o = (i % SYS_RING_LEN) * 4;
+                crate::dprintln!(
+                    "[exg-ring] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x}",
+                    pid,
+                    tid,
+                    s.entries[o].load(Ordering::Relaxed),
+                    s.entries[o + 1].load(Ordering::Relaxed),
+                    s.entries[o + 2].load(Ordering::Relaxed),
+                    s.entries[o + 3].load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+}
 
 pub fn tty_write_permitted(vt: u16) -> bool {
     let t = match crate::tasks::current_thread() {
@@ -736,7 +832,7 @@ pub extern "C" fn syscall_rust_handler(
     // function for why the tick path alone is insufficient).
     let mut pending_seen = false;
     if let Some(t) = crate::tasks::current_thread() {
-        let (is_zombie, pid, pending) = {
+        let (is_zombie, _pid, pending) = {
             let (proc, t_pending, t_sigmask) = {
                 let g = t.lock();
                 (g.process.clone(), g.pending, g.sigmask)
@@ -752,7 +848,7 @@ pub extern "C" fn syscall_rust_handler(
         if sys_no != 60 && sys_no != 231 && is_zombie {
             crate::tasks::exit_current_thread(0);
         }
-        let tid = t.lock().id;
+        let _tid = t.lock().id;
         let mut g = t.lock();
         g.last_syscall_nr = sys_no;
         // Snapshot user GPRs (CpuContext slot order) for synchronous signal
@@ -833,9 +929,8 @@ pub extern "C" fn syscall_rust_handler(
                         sys_no,
                         crate::tasks::get_current_pid()
                     );
-                    // Terminate the process
+                    // Terminate the process (never returns).
                     crate::tasks::exit_signal(31); // SIGSYS
-                    return 0; // unreachable
                 }
             }
         }
@@ -844,11 +939,16 @@ pub extern "C" fn syscall_rust_handler(
             // synchronous boundary — DFL dies via exit_signal, a handler
             // is delivered on the tick path. The trapped syscall itself
             // does not run; return -ENOSYS if a handler catches it.
+            // Pack Linux _sigsys fields into SigInfo (decoded in tasks.rs):
+            //   pid   = si_call_addr (u64 @ offset 16)
+            //   value = (si_syscall as u32) | ((si_arch as u64) << 32) (@ 24, 28)
+            let sigsys_val = (sys_no as u32 as u64)
+                | ((seccomp::AUDIT_ARCH_X86_64 as u64) << 32);
             let info = crate::tasks::SigInfo {
                 signo: 31,
                 code: 1, // SYS_SECCOMP
-                pid: 0,
-                value: 0,
+                pid: sc_ip,
+                value: sigsys_val as i64,
             };
             p.pending |= 1u64 << (31 - 1);
             p.sigqueue.push_back(info);
@@ -921,9 +1021,17 @@ pub extern "C" fn syscall_rust_handler(
         drop(p);
     }
 
+    // TEMP-DIAG (child exit fate): record syscall entry for pids >= 7.
+    if crate::tasks::get_current_pid() >= 7 {
+        if let Some(t) = crate::tasks::current_thread() {
+            let tid = t.lock().id;
+            sys_ring_record(tid, sys_no, arg1, arg2, arg3);
+        }
+    }
     // TEMP-DIAG (FF launcher child fate): pid7 syscall entries --
     // the launcher child exits 0 before execve; its last syscalls
     // name the failing step (launch-pipe read / close_range / poll).
+    #[cfg(feature = "trace_syscalls")]
     if crate::tasks::get_current_pid() == 7 {
         static NF7: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NF7.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 300 {
@@ -932,6 +1040,7 @@ pub extern "C" fn syscall_rust_handler(
     }
     // TEMP-DIAG (zygote handshake): trace the interesting syscalls of the
     // two zygote processes (pid 7, 11), entry and exit.
+    #[cfg(feature = "trace_syscalls")]
     {
         let zpid = crate::tasks::get_current_pid();
         if zpid == 7 || zpid == 11 {
@@ -951,6 +1060,7 @@ pub extern "C" fn syscall_rust_handler(
     // that RETURN, so a child blocked inside a syscall was invisible (its
     // last line was the previous successful call). The last [ffsys-in]
     // without a matching [ffsys] exit is the blocking call.
+    #[cfg(feature = "trace_syscalls")]
     {
         let tpid = crate::tasks::get_current_pid();
         let cslot = matches!(
@@ -965,6 +1075,23 @@ pub extern "C" fn syscall_rust_handler(
                 crate::dprintln!(
                     "[ffsys-in] pid={} nr={} a1={:#x} a2={:#x} a3={:#x}",
                     tpid, sys_no, arg1, arg2, arg3
+                );
+            }
+        }
+    }
+    // TEMP-DIAG (network-service launch): trace every syscall of the
+    // process that exec'd /proc/self/exe, entry and exit.
+    #[cfg(feature = "trace_syscalls")]
+    {
+        let np = TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+        if np != 0 && crate::tasks::get_current_pid() == np {
+            static NN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12000 {
+                crate::dprintln!(
+                    "[netsys-in] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x}",
+                    np,
+                    crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0),
+                    sys_no, arg1, arg2, arg3
                 );
             }
         }
@@ -1308,8 +1435,8 @@ pub extern "C" fn syscall_rust_handler(
         55 => net::sys_getsockopt(arg1, arg2, arg3, arg4, arg5),
         41 => net::sys_socket(arg1, arg2, arg3),
         42 => {
-            let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
-            let path = net::sockaddr_path(arg2, arg3);
+            let _tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+            let _path = net::sockaddr_path(arg2, arg3);
             crate::trace!(TraceId::Syscall, "connect tid={} fd={} path={:?}", tid, arg1, path);
             net::sys_connect(arg1, arg2, arg3)
         }
@@ -1494,7 +1621,7 @@ pub extern "C" fn syscall_rust_handler(
         171 => sys_setdomainname(arg1, arg2 as usize),
         186 => sys_gettid(),
         202 => {
-            let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+            let _tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
             crate::trace!(TraceId::Syscall, "futex tid={} uaddr={:#x} op={:#x} val={:#x}", tid, arg1, arg2 as i32, arg3 as u32);
             sys_futex(
                 arg1 as *mut u32,
@@ -1724,10 +1851,11 @@ pub extern "C" fn syscall_rust_handler(
         // the CONFIG_RSEQ=n analogue). ENOSYS, not a fake 0: a caller that
         // never could register rseq should see the feature missing.
         471 => ENOSYS,
-        // Landlock (444-446): not implemented. ENOSYS is the Linux answer
-        // when CONFIG_SECURITY_LANDLOCK=n; probing clients (WebKit,
-        // bwrap-style loaders) degrade or fail cleanly on it.
-        444 | 445 | 446 => ENOSYS,
+        // Landlock (444-446): ABI-pinned foundation returning LANDLOCK_ABI_VERSION
+        // for version queries and honest ENOSYS until VFS enforcement is wired.
+        444 => landlock::sys_landlock_create_ruleset(arg1, arg2 as usize, arg3 as u32),
+        445 => landlock::sys_landlock_add_rule(arg1 as i32, arg2 as u32, arg3, arg4 as u32),
+        446 => landlock::sys_landlock_restrict_self(arg1 as i32, arg2 as u32),
         // pidfd_open(434) + pidfd_send_signal(424) implemented (fs/pidfd.rs);
         // pidfd_getfd(438) is implemented in proc.rs; pidfd_waitid(443)
         // remains an explicit stub.
@@ -1807,6 +1935,7 @@ pub extern "C" fn syscall_rust_handler(
     if result == ENOSYS {
         enosys_trace(sys_no);
     }
+    #[cfg(feature = "trace_syscalls")]
     {
         let zpid = crate::tasks::get_current_pid();
         if zpid == 7 || zpid == 11 {
@@ -1827,37 +1956,55 @@ pub extern "C" fn syscall_rust_handler(
     // exec'd a path containing "firefox" (pid recorded in TRACE_PID at
     // exec), with its return value, so the ENOENT behind glxtest names
     // itself. Bounded; remove with the other TEMP-DIAGs.
-    let tracer_pid = crate::tasks::get_current_pid();
-    let traced_slot = TRACE_PIDS
-        .iter()
-        .position(|p| p.load(core::sync::atomic::Ordering::Relaxed) == tracer_pid);
-    // Slot 0 is firefox itself: errors + process-watch only (its volume is
-    // huge). Slots 1-2 are children (glxtest helpers): EVERY syscall, so a
-    // silent phase names itself.
-    let child_slot = matches!(traced_slot, Some(1) | Some(2));
-    // Slot 0 is the first firefox-ish process (for firefox_headless, the
-    // probe itself): errors + process-watch calls, with its OWN counter so
-    // the fully-traced children cannot starve it (that is what hid the
-    // resolver's ENOPROTOOPT). Child slots log every syscall separately.
-    let slot0_interesting = traced_slot == Some(0)
-        && ((result as i64) < 0
-            || matches!(sys_no, 7 | 271 | 293 | 434 | 233 | 281 | 61 | 247));
-    if (child_slot && sys_no != 157) || slot0_interesting {
-        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        static N0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let (n, cap) = if child_slot {
-            (N.fetch_add(1, core::sync::atomic::Ordering::Relaxed), 4000)
-        } else {
-            (N0.fetch_add(1, core::sync::atomic::Ordering::Relaxed), 500)
-        };
-        if n < cap {
-            crate::dprintln!(
-                "[ffsys] pid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={:#x}",
-                tracer_pid, sys_no, arg1, arg2, arg3, result
-            );
+    #[cfg(feature = "trace_syscalls")]
+    {
+        let tracer_pid = crate::tasks::get_current_pid();
+        let traced_slot = TRACE_PIDS
+            .iter()
+            .position(|p| p.load(core::sync::atomic::Ordering::Relaxed) == tracer_pid);
+        // Slot 0 is firefox itself: errors + process-watch only (its volume is
+        // huge). Slots 1-2 are children (glxtest helpers): EVERY syscall, so a
+        // silent phase names itself.
+        let child_slot = matches!(traced_slot, Some(1) | Some(2));
+        // Slot 0 is the first firefox-ish process (for firefox_headless, the
+        // probe itself): errors + process-watch calls, with its OWN counter so
+        // the fully-traced children cannot starve it (that is what hid the
+        // resolver's ENOPROTOOPT). Child slots log every syscall separately.
+        let slot0_interesting = traced_slot == Some(0)
+            && ((result as i64) < 0
+                || matches!(sys_no, 7 | 271 | 293 | 434 | 233 | 281 | 61 | 247));
+        if (child_slot && sys_no != 157) || slot0_interesting {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            static N0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let (n, cap) = if child_slot {
+                (N.fetch_add(1, core::sync::atomic::Ordering::Relaxed), 4000)
+            } else {
+                (N0.fetch_add(1, core::sync::atomic::Ordering::Relaxed), 500)
+            };
+            if n < cap {
+                crate::dprintln!(
+                    "[ffsys] pid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={:#x}",
+                    tracer_pid, sys_no, arg1, arg2, arg3, result
+                );
+            }
         }
     }
 
+    #[cfg(feature = "trace_syscalls")]
+    {
+        let np = TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+        if np != 0 && crate::tasks::get_current_pid() == np {
+            static NN2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NN2.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12000 {
+                crate::dprintln!(
+                    "[netsys] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={:#x}",
+                    np,
+                    crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0),
+                    sys_no, arg1, arg2, arg3, result
+                );
+            }
+        }
+    }
     // PTRACE_SYSCALL exit stop: record return value and stop before the
     // return-to-user delivery tail. No locks held here (handlers return
     // unlocked); seccomp early-returns bypass this stop (documented).
@@ -2173,7 +2320,37 @@ fn sys_exit(code: i32) -> ! {
 
 fn sys_exit_group(code: i32) -> ! {
     crate::dprintln!("User program exited with code {}.", code);
-    crate::dprintln!("[exit_group] pid={} code={}", crate::tasks::current_thread().map(|t| { let proc = t.lock().process.clone(); proc.lock().pid }).unwrap_or(0), code);
+    let (pid, tid, rip, rsp, last_nr, stack_words) = {
+        match crate::tasks::current_thread() {
+            Some(t) => {
+                let g = t.lock();
+                let proc = g.process.clone();
+                let pid = proc.lock().pid;
+                let tid = g.id;
+                let regs = g.syscall_user_regs;
+                let rsp = g.syscall_user_rsp;
+                drop(g);
+                let mut sw = [0u64; 16];
+                let cr3 = crate::arch::x86_64::cpu::read_cr3();
+                if rsp != 0 {
+                    // Best-effort user stack peek (16 words).
+                    let mut raw = [0u8; 128];
+                    if crate::memory::space::read_user_mem_cr3(cr3, rsp, &mut raw) {
+                        for i in 0..16 {
+                            sw[i] = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+                        }
+                    }
+                }
+                (pid, tid, regs[2], rsp, regs[0], sw)
+            }
+            None => (0, 0, 0, 0, 0, [0u64; 16]),
+        }
+    };
+    crate::dprintln!(
+        "[exit_group] pid={} tid={} code={} rip={:#x} rsp={:#x} last_nr={} tick={} stk={:x?}",
+        pid, tid, code, rip, rsp, last_nr, crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed), stack_words
+    );
+    crate::syscalls::sys_ring_dump_pid(pid);
     crate::tasks::exit_group(code)
 }
 

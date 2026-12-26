@@ -48,9 +48,9 @@ impl SchedNode for Thread {
         self.rq_self = h;
     }
     fn is_stopped(&self) -> bool {
-        self.process
-            .try_lock()
-            .map_or(false, |p| p.stopped.load(Ordering::Acquire))
+        self.process.try_lock().map_or(false, |p| {
+            p.stopped.load(Ordering::Acquire) || crate::fs::cgroup::cpu_throttled(&p.cgroup)
+        })
     }
     fn weight(nice: i32) -> u64 {
         crate::sched::weight(nice)

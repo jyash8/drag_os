@@ -6,7 +6,6 @@
 
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use crate::arch::{Arch, Current};
-use crate::tasks::Thread;
 
 /// Per-CPU run queues (sched_rq): one RB tree per CPU behind a
 /// cache-padded spinlock. `RQ_NONEMPTY` mirrors Ferrite: bit k set ⟺

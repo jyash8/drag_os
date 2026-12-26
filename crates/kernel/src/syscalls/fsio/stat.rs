@@ -287,6 +287,18 @@ pub(crate) fn stat_internal(path: &str, st: &mut Stat) -> u64 {
     }
 }
 
+/// Like `stat_internal`, but bypasses `Process.root` (used by relative
+/// `fstatat(dirfd, rel)` against an already-open directory fd inside a chroot).
+pub(crate) fn stat_internal_no_root(path: &str, st: &mut Stat) -> u64 {
+    match crate::fs::lookup_relative_to("/", path) {
+        Some(v) => {
+            fill_stat_from_vnode(st as *mut Stat, &v);
+            0
+        }
+        None => ENOENT,
+    }
+}
+
 /// `stat` without following the final symlink (`lstat`, and `newfstatat` with
 /// `AT_SYMLINK_NOFOLLOW`).
 ///

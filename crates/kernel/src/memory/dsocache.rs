@@ -35,17 +35,22 @@ pub struct CachedPage {
     pub node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>,
 }
 
-pub static DSO_CACHE: crate::sync::spinlock::RawSpinLock<BTreeMap<(u64, u64), CachedPage>> =
-    crate::sync::spinlock::RawSpinLock::new(BTreeMap::new());
+// SpinLock (IRQ-masked for the entire hold) because DSO_CACHE and FRAME_TO_KEY
+// are taken from both process context (IF=1) and page-fault/IRQ handlers
+// (IF=0). As RawSpinLock they left IF=1 during the hold, causing same-CPU
+// reentry deadlocks (e.g. mywima_chromium: dsocache.rs:134 -> 313 / 106).
+pub static DSO_CACHE: SpinLock<BTreeMap<(u64, u64), CachedPage>> =
+    SpinLock::new(BTreeMap::new());
 
 /// Reverse map: frame number (phys >> 12) -> cache key (inode, page_offset).
 /// Lets destroy/unmap resolve the cache key from a frame alone when the
 /// covering process/VMA is already gone.
-pub static FRAME_TO_KEY: crate::sync::spinlock::RawSpinLock<BTreeMap<u64, (u64, u64)>> =
-    crate::sync::spinlock::RawSpinLock::new(BTreeMap::new());
+pub static FRAME_TO_KEY: SpinLock<BTreeMap<u64, (u64, u64)>> =
+    SpinLock::new(BTreeMap::new());
 
-/// Temporary observability counter for the DSO cache; removed in Task 10.
-pub static DSO_HITS: SpinLock<u64> = SpinLock::new(0);
+/// Temporary observability counter for the DSO cache; lock-free to avoid
+/// nesting under DSO_CACHE (eliminates the class-103 lockdep self-cycle).
+pub static DSO_HITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// A/B diagnostic counter (`DSO_EVICT_FLUSH`, PCID-COUNTERS.md §3): frames
 /// evicted from the cache but deliberately NOT returned to the buddy
@@ -107,7 +112,7 @@ pub fn lookup_and_retain(inode: u64, page_offset: u64) -> Option<PhysAddr> {
     match cache.get_mut(&(inode, page_offset)) {
         Some(c) => {
             c.access_count = c.access_count.saturating_add(1);
-            *DSO_HITS.lock() += 1;
+            DSO_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             // Add the caller's ref UNDER the cache lock: releasing it
             // first opens an eviction window (refcount==1 reads as
             // cache-only, evict frees the frame, we install a reused

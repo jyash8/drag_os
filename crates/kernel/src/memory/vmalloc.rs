@@ -322,9 +322,11 @@ pub fn vmalloc(len: usize) -> Option<*mut u8> {
         va
     };
     let phys_offset = shared::boot::boot_info::HHDM_BASE.0;
+    // Omit GLOBAL so large `vfree()` ranges can flush remote CPUs with a
+    // single CR3-reload shootdown (`flush_tlb_range`) instead of issuing
+    // one cross-core IPI per 4 KiB page (83,788 IPIs per Chromium exec).
     let flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
-        | PageTableFlags::GLOBAL
         | PageTableFlags::NO_EXECUTE;
     let mut alloc = crate::memory::LockedFrameAllocator;
     let mut mapper =
@@ -415,42 +417,24 @@ pub fn vfree(p: *mut u8) {
     }
     let phys_offset = shared::boot::boot_info::HHDM_BASE.0;
     let end = va + n * PAGE_SIZE;
-    // Pages that are present right now need a cross-core TLB flush
-    // Pages that are present right now need a cross-core TLB flush
-    // before their frames are freed. A concurrent touch of this VA
-    // during `vfree` is caller UB (as in Linux); the registry claim
-    // above is what makes that contract enforceable.
-    let mut present_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    for page in (va..end).step_by(PAGE_SIZE as usize) {
-        if crate::memory::space::leaf_entry_current(VirtAddr(page), phys_offset)
-            .map_or(false, |e| e.is_present())
-        {
-            present_vas.push(page);
-        }
-    }
     // mm WRITE across the unmap, per `unmap_user_range`'s contract
     // (same pattern as `destroy_address_space_with_vmas`); absent
     // in boot/kernel context, where there is no per-process mm to
     // exclude. No FRAME_ALLOCATOR/`process.lock()` is held here
     // (AGENTS.md §1 mm corollary). The guard is dropped before the
-    // shootdowns below so fault handlers are not stalled on them.
+    // shootdown below so fault handlers are not stalled on it.
     let to_free = {
         let mm_arc = crate::memory::space::fault_mm_lock_arc();
         let _mm_guard = mm_arc.as_ref().map(|l| l.write());
         crate::memory::space::unmap_user_range(va, end, phys_offset)
     };
-    // Flush-before-free on all cores: these are GLOBAL kernel
-    // entries, which survive CR3-reload flushes, hence the per-page
-    // invlpg shootdown (`unmap_user_range` already invlpg'd the
-    // local CPU).
-    let mut flush_ok = true;
-    for &page in &present_vas {
-        flush_ok &= crate::smp::flush_tlb_page(page);
-    }
+    // Flush-before-free on all cores in ONE shootdown round (vmalloc_eager
+    // omits GLOBAL, so ranges > TLB_SINGLE_PAGE_CEILING reload CR3 cleanly
+    // on remote CPUs; smaller ranges invlpg each page).
+    let flush_ok = crate::smp::flush_tlb_range(va, end);
     if !flush_ok {
-        // Frozen target may retain a stale GLOBAL entry (survives
-        // CR3 reloads): leak the frames and never release the VA
-        // instead of freeing under it (audit H4).
+        // Frozen target may retain a stale translation: leak the frames
+        // and never release the VA instead of freeing under it (audit H4).
         crate::dprintln!(
             "[vmalloc-free] flush incomplete va={:#x}: leaking {} frame(s)",
             va,

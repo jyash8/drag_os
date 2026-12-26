@@ -36,8 +36,7 @@
 //! its pages are unmapped again before the slot goes back.
 
 use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use goblin::elf::Elf;
@@ -329,7 +328,7 @@ fn place_and_publish(
     let init_result = match reloc::defined_symbol_address(image, parsed, slot.base, INIT_SYMBOL) {
         Some(addr) => {
             let f: extern "C" fn() -> isize = unsafe { core::mem::transmute(addr) };
-            let r = unsafe { f() };
+            let r = f();
             crate::dprintln!("[module] load: init returned {r}");
             r
         }

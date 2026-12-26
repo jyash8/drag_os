@@ -936,14 +936,10 @@ fn entry_owned_by(entry: &ProcessKeys, process: &Arc<SpinLock<Process>>) -> bool
         .unwrap_or(false)
 }
 
-/// Ensure the calling process has a slot. A missing/stale slot inherits the
+/// Ensure the process has a keyring slot. A missing/stale slot inherits the
 /// parent's process and session keyrings and request-key default, which is
 /// what fork copies in Linux; doing it at first use (there is no fork hook
 /// available to this module) is the documented approximation.
-fn ensure_process_entry(caller: &Caller) {
-    ensure_entry_for(&caller.process, caller.pid, caller.ppid);
-}
-
 fn ensure_entry_for(process: &Arc<SpinLock<Process>>, pid: u64, ppid: u64) {
     {
         let tbl = PROCESS_KEYS.lock();

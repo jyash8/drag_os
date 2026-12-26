@@ -22,6 +22,11 @@ pub static SPIN_WAIT_ON: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16]
 /// on (null when none), so a timeout dump can print the lock by name
 /// instead of a raw address.
 pub static SPIN_WAIT_NAME: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+/// TEMP-DIAG (CPU0 wedge): holder metadata of the lock each CPU is spinning on.
+pub static SPIN_HOLDER_CPU: [AtomicU8; 16] = [const { AtomicU8::new(u8::MAX) }; 16];
+pub static SPIN_HOLDER_TID: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub static SPIN_HOLDER_RIP: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub static SPIN_HOLDER_LINE: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
 /// Name of the lock CPU `cpu` is currently waiting on ("" when none or
 /// when the recorded pointer is not in the kernel-static range).
@@ -196,6 +201,13 @@ impl<T> SpinLock<T> {
                         .store(self as *const _ as usize, Ordering::Relaxed);
                     SPIN_WAIT_NAME[my_cpu as usize]
                         .store(self.name.as_ptr() as usize, Ordering::Relaxed);
+                    let ci = my_cpu as usize;
+                    if ci < 16 {
+                        SPIN_HOLDER_CPU[ci].store(self.holder_cpu.load(Ordering::Relaxed), Ordering::Relaxed);
+                        SPIN_HOLDER_TID[ci].store(self.holder_tid.load(Ordering::Relaxed), Ordering::Relaxed);
+                        SPIN_HOLDER_RIP[ci].store(self.holder_rip.load(Ordering::Relaxed), Ordering::Relaxed);
+                        SPIN_HOLDER_LINE[ci].store(self.holder_line.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
                 }
                 spins += 1;
                 svc += 1;
@@ -203,7 +215,6 @@ impl<T> SpinLock<T> {
                     hooks::service_ipi();
                 }
                 if spins > 200_000_000 {
-                    spins = 0;
                     round += 1;
                     // Hard bound on TOTAL wait (every holder state, not
                     // just slow ones): 200M spins/round is ~0.2-1 s; 300
@@ -347,6 +358,10 @@ impl<T> SpinLock<T> {
         if acquired_cpu < SPIN_WAIT_ON.len() {
             SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
             SPIN_WAIT_NAME[acquired_cpu].store(0, Ordering::Relaxed);
+            SPIN_HOLDER_CPU[acquired_cpu].store(u8::MAX, Ordering::Relaxed);
+            SPIN_HOLDER_TID[acquired_cpu].store(0, Ordering::Relaxed);
+            SPIN_HOLDER_RIP[acquired_cpu].store(0, Ordering::Relaxed);
+            SPIN_HOLDER_LINE[acquired_cpu].store(0, Ordering::Relaxed);
         }
         // lockdep: this lock is now held; remember the exact chain slot
         // so the guard clears it on release (even after migration).
@@ -436,7 +451,11 @@ impl<T> SpinLock<T> {
             let acquired_cpu = hooks::cpu_id() as usize;
             if acquired_cpu < SPIN_WAIT_ON.len() {
                 SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
-            SPIN_WAIT_NAME[acquired_cpu].store(0, Ordering::Relaxed);
+                SPIN_WAIT_NAME[acquired_cpu].store(0, Ordering::Relaxed);
+                SPIN_HOLDER_CPU[acquired_cpu].store(u8::MAX, Ordering::Relaxed);
+                SPIN_HOLDER_TID[acquired_cpu].store(0, Ordering::Relaxed);
+                SPIN_HOLDER_RIP[acquired_cpu].store(0, Ordering::Relaxed);
+                SPIN_HOLDER_LINE[acquired_cpu].store(0, Ordering::Relaxed);
             }
             #[cfg(feature = "lockdep")]
             let lockdep_slot = crate::lockdep::push_held(lockdep_class, tloc);
@@ -895,6 +914,14 @@ impl<T> RawSpinLock<T> {
     /// TEMP-DIAG (guard leak hunt): holder tid tagged at acquire.
     pub fn holder_tid(&self) -> u64 {
         self.holder_tid.load(Ordering::Relaxed)
+    }
+    /// TEMP-DIAG: holder CPU of the current hold (u8::MAX = unlocked).
+    pub fn holder_cpu(&self) -> u8 {
+        self.holder_cpu.load(Ordering::Relaxed)
+    }
+    /// TEMP-DIAG: holder RSP of the current hold (0 = not tagged).
+    pub fn holder_rsp(&self) -> u64 {
+        self.holder_rsp.load(Ordering::Relaxed)
     }
     /// TEMP-DIAG (guard leak hunt): acquisition line of current hold.
     pub fn holder_line(&self) -> u32 {

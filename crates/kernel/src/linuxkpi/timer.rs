@@ -158,12 +158,6 @@ fn read_function(timer: *mut TimerList) -> Option<TimerCallback> {
     unsafe { core::ptr::addr_of!((*timer).function).read() }
 }
 
-fn write_function(timer: *mut TimerList, f: Option<TimerCallback>) {
-    // SAFETY: per the helper contract above; called from
-    // `timer_setup`, where the caller has exclusive access.
-    unsafe { core::ptr::addr_of_mut!((*timer).function).write(f) }
-}
-
 fn write_expires(timer: *mut TimerList, expires: u64) {
     // SAFETY: per the helper contract above; `mod_timer` calls this
     // under the `ARMED` lock.

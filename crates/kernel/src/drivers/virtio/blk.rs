@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 
 use shared::memory::address::VirtAddr;
 
-use crate::sync::spinlock::RawSpinLock;
 use crate::arch::x86_64::pci::find_device;
 
 use super::{
@@ -1315,6 +1314,19 @@ impl VirtioBlk {
             }
             core::hint::spin_loop();
         }
+        if !completed {
+            static BLK_SLOW: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            let n = BLK_SLOW.fetch_add(1, Ordering::Relaxed);
+            if n < 32 {
+                let sector = unsafe { read_volatile((header_ptr.add(8)) as *const u64) };
+                let (used_idx, last_used) = self.queue.debug_used_indices();
+                crate::dprintln!(
+                    "[blk-slow] n={} sector={} len={} used={} last={} parkable={}",
+                    n, sector, data.1, used_idx, last_used, blk_wait_parkable()
+                );
+            }
+        }
         if !completed && blk_wait_parkable() {
             let deadline = blk_now_ticks().saturating_add(IO_TIMEOUT_TICKS);
             // Bounded Sleep slices in all modes (see the lost-wakeup
@@ -1373,9 +1385,27 @@ impl VirtioBlk {
                 }
                 let wake = now.saturating_add(PARK_SLICE_TICKS).min(deadline);
                 note_blk_park();
+                static BLK_PARK: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if BLK_PARK.fetch_add(1, Ordering::Relaxed) < 128 {
+                    let sector = unsafe { read_volatile((header_ptr.add(8)) as *const u64) };
+                    let (used_idx, last_used) = self.queue.debug_used_indices();
+                    crate::dprintln!(
+                        "[blk-park] sector={} len={} now={} wake={} deadline={} used={} last={}",
+                        sector, data.1, now, wake, deadline, used_idx, last_used
+                    );
+                }
                 crate::tasks::block_current_thread(crate::tasks::PendingBlock::Sleep {
                     deadline: wake,
                 });
+                if BLK_PARK.load(Ordering::Relaxed) <= 128 {
+                    let sector = unsafe { read_volatile((header_ptr.add(8)) as *const u64) };
+                    let (used_idx, last_used) = self.queue.debug_used_indices();
+                    crate::dprintln!(
+                        "[blk-wake] sector={} now={} used={} last={}",
+                        sector, blk_now_ticks(), used_idx, last_used
+                    );
+                }
             }
         }
         if !completed {

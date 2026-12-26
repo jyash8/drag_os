@@ -34,13 +34,17 @@ traceable trail (AGENTS.md §10). Invariants referenced below live in
 | `net/` | smoltcp stack glue (virtio-net device, socket set) |
 | `elf/`, `exec.rs`, `vdso.rs` | ELF loading, execve path, vDSO+vvar timekeeping |
 | `module/` | Loadable kernel modules (phase 1; see docs/module-system.md) |
-| `ipc/` | System V IPC (shm/msg/sem) |
+| `ipc/` | Re-exports `crates/kernel-ipc` (System V IPC + POSIX mqueue via hook table) |
+| `sync/` | Re-exports `crates/kernel-sync` (`SpinLock`, `RawSpinLock`, `SleepMutex`, `Once`, `Lazy`, `lockdep`) |
 | `tty/`, `graphics/` | VT console, terminal writer, framebuffer |
-| `verus/` | Standalone Verus proof models (not linked into kernel; AGENTS.md §13) |
 
-Workspace crates: `crates/shared` (boot/memory types), `crates/drm-uapi`
-(ABI-pinned DRM ioctl numbers), `crates/fs-core`, `crates/nerdfont-bitmap`,
-`crates/tools` (build/run/test harness), `crates/kernel`.
+Workspace crates: `crates/kernel`, `crates/kernel-sync`, `crates/kernel-ipc`,
+`crates/kernel-drivers`, `crates/kernel-arch`, `crates/kernel-hal`,
+`crates/kernel-sched`, `crates/kernel-spec` (standalone Verus proofs, AGENTS.md §13),
+`crates/shared` (boot/memory types), `crates/drm-uapi` (ABI-pinned DRM ioctls),
+`crates/fs-core`, `crates/drivers-net`, `crates/hwmon`, `crates/linuxkpi`,
+`crates/nerdfont-bitmap`, `crates/tools` (build/run/test harness).
+See [`tooling.md`](tooling.md) for the full machinery reference.
 
 ## Memory layout
 
@@ -93,3 +97,6 @@ A program must not be able to tell this isn't Linux (AGENTS.md §0):
 ioctl numbers are `_IOC`-computed and pinned (`abi_pin!` +
 `scripts/verify-drm-pins.sh`); valid-but-unimplemented ioctls return
 `ENOTTY`; test output reaches the harness only via COM1 (§0a).
+
+---
+**See also:** [`README.md`](README.md) · [`tooling.md`](tooling.md) · [`linux-vs-dragos-compatibility.md`](linux-vs-dragos-compatibility.md) · [`debugging-and-audits.md`](debugging-and-audits.md) · [`../AGENTS.md`](../AGENTS.md) · [`../STATUS.md`](../STATUS.md)

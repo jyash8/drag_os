@@ -70,6 +70,15 @@ nameserver 1.1.1.1
 nameserver 8.8.8.8
 EOF
 
+cat << 'EOF' > "$STAGING"/etc/nsswitch.conf
+passwd: files
+group: files
+hosts: files dns
+networks: files
+services: files
+protocols: files
+EOF
+
 cat << 'EOF' > "$STAGING"/etc/drirc
 <driconf>
     <device>
@@ -543,7 +552,7 @@ done
 mkdir -p "$STAGING"/usr/share/foot "$STAGING"/etc/fonts
 cp -r /usr/share/foot "$STAGING"/usr/share/ 2>/dev/null || true
 cp -r /etc/fonts "$STAGING"/etc/ 2>/dev/null || true
-RUST_FOOT=/home/jyash8/Projects/mywima/target/release/foot
+RUST_FOOT=$ROOT/userspace/mywima/target/release/foot
 if [ -f "$RUST_FOOT" ]; then
   echo "[build-fs] Staging Rust foot client (with libs)..."
   stage_bin_with_libs "$RUST_FOOT"
@@ -702,9 +711,9 @@ fi
 
 # Wallpaper staging (mywima expects ~/Pictures/Wallpapers/random_wallpaper.png)
 mkdir -p "$STAGING"/root/Pictures/Wallpapers
-if [ -f /home/jyash8/Projects/mywima/src/assets/default_wallpaper.jpg ]; then
-    cp -p /home/jyash8/Projects/mywima/src/assets/default_wallpaper.jpg "$STAGING"/root/Pictures/Wallpapers/random_wallpaper.jpg
-    cp -p /home/jyash8/Projects/mywima/src/assets/default_wallpaper.jpg "$STAGING"/root/Pictures/Wallpapers/random_wallpaper.png 2>/dev/null || true
+if [ -f $ROOT/userspace/mywima/src/assets/default_wallpaper.jpg ]; then
+    cp -p $ROOT/userspace/mywima/src/assets/default_wallpaper.jpg "$STAGING"/root/Pictures/Wallpapers/random_wallpaper.jpg
+    cp -p $ROOT/userspace/mywima/src/assets/default_wallpaper.jpg "$STAGING"/root/Pictures/Wallpapers/random_wallpaper.png 2>/dev/null || true
     if command -v convert >/dev/null 2>&1; then
         convert "$STAGING/root/Pictures/Wallpapers/random_wallpaper.jpg" -resize 1280x800! "$STAGING/root/Pictures/Wallpapers/random_wallpaper.jpg" 2>/dev/null || true
         convert "$STAGING/root/Pictures/Wallpapers/random_wallpaper.png" -resize 1280x800! "$STAGING/root/Pictures/Wallpapers/random_wallpaper.png" 2>/dev/null || true
@@ -723,9 +732,9 @@ fi
 # mywima compositor binary and configuration
 mkdir -p "$STAGING"/root/.config/mywima
 mkdir -p "$STAGING"/root/.config/mwm
-if [ -f /home/jyash8/Projects/mywima/config.toml.example ]; then
-    cp -p /home/jyash8/Projects/mywima/config.toml.example "$STAGING"/root/.config/mywima/config.toml
-    cp -p /home/jyash8/Projects/mywima/config.toml.example "$STAGING"/root/.config/mwm/config.toml
+if [ -f $ROOT/userspace/mywima/config.toml.example ]; then
+    cp -p $ROOT/userspace/mywima/config.toml.example "$STAGING"/root/.config/mywima/config.toml
+    cp -p $ROOT/userspace/mywima/config.toml.example "$STAGING"/root/.config/mwm/config.toml
 fi
 
 # Build the compositor before staging it.
@@ -741,7 +750,7 @@ fi
 # On failure we warn loudly and fall back to the existing binary rather than
 # aborting the whole filesystem build -- a compositor build failure should not
 # cost us the kernel, initrd and test clients.
-MYWIMA_DIR=/home/jyash8/Projects/mywima
+MYWIMA_DIR=$ROOT/userspace/mywima
 if [ -f "$MYWIMA_DIR/Cargo.toml" ]; then
     echo "[build-fs] Building mywima compositor..."
     if ! (cd "$MYWIMA_DIR" && cargo build --release) >/tmp/dragos-mywima-build.log 2>&1; then
@@ -811,16 +820,16 @@ exec /usr/lib/firefox/firefox-bin "$@"
 WRAP
 chmod +x "$STAGING/usr/local/bin/firefox"
 
-if [ -f /home/jyash8/Projects/mywima/target/release/mywima ]; then
+if [ -f $ROOT/userspace/mywima/target/release/mywima ]; then
     mkdir -p "$STAGING"/usr/bin
-    cp -p /home/jyash8/Projects/mywima/target/release/mywima "$STAGING"/usr/bin/mywima
+    cp -p $ROOT/userspace/mywima/target/release/mywima "$STAGING"/usr/bin/mywima
     chmod +x "$STAGING"/usr/bin/mywima
-    stage_bin_with_libs "/home/jyash8/Projects/mywima/target/release/mywima"
-elif [ -f /home/jyash8/Projects/mywima/mywima ]; then
+    stage_bin_with_libs "$ROOT/userspace/mywima/target/release/mywima"
+elif [ -f $ROOT/userspace/mywima/mywima ]; then
     mkdir -p "$STAGING"/usr/bin
-    cp -p /home/jyash8/Projects/mywima/mywima "$STAGING"/usr/bin/mywima
+    cp -p $ROOT/userspace/mywima/mywima "$STAGING"/usr/bin/mywima
     chmod +x "$STAGING"/usr/bin/mywima
-    stage_bin_with_libs "/home/jyash8/Projects/mywima/mywima"
+    stage_bin_with_libs "$ROOT/userspace/mywima/mywima"
 elif [ -f /home/jyash8/Projects/drag_os/esp/efi/boot/mywima ]; then
     mkdir -p "$STAGING"/usr/bin
     cp -p /home/jyash8/Projects/drag_os/esp/efi/boot/mywima "$STAGING"/usr/bin/mywima

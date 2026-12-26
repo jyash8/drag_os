@@ -1107,7 +1107,16 @@ fn open_tmpfile_fd(
     (p.fd_table.len() - 1) as u64
 }
 
-pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> u64 {
+pub(super) fn open_path(path: alloc::string::String, flags: u64, mode: u64) -> u64 {
+    open_path_inner(path, flags, mode, false)
+}
+
+fn open_path_inner(
+    path: alloc::string::String,
+    flags: u64,
+    _mode: u64,
+    bypass_root: bool,
+) -> u64 {
     const O_CREAT: u64 = 0o100;
     const O_WRONLY: u64 = 0o1;
     const O_RDWR: u64 = 0o2;
@@ -1208,7 +1217,16 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
         }
         VNode::FsNode { node: link, cursor: 0 }
     } else {
-        match crate::fs::lookup_checked(&path) {
+        let lookup_res = if bypass_root {
+            // Relative openat(dirfd, rel) resolves against the already-open
+            // directory fd's absolute path without re-applying p.root (Linux
+            // path_lookupat semantics — used by Chromium's CountOpenFds after
+            // DropFileSystemAccess chroots into /proc/self/fdinfo).
+            crate::fs::lookup_relative_to_checked("/", &path)
+        } else {
+            crate::fs::lookup_checked(&path)
+        };
+        match lookup_res {
         Ok(v) => {
             // /proc/self/fd/N and /proc/<pid>/fd/N are magic links:
             // opening one reopens the *target* file (new description,
@@ -1464,7 +1482,7 @@ pub(super) fn open_path(path: alloc::string::String, flags: u64, _mode: u64) -> 
     };
     let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
 
-    let pid_dbg = p.pid;
+    let _pid_dbg = p.pid;
     for (i, slot) in p.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
             if path.contains("iou_test") {
@@ -1569,7 +1587,8 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -> u6
         None => return EBADF,
     };
     // TEMP-DIAG (FF fd7 open/close loop hunt): pid6 openat trace.
-    let r = open_path(full_path.clone(), flags, mode);
+    let bypass_root = dirfd >= 0 && !path.starts_with('/');
+    let r = open_path_inner(full_path.clone(), flags, mode, bypass_root);
     if crate::tasks::get_current_pid() == 6 {
         static NOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NOP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
@@ -1720,7 +1739,7 @@ pub(super) fn sys_close(fd: usize) -> u64 {
     // also trips the spin watchdog under load). Collect the epoll
     // instance Arcs under the lock (brief per-entry OpenFile locks),
     // drop it, then remove the interest from each instance.
-    let (vnode_arc, epolls, closer_pid) = {
+    let (vnode_arc, fd_entries, closer_pid) = {
         let mut p = proc.lock();
         let pid = p.pid;
         if fd < p.fd_table.len() {
@@ -1733,24 +1752,26 @@ pub(super) fn sys_close(fd: usize) -> u64 {
                 .as_ref()
                 .map(|v| Arc::strong_count(v) == 1)
                 .unwrap_or(false);
-            let epolls: Vec<Arc<SpinLock<crate::fs::vfs::EpollInstance>>> =
-                if last_ref {
-                    p.fd_table
-                        .iter()
-                        .flatten()
-                        .filter_map(|entry| match &entry.lock().vnode {
-                            crate::fs::vfs::VNode::Epoll(ep) => Some(ep.clone()),
-                            _ => None,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            (taken, epolls, pid)
+            // Collect OpenFile Arcs under process.lock() and drop it before
+            // taking any OpenFile.lock() (AGENTS.md §1: prevents AB-BA with
+            // release_open_file / check_fd_readiness_depth paths).
+            let entries: Vec<Arc<SpinLock<crate::fs::vfs::OpenFile>>> = if last_ref {
+                p.fd_table.iter().flatten().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            (taken, entries, pid)
         } else {
             (None, Vec::new(), pid)
         }
     };
+    let epolls: Vec<Arc<SpinLock<crate::fs::vfs::EpollInstance>>> = fd_entries
+        .into_iter()
+        .filter_map(|entry| match &entry.lock().vnode {
+            crate::fs::vfs::VNode::Epoll(ep) => Some(ep.clone()),
+            _ => None,
+        })
+        .collect();
     let mut removed_hit = false;
     if let Some(v) = vnode_arc.as_ref() {
         let target_id = Arc::as_ptr(v) as usize;
@@ -1771,6 +1792,19 @@ pub(super) fn sys_close(fd: usize) -> u64 {
     }
 
     if let Some(v) = vnode_arc {
+        // TEMP-DIAG (unix channel close): log which end/fd is closing.
+        {
+            let g = v.lock();
+            if let crate::fs::vfs::VNode::UnixSocket(s) = &g.vnode {
+                if let Some((st, end)) = crate::syscalls::net::unix_diag_tag(s) {
+                    let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+                    crate::dprintln!(
+                        "[uxclose] pid={} tid={} fd={} st={:#x} end={}",
+                        closer_pid, tid, fd, st, end
+                    );
+                }
+            }
+        }
         // POSIX lock rule: closing any fd drops this process's POSIX
         // locks on that inode (OFD/flock release happens in
         // release_open_file at last close).
@@ -1870,7 +1904,7 @@ pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
         release_ofd_flock(alloc::sync::Arc::as_ptr(&v) as *const () as usize, key);
     }
     if matches!(vnode_kind, VNode::DspAudioDevice) {
-        crate::drivers::audio::vfs_node::dsp_flush();
+        let _ = crate::drivers::audio::vfs_node::dsp_flush();
     }
     // ponytail: last close only — fork()/dup() share the OpenFile, and a
     // spawn child's pre-exec cleanup must not unregister the parent's
@@ -1889,8 +1923,7 @@ pub(crate) fn release_open_file(v: Arc<SpinLock<crate::fs::vfs::OpenFile>>) {
     // mountpoint, not an open file on that mount. Counting them would make
     // umount2 EBUSY while a mount fd exists, which the design forbids.
     if !matches!(vnode_kind, VNode::FsContext(_) | VNode::MountFd(_)) {
-        let of = v.lock();
-        crate::fs::mount::record_close(&of.path);
+        crate::fs::mount::record_close(&opath);
     }
     // Pipe wake, ordered STRICTLY AFTER the last token drop.
     //
@@ -2602,8 +2635,17 @@ pub(super) fn sys_chdir(path_ptr: u64) -> u64 {
     if let Some(vnode) = crate::fs::lookup(&path) {
         if vnode_is_dir(&vnode) {
             let new_cwd = crate::fs::canonicalize_user(&path);
-            let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-            p.cwd = new_cwd;
+            let proc_tmp = thread.lock().process.clone();
+            let fs_parent = {
+                let mut p = proc_tmp.lock();
+                p.cwd = new_cwd.clone();
+                p.fs_parent.clone()
+            };
+            if let Some(w) = fs_parent {
+                if let Some(pp) = w.upgrade() {
+                    pp.lock().cwd = new_cwd;
+                }
+            }
             return 0;
         } else {
             return ENOTDIR;
@@ -2674,8 +2716,17 @@ pub(super) fn sys_chroot(path_ptr: u64) -> u64 {
     }
     drop(p);
     let canonical = crate::fs::canonicalize_path(&cwd, &path);
-    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-    p.root = canonical;
+    let proc_tmp = thread.lock().process.clone();
+    let fs_parent = {
+        let mut p = proc_tmp.lock();
+        p.root = canonical.clone();
+        p.fs_parent.clone()
+    };
+    if let Some(w) = fs_parent {
+        if let Some(pp) = w.upgrade() {
+            pp.lock().root = canonical;
+        }
+    }
     0
 }
 
@@ -2715,8 +2766,17 @@ pub(super) fn sys_fchroot(fd: i32, flags: u32) -> u64 {
         return ENOENT;
     }
     let canonical = crate::fs::canonicalize_user(&path);
-    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-    p.root = canonical;
+    let proc_tmp = thread.lock().process.clone();
+    let fs_parent = {
+        let mut p = proc_tmp.lock();
+        p.root = canonical.clone();
+        p.fs_parent.clone()
+    };
+    if let Some(w) = fs_parent {
+        if let Some(pp) = w.upgrade() {
+            pp.lock().root = canonical;
+        }
+    }
     0
 }
 
@@ -2908,6 +2968,7 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
         Ok(list) => list,
         Err(_) => return EIO,
     };
+    #[cfg(feature = "trace_syscalls")]
     crate::dprintln!("sys_getdents64: fd={} cursor={} entries={:?}", fd, cursor, entries);
 
     let mut written: usize = 0;
@@ -3142,7 +3203,7 @@ pub(super) fn sys_dup2(oldfd: usize, newfd: usize) -> u64 {
             wake_pipe_waiters();
         }
         if matches!(vnode_kind, VNode::DspAudioDevice) {
-            crate::drivers::audio::vfs_node::dsp_flush();
+            let _ = crate::drivers::audio::vfs_node::dsp_flush();
         }
         if Arc::strong_count(&v) == 1 {
             if let VNode::SndPcmDevice { sub } = &vnode_kind {
@@ -4000,6 +4061,8 @@ pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) ->
         };
         if flags & AT_SYMLINK_NOFOLLOW != 0 {
             stat_internal_nofollow(&full_path, &mut st)
+        } else if dirfd >= 0 && !path.starts_with('/') {
+            stat_internal_no_root(&full_path, &mut st)
         } else {
             stat_internal(&full_path, &mut st)
         }
@@ -4072,38 +4135,59 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> u64 {
         return EBUSY;
     }
     let must_be_dir = (flags & AT_REMOVEDIR) != 0;
-    let target_vn = match crate::fs::lookup_checked(&full_path) {
-        Ok(v) => v,
-        Err(crate::fs::LookupError::Denied) => return EACCES,
-        Err(crate::fs::LookupError::Loop) => return ELOOP,
-        Err(_) => return ENOENT,
-    };
-    match &target_vn {
-        VNode::FsNode { node, .. } => {
-            if must_be_dir && !node.is_dir() {
-                return ENOTDIR;
-            }
-            if !must_be_dir && node.is_dir() {
-                return EISDIR;
-            }
+    let final_node = lookup_final_entry(&full_path);
+    let target_vn = if final_node.is_some() {
+        None
+    } else {
+        match crate::fs::lookup_checked(&full_path) {
+            Ok(v) => Some(v),
+            Err(crate::fs::LookupError::Denied) => return EACCES,
+            Err(crate::fs::LookupError::Loop) => return ELOOP,
+            Err(_) => return ENOENT,
         }
-        _ => {
-            if must_be_dir {
-                return ENOTDIR;
+    };
+    if let Some(ref fnode) = final_node {
+        if must_be_dir && !fnode.is_dir() {
+            return ENOTDIR;
+        }
+        if !must_be_dir && fnode.is_dir() {
+            return EISDIR;
+        }
+    } else if let Some(ref tvn) = target_vn {
+        match tvn {
+            VNode::FsNode { node, .. } => {
+                if must_be_dir && !node.is_dir() {
+                    return ENOTDIR;
+                }
+                if !must_be_dir && node.is_dir() {
+                    return EISDIR;
+                }
             }
-            return EPERM;
+            _ => {
+                if must_be_dir {
+                    return ENOTDIR;
+                }
+                return EPERM;
+            }
         }
     }
     // inotify: capture the target identity/ISDIR before removal -- after
     // a successful unlink the path no longer resolves, but the registry
     // key (captured now) still names the watch for IN_DELETE_SELF.
     let (self_key, self_isdir_bit) = if inotify::has_watches() {
-        match &target_vn {
-            VNode::FsNode { node, .. } => (
-                inotify::key_of_node(node.as_ref(), Some(&full_path)),
-                if node.is_dir() { inotify::IN_ISDIR } else { 0 },
-            ),
-            _ => (None, 0),
+        if let Some(ref fnode) = final_node {
+            (
+                inotify::key_of_node(fnode.as_ref(), Some(&full_path)),
+                if fnode.is_dir() { inotify::IN_ISDIR } else { 0 },
+            )
+        } else {
+            match &target_vn {
+                Some(VNode::FsNode { node, .. }) => (
+                    inotify::key_of_node(node.as_ref(), Some(&full_path)),
+                    if node.is_dir() { inotify::IN_ISDIR } else { 0 },
+                ),
+                _ => (None, 0),
+            }
         }
     } else {
         (None, 0)
@@ -4134,9 +4218,13 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> u64 {
             {
                 return EACCES;
             }
-            let entry_owner = match &target_vn {
-                VNode::FsNode { node, .. } => crate::fs::perm::perms_of(node.as_ref()).uid,
-                _ => return EPERM,
+            let entry_owner = if let Some(ref fnode) = final_node {
+                crate::fs::perm::perms_of(fnode.as_ref()).uid
+            } else {
+                match &target_vn {
+                    Some(VNode::FsNode { node, .. }) => crate::fs::perm::perms_of(node.as_ref()).uid,
+                    _ => return EPERM,
+                }
             };
             if !crate::fs::perm::check_sticky(&parent_perms, entry_owner, &creds).is_allow() {
                 return EPERM;
@@ -4300,12 +4388,15 @@ pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, statbuf: *mut Stat, flags: 
         let full_path = match resolve_dirfd_path(dirfd, &path) {
             Some(p) => p,
             None => {
+                #[cfg(feature = "trace_syscalls")]
                 crate::dprintln!("sys_fstatat: dirfd={} path='{}' -> EBADF", dirfd, path);
                 return EBADF;
             }
         };
         if flags & AT_SYMLINK_NOFOLLOW != 0 {
             stat_internal_nofollow(&full_path, &mut st)
+        } else if dirfd >= 0 && !path.starts_with('/') {
+            stat_internal_no_root(&full_path, &mut st)
         } else {
             stat_internal(&full_path, &mut st)
         }
@@ -4315,6 +4406,7 @@ pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, statbuf: *mut Stat, flags: 
             core::ptr::write(statbuf, st);
         }
     }
+    #[cfg(feature = "trace_syscalls")]
     crate::dprintln!("sys_fstatat: dirfd={} path='{}' -> ret={}", dirfd, path, ret);
     ret
 }
@@ -4681,7 +4773,27 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
     };
     // The Arc keeps the OpenFile (and its immutable vnode/flags) alive, so
     // re-locking after the unlocked validation sees the same file.
-    let file_guard = file.lock();
+    // Clone the node / snapshot the immutable variant under the file lock and
+    // drop it BEFORE calling `node.read_at`: `read_at` may take preemptible
+    // `RawSpinLock`s (`DSO_CACHE`, `tmpfs::inner`) or sleep on disk I/O, and
+    // holding a `cli()`-masking `SpinLock` across a `RawSpinLock` acquire
+    // deadlocks the CPU when another thread on the same CPU was preempted
+    // holding it (seen live in Fedora Chromium `fprobe_mp2`).
+    enum PreadTarget {
+        Initrd(&'static [u8]),
+        Fs(alloc::sync::Arc<dyn crate::fs::vfs::FileNode>),
+        Usb(usize),
+        Unsupported,
+    }
+    let target = {
+        let file_guard = file.lock();
+        match &file_guard.vnode {
+            VNode::InitrdFile { data, .. } => PreadTarget::Initrd(*data),
+            VNode::FsNode { node, .. } => PreadTarget::Fs(node.clone()),
+            VNode::UsbBlockDevice { index, .. } => PreadTarget::Usb(*index),
+            _ => PreadTarget::Unsupported,
+        }
+    };
     // Empty slice for count 0: buf_ptr may be anything then, and
     // from_raw_parts_mut requires a non-null aligned pointer even for len 0.
     let user_buf: &mut [u8] = if count == 0 {
@@ -4690,8 +4802,8 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
         // SAFETY: writable_prefix validated [buf_ptr, buf_ptr+count).
         unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count) }
     };
-    match &file_guard.vnode {
-        VNode::InitrdFile { data, .. } => {
+    match target {
+        PreadTarget::Initrd(data) => {
             let off = offset as usize;
             if off >= data.len() {
                 return 0;
@@ -4701,20 +4813,18 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
             user_buf[..n].copy_from_slice(&data[off..off + n]);
             n as u64
         }
-        VNode::FsNode { node, .. } => {
-            match node.read_at(offset as usize, user_buf) {
-                Ok(bytes) => bytes as u64,
-                Err(_) => EIO,
-            }
-        }
-        VNode::UsbBlockDevice { index, .. } => {
+        PreadTarget::Fs(node) => match node.read_at(offset as usize, user_buf) {
+            Ok(bytes) => bytes as u64,
+            Err(_) => EIO,
+        },
+        PreadTarget::Usb(index) => {
             // SAFETY: writable_prefix validated [buf_ptr, buf_ptr+count).
-            match crate::drivers::usb::msc::read_at(*index, offset as usize, user_buf) {
+            match crate::drivers::usb::msc::read_at(index, offset as usize, user_buf) {
                 Ok(bytes) => bytes as u64,
                 Err(_) => EIO,
             }
         }
-        _ => EINVAL,
+        PreadTarget::Unsupported => EINVAL,
     }
 }
 
@@ -4762,27 +4872,37 @@ pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -
         // SAFETY: readable_prefix validated [buf_ptr, buf_ptr+count).
         unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) }
     };
-    let (result, node_opt) = {
-        let mut file_guard = file.lock();
-        match &mut file_guard.vnode {
-            VNode::FsNode { node, .. } => {
-                let node = node.clone();
-                let r = match node.write_at(offset as usize, user_buf) {
-                    Ok(bytes) => bytes as u64,
-                    Err(_) => EIO,
-                };
-                (r, Some(node))
-            }
-            VNode::UsbBlockDevice { index, .. } => {
-                let index = *index;
-                let r = match crate::drivers::usb::msc::write_at(index, offset as usize, user_buf) {
-                    Ok(bytes) => bytes as u64,
-                    Err(_) => EIO,
-                };
-                (r, None)
-            }
-            _ => (EINVAL, None),
+    // Drop `file.lock()` BEFORE calling `node.write_at` / USB I/O (same
+    // SpinLock -> RawSpinLock/sleeping deadlock fix as `sys_pread64` above).
+    enum PwriteTarget {
+        Fs(alloc::sync::Arc<dyn crate::fs::vfs::FileNode>),
+        Usb(usize),
+        Unsupported,
+    }
+    let target = {
+        let file_guard = file.lock();
+        match &file_guard.vnode {
+            VNode::FsNode { node, .. } => PwriteTarget::Fs(node.clone()),
+            VNode::UsbBlockDevice { index, .. } => PwriteTarget::Usb(*index),
+            _ => PwriteTarget::Unsupported,
         }
+    };
+    let (result, node_opt) = match target {
+        PwriteTarget::Fs(node) => {
+            let r = match node.write_at(offset as usize, user_buf) {
+                Ok(bytes) => bytes as u64,
+                Err(_) => EIO,
+            };
+            (r, Some(node))
+        }
+        PwriteTarget::Usb(index) => {
+            let r = match crate::drivers::usb::msc::write_at(index, offset as usize, user_buf) {
+                Ok(bytes) => bytes as u64,
+                Err(_) => EIO,
+            };
+            (r, None)
+        }
+        PwriteTarget::Unsupported => (EINVAL, None),
     };
     // inotify: pwrite64 bypasses OpenFile::write_file, so emit IN_MODIFY
     // here (after dropping the OpenFile guard).
@@ -5444,7 +5564,7 @@ pub(super) fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> u64 {
     }
     // Peek (blocking like read until data or writer-close).
     let peeked: alloc::vec::Vec<u8> = loop {
-        let mut buf = in_shared.lock();
+        let buf = in_shared.lock();
         if !buf.buffer.is_empty() {
             let n = core::cmp::min(len, buf.buffer.len());
             break buf.buffer.iter().take(n).copied().collect();
@@ -5539,7 +5659,7 @@ pub(super) fn sys_vmsplice(fd: i32, iov_ptr: u64, nr_segs: i32, flags: u32) -> u
 }
 
 pub(super) fn sys_readlink(pathname_ptr: u64, buf_ptr: *mut u8, bufsiz: usize) -> u64 {
-    let path = match read_user_cstring(pathname_ptr) {
+    let _path = match read_user_cstring(pathname_ptr) {
         Some(path) => path,
         None => return EFAULT,
     };
@@ -5664,10 +5784,12 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
             if copy_to_user_prefix(buf_ptr as u64, bytes, bufsiz) < len {
                 return EFAULT;
             }
+            #[cfg(feature = "trace_syscalls")]
             crate::dprintln!("sys_readlinkat: '{}' -> '{}'", full_path, target);
             len as u64
         }
         Err(err) => {
+            #[cfg(feature = "trace_syscalls")]
             crate::dprintln!("sys_readlinkat: '{}' not symlink, err={}", full_path, err);
             err
         }
@@ -6546,10 +6668,9 @@ pub(super) fn sys_fsync(fd: usize) -> u64 {
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     match p.fd_table.get(fd).cloned().flatten() {
         Some(f) => {
-            // O_PATH handles cannot be synced (Linux fsync EBADF).
-            let is_path = f.lock().is_path_handle();
             drop(p);
-            if is_path {
+            // O_PATH handles cannot be synced (Linux fsync EBADF).
+            if f.lock().is_path_handle() {
                 return EBADF;
             }
             crate::fs::sync_all();

@@ -1,4 +1,4 @@
-use core::{arch::naked_asm, sync::atomic::{AtomicI64, AtomicU64, AtomicUsize}};
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 
 use crate::arch::{Arch, Current};
 use crate::sync::spinlock::SpinLock;
@@ -753,10 +753,260 @@ pub extern "C" fn yield_rust_handler(current_stack_ptr: u64) -> u64 {
     r
 }
 
+/// TEMP-DIAG (tick-death hunt): rdtsc of each CPU's last timer-handler
+/// entry. AP ticks watch CPU0's heartbeat; CPU0 runs the global TICKS
+/// advance and every deadline expiry (expire_timers is CPU0-only), so a
+/// silent CPU0 freezes all timed waits system-wide while APs keep
+/// ticking. The probe_run29 freeze had exactly that shape: TICKS stuck
+/// at ~82s for the rest of the run, sleeps with deadlines 82075-83001
+/// never woken, --timeout never firing, no 6th idle dump. Delete after
+/// the hunt.
+#[cfg(feature = "diag")]
+pub static TICK_HEARTBEAT_TSC: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+
+/// TEMP-DIAG (tick-death hunt): one-shot dump of the wedge state when
+/// CPU0's tick heartbeat goes silent for >250 ms. Runs on an AP tick
+/// (pre-EOI): try_lock/atomics only, no allocation. Rate-limited to
+/// one print per second of continued silence. Delete after the hunt.
+#[cfg(feature = "diag")]
+fn tick_watch_cpu0(tick_start: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let khz = crate::prof::tsc_khz().max(1);
+    let silent_ms = tick_start
+        .saturating_sub(TICK_HEARTBEAT_TSC[0].load(Relaxed))
+        / khz;
+    if silent_ms < 250 {
+        return;
+    }
+    static LAST_WARN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if tick_start.saturating_sub(LAST_WARN.load(Relaxed)) < khz * 1000 {
+        return;
+    }
+    LAST_WARN.store(tick_start, Relaxed);
+    let ticks = TICKS.load(Relaxed);
+    if ticks == 0 {
+        return; // boot: CPU0 not ticking yet, timer not started
+    }
+    let (c0_armed, c0_slice_end) = crate::smp::cpu_state_timer_diag(0);
+    let fr = &crate::memory::FRAME_ALLOCATOR;
+    crate::dprintln!(
+        "[tick-watch0] CPU0 silent for {}ms TICKS={} timer_armed={:#x} slice_end={:#x} FRAME_locked={} holder_cpu={} holder_tid={} holder_line={} holder_rsp={:#x}",
+        silent_ms,
+        ticks,
+        c0_armed,
+        c0_slice_end,
+        fr.is_locked(),
+        fr.holder_cpu(),
+        fr.holder_tid(),
+        fr.holder_line(),
+        fr.holder_rsp()
+    );
+    {
+        let wait_on = crate::sync::spinlock::SPIN_WAIT_ON[0].load(Relaxed);
+        let wait_name = crate::sync::spinlock::spin_wait_name(0);
+        let hc = crate::sync::spinlock::SPIN_HOLDER_CPU[0].load(Relaxed);
+        let ht = crate::sync::spinlock::SPIN_HOLDER_TID[0].load(Relaxed);
+        let hr = crate::sync::spinlock::SPIN_HOLDER_RIP[0].load(Relaxed);
+        let hl = crate::sync::spinlock::SPIN_HOLDER_LINE[0].load(Relaxed);
+        crate::dprintln!(
+            "[tick-watch0] cpu0 wait_on={:#x} ({}) holder_cpu={} holder_tid={} holder_rip={:#x} holder_line={}",
+            wait_on, wait_name, hc, ht, hr, hl
+        );
+    }
+    // CPU0's current thread: who it is, and the kernel-text return
+    // chain near its saved frame (wedge point witness).
+    if let Some(slot) = crate::smp::CPUS[0].try_lock() {
+        let cur = slot.as_ref().and_then(|c| c.current.clone());
+        drop(slot);
+        if let Some(t) = cur {
+            // SAFETY: diag raw reads of a live Thread via data_ptr
+            // (diag_scan_lost_threads precedent).
+            let g = unsafe { &*t.data_ptr() };
+            let (kt0, kt1) = crate::tasks::ktext_bounds();
+            crate::dprintln!(
+                "[tick-watch0] cpu0 current tid={} last_syscall={} stack_ptr={:#x} ktop={:#x}",
+                g.id,
+                g.last_syscall_nr,
+                g.stack_ptr,
+                g.kernel_stack_top
+            );
+            // Bounded kernel-text scan of the saved frame upward:
+            // the deepest in-text words are the wedge's return chain.
+            // Reads stay strictly inside [sp, kernel_stack_top) after
+            // range-validating sp against the whole stack allocation,
+            // so a corrupted stack_ptr cannot fault in tick context.
+            let sp = g.stack_ptr;
+            let total =
+                (crate::tasks::KERNEL_STACK_SIZE + crate::tasks::STACK_GUARD_SLACK) as u64;
+            let base = g.kernel_stack_top.saturating_sub(total);
+            if sp >= base && sp & 7 == 0 && sp < g.kernel_stack_top {
+                let words = ((g.kernel_stack_top - sp) / 8).min(48) as usize;
+                let mut shown = 0;
+                // SAFETY: `sp` is validated within the live stack
+                // allocation; every read is inside it.
+                unsafe {
+                    for i in 0..words {
+                        let w = core::ptr::read_volatile((sp + i as u64 * 8) as *const u64);
+                        if w >= kt0 && w < kt1 {
+                            crate::dprintln!("  [tick-watch0] stk+{:#x} = {:#x}", i * 8, w);
+                            shown += 1;
+                            if shown >= 12 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if shown == 0 {
+                    crate::dprintln!("  [tick-watch0] no kernel-text words in saved frame");
+                }
+            }
+        } else {
+            crate::dprintln!("[tick-watch0] cpu0 current=None (idle)");
+        }
+    } else {
+        crate::dprintln!("[tick-watch0] CPUS[0] try_lock failed (slot held)");
+        // CPU0 holds its CPUS slot: inspect its current thread lock-free
+        // (current_data atomic) and scan its kernel stack for text words
+        // (the spin/block site's return chain).
+        let raw = crate::smp::cpu_state_current_data(0);
+        if raw != 0 {
+            // SAFETY: diag read of the live current Arc pointer; CPU0
+            // cannot switch while it is wedged holding its slot.
+            let a = unsafe { alloc::sync::Arc::from_raw(raw as *const crate::sync::spinlock::SpinLock<crate::tasks::Thread>) };
+            // SAFETY: as above: live handle data_ptr.
+            let g = unsafe { &*a.data_ptr() };
+            crate::dprintln!(
+                "[tick-watch0] cpu0 raw-current tid={} last_syscall={} stack_ptr={:#x} ktop={:#x} running_cpu={}",
+                g.id, g.last_syscall_nr, g.stack_ptr, g.kernel_stack_top, g.running_cpu.load(Relaxed)
+            );
+            let ktop = g.kernel_stack_top;
+            let total = (crate::tasks::KERNEL_STACK_SIZE + crate::tasks::STACK_GUARD_SLACK) as u64;
+            let base = ktop.saturating_sub(total);
+            let (kt0, kt1) = crate::tasks::ktext_bounds();
+            if ktop > 0 && base >= 0xffff_8000_0000_0000 {
+                let lo = (ktop.saturating_sub(8192)).max(base);
+                let mut shown = 0;
+                let mut addr = ktop;
+                // Scan down from stack top, print words in kernel text
+                // (lowest = deeper frames). Cap 24 words.
+                let mut out: [(u64, u64); 24] = [(0, 0); 24];
+                while addr > lo && shown < 24 {
+                    addr -= 8;
+                    // SAFETY: within the thread's live kernel stack.
+                    let w = unsafe { core::ptr::read_volatile(addr as *const u64) };
+                    if w >= kt0 && w < kt1 {
+                        out[shown] = (addr, w);
+                        shown += 1;
+                    }
+                }
+                crate::dprintln!("[tick-watch0] cpu0 stack text words (ktop-{:#x}..ktop): {}", ktop - lo, shown);
+                let mut i = shown;
+                while i > 0 {
+                    i -= 1;
+                    crate::dprintln!("  [tick-watch0] sp-{:#x} = {:#x}", ktop - out[i].0, out[i].1);
+                }
+            }
+            core::mem::forget(a);
+        } else {
+            crate::dprintln!("[tick-watch0] cpu0 current_data null");
+        }
+    }
+}
+
+/// TEMP-DIAG (CPU wedge hunt): generalized per-CPU heartbeat watchdog.
+/// Called from any CPU tick; dumps lock-wait + current thread for every
+/// peer CPU whose timer heartbeat is silent >250 ms.
+#[cfg(feature = "diag")]
+fn tick_watch_cpus(tick_start: u64, me: usize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    static LAST_WARN: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+    let khz = crate::prof::tsc_khz().max(1);
+    let n = crate::smp::CPU_COUNT.load(Relaxed).min(crate::smp::MAX_CPUS);
+    let ticks = TICKS.load(Relaxed);
+    if ticks == 0 {
+        return;
+    }
+    for cpu in 0..n {
+        if cpu == me {
+            continue;
+        }
+        let silent_ms = tick_start
+            .saturating_sub(TICK_HEARTBEAT_TSC[cpu].load(Relaxed))
+            / khz;
+        if silent_ms < 250 {
+            continue;
+        }
+        if tick_start.saturating_sub(LAST_WARN[cpu].load(Relaxed)) < khz * 1000 {
+            continue;
+        }
+        LAST_WARN[cpu].store(tick_start, Relaxed);
+        let wait_on = crate::sync::spinlock::SPIN_WAIT_ON[cpu].load(Relaxed);
+        let wait_name = crate::sync::spinlock::spin_wait_name(cpu);
+        let hc = crate::sync::spinlock::SPIN_HOLDER_CPU[cpu].load(Relaxed);
+        let ht = crate::sync::spinlock::SPIN_HOLDER_TID[cpu].load(Relaxed);
+        let hr = crate::sync::spinlock::SPIN_HOLDER_RIP[cpu].load(Relaxed);
+        let hl = crate::sync::spinlock::SPIN_HOLDER_LINE[cpu].load(Relaxed);
+        let (armed, slice_end) = crate::smp::cpu_state_timer_diag(cpu);
+        crate::dprintln!(
+            "[tick-watch] cpu{} silent for {}ms TICKS={} timer_armed={:#x} slice_end={:#x} wait_on={:#x} ({}) holder_cpu={} holder_tid={} holder_rip={:#x} holder_line={}",
+            cpu, silent_ms, ticks, armed, slice_end, wait_on, wait_name, hc, ht, hr, hl
+        );
+        let raw = crate::smp::cpu_state_current_data(cpu);
+        if raw != 0 {
+            // SAFETY: diag read of the live current Arc pointer (see tick_watch_cpu0).
+            let a = unsafe { alloc::sync::Arc::from_raw(raw as *const crate::sync::spinlock::SpinLock<crate::tasks::Thread>) };
+            // SAFETY: live handle data_ptr.
+            let g = unsafe { &*a.data_ptr() };
+            crate::dprintln!(
+                "  [tick-watch] cpu{} tid={} last_syscall={} stack_ptr={:#x} ktop={:#x} running_cpu={}",
+                cpu, g.id, g.last_syscall_nr, g.stack_ptr, g.kernel_stack_top, g.running_cpu.load(Relaxed)
+            );
+            let ktop = g.kernel_stack_top;
+            let total = (crate::tasks::KERNEL_STACK_SIZE + crate::tasks::STACK_GUARD_SLACK) as u64;
+            let base = ktop.saturating_sub(total);
+            let (kt0, kt1) = crate::tasks::ktext_bounds();
+            if ktop > 0 && base >= 0xffff_8000_0000_0000 {
+                let lo = (ktop.saturating_sub(8192)).max(base);
+                let mut shown = 0;
+                let mut addr = ktop;
+                let mut out: [(u64, u64); 24] = [(0, 0); 24];
+                while addr > lo && shown < 24 {
+                    addr -= 8;
+                    // SAFETY: within the thread's live kernel stack.
+                    let w = unsafe { core::ptr::read_volatile(addr as *const u64) };
+                    if w >= kt0 && w < kt1 {
+                        out[shown] = (addr, w);
+                        shown += 1;
+                    }
+                }
+                let mut i = shown;
+                while i > 0 {
+                    i -= 1;
+                    crate::dprintln!("  [tick-watch] cpu{} sp-{:#x} = {:#x}", cpu, ktop - out[i].0, out[i].1);
+                }
+            }
+            core::mem::forget(a);
+        } else {
+            crate::dprintln!("  [tick-watch] cpu{} current_data null", cpu);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn timer_rust_handler(current_stack_ptr: u64) -> u64 {
     crate::interrupts::note_vector(crate::smp::current_cpu_id() as usize, 0x20);
     let tick_start = Current::cycles();
+    #[cfg(feature = "diag")]
+    TICK_HEARTBEAT_TSC[crate::smp::current_cpu_id() as usize % crate::smp::MAX_CPUS]
+        .store(tick_start, core::sync::atomic::Ordering::Relaxed);
+    // TEMP-DIAG (tick-death hunt): AP ticks are the only reliable
+    // witness once CPU0 wedges (its own tick is what died).
+    #[cfg(feature = "diag")]
+    {
+        tick_watch_cpus(tick_start, crate::smp::current_cpu_id() as usize);
+    }
     // This CPU's LAPIC deadline just fired: disarm the rearm guard.
     crate::smp::with_cpu_state(|st| st.timer_armed_tsc = 0);
     #[cfg(feature = "prof")]

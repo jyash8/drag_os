@@ -129,8 +129,6 @@ const TSTAMP_ENABLE: i32 = 1;
 const TSTAMP_TYPE_GETTIMEOFDAY: u32 = 0;
 const ESTRPIPE: Errno = Errno(86);
 const O_NONBLOCK: u32 = 0o4000;
-const PROT_READ: u32 = 1;
-const PROT_WRITE: u32 = 2;
 /// mmap(2) offsets (there is no MMAP ioctl in <sound/asound.h>: user space
 /// calls mmap(2), so none is invented here -- AGENTS.md §0).
 ///
@@ -362,7 +360,7 @@ pub struct Substream {
 fn playback(s: usize) -> bool { s == PLAYBACK }
 
 /// What ended a wait for the device.
-enum Woke { Ready, Again, State(u32) }
+enum Woke { Ready, Again, State }
 
 impl Substream {
     pub fn new(meta: Meta, backend: Arc<dyn Backend>) -> Arc<Substream> {
@@ -1136,13 +1134,13 @@ impl Substream {
                 self.period_elapsed();
                 let rt = self.st.lock();
                 if self.avail(&rt) >= twake { return Some(Woke::Ready) }
-                if matches!(rt.state, XRUN | SUSPENDED | DRAINING | OPEN | SETUP | DISCONNECTED) { return Some(Woke::State(rt.state)) }
+                if matches!(rt.state, XRUN | SUSPENDED | DRAINING | OPEN | SETUP | DISCONNECTED) { return Some(Woke::State) }
                 if self.wq.generation() != g { Some(Woke::Again) } else { None }
             });
             let state = self.lock().state;
             let timed_out = match r {
                 Ok(Woke::Ready) => return Ok(None),
-                Ok(Woke::Again) | Ok(Woke::State(_)) => false,
+                Ok(Woke::Again) | Ok(Woke::State) => false,
                 Err(ETIMEDOUT) => true,
                 Err(e) => return Err(e),
             };
@@ -1314,7 +1312,7 @@ impl Substream {
         {
             let mut rt = self.lock();
             *rt = Rt::new();
-            rt.owner_pid = (crate::tasks::get_current_pid() as i32);
+            rt.owner_pid = crate::tasks::get_current_pid() as i32;
         }
         self.backend.sync_stop();
         if let Err(e) = self.backend.open() { self.put_user(); return Err(e) }

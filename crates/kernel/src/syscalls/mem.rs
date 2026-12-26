@@ -277,6 +277,7 @@ pub(super) fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64) -> u64 {
     crate::dprintln!("[mmap anon] addr={:#x} len={:#x} prot={:#x} flags={:#x} -> ret={:#x}", addr, len, prot, flags, vaddr);
     // TEMP-DIAG (wild user pointer hunt): mapping history so a fault address
     // can be attributed - was it ever mapped, and did the owner free it?
+    #[cfg(feature = "trace_syscalls")]
     {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
@@ -591,6 +592,7 @@ pub(super) fn sys_munmap(addr: u64, len: usize) -> u64 {
     }
     let removed = with_current_process(|p| p.mm.vmas.lock().remove_range(start, end));
     // TEMP-DIAG (wild user pointer hunt): record what was actually removed.
+    #[cfg(feature = "trace_syscalls")]
     {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
@@ -989,7 +991,7 @@ pub(super) fn sys_mremap(
     let (new_base, new_vma_end) = match fixed_end {
         Some(end) => (new_addr, end),
         None => match with_current_process(|p| {
-            let mut vg = p.mm.vmas.lock();
+            let vg = p.mm.vmas.lock();
             let base = vg
                 .find_range(p.mmap_base.0, new_aligned_size)
                 .unwrap_or(p.mmap_base.0);

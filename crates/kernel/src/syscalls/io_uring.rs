@@ -216,7 +216,7 @@ pub const IORING_OFF_CQ_RING: u64 = 0x8000000;
 pub const IORING_OFF_SQES: u64 = 0x10000000;
 
 /// Mask for the "which region" part of an mmap offset.
-const IORING_OFF_MMAP_MASK: u64 = 0xf0000000;
+
 
 // io_uring_sqe (64 bytes, matches Linux ABI)
 //
@@ -312,6 +312,7 @@ pub struct IoUringParams {
 }
 
 const SQE_SIZE: usize = core::mem::size_of::<IoUringSqe>();   // 64
+#[cfg(test)]
 const CQE_SIZE: usize = core::mem::size_of::<IoUringCqe>();   // 32
 
 /// Byte offsets inside the SQ ring page.
@@ -351,6 +352,9 @@ pub struct RingContext {
     cqe32: bool,
     /// IORING_SETUP_SQPOLL: submissions are consumed by sqpoll_thread.
     sqpoll: bool,
+    /// Accepted from `io_uring_params`; the SQPOLL worker is self-paced
+    /// (1-tick Sleep slices), so the wake timeout itself is not read.
+    #[allow(dead_code)]
     sq_thread_idle: u32,
     /// Owning process (pinned for worker mm switches, Task 3).
     owner: Arc<SpinLock<crate::tasks::Process>>,
@@ -535,119 +539,6 @@ fn build_params(sq_entries: u32, cq_entries: u32, cq_base_off: u32, sqpoll: bool
     }
 }
 
-/// Allocate `npages` physical pages. Returns the physical addresses.
-fn alloc_pages(npages: usize) -> Result<Vec<u64>, u64> {
-    let mut phys_list = Vec::with_capacity(npages);
-    for _ in 0..npages {
-        match FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE as u64) {
-            Ok(phys) => phys_list.push(phys.0),
-            Err(_) => return Err(ENOMEM),
-        }
-    }
-    Ok(phys_list)
-}
-
-/// Map already-allocated physical pages into the current process at a fresh
-/// userspace address, and record a VMA so munmap can tear it down.
-fn map_pages_at_new_vaddr(cr3: u64, phys_list: &[u64]) -> Result<u64, u64> {
-    let npages = phys_list.len();
-    let size = (npages * PAGE_SIZE as usize) as u64;
-    let aligned = align_up(size, PAGE_SIZE);
-
-    let uaddr = with_current_process(|p| {
-        let mut vg = p.mm.vmas.lock();
-        let base = vg
-            .find_range(p.mmap_base.0, aligned)
-            .unwrap_or(p.mmap_base.0);
-        match base.checked_add(aligned) {
-            Some(nb) => p.mmap_base = VirtAddr(nb),
-            None => return Err(ENOMEM),
-        }
-        let mut va = base;
-        for &phys in phys_list {
-            let vma = Vma {
-                start: va,
-                end: va + PAGE_SIZE,
-                prot: 3,
-                flags: MAP_PRIVATE | MAP_ANONYMOUS,
-                kind: VmaKind::Anonymous,
-            };
-            if vg.insert(vma).is_err() {
-                return Err(ENOMEM);
-            }
-            va += PAGE_SIZE;
-        }
-        Ok(base)
-    })?;
-
-    let mut mapper = mapper_for(PhysAddr(cr3));
-    let mut alloc = FRAME_ALLOCATOR.lock();
-    let mut va = uaddr;
-    for &phys in phys_list {
-        if mapper
-            .map_range(
-                &mut *alloc,
-                VirtAddr(va),
-                PhysAddr(phys),
-                PAGE_SIZE as usize,
-                PageTableFlags::USER | PageTableFlags::WRITABLE | PageTableFlags::PRESENT,
-            )
-            .is_err()
-        {
-            return Err(ENOMEM);
-        }
-        va += PAGE_SIZE;
-    }
-    drop(alloc);
-
-    Ok(uaddr)
-}
-
-/// Map already-allocated physical pages at a *specific* userspace address
-/// (used by mmap on the ring fd, where the user picks the address).
-fn map_pages_at_vaddr(cr3: u64, uaddr: u64, phys_list: &[u64]) -> Result<(), u64> {
-    let npages = phys_list.len();
-    let mut mapper = mapper_for(PhysAddr(cr3));
-    let mut alloc = FRAME_ALLOCATOR.lock();
-    let mut va = uaddr;
-    for &phys in phys_list {
-        if mapper
-            .map_range(
-                &mut *alloc,
-                VirtAddr(va),
-                PhysAddr(phys),
-                PAGE_SIZE as usize,
-                PageTableFlags::USER | PageTableFlags::WRITABLE | PageTableFlags::PRESENT,
-            )
-            .is_err()
-        {
-            return Err(ENOMEM);
-        }
-        va += PAGE_SIZE;
-    }
-    drop(alloc);
-
-    // Record the VMA.
-    with_current_process(|p| {
-        let mut vg = p.mm.vmas.lock();
-        let mut va = uaddr;
-        for _ in 0..npages {
-            let vma = Vma {
-                start: va,
-                end: va + PAGE_SIZE,
-                prot: 3,
-                flags: MAP_PRIVATE | MAP_ANONYMOUS,
-                kind: VmaKind::Anonymous,
-            };
-            if vg.insert(vma).is_err() {
-                return Err(ENOMEM);
-            }
-            va += PAGE_SIZE;
-        }
-        Ok(())
-    })
-}
-
 /// Zero a physical page range (the ring pages start zeroed).
 fn zero_phys(phys_list: &[u64]) {
     for &phys in phys_list {
@@ -822,13 +713,6 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
 /// the fd needs a distinct tag for `mmap` to route it here.
 const IORING_FD_FLAG: u64 = 1 << 30;
 
-/// Pending CQEs on the ring behind `fd` (for poll readiness), plus the
-/// ring id for IoWait parking. None when `fd` is not a live ring.
-pub(super) fn ring_cq_pending(fd: usize) -> Option<(u32, u64)> {
-    let ctx = ring_from_fd(fd)?;
-    ring_cq_pending_ctx(&ctx)
-}
-
 /// Slot-based variant for poll: the caller already holds the OpenFile
 /// lock (poll's `vn` guard), so re-resolving via ring_from_fd would
 /// re-enter that same SpinLock on the same CPU.
@@ -893,7 +777,7 @@ fn ring_from_fd(fd: usize) -> Option<Arc<RingContext>> {
 /// submission array as if it were completions.
 ///
 /// Returns the userspace address, or an encoded errno.
-pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: u64, offset: u64) -> u64 {
+pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, _prot: u64, flags: u64, offset: u64) -> u64 {
     use crate::memory::vma::MAP_FIXED;
 
     if len == 0 {
@@ -989,7 +873,7 @@ pub(super) fn io_uring_mmap(fd: usize, addr: u64, len: usize, prot: u64, flags: 
 
     // Choose the userspace address and validate the whole target range.
     let uaddr = match with_current_process(|p| -> Result<u64, u64> {
-        let mut vg = p.mm.vmas.lock();
+        let vg = p.mm.vmas.lock();
         let uaddr = if fixed {
             if addr % PAGE_SIZE != 0 {
                 return Err(EINVAL);
@@ -2178,7 +2062,7 @@ fn ring_worker(ring_id: u64) -> ! {
                 // with process=owner, restore the worker clone after
                 // (same-CPU slot, only this thread touches it).
                 let saved_thread = crate::tasks::current_thread();
-                if let Some(mut t) = saved_thread.clone() {
+                if let Some(t) = saved_thread.clone() {
                     t.lock().process = ctx.owner.clone();
                     crate::tasks::set_current_thread(Some(t));
                 }
@@ -2218,7 +2102,7 @@ fn ring_worker(ring_id: u64) -> ! {
                             continue;
                         }
                         if res == EAGAIN_NEG {
-                            if let Some(mut t) = crate::tasks::current_thread() {
+                            if let Some(t) = crate::tasks::current_thread() {
                                 t.lock().pipe_seq_baseline = crate::tasks::PIPE_WAKE_SEQ
                                     .load(core::sync::atomic::Ordering::Relaxed);
                                 crate::tasks::set_current_thread(Some(t));
@@ -3053,7 +2937,7 @@ pub(super) fn sys_io_uring_enter(
         // the waiter slept forever (io_uring READV hang). With the
         // baseline captured first, any wake after this point bumps
         // the seq past it and the park recheck resumes us to re-test.
-        if let Some(mut t) = crate::tasks::current_thread() {
+        if let Some(t) = crate::tasks::current_thread() {
             t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
             crate::tasks::set_current_thread(Some(t));
         }
@@ -3244,20 +3128,6 @@ fn do_write_at(
             Err(e) => Err(e),
         },
         None => OpenFile::write_file(open_arc, buf),
-    }
-}
-
-/// Look up the ring slot number from an io_uring fd.
-fn fd_slot_from_fd(fd: usize) -> Option<u32> {
-    let t = crate::tasks::current_thread()?;
-    let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-    let open = p.fd_table.get(fd).cloned().flatten()?;
-    let vnode = open.lock().clone_vnode();
-    drop(p);
-    if let VNode::IoUring { slot } = vnode {
-        Some(slot)
-    } else {
-        None
     }
 }
 

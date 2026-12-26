@@ -460,7 +460,7 @@ pub(crate) fn sys_mount_setattr(
 /// `mknodat(dirfd, pathname, mode, dev)` — create a device node or file.
 ///
 /// Currently supports creating regular files and device nodes under tmpfs.
-pub(crate) fn sys_mknodat(dirfd: i32, pathname: u64, mode: u32, _dev: u64) -> u64 {
+pub(crate) fn sys_mknodat(_dirfd: i32, pathname: u64, mode: u32, _dev: u64) -> u64 {
     let pathname = match read_user_cstring(pathname) {
         Some(s) => s,
         None => return crate::syscalls::EFAULT,

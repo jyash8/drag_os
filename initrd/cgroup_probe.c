@@ -1,7 +1,8 @@
 /* cgroup v2 probe: hierarchy at /sys/fs/cgroup, mkdir/rmdir,
  * cgroup.procs moves, /proc/self/cgroup, pids enforcement (fork at
  * limit), memory enforcement (mmap at limit), cpu.weight/max/stat,
- * subtree_control. Output to /dev/ttyS0 (AGENTS.md 0a). */
+ * subtree_control visibility gating, io/cpuset controllers.
+ * Output to /dev/ttyS0 (AGENTS.md 0a). */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,11 @@ static int write_file(const char *path, const char *s) {
     return n == (ssize_t)strlen(s) ? 0 : -1;
 }
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
 int main(void) {
     int fd = open("/dev/ttyS0", O_WRONLY);
     if (fd >= 0) {
@@ -65,7 +71,7 @@ int main(void) {
 
     /* Mounted hierarchy: directory listing shows controller files. */
     ok = stat("/sys/fs/cgroup", &st) == 0 && S_ISDIR(st.st_mode);
-    int saw_pids = 0, saw_procs = 0;
+    int saw_pids = 0, saw_procs = 0, saw_io = 0, saw_cpuset = 0;
     if (ok) {
         DIR *d = opendir("/sys/fs/cgroup");
         ok = d != NULL;
@@ -76,11 +82,32 @@ int main(void) {
                     saw_pids = 1;
                 if (strcmp(e->d_name, "cgroup.procs") == 0)
                     saw_procs = 1;
+                if (strcmp(e->d_name, "io.max") == 0)
+                    saw_io = 1;
+                if (strcmp(e->d_name, "cpuset.cpus") == 0)
+                    saw_cpuset = 1;
             }
             closedir(d);
         }
     }
-    check("MOUNT", ok && saw_pids && saw_procs);
+    check("MOUNT", ok && saw_pids && saw_procs && saw_io && saw_cpuset);
+
+    /* subtree_control visibility gating: a child's controller files do not
+     * exist until the parent root enables that controller. */
+    ok = mkdir("/sys/fs/cgroup/vis", 0755) == 0;
+    ok = ok && !file_exists("/sys/fs/cgroup/vis/pids.max");
+    ok = ok && !file_exists("/sys/fs/cgroup/vis/io.max");
+    ok = ok && write_file("/sys/fs/cgroup/cgroup.subtree_control",
+                          "+pids +memory +cpu +io +cpuset\n") == 0;
+    ok = ok && read_file("/sys/fs/cgroup/cgroup.subtree_control",
+                         buf, sizeof(buf)) > 0;
+    ok = ok && strstr(buf, "pids") && strstr(buf, "memory") &&
+         strstr(buf, "cpu") && strstr(buf, "io") && strstr(buf, "cpuset");
+    ok = ok && file_exists("/sys/fs/cgroup/vis/pids.max") &&
+         file_exists("/sys/fs/cgroup/vis/io.max") &&
+         file_exists("/sys/fs/cgroup/vis/cpuset.cpus");
+    ok = ok && rmdir("/sys/fs/cgroup/vis") == 0;
+    check("SUBTREE_VISIBILITY", ok);
 
     /* mkdir + basic controller files. */
     ok = mkdir("/sys/fs/cgroup/testcg", 0755) == 0 &&
@@ -88,6 +115,26 @@ int main(void) {
          read_file("/sys/fs/cgroup/testcg/pids.max", buf, sizeof(buf)) > 0 &&
          strcmp(buf, "16\n") == 0;
     check("MKDIR_PIDS_MAX", ok);
+
+    /* subtree_control on an empty cgroup: testcg enables controllers for its
+     * child sub; disabling -cpu hides sub/cpu.max again. */
+    ok = mkdir("/sys/fs/cgroup/testcg/sub", 0755) == 0 &&
+         write_file("/sys/fs/cgroup/testcg/cgroup.subtree_control",
+                    "+pids +memory +cpu\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/cgroup.subtree_control",
+                   buf, sizeof(buf)) > 0 &&
+         strstr(buf, "pids") && strstr(buf, "memory") && strstr(buf, "cpu") &&
+         file_exists("/sys/fs/cgroup/testcg/sub/pids.max") &&
+         file_exists("/sys/fs/cgroup/testcg/sub/cpu.max");
+    ok = ok && write_file("/sys/fs/cgroup/testcg/cgroup.subtree_control",
+                          "-cpu\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/cgroup.subtree_control",
+                   buf, sizeof(buf)) > 0 &&
+         strstr(buf, "pids") && !strstr(buf, "cpu") &&
+         !file_exists("/sys/fs/cgroup/testcg/sub/cpu.max");
+    check("SUBTREE_CONTROL", ok);
+    ok = rmdir("/sys/fs/cgroup/testcg/sub") == 0;
+    check("RMDIR_SUB", ok);
 
     /* Move self into testcg via cgroup.procs. */
     char pidstr[32];
@@ -154,23 +201,33 @@ int main(void) {
          read_file("/sys/fs/cgroup/testcg/cpu.max", buf, sizeof(buf)) > 0 &&
          strncmp(buf, "50000 100000", 12) == 0 &&
          read_file("/sys/fs/cgroup/testcg/cpu.stat", buf, sizeof(buf)) > 0 &&
-         strstr(buf, "usage_usec") != NULL;
+         strstr(buf, "usage_usec") != NULL &&
+         strstr(buf, "nr_periods") != NULL &&
+         strstr(buf, "nr_throttled") != NULL &&
+         strstr(buf, "throttled_usec") != NULL;
     check("CPU_FILES", ok);
 
-    /* subtree_control on an empty sibling cgroup. */
-    ok = mkdir("/sys/fs/cgroup/testcg/sub", 0755) == 0 &&
-         write_file("/sys/fs/cgroup/testcg/sub/cgroup.subtree_control",
-                    "+pids +memory +cpu\n") == 0 &&
-         read_file("/sys/fs/cgroup/testcg/sub/cgroup.subtree_control",
-                   buf, sizeof(buf)) > 0 &&
-         strstr(buf, "pids") && strstr(buf, "memory") && strstr(buf, "cpu") &&
-         write_file("/sys/fs/cgroup/testcg/sub/cgroup.subtree_control", "-cpu\n") == 0 &&
-         read_file("/sys/fs/cgroup/testcg/sub/cgroup.subtree_control",
-                   buf, sizeof(buf)) > 0 &&
-         strstr(buf, "pids") && !strstr(buf, "cpu");
-    check("SUBTREE_CONTROL", ok);
-    ok = rmdir("/sys/fs/cgroup/testcg/sub") == 0;
-    check("RMDIR_SUB", ok);
+    /* io + cpuset controller files under the enabled subtree. */
+    ok = write_file("/sys/fs/cgroup/testcg/io.weight", "250\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/io.weight", buf, sizeof(buf)) > 0 &&
+         strcmp(buf, "250\n") == 0 &&
+         write_file("/sys/fs/cgroup/testcg/io.max",
+                    "8:0 rbps=1048576 wbps=1048576\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/io.max", buf, sizeof(buf)) > 0 &&
+         strstr(buf, "rbps=1048576") != NULL &&
+         read_file("/sys/fs/cgroup/testcg/io.stat", buf, sizeof(buf)) > 0 &&
+         strstr(buf, "8:0") != NULL &&
+         write_file("/sys/fs/cgroup/testcg/cpuset.cpus", "0-1\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/cpuset.cpus", buf, sizeof(buf)) > 0 &&
+         strcmp(buf, "0-1\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/cpuset.cpus.effective", buf, sizeof(buf)) > 0 &&
+         buf[0] != 0 &&
+         write_file("/sys/fs/cgroup/testcg/cpuset.mems", "0\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/cpuset.mems", buf, sizeof(buf)) > 0 &&
+         strcmp(buf, "0\n") == 0 &&
+         read_file("/sys/fs/cgroup/testcg/cpuset.mems.effective", buf, sizeof(buf)) > 0 &&
+         strcmp(buf, "0\n") == 0;
+    check("IO_CPUSET_FILES", ok);
 
     /* Move back to root and remove testcg. */
     ok = write_file("/sys/fs/cgroup/cgroup.procs", pidstr) == 0 &&

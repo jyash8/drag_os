@@ -49,6 +49,11 @@ static HELD_FILE_LEN: [[AtomicU32; MAX_HELD]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_HELD] }; MAX_CPUS];
 static HELD_LINE: [[AtomicU32; MAX_HELD]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_HELD] }; MAX_CPUS];
+/// Owning thread id of each held entry (0 = unknown/boot). Prevents
+/// preemptible `RawSpinLock`s left in `HELD[cpu]` by a descheduled thread
+/// from fabricating fake cycle edges against the newly scheduled thread.
+static HELD_TID: [[AtomicU64; MAX_HELD]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; MAX_HELD] }; MAX_CPUS];
 /// Occupied held entries per CPU. A plain count, kept exact by
 /// construction: one `fetch_add` per claimed slot, one `fetch_sub` per
 /// cleared slot (a slot is cleared only by the guard that claimed it).
@@ -372,9 +377,14 @@ pub fn on_contend(class: u16, caller: &core::panic::Location<'_>, irq_enabled: b
         irq_observation(irq_enabled, crate::hooks::irq_enabled()),
         caller,
     );
+    let my_tid = crate::hooks::tid();
     for slot in 0..MAX_HELD {
         let held = HELD[cpu][slot].load(Ordering::Relaxed);
         if held == 0 {
+            continue;
+        }
+        let held_tid = HELD_TID[cpu][slot].load(Ordering::Relaxed);
+        if my_tid != 0 && held_tid != 0 && held_tid != my_tid {
             continue;
         }
         if reachable(class, held) {
@@ -402,6 +412,7 @@ pub fn push_held(class: u16, caller: &core::panic::Location<'_>) -> Option<(u8, 
             HELD_FILE[cpu][slot].store(caller.file().as_ptr() as usize, Ordering::Relaxed);
             HELD_FILE_LEN[cpu][slot].store(caller.file().len() as u32, Ordering::Relaxed);
             HELD_LINE[cpu][slot].store(caller.line(), Ordering::Relaxed);
+            HELD_TID[cpu][slot].store(crate::hooks::tid(), Ordering::Relaxed);
             HELD_DEPTH[cpu].fetch_add(1, Ordering::Relaxed);
             return Some((cpu as u8, slot as u8));
         }
@@ -418,6 +429,9 @@ pub fn pop_held(entry: Option<(u8, u8)>, class: u16) {
     let (cpu, slot) = (cpu as usize, slot as usize);
     if cpu >= MAX_CPUS || slot >= MAX_HELD || class == 0 {
         return;
+    }
+    if HELD[cpu][slot].load(Ordering::Relaxed) == class {
+        HELD_TID[cpu][slot].store(0, Ordering::Relaxed);
     }
     if HELD[cpu][slot]
         .compare_exchange(class, 0, Ordering::Relaxed, Ordering::Relaxed)

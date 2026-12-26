@@ -1,4 +1,4 @@
-use crate::{sync::spinlock::SpinLock, memory::frame::BootInfoFrameAllocator};
+use crate::memory::frame::BootInfoFrameAllocator;
 
 pub mod dma;
 pub mod frame;
@@ -85,6 +85,14 @@ impl FrameAllocLock {
 
     pub fn holder_tid(&self) -> u64 {
         self.inner.holder_tid()
+    }
+
+    pub fn holder_cpu(&self) -> u8 {
+        self.inner.holder_cpu()
+    }
+
+    pub fn holder_rsp(&self) -> u64 {
+        self.inner.holder_rsp()
     }
 
     pub fn holder_line(&self) -> u32 {

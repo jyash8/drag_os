@@ -610,7 +610,9 @@ struct MmapEntry {
     /// Physical base of the mapped buffer: the value the VMA's
     /// `Device { phys }` carries and the key [`release_mapping`] matches.
     phys: u64,
-    backing: Arc<FrameBacking>,
+    /// Ownership guard: keeps the capture buffer's frame backing alive for
+    /// as long as the user mapping exists. Never read directly.
+    _backing: Arc<FrameBacking>,
 }
 
 /// Live capture-buffer mappings, keyed by physical base.
@@ -633,7 +635,7 @@ fn register_mapping(backing: Arc<FrameBacking>) -> Result<u64, u64> {
     let mut reg = VIDEO_MMAPS.lock();
     match reg.iter_mut().find(|slot| slot.is_none()) {
         Some(slot) => {
-            *slot = Some(MmapEntry { phys, backing });
+            *slot = Some(MmapEntry { phys, _backing: backing });
             Ok(phys)
         }
         None => Err(sys_err(ENOMEM)),

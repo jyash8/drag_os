@@ -78,7 +78,7 @@ pub open spec fn from_ret(ret: u32) -> Action {
     } else if action == 0x0000_0000 {
         // SECCOMP_RET_KILL_THREAD
         Action { kind: 4, data: 0 }
-    } else if action == 0x7ff0_0000 {
+    } else if action == 0x7ffc_0000 {
         // SECCOMP_RET_LOG (kernel: Allow — no log sink plumbed)
         Action { kind: 0, data: 0 }
     } else if action == 0x7fc0_0000 {
@@ -95,7 +95,7 @@ pub open spec fn from_ret(ret: u32) -> Action {
 spec fn action_bits_known(bits: u32) -> bool {
     bits == 0x7fff_0000 || bits == 0x0005_0000 || bits == 0x0003_0000
         || bits == 0x8000_0000 || bits == 0x0000_0000
-        || bits == 0x7ff0_0000 || bits == 0x7fc0_0000
+        || bits == 0x7ffc_0000 || bits == 0x7fc0_0000
 }
 
 spec fn is_user_notif(a: Action) -> bool {
@@ -1045,9 +1045,9 @@ proof fn init_machine_wf()
 
 // SECCOMP_RET_LOG maps to Allow (no kernel log sink is plumbed).
 proof fn from_ret_log_allows()
-    ensures is_allow(from_ret(0x7ff0_0000))
+    ensures is_allow(from_ret(0x7ffc_0000))
 {
-    assert(from_ret(0x7ff0_0000).kind == 0) by (compute);
+    assert(from_ret(0x7ffc_0000).kind == 0) by (compute);
 }
 
 // SECCOMP_RET_USER_NOTIF maps to the USER_NOTIF kind: non-Allow, non-kill.

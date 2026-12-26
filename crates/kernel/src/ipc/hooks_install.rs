@@ -15,7 +15,7 @@ use shared::memory::allocator::FrameAllocator;
 use shared::memory::flags::PageTableFlags;
 
 use crate::errno::sys;
-use crate::fs::perm::{self, Creds};
+use crate::fs::perm::{self};
 use crate::fs::vfs::{FileNode, VNode};
 use crate::memory::space::{mapper_for, unmap_user_range};
 use crate::memory::vma::{Vma, VmaKind};
@@ -347,7 +347,7 @@ fn shm_attach(
 
     let (vaddr, cr3, fixed_range) =
         with_current_process(|p| -> Result<(u64, PhysAddr, Option<(u64, u64)>), u64> {
-            let mut vg = p.mm.vmas.lock();
+            let vg = p.mm.vmas.lock();
             if shmaddr != 0 && (shmflg & SHM_RDONLY) == 0 {
                 let start = align_down(shmaddr, PAGE_SIZE);
                 if !crate::memory::space::is_user_range(start, aligned_len as usize) {

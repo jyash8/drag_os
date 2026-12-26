@@ -1031,7 +1031,7 @@ pub fn probe_registered_drivers(vendor: u16, device: u16, class_code: u32, bdf: 
                 // SAFETY: `pdev_ptr` addresses the leaked-on-success
                 // PciDev above and `entry` lives in the driver's
                 // static id table for the probe call (header contract).
-                let rc = unsafe { probe(pdev_ptr, entry as *const PciDeviceId) };
+                let rc = probe(pdev_ptr, entry as *const PciDeviceId);
                 if rc == 0 {
                     // Leak the PciDev: the driver's remove path (if
                     // ever called) must see the same object.

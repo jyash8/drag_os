@@ -507,7 +507,7 @@ pub(super) fn sys_alarm(secs: u32) -> u64 {
     if crate::time::posix_timer_arm(pid, id, false, value_ns, 0).is_none() {
         return EINVAL;
     }
-    ((remaining_ns + 999_999_999) / 1_000_000_000)
+    (remaining_ns + 999_999_999) / 1_000_000_000
 }
 
 pub(super) fn sys_clock_getres(clockid: i32, arg2: u64) -> u64 {

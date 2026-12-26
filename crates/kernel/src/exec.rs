@@ -43,7 +43,7 @@ use crate::{
         Arch, Current,
         x86_64::cpu::execute_and_resume,
     },
-    elf::loader::load_elf,
+    elf::loader::{ImageError, load_elf, load_elf_demand, parse_elf_image, read_exact_at},
     memory::{FRAME_ALLOCATOR, space::create_address_space},
     tasks::register_exec_thread,
     tprintln,
@@ -163,6 +163,9 @@ fn read_whole<'a>(
     match vnode {
         crate::fs::vfs::VNode::InitrdFile { data, .. } => Ok(data),
         crate::fs::vfs::VNode::BlockFile { start_sector, size, cursor } => {
+            if scratch.try_reserve_exact(*size).is_err() {
+                return Err(LoadError::OutOfMemory);
+            }
             scratch.resize(*size, 0);
             let mut bf = crate::fs::vfs::VNode::BlockFile {
                 start_sector: *start_sector,
@@ -177,6 +180,9 @@ fn read_whole<'a>(
         }
         crate::fs::vfs::VNode::FsNode { node, .. } => {
             let size = node.size();
+            if scratch.try_reserve_exact(size).is_err() {
+                return Err(LoadError::OutOfMemory);
+            }
             scratch.resize(size, 0);
             if node.read_at(0, scratch) == Ok(size) {
                 Ok(scratch.as_slice())
@@ -295,6 +301,115 @@ pub fn load_image(
                     LoadError::PermissionDenied,
                     crate::syscalls::EACCES,
                 ));
+            }
+        }
+    }
+
+    // Fast demand-paged path: parse headers only (small reads, BEFORE CR3
+    // switch) and map PT_LOAD segments as file-backed demand-paged VMAs via
+    // `load_elf_demand`. This avoids reading huge binaries (e.g. Chromium /
+    // Firefox) into vmalloc on every execve. Static PIE (ET_DYN with no
+    // PT_INTERP) and non-eligible images fall through to the eager loader
+    // below.
+    {
+        let mut shebang_buf = [0u8; 256];
+        let peek_len = vnode.size().min(shebang_buf.len());
+        if peek_len >= 2 && read_exact_at(&vnode, 0, &mut shebang_buf[..peek_len]).is_ok() {
+            if shebang_buf[..peek_len].starts_with(b"#!") {
+                let (interp_str, script_args) = match parse_shebang(&shebang_buf[..peek_len]) {
+                    Some(s) => s,
+                    None => return Err((LoadError::BadInterp, 0)),
+                };
+                let mut new_argv: Vec<String> = Vec::new();
+                new_argv.push(interp_str.clone());
+                new_argv.extend(script_args.iter().map(|s| s.to_string()));
+                new_argv.push(path.to_string());
+                if argv.len() >= 1 {
+                    new_argv.extend(argv[1..].iter().map(|s| s.to_string()));
+                }
+                let new_argv_refs: Vec<&str> = new_argv.iter().map(|s| s.as_str()).collect();
+                return load_image(&interp_str, &new_argv_refs, envs, register);
+            }
+        }
+        if let Ok(main_img) = parse_elf_image(vnode.clone(), path) {
+            let static_pie = main_img.is_dyn && main_img.interp_path.is_none();
+            if !static_pie && main_img.demand_eligible() {
+                let interp_res = match main_img.interp_path.as_deref() {
+                    Some(ip) => {
+                        let inode_node = match crate::fs::lookup(ip) {
+                            Some(n) => n,
+                            None => {
+                                crate::tprintln!("exec: interpreter not found: {}", ip);
+                                return Err((LoadError::MissingInterpreter, 0));
+                            }
+                        };
+                        if let crate::fs::vfs::VNode::FsNode { node, .. } = &inode_node {
+                            if let Some(creds) = crate::fs::perm::current_creds() {
+                                let perms = crate::fs::perm::perms_of(&**node);
+                                if !crate::fs::perm::check(
+                                    &perms,
+                                    &creds,
+                                    crate::fs::perm::Access::Execute,
+                                )
+                                .is_allow()
+                                {
+                                    return Err((
+                                        LoadError::PermissionDenied,
+                                        crate::syscalls::EACCES,
+                                    ));
+                                }
+                            }
+                        }
+                        match parse_elf_image(inode_node, ip) {
+                            Ok(img) if img.demand_eligible() => Ok(Some(img)),
+                            Ok(_) => Err(ImageError::BadElf), // fall back to eager
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => Ok(None),
+                };
+                if let Ok(interp_img) = interp_res {
+                    let new_pml4 = {
+                        let mut allocator_guard = FRAME_ALLOCATOR.lock();
+                        create_address_space(&mut *allocator_guard, HHDM_BASE.0)
+                            .map_err(|_| (LoadError::OutOfMemory, 0))?
+                    };
+                    let old_cr3 = Current::root();
+                    register(new_pml4);
+                    // SAFETY: `new_pml4` is a freshly allocated valid kernel-half
+                    // address space registered on the process above.
+                    unsafe { Current::set_root(new_pml4) };
+                    let mut locked_alloc = crate::memory::LockedFrameAllocator;
+                    match load_elf_demand(
+                        &main_img,
+                        interp_img.as_ref(),
+                        &mut locked_alloc,
+                        argv,
+                        envs,
+                    ) {
+                        Some((entry_point, stack_top, main_bin_end)) => {
+                            return Ok((
+                                LoadedImage {
+                                    entry_point,
+                                    stack_top,
+                                    main_bin_end,
+                                    new_pml4,
+                                    old_cr3,
+                                },
+                                ExecScratch {
+                                    file: Vec::new(),
+                                    interp: Vec::new(),
+                                },
+                            ));
+                        }
+                        None => {
+                            crate::dprintln!("[execve] demand load failed path='{}'", path);
+                            // SAFETY: restore the previous CR3 on failure.
+                            unsafe { Current::set_root(old_cr3) };
+                            return Err((LoadError::BadElf, 0));
+                        }
+                    }
+                }
             }
         }
     }

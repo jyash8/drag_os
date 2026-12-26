@@ -1,3 +1,4 @@
+use alloc::{string::String, sync::Arc, vec::Vec};
 use goblin::{
     elf::Elf,
     elf64::{
@@ -16,11 +17,15 @@ use shared::boot::boot_info::HHDM_BASE;
 use crate::{
     arch::x86_64::cpu::read_cr3,
     elf::stack::prepare_user_stack,
+    fs::vfs::{OpenFile, VNode},
     memory::{
         dsocache,
-        space::{mapper_for, mark_cow},
-        vma::{Vma, VmaKind, MAP_PRIVATE},
+        space::{map_demand_range, mapper_for, mark_cow},
+        vma::{
+            Vma, VmaKind, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE,
+        },
     },
+    sync::spinlock::SpinLock,
 };
 
 fn elf_prot(p_flags: u64) -> u64 {
@@ -45,6 +50,659 @@ fn aslr_base_offset() -> u64 {
     // Use the boot RNG seed for per-boot randomness.
     // Fallback to a fixed default if not available.
     unsafe { crate::BOOT_RNG_SEED & 0x3ffffffffffu64 }
+}
+
+/// One parsed ELF program header (only the fields the exec loader needs).
+#[derive(Clone, Copy)]
+pub struct ElfPhdr {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+}
+
+/// Why reading/parsing an executable image failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageError {
+    Unreadable,
+    BadElf,
+}
+
+/// A file-backed executable image parsed from small reads only.
+///
+/// The image keeps the `VNode` alive and carries an `OpenFile` wrapper for
+/// `VmaKind::File` VMAs: the demand fault path then reads pages from the file
+/// through the page cache, with no whole-image buffer in kernel memory.
+pub struct ElfImage {
+    pub vnode: VNode,
+    pub open_file: Arc<SpinLock<OpenFile>>,
+    pub file_size: u64,
+    pub entry: u64,
+    pub is_dyn: bool,
+    pub phoff: u64,
+    pub phnum: u16,
+    pub phentsize: u16,
+    pub load_phdrs: Vec<ElfPhdr>,
+    pub interp_path: Option<String>,
+}
+
+fn read_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn read_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3],
+        b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+/// Read exactly `buf.len()` bytes at absolute file offset `off` from a regular
+/// executable vnode, without changing any cursor.
+pub fn read_exact_at(vnode: &VNode, off: u64, buf: &mut [u8]) -> Result<(), ImageError> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let cur = off.checked_add(done as u64).ok_or(ImageError::BadElf)?;
+        let n = match vnode {
+            VNode::InitrdFile { data, .. } => {
+                let cur = cur as usize;
+                if cur >= data.len() {
+                    break;
+                }
+                let take = (data.len() - cur).min(buf.len() - done);
+                buf[done..done + take].copy_from_slice(&data[cur..cur + take]);
+                take
+            }
+            VNode::BlockFile { start_sector, size, .. } => {
+                let cur = cur as usize;
+                if cur >= *size {
+                    break;
+                }
+                let mut bf = VNode::BlockFile {
+                    start_sector: *start_sector,
+                    size: *size,
+                    cursor: cur,
+                };
+                let take = (*size - cur).min(buf.len() - done);
+                match bf.read(&mut buf[done..done + take]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => return Err(ImageError::Unreadable),
+                }
+            }
+            VNode::FsNode { node, .. } => {
+                let cur = cur as usize;
+                if cur >= node.size() {
+                    break;
+                }
+                let take = (node.size() - cur).min(buf.len() - done);
+                match node.read_at(cur, &mut buf[done..done + take]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => return Err(ImageError::Unreadable),
+                }
+            }
+            _ => return Err(ImageError::Unreadable),
+        };
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    if done == buf.len() {
+        Ok(())
+    } else {
+        Err(ImageError::BadElf)
+    }
+}
+
+/// Read less than a full buffer at `off` (short read at EOF is fine).
+pub fn read_up_to(vnode: &VNode, off: u64, buf: &mut [u8]) -> Result<usize, ImageError> {
+    let mut done = 0usize;
+    match vnode {
+        VNode::InitrdFile { data, .. } => {
+            let cur = off as usize;
+            if cur < data.len() {
+                let take = (data.len() - cur).min(buf.len());
+                buf[..take].copy_from_slice(&data[cur..cur + take]);
+                done = take;
+            }
+        }
+        VNode::FsNode { node, .. } => {
+            let cur = off as usize;
+            if cur < node.size() {
+                let take = (node.size() - cur).min(buf.len());
+                match node.read_at(cur, &mut buf[..take]) {
+                    Ok(n) => done = n,
+                    Err(_) => return Err(ImageError::Unreadable),
+                }
+            }
+        }
+        _ => {
+            let mut full = buf;
+            let mut cur = off;
+            while !full.is_empty() {
+                let mut ok = false;
+                match vnode {
+                    VNode::BlockFile { start_sector, size, .. } => {
+                        let c = cur as usize;
+                        if c >= *size {
+                            break;
+                        }
+                        let take = (*size - c).min(full.len());
+                        let mut bf = VNode::BlockFile {
+                            start_sector: *start_sector,
+                            size: *size,
+                            cursor: c,
+                        };
+                        match bf.read(&mut full[..take]) {
+                            Ok(n) if n > 0 => {
+                                done += n;
+                                cur += n as u64;
+                                full = &mut full[n..];
+                                ok = true;
+                            }
+                            Ok(_) => break,
+                            Err(_) => return Err(ImageError::Unreadable),
+                        }
+                    }
+                    _ => return Err(ImageError::Unreadable),
+                }
+                if !ok {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Parse an ELF64 executable/interpreter header and program headers from a
+/// vnode using only small reads (header + phdr table + PT_INTERP string).
+pub fn parse_elf_image(vnode: VNode, path: &str) -> Result<ElfImage, ImageError> {
+    let file_size = vnode.size() as u64;
+    if file_size < 64 {
+        return Err(ImageError::BadElf);
+    }
+    let mut eh = [0u8; 64];
+    read_exact_at(&vnode, 0, &mut eh)?;
+    if &eh[0..4] != b"\x7fELF" || eh[4] != 2 || eh[5] != 1 {
+        return Err(ImageError::BadElf);
+    }
+    let e_type = read_u16(&eh, 16);
+    if e_type != 2 && e_type != 3 {
+        return Err(ImageError::BadElf);
+    }
+    let entry = read_u64(&eh, 24);
+    let phoff = read_u64(&eh, 32);
+    let phentsize = read_u16(&eh, 54);
+    let phnum = read_u16(&eh, 56);
+    if phnum == 0 || phentsize < 56 || phnum > 512 {
+        return Err(ImageError::BadElf);
+    }
+    let table_size = (phnum as u64)
+        .checked_mul(phentsize as u64)
+        .ok_or(ImageError::BadElf)?;
+    if table_size > 65536 || phoff.checked_add(table_size).map_or(true, |e| e > file_size) {
+        return Err(ImageError::BadElf);
+    }
+    let mut table = Vec::with_capacity(table_size as usize);
+    table.resize(table_size as usize, 0u8);
+    read_exact_at(&vnode, phoff, &mut table)?;
+
+    let mut load_phdrs = Vec::new();
+    let mut interp_ph: Option<ElfPhdr> = None;
+    for i in 0..phnum as usize {
+        let b = &table[i * phentsize as usize..];
+        let ph = ElfPhdr {
+            p_type: read_u32(b, 0),
+            p_flags: read_u32(b, 4),
+            p_offset: read_u64(b, 8),
+            p_vaddr: read_u64(b, 16),
+            p_filesz: read_u64(b, 32),
+            p_memsz: read_u64(b, 40),
+        };
+        if ph.p_type == 1 {
+            if ph.p_filesz > ph.p_memsz {
+                return Err(ImageError::BadElf);
+            }
+            if ph.p_offset.checked_add(ph.p_filesz).map_or(true, |e| e > file_size) {
+                return Err(ImageError::BadElf);
+            }
+            if ph.p_vaddr.checked_add(ph.p_memsz).is_none() {
+                return Err(ImageError::BadElf);
+            }
+            load_phdrs.push(ph);
+        } else if ph.p_type == 3 && interp_ph.is_none() {
+            interp_ph = Some(ph);
+        }
+    }
+    if load_phdrs.is_empty() {
+        return Err(ImageError::BadElf);
+    }
+    let interp_path = match interp_ph {
+        Some(ph) => {
+            if ph.p_filesz == 0 || ph.p_filesz > 4096 {
+                return Err(ImageError::BadElf);
+            }
+            if ph.p_offset.checked_add(ph.p_filesz).map_or(true, |e| e > file_size) {
+                return Err(ImageError::BadElf);
+            }
+            let mut buf = Vec::with_capacity(ph.p_filesz as usize);
+            buf.resize(ph.p_filesz as usize, 0u8);
+            read_exact_at(&vnode, ph.p_offset, &mut buf)?;
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            match core::str::from_utf8(&buf[..end]) {
+                Ok(s) if !s.is_empty() => Some(String::from(s)),
+                _ => return Err(ImageError::BadElf),
+            }
+        }
+        None => None,
+    };
+    let open_file = Arc::new(SpinLock::new(OpenFile {
+        vnode: vnode.clone(),
+        flags: 0,
+        path: String::from(path),
+    }));
+    Ok(ElfImage {
+        vnode,
+        open_file,
+        file_size,
+        entry,
+        is_dyn: e_type == 3,
+        phoff,
+        phnum,
+        phentsize,
+        load_phdrs,
+        interp_path,
+    })
+}
+
+impl ElfImage {
+    /// True when the image can be mapped as demand-paged file-backed VMAs.
+    /// Rejects malformed congruences and PT_LOAD segments that share a page
+    /// (the eager loader handles those); static PIE falls back in `exec.rs`.
+    pub fn demand_eligible(&self) -> bool {
+        let mut pages: Vec<(u64, u64)> = Vec::with_capacity(self.load_phdrs.len());
+        for ph in &self.load_phdrs {
+            if ph.p_memsz == 0 {
+                continue;
+            }
+            if ph.p_vaddr.checked_add(ph.p_memsz).is_none() {
+                return false;
+            }
+            if (ph.p_vaddr & (PAGE_SIZE - 1)) != (ph.p_offset & (PAGE_SIZE - 1)) {
+                return false;
+            }
+            let start = align_down(ph.p_vaddr, PAGE_SIZE);
+            let end = align_up(ph.p_vaddr + ph.p_memsz, PAGE_SIZE);
+            for &(s, e) in &pages {
+                if start < e && s < end {
+                    return false;
+                }
+            }
+            pages.push((start, end));
+        }
+        true
+    }
+}
+
+fn image_vma_insert(vma: Vma) -> bool {
+    if let Some(t) = crate::tasks::current_thread() {
+        let proc_tmp = t.lock().process.clone();
+        let p = proc_tmp.lock();
+        p.mm.vmas.lock().insert(vma).is_ok()
+    } else {
+        false
+    }
+}
+
+fn map_anon_demand_image(
+    cr3: shared::memory::address::PhysAddr,
+    start: u64,
+    end: u64,
+    prot: u64,
+    allocator: &mut impl FrameAllocator,
+) -> bool {
+    if start >= end {
+        return true;
+    }
+    let vma = Vma {
+        start,
+        end,
+        prot,
+        flags: MAP_PRIVATE | MAP_ANONYMOUS,
+        kind: VmaKind::Anonymous,
+    };
+    if !image_vma_insert(vma) {
+        return false;
+    }
+    map_demand_range(cr3, start, end, prot_to_flags(prot), allocator);
+    true
+}
+
+/// Map one image's PT_LOAD segments as file-backed demand-paged VMAs (full file
+/// pages) plus anonymous demand-zero pages for BSS. A partial last file page is
+/// copied eagerly (4 KiB at most) so bytes after `p_filesz` stay zero.
+fn map_demand_image(
+    img: &ElfImage,
+    allocator: &mut impl FrameAllocator,
+    base_offset: u64,
+) -> Option<(u64, u64, u64)> {
+    let cr3 = read_cr3();
+    let mut mapper = mapper_for(cr3);
+    let entry_vaddr = img.entry.checked_add(base_offset)?;
+    let entry_page = align_down(entry_vaddr, PAGE_SIZE);
+
+    let mut phdr_vaddr = base_offset.checked_add(img.phoff)?;
+    let mut prev_end_page: Option<u64> = None;
+
+    for ph in &img.load_phdrs {
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        let vaddr = ph.p_vaddr.checked_add(base_offset)?;
+        let end_addr = vaddr.checked_add(ph.p_memsz)?;
+        let start_page = align_down(vaddr, PAGE_SIZE);
+        let end_page = align_up(end_addr, PAGE_SIZE);
+        let prot = elf_prot(ph.p_flags as u64);
+        let file_offset = align_down(ph.p_offset, PAGE_SIZE);
+
+        // Gap before this segment: demand-zero RW, except an entry page that
+        // falls in the gap must be RX.
+        if let Some(prev_end) = prev_end_page {
+            if start_page > prev_end {
+                if entry_page >= prev_end && entry_page < start_page {
+                    if entry_page > prev_end
+                        && !map_anon_demand_image(
+                            cr3, prev_end, entry_page, PROT_READ | PROT_WRITE, allocator,
+                        )
+                    {
+                        return None;
+                    }
+                    if !map_anon_demand_image(
+                        cr3,
+                        entry_page,
+                        entry_page + PAGE_SIZE,
+                        PROT_READ | PROT_EXEC,
+                        allocator,
+                    ) {
+                        return None;
+                    }
+                    if entry_page + PAGE_SIZE < start_page
+                        && !map_anon_demand_image(
+                            cr3,
+                            entry_page + PAGE_SIZE,
+                            start_page,
+                            PROT_READ | PROT_WRITE,
+                            allocator,
+                        )
+                    {
+                        return None;
+                    }
+                } else if !map_anon_demand_image(
+                    cr3, prev_end, start_page, PROT_READ | PROT_WRITE, allocator,
+                ) {
+                    return None;
+                }
+            }
+        }
+        prev_end_page = Some(end_page);
+
+        let file_end = vaddr.checked_add(ph.p_filesz)?;
+        let full_end = align_down(file_end, PAGE_SIZE);
+
+        // Fully file-backed pages [start_page, full_end).
+        if full_end > start_page {
+            let vma = Vma {
+                start: start_page,
+                end: full_end,
+                prot,
+                flags: MAP_PRIVATE,
+                kind: VmaKind::File {
+                    file: img.open_file.clone(),
+                    offset: file_offset,
+                },
+            };
+            if !image_vma_insert(vma) {
+                return None;
+            }
+            map_demand_range(cr3, start_page, full_end, prot_to_flags(prot), allocator);
+        }
+
+        // Partial last file page (or a segment shorter than one page): copy the
+        // file bytes eagerly into a zeroed frame, leaving the BSS tail zero.
+        if file_end > full_end && full_end < end_page {
+            let page = full_end;
+            let dest_off = if page < vaddr {
+                (vaddr - page) as usize
+            } else {
+                0
+            };
+            let page_seg_start = core::cmp::max(vaddr, page);
+            let page_seg_end = core::cmp::min(file_end, page + PAGE_SIZE);
+            let copy_len = if page_seg_end > page_seg_start {
+                (page_seg_end - page_seg_start) as usize
+            } else {
+                0
+            };
+            let seg_off = page_seg_start - vaddr;
+            let src_off = ph.p_offset.checked_add(seg_off)?;
+            if dest_off + copy_len > PAGE_SIZE as usize {
+                return None;
+            }
+            if !image_vma_insert(Vma {
+                start: page,
+                end: page + PAGE_SIZE,
+                prot,
+                flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                kind: VmaKind::Anonymous,
+            }) {
+                return None;
+            }
+            let phys = allocator.alloc_pages(1, PAGE_SIZE).ok()?;
+            let final_flags =
+                prot_to_flags(prot) | PageTableFlags::PRESENT | PageTableFlags::USER;
+            if mapper
+                .map_range(
+                    allocator,
+                    VirtAddr(page),
+                    phys,
+                    PAGE_SIZE as usize,
+                    final_flags,
+                )
+                .is_err()
+            {
+                return None;
+            }
+            unsafe {
+                let dest = (phys + HHDM_BASE.0).as_mut_ptr::<u8>();
+                core::ptr::write_bytes(dest, 0, PAGE_SIZE as usize);
+                if copy_len > 0 {
+                    let buf = core::slice::from_raw_parts_mut(dest.add(dest_off), copy_len);
+                    if read_exact_at(&img.vnode, src_off, buf).is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Pure BSS pages after the file bytes.
+        let bss_start = if file_end > full_end {
+            full_end + PAGE_SIZE
+        } else {
+            align_up(file_end, PAGE_SIZE)
+        };
+        if bss_start < end_page
+            && !map_anon_demand_image(cr3, bss_start, end_page, prot, allocator)
+        {
+            return None;
+        }
+
+        if img.phoff >= ph.p_offset && img.phoff < ph.p_offset.saturating_add(ph.p_filesz) {
+            phdr_vaddr = vaddr + (img.phoff - ph.p_offset);
+        }
+    }
+
+    // Entry page outside every PT_LOAD: give it an RX anonymous VMA if the
+    // gaps did not already cover it with one.
+    let covered = if let Some(t) = crate::tasks::current_thread() {
+        let proc_tmp = t.lock().process.clone();
+        let p = proc_tmp.lock();
+        p.mm.vmas.lock().find(entry_page).is_some()
+    } else {
+        false
+    };
+    if !covered
+        && !map_anon_demand_image(
+            cr3,
+            entry_page,
+            entry_page + PAGE_SIZE,
+            PROT_READ | PROT_EXEC,
+            allocator,
+        )
+    {
+        return None;
+    }
+
+    Some((entry_vaddr, phdr_vaddr, prev_end_page.unwrap_or(0)))
+}
+
+/// Map a parsed main image plus optional interpreter using demand paging.
+/// Keeps the same base addresses, stack and auxv setup as `load_elf`.
+pub fn load_elf_demand(
+    main: &ElfImage,
+    interp: Option<&ElfImage>,
+    allocator: &mut impl FrameAllocator,
+    args: &[&str],
+    envs: &[&str],
+) -> Option<(u64, u64, u64)> {
+    let main_base = if main.is_dyn { 0x5555_5555_4000u64 } else { 0 };
+    let interp_base = 0x7f00_0000_0000u64;
+    let (main_entry, main_phdr, main_end) = map_demand_image(main, allocator, main_base)?;
+    crate::dprintln!(
+        "[load_elf] demand main_entry={:#x} main_base={:#x} interp={:?}",
+        main_entry,
+        main_base,
+        main.interp_path
+    );
+    let (final_entry, aux_base, aux_phdr, aux_phnum, aux_phent, aux_entry) =
+        if let (Some(_), Some(interp_img)) = (main.interp_path.as_deref(), interp) {
+            let (interp_entry, _, _) = map_demand_image(interp_img, allocator, interp_base)?;
+            crate::dprintln!(
+                "[load_elf] demand interp_entry={:#x} interp_base={:#x}",
+                interp_entry,
+                interp_base
+            );
+            (
+                interp_entry,
+                interp_base,
+                main_phdr,
+                main.phnum as u64,
+                main.phentsize as u64,
+                main_entry,
+            )
+        } else {
+            (
+                main_entry,
+                main_base,
+                main_phdr,
+                main.phnum as u64,
+                main.phentsize as u64,
+                main_entry,
+            )
+        };
+    let final_rsp = setup_user_stack(
+        aux_base,
+        aux_phdr,
+        aux_phnum,
+        aux_phent,
+        aux_entry,
+        allocator,
+        args,
+        envs,
+    )?;
+    Some((final_entry, final_rsp, main_end))
+}
+
+/// Build the initial user stack, map vDSO, and return the initial RSP.
+fn setup_user_stack(
+    aux_base: u64,
+    aux_phdr: u64,
+    aux_phnum: u64,
+    aux_phent: u64,
+    aux_entry: u64,
+    allocator: &mut impl FrameAllocator,
+    args: &[&str],
+    envs: &[&str],
+) -> Option<u64> {
+    crate::dprintln!("Mapping dynamic user stack...");
+
+    let initial_stack_pages = 4; // Initial 16KB stack
+    let initial_stack_size = initial_stack_pages * PAGE_SIZE as usize;
+
+    let stack_top = 0x0000_7FFF_FFFF_F000u64;
+    let initial_stack_bottom = stack_top - initial_stack_size as u64;
+    let max_stack_size = 8 * 1024 * 1024u64; // 8MB limit
+    let stack_limit_bottom = stack_top - max_stack_size;
+
+    if let Some(t) = crate::tasks::current_thread() {
+        let proc_tmp = t.lock().process.clone();
+        let p = proc_tmp.lock();
+        let _ = p.mm.vmas.lock().insert(Vma {
+            start: stack_limit_bottom,
+            end: stack_top,
+            prot: PROT_READ | PROT_WRITE,
+            flags: MAP_PRIVATE | MAP_ANONYMOUS,
+            kind: VmaKind::Stack,
+        });
+    }
+
+    let mut mapper = mapper_for(read_cr3());
+    let stack_phys = allocator.alloc_pages(initial_stack_pages, PAGE_SIZE).ok()?;
+    let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER;
+
+    if let Err(e) = mapper.map_range(
+        allocator,
+        VirtAddr(initial_stack_bottom),
+        stack_phys,
+        initial_stack_size,
+        stack_flags,
+    ) {
+        crate::dprintln!("[load_elf] stack map_range failed: {:?}", e);
+        return None;
+    }
+
+    let random_ptr = stack_top - 16;
+    unsafe {
+        core::ptr::write_bytes(random_ptr as *mut u8, 0x42, 16);
+    }
+
+    // vDSO + shared time page (non-fatal if unavailable: auxv zeroes
+    // make glibc fall back to syscall timekeeping).
+    if !crate::vdso::map_into_current_space(allocator) {
+        crate::dprintln!("[vdso] mapping failed; auxv will carry null");
+    }
+
+    Some(unsafe {
+        prepare_user_stack(
+            random_ptr,
+            args,
+            envs,
+            aux_phdr,
+            aux_phent,
+            aux_phnum,
+            aux_entry,
+            random_ptr,
+            aux_base,
+        )
+    })
 }
 
 /// Loads a single ELF image's PT_LOAD segments into the current address space
@@ -79,7 +737,7 @@ fn load_image(
 
             let start_page = align_down(vaddr, PAGE_SIZE);
             let end_page = align_up(vaddr + memsz as u64, PAGE_SIZE);
-            let size_to_map = (end_page - start_page) as usize;
+            let _size_to_map = (end_page - start_page) as usize;
             let prot = elf_prot(phdr.p_flags as u64);
 
             if let Some(prev_end) = prev_end_page {
@@ -93,7 +751,7 @@ fn load_image(
                         kind: VmaKind::Anonymous,
                     };
                     if let Some(t) = crate::tasks::current_thread() {
-                        let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+                        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
                         let _ = p.mm.vmas.lock().insert(gap_vma);
                     }
                     crate::memory::space::map_demand_range(
@@ -123,7 +781,7 @@ fn load_image(
                 },
             };
             if let Some(t) = crate::tasks::current_thread() {
-                let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+                let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
                 let _ = p.mm.vmas.lock().insert(vma);
             }
 
@@ -504,7 +1162,7 @@ pub fn load_elf(
 
     // Register Stack VMA for dynamic growth
     if let Some(t) = crate::tasks::current_thread() {
-        let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
+        let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
         let _ = p.mm.vmas.lock().insert(Vma {
             start: stack_limit_bottom,
             end: stack_top,

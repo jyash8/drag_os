@@ -76,14 +76,37 @@ pub(crate) const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
 pub(crate) const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
 pub(crate) const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 pub(crate) const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
-pub(crate) const SECCOMP_RET_LOG: u32 = 0x7ff0_0000;
+/// Pass to a ptrace tracer (not implemented — no `PTRACE_EVENT_SECCOMP`
+/// reporting). Intentionally omitted from `SeccompAction::from_ret` (fails
+/// closed to `KillProcess`) and from `SECCOMP_GET_ACTION_AVAIL` (`-EOPNOTSUPP`).
+#[allow(dead_code)]
+pub(crate) const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
+/// Allow the syscall after logging (treated as `Allow` until a log sink exists).
+pub(crate) const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
 pub(crate) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+// Linux UAPI (<linux/seccomp.h>) pins for TRACE vs LOG.
+const _: () = assert!(SECCOMP_RET_TRACE == 0x7ff0_0000);
+const _: () = assert!(SECCOMP_RET_LOG == 0x7ffc_0000);
 
 // seccomp() ops and flags (linux/seccomp.h)
 pub(crate) const SECCOMP_GET_ACTION_AVAIL: i32 = 2;
 pub(crate) const SECCOMP_GET_NOTIF_SIZES: i32 = 3;
 pub(crate) const SECCOMP_FILTER_FLAG_TSYNC: u32 = 0x1;
+/// Log all non-ALLOW actions (accepted by `SECCOMP_SET_MODE_FILTER`;
+/// no kernel audit/seccomp log sink is plumbed yet).
+pub(crate) const SECCOMP_FILTER_FLAG_LOG: u32 = 0x2;
+/// Disable Speculative Store Bypass mitigation for this filter (accepted by
+/// `SECCOMP_SET_MODE_FILTER` as a no-op; no SSB control).
+pub(crate) const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u32 = 0x4;
 pub(crate) const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 0x8;
+
+// Note on `SECCOMP_GET_ACTION_AVAIL` (`misc.rs`):
+// - Supported actions: `KILL_PROCESS`, `KILL_THREAD`, `TRAP`, `ERRNO`,
+//   `USER_NOTIF`, `LOG` (treated as `Allow` — no log sink yet), `ALLOW`.
+// - `SECCOMP_RET_TRACE` (`0x7ff0_0000`) is not implemented (no ptrace
+//   `PTRACE_EVENT_SECCOMP` stop reporting); `SECCOMP_GET_ACTION_AVAIL`
+//   returns `-EOPNOTSUPP` for it and `from_ret` fails closed to `KillProcess`.
 
 /// SECCOMP_IOCTL_NOTIF_* — _IOWR('!', nr, size), Linux UAPI sizes:
 /// RECV  = _IOWR('!',0,struct seccomp_notif)      size 80
@@ -206,6 +229,93 @@ impl SeccompAction {
 // ────────────────────────────────────────────────────────────────────────────
 // SeccompFilter
 // ────────────────────────────────────────────────────────────────────────────
+
+/// Build the Linux x86_64 `SECCOMP_SET_MODE_STRICT` BPF filter.
+///
+/// Allows only `read` (0), `write` (1), `rt_sigreturn` (15), `exit` (60),
+/// and `exit_group` (231), matching Linux's x86_64 strict-mode allowlist.
+/// Also checks `seccomp_data.arch == AUDIT_ARCH_X86_64` before inspecting
+/// the syscall number. All other syscalls return `SECCOMP_RET_KILL_PROCESS`
+/// (matching the existing strict-mode intent in `misc.rs`).
+pub(crate) fn strict_mode_filter() -> SeccompFilter {
+    // Program layout (10 instructions):
+    //   0: LD W ABS OFFSET_ARCH
+    //   1: JEQ AUDIT_ARCH_X86_64, jt=0, jf=6  (jf -> 8: RET KILL_PROCESS)
+    //   2: LD W ABS OFFSET_NR
+    //   3: JEQ 0   (read),         jt=5, jf=0 (jt -> 9: RET ALLOW)
+    //   4: JEQ 1   (write),        jt=4, jf=0 (jt -> 9: RET ALLOW)
+    //   5: JEQ 15  (rt_sigreturn), jt=3, jf=0 (jt -> 9: RET ALLOW)
+    //   6: JEQ 60  (exit),         jt=2, jf=0 (jt -> 9: RET ALLOW)
+    //   7: JEQ 231 (exit_group),   jt=1, jf=0 (jt -> 9: RET ALLOW)
+    //   8: RET KILL_PROCESS
+    //   9: RET ALLOW
+    let instructions = alloc::vec![
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFFSET_ARCH,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ,
+            jt: 0,
+            jf: 6,
+            k: AUDIT_ARCH_X86_64,
+        },
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFFSET_NR,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ,
+            jt: 5,
+            jf: 0,
+            k: 0, // read
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ,
+            jt: 4,
+            jf: 0,
+            k: 1, // write
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ,
+            jt: 3,
+            jf: 0,
+            k: 15, // rt_sigreturn
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ,
+            jt: 2,
+            jf: 0,
+            k: 60, // exit
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ,
+            jt: 1,
+            jf: 0,
+            k: 231, // exit_group
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ];
+    SeccompFilter {
+        instructions,
+        listener: None,
+    }
+}
 
 /// A validated, installed seccomp filter program.
 pub struct SeccompFilter {
@@ -608,18 +718,28 @@ impl SeccompFilter {
                 }
                 BPF_JMP => {
                     let op = insn.code & 0xf0;
-                    let cond = match op {
-                        BPF_JA => true,
-                        BPF_JEQ => a == insn.k,
-                        BPF_JGT => a > insn.k,
-                        BPF_JGE => a >= insn.k,
-                        BPF_JSET => (a & insn.k) != 0,
-                        _ => return SeccompAction::KillProcess,
-                    };
-                    if cond {
-                        pc = pc.wrapping_add(insn.jt as usize);
+                    if op == BPF_JA {
+                        // Unconditional cBPF jump uses `k`, not `jt`
+                        // (matches `validate_insn` below). Using `jt` (0)
+                        // made every `BPF_JA` fall through into the next
+                        // instruction — breaking Chromium's 650-insn
+                        // seccomp-bpf BST and trapping mprotect/write/
+                        // rt_sigreturn/rt_sigaction!
+                        pc = pc.wrapping_add(insn.k as usize);
                     } else {
-                        pc = pc.wrapping_add(insn.jf as usize);
+                        let rhs = if insn.code & 0x08 != 0 { x } else { insn.k };
+                        let cond = match op {
+                            BPF_JEQ => a == rhs,
+                            BPF_JGT => a > rhs,
+                            BPF_JGE => a >= rhs,
+                            BPF_JSET => (a & rhs) != 0,
+                            _ => return SeccompAction::KillProcess,
+                        };
+                        if cond {
+                            pc = pc.wrapping_add(insn.jt as usize);
+                        } else {
+                            pc = pc.wrapping_add(insn.jf as usize);
+                        }
                     }
                     if pc >= self.instructions.len() {
                         return SeccompAction::KillProcess; // fell off → fail closed
@@ -974,5 +1094,41 @@ mod tests {
             Err(super::super::EINVAL),
             "ABS load past seccomp_data must be rejected"
         );
+    }
+
+    #[test]
+    fn strict_mode_filter_allows_only_strict_syscalls() {
+        let f = strict_mode_filter();
+        // Ensure the generated program itself passes the BPF validator.
+        let prog = make_filter(&f.instructions);
+        SeccompFilter::install(&prog, None).expect("strict_mode_filter must pass validator");
+
+        // Allowed on Linux x86_64 SECCOMP_SET_MODE_STRICT:
+        // read(0), write(1), rt_sigreturn(15), exit(60), exit_group(231).
+        for nr in [0, 1, 15, 60, 231] {
+            assert_eq!(
+                f.evaluate_nr(nr),
+                SeccompAction::Allow,
+                "strict mode must allow syscall {nr}"
+            );
+        }
+
+        // Everything else must be killed.
+        for nr in [2, 39, 59, 230, 3, u32::MAX] {
+            assert_eq!(
+                f.evaluate_nr(nr),
+                SeccompAction::KillProcess,
+                "strict mode must kill syscall {nr}"
+            );
+        }
+    }
+
+    #[test]
+    fn trace_and_log_ret_values_match_linux_uapi() {
+        assert_eq!(SECCOMP_RET_TRACE, 0x7ff0_0000);
+        assert_eq!(SECCOMP_RET_LOG, 0x7ffc_0000);
+        // TRACE is unimplemented -> fail closed; LOG -> Allow (no log sink).
+        assert_eq!(SeccompAction::from_ret(SECCOMP_RET_TRACE), SeccompAction::KillProcess);
+        assert_eq!(SeccompAction::from_ret(SECCOMP_RET_LOG), SeccompAction::Allow);
     }
 }

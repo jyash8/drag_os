@@ -82,6 +82,7 @@ const EACCES: u64 = (-13i64) as u64;
 /// `MODE_ATOMIC` with `ALLOW_MODESET` but without the master right.
 const EPERM: u64 = (-1i64) as u64;
 /// `MODE_CLOSEFB` on a framebuffer still bound to a CRTC/plane.
+#[allow(dead_code)]
 const EBUSY: u64 = (-16i64) as u64;
 /// Upstream's `framebuffer_check` answers ERANGE when the framebuffer extent
 /// is not representable (`drm_framebuffer.c`).
@@ -584,19 +585,6 @@ pub fn diag_report_flip(rid: u32) {
 pub static HOST_SCANOUT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// (unused; kept out of the build) 3D resource the scanout was pinned to
-/// during the scanout-pin diagnostic.
-static PINNED_SCANOUT_RID: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-
-/// TEMP-DIAG: distinct 3D resources the flip path has seen, as
-/// (resource id, physical backing, pitch). The compositor alternates between
-/// buffers, so measuring "whichever was just flipped" cannot distinguish
-/// "never rendered into" from "rendered but not sampled yet" -- every buffer
-/// has to be read back at the same instant.
-static SEEN_3D: SpinLock<alloc::vec::Vec<(u32, u64, u32)>> =
-    SpinLock::named("SEEN_3D", alloc::vec::Vec::new());
-
 /// ponytail: diagnostic 3D presentation path. When set, a virgl 3D scanout is
 /// read back into guest memory with TRANSFER_FROM_HOST_3D and presented by
 /// scanning out a 2D resource attached to those same physical pages.
@@ -611,17 +599,6 @@ static SEEN_3D: SpinLock<alloc::vec::Vec<(u32, u64, u32)>> =
 /// the 3D resource straight to the host. It must go back to false once the
 /// GL scanout path is understood.
 pub static SCANOUT_READBACK: AtomicBool = AtomicBool::new(false);
-
-/// 3D resource ids that already have a 2D present resource built for them.
-///
-/// A set rather than a single "last" entry: the compositor double-buffers and
-/// alternates between two 3D resources every frame, so a one-entry cache asks
-/// the host to create the same resource on every flip and gets
-/// `RESP_ERR_INVALID_RESOURCE_ID` (0x1203) back, which
-/// `virgl_cmd_create_resource_2d` returns for "resource already exists".
-/// A resource's backing pages are fixed for its lifetime and ids are never
-/// reused, so remembering the id is enough. 0 marks an unused slot.
-static PRESENT_MADE: SpinLock<[u32; 64]> = SpinLock::named("PRESENT_MADE", [0; 64]);
 
 /// Caps: beyond MAX_DIRTY_CLIPS per call or MAX_PENDING_CLIPS stored, or
 /// more than MAX_FLIP_CLIPS at flip time, fall back to full frame (each
@@ -660,7 +637,7 @@ fn take_flip_damage_for(fb_id: u32, fb_w: u32, fb_h: u32) -> FlipDamage {
             // where no framebuffer is implied, so cross-buffer merging cannot
             // misroute anything.
             let mut merged = PendingDamage { rects: alloc::vec::Vec::new(), full: false };
-            let mut overflow = guard.overflow_full;
+            let overflow = guard.overflow_full;
             for i in 0..MAX_PENDING_FBS {
                 if let Some(e) = guard.entries[i].take() {
                     if e.full {
@@ -677,7 +654,7 @@ fn take_flip_damage_for(fb_id: u32, fb_w: u32, fb_h: u32) -> FlipDamage {
             merged
         } else {
             let mut found = None;
-            let mut overflow = guard.overflow_full;
+            let overflow = guard.overflow_full;
             for i in 0..MAX_PENDING_FBS {
                 if guard.fb_ids[i] == fb_id {
                     found = guard.entries[i].take();
@@ -1907,7 +1884,9 @@ enum SetPropTarget {
     Crtc(usize),
     Plane(usize),
     Connector(usize),
-    Encoder(usize),
+    /// Encoders expose no properties in this driver, so the index is not
+    /// needed after resolving the object.
+    Encoder,
     /// Object exists but has no settable properties of its own (a
     /// framebuffer, blob or property object): every property is EINVAL.
     Other,
@@ -2008,7 +1987,7 @@ fn handle_obj_set_property_inner(argp: u64, file_id: u64) -> u64 {
             None => return ENOENT,
         },
         DRM_MODE_OBJECT_ENCODER => match dev.encoders.iter().position(|e| e.id == req.obj_id) {
-            Some(i) => SetPropTarget::Encoder(i),
+            Some(_) => SetPropTarget::Encoder,
             None => return ENOENT,
         },
         // Objects with no properties of their own still resolve upstream, so
@@ -2157,7 +2136,7 @@ fn handle_obj_set_property_inner(argp: u64, file_id: u64) -> u64 {
             _ => return EINVAL,
         },
         // Encoders expose no properties in this driver.
-        SetPropTarget::Encoder(_) | SetPropTarget::Other => return EINVAL,
+        SetPropTarget::Encoder | SetPropTarget::Other => return EINVAL,
     }
     0
 }
@@ -2183,7 +2162,7 @@ fn handle_get_property(argp: u64) -> u64 {
     };
 
     let mut values_buf = [0u64; 8];
-    let mut num_values = 0usize;
+    let num_values;
 
     let mut enums_buf = [DrmModePropertyEnum { value: 0, name: [0u8; 32] }; 8];
     let mut num_enums = 0usize;
@@ -2840,7 +2819,7 @@ fn handle_set_plane(argp: u64) -> u64 {
                 None
             };
 
-            if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+            if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
                 let mut plane_st = new_plane;
                 if plane_st.src_w == 0 { plane_st.src_w = src_w; }
                 if plane_st.src_h == 0 { plane_st.src_h = src_h; }
@@ -3811,7 +3790,7 @@ fn handle_atomic_commit_inner(argp: u64, file_id: u64) -> u64 {
             c.active
         );
 
-        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+        if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             let mut plane_st = c.new_state;
             if plane_st.src_w == 0 { plane_st.src_w = src_w; }
             if plane_st.src_h == 0 { plane_st.src_h = src_h; }
@@ -4611,7 +4590,7 @@ fn handle_set_crtc(argp: u64) -> u64 {
     };
     let mut virtio_done = false;
     if let Some(rid) = db.virtio_rid {
-        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+        if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             let prev_key = HOST_SCANOUT.load(Ordering::Relaxed);
             let old_plane = crate::drivers::drm::virtgpu_plane::PlaneState {
                 fb: Some((prev_key >> 32) as u32),
@@ -5390,7 +5369,7 @@ fn handle_page_flip(argp: u64) -> u64 {
     // programmed.
 
     let ok = if let Some(rid) = db.virtio_rid {
-        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+        if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             let rect = VirtioGpuRect { x: 0, y: 0, width: scan_w, height: scan_h };
             if db.blob {
                 // ponytail: blob resources must ONLY get SET_SCANOUT_BLOB; the legacy
@@ -6133,7 +6112,7 @@ fn mode_cursor_common(
     };
 
     let mut gpu_guard = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock();
-    let mut g = match gpu_guard.as_mut() {
+    let g = match gpu_guard.as_mut() {
         Some(g) => g,
         None => return crate::syscalls::ENOTTY,
     };
@@ -7177,7 +7156,7 @@ fn release_handle(handle: u32, consume_close: bool) -> ReleaseOutcome {
             },
             "release-handle",
         );
-        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+        if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             g.unref_resource(rid);
         }
     }
@@ -7186,26 +7165,20 @@ fn release_handle(handle: u32, consume_close: bool) -> ReleaseOutcome {
     // (the dumb mirror shares its backing), else the dumb entry.
     if let Some(res) = &mgr_res {
         if !res.is_host_blob && res.pages > 0 {
-            unsafe {
-                crate::memory::FRAME_ALLOCATOR
-                    .lock()
-                    .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
-            }
-        }
-    } else if pool_pages > 0 {
-        unsafe {
             crate::memory::FRAME_ALLOCATOR
                 .lock()
-                .dealloc_pages(shared::memory::address::PhysAddr(pool_phys.0), pool_pages);
+                .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
         }
+    } else if pool_pages > 0 {
+        crate::memory::FRAME_ALLOCATOR
+            .lock()
+            .dealloc_pages(shared::memory::address::PhysAddr(pool_phys.0), pool_pages);
     }
     if let Some(go) = gem_obj {
         if go.pages > 0 {
-            unsafe {
-                crate::memory::FRAME_ALLOCATOR
-                    .lock()
-                    .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
-            }
+            crate::memory::FRAME_ALLOCATOR
+                .lock()
+                .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
         }
     }
     let _ = (dumb, resv);
@@ -7473,11 +7446,9 @@ fn handle_gem_create(argp: u64, file_id: u64) -> u64 {
         // BEFORE taking FRAME_ALLOCATOR - sys_munmap's device branch acquires
         // them in the opposite order (FRAME -> GLOBAL_DRM).
         drop(drm);
-        // SAFETY: the pages were just allocated above and have no other
+        // The pages were just allocated above and have no other
         // owner or mapping yet (refcount 1), so returning them is sound.
-        unsafe {
-            FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
-        }
+        FRAME_ALLOCATOR.lock().dealloc_pages(phys, pages);
         return EINVAL;
     }
     let dev = drm.as_mut().unwrap();
@@ -8578,11 +8549,6 @@ fn handle_syncoff_fd_to_handle(file_id: u64, argp: u64) -> u64 {
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
-#[inline]
-fn align_up_32(val: u32, align: u32) -> u32 {
-    (val + align - 1) & !(align - 1)
-}
-
 /// Get the current thread's PID (for syncobj ownership checks and VirtIO-GPU
 /// context routing).
 pub(crate) fn current_pid() -> u64 {
@@ -8811,15 +8777,13 @@ pub fn cleanup_process_resources(pid: u64) {
             crate::drivers::drm::virtgpu::RID_KIND_3D,
             "process-cleanup",
         );
-        if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+        if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
             g.unref_resource(res.res_id);
         }
         if !res.is_host_blob && res.pages > 0 {
-            unsafe {
-                crate::memory::FRAME_ALLOCATOR
-                    .lock()
-                    .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
-            }
+            crate::memory::FRAME_ALLOCATOR
+                .lock()
+                .dealloc_pages(shared::memory::address::PhysAddr(res.phys.0), res.pages);
         }
         crate::dprintln!(
             "[DRM] cleanup pid={} released 3d/blob handle={} rid={} pages={} host_blob={}",
@@ -8866,16 +8830,14 @@ pub fn cleanup_process_resources(pid: u64) {
                 crate::drivers::drm::virtgpu::RID_KIND_2D,
                 "process-cleanup",
             );
-            if let Some(mut g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
+            if let Some(g) = crate::drivers::virtio::gpu::GLOBAL_VIRTIO_GPU.lock().as_mut() {
                 g.unref_resource(rid);
             }
         }
         if db.pages > 0 {
-            unsafe {
-                crate::memory::FRAME_ALLOCATOR
-                    .lock()
-                    .dealloc_pages(shared::memory::address::PhysAddr(db.phys.0), db.pages);
-            }
+            crate::memory::FRAME_ALLOCATOR
+                .lock()
+                .dealloc_pages(shared::memory::address::PhysAddr(db.phys.0), db.pages);
         }
         crate::dprintln!(
             "[DRM] cleanup pid={} released dumb handle={} rid={:?} pages={}",
@@ -8932,11 +8894,9 @@ pub fn cleanup_process_resources(pid: u64) {
         };
         if let Some(go) = go {
             if go.pages > 0 {
-                unsafe {
-                    crate::memory::FRAME_ALLOCATOR
-                        .lock()
-                        .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
-                }
+                crate::memory::FRAME_ALLOCATOR
+                    .lock()
+                    .dealloc_pages(shared::memory::address::PhysAddr(go.phys.0), go.pages as usize);
             }
         }
     }

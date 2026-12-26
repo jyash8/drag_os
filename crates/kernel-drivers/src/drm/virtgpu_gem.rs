@@ -17,7 +17,6 @@
 //! (divergences G1/G2). Both are now resolved: `handle_create_dumb` calls
 //! `dumb_create_upstream`, so pitch/size match `virtgpu_gem.c` exactly.
 
-use alloc::vec::Vec;
 
 /// Present in `virtgpu_gem.c` but not yet translated.
 pub const NOT_YET_PORTED: &[&str] = &[

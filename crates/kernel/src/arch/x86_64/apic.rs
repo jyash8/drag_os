@@ -188,7 +188,7 @@ fn tsc_deadline_mode() -> bool {
     if m != 0 {
         return m == 2;
     }
-    let ecx = unsafe { core::arch::x86_64::__cpuid(1) }.ecx;
+    let ecx = core::arch::x86_64::__cpuid(1).ecx;
     let yes = ecx & (1 << 24) != 0;
     // CAS, not swap: BSP and APs race here during bring-up. A swap race
     // could let a later "unsupported" store overwrite TSC-deadline mode
@@ -221,7 +221,11 @@ pub fn lapic_timer_start(vector: u8, period_us: u32) {
         // LVT timer mode 0b10 = TSC-deadline; unmasked.
         lapic_write(LAPIC_LVT_TIMER, (0b10 << 17) | vector as u32);
         let dl = unsafe { core::arch::x86_64::_rdtsc() } + tsc_ticks_for_us(period_us);
-        unsafe { wrmsr(MSR_TSC_DEADLINE, dl) };
+        // SAFETY: MFENCE before WRMSR to IA32_TSC_DEADLINE per Intel SDM Vol 3 §10.5.4.1.
+        unsafe {
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+            wrmsr(MSR_TSC_DEADLINE, dl);
+        }
         return;
     }
     lapic_write(LAPIC_TIMER_DIV, 0b1011);
@@ -233,16 +237,32 @@ pub fn lapic_timer_start(vector: u8, period_us: u32) {
 
 pub fn lapic_timer_rearm(period_us: u32) {
     if tsc_deadline_mode() {
-        let dl = unsafe { core::arch::x86_64::_rdtsc() } + tsc_ticks_for_us(period_us);
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let dl = now + tsc_ticks_for_us(period_us);
         // Ferrite reprogram_local: skip the MSR write (a VM exit
         // under KVM) when the armed deadline is already earlier;
         // firing early is harmless (handler rearms with fresh state).
         let armed = crate::smp::with_cpu_state_ref(|st| st.timer_armed_tsc);
         if armed != 0 && dl >= armed {
-            return;
+            // Diag: verify hardware MSR is still armed; if it is 0 while
+            // software believes it is armed, a timer tick was lost.
+            let hw = unsafe { rdmsr(MSR_TSC_DEADLINE) };
+            if hw != 0 {
+                return;
+            }
+            crate::dprintln!(
+                "[APIC-DISARM] cpu={} armed={:#x} now={:#x} hw=0 (rearming)",
+                crate::smp::current_cpu_id(),
+                armed,
+                now
+            );
         }
         crate::smp::with_cpu_state(|st| st.timer_armed_tsc = dl);
-        unsafe { wrmsr(MSR_TSC_DEADLINE, dl) };
+        // SAFETY: MFENCE before WRMSR to IA32_TSC_DEADLINE per Intel SDM Vol 3 §10.5.4.1.
+        unsafe {
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+            wrmsr(MSR_TSC_DEADLINE, dl);
+        }
         return;
     }
     let count = lapic_count_for_us(period_us);

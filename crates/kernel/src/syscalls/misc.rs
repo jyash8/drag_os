@@ -1,6 +1,5 @@
 use super::*;
 use alloc::sync::Arc;
-use alloc::vec;
 
 /// `getrandom(buf, buflen, flags)`. `GRND_NONBLOCK`/`GRND_RANDOM` are accepted
 /// but ignored (we never block). Any other flag bits → `EINVAL`.
@@ -1838,30 +1837,45 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
             return 0;
         }
         PR_CAPBSET_READ => {
+            let cap_idx = arg2 as u32;
+            if cap_idx >= 64 {
+                return super::EINVAL;
+            }
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let proc = thread.lock().process.clone(); let p = proc.lock();
-            let cap_idx = arg2 as u32;
-            let has = cap_idx < 32 && p.caps & (1u32 << cap_idx) != 0;
+            let proc = thread.lock().process.clone();
+            let p = proc.lock();
+            let has = match crate::fs::perm::linux_cap_to_dragos(cap_idx) {
+                Some(bit) => p.cap_bounding & bit != 0,
+                None => false,
+            };
             drop(p);
             return if has { 1 } else { 0 };
         }
         PR_CAPBSET_DROP => {
+            let cap_idx = arg2 as u32;
+            if cap_idx >= 64 {
+                return super::EINVAL;
+            }
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
                 None => return super::ESRCH,
             };
-            let cap_idx = arg2 as u32;
-            // PR_CAPBSET_DROP drops a capability from the *bounding set*, not
-            // from the effective capability set. We don't track a separate
-            // bounding set, so this is a no-op that returns success. bwrap
-            // calls this in a loop to drop all capabilities, then still needs
-            // CAP_SYS_ADMIN for pivot_root — which must not be affected.
-            if cap_idx >= 32 {
-                return super::EINVAL;
+            let proc = thread.lock().process.clone();
+            let mut p = proc.lock();
+            if p.cap_effective & crate::fs::perm::CAP_SETPCAP == 0 {
+                drop(p);
+                return super::EPERM;
             }
+            // Drop from the bounding set only (never from effective): matches
+            // Linux so callers like bwrap can drop bounding caps before exec
+            // while retaining CAP_SYS_ADMIN until capset.
+            if let Some(bit) = crate::fs::perm::linux_cap_to_dragos(cap_idx) {
+                p.cap_bounding &= !bit;
+            }
+            drop(p);
             return 0;
         }
         PR_GET_DUMPABLE => {
@@ -1888,17 +1902,8 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
 
     match op {
         SECCOMP_SET_MODE_STRICT => {
-            // Install default-deny filter (kill on any syscall)
-            // Build a trivial filter: RET KILL_PROCESS
-            let filter = crate::syscalls::seccomp::SeccompFilter {
-                instructions: vec![crate::syscalls::seccomp::SockFilter {
-                    code: crate::syscalls::seccomp::BPF_RET | crate::syscalls::seccomp::BPF_K,
-                    jt: 0,
-                    jf: 0,
-                    k: crate::syscalls::seccomp::SECCOMP_RET_KILL_PROCESS,
-                }],
-                listener: None,
-            };
+            // Install Linux x86_64 strict-mode filter (read/write/rt_sigreturn/exit/exit_group).
+            let filter = sc::strict_mode_filter();
             let thread = match crate::tasks::current_thread() {
                 Some(t) => t,
                 None => return super::ESRCH,
@@ -1964,11 +1969,13 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
             0
         }
         SECCOMP_SET_MODE_FILTER => {
-            // Known flags: TSYNC (accepted as a no-op — filters are
-            // process-wide in our model, so TSYNC's cross-thread
-            // synchronisation is satisfied by construction) and
-            // NEW_LISTENER. Anything else is EINVAL, as in Linux.
+            // Known flags: TSYNC, NEW_LISTENER, LOG, and SPEC_ALLOW.
+            // LOG is accepted (SECCOMP_RET_LOG currently behaves as Allow
+            // until an audit sink is wired); SPEC_ALLOW is accepted as a
+            // no-op (no SSB mitigation to toggle). Anything else is EINVAL.
             const KNOWN_FLAGS: i32 = sc::SECCOMP_FILTER_FLAG_TSYNC as i32
+                | sc::SECCOMP_FILTER_FLAG_LOG as i32
+                | sc::SECCOMP_FILTER_FLAG_SPEC_ALLOW as i32
                 | sc::SECCOMP_FILTER_FLAG_NEW_LISTENER as i32;
             if flags & !KNOWN_FLAGS != 0 {
                 return super::EINVAL;
@@ -2028,7 +2035,12 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
                     for t in p.threads.values() {
                         match t.try_lock() {
                             Some(g) => guards.push(g),
-                            None => return super::EBUSY,
+                            None => {
+                            if let Some(fd) = listener_fd {
+                                super::fsio::close_opened_fd(fd as i32);
+                            }
+                            return super::EBUSY;
+                        }
                         }
                     }
                     for mut g in guards {
@@ -2081,41 +2093,66 @@ pub(super) fn sys_seccomp(op: i32, flags: i32, args: u64) -> u64 {
     }
 }
 
+/// Translate a 64-bit Linux UAPI capability bitmask to DragOS internal `CAP_*` bits.
+fn linux_mask_to_dragos(mask: u64) -> u32 {
+    let mut out = 0u32;
+    let mut rem = mask;
+    while rem != 0 {
+        let bit = rem.trailing_zeros();
+        if let Some(dragos) = crate::fs::perm::linux_cap_to_dragos(bit) {
+            out |= dragos;
+        }
+        rem &= rem - 1;
+    }
+    out
+}
+
 /// `capset(caps, size)` — set the process's capability set.
 /// arg1 = pointer to cap_header (version + pid), arg2 = pointer to cap_data.
-/// We accept and store the effective capability bits.
+/// Translates Linux UAPI v1 (32-bit) / v2,v3 (64-bit) masks to DragOS bits.
 pub(super) fn sys_capset(header_ptr: *const u64, data_ptr: usize) -> u64 {
+    const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
     if header_ptr.is_null() || data_ptr == 0 {
         return super::EFAULT;
     }
     if !validate_user_read_range(header_ptr as u64, 8) {
         return super::EFAULT;
     }
-    if !validate_user_read_range(data_ptr as u64, 24) {
+    // SAFETY: `header_ptr` was validated readable for 8 bytes above; reading
+    // the leading u32 version field is safe.
+    let version = unsafe { *(header_ptr as *const u32) };
+    let is_v1 = version == LINUX_CAPABILITY_VERSION_1;
+    let data_len = if is_v1 { 12 } else { 24 };
+    if !validate_user_read_range(data_ptr as u64, data_len) {
         return super::EFAULT;
     }
+    // SAFETY: `data_ptr` was validated readable for `data_len` bytes (12 for
+    // v1, 24 for v2/v3) above.
     unsafe {
-        let _version = *header_ptr; // cap header version, ignored
         let data = data_ptr as *const u32;
-        let new_effective = *data;
-        let new_permitted = *data.add(1);
-        let new_inheritable = *data.add(2);
+        let (eff_lo, perm_lo, inh_lo) = (*data, *data.add(1), *data.add(2));
+        let (eff_hi, perm_hi, inh_hi) = if is_v1 {
+            (0, 0, 0)
+        } else {
+            (*data.add(3), *data.add(4), *data.add(5))
+        };
+        let new_effective = linux_mask_to_dragos((eff_lo as u64) | ((eff_hi as u64) << 32));
+        let mut new_permitted = linux_mask_to_dragos((perm_lo as u64) | ((perm_hi as u64) << 32));
+        let new_inheritable = linux_mask_to_dragos((inh_lo as u64) | ((inh_hi as u64) << 32));
         let thread = match crate::tasks::current_thread() {
             Some(t) => t,
             None => return super::ESRCH,
         };
-        let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
+        let proc_tmp = thread.lock().process.clone();
+        let mut p = proc_tmp.lock();
 
         // Linux capability rules:
         // 1. New permitted must be ⊆ current permitted (can only shrink,
         //    unless you have CAP_SETPCAP in current effective, in which case
         //    you can also add capabilities from current inheritable).
         // 2. New effective must be ⊆ new permitted.
-        // 3. CAP_SETPCAP in current effective is required to modify permitted.
-        let mut new_permitted = new_permitted;
+        // 3. CAP_SETPCAP in current effective is required to raise permitted.
         if new_permitted & !p.cap_permitted != 0 {
-            // Trying to add capabilities not in permitted: need CAP_SETPCAP
-            // and can only add from inheritable.
             if p.cap_effective & crate::fs::perm::CAP_SETPCAP == 0 {
                 drop(p);
                 return super::EPERM;
@@ -2129,6 +2166,7 @@ pub(super) fn sys_capset(header_ptr: *const u64, data_ptr: usize) -> u64 {
         p.cap_effective = new_effective;
         p.cap_permitted = new_permitted;
         p.cap_inheritable = new_inheritable;
+        p.cap_ambient &= new_permitted & new_inheritable;
         p.caps = new_effective; // keep `caps` in sync for any remaining users
         drop(p);
         0
@@ -2364,6 +2402,16 @@ pub(super) fn sys_unshare(flags: i32) -> u64 {
     {
         let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
         p.namespaces = new_ns;
+        // Creating a new user namespace grants full capabilities inside it
+        // (Linux create_user_ns() / commit_creds() semantics).
+        if create_user {
+            p.caps = crate::fs::perm::CAP_ALL;
+            p.cap_effective = crate::fs::perm::CAP_ALL;
+            p.cap_permitted = crate::fs::perm::CAP_ALL;
+            p.cap_bounding = crate::fs::perm::CAP_ALL;
+            p.cap_inheritable = 0;
+            p.cap_ambient = 0;
+        }
     }
 
     0
@@ -3841,18 +3889,17 @@ pub(super) fn sys_capget(header_ptr: *const u64, data_ptr: *mut u64) -> u64 {
         let proc = thread.lock().process.clone(); let p = proc.lock();
         // Linux cap v3 ABI: struct __user_cap_data_struct data[2], six u32 in
         // order [eff0, perm0, inh0, eff1, perm1, inh1] where [0] holds bits
-        // 0..31 and [1] bits 32..63. Write that layout so libcap reads real
-        // values instead of misaligned words.
-        let eff = p.cap_effective;
-        let perm = p.cap_permitted;
-        let inh = p.cap_inheritable;
+        // 0..31 and [1] bits 32..63. Translate DragOS bits to Linux UAPI bits.
+        let eff = crate::fs::perm::dragos_to_linux_mask(p.cap_effective);
+        let perm = crate::fs::perm::dragos_to_linux_mask(p.cap_permitted);
+        let inh = crate::fs::perm::dragos_to_linux_mask(p.cap_inheritable);
         let d = data_ptr as *mut u32;
         core::ptr::write_volatile(d, (eff & 0xFFFF_FFFF) as u32);         // data[0].effective
         core::ptr::write_volatile(d.add(1), (perm & 0xFFFF_FFFF) as u32);  // data[0].permitted
         core::ptr::write_volatile(d.add(2), (inh & 0xFFFF_FFFF) as u32);   // data[0].inheritable
-        core::ptr::write_volatile(d.add(3), ((eff as u64) >> 32) as u32);  // data[1].effective
-        core::ptr::write_volatile(d.add(4), ((perm as u64) >> 32) as u32); // data[1].permitted
-        core::ptr::write_volatile(d.add(5), ((inh as u64) >> 32) as u32);  // data[1].inheritable
+        core::ptr::write_volatile(d.add(3), (eff >> 32) as u32);           // data[1].effective
+        core::ptr::write_volatile(d.add(4), (perm >> 32) as u32);          // data[1].permitted
+        core::ptr::write_volatile(d.add(5), (inh >> 32) as u32);           // data[1].inheritable
         drop(p);
         0
     }

@@ -1,6 +1,5 @@
 use core::{
     alloc::Layout,
-    arch::naked_asm,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -27,7 +26,6 @@ use crate::{
         },
     },
     fs::vfs::{OpenFile, SignalFdSiginfo, VNode},
-    memory::vma::VmaList,
 };
 
 use crate::fs::ns::PidNamespace;
@@ -499,6 +497,7 @@ pub fn build_child_kernel_stack(
     r15: u64,
     child_rdx: u64,
     child_r8: u64,
+    child_r10: u64,
 ) -> (u64, u64, u64) {
     let stack_top = alloc_kernel_stack();
     // Single-stack model: syscalls run on the kernel stack directly
@@ -537,7 +536,10 @@ pub fn build_child_kernel_stack(
         // stays the scratch 0 it always was.
         *frame.add(7) = child_r8;
         *frame.add(8) = r9; // r9
-        *frame.add(9) = 0; // r10 (scratch)
+        // Preserve r10 (syscall arg4) for clone/clone3 children (Linux
+        // preserves caller registers across clone except rax=0 and
+        // rcx/r11 clobbered by SYSCALL).
+        *frame.add(9) = child_r10;
         *frame.add(10) = 0; // r11 (scratch)
         *frame.add(11) = r12;
         *frame.add(12) = r13;
@@ -885,6 +887,10 @@ pub struct Process {
     pub cap_permitted: u32,
     /// Inheritable capabilities — those preserved across exec.
     pub cap_inheritable: u32,
+    /// Bounding capabilities — limiting set for `execve(2)` and `PR_CAPBSET_*`.
+    pub cap_bounding: u32,
+    /// Ambient capabilities — preserved across `execve(2)` for unprivileged programs.
+    pub cap_ambient: u32,
     // ── Job control ────────────────────────────────────────────────────────────
     //
     // Real session/process-group state, which did not exist: `setpgid` was a
@@ -1002,6 +1008,12 @@ pub struct Process {
     /// (shared Arc, not a Thread clone) so it survives the in-place
     /// exec morph and any thread of the child can release it.
     pub vfork_done: Option<Arc<core::sync::atomic::AtomicU32>>,
+    /// `CLONE_FS` (`0x200`): when set, `chroot`/`fchroot`/`chdir` also
+    /// propagate to this parent process (Chromium's `DropFileSystemAccess`
+    /// runs `chroot("/proc/self/fdinfo"); chdir("/");` in a `CLONE_VM |
+    /// CLONE_FS | CLONE_VFORK` helper child and expects the parent to be
+    /// confined after the child exits).
+    pub fs_parent: Option<alloc::sync::Weak<SpinLock<Process>>>,
 }
 
 impl Process {
@@ -1046,6 +1058,8 @@ impl Process {
             cap_effective: crate::fs::perm::CAP_ALL,
             cap_permitted: crate::fs::perm::CAP_ALL,
             cap_inheritable: 0,
+            cap_bounding: crate::fs::perm::CAP_ALL,
+            cap_ambient: 0,
             gid: 0,
             egid: 0,
             sgid: 0,
@@ -1084,6 +1098,7 @@ impl Process {
             ptrace_syscall_stop: false,
             ptrace_syscall_mode: false,
             vfork_done: None,
+            fs_parent: None,
         }
     }
 
@@ -1142,6 +1157,8 @@ impl Process {
             cap_effective: self.cap_effective,
             cap_permitted: self.cap_permitted,
             cap_inheritable: self.cap_inheritable,
+            cap_bounding: self.cap_bounding,
+            cap_ambient: self.cap_ambient,
             gid: self.gid,
             egid: self.egid,
             sgid: self.sgid,
@@ -1188,6 +1205,7 @@ impl Process {
             ptrace_syscall_stop: false,
             ptrace_syscall_mode: false,
             vfork_done: None,
+            fs_parent: None,
         }
     }
 }
@@ -2277,6 +2295,8 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     p.cap_effective = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
     p.cap_permitted = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
     p.cap_inheritable = if uid == 0 { crate::fs::perm::CAP_ALL } else { 0 };
+    p.cap_bounding = crate::fs::perm::CAP_ALL;
+    p.cap_ambient = 0;
     p.exe_path = alloc::string::String::from(exe_path);
     p.namespaces = crate::fs::ns::NamespaceSet::new_root();
     p.namespaces.pidns.register(p.pid);
@@ -3414,7 +3434,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
                 // tracee there, not the tracer).
                 let mut child_wait = CHILD_WAIT_QUEUE.lock();
                 let mut kept = VecDeque::new();
-                while let Some(mut t) = child_wait.pop_front() {
+                while let Some(t) = child_wait.pop_front() {
                     // try_lock BOTH levels: this runs under SCHEDULER +
                     // CHILD_WAIT_QUEUE; a blocking process.lock() here inverts
                     // §1 (process is innermost) and the old match arm for
@@ -3486,7 +3506,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             }
         }
 
-        next = { crate::sched::RQS[crate::smp::current_cpu_id() as usize].lock().pick_next() };
+        next = crate::sched::RQS[crate::smp::current_cpu_id() as usize].lock().pick_next();
     }
 
     // MUST stay explicit: arms below diverge (-> !), so a scope-end drop
@@ -3783,10 +3803,10 @@ pub fn wake_parked_for_pid(pid: u64) {
     // sleeping through the wake (the sweep below only walks queued threads).
     JOB_CONTROL_SEQ.fetch_add(1, Ordering::Relaxed);
 
-    let mut sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
+    let sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
         let mut q = wq.lock();
         let mut kept = VecDeque::with_capacity(q.len());
-        while let Some(mut t) = q.pop_front() {
+        while let Some(t) = q.pop_front() {
             let t_pid = t.lock().process.lock().pid;
             match t_pid {
                 t_pid if t_pid == pid => {
@@ -3980,8 +4000,8 @@ pub fn ktext_bounds() -> (u64, u64) {
         // is not (the old one was ~2.9 MiB stale).
         // SAFETY: `addr_of!` only forms the address of the extern symbols
         // (link-time addresses in the kernel image); it reads no memory.
-        let start = unsafe { core::ptr::addr_of!(__kernel_text_start) } as u64;
-        let end = unsafe { core::ptr::addr_of!(__kernel_text_end) } as u64;
+        let start = core::ptr::addr_of!(__kernel_text_start) as u64;
+        let end = core::ptr::addr_of!(__kernel_text_end) as u64;
         return (start, end);
     }
     // Sign-extend BOTH halves: they are code-model=kernel addresses whose
@@ -4336,7 +4356,7 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
     // whose parent wake is done by sys_kill (the sender). The stop itself is
     // what matters: waitpid(WUNTRACED) reports it, and PTRACE_CONT resumes.
     if p.tracer_pid != 0 {
-        let mut ptrace_res = ptrace_trap(current, &mut *p);
+        let ptrace_res = ptrace_trap(current, &mut *p);
         if ptrace_res.is_some() {
             p.ptrace_thread = None; // stamped by ptrace_stop with the handle
             return Delivery::Stopped;
@@ -4355,7 +4375,7 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
     let p = &mut *p;
     
     // Helper to clear the signal bit
-    let mut clear_signal_bit = |current: &mut Thread, proc: &mut Process| {
+    let clear_signal_bit = |current: &mut Thread, proc: &mut Process| {
         if queued.is_some() {
             let still = current.sigqueue.iter().any(|i| i.signo == sig) || proc.sigqueue.iter().any(|i| i.signo == sig);
             if !still {
@@ -4575,7 +4595,7 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                 action.sa_restorer
             };
             clear_signal_bit(current, p);
-            drop(p);
+            let _ = p;
             // TEMP-DIAG (wrong-mm write guard): the sigframe (+FP
             // area) writes below must land in THIS thread's mm.
             // A stale fault stash / mismatched CR3 here would write
@@ -4608,12 +4628,21 @@ pub fn deliver_pending(current: &mut Thread, frame_ptr: u64) -> Delivery {
                     core::ptr::write_unaligned(p.add(0) as *mut i32, info.signo);
                     core::ptr::write_unaligned(p.add(4) as *mut i32, 0);
                     core::ptr::write_unaligned(p.add(8) as *mut i32, info.code);
-                    core::ptr::write_unaligned(p.add(16) as *mut i32, info.pid as i32);
-                    core::ptr::write_unaligned(p.add(20) as *mut i32, 0);
-                    core::ptr::write_unaligned(p.add(24) as *mut i32, info.value as i32);
-                    core::ptr::write_unaligned(p.add(28) as *mut i32, 0);
-                    // also store full 64-bit at 24 for our test's sival_ptr
-                    core::ptr::write_unaligned(p.add(32) as *mut u64, info.value as u64);
+                    if info.signo == 31 && info.code == 1 {
+                        // Linux _sifields._sigsys (SYS_SECCOMP):
+                        //   si_call_addr @ 16 (u64), si_syscall @ 24 (i32), si_arch @ 28 (u32).
+                        let packed = info.value as u64;
+                        core::ptr::write_unaligned(p.add(16) as *mut u64, info.pid);
+                        core::ptr::write_unaligned(p.add(24) as *mut i32, packed as u32 as i32);
+                        core::ptr::write_unaligned(p.add(28) as *mut u32, (packed >> 32) as u32);
+                    } else {
+                        core::ptr::write_unaligned(p.add(16) as *mut i32, info.pid as i32);
+                        core::ptr::write_unaligned(p.add(20) as *mut i32, 0);
+                        core::ptr::write_unaligned(p.add(24) as *mut i32, info.value as i32);
+                        core::ptr::write_unaligned(p.add(28) as *mut i32, 0);
+                        // also store full 64-bit at 24 for our test's sival_ptr
+                        core::ptr::write_unaligned(p.add(32) as *mut u64, info.value as u64);
+                    }
                 }
                 if use_synth_restorer {
                     // 8-byte trampoline: b8 0f 00 00 00 (mov eax,15)

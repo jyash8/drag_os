@@ -3,7 +3,7 @@
 //!
 //! Supports regular files, directories, symlinks, and device nodes.
 
-use crate::sync::spinlock::SpinLock;
+use crate::sync::spinlock::{RawSpinLock, SpinLock};
 use crate::syscalls::Stat;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -16,7 +16,15 @@ use crate::memory::dsocache;
 use shared::boot::boot_info::HHDM_BASE;
 
 pub struct TmpFsNode {
-    inner: Arc<SpinLock<TmpInner>>,
+    /// Preemptible lock (`RawSpinLock`, not `SpinLock`): `read_at`, `write_at`,
+    /// and `zero_cached_range` acquire `DSO_CACHE` (a preemptible `RawSpinLock`)
+    /// while holding this lock. Holding a `cli()`-masking `SpinLock` across a
+    /// `RawSpinLock` acquire deadlocks the CPU when another thread on the same
+    /// CPU was preempted while holding `DSO_CACHE` (seen live in Fedora
+    /// Chromium `fprobe_mp1`: `tmpfs::write_at` spun with `IF=0` on
+    /// `dsocache.rs:106` while `tid=30` sat runnable in `RQ3` holding
+    /// `dsocache.rs:85`).
+    inner: Arc<RawSpinLock<TmpInner>>,
     /// A stable identity for the DSO cache.
     ///
     /// It used to be the address of `inner`, which is a heap pointer: when a
@@ -135,7 +143,7 @@ impl TmpFsNode {
             cache_id: next_cache_id(),
             dev_id,
             me: SpinLock::new(None),
-            inner: Arc::new(SpinLock::new(TmpInner {
+            inner: Arc::new(RawSpinLock::new(TmpInner {
                 node_type: TmpNodeType::Dir,
                 size: 0,
                 pages: BTreeMap::new(),
@@ -163,7 +171,7 @@ impl TmpFsNode {
             cache_id: next_cache_id(),
             dev_id,
             me: SpinLock::new(None),
-            inner: Arc::new(SpinLock::new(TmpInner {
+            inner: Arc::new(RawSpinLock::new(TmpInner {
                 node_type: TmpNodeType::File,
                 size: 0,
                 pages: BTreeMap::new(),
@@ -192,7 +200,7 @@ impl TmpFsNode {
             cache_id: next_cache_id(),
             dev_id,
             me: SpinLock::new(None),
-            inner: Arc::new(SpinLock::new(TmpInner {
+            inner: Arc::new(RawSpinLock::new(TmpInner {
                 node_type: TmpNodeType::Symlink(target),
                 size: target_len,
                 pages: BTreeMap::new(),
@@ -220,7 +228,7 @@ impl TmpFsNode {
             cache_id: next_cache_id(),
             dev_id,
             me: SpinLock::new(None),
-            inner: Arc::new(SpinLock::new(TmpInner {
+            inner: Arc::new(RawSpinLock::new(TmpInner {
                 node_type: TmpNodeType::Device(kind),
                 size: 0,
                 pages: BTreeMap::new(),
@@ -250,7 +258,7 @@ impl TmpFsNode {
             cache_id: next_cache_id(),
             dev_id,
             me: SpinLock::new(None),
-            inner: Arc::new(SpinLock::new(TmpInner {
+            inner: Arc::new(RawSpinLock::new(TmpInner {
                 node_type: TmpNodeType::Fifo,
                 size: 0,
                 pages: BTreeMap::new(),
@@ -730,7 +738,7 @@ impl FileNode for TmpFsNode {
         // Phase 1 (self.inner held): scalar fields + parent Weak clone.
         // Subdirectory counting locks children while holding the parent —
         // the only nested order used here (parent -> child).
-        let (is_dir, subdirs, parent_weak) = {
+        let (is_dir, children, parent_weak) = {
             let inner = self.inner.lock();
             st.st_mode = match &inner.node_type {
                 TmpNodeType::Dir => 0o40000 | (inner.mode & 0o7777),
@@ -750,16 +758,20 @@ impl FileNode for TmpFsNode {
             st.st_ctime = inner.ctime_sec.max(0) as u64;
             st.st_ctime_nsec = inner.ctime_nsec as u64;
             let is_dir = matches!(inner.node_type, TmpNodeType::Dir);
-            let subdirs = if is_dir {
-                inner
-                    .children
-                    .values()
-                    .filter(|c| matches!(c.inner.lock().node_type, TmpNodeType::Dir))
-                    .count() as u64
+            let children: Vec<Arc<TmpFsNode>> = if is_dir {
+                inner.children.values().cloned().collect()
             } else {
-                0
+                Vec::new()
             };
-            (is_dir, subdirs, inner.parent.clone())
+            (is_dir, children, inner.parent.clone())
+        };
+        let subdirs = if is_dir {
+            children
+                .iter()
+                .filter(|c| matches!(c.inner.lock().node_type, TmpNodeType::Dir))
+                .count() as u64
+        } else {
+            0
         };
         // Identity: the DSO cache_id is a never-reused counter (see the
         // field doc), which is exactly st_ino semantics for tmpfs. It was

@@ -533,9 +533,9 @@ pub mod ac97 {
 
                 // Read up to one descriptor worth of data
                 let idx = self.capture_cur_lvi as usize;
-                let entry_addr = unsafe {
+                let _entry_addr = unsafe {
                     let entry = (self.capture_bdl as *mut BdlEntry).add(idx);
-                    let len = (*entry).len as usize * 2; // len is in 16-bit samples
+                    let _len = (*entry).len as usize * 2; // len is in 16-bit samples
                     (*entry).addr as usize
                 };
 

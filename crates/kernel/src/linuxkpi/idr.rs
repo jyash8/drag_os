@@ -67,7 +67,7 @@ struct IdrState {
 /// Mirror of `struct idr` (idr.h): one opaque state pointer.
 #[repr(C)]
 pub struct Idr {
-    pub state: *mut IdrState,
+    state: *mut IdrState,
 }
 
 const _: () = {

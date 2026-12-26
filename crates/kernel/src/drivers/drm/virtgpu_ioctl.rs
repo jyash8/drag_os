@@ -19,7 +19,6 @@
 //! contents, so an entry that has been implemented must be *removed*, or it
 //! becomes a false claim about the kernel's own state.
 
-use alloc::vec::Vec;
 
 /// Empty: every ioctl in `virtgpu_ioctl.c` is now either transcribed here or
 /// implemented in `virtgpu.rs`. See the module note above before adding an entry

@@ -125,6 +125,10 @@ pub fn recompute_caps(p: &mut Process) {
     p.cap_effective = all;
     p.cap_permitted = all;
     p.cap_inheritable = all;
+    // Linux clears ambient capabilities on credential/uid transitions.
+    if mapped_uid != 0 {
+        p.cap_ambient = 0;
+    }
 }
 
 pub(super) fn sys_setgid(gid: u32) -> u64 {
@@ -486,6 +490,7 @@ pub(super) fn sys_clone(
     const CLONE_PIDFD: u64 = 0x0000_1000;
     const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
     const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
     const CLONE_VFORK: u64 = 0x0000_4000;
 
     // clone3 (syscall 435) passes arguments via `struct clone_args` in userspace:
@@ -575,6 +580,7 @@ pub(super) fn sys_clone(
         // pthread_join recovers 0 instead of the thread's return value.
         let child_initial_rdx = if sys_no == 435 { arg3 } else { 0 };
         let child_initial_r8 = if sys_no == 435 { arg5 } else { 0 };
+        let child_initial_r10 = arg4;
 
     let user_rip = regs.user_rip;
     let user_rflags = regs.user_rflags;
@@ -661,7 +667,10 @@ pub(super) fn sys_clone(
         if crate::tasks::get_current_pid() >= 6 {
             static NFC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
             if NFC.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
-                crate::dprintln!("[ffclone] parent=6 child_pid={} flags={:#x}", new_pid, flags);
+                crate::dprintln!(
+                    "[ffclone] parent={} child_pid={} flags={:#x} sys={} rsp={:#x} rip={:#x} pfs={:#x} tls={:#x} a5={:#x}",
+                    crate::tasks::get_current_pid(), new_pid, flags, sys_no, user_rsp, user_rip, parent_fs, tls_val, arg5
+                );
             }
         }
 
@@ -770,7 +779,18 @@ pub(super) fn sys_clone(
                 // of the parent's (possibly unprivileged) capabilities.
                 if (ns_flags & CLONE_NEWUSER) != 0 {
                     child.caps = crate::fs::perm::CAP_ALL;
+                    child.cap_effective = crate::fs::perm::CAP_ALL;
+                    child.cap_permitted = crate::fs::perm::CAP_ALL;
+                    child.cap_bounding = crate::fs::perm::CAP_ALL;
+                    child.cap_inheritable = 0;
+                    child.cap_ambient = 0;
                 }
+            }
+            // CLONE_FS: propagate chroot/fchroot/chdir back to the parent
+            // (used by Chromium's DropFileSystemAccess CLONE_FS|CLONE_VFORK
+            // helper).
+            if (flags & CLONE_FS) != 0 {
+                child.fs_parent = Some(Arc::downgrade(&proc_tmp));
             }
             // CLONE_CLEAR_SIGHAND: reset every disposition to SIG_DFL
             // and clear pending/queued signals on the still-local
@@ -817,6 +837,7 @@ pub(super) fn sys_clone(
             regs.r15,
             child_initial_rdx,
             child_initial_r8,
+            child_initial_r10,
         );
 
         let mut new_thread = Thread::new(
@@ -954,6 +975,7 @@ pub(super) fn sys_clone(
             regs.r15,
             child_initial_rdx,
             child_initial_r8,
+            child_initial_r10,
         );
 
         let mut new_thread = Thread::new(
@@ -1155,6 +1177,7 @@ pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
         regs.r15,
         0, // fork children keep the scratch-0 rdx
         0, // ...and the scratch-0 r8
+        0, // ...and the scratch-0 r10
     );
 
     let child_process_for_list = child_process.clone();
@@ -1298,14 +1321,14 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32, rusage_ptr
         // an ABBA deadlock against exit's child->parent path (observed as
         // SPIN DEADLOCK at the child lock under reap load). Lock order per
         // AGENTS.md: process.lock() is innermost, never nested outward.
-        let (children, caller_pgid) = {
+        let (children, caller_pgid, caller_pid) = {
             let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
             if p.children.is_empty() {
                 // TEMP-DIAG (GOAL-2)
                 if w4_is5 { crate::dprintln!("[wait4] RET ECHILD(no-children) arg_pid={}", pid); }
                 return ECHILD;
             }
-            (p.children.clone(), p.pgid)
+            (p.children.clone(), p.pgid, p.pid)
         };
         // Linux wait selector: pid>0 exact child; pid==0 children in the
         // caller's process group; pid==-1 any child; pid<-1 children in
@@ -1359,7 +1382,10 @@ pub(super) fn sys_wait4(pid: i64, status_ptr: *mut i32, options: u32, rusage_ptr
                     target_cstime = child.cstime;
                     target = Some(child_arc.clone());
                     break;
-                } else if status == crate::tasks::ProcessStatus::Stopped && want_stopped {
+                } else if status == crate::tasks::ProcessStatus::Stopped
+                    && want_stopped
+                    && (child.tracer_pid == 0 || child.tracer_pid == caller_pid)
+                {
                     target_pid = child.pid;
                     target_code = child.stop_signal;
                     target_utime = child.utime;
@@ -1807,7 +1833,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     let args_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     let envs_ref: Vec<&str> = envp.iter().map(|s| s.as_str()).collect();
 
-    let mut t = crate::tasks::current_thread().expect("sys_exec: no current thread");
+    let t = crate::tasks::current_thread().expect("sys_exec: no current thread");
     // Sibling threads must be gone before the old address space is freed.
     //
     // Every thread of a process shares `p.cr3`, so `destroy_address_space`
@@ -2243,6 +2269,12 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
         }
     }
     crate::print!("[execve] pid={} destroyed old cr3, jumping to user\n", crate::tasks::get_current_pid());
+    if path == "/proc/self/exe" {
+        crate::syscalls::TRACE_NET_PID.store(
+            crate::tasks::get_current_pid(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
     // TEMP-DIAG (firefox startup): arm the per-process syscall trace for
     // firefox and its children (gfxtest, glxtest helpers, ...).
     if path.contains("firefox") {
@@ -2346,7 +2378,7 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     // the pin, immediately before the divergent switch. No writer on
     // any CPU can intervene between this stamp and the iretq.
     let (frame, new_kernel_stack_top, new_syscall_stack_top) =
-        build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        build_child_kernel_stack(stack_top, entry_point, 0x202, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     {
         let cur =
             crate::tasks::current_thread().expect("sys_execve: morph thread lost at tail");
@@ -3026,7 +3058,7 @@ pub(super) fn sys_sethostname(name_ptr: u64, len: usize) -> u64 {
         Some(t) => t,
         None => return ESRCH,
     };
-    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     *p.namespaces.utsns.hostname.lock() = name_str;
     drop(p);
     0
@@ -3054,7 +3086,7 @@ pub(super) fn sys_setdomainname(name_ptr: u64, len: usize) -> u64 {
         Some(t) => t,
         None => return ESRCH,
     };
-    let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
+    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     *p.namespaces.utsns.domainname.lock() = name_str;
     drop(p);
     0
@@ -3086,7 +3118,7 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
             // runs with the old FS base. Store-first is self-healing: a
             // preemption in either window is repaired by the dispatch wrmsr
             // from the stored value.
-            if let Some(mut t) = crate::tasks::current_thread() {
+            if let Some(t) = crate::tasks::current_thread() {
                 if code == ARCH_SET_FS {
                     t.lock().fs_base = addr;
                 } else {
@@ -3521,7 +3553,7 @@ pub(super) fn sys_getpriority(_which: i32, _who: i32) -> u64 {
 
 pub(super) fn sys_setpriority(_which: i32, _who: i32, prio: i32) -> u64 {
     match crate::tasks::current_thread() {
-        Some(mut t) => {
+        Some(t) => {
             let new_nice = {
                 let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
                 let new_nice = prio.clamp(-20, 19);
@@ -3689,6 +3721,16 @@ pub(super) fn sys_prlimit64(
             old_rlim_ptr as u64,
             core::mem::size_of::<crate::tasks::RLimit>(),
         ) {
+            // TEMP-DIAG (chromium-mp): which prlimit64 call fails and on what
+            // resource/buffer. REMOVE after diagnosis.
+            crate::dprintln!(
+                "[prlimit-efault] pid={} resource={} new_ptr={:#x} old_ptr={:#x} size={}",
+                if pid == 0 { crate::tasks::get_current_pid() } else { pid as u64 },
+                resource,
+                new_rlim_ptr as u64,
+                old_rlim_ptr as u64,
+                core::mem::size_of::<crate::tasks::RLimit>()
+            );
             return EFAULT;
         }
         let cur = target_arc.lock().rlimits[resource];

@@ -20,7 +20,6 @@ use crate::syscalls::{
     with_current_process,
 };
 use crate::fs::vfs::VNode;
-use crate::memory::FRAME_ALLOCATOR;
 use crate::memory::space::{
     current_proc_arc, flush_then_free, free_frame_batch, map_demand_range, read_user_cstring,
     split_huge_range, unmap_user_range, validate_user_read_range, validate_user_write_range,

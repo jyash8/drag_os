@@ -463,7 +463,9 @@ pub(crate) fn dump_thread_states(reason: &str) {
                 .values()
                 .filter(|p| {
                     let g = p.try_lock();
-                    matches!(g.as_ref().map(|g| g.pid), Some(4) | Some(7) | Some(8) | Some(11) | Some(12) | Some(13) | Some(15) | Some(17))
+                    let np = crate::syscalls::TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+                    matches!(g.as_ref().map(|g| g.pid), Some(4) | Some(7) | Some(8) | Some(11) | Some(12) | Some(13) | Some(15) | Some(17) | Some(19) | Some(22))
+                        || (np != 0 && g.as_ref().map_or(false, |g| g.pid == np))
                 })
                 .cloned()
                 .collect(),
@@ -2009,6 +2011,61 @@ pub(crate) fn wake_expired_waiters(now: u64) -> usize {
     // takes no locks of its own beyond the wake helper's -- the
     // handler side never touches SCHEDULER.
     woken += service_deferred_wakes();
+    // TEMP-DIAG (lost-wake hunt): any Sleeping entry whose deadline is
+    // >10s past due in tick-time is a lost wake — the wheel and this
+    // sweep both failed to pop/wake it (probe_run29 shape: sleeps with
+    // deadline=82088 parked forever at a frozen TICKS, and the
+    // chromium --timeout never firing). Names each victim once, then
+    // falls quiet; pair with [tick-watch0] to tell a frozen clock from
+    // a dropped wake. Delete after the hunt.
+    #[cfg(feature = "diag")]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        static LAST_LOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if now >= LAST_LOST.load(Relaxed).wrapping_add(4096) {
+            LAST_LOST.store(now, Relaxed);
+            let scan = |qname: &str,
+                        q: &SpinLock<alloc::collections::VecDeque<ThreadHandle>>| {
+                let mut victims = [(0u64, 0u64); 8];
+                let mut nv = 0usize;
+                if let Some(g) = q.try_lock() {
+                    for t in g.iter() {
+                        if nv >= victims.len() {
+                            break;
+                        }
+                        // SAFETY: diag raw read (diag_scan_lost_threads
+                        // precedent); lock-free Sleeping/pending check.
+                        let th = unsafe { &*t.data_ptr() };
+                        let st = th.sched_state.load(Relaxed) & 0xff;
+                        if st != crate::sched_rq::ST_SLEEPING {
+                            continue;
+                        }
+                        if let Some(pb) = &th.pending_block {
+                            if let Some(d) = pb.deadline() {
+                                if d != u64::MAX && now >= d.wrapping_add(10_000) {
+                                    victims[nv] = (th.id, d);
+                                    nv += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..nv {
+                    crate::dprintln!(
+                        "[lost-wake] {} tid={} deadline={} now={} overdue {}ms",
+                        qname,
+                        victims[i].0,
+                        victims[i].1,
+                        now,
+                        now.wrapping_sub(victims[i].1)
+                    );
+                }
+            };
+            scan("FUTEX_WAIT_QUEUE", &FUTEX_WAIT_QUEUE);
+            scan("PIPE_WAIT_QUEUE", &PIPE_WAIT_QUEUE);
+            scan("SYNCOBJ_WAIT_QUEUE", &SYNCOBJ_WAIT_QUEUE);
+        }
+    }
     woken
 }
 
@@ -2211,7 +2268,7 @@ fn set_current_job_baseline(baseline: u64) {
 pub(crate) fn wake_blocked_for_pid(pid: u64) {
     let _sched = SCHEDULER.lock();
 
-    let mut sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
+    let sweep = |wq: &'static SpinLock<VecDeque<ThreadHandle>>| {
         let mut q = wq.lock();
         let mut kept = VecDeque::with_capacity(q.len());
         while let Some(t) = q.pop_front() {

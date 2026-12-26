@@ -86,6 +86,27 @@ pub struct SockBuf {
     /// drains it (the writer's space-freed edge).
     pub in_gen: u64,
     pub out_gen: u64,
+    /// TEMP-DIAG (mojo stream integrity): cumulative byte offset and rolling
+    /// FNV-1a hash of the byte stream written into / read out of this ring.
+    pub wr_off: u64,
+    pub rd_off: u64,
+    pub wr_hash: u64,
+    pub rd_hash: u64,
+}
+
+fn fnv1a64(mut h: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+fn mo_diag_pid() -> bool {
+    let p = crate::tasks::get_current_pid();
+    p == 4 || p >= 11
 }
 
 pub struct UnixStream {
@@ -111,6 +132,10 @@ impl UnixStream {
                     msgs: VecDeque::new(),
                     in_gen: 0,
                     out_gen: 0,
+                    wr_off: 0,
+                    rd_off: 0,
+                    wr_hash: FNV_OFFSET,
+                    rd_hash: FNV_OFFSET,
                 }),
                 SpinLock::new(SockBuf {
                     buf: Box::new([0u8; RING_BUF_SIZE]),
@@ -120,6 +145,10 @@ impl UnixStream {
                     msgs: VecDeque::new(),
                     in_gen: 0,
                     out_gen: 0,
+                    wr_off: 0,
+                    rd_off: 0,
+                    wr_hash: FNV_OFFSET,
+                    rd_hash: FNV_OFFSET,
                 }),
             ],
             buffered: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -216,8 +245,15 @@ impl Drop for SockInner {
     fn drop(&mut self) {
         match &mut self.kind {
             SockKind::Connected(stream, my_end) => {
-                stream.opened[*my_end]
+                let prev = stream.opened[*my_end]
                     .fetch_sub(1, core::sync::atomic::Ordering::Release);
+                crate::dprintln!(
+                    "[uxdrop] st={:#x} end={} opened_prev={} pid={}",
+                    Arc::as_ptr(stream) as usize,
+                    *my_end,
+                    prev,
+                    crate::tasks::get_current_pid()
+                );
                 // Drain our ring buffer so buffered counts stay honest.
                 let mut q = stream.bufs[*my_end].lock();
                 q.msgs.clear();
@@ -280,6 +316,15 @@ fn listener_at(key: &[u8]) -> Option<Arc<SpinLock<SockInner>>> {
 /// Lock order: SockInner is locked and released first, then LISTENERS - the
 /// same LISTENERS -> SockInner order bind uses is never inverted. Linux:
 /// unix_release_sock -> unix_remove_socket on the last close.
+/// TEMP-DIAG: identify a connected unix socket's shared stream and end.
+pub fn unix_diag_tag(sock: &Arc<SpinLock<SockInner>>) -> Option<(usize, usize)> {
+    let g = sock.try_lock()?;
+    match &g.kind {
+        SockKind::Connected(st, e) => Some((Arc::as_ptr(st) as usize, *e)),
+        _ => None,
+    }
+}
+
 pub fn unix_socket_closed(sock: &Arc<SpinLock<SockInner>>) {
     let addr = {
         let s = sock.lock();
@@ -343,9 +388,14 @@ pub fn has_listener(path: &str) -> Option<Arc<SpinLock<SockInner>>> {
 }
 
 fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
-    let thread = crate::tasks::current_thread()?;
-    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
+    // Keep process.lock() innermost (AGENTS.md §1): drop it before
+    // taking the OpenFile lock.
+    let open_file = {
+        let thread = crate::tasks::current_thread()?;
+        let proc_tmp = thread.lock().process.clone();
+        let p = proc_tmp.lock();
+        (*p.fd_table.get(fd.max(0) as usize)?).clone()?
+    };
     match &open_file.lock().vnode {
         VNode::UnixSocket(s) => Some(s.clone()),
         _ => None,
@@ -353,9 +403,15 @@ fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
 }
 
 fn get_sock_and_file(fd: i32) -> Option<(Arc<SpinLock<SockInner>>, Arc<SpinLock<OpenFile>>)> {
-    let thread = crate::tasks::current_thread()?;
-    let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
+    // Keep process.lock() innermost (AGENTS.md §1): drop it before
+    // taking the OpenFile lock. Holding it across open_file.lock()
+    // inverted against check_fd_readiness_depth (OpenFile -> Process).
+    let open_file = {
+        let thread = crate::tasks::current_thread()?;
+        let proc_tmp = thread.lock().process.clone();
+        let p = proc_tmp.lock();
+        (*p.fd_table.get(fd.max(0) as usize)?).clone()?
+    };
     let sock = match &open_file.lock().vnode {
         VNode::UnixSocket(s) => s.clone(),
         _ => return None,
@@ -389,19 +445,60 @@ const TCP_BUF_LEN: usize = 256 * 1024;
 const UDP_PKT_COUNT: usize = 64;
 const UDP_BUF_LEN: usize = 64 * 1024;
 
+/// Pick the explicit source IPv6 address for `peer` in `netns`.
+/// smoltcp 0.14's `get_source_address_ipv6` compares `x_multicast_scope()`
+/// on unicast addresses and picks `::1` over `fec0::15` for global IPv6
+/// destinations, sending `src=::1` onto the wire. Pin the matching address
+/// explicitly so global/link-local/loopback traffic uses the right source.
+fn ipv6_source_for(
+    peer: Ipv6Address,
+    netns: &crate::fs::ns::NetNamespace,
+) -> Option<Ipv6Address> {
+    if peer == Ipv6Address::LOCALHOST {
+        return Some(Ipv6Address::LOCALHOST);
+    }
+    if !netns.is_root {
+        return None;
+    }
+    let oct = peer.octets();
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d): return the matching v4-mapped source
+    // so getsockname() satisfies glibc getaddrinfo.c's
+    // `assert(IN6_IS_ADDR_V4MAPPED(sin6->sin6_addr.s6_addr32))` (Firefox 159).
+    if oct[..10] == [0; 10] && oct[10] == 0xff && oct[11] == 0xff {
+        let (a, b, c, d) = if oct[12] == 127 {
+            (127, 0, 0, 1)
+        } else {
+            (10, 0, 2, 15)
+        };
+        return Some(Ipv6Address::from_octets([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d,
+        ]));
+    }
+    if oct[0] == 0xfe && (oct[1] & 0xc0) == 0x80 {
+        Some(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x15))
+    } else {
+        Some(Ipv6Address::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x15))
+    }
+}
+
 /// Local listen endpoint for an implicit UDP bind toward `peer`: pin
 /// the loopback source for loopback destinations. smoltcp 0.11 v4
 /// source selection is first-address-wins and dst-blind, so an
 /// unspecified bind would pick eth0's 10.0.2.15 and send the peer's
-/// loopback replies to the wire; ::1 gets the same pin.
-fn implicit_bind_endpoint(peer: IpAddress, port: u16) -> IpListenEndpoint {
+/// loopback replies to the wire; IPv6 pins via `ipv6_source_for`.
+fn implicit_bind_endpoint(
+    peer: IpAddress,
+    port: u16,
+    netns: &crate::fs::ns::NetNamespace,
+) -> IpListenEndpoint {
     match peer {
         IpAddress::Ipv4(ip) if ip.is_loopback() => {
             IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), port).into()
         }
-        IpAddress::Ipv6(ip) if ip == Ipv6Address::LOCALHOST => {
-            IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), port).into()
-        }
+        IpAddress::Ipv6(ip) => match ipv6_source_for(ip, netns) {
+            Some(src) => IpEndpoint::new(IpAddress::Ipv6(src), port).into(),
+            None => port.into(),
+        },
         _ => port.into(),
     }
 }
@@ -1206,7 +1303,7 @@ pub fn udp_write(udp: &Arc<SpinLock<UdpInner>>, buf: &[u8], nonblock_flag: bool)
                 if !sock.is_open() {
                     let port = NEXT_EPHEMERAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     let port = if port == 0 { 49152 } else { port };
-                    if sock.bind(implicit_bind_endpoint(peer.0, port)).is_err() {
+                    if sock.bind(implicit_bind_endpoint(peer.0, port, &netns)).is_err() {
                         return Err(EINVAL);
                     }
                 }
@@ -1259,7 +1356,7 @@ pub fn inet_readiness(inet: &Arc<SpinLock<InetInner>>) -> u32 {
     // lock then calls readiness). Lock order is SOCKETS -> InetInner, so the
     // listener pool is copied out first (fixed array, no allocation) and the
     // inner lock released before SOCKETS is taken.
-    let (mut pool, pool_len, is_listener, shut_rd, shut_wr, rd_drain, netns) = {
+    let (pool, pool_len, is_listener, shut_rd, shut_wr, rd_drain, netns) = {
         match inet.try_lock() {
             Some(g) => {
                 // 1 primary + up to 16 spares, matching sys_listen.
@@ -2062,6 +2159,7 @@ pub fn sys_listen(fd: u64, backlog: i32) -> u64 {
 /// 42
 pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
     // TEMP-DIAG (ffspin): rate-limited connect trace; REMOVE after diagnosis.
+    #[cfg(feature = "trace_syscalls")]
     {
         let cpid = crate::tasks::get_current_pid();
         if cpid == 5 || cpid == 8 || cpid == 10 {
@@ -2121,9 +2219,10 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
             IpAddress::Ipv4(ipv4) if ipv4.is_loopback() => {
                 IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), local_port).into()
             }
-            IpAddress::Ipv6(ipv6) if ipv6 == Ipv6Address::LOCALHOST => {
-                IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), local_port).into()
-            }
+            IpAddress::Ipv6(ipv6) => match ipv6_source_for(ipv6, &netns) {
+                Some(src) => IpEndpoint::new(IpAddress::Ipv6(src), local_port).into(),
+                None => local_port.into(),
+            },
             _ => local_port.into(),
         };
 
@@ -3620,7 +3719,7 @@ pub fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest_addr: u64, addr_
                         // Bind an ephemeral port on first use.
                         let port = NEXT_EPHEMERAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         let port = if port == 0 { 49152 } else { port };
-                        if sock.bind(implicit_bind_endpoint(peer.0, port)).is_err() {
+                        if sock.bind(implicit_bind_endpoint(peer.0, port, &netns)).is_err() {
                             return EINVAL;
                         }
                     }
@@ -4092,6 +4191,22 @@ fn sock_read_inner(
     peek: bool,
 ) -> Result<(usize, usize), u64> {
     let _span = crate::prof::span(crate::prof::P::UnixRecv);
+    let diag_pid = crate::tasks::get_current_pid();
+    // TEMP-DIAG (mojo read-entry): log every sock_read_inner call.
+    static UE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if UE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4000 {
+        let (stp, end) = {
+            let s = sock.lock();
+            match &s.kind {
+                crate::syscalls::net::SockKind::Connected(st, e) => (Arc::as_ptr(st) as usize, *e),
+                _ => (0, 99usize),
+            }
+        };
+        crate::dprintln!(
+            "[uxread-entry] pid={} st={:#x} end={} nonblock={} peek={}",
+            diag_pid, stp, end, nonblock, peek
+        );
+    }
     let deadline = sock_deadline_us(sock.lock().rcvtimeo_us);
     loop {
         {
@@ -4154,14 +4269,22 @@ fn sock_read_inner(
                         head = (head + chunk) % RING_BUF_SIZE;
                         read += chunk;
                     }
+                    let mut mo_r_off = 0u64;
+                    let mut mo_r_hash = 0u64;
+                    let mut mo_consumed = 0usize;
                     if !peek {
                         let consume = if is_dgram { msg_len } else { n };
                         // `head` advanced by n; skip the discarded
                         // datagram tail too.
                         q.head = (head + (consume - n)) % RING_BUF_SIZE;
                         q.count -= consume;
+                        mo_r_off = q.rd_off;
+                        q.rd_off += consume as u64;
+                        q.rd_hash = fnv1a64(q.rd_hash, &buf[..n]);
+                        mo_r_hash = q.rd_hash;
+                        mo_consumed = consume;
                         // Advance the front message; pop when fully consumed.
-                        if let Some(mut m) = q.msgs.front_mut() {
+                        if let Some(m) = q.msgs.front_mut() {
                             m.len -= consume;
                             if m.len == 0 {
                                 q.msgs.pop_front();
@@ -4171,11 +4294,42 @@ fn sock_read_inner(
                             .fetch_sub(consume, core::sync::atomic::Ordering::Release);
                         q.out_gen += 1;
                     }
-                    let do_log = crate::tasks::current_thread()
-                        .map(|t| crate::tasks::thread_process(&t).lock().pid).unwrap_or(0) == 3;
+                    if false && mo_consumed > 0 && !peek && mo_diag_pid() {
+                        static MOR: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if MOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60000 {
+                            crate::dprintln!(
+                                "[mo] R pid={} st={:#x} dir={} off={} n={} h={:#018x} b={:02x?}",
+                                diag_pid, Arc::as_ptr(&stream) as usize, my_end, mo_r_off, n,
+                                mo_r_hash, &buf[..n.min(20)]
+                            );
+                        }
+                    }
+                    let do_log = diag_pid == 3;
+                    // TEMP-DIAG (network-service launch): unix stream enqueue/dequeue
+                    // on endpoint pids 4 (browser) and TRACE_NET_PID.
+                    let np = crate::syscalls::TRACE_NET_PID
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    let do_ux = diag_pid == 4 || (np != 0 && diag_pid == np);
                     let n_log = n;
                     drop(q);
                     drop(s);
+                    if do_ux {
+                        static UR: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if UR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20000 {
+                            crate::dprintln!(
+                                "[uxrd] pid={} st={:#x} end={} n={} msg_len={} peek={} prev={:02x?}",
+                                diag_pid,
+                                Arc::as_ptr(&stream) as usize,
+                                my_end,
+                                n,
+                                msg_len,
+                                peek,
+                                &buf[..n.min(24)]
+                            );
+                        }
+                    }
                     // A writer that found the ring full parked on PipeWait.
                     // Draining is what makes room, so this is its wake-up; a
                     // blocking write larger than the ring (sendfile) never
@@ -4194,10 +4348,45 @@ fn sock_read_inner(
             if stream.peer_write_closed(my_end)
                 || stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire) & 1 != 0
             {
+                static UE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if UE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
+                    let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+                    crate::dprintln!(
+                        "[uxeof] pid={} tid={} st={:#x} end={} via=read peer_open={} self_shut={} peer_shut={}",
+                        diag_pid, tid, Arc::as_ptr(&stream) as usize, my_end,
+                        stream.peer_open(my_end) as u8,
+                        stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire),
+                        stream.shutdown[my_end ^ 1].load(core::sync::atomic::Ordering::Acquire)
+                    );
+                }
                 return Ok((0, 0));
             }
         }
         if nonblock || sock_timeout_expired(deadline) {
+            // TEMP-DIAG (mojo lost-wake): traced reader about to EAGAIN/park;
+            // show which unix stream+end so we can pair it against the peer's
+            // write side and detect an end/fd mismatch. REMOVE after diagnosis.
+            let np = crate::syscalls::TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+            let p = crate::tasks::get_current_pid();
+            if p == 4 || (np != 0 && p == np) {
+                static NS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                let (stp, end, qsz) = {
+                    let s = sock.lock();
+                    match &s.kind {
+                        crate::syscalls::net::SockKind::Connected(st, e) => {
+                            let c = st.bufs[*e].lock().count;
+                            (Arc::as_ptr(st) as usize, *e, c)
+                        }
+                        _ => (0, 99usize, 0usize),
+                    }
+                };
+                if NS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
+                    crate::dprintln!(
+                        "[uxpark] pid={} st={:#x} end={} myq={} nb={} -> EAGAIN/PARK",
+                        p, stp, end, qsz, nonblock
+                    );
+                }
+            }
             return Err(EAGAIN);
         }
         if deadline == u64::MAX {
@@ -4266,7 +4455,21 @@ fn unix_stream_send_chunk(
     buf: &[u8],
     fds: &mut Option<Vec<Arc<SpinLock<OpenFile>>>>,
 ) -> Result<usize, u64> {
+    let diag_pid = crate::tasks::get_current_pid();
+    let diag_np = crate::syscalls::TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+    let diag_ux = diag_pid == 4 || (diag_np != 0 && diag_pid == diag_np);
     if unix_send_peer_closed(stream, my_end) {
+        static UEP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if UEP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
+            let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+            crate::dprintln!(
+                "[uxepipe] pid={} tid={} st={:#x} end={} peer_open={} self_shut={} peer_shut={}",
+                diag_pid, tid, Arc::as_ptr(stream) as usize, my_end,
+                stream.peer_open(my_end) as u8,
+                stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire),
+                stream.shutdown[my_end ^ 1].load(core::sync::atomic::Ordering::Acquire)
+            );
+        }
         return Err(super::EPIPE);
     }
     let sender_cred = current_ucred();
@@ -4283,7 +4486,18 @@ fn unix_stream_send_chunk(
                 q.in_gen += 1;
                 stream.buffered[peer]
                     .store(q.count, core::sync::atomic::Ordering::Release);
+                let fdonly_n = q.msgs.back().map_or(0, |m| m.fds.len());
                 drop(q);
+                if diag_ux {
+                    static UW0: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if UW0.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20000 {
+                        crate::dprintln!(
+                            "[uxwr] pid={} st={:#x} end={} n=0 nfds={} fdonly=1",
+                            diag_pid, Arc::as_ptr(stream) as usize, my_end, fdonly_n
+                        );
+                    }
+                }
                 crate::tasks::wake_pipe_waiters();
                 wake_socket_id(unix_wake_id(stream, peer));
             }
@@ -4310,11 +4524,44 @@ fn unix_stream_send_chunk(
         Some(v) => core::mem::take(v),
         None => Vec::new(),
     };
+    let nfds = chunk_fds.len();
     q.msgs.push_back(RingMsg { len: n, fds: chunk_fds, cred: sender_cred });
     q.in_gen += 1;
+    let mo_w_off = q.wr_off;
+    q.wr_off += n as u64;
+    q.wr_hash = fnv1a64(q.wr_hash, &buf[..n]);
+    let mo_w_hash = q.wr_hash;
     stream.buffered[peer]
         .store(q.count, core::sync::atomic::Ordering::Release);
     drop(q);
+    // TEMP-DIAG (mojo stream integrity): per-chunk write hash.
+    if false && mo_diag_pid() {
+        static MOW: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        if MOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60000 {
+            crate::dprintln!(
+                "[mo] W pid={} st={:#x} dir={} off={} n={} nfds={} h={:#018x} b={:02x?}",
+                diag_pid, Arc::as_ptr(stream) as usize, peer, mo_w_off, n, nfds,
+                mo_w_hash, &buf[..n.min(20)]
+            );
+        }
+    }
+    // TEMP-DIAG (network-service launch): unix stream enqueue trace.
+    if false && diag_ux {
+        static UW: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        if UW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20000 {
+            crate::dprintln!(
+                "[uxwr] pid={} st={:#x} end={} n={} nfds={} prev={:02x?}",
+                diag_pid,
+                Arc::as_ptr(stream) as usize,
+                my_end,
+                n,
+                nfds,
+                &buf[..n.min(24)]
+            );
+        }
+    }
     crate::tasks::wake_pipe_waiters();
     wake_socket_id(unix_wake_id(stream, peer));
     Ok(n)
@@ -4632,6 +4879,18 @@ pub fn wake_socket_id(id: u64) {
     // recheck pop_back (unwrap panic + lost wakeup).
     let _sched_guard = crate::tasks::SCHEDULER.lock();
     let Some(entry) = socket_wq_lookup(id) else { return };
+    // TEMP-DIAG (mojo drain): log targeted socket wakes for traced pids.
+    let np = crate::syscalls::TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+    let p = crate::tasks::get_current_pid();
+    if p == 4 || (np != 0 && p == np) {
+        static UXW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if UXW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
+            crate::dprintln!(
+                "[uxwake] pid={} id={:#x} stream={} end={} odd={}",
+                p, id, id & !1, (id >> 1) & 1, id & 1
+            );
+        }
+    }
     wake_sock_entry(&entry);
 }
 
@@ -4935,7 +5194,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                             if !sock2.is_open() {
                                 let port = NEXT_EPHEMERAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                                 let port = if port == 0 { 49152 } else { port };
-                                if sock2.bind(implicit_bind_endpoint(peer.0, port)).is_err() {
+                                if sock2.bind(implicit_bind_endpoint(peer.0, port, &netns)).is_err() {
                                     return EINVAL;
                                 }
                             }
@@ -5592,10 +5851,15 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                 let l = unsafe {
                     *(iov.wrapping_add(i as u64 * 16).wrapping_add(8) as *const u64)
                 } as usize;
-                let cap = if b == 0 || l == 0 {
+                let cap = if l == 0 {
                     0
+                } else if b == 0 {
+                    return super::EFAULT;
                 } else {
-                    writable_prefix(b, l).unwrap_or(0)
+                    match writable_prefix(b, l) {
+                        Some(n) => n,
+                        None => return super::EFAULT,
+                    }
                 };
                 caps.push((cap, l));
             }
@@ -5683,6 +5947,13 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                         0,
                     );
                 }
+                #[cfg(feature = "diag")]
+                if written == 0 && (flags as i32 & MSG_TRUNC == 0 || msg.is_empty()) {
+                    crate::dprintln!(
+                        "[nl-msg-zero] fd={} proto={} flags={:#x} msg_len={} iovlen={} caps={:?}",
+                        fd, proto, flags, msg.len(), iovlen, caps
+                    );
+                }
                 return if flags as i32 & MSG_TRUNC != 0 {
                     msg.len() as u64
                 } else {
@@ -5713,6 +5984,8 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     }
     loop {
         let (mut written, mut fds, mut eof) = (0, Vec::new(), false);
+        let mut ux_recv_log: Option<(usize, usize, usize)> = None;
+        let mut mo_r_info: Option<(u64, usize, u64, [u8; 16], usize)> = None;
         let mut msg_cred: Option<(u32, u32, u32)> = None;
         let mut truncated = false;
         let mut consumed_zero = false;
@@ -5770,10 +6043,13 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                     // (once) only by a consuming read below, so MSG_PEEK
                     // never installs fds and partial reads never redeliver.
                     fds = Vec::new();
-                    let mut to_read = front.len;
+                    let to_read = front.len;
                     let mut head = q.head;
                     written = 0;
                     let mut faulted = false;
+                    let mut mo_hash = q.rd_hash;
+                    let mut mo_head = [0u8; 16];
+                    let mut mo_head_len = 0usize;
                     for (i, &(cap, l)) in iov_caps.iter().enumerate() {
                         if written >= to_read {
                             break;
@@ -5796,9 +6072,16 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
                                     q.buf[h..h + chunk].as_ptr(),
-                                    b as *mut u8,
+                                    (b as *mut u8).add(copied),
                                     chunk,
                                 );
+                            }
+                            mo_hash = fnv1a64(mo_hash, &q.buf[h..h + chunk]);
+                            if mo_head_len < 16 {
+                                let t = (16 - mo_head_len).min(chunk);
+                                mo_head[mo_head_len..mo_head_len + t]
+                                    .copy_from_slice(&q.buf[h..h + t]);
+                                mo_head_len += t;
                             }
                             h = (h + chunk) % RING_BUF_SIZE;
                             copied += chunk;
@@ -5837,10 +6120,21 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                             q.head = head;
                         }
                         q.count -= consume;
+                        if consume > 0 && !peek {
+                            ux_recv_log = Some((Arc::as_ptr(&stream) as usize, my_end, consume));
+                        }
+                        if consume > 0 && !peek {
+                            let off = q.rd_off;
+                            q.rd_off += consume as u64;
+                            q.rd_hash = mo_hash;
+                            if !is_dgram {
+                                mo_r_info = Some((off, consume, q.rd_hash, mo_head, mo_head_len));
+                            }
+                        }
                         // Advance front message(s); pop when fully consumed.
                         let mut remaining = consume;
                         while remaining > 0 {
-                            if let Some(mut m) = q.msgs.front_mut() {
+                            if let Some(m) = q.msgs.front_mut() {
                                 // First consuming read of this message takes
                                 // its fds (exactly once); later partial reads
                                 // see an empty list.
@@ -5897,6 +6191,17 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             {
                 // EOF once drained (queued data is handled above):
                 // peer gone / peer SHUT_WR / own SHUT_RD.
+                static UE2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if UE2.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
+                    let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+                    crate::dprintln!(
+                        "[uxeof] pid={} tid={} st={:#x} end={} via=recvmsg peer_open={} self_shut={} peer_shut={}",
+                        crate::tasks::get_current_pid(), tid, Arc::as_ptr(&stream) as usize, my_end,
+                        stream.peer_open(my_end) as u8,
+                        stream.shutdown[my_end].load(core::sync::atomic::Ordering::Acquire),
+                        stream.shutdown[my_end ^ 1].load(core::sync::atomic::Ordering::Acquire)
+                    );
+                }
                 fds = Vec::new();
                 written = 0;
                 eof = true;
@@ -5907,6 +6212,35 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             }
         }
 
+        if let Some((off, n, h, head, head_len)) = mo_r_info {
+            if false && mo_diag_pid() {
+                static MOR2: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if MOR2.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60000 {
+                    crate::dprintln!(
+                        "[mo] R pid={} st={:#x} dir={} off={} n={} nfds={} h={:#018x} b={:02x?}",
+                        crate::tasks::get_current_pid(),
+                        ux_recv_log.map(|x| x.0).unwrap_or(0),
+                        ux_recv_log.map(|x| x.1).unwrap_or(99),
+                        off, n, fds.len(), h, &head[..head_len]
+                    );
+                }
+            }
+        }
+        if let Some((st_addr, end, consume)) = ux_recv_log {
+            let np = crate::syscalls::TRACE_NET_PID.load(core::sync::atomic::Ordering::Relaxed);
+            let p = crate::tasks::get_current_pid();
+            if false && (p == 4 || (np != 0 && p == np)) {
+                static UXM: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if UXM.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20000 {
+                    crate::dprintln!(
+                        "[uxrd-msg] pid={} st={:#x} end={} n={} written={}",
+                        p, st_addr, end, consume, written
+                    );
+                }
+            }
+        }
         if !peek && written > 0 {
             crate::tasks::wake_pipe_waiters();
         }
@@ -6672,7 +7006,20 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
     const IPV6_LEAVE_GROUP: u64 = 21;
     const IP_TOS: u64 = 1;
     const IP_TTL: u64 = 2;
+    const IP_RECVERR: u64 = 11;
+    const IPV6_RECVERR: u64 = 25;
     const ENOBUFS: u64 = (-105i64) as u64;
+    if level == IPPROTO_IP && optname == IP_RECVERR {
+        // glibc res_send sets IP_RECVERR on DNS UDP sockets and aborts
+        // immediately on ENOPROTOOPT (breaking getaddrinfo/curl). Accept
+        // the option; smoltcp does not surface an ICMP error queue so
+        // MSG_ERRQUEUE simply stays empty (EAGAIN).
+        let _val = match read_opt_int(optval, optlen) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        return 0;
+    }
     if level == IPPROTO_IP && (optname == IP_TOS || optname == IP_TTL) {
         let val = match read_opt_int(optval, optlen) {
             Ok(v) => v,
@@ -6739,6 +7086,13 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
         return EOPNOTSUPP;
     }
     if level == IPPROTO_IPV6 {
+        if optname == IPV6_RECVERR {
+            let _val = match read_opt_int(optval, optlen) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            return 0;
+        }
         if optname == 67 {
             // IPV6_TCLASS mirrors IP_TOS.
             let val = match read_opt_int(optval, optlen) {
@@ -7004,6 +7358,12 @@ pub fn sys_shutdown(fd: u64, how: u64) -> u64 {
             let mut s = sock.lock();
             match &mut s.kind {
                 SockKind::Connected(stream, my_end) => {
+                    let tid = crate::tasks::current_thread().map(|t| t.lock().id).unwrap_or(0);
+                    crate::dprintln!(
+                        "[uxshut] pid={} tid={} fd={} how={} st={:#x} end={}",
+                        crate::tasks::get_current_pid(), tid, fd, how,
+                        Arc::as_ptr(stream) as usize, *my_end
+                    );
                     match how {
                         0 => {
                             stream.shutdown[*my_end].fetch_or(1, core::sync::atomic::Ordering::Release);
@@ -7067,9 +7427,9 @@ pub fn sys_getsockname(fd: u64, addr: u64, addrlen: u64) -> u64 {
     }
     // UDP: report the socket's real bound endpoint, in its family form.
     if let Some(udp) = get_udp(fd as i32) {
-        let (family, handle, icmp, netns) = {
+        let (family, handle, icmp, netns, peer) = {
             let u = udp.lock();
-            (u.family, u.handle, u.icmp, Arc::clone(&u.netns))
+            (u.family, u.handle, u.icmp, Arc::clone(&u.netns), *u.peer.lock())
         };
         let max_len = unsafe { *(addrlen as *const u32) } as usize;
         if addr != 0 && max_len >= 2 {
@@ -7083,7 +7443,25 @@ pub fn sys_getsockname(fd: u64, addr: u64, addrlen: u64) -> u64 {
                     lep = set.get::<smoltcp::socket::udp::Socket>(handle).endpoint();
                 }
             }
-            let ep = IpEndpoint::new(lep.addr.unwrap_or_else(|| unspec_addr(family)), lep.port);
+            // A connected UDP socket may have no smoltcp local address yet
+            // (UDP connect() only records `peer`, and implicit_bind_endpoint
+            // leaves non-loopback IPv4 unspecified). Resolve the route source
+            // from `peer` so getsockname() on AF_INET6 v4-mapped sockets
+            // returns ::ffff:a.b.c.d instead of :: (glibc getaddrinfo.c
+            // asserts IN6_IS_ADDR_V4MAPPED).
+            let local_addr = lep.addr.unwrap_or_else(|| match peer {
+                Some((IpAddress::Ipv4(ip), _)) if ip.is_loopback() => {
+                    IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1))
+                }
+                Some((IpAddress::Ipv4(_), _)) if netns.is_root => {
+                    IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 15))
+                }
+                Some((IpAddress::Ipv6(ip), _)) => ipv6_source_for(ip, &netns)
+                    .map(IpAddress::Ipv6)
+                    .unwrap_or_else(|| unspec_addr(family)),
+                _ => unspec_addr(family),
+            });
+            let ep = IpEndpoint::new(local_addr, lep.port);
             let _ = write_inet_sockaddr(addr, addrlen, family, ep);
         }
         return 0;

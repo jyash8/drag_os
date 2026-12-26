@@ -29,7 +29,7 @@ use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::{vnode_cache_id, OpenFile, VNode};
 use crate::memory::dsocache;
 use crate::memory::space::{
-    demand_paging_fault_use_frame, demand_paging_fault_with_source, mark_cow, try_lock_spin,
+    demand_paging_fault_use_frame, demand_paging_fault_with_source, mark_cow,
     unmap_user_range,
 };
 use crate::memory::vma::{Vma, VmaKind, MAP_PRIVATE};

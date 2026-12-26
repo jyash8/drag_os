@@ -110,7 +110,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
         // socket — activity on any other watched socket never woke
         // the thread (Firefox PR_Poll stall, audit-ffstall Rank 1).
         let mut socket_watches: alloc::vec::Vec<(u64, crate::syscalls::net::PollSockKind, u32)> = alloc::vec::Vec::new();
-        let mut push_watch = |watches: &mut alloc::vec::Vec<(u64, crate::syscalls::net::PollSockKind, u32)>, w: (u64, crate::syscalls::net::PollSockKind, u32)| {
+        let push_watch = |watches: &mut alloc::vec::Vec<(u64, crate::syscalls::net::PollSockKind, u32)>, w: (u64, crate::syscalls::net::PollSockKind, u32)| {
             if let Some(existing) = watches.iter_mut().find(|(id, _, _)| *id == w.0) {
                 existing.2 |= w.2;
             } else {
@@ -644,7 +644,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
             } else {
                 // Record baseline before parking (lost-wakeup closure in
                 // the IoWait park branch compares IO_WAKE_SEQ).
-                if let Some(mut t) = crate::tasks::current_thread() {
+                if let Some(t) = crate::tasks::current_thread() {
                     t.lock().pipe_seq_baseline = crate::tasks::IO_WAKE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
                     crate::tasks::set_current_thread(Some(t));
                 }

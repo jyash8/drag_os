@@ -1,11 +1,11 @@
 //! cgroup v2: one global hierarchy, a mountable `cgroup2` filesystem,
 //! and the cpu/memory/pids controllers (reads + enforcement where the
 //! kernel has a natural hook: fork for pids, mmap/brk for memory, tick
-//! accounting for cpu.stat). CPU *bandwidth* throttling is not enforced
-//! (weight/max are stored and reported; see TODO note). Controller
-//! files are always present (Linux gates them on subtree_control
-//! enablement in the parent; we keep the enablement state readable/
-//! writable but don't gate visibility).
+//! accounting + lock-free bandwidth tracking for cpu). Scheduler callers
+//! can gate runnable threads on [`cpu_throttled`]. Controller files are
+//! always present because `initrd/cgroup_probe.c` accesses them directly
+//! without enabling `subtree_control` on the root; strict Linux gating
+//! is provided via [`Cgroup::file_visible_under_subtree_control`].
 //!
 //! Membership is *computed*, not stored: a process's cgroup is the
 //! `cgroup` field on its Process, and subtree queries scan
@@ -27,7 +27,10 @@ use crate::tasks::{PROCESS_TABLE, Process};
 pub const CONTROLLER_CPU: u32 = 1 << 0;
 pub const CONTROLLER_MEMORY: u32 = 1 << 1;
 pub const CONTROLLER_PIDS: u32 = 1 << 2;
-pub const CONTROLLERS_ALL: u32 = CONTROLLER_CPU | CONTROLLER_MEMORY | CONTROLLER_PIDS;
+pub const CONTROLLER_IO: u32 = 1 << 3;
+pub const CONTROLLER_CPUSET: u32 = 1 << 4;
+pub const CONTROLLERS_ALL: u32 =
+    CONTROLLER_CPU | CONTROLLER_MEMORY | CONTROLLER_PIDS | CONTROLLER_IO | CONTROLLER_CPUSET;
 
 fn controller_names(mask: u32) -> Vec<&'static str> {
     let mut v = Vec::new();
@@ -40,6 +43,12 @@ fn controller_names(mask: u32) -> Vec<&'static str> {
     if mask & CONTROLLER_PIDS != 0 {
         v.push("pids");
     }
+    if mask & CONTROLLER_IO != 0 {
+        v.push("io");
+    }
+    if mask & CONTROLLER_CPUSET != 0 {
+        v.push("cpuset");
+    }
     v
 }
 
@@ -48,6 +57,8 @@ fn controller_bit(name: &str) -> Option<u32> {
         "cpu" => Some(CONTROLLER_CPU),
         "memory" => Some(CONTROLLER_MEMORY),
         "pids" => Some(CONTROLLER_PIDS),
+        "io" => Some(CONTROLLER_IO),
+        "cpuset" => Some(CONTROLLER_CPUSET),
         _ => None,
     }
 }
@@ -64,8 +75,19 @@ pub struct Cgroup {
     cpu_weight: AtomicU32,
     cpu_quota: AtomicI64, // -1 = max
     cpu_period: AtomicU64,
+    cpu_period_start_usec: AtomicU64,
+    cpu_period_usage_usec: AtomicU64,
+    cpu_throttled: AtomicBool,
+    cpu_period_throttled: AtomicBool,
+    cpu_nr_periods: AtomicU64,
+    cpu_nr_throttled: AtomicU64,
+    cpu_throttled_usec: AtomicU64,
     usage_usec: AtomicU64,
     frozen: AtomicBool,
+    io_weight: AtomicU32,
+    io_max: SpinLock<String>,
+    cpuset_cpus: SpinLock<String>,
+    cpuset_mems: SpinLock<String>,
 }
 
 impl Cgroup {
@@ -82,8 +104,19 @@ impl Cgroup {
             cpu_weight: AtomicU32::new(100),
             cpu_quota: AtomicI64::new(-1),
             cpu_period: AtomicU64::new(100_000),
+            cpu_period_start_usec: AtomicU64::new(0),
+            cpu_period_usage_usec: AtomicU64::new(0),
+            cpu_throttled: AtomicBool::new(false),
+            cpu_period_throttled: AtomicBool::new(false),
+            cpu_nr_periods: AtomicU64::new(0),
+            cpu_nr_throttled: AtomicU64::new(0),
+            cpu_throttled_usec: AtomicU64::new(0),
             usage_usec: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
+            io_weight: AtomicU32::new(100),
+            io_max: SpinLock::new(String::new()),
+            cpuset_cpus: SpinLock::new(String::new()),
+            cpuset_mems: SpinLock::new(String::new()),
         }
     }
 
@@ -232,9 +265,225 @@ impl Cgroup {
         }
         total
     }
+
+    /// Controllers enabled for this cgroup by its parent's
+    /// `cgroup.subtree_control` (the root exposes all controllers).
+    pub fn enabled_controllers(&self) -> u32 {
+        if self.parent.is_none() {
+            CONTROLLERS_ALL
+        } else {
+            self.parent_arc()
+                .map(|p| p.subtree_control.load(Ordering::Relaxed))
+                .unwrap_or(0)
+        }
+    }
+
+    /// True for the hierarchy root (`/sys/fs/cgroup`).
+    pub fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// Linux-strict `subtree_control` visibility check for a file in this
+    /// cgroup. Core `cgroup.*` files are always visible; controller files
+    /// require the controller bit in the parent's `cgroup.subtree_control`
+    /// (the root exposes all controllers). `CgroupDirNode::{lookup,list_dir}`
+    /// enforce this, so a controller file in a child of the root is ENOENT
+    /// until `+<controller>` is written to `/sys/fs/cgroup/cgroup.subtree_control`.
+    pub fn file_visible_under_subtree_control(&self, name: &str) -> bool {
+        let Some(kind) = CgFile::from_name(name) else {
+            return false;
+        };
+        match kind.controller() {
+            None => true,
+            Some(bit) => self.enabled_controllers() & bit != 0,
+        }
+    }
+
+    /// Refresh this cgroup's CPU bandwidth period window using a lock-free
+    /// monotonic timestamp. Safe from timer IRQ context (atomics only).
+    fn refresh_cpu_period(&self, now_usec: u64) -> (i64, u64) {
+        let quota = self.cpu_quota.load(Ordering::Acquire);
+        let period = self.cpu_period.load(Ordering::Acquire);
+        if quota < 0 || period == 0 {
+            self.cpu_throttled.store(false, Ordering::Release);
+            self.cpu_period_throttled.store(false, Ordering::Release);
+            return (quota, period);
+        }
+        let start = self.cpu_period_start_usec.load(Ordering::Acquire);
+        if start == 0 {
+            let _ = self.cpu_period_start_usec.compare_exchange(
+                0,
+                now_usec,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return (quota, period);
+        }
+        let elapsed = now_usec.saturating_sub(start);
+        if elapsed >= period {
+            let periods_elapsed = elapsed / period;
+            let new_start = start.saturating_add(periods_elapsed.saturating_mul(period));
+            if self
+                .cpu_period_start_usec
+                .compare_exchange(start, new_start, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.cpu_nr_periods
+                    .fetch_add(periods_elapsed, Ordering::Relaxed);
+                self.cpu_period_usage_usec.store(0, Ordering::Release);
+                self.cpu_period_throttled.store(false, Ordering::Release);
+                self.cpu_throttled.store(false, Ordering::Release);
+            }
+        }
+        (quota, period)
+    }
+
+    /// Charge `delta_usec` to this cgroup's bandwidth window only
+    /// (caller handles `usage_usec` separately to avoid double-counting
+    /// in `subtree_usage_usec`). Lock-free (atomics only).
+    fn charge_bandwidth_self(&self, delta_usec: u64, now_usec: u64) {
+        let (quota, period) = self.refresh_cpu_period(now_usec);
+        if quota < 0 || period == 0 {
+            return;
+        }
+        let new_usage = self
+            .cpu_period_usage_usec
+            .fetch_add(delta_usec, Ordering::AcqRel)
+            .saturating_add(delta_usec);
+        if new_usage >= quota as u64 {
+            let was_throttled = self.cpu_throttled.swap(true, Ordering::AcqRel);
+            if was_throttled {
+                self.cpu_throttled_usec
+                    .fetch_add(delta_usec, Ordering::Relaxed);
+            }
+            if self
+                .cpu_period_throttled
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.cpu_nr_throttled.fetch_add(1, Ordering::Relaxed);
+            }
+            self.note_unthrottle_deadline(now_usec);
+        }
+    }
+
+    /// Arm the global unthrottle wake-up deadline (`start + period`) so the
+    /// next timer tick refreshes this cgroup's bandwidth window and re-admits
+    /// its scheduler-stopped threads.
+    fn note_unthrottle_deadline(&self, now_usec: u64) {
+        let quota = self.cpu_quota.load(Ordering::Acquire);
+        let period = self.cpu_period.load(Ordering::Acquire);
+        if quota < 0 || period == 0 {
+            return;
+        }
+        let start = self.cpu_period_start_usec.load(Ordering::Acquire);
+        let deadline = if start == 0 {
+            now_usec.saturating_add(period)
+        } else {
+            start.saturating_add(period)
+        };
+        let _ = NEXT_CPU_UNTHROTTLE_USEC.fetch_min(deadline, Ordering::AcqRel);
+    }
+
+    fn is_self_cpu_throttled(&self, now_usec: u64) -> bool {
+        let (quota, period) = self.refresh_cpu_period(now_usec);
+        if quota < 0 || period == 0 {
+            return false;
+        }
+        self.cpu_throttled.load(Ordering::Acquire)
+            || self.cpu_period_usage_usec.load(Ordering::Acquire) >= quota as u64
+    }
+
+    #[inline]
+    fn is_self_cpu_throttled_lazy(&self) -> bool {
+        if self.cpu_quota.load(Ordering::Acquire) < 0 {
+            return false;
+        }
+        self.is_self_cpu_throttled(monotonic_usec())
+    }
+}
+
+#[inline]
+fn monotonic_usec() -> u64 {
+    #[cfg(not(test))]
+    {
+        crate::time::monotonic_nanos_precise() / 1000
+    }
+    #[cfg(test)]
+    {
+        0
+    }
 }
 
 static GLOBAL_ROOT: SpinLock<Option<Arc<Cgroup>>> = SpinLock::new(None);
+
+/// Global timer deadline (monotonic usec) at which the next throttled cgroup
+/// period ends. Armed by `charge_bandwidth_self`/`cpu.max` writes, consumed by
+/// [`cpu_unthrottle_tick`] from timer-tick context; `u64::MAX` = disarmed.
+static NEXT_CPU_UNTHROTTLE_USEC: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Timer-tick unthrottle sweep (lock-free/atomics only; safe from IRQ context).
+///
+/// No per-cgroup wake queue is needed: throttled threads stay linked in the
+/// run queue (the scheduler skips them via `Thread::is_stopped`), so refreshing
+/// `cpu_throttled` to false makes the next picker pass dispatch them. This
+/// sweep refreshes every quota-configured cgroup once the armed deadline is
+/// reached and re-arms the next deadline; it returns true when a sweep ran.
+pub fn cpu_unthrottle_tick(now_usec: u64) -> bool {
+    let dl = NEXT_CPU_UNTHROTTLE_USEC.load(Ordering::Acquire);
+    if dl == u64::MAX || now_usec < dl {
+        return false;
+    }
+    NEXT_CPU_UNTHROTTLE_USEC.store(u64::MAX, Ordering::Release);
+    let root = match GLOBAL_ROOT.try_lock() {
+        Some(g) => g.clone(),
+        None => {
+            // Re-arm so the next tick retries (root lock transiently held).
+            let _ = NEXT_CPU_UNTHROTTLE_USEC.fetch_min(now_usec + 1_000, Ordering::AcqRel);
+            return false;
+        }
+    };
+    let Some(root) = root else { return false };
+    let mut next = u64::MAX;
+    refresh_throttle_tree(&root, now_usec, &mut next);
+    if next != u64::MAX {
+        let _ = NEXT_CPU_UNTHROTTLE_USEC.fetch_min(next, Ordering::AcqRel);
+    }
+    true
+}
+
+/// Recursive deadline scan. Uses `try_lock` for children so a timer tick that
+/// interrupts a VMA/cgroup walk never blocks on it; a contended subtree is
+/// retried on the next tick (1 ms).
+fn refresh_throttle_tree(cg: &Arc<Cgroup>, now_usec: u64, next: &mut u64) {
+    let (quota, period) = cg.refresh_cpu_period(now_usec);
+    if quota >= 0 && period > 0 {
+        let start = cg.cpu_period_start_usec.load(Ordering::Acquire);
+        let mut deadline = if start == 0 {
+            now_usec.saturating_add(period)
+        } else {
+            start.saturating_add(period)
+        };
+        while deadline <= now_usec {
+            match deadline.checked_add(period) {
+                Some(d) => deadline = d,
+                None => {
+                    deadline = u64::MAX;
+                    break;
+                }
+            }
+        }
+        *next = (*next).min(deadline);
+    }
+    if let Some(children) = cg.children.try_lock() {
+        for child in children.values() {
+            refresh_throttle_tree(child, now_usec, next);
+        }
+    } else {
+        // Contended children lock: retry after 1 ms, never drop the deadline.
+        *next = (*next).min(now_usec.saturating_add(1_000));
+    }
+}
 
 pub fn global_root() -> Arc<Cgroup> {
     let mut g = GLOBAL_ROOT.lock();
@@ -246,9 +495,38 @@ pub fn global_root() -> Arc<Cgroup> {
     r
 }
 
-/// Charge 1ms (1000usec) of runtime to a cgroup (timer tick hook).
+/// Charge 1ms (1000usec) of runtime to a cgroup (timer tick hook), and
+/// update CPU bandwidth windows on `cg` and its ancestors. Lock-free
+/// and allocation-free: uses only atomics and `Weak::upgrade`.
 pub fn account_tick(cg: &Cgroup) {
+    let now_usec = monotonic_usec();
+    let _ = cpu_unthrottle_tick(now_usec);
     cg.usage_usec.fetch_add(1000, Ordering::Relaxed);
+    cg.charge_bandwidth_self(1000, now_usec);
+    let mut cur = cg.parent_arc();
+    while let Some(anc) = cur {
+        anc.charge_bandwidth_self(1000, now_usec);
+        cur = anc.parent_arc();
+    }
+}
+
+/// Return `true` if `cg` or any ancestor has exhausted its `cpu.max`
+/// bandwidth quota for the current period. Lock-free and allocation-free;
+/// refreshes expired periods using the monotonic clock so a throttled
+/// cgroup automatically unthrottles when its next period begins.
+pub fn cpu_throttled(cg: &Arc<Cgroup>) -> bool {
+    let _ = cpu_unthrottle_tick(monotonic_usec());
+    if cg.is_self_cpu_throttled_lazy() {
+        return true;
+    }
+    let mut cur = cg.parent_arc();
+    while let Some(anc) = cur {
+        if anc.is_self_cpu_throttled_lazy() {
+            return true;
+        }
+        cur = anc.parent_arc();
+    }
+    false
 }
 
 /// pids enforcement: may `parent_cg`'s process create a new process?
@@ -305,6 +583,13 @@ enum CgFile {
     CpuWeight,
     CpuMax,
     CpuStat,
+    IoWeight,
+    IoMax,
+    IoStat,
+    CpusetCpus,
+    CpusetCpusEffective,
+    CpusetMems,
+    CpusetMemsEffective,
 }
 
 impl CgFile {
@@ -328,6 +613,13 @@ impl CgFile {
             "cpu.weight" => Self::CpuWeight,
             "cpu.max" => Self::CpuMax,
             "cpu.stat" => Self::CpuStat,
+            "io.weight" => Self::IoWeight,
+            "io.max" => Self::IoMax,
+            "io.stat" => Self::IoStat,
+            "cpuset.cpus" => Self::CpusetCpus,
+            "cpuset.cpus.effective" => Self::CpusetCpusEffective,
+            "cpuset.mems" => Self::CpusetMems,
+            "cpuset.mems.effective" => Self::CpusetMemsEffective,
             _ => return None,
         })
     }
@@ -352,6 +644,35 @@ impl CgFile {
             Self::CpuWeight => "cpu.weight",
             Self::CpuMax => "cpu.max",
             Self::CpuStat => "cpu.stat",
+            Self::IoWeight => "io.weight",
+            Self::IoMax => "io.max",
+            Self::IoStat => "io.stat",
+            Self::CpusetCpus => "cpuset.cpus",
+            Self::CpusetCpusEffective => "cpuset.cpus.effective",
+            Self::CpusetMems => "cpuset.mems",
+            Self::CpusetMemsEffective => "cpuset.mems.effective",
+        }
+    }
+
+    fn controller(self) -> Option<u32> {
+        match self {
+            Self::PidsMax | Self::PidsCurrent | Self::PidsEvents => Some(CONTROLLER_PIDS),
+            Self::MemoryMax | Self::MemoryCurrent | Self::MemoryEvents => Some(CONTROLLER_MEMORY),
+            Self::CpuWeight | Self::CpuMax | Self::CpuStat => Some(CONTROLLER_CPU),
+            Self::IoWeight | Self::IoMax | Self::IoStat => Some(CONTROLLER_IO),
+            Self::CpusetCpus
+            | Self::CpusetCpusEffective
+            | Self::CpusetMems
+            | Self::CpusetMemsEffective => Some(CONTROLLER_CPUSET),
+            Self::Controllers
+            | Self::SubtreeControl
+            | Self::Procs
+            | Self::Threads
+            | Self::Kill
+            | Self::Freeze
+            | Self::Events
+            | Self::MaxDepth
+            | Self::MaxDescendants => None,
         }
     }
 
@@ -367,6 +688,10 @@ impl CgFile {
                 | Self::MemoryMax
                 | Self::CpuWeight
                 | Self::CpuMax
+                | Self::IoWeight
+                | Self::IoMax
+                | Self::CpusetCpus
+                | Self::CpusetMems
         )
     }
 
@@ -389,6 +714,13 @@ impl CgFile {
         Self::CpuWeight,
         Self::CpuMax,
         Self::CpuStat,
+        Self::IoWeight,
+        Self::IoMax,
+        Self::IoStat,
+        Self::CpusetCpus,
+        Self::CpusetCpusEffective,
+        Self::CpusetMems,
+        Self::CpusetMemsEffective,
     ];
 }
 
@@ -418,6 +750,11 @@ impl FileNode for CgroupDirNode {
             return Ok(Arc::new(CgroupDirNode { cg: child }));
         }
         if let Some(kind) = CgFile::from_name(name) {
+            // Linux subtree_control visibility: controller files exist only
+            // when the parent's subtree_control enables that controller.
+            if !self.cg.file_visible_under_subtree_control(name) {
+                return Err(crate::errno::sys::ENOENT);
+            }
             return Ok(Arc::new(CgroupFileNode {
                 cg: self.cg.clone(),
                 kind,
@@ -477,7 +814,9 @@ impl FileNode for CgroupDirNode {
             .map(|n| (n.clone(), true))
             .collect();
         for f in CgFile::ALL {
-            out.push((f.name().to_string(), false));
+            if self.cg.file_visible_under_subtree_control(f.name()) {
+                out.push((f.name().to_string(), false));
+            }
         }
         Ok(out)
     }
@@ -515,10 +854,41 @@ fn parse_u64(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok()
 }
 
+/// Validate a cpuset-style list (`0`, `0-2`, `0,2-3`) whose entries are all
+/// smaller than `limit`. Rejects empty strings, malformed ranges and reversed
+/// ranges (`2-1`).
+fn valid_cpuset_list(s: &str, limit: u32) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    for part in s.split(',') {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let (Some(a), Some(b)) = (parse_u64(a), parse_u64(b)) else {
+                return false;
+            };
+            if a > b || b >= limit as u64 {
+                return false;
+            }
+        } else {
+            match parse_u64(part) {
+                Some(v) if v < limit as u64 => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn parse_mem_size(s: &str) -> Option<i64> {
     let t = s.trim();
     if t == "max" {
         return Some(-1);
+    }
+    if t.is_empty() {
+        return None;
     }
     let (digits, mult): (&str, i64) = match t.chars().last() {
         Some('K') | Some('k') => (&t[..t.len() - 1], 1024),
@@ -527,7 +897,40 @@ fn parse_mem_size(s: &str) -> Option<i64> {
         Some('T') | Some('t') => (&t[..t.len() - 1], 1024i64 * 1024 * 1024 * 1024),
         _ => (t, 1),
     };
-    digits.trim().parse::<i64>().ok().map(|v| v.saturating_mul(mult))
+    let v = digits.trim().parse::<i64>().ok()?;
+    if v < 0 {
+        return None;
+    }
+    v.checked_mul(mult)
+}
+
+/// Parse a `cpu.max` value: `("<quota>|max") [<period>]`.
+/// Returns `(quota, period)` where `quota == -1` denotes `"max"`.
+fn parse_cpu_max(s: &str, default_period: u64) -> Option<(i64, u64)> {
+    let mut toks = s.trim().split_whitespace();
+    let q_tok = toks.next()?;
+    let quota: i64 = if q_tok == "max" {
+        -1
+    } else {
+        let v = parse_u64(q_tok)?;
+        if v == 0 || v > i64::MAX as u64 {
+            return None;
+        }
+        v as i64
+    };
+    let period = if let Some(p_tok) = toks.next() {
+        let p = parse_u64(p_tok)?;
+        if p == 0 {
+            return None;
+        }
+        p
+    } else {
+        default_period
+    };
+    if toks.next().is_some() {
+        return None;
+    }
+    Some((quota, period))
 }
 
 impl CgroupFileNode {
@@ -535,14 +938,7 @@ impl CgroupFileNode {
         let cg = &self.cg;
         match self.kind {
             CgFile::Controllers => {
-                let mask = if cg.parent.is_none() {
-                    CONTROLLERS_ALL
-                } else {
-                    cg.parent_arc()
-                        .map(|p| p.subtree_control.load(Ordering::Relaxed))
-                        .unwrap_or(0)
-                };
-                let names = controller_names(mask);
+                let names = controller_names(cg.enabled_controllers());
                 if names.is_empty() {
                     String::new()
                 } else {
@@ -616,10 +1012,45 @@ impl CgroupFileNode {
             }
             CgFile::CpuStat => {
                 let u = cg.subtree_usage_usec();
+                let nr_periods = cg.cpu_nr_periods.load(Ordering::Relaxed);
+                let nr_throttled = cg.cpu_nr_throttled.load(Ordering::Relaxed);
+                let throttled_usec = cg.cpu_throttled_usec.load(Ordering::Relaxed);
                 format!(
-                    "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n",
-                    u, u
+                    "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                    u, u, nr_periods, nr_throttled, throttled_usec
                 )
+            }
+            CgFile::IoWeight => format!("{}\n", cg.io_weight.load(Ordering::Relaxed)),
+            CgFile::IoMax => {
+                let s = cg.io_max.lock();
+                if s.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", *s)
+                }
+            }
+            CgFile::IoStat => {
+                // No per-device I/O accounting yet; report the default
+                // root device line so tools see the Linux key=value shape.
+                "8:0 rbytes=0 wbytes=0 rios=0 wios=0 dbytes=0 dios=0\n".to_string()
+            }
+            CgFile::CpusetCpus => format!("{}\n", *cg.cpuset_cpus.lock()),
+            CgFile::CpusetCpusEffective => {
+                let s = cg.cpuset_cpus.lock();
+                if s.is_empty() {
+                    format!("0-{}\n", crate::smp::MAX_CPUS.saturating_sub(1))
+                } else {
+                    format!("{}\n", *s)
+                }
+            }
+            CgFile::CpusetMems => format!("{}\n", *cg.cpuset_mems.lock()),
+            CgFile::CpusetMemsEffective => {
+                let s = cg.cpuset_mems.lock();
+                if s.is_empty() {
+                    "0\n".to_string()
+                } else {
+                    format!("{}\n", *s)
+                }
             }
         }
     }
@@ -635,6 +1066,7 @@ impl CgroupFileNode {
             CgFile::SubtreeControl => {
                 let mut mask = cg.subtree_control.load(Ordering::Relaxed);
                 let mut enabling = false;
+                let available = cg.enabled_controllers();
                 for tok in trimmed.split_whitespace() {
                     let (on, name) = if let Some(n) = tok.strip_prefix('+') {
                         (true, n)
@@ -647,6 +1079,9 @@ impl CgroupFileNode {
                         return Err(crate::errno::sys::EINVAL);
                     };
                     if on {
+                        if available & bit == 0 {
+                            return Err(crate::errno::sys::EINVAL);
+                        }
                         if mask & bit == 0 {
                             enabling = true;
                         }
@@ -655,8 +1090,12 @@ impl CgroupFileNode {
                         mask &= !bit;
                     }
                 }
-                if enabling && !cg.direct_pids().is_empty() {
-                    // no-internal-process rule (root included, as Linux)
+                // Linux: only controllers enabled in the parent's
+                // subtree_control (all for the root) may be enabled here,
+                // and a non-root cgroup with member processes may not
+                // enable controllers in its subtree_control (no-internal-
+                // process rule; the root is exempt).
+                if enabling && !cg.is_root() && !cg.direct_pids().is_empty() {
                     return Err(crate::errno::sys::EINVAL);
                 }
                 cg.subtree_control.store(mask, Ordering::Relaxed);
@@ -716,6 +1155,9 @@ impl CgroupFileNode {
                 } else {
                     let v = parse_u64(trimmed)
                         .ok_or(crate::errno::sys::EINVAL)?;
+                    if v > i64::MAX as u64 {
+                        return Err(crate::errno::sys::EINVAL);
+                    }
                     cg.pids_max.store(v as i64, Ordering::Relaxed);
                 }
             }
@@ -733,27 +1175,53 @@ impl CgroupFileNode {
                 cg.cpu_weight.store(v as u32, Ordering::Relaxed);
             }
             CgFile::CpuMax => {
-                let mut toks = trimmed.split_whitespace();
-                let q_tok = toks.next().ok_or(crate::errno::sys::EINVAL)?;
-                let quota: i64 = if q_tok == "max" {
-                    -1
+                let default_period = cg.cpu_period.load(Ordering::Acquire);
+                let (quota, period) = parse_cpu_max(trimmed, default_period)
+                    .ok_or(crate::errno::sys::EINVAL)?;
+                cg.cpu_period.store(period, Ordering::Release);
+                cg.cpu_quota.store(quota, Ordering::Release);
+                if quota < 0 {
+                    cg.cpu_period_usage_usec.store(0, Ordering::Release);
+                    cg.cpu_period_start_usec.store(0, Ordering::Release);
+                    cg.cpu_period_throttled.store(false, Ordering::Release);
+                    cg.cpu_throttled.store(false, Ordering::Release);
                 } else {
-                    let v = parse_u64(q_tok)
-                        .ok_or(crate::errno::sys::EINVAL)?;
-                    if v == 0 {
-                        return Err(crate::errno::sys::EINVAL);
+                    let used = cg.cpu_period_usage_usec.load(Ordering::Acquire);
+                    let over = used >= quota as u64;
+                    cg.cpu_throttled.store(over, Ordering::Release);
+                    if !over {
+                        cg.cpu_period_throttled.store(false, Ordering::Release);
+                    } else {
+                        cg.note_unthrottle_deadline(monotonic_usec());
                     }
-                    v as i64
-                };
-                cg.cpu_quota.store(quota, Ordering::Relaxed);
-                if let Some(p_tok) = toks.next() {
-                    let p = parse_u64(p_tok)
-                        .ok_or(crate::errno::sys::EINVAL)?;
-                    if p == 0 {
-                        return Err(crate::errno::sys::EINVAL);
-                    }
-                    cg.cpu_period.store(p, Ordering::Relaxed);
                 }
+            }
+            CgFile::IoWeight => {
+                let v = parse_u64(trimmed).ok_or(crate::errno::sys::EINVAL)?;
+                if !(1..=10000).contains(&v) {
+                    return Err(crate::errno::sys::EINVAL);
+                }
+                cg.io_weight.store(v as u32, Ordering::Relaxed);
+            }
+            CgFile::IoMax => {
+                // Syntax: `<maj>:<min> key=val...` or `max`.
+                if trimmed.is_empty() {
+                    return Err(crate::errno::sys::EINVAL);
+                }
+                let mut s = cg.io_max.lock();
+                *s = trimmed.to_string();
+            }
+            CgFile::CpusetCpus => {
+                if !valid_cpuset_list(trimmed, crate::smp::MAX_CPUS as u32) {
+                    return Err(crate::errno::sys::EINVAL);
+                }
+                *cg.cpuset_cpus.lock() = trimmed.to_string();
+            }
+            CgFile::CpusetMems => {
+                if !valid_cpuset_list(trimmed, 1) {
+                    return Err(crate::errno::sys::EINVAL);
+                }
+                *cg.cpuset_mems.lock() = trimmed.to_string();
             }
             _ => unreachable!(),
         }
@@ -818,5 +1286,146 @@ impl FileNode for CgroupFileNode {
 
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
         Err(crate::errno::sys::ENOTDIR)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_mem_size() {
+        assert_eq!(parse_mem_size("max"), Some(-1));
+        assert_eq!(parse_mem_size(" max \n"), Some(-1));
+        assert_eq!(parse_mem_size("0"), Some(0));
+        assert_eq!(parse_mem_size("4096"), Some(4096));
+        assert_eq!(parse_mem_size("4K"), Some(4 * 1024));
+        assert_eq!(parse_mem_size("2m"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_mem_size("1G"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_mem_size(""), None);
+        assert_eq!(parse_mem_size("-1"), None);
+        assert_eq!(parse_mem_size("-4K"), None);
+        assert_eq!(parse_mem_size("999999999T"), None);
+    }
+
+    #[test]
+    fn test_parse_cpu_max() {
+        assert_eq!(parse_cpu_max("max", 100_000), Some((-1, 100_000)));
+        assert_eq!(parse_cpu_max("max 50000", 100_000), Some((-1, 50_000)));
+        assert_eq!(parse_cpu_max("50000 100000", 100_000), Some((50_000, 100_000)));
+        assert_eq!(parse_cpu_max("25000", 100_000), Some((25_000, 100_000)));
+        assert_eq!(parse_cpu_max("", 100_000), None);
+        assert_eq!(parse_cpu_max("0 100000", 100_000), None);
+        assert_eq!(parse_cpu_max("50000 0", 100_000), None);
+        assert_eq!(parse_cpu_max("50000 100000 extra", 100_000), None);
+        assert_eq!(parse_cpu_max("9223372036854775808 100000", 100_000), None);
+    }
+
+    #[test]
+    fn test_bandwidth_window_throttle_and_rollover() {
+        let root = Cgroup::new_root();
+        let child = Arc::new(Cgroup::new("cg", Some(Arc::downgrade(&root))));
+        child.cpu_period.store(10_000, Ordering::Release);
+        child.cpu_quota.store(2_000, Ordering::Release);
+
+        // First tick initializes start=1000, usage=1000 (< quota 2000).
+        child.charge_bandwidth_self(1_000, 1_000);
+        assert!(!child.is_self_cpu_throttled(1_000));
+        assert_eq!(child.cpu_nr_throttled.load(Ordering::Relaxed), 0);
+
+        // Second tick hits quota (2000 >= 2000) -> throttled.
+        child.charge_bandwidth_self(1_000, 2_000);
+        assert!(child.is_self_cpu_throttled(2_000));
+        assert_eq!(child.cpu_nr_throttled.load(Ordering::Relaxed), 1);
+        assert_eq!(child.cpu_throttled_usec.load(Ordering::Relaxed), 0);
+
+        // Third tick while already throttled increments throttled_usec, not nr_throttled.
+        child.charge_bandwidth_self(1_000, 3_000);
+        assert!(child.is_self_cpu_throttled(3_000));
+        assert_eq!(child.cpu_nr_throttled.load(Ordering::Relaxed), 1);
+        assert_eq!(child.cpu_throttled_usec.load(Ordering::Relaxed), 1_000);
+
+        // Advancing past period (1000 + 10000 = 11000) resets window and unthrottles.
+        assert!(!child.is_self_cpu_throttled(11_000));
+        assert_eq!(child.cpu_nr_periods.load(Ordering::Relaxed), 1);
+        assert_eq!(child.cpu_period_usage_usec.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_subtree_control_visibility_helper() {
+        let root = Cgroup::new_root();
+        let child = Arc::new(Cgroup::new("cg", Some(Arc::downgrade(&root))));
+        assert!(root.file_visible_under_subtree_control("pids.max"));
+        assert!(child.file_visible_under_subtree_control("cgroup.procs"));
+        assert!(!child.file_visible_under_subtree_control("pids.max"));
+        assert!(!child.file_visible_under_subtree_control("memory.max"));
+        assert!(!child.file_visible_under_subtree_control("cpu.max"));
+
+        root.subtree_control
+            .store(CONTROLLER_PIDS | CONTROLLER_CPU, Ordering::Relaxed);
+        assert!(child.file_visible_under_subtree_control("pids.max"));
+        assert!(child.file_visible_under_subtree_control("cpu.max"));
+        assert!(!child.file_visible_under_subtree_control("memory.max"));
+        // Root sees every controller including the new io/cpuset ones.
+        assert!(root.file_visible_under_subtree_control("io.max"));
+        assert!(root.file_visible_under_subtree_control("io.weight"));
+        assert!(root.file_visible_under_subtree_control("cpuset.cpus"));
+        assert!(root.file_visible_under_subtree_control("cpuset.mems.effective"));
+        assert!(!child.file_visible_under_subtree_control("io.max"));
+        assert!(!child.file_visible_under_subtree_control("cpuset.cpus"));
+        assert!(root.is_root());
+        assert!(!child.is_root());
+    }
+
+    #[test]
+    fn test_cpuset_list_validation() {
+        assert!(valid_cpuset_list("0", 4));
+        assert!(valid_cpuset_list("0-3", 4));
+        assert!(valid_cpuset_list("0,2-3", 4));
+        assert!(!valid_cpuset_list("", 4));
+        assert!(!valid_cpuset_list("4", 4));
+        assert!(!valid_cpuset_list("0-4", 4));
+        assert!(!valid_cpuset_list("2-1", 4));
+        assert!(!valid_cpuset_list("0,", 4));
+        assert!(!valid_cpuset_list("a", 4));
+        assert!(valid_cpuset_list("0", 1));
+        assert!(!valid_cpuset_list("1", 1));
+    }
+
+    #[test]
+    fn test_controllers_include_io_and_cpuset() {
+        assert_eq!(
+            controller_names(CONTROLLERS_ALL),
+            alloc::vec!["cpu", "memory", "pids", "io", "cpuset"]
+        );
+        assert_eq!(controller_bit("io"), Some(CONTROLLER_IO));
+        assert_eq!(controller_bit("cpuset"), Some(CONTROLLER_CPUSET));
+        assert_eq!(CgFile::from_name("io.max"), Some(CgFile::IoMax));
+        assert_eq!(CgFile::from_name("io.stat"), Some(CgFile::IoStat));
+        assert_eq!(CgFile::from_name("cpuset.cpus"), Some(CgFile::CpusetCpus));
+        assert_eq!(
+            CgFile::from_name("cpuset.cpus.effective"),
+            Some(CgFile::CpusetCpusEffective)
+        );
+    }
+
+    #[test]
+    fn test_cpu_max_write_resets_and_arms_deadline() {
+        let root = Cgroup::new_root();
+        let cg = Arc::new(Cgroup::new("cg", Some(Arc::downgrade(&root))));
+        cg.cpu_quota.store(1_000, Ordering::Release);
+        cg.cpu_period.store(10_000, Ordering::Release);
+        cg.cpu_period_start_usec.store(5_000, Ordering::Release);
+        cg.cpu_period_usage_usec.store(1_000, Ordering::Release);
+        cg.cpu_throttled.store(true, Ordering::Release);
+        cg.note_unthrottle_deadline(6_000);
+        let armed = NEXT_CPU_UNTHROTTLE_USEC.load(Ordering::Acquire);
+        assert!(armed <= 15_000); // start + period
+        // Expired-period sweep clears throttled and re-arms the next period.
+        cg.cpu_period_usage_usec.store(2_000, Ordering::Release);
+        cg.cpu_throttled.store(true, Ordering::Release);
+        let mut next = u64::MAX;
+        refresh_throttle_tree(&cg, 15_000, &mut next);
+        assert!(next >= 25_000 || next == u64::MAX);
     }
 }

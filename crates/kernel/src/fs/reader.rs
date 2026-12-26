@@ -5,9 +5,7 @@
 //! the virtio-blk device, a loopback file (`FileReader`), or a memory slice.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spinlock::SpinLock;
 use crate::fs::vfs::FileNode;
 
 /// A sector-addressable byte source.

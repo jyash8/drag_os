@@ -710,6 +710,14 @@ impl VirtQueue {
 
     /// Non-blocking check for a completed descriptor in the used ring.
     /// Returns Some((desc_id, written_len)) if a descriptor was retired by the device.
+    /// TEMP-DIAG (blk stall): device used index and last consumed index.
+    pub fn debug_used_indices(&self) -> (u16, u16) {
+        let used_idx = unsafe {
+            read_volatile((self.used.virt_addr().0 + 2) as *const u16)
+        };
+        (used_idx, self.last_used)
+    }
+
     pub fn try_pop_used(&mut self) -> Option<(u32, u32)> {
         let used_idx = unsafe { read_volatile((self.used.virt_addr().0 + 2) as *const u16) };
         if used_idx == self.last_used {
