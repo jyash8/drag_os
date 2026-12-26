@@ -1,0 +1,36 @@
+# mywima configuration file
+
+border_thickness = 2
+border_gap = 10
+active_border = 0xFF55FF55
+inactive_border = 0xFF444444
+
+# How long a window takes to move and resize to its new place when the layout
+# changes (tiling, floating, a window appearing or disappearing), in
+# milliseconds. Set it to 0 to switch the animation off.
+animation_duration_ms = 180
+
+# Supported modifiers: "Ctrl", "Alt", "Shift", "CapsLock", "Logo", "NumLock"
+workspace_modifier = ["Logo"]
+workspace_move_window_modifier = ["Logo", "Shift"]
+
+# Terminal / program to spawn with 't' keybinding
+terminal = "foot"
+
+# Background wallpaper
+wallpaper = "~/Pictures/Wallpapers/random_wallpaper.jpg"
+
+autostart = ["firefox"]
+
+# Built-in Material 3 bar (top bar + calendar/Quick Settings popups + dock).
+# Set to false to disable it entirely.
+builtin_bar = true
+
+# Material 3 theme tokens used by the built-in bar (all optional).
+# [theme]
+# surface = "#141218"
+# surface_container = "#211F26"
+# primary = "#D0BCFF"
+# primary_container = "#4F378B"
+# on_primary_container = "#EADDFF"
+# outline_variant = "#49454F"
