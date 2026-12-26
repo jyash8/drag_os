@@ -25,6 +25,7 @@ Snapshot saved: 2026-12-26 (after `mywima_chromium` fullscreen pixel-verified pa
 - **Landlock VFS enforcement:** policy core (`LandlockDomain` + helpers) is in `crates/kernel/src/syscalls/landlock.rs`. Still needs ruleset fds, per-task domain storage, and wiring into `fsio.rs` (`open`/`unlink`/`rename`/`mkdir`/`rmdir`) per `artifacts/landlock-vfs-hooks.md`.
 - **Capability & mount-flag enforcement:** enforce `CapabilitySet` in remaining privileged syscalls (`net`, `chroot`, `ptrace`, `kill`) + `security.capability` xattrs; verify `MS_RDONLY`/`MS_NOEXEC`/`MS_NOSUID` and sealed `memfd` enforcement.
 - **Real `vfat`/FAT32 mount support** (currently a shim).
+- **Proper shutdown, reboot & power management:** clean process stop + buffer sync + unmount before ACPI poweroff/reset (`reboot(2)`), plus suspend/resume (`S3`) and CPU C-state/frequency idling.
 - **Firefox 159 follow-ups:** investigate why RDD child (`pid=12`) sees reporter fd `-1` in `SetRemoteDataDecoderSandbox`, and test `firefox_headless --gl` with a longer timeout / `mywima` Wayland launch.
 - **Sandboxed `mywima_chromium`:** run without `--no-sandbox` (requires `/run/user/0` socket permissions or a `uid=1000` `mywima` session).
 

@@ -57,6 +57,9 @@ Keep all temp files under `/tmp/opencode/` or `artifacts/` (gitignored).
 2. **Memory pressure / OOM killer / swap:** clean reclaim or OOM kill instead of panicking/hanging when RAM is exhausted.
 3. **Filesystem durability:** verify ext4 journal replay / crash recovery and idle dirty writeback.
 4. **Real `vfat`/FAT32 mount support:** currently a shim (`crates/kernel/src/fs/`).
+5. **Proper shutdown, reboot & power management:**
+   - Clean shutdown/reboot sequence: signal/stop user processes, flush/sync dirty buffers, unmount filesystems cleanly, then ACPI poweroff/reset (`crates/kernel/src/arch/x86_64/acpi.rs`, `reboot(2)` syscall).
+   - Suspend/resume (`S3`/idle) and CPU C-state/frequency idling so idle cores don't burn power.
 
 ### P2 — Security & Sandbox Completion
 1. **Landlock VFS enforcement:** policy core is in `crates/kernel/src/syscalls/landlock.rs`. Needs ruleset fd (`VNode`), per-task domain storage, and hooks in `crates/kernel/src/syscalls/fsio.rs` (`open`/`unlink`/`rename`/`mkdir`/`rmdir`). Full patch sketch: `artifacts/landlock-vfs-hooks.md`.
