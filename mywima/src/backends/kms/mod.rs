@@ -367,9 +367,22 @@ pub fn run_kms(
     let mut data = data::Data { display, state };
     crate::xwayland::start_xwayland(&event_loop.handle(), &data.display.handle(), &mut data.state);
 
+    // R1 discriminator: MYWIMA_GBM_FLAGS selects the GBM allocation hints so
+    // the scanout-vs-render question can be A/B'd without a source edit.
+    // Default keeps the historical RENDERING|SCANOUT behaviour.
+    let gbm_flags_env = std::env::var("MYWIMA_GBM_FLAGS").unwrap_or_default();
+    let (gbm_flags, gbm_flags_desc) = match gbm_flags_env.as_str() {
+        "render-only" => (GbmBufferFlags::RENDERING, "RENDERING (SCANOUT dropped)"),
+        "scanout-only" => (GbmBufferFlags::SCANOUT, "SCANOUT (RENDERING dropped)"),
+        _ => (
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            "RENDERING|SCANOUT (default)",
+        ),
+    };
+    eprintln!("[kms] GBM buffer flags: {} (MYWIMA_GBM_FLAGS={:?})", gbm_flags_desc, gbm_flags_env);
     let gbm_allocator = GbmAllocator::new(
         gbm.clone(),
-        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        gbm_flags,
     );
     let gbm_exporter = GbmFramebufferExporter::new(gbm.clone(), None);
 
@@ -679,7 +692,7 @@ pub fn run_kms(
     let last_input_lock_clone = last_input_lock.clone();
     let total_input_count: std::sync::Arc<std::sync::Mutex<u64>> = std::sync::Arc::new(std::sync::Mutex::new(0u64));
 
-    let mut input_context = input::InputContext {
+    let input_context = std::rc::Rc::new(std::cell::RefCell::new(input::InputContext {
         seat: seat.clone(),
         primary_output_size,
         socket_name: socket_name.clone(),
@@ -687,11 +700,65 @@ pub fn run_kms(
         is_running: is_running.clone(),
         total_input_count: total_input_count.clone(),
         total_input_lock: last_input_lock.clone(),
-    };
+    }));
+    // Shared with the main loop's libinput drain below: libinput queues some
+    // events without making its fd readable (DEVICE_ADDED after a resume), so
+    // the queue has to be drained independently of the calloop source.
+    let input_context_loop = input_context.clone();
+    let mut libinput_context_loop = libinput_context.clone();
+
+    // Drain events libinput has already queued but not signalled on its fd.
+    //
+    // libinput does NOT make its epoll fd readable for queued events like
+    // DEVICE_ADDED (measured on Linux: poll(fd) times out and
+    // libinput_dispatch() returns 0 while libinput_get_event() still yields
+    // DEVICE_ADDED; the guest libinput watches only the evdev nodes and a
+    // timerfd, no eventfd). calloop invokes a source only when its fd is
+    // readable, so without this drain the initial device events strand until
+    // unrelated device activity arrives -- devices never get configured and
+    // the first real input is lost. Processing them here runs the exact same
+    // handler the event loop would.
+    // Only DEVICE_ADDED/REMOVED can strand (they are the events libinput
+    // queues without a fd wake-up); key/pointer events always come with
+    // evdev activity that makes the fd readable, so they stay on the loop.
+    // Smithay's EventSource owns the full raw->InputEvent conversion and
+    // needs a registered token, so the two device variants are rebuilt
+    // here exactly as it does (backend/libinput/mod.rs:724-737).
+    let _ = libinput_context.dispatch();
+    let mut early_events = 0u32;
+    while let Some(event) = libinput_context.next() {
+        if let smithay::reexports::input::Event::Device(device_event) = event {
+            match device_event {
+                smithay::reexports::input::event::DeviceEvent::Added(added) => {
+                    let device = smithay::reexports::input::event::EventTrait::device(&added);
+                    input_context_loop.borrow_mut().process_event(
+                        smithay::backend::input::InputEvent::DeviceAdded { device },
+                        &mut data,
+                    );
+                    early_events += 1;
+                }
+                smithay::reexports::input::event::DeviceEvent::Removed(removed) => {
+                    let device = smithay::reexports::input::event::EventTrait::device(&removed);
+                    input_context_loop.borrow_mut().process_event(
+                        smithay::backend::input::InputEvent::DeviceRemoved { device },
+                        &mut data,
+                    );
+                    early_events += 1;
+                }
+                _ => {}
+            }
+        }
+        if early_events >= 256 {
+            break;
+        }
+    }
+    if early_events > 0 {
+        eprintln!("[mywima] input: drained {} early device event(s)", early_events);
+    }
 
     handle
         .insert_source(libinput_backend, move |event, _, data| {
-            input_context.process_event(event, data);
+            input_context.borrow_mut().process_event(event, data);
         })
         .map_err(|e| anyhow::anyhow!("Failed to insert libinput source: {:?}", e.error))?;
 
@@ -786,6 +853,43 @@ pub fn run_kms(
         };
         let dispatch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let t0 = std::time::Instant::now();
+            // Drain libinput's userspace queue every iteration: DEVICE_ADDED
+            // (queued at resume) never makes the epoll fd readable, so the
+            // calloop source alone strands it. Skipped while the fd IS
+            // readable so queued key/pointer events stay for the source
+            // (only device events are converted here; narrow race accepted:
+            // a key queued between the poll and the drain is dropped).
+            {
+                use std::os::fd::AsFd;
+                let raw_fd = libinput_context_loop.as_fd().as_raw_fd();
+                let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one valid pollfd for the duration of the call.
+                let readable = unsafe { libc::poll(&mut pfd, 1, 0) } > 0;
+                if !readable {
+                    let _ = libinput_context_loop.dispatch();
+                    while let Some(event) = libinput_context_loop.next() {
+                        if let smithay::reexports::input::Event::Device(device_event) = event {
+                            match device_event {
+                                smithay::reexports::input::event::DeviceEvent::Added(added) => {
+                                    let device = smithay::reexports::input::event::EventTrait::device(&added);
+                                    input_context_loop.borrow_mut().process_event(
+                                        smithay::backend::input::InputEvent::DeviceAdded { device },
+                                        &mut data,
+                                    );
+                                }
+                                smithay::reexports::input::event::DeviceEvent::Removed(removed) => {
+                                    let device = smithay::reexports::input::event::EventTrait::device(&removed);
+                                    input_context_loop.borrow_mut().process_event(
+                                        smithay::backend::input::InputEvent::DeviceRemoved { device },
+                                        &mut data,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             match event_loop.dispatch(Some(loop_timeout), &mut data) {
                 Ok(()) => {}
                 Err(e) => {

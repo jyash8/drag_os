@@ -178,6 +178,44 @@ where
     None
 }
 
+/// Built-in fallback cursor (a simple arrow), used when the xcursor theme
+/// has no usable default. A compositor must not die because an icon theme is
+/// missing from the image: without this, a theme-less root filesystem panics
+/// startup (`xcursor theme has no usable default cursor`) and the desktop
+/// never comes up.
+fn fallback_cursor_frames<R, T>(renderer: &mut R) -> Option<CursorFrames<T>>
+where
+    R: Renderer<TextureId = T> + ImportMem,
+    T: Texture,
+{
+    const W: usize = 18;
+    const H: usize = 18;
+    // 0xAARRGGBB words, the xcursor convention the theme path also hands to
+    // import_memory as Abgr8888.
+    let mut px = [0u32; W * H];
+    for y in 0..H {
+        let w = (y / 2 + 1).min(W);
+        for x in 0..w {
+            px[y * W + x] = if x + 1 == w || y + 1 == H {
+                0xFF00_0000
+            } else {
+                0xFFFF_FFFF
+            };
+        }
+    }
+    // SAFETY: reading a live, fully initialised [u32; W*H] as bytes is
+    // always valid (u32 alignment covers u8, no padding for u32 arrays);
+    // the slice does not outlive `px` (used only inside this call).
+    let bytes: &[u8] = unsafe { core::slice::from_raw_parts(px.as_ptr() as *const u8, W * H * 4) };
+    let texture = renderer
+        .import_memory(bytes, Fourcc::Abgr8888, (W as i32, H as i32).into(), false)
+        .ok()?;
+    let buffer = TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+    let mut frames = BTreeMap::new();
+    frames.insert(0u64, (buffer, Point::<i32, Physical>::from((0, 0))));
+    Some(CursorFrames { frames, total_delay: 0 })
+}
+
 pub struct PointerElement<T: Texture> {
     /// Named cursors loaded from the active xcursor theme, keyed by icon.
     icons: HashMap<CursorIcon, CursorFrames<T>>,
@@ -208,7 +246,8 @@ impl<T: Texture> PointerElement<T> {
         // and every named cursor would be invisible.
         let fallback =
             load_cursor_frames::<R, T>(renderer, &cursor_theme, size, &["default", "left_ptr"])
-                .expect("xcursor theme has no usable default cursor");
+                .or_else(|| fallback_cursor_frames::<R, T>(renderer))
+                .expect("no cursor at all: theme empty and built-in import failed");
 
         // Load every named cursor the compositor can request, so a client's
         // `set_cursor(text/pointer/...)` is honoured rather than collapsing to

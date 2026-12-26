@@ -716,9 +716,23 @@ impl State {
             "XDG_RUNTIME_DIR",
             std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into()),
         );
-        if let Err(err) = cmd.spawn() {
+        if let Err(err) = Self::spawn_reaped(&mut cmd) {
             eprintln!("Failed to spawn {}: {}", command_str, err);
         }
+    }
+
+    /// Spawn `cmd` and reap the child on a detached thread.
+    ///
+    /// The compositor needs both: no zombies (children are reaped), and no
+    /// `SIGCHLD = SIG_IGN` (with auto-reap, a failed exec makes std's spawn
+    /// handshake call waitpid() on an already-reaped child and panic --
+    /// mywima builds with panic=abort, so that kills the compositor).
+    pub fn spawn_reaped(cmd: &mut std::process::Command) -> std::io::Result<()> {
+        let mut child = cmd.spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     pub fn surface_global_origin(&self, surface: &WlSurface) -> Point<f64, Logical> {

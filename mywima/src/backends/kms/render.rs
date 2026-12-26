@@ -42,6 +42,15 @@ use crate::{
 use super::damage::{send_frame_damage, DrmClipRect};
 use super::input::send_tap_click;
 
+/// `MYWIMA_DAMAGE_LOG=1` prints the primary-plane damage of every rendered
+/// frame (rect count and covered pixels). This is the set smithay's damage
+/// tracker resolved for the frame, so it directly verifies whether a
+/// keystroke-only update still reports the whole output.
+fn damage_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MYWIMA_DAMAGE_LOG").is_some())
+}
+
 pub struct RenderState {
     pub frame_count: u64,
     pub last_ptr: Point<f64, Logical>,
@@ -337,6 +346,24 @@ impl RenderState {
                     // by value and silently drop commit updates.
                     let last_commit_slot = &mut self.last_presented_commit;
                     drm_output.with_compositor(|compositor| {
+                        // Stale-region guard: a swapchain slot reused with a
+                        // stale age keeps whatever an older frame left where
+                        // the damage set is incomplete (leftover console text
+                        // and black boxes at startup and on client map/unmap).
+                        // Resetting the ages makes the next frames fully
+                        // repainted.
+                        {
+                            static FRAMES: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            static LAST_ELEMS: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(usize::MAX);
+                            let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let cur = elements.len();
+                            let prev = LAST_ELEMS.swap(cur, std::sync::atomic::Ordering::Relaxed);
+                            if n < 3 || cur != prev {
+                                compositor.reset_buffer_ages();
+                            }
+                        }
                         let render_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             compositor.render_frame::<_, MyRenderElement>(
                                 renderer,
@@ -357,6 +384,7 @@ impl RenderState {
                                 let mut full_frame = true;
                                 let mut clips: Vec<DrmClipRect> = Vec::new();
                                 let mut cur_commit: Option<CommitCounter> = None;
+                                let mut damage_area: u64 = 0;
                                 if let PrimaryPlaneElement::Swapchain(elem) =
                                     &frame_result.primary_element
                                 {
@@ -379,6 +407,7 @@ impl RenderState {
                                                     clips.clear();
                                                     break;
                                                 }
+                                                damage_area += (x2 - x1) as u64 * (y2 - y1) as u64;
                                                 clips.push(DrmClipRect {
                                                     x1: x1 as u16,
                                                     y1: y1 as u16,
@@ -388,6 +417,22 @@ impl RenderState {
                                             }
                                         }
                                     }
+                                }
+                                if damage_log_enabled() {
+                                    let output_area = primary_output_size.w as u64
+                                        * primary_output_size.h as u64;
+                                    println!(
+                                        "[kms-damage] rects={} area={}px ({:.1}% of {}) full={}",
+                                        clips.len(),
+                                        damage_area,
+                                        if output_area > 0 {
+                                            100.0 * damage_area as f64 / output_area as f64
+                                        } else {
+                                            0.0
+                                        },
+                                        output_area,
+                                        full_frame
+                                    );
                                 }
                                 // Force full frame: damage clips were not covering the terminal region.
                                 let full_frame = true;

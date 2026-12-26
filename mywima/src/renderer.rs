@@ -1,3 +1,5 @@
+use std::{collections::HashMap, sync::Mutex};
+
 use smithay::{
     backend::renderer::gles::{
         GlesPixelProgram, GlesRenderer, Uniform, UniformName, UniformType,
@@ -41,6 +43,77 @@ void main() {
 pub struct BorderShader(pub GlesPixelProgram);
 pub struct RoundedBoxShader(pub GlesPixelProgram);
 
+/// `MYWIMA_DAMAGE_LIMIT=0` (or `false`) restores the old behaviour of minting
+/// a fresh element (and with it a fresh `Element::Id`) on every frame, for A/B
+/// measurement on DragOS. Default is ON: everything it gates is keyed by all
+/// values that reach the GPU, so a cache hit is pixel-identical to a miss.
+pub fn damage_limit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MYWIMA_DAMAGE_LIMIT")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true)
+    })
+}
+
+/// Every value that reaches a pixel-shader element's uniforms, packed into a
+/// hashable key. Geometry is stored as raw components because the shader is
+/// resolution-dependent (`u_resolution`), so a different rect is a different
+/// element even when the shader program is the same.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShaderElementKey {
+    RoundedBox {
+        area: (i32, i32, i32, i32),
+        color: [u32; 4],
+        radius: u32,
+        softness: u32,
+    },
+    Border {
+        area: (i32, i32, i32, i32),
+        alpha: u32,
+        color: u32,
+        thickness: u32,
+        radius: u32,
+    },
+}
+
+fn rect_key(geo: Rectangle<i32, Logical>) -> (i32, i32, i32, i32) {
+    (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h)
+}
+
+/// Cache of created shader elements, stored on the EGL context so it dies with
+/// the renderer context its program handles belong to. Re-using an element
+/// keeps its `Element::Id` stable: smithay's damage tracker then sees "same
+/// element, no new commit" instead of "new element" and does not damage the
+/// whole geometry every frame. Bounded; a miss after a clear only costs one
+/// full-damage frame.
+struct ShaderElementCache(Mutex<HashMap<ShaderElementKey, PixelShaderElement>>);
+
+const SHADER_ELEMENT_CACHE_CAP: usize = 256;
+
+fn cached_shader_element(
+    renderer: &GlesRenderer,
+    key: ShaderElementKey,
+    create: impl FnOnce() -> PixelShaderElement,
+) -> PixelShaderElement {
+    if !damage_limit_enabled() {
+        return create();
+    }
+    let Some(cache) = renderer.egl_context().user_data().get::<ShaderElementCache>() else {
+        return create();
+    };
+    let mut cache = cache.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(element) = cache.get(&key) {
+        return element.clone();
+    }
+    let element = create();
+    if cache.len() >= SHADER_ELEMENT_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(key, element.clone());
+    element
+}
+
 impl RoundedBoxShader {
     pub fn element(
         renderer: &GlesRenderer,
@@ -49,30 +122,38 @@ impl RoundedBoxShader {
         radius: f32,
         softness: f32,
     ) -> PixelShaderElement {
-        let program = renderer
-            .egl_context()
-            .user_data()
-            .get::<RoundedBoxShader>()
-            .unwrap()
-            .0
-            .clone();
-        let point = geo.size.to_point();
-        PixelShaderElement::new(
-            program,
-            geo,
-            None,
-            1.0,
-            vec![
-                Uniform::new("u_resolution", (point.x as f32, point.y as f32)),
-                Uniform::new(
-                    "u_color",
-                    (color.r(), color.g(), color.b(), color.a()),
-                ),
-                Uniform::new("u_radius", radius),
-                Uniform::new("u_softness", softness),
-            ],
-            Default::default(),
-        )
+        let key = ShaderElementKey::RoundedBox {
+            area: rect_key(geo),
+            color: color.components().map(f32::to_bits),
+            radius: radius.to_bits(),
+            softness: softness.to_bits(),
+        };
+        cached_shader_element(renderer, key, || {
+            let program = renderer
+                .egl_context()
+                .user_data()
+                .get::<RoundedBoxShader>()
+                .unwrap()
+                .0
+                .clone();
+            let point = geo.size.to_point();
+            PixelShaderElement::new(
+                program,
+                geo,
+                None,
+                1.0,
+                vec![
+                    Uniform::new("u_resolution", (point.x as f32, point.y as f32)),
+                    Uniform::new(
+                        "u_color",
+                        (color.r(), color.g(), color.b(), color.a()),
+                    ),
+                    Uniform::new("u_radius", radius),
+                    Uniform::new("u_softness", softness),
+                ],
+                Default::default(),
+            )
+        })
     }
 }
 
@@ -85,34 +166,43 @@ impl BorderShader {
         border_thickness: f32,
         border_radius: f32,
     ) -> PixelShaderElement {
-        // Retrieve shader from EGL rendering context.
-        let program = renderer
-            .egl_context()
-            .user_data()
-            .get::<BorderShader>()
-            .unwrap()
-            .0
-            .clone();
+        let key = ShaderElementKey::Border {
+            area: rect_key(geo),
+            alpha: alpha.to_bits(),
+            color: border_color,
+            thickness: border_thickness.to_bits(),
+            radius: border_radius.to_bits(),
+        };
+        cached_shader_element(renderer, key, || {
+            // Retrieve shader from EGL rendering context.
+            let program = renderer
+                .egl_context()
+                .user_data()
+                .get::<BorderShader>()
+                .unwrap()
+                .0
+                .clone();
 
-        let point = geo.size.to_point();
+            let point = geo.size.to_point();
 
-        let red = (border_color >> 16 & 255) as f32 / 255.0;
-        let green = (border_color >> 8 & 255) as f32 / 255.0;
-        let blue = (border_color & 255) as f32 / 255.0;
+            let red = (border_color >> 16 & 255) as f32 / 255.0;
+            let green = (border_color >> 8 & 255) as f32 / 255.0;
+            let blue = (border_color & 255) as f32 / 255.0;
 
-        PixelShaderElement::new(
-            program,
-            geo,
-            None,
-            alpha,
-            vec![
-                Uniform::new("u_resolution", (point.x as f32, point.y as f32)),
-                Uniform::new("border_color", (red, green, blue)),
-                Uniform::new("border_thickness", border_thickness),
-                Uniform::new("border_radius", border_radius),
-            ],
-            Default::default(),
-        )
+            PixelShaderElement::new(
+                program,
+                geo,
+                None,
+                alpha,
+                vec![
+                    Uniform::new("u_resolution", (point.x as f32, point.y as f32)),
+                    Uniform::new("border_color", (red, green, blue)),
+                    Uniform::new("border_thickness", border_thickness),
+                    Uniform::new("border_radius", border_radius),
+                ],
+                Default::default(),
+            )
+        })
     }
 }
 
@@ -152,4 +242,10 @@ pub fn compile_shaders(renderer: &mut GlesRenderer) {
         .egl_context()
         .user_data()
         .insert_if_missing(|| RoundedBoxShader(rounded_shader));
+
+    // Element identity cache (see `cached_shader_element`).
+    renderer
+        .egl_context()
+        .user_data()
+        .insert_if_missing(|| ShaderElementCache(Mutex::new(HashMap::new())));
 }

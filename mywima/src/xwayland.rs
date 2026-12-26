@@ -29,12 +29,29 @@ use crate::data::Data;
 use crate::state::{FocusTarget, GrabMode, ResizeEdge, State};
 use crate::workspace::{close_window, window_id};
 
+/// True when an `Xwayland` executable exists on `PATH`.
+///
+/// Spawning a missing binary is not harmless on every kernel: the child's
+/// exec-failure handshake (CLOEXEC pipe + waitpid) can panic inside
+/// `std::process` (DragOS does), and with `panic = "abort"` that kills the
+/// compositor. Skipping the spawn keeps Wayland-only operation working.
+fn xwayland_available() -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join("Xwayland").is_file())
+}
+
 pub fn start_xwayland(
     loop_handle: &LoopHandle<'static, Data>,
     dh: &DisplayHandle,
     state: &mut State,
 ) {
     state.loop_handle = Some(loop_handle.clone());
+    if !xwayland_available() {
+        println!("[xwayland] Xwayland not installed - skipping X11 support");
+        return;
+    }
     match XWayland::spawn(
         dh,
         None,

@@ -12,10 +12,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::{Color32F, element::solid::{SolidColorBuffer, SolidColorRenderElement}, element::texture::TextureRenderElement};
-use smithay::utils::{Logical, Rectangle, Size};
+use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
+use smithay::backend::renderer::{Color32F, ImportMem, element::solid::{SolidColorBuffer, SolidColorRenderElement}};
+use smithay::utils::{Logical, Rectangle, Size, Transform};
 
 use crate::config::{LayoutMode, parse_hex_color32f, parse_hex_rgb_tuple};
 use crate::input::{Action, SnapTarget};
@@ -199,9 +201,9 @@ fn read_volume() -> Option<f32> {
 }
 
 fn set_volume_cmd(v: f32) {
-    let _ = std::process::Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{v:.2}")])
-        .spawn();
+    let mut cmd = std::process::Command::new("wpctl");
+    cmd.args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{v:.2}")]);
+    let _ = crate::state::State::spawn_reaped(&mut cmd);
 }
 
 fn backlight_device() -> Option<(PathBuf, PathBuf)> {
@@ -250,9 +252,9 @@ fn write_brightness(pct: f32) {
     let value = brightness_value(pct, maxv);
     if std::fs::write(&bright, format!("{value}\n")).is_err() {
         let p = (pct.clamp(0.0, 1.0) * 100.0).round() as i64;
-        let _ = std::process::Command::new("brightnessctl")
-            .args(["set", &format!("{p}%")])
-            .spawn();
+        let mut cmd = std::process::Command::new("brightnessctl");
+        cmd.args(["set", &format!("{p}%")]);
+        let _ = crate::state::State::spawn_reaped(&mut cmd);
     }
 }
 
@@ -390,6 +392,33 @@ pub struct BarWindowItem {
     pub label: String,
     pub focused: bool,
     pub minimized: bool,
+    /// Themed icon name resolved from the app_id, if one exists.
+    pub icon_name: Option<String>,
+}
+
+/// Icon-theme lookup candidates for an app_id, in order: the full reversed
+/// DNS id (`org.mozilla.firefox`), then its last segment lowercased
+/// (`firefox`), which is how most icon files are actually named.
+pub fn icon_candidates(app_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let app = app_id.trim();
+    if app.is_empty() {
+        return out;
+    }
+    out.push(app.to_string());
+    if let Some(last) = app.rsplit('.').next() {
+        let l = last.to_lowercase();
+        if !l.is_empty() && l != app {
+            out.push(l);
+        }
+    }
+    out
+}
+
+fn resolve_icon_name(app_id: &str) -> Option<String> {
+    icon_candidates(app_id)
+        .into_iter()
+        .find(|c| crate::icons::get_icon(c, 24).is_some())
 }
 
 #[derive(Clone, Debug)]
@@ -426,11 +455,13 @@ impl BarView {
                 } else {
                     "App".to_string()
                 };
+                let icon_name = resolve_icon_name(&w.app_id);
                 BarWindowItem {
                     id: w.id,
                     label,
                     focused: w.focused,
                     minimized: w.minimized,
+                    icon_name,
                 }
             })
             .collect();
@@ -640,20 +671,30 @@ pub fn compute_layout(
     // Bottom dock: launcher, optional separator, window buttons, mode button.
     let avail_w = (out_w - 16).max(60);
     let has_windows = !view.windows.is_empty();
+    // Window button width: icon-only (fixed 50px: 30px icon + padding) when
+    // the window has a themed icon, otherwise text + padding (shrunk by the
+    // loop below when the dock overflows).
+    let win_button_width = |label: &str, has_icon: bool, max_w: i32| -> i32 {
+        if has_icon {
+            50
+        } else {
+            (text_pixel_width(label) + 20).clamp(46, max_w.max(46))
+        }
+    };
+    let floor_w = 46;
     let mut max_win_w = 140;
     let dock = loop {
         let mut items_w: i32 = 40 + 36; // launcher + mode button
         if has_windows {
             items_w += 1; // separator
             for win in &view.windows {
-                let w = (text_pixel_width(&win.label) + 20).clamp(46, max_win_w);
-                items_w += w;
+                items_w += win_button_width(&win.label, win.icon_name.is_some(), max_win_w);
             }
         }
         // QML Row spacing is 8 between every item.
         let n_items = 2 + view.windows.len() as i32 + if has_windows { 1 } else { 0 };
         let total = 24 + items_w + 8 * (n_items - 1).max(0);
-        if total <= avail_w || max_win_w <= 46 {
+        if total <= avail_w || max_win_w <= floor_w {
             let final_w = if total > avail_w { avail_w.max(60) } else { total };
             break (final_w, max_win_w);
         }
@@ -681,7 +722,7 @@ pub fn compute_layout(
     };
     let mut dock_windows = Vec::new();
     for (idx, win) in view.windows.iter().enumerate() {
-        let w = (text_pixel_width(&win.label) + 20).clamp(46, max_win_w);
+        let w = win_button_width(&win.label, win.icon_name.is_some(), max_win_w);
         dock_windows.push((win.id, Rect::new(ix, item_y, w, 38)));
         ix += w;
         if idx + 1 < view.windows.len() {
@@ -1127,8 +1168,68 @@ fn centered_in(
     push_text(elems, renderer, cache, text, fg, x, y);
 }
 
+/// Draw a themed icon scaled to 30px, centered at `(center_x, center_y)`.
+/// The src rect must be the full texture explicitly: with `src: None`
+/// smithay samples only a destination-sized corner of the texture, which
+/// for large sources (e.g. kitty's 256px PNG) is transparent.
+fn push_icon(
+    elems: &mut Vec<MyRenderElement>,
+    renderer: &mut GlesRenderer,
+    name: &str,
+    center_x: i32,
+    center_y: i32,
+) {
+    let Some(icon) = crate::icons::get_icon(name, 32) else {
+        return;
+    };
+    let (w, h) = (icon.width as i32, icon.height as i32);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Ok(texture) = renderer.import_memory(icon.rgba.as_slice(), Fourcc::Abgr8888, (w, h).into(), false) else {
+        return;
+    };
+    let buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+    let size = 30;
+    let src = Rectangle::new((0.0, 0.0).into(), (w as f64, h as f64).into());
+    elems.push(MyRenderElement::from(TextureRenderElement::from_texture_buffer(
+        ((center_x - size / 2) as f64, (center_y - size / 2) as f64),
+        &buf,
+        None,
+        Some(src),
+        Some(Size::from((size, size))),
+        Kind::Unspecified,
+    )));
+}
+
+thread_local! {
+    // Identity-stable solid buffers, keyed by (rect, color). A fresh
+    // `SolidColorBuffer` gets a fresh element `Id`, which smithay's damage
+    // tracker can only treat as a brand-new element: the whole rectangle is
+    // damaged and redrawn every frame. Re-using the buffer keeps the `Id`
+    // (and its commit counter) stable, so an unchanged rect reports no damage.
+    static SOLID_BUFFERS: std::cell::RefCell<HashMap<(i32, i32, i32, i32, [u32; 4]), SolidColorBuffer>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 fn solid(rect: Rect, color: Color32F) -> MyRenderElement {
-    let buf = SolidColorBuffer::new((rect.w.max(1), rect.h.max(1)), color);
+    let w = rect.w.max(1);
+    let h = rect.h.max(1);
+    let buf = if crate::renderer::damage_limit_enabled() {
+        let key = (rect.x, rect.y, w, h, color.components().map(f32::to_bits));
+        SOLID_BUFFERS.with(|buffers| {
+            let mut buffers = buffers.borrow_mut();
+            if buffers.len() > 256 {
+                buffers.clear();
+            }
+            buffers
+                .entry(key)
+                .or_insert_with(|| SolidColorBuffer::new((w, h), color))
+                .clone()
+        })
+    } else {
+        SolidColorBuffer::new((w, h), color)
+    };
     MyRenderElement::from(SolidColorRenderElement::from_buffer(
         &buf,
         (rect.x, rect.y),
@@ -1353,14 +1454,8 @@ fn render_dock(
 
     for (win, (id, rect)) in view.windows.iter().zip(layout.dock_windows.iter()) {
         let _ = id;
-        let max_chars = ((rect.w - 20) / CHAR_W).max(1) as usize;
-        let label = truncate_chars(&win.label, max_chars);
-        centered_in(
-            elems, renderer, cache, &label,
-            if win.focused { colors.on_primary_container } else { colors.on_surface },
-            *rect,
-        );
-        // Running/focused indicator pill.
+        // Running/focused indicator pill (frontmost; sits at the button's
+        // bottom edge, over the icon's lower padding).
         let iw = if win.focused { 18 } else if win.minimized { 5 } else { 9 };
         let ind = Rect::new(rect.center_x() - iw / 2, rect.bottom() - 6, iw, 3);
         pill(
@@ -1368,6 +1463,19 @@ fn render_dock(
             if win.focused { colors.primary } else { colors.surface_container_highest },
             None, 1.5,
         );
+        if let Some(icon_name) = &win.icon_name {
+            // Icon-only button (no app-name label).
+            push_icon(elems, renderer, icon_name, rect.x + rect.w / 2, rect.y + rect.h / 2);
+        } else {
+            // Fallback for apps without a themed icon: text label.
+            let max_chars = ((rect.w - 20) / CHAR_W).max(1) as usize;
+            let label = truncate_chars(&win.label, max_chars);
+            centered_in(
+                elems, renderer, cache, &label,
+                if win.focused { colors.on_primary_container } else { colors.on_surface },
+                *rect,
+            );
+        }
         if win.focused {
             pill(elems, renderer, *rect, colors.primary_container, Some(colors.primary), 14.0);
         } else if win.minimized {
@@ -1442,8 +1550,8 @@ mod tests {
             has_active_window: true,
             layout_mode: LayoutMode::Tiling,
             windows: vec![
-                BarWindowItem { id: 42, label: "kitty".to_string(), focused: true, minimized: false },
-                BarWindowItem { id: 43, label: "Firefox".to_string(), focused: false, minimized: true },
+                BarWindowItem { id: 42, label: "kitty".to_string(), focused: true, minimized: false, icon_name: None },
+                BarWindowItem { id: 43, label: "Firefox".to_string(), focused: false, minimized: true, icon_name: Some("firefox".to_string()) },
             ],
             clock_text: "02:30 PM - Sun, Dec 13".to_string(),
             clock_text_short: "02:30 PM".to_string(),
@@ -1561,6 +1669,10 @@ mod tests {
         assert_eq!(l.dock_mode_btn.right(), l.dock.right() - 12);
         assert!(l.dock_separator.is_some());
         assert_eq!(l.dock_windows.len(), 2);
+        // Text-only fallback button: text(80) + 20 pad = 100.
+        // Icon button is icon-only fixed-width: 30px icon + padding = 50.
+        assert_eq!(l.dock_windows[0].1.w, 100);
+        assert_eq!(l.dock_windows[1].1.w, 50);
 
         let (x, y) = center(&l.ws_chips[2].1);
         assert_eq!(hit_test(&l, x, y), Some(BarHit::Workspace(2)));
@@ -1579,6 +1691,14 @@ mod tests {
         // Bare bar strip and outside-the-bar.
         assert_eq!(hit_test(&l, 5.0, 5.0), Some(BarHit::BarBackground));
         assert_eq!(hit_test(&l, 960.0, 500.0), None);
+    }
+
+    #[test]
+    fn test_icon_candidates() {
+        assert_eq!(icon_candidates("org.mozilla.firefox"), vec!["org.mozilla.firefox", "firefox"]);
+        assert_eq!(icon_candidates("kitty"), vec!["kitty"]);
+        assert_eq!(icon_candidates(""), Vec::<String>::new());
+        assert_eq!(icon_candidates("  "), Vec::<String>::new());
     }
 
     #[test]

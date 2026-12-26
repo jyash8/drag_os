@@ -123,10 +123,10 @@ fn main() -> anyhow::Result<()> {
         install_crash_handler();
     }
     
-    // Automatically reap child processes so spawned clients (fuzzel, terminals) don't become zombies
-    unsafe {
-        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-    }
+    // Do NOT set SIGCHLD to SIG_IGN: with auto-reap, a failed exec makes
+    // std's spawn handshake call waitpid() on an already-reaped child
+    // (ECHILD) and panic -- and mywima aborts on panic. Fire-and-forget
+    // children are reaped explicitly by state::spawn_reaped instead.
 
     // ... (rest of the file unchanged)
 
