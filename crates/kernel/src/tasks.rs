@@ -2284,7 +2284,8 @@ pub fn fault_process() -> Option<Arc<SpinLock<Process>>> {
     }
 }
 pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
-    let mut p = Process::new(next_pid(), 0, cr3, 10);
+    let leader_id = next_tid();
+    let mut p = Process::new(leader_id, 0, cr3, 10);
     p.uid = uid;
     p.euid = uid;
     p.suid = uid;
@@ -2330,7 +2331,7 @@ pub fn register_exec_thread(cr3: PhysAddr, uid: u32, gid: u32, exe_path: &str) {
     crate::smp::with_cpu_tss(|tss| crate::arch::x86_64::tss::set_rsp0(tss, stack_top));
     crate::smp::with_cpu_state(|state| state.kernel_stack = stack_top);
     THREADS_ACTIVE.store(true, core::sync::atomic::Ordering::Relaxed);
-    let first_tid = next_tid();
+    let first_tid = leader_id;
     let first = thread_handle(Thread::new(
         first_tid,
         process.clone(),

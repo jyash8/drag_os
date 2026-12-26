@@ -52,9 +52,10 @@ pub static JOB_CONTROL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// lock-free in wake_socket_id/expire_timers).
 pub static FD_ACTIVITY_GEN: AtomicU64 = AtomicU64::new(0);
 
-static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+/// Allocate a unique process ID from the unified task ID space (`NEXT_TID`).
+/// Matches Linux where a thread-group leader has `tgid == pid == tid`.
 pub fn next_pid() -> u64 {
-    NEXT_PID.fetch_add(1, Ordering::Relaxed)
+    super::next_tid()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

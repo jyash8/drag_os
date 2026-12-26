@@ -34,11 +34,16 @@ pub mod uaccess;
 /// Field order matters: `guard` is declared first so it is dropped (and the
 /// lock released) before `_np` decrements `no_preempt`.
 pub struct FrameAllocLock {
-    inner: crate::sync::spinlock::RawSpinLock<BootInfoFrameAllocator>,
+    // IRQ-masked SpinLock (plus FrameNoPreempt) because FRAME_ALLOCATOR is
+    // taken from both process context (IF=1, e.g. slab/GlobalAlloc) and
+    // IRQ/page-fault handlers (IF=0, e.g. cow_write_fault). As a RawSpinLock
+    // it left IF=1 during the hold, causing lockdep IRQ inversions and
+    // same-CPU reentry deadlocks (LOCKDEP-IRQ-AUDIT.md).
+    inner: crate::sync::spinlock::SpinLock<BootInfoFrameAllocator>,
 }
 
 pub struct FrameAllocGuard<'a> {
-    guard: crate::sync::spinlock::RawSpinLockGuard<'a, BootInfoFrameAllocator>,
+    guard: crate::sync::spinlock::SpinLockGuard<'a, BootInfoFrameAllocator>,
     _np: crate::memory::frame::FrameNoPreempt,
 }
 
@@ -58,7 +63,7 @@ impl core::ops::DerefMut for FrameAllocGuard<'_> {
 impl FrameAllocLock {
     pub const fn named(name: &'static str, data: BootInfoFrameAllocator) -> Self {
         Self {
-            inner: crate::sync::spinlock::RawSpinLock::named(name, data),
+            inner: crate::sync::spinlock::SpinLock::named(name, data),
         }
     }
 
@@ -92,7 +97,7 @@ impl FrameAllocLock {
     }
 
     pub fn holder_rsp(&self) -> u64 {
-        self.inner.holder_rsp()
+        self.inner.holder_rip()
     }
 
     pub fn holder_line(&self) -> u32 {

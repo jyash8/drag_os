@@ -92,6 +92,7 @@ former `WHITE-NOISE-ROOT-CAUSE.md`), and pointers to `artifacts/` reports.
 | Doc | Role |
 |-----|------|
 | [`../STATUS.md`](../STATUS.md) | Current verified browser/test status and deployed kernel MD5. |
+| [`handoff-next-agent.md`](handoff-next-agent.md) | Self-contained handoff for the next agent (2026-12-26). |
 | [`next-steps.md`](next-steps.md) | Compact list of remaining kernel items (saved 2026-12-26). |
 | [`kernel-roadmap.md`](kernel-roadmap.md) | Prioritized hardening + sandboxed Firefox roadmap. |
 | [`TODO.md`](TODO.md) | Long-form engineering backlog. |

@@ -6,7 +6,8 @@
 - **FULL SANDBOXED `chromium_fedora_probe` (`uid=1000:1000`, NO `--no-sandbox`/`--disable-*`):** **PASS in `15.97s`!** (`perf-bench1` release kernel `e4bed577...`, `boot=6.70s`, **2.3× faster** than `28.04s` `diag lockdep` baseline, `7,622` vs `26,925` debugcon lines).
 - **Multi-process `chromium_probe`:** PASS (`29.08s`). **Sandbox batch:** `seccomp_probe`, `cgroup_probe`, `bwrap_sec_probe`, `ltp_cred` ALL PASS. **Network probes:** ALL PASS.
 - **Demand-paged `execve` (`crates/kernel/src/exec.rs:308-416`):** wired existing `parse_elf_image` + `load_elf_demand` (with `#!` peek & eager fallback for static PIE); **`chromium_fedora_probe` PASS in `17.03s`** (`demand-exec1`, 0 whole-binary `vmalloc` reads, 0 panics/deadlocks).
-- **Current kernel MD5:** `3cdfdc525380c1f246a8ca3ff1f74b6e` (clean release, no `diag`/`lockdep`; deployed & repacked into `esp_fat32.img`).
+- **`FRAME_ALLOCATOR` IRQ-safety + unified `pid`/`tid` (`memory/mod.rs`, `tasks.rs`, `tasks/wait.rs`, `syscalls/proc.rs`):** `FrameAllocLock` → IRQ-masking `SpinLock`; `next_pid()` → `NEXT_TID` (every leader has `pid == tid`). **`chromium_fedora_probe` with `diag lockdep`: PASS (`20.00s`), `LOCKDEP COUNT = 0`!**
+- **Current kernel MD5:** `ee137c9e4a7a2267970a8731417d11ae` (`diag lockdep`; deployed & repacked into `esp_fat32.img`).
 
 ## Fixed this session (uncommitted on `feb8058`)
 - **Perf + `DSO_CACHE` IRQ fix (`dsocache.rs:38-55`, `syscalls/{mod,fsio,mem,net}.rs`):** switched `DSO_CACHE`/`FRAME_TO_KEY` from `RawSpinLock` to IRQ-masking `SpinLock` (fixed `mywima_chromium` same-CPU deadlock `134 -> 313/106`), made `DSO_HITS` `AtomicU64`, and gated hot-path syscall/VFS logging behind `trace_syscalls`.

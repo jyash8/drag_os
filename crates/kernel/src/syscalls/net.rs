@@ -247,6 +247,7 @@ impl Drop for SockInner {
             SockKind::Connected(stream, my_end) => {
                 let prev = stream.opened[*my_end]
                     .fetch_sub(1, core::sync::atomic::Ordering::Release);
+                #[cfg(feature = "trace_syscalls")]
                 crate::dprintln!(
                     "[uxdrop] st={:#x} end={} opened_prev={} pid={}",
                     Arc::as_ptr(stream) as usize,
@@ -254,6 +255,8 @@ impl Drop for SockInner {
                     prev,
                     crate::tasks::get_current_pid()
                 );
+                #[cfg(not(feature = "trace_syscalls"))]
+                let _ = prev;
                 // Drain our ring buffer so buffered counts stay honest.
                 let mut q = stream.bufs[*my_end].lock();
                 q.msgs.clear();
@@ -6304,6 +6307,7 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
                         // the description was first opened; sharing the
                         // description shares that stream, and the last
                         // close unregisters it.
+                        #[cfg(feature = "trace_syscalls")]
                         crate::dprintln!("sys_recvmsg: SCM_RIGHTS shared fd={}", nfd);
                         new_fds.push(nfd);
                     }

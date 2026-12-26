@@ -660,9 +660,10 @@ pub(super) fn sys_clone(
                 return EAGAIN;
             }
         }
-        // Fork / posix_spawn: separate address space and new process
-        let new_tid = next_tid();
-        let new_pid = crate::tasks::next_pid();
+        // Fork / posix_spawn: separate address space and new process.
+        // Unified ID space: thread-group leader has tid == pid (Linux).
+        let new_pid = next_tid();
+        let new_tid = new_pid;
         // TEMP-DIAG (FF launcher child fate): FF-descendant forks.
         if crate::tasks::get_current_pid() >= 6 {
             static NFC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -1124,8 +1125,9 @@ pub(super) fn sys_fork(regs: SyscallRegs, is_vfork: bool) -> u64 {
         (child_cr3, shared_tlb)
     };
 
-    let new_tid = next_tid();
-    let new_pid = crate::tasks::next_pid();
+    // Unified ID space: thread-group leader has tid == pid (Linux).
+    let new_pid = next_tid();
+    let new_tid = new_pid;
 
     let child_process_obj = {
         let parent = crate::tasks::current_thread().expect("fork: no current thread");
@@ -3723,6 +3725,7 @@ pub(super) fn sys_prlimit64(
         ) {
             // TEMP-DIAG (chromium-mp): which prlimit64 call fails and on what
             // resource/buffer. REMOVE after diagnosis.
+            #[cfg(feature = "trace_syscalls")]
             crate::dprintln!(
                 "[prlimit-efault] pid={} resource={} new_ptr={:#x} old_ptr={:#x} size={}",
                 if pid == 0 { crate::tasks::get_current_pid() } else { pid as u64 },

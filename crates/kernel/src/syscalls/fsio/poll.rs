@@ -602,6 +602,7 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
 
         // TEMP-DIAG (GOAL s3): which park variant a spinning poll takes.
         // Delete after fix.
+        #[cfg(feature = "trace_syscalls")]
         if trace {
             static NPP: [core::sync::atomic::AtomicU32; 8] =
                 [const { core::sync::atomic::AtomicU32::new(0) }; 8];

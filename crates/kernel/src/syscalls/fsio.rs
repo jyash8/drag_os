@@ -1589,6 +1589,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -> u6
     // TEMP-DIAG (FF fd7 open/close loop hunt): pid6 openat trace.
     let bypass_root = dirfd >= 0 && !path.starts_with('/');
     let r = open_path_inner(full_path.clone(), flags, mode, bypass_root);
+    #[cfg(feature = "trace_syscalls")]
     if crate::tasks::get_current_pid() == 6 {
         static NOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NOP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2000 {
@@ -1723,6 +1724,7 @@ pub(super) fn sys_close(fd: usize) -> u64 {
         }
     }
     // TEMP-DIAG (FF forkserver fd lifecycle): pid6 closes.
+    #[cfg(feature = "trace_syscalls")]
     if crate::tasks::get_current_pid() == 6 {
         static NCL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NCL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
@@ -1793,6 +1795,7 @@ pub(super) fn sys_close(fd: usize) -> u64 {
 
     if let Some(v) = vnode_arc {
         // TEMP-DIAG (unix channel close): log which end/fd is closing.
+        #[cfg(feature = "trace_syscalls")]
         {
             let g = v.lock();
             if let crate::fs::vfs::VNode::UnixSocket(s) = &g.vnode {
@@ -2491,6 +2494,7 @@ fn fcntl_setlk(fd: usize, arg: u64, blocking: bool, ofd: bool) -> u64 {
         Err(e) => return e,
     };
     // TEMP-DIAG (FF profile-lock hunt): pid6 lock attempts.
+    #[cfg(feature = "trace_syscalls")]
     if crate::tasks::get_current_pid() == 6 {
         static NLK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NLK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {

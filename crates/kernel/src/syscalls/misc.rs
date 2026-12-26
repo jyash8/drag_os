@@ -910,6 +910,7 @@ pub(super) fn sys_futex(
             // GOAL-2 resume: pid6 gets its own budget + a waiter-tuple
             // snapshot of the queue at park time (self not yet queued;
             // the [futex-wait] line itself is this waiter's tuple).
+            #[cfg(feature = "trace_syscalls")]
             if caller_pid == 6 {
                 static NFW6: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                 if NFW6.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
@@ -973,6 +974,7 @@ pub(super) fn sys_futex(
                 bitset: if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY },
             });
             // TEMP-DIAG (GOAL): wake cause discriminator inputs.
+            #[cfg(feature = "trace_syscalls")]
             if caller_pid == 6 || caller_pid == 5 {
                 static NFR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                 if NFR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
@@ -1020,6 +1022,8 @@ pub(super) fn sys_futex(
             // misses. GOAL-2: pid6 gets its own larger budget so
             // pid5's Chromium wake flood cannot exhaust the cap
             // before pid6's (sparse) wakes are recorded.
+            #[cfg(feature = "trace_syscalls")]
+            {
             if caller_pid == 6 {
                 static NFK6: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                 if NFK6.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 600 {
@@ -1054,6 +1058,7 @@ pub(super) fn sys_futex(
                         caller_pid, caller_tid, uaddr as u64,
                         futex_queue_snapshot(Some(uaddr as u64), None));
                 }
+            }
             }
             woken as u64
         }

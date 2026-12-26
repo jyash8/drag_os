@@ -560,16 +560,21 @@ pub(crate) fn sys_ring_dump_pid(pid: u64) {
             let n = core::cmp::min(seq as usize, SYS_RING_LEN);
             let start = seq as usize;
             for i in (start.saturating_sub(n))..start {
-                let o = (i % SYS_RING_LEN) * 4;
-                crate::dprintln!(
-                    "[exg-ring] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x}",
-                    pid,
-                    tid,
-                    s.entries[o].load(Ordering::Relaxed),
-                    s.entries[o + 1].load(Ordering::Relaxed),
-                    s.entries[o + 2].load(Ordering::Relaxed),
-                    s.entries[o + 3].load(Ordering::Relaxed)
-                );
+                #[cfg(feature = "trace_syscalls")]
+                {
+                    let o = (i % SYS_RING_LEN) * 4;
+                    crate::dprintln!(
+                        "[exg-ring] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x}",
+                        pid,
+                        tid,
+                        s.entries[o].load(Ordering::Relaxed),
+                        s.entries[o + 1].load(Ordering::Relaxed),
+                        s.entries[o + 2].load(Ordering::Relaxed),
+                        s.entries[o + 3].load(Ordering::Relaxed)
+                    );
+                }
+                #[cfg(not(feature = "trace_syscalls"))]
+                let _ = i;
             }
         }
     }
@@ -1182,6 +1187,7 @@ pub extern "C" fn syscall_rust_handler(
             } else {
                 sys_ppoll(arg1 as *mut PollFd, arg2 as usize, arg3, arg4)
             };
+            #[cfg(feature = "trace_syscalls")]
             if crate::tasks::get_current_pid() == 6 {
                 static NFPP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                 if NFPP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 250 {

@@ -2,7 +2,7 @@
 
 Snapshot saved: 2026-12-26 (after `mywima_chromium` fullscreen pixel-verified pass, `chromium_fedora_probe` `15.97s` release bench, and `DSO_CACHE`/`FRAME_TO_KEY` IRQ-masking `SpinLock` fix).
 
-> **Completed:** Demand-paged `execve` is now wired and QEMU-verified (`chromium_fedora_probe` PASS in `17.03s`, kernel `3cdfdc525380c1f246a8ca3ff1f74b6e`).
+> **Completed (2026-12-26):** Demand-paged `execve` (`3cdfdc52...`), `FRAME_ALLOCATOR` IRQ-safety (`SpinLock`), and unified `pid`/`tid` (`NEXT_TID`) — verified with **`LOCKDEP COUNT = 0`** on `chromium_fedora_probe` (`diag lockdep`, `20.00s`, kernel `ee137c9e4a7a2267970a8731417d11ae`).
 
 ## 1. Core Correctness & Reliability
 - **`FRAME_ALLOCATOR` IRQ-safety (`LOCKDEP`):**
@@ -14,8 +14,9 @@ Snapshot saved: 2026-12-26 (after `mywima_chromium` fullscreen pixel-verified pa
   - Timer/`IF=0` liveness: verify the `cpu0` silent-tick path (`mp12`) cannot recur.
 
 ## 2. Performance & Staging Hygiene
-- **Remaining unconditional debugcon spam (~7.6k lines in `perf-bench1`):**
-  - Gate `[exg-ring]`, `[ffopen]`, `[futex-wait/wake/woke]`, `sys_recvmsg:`, `[ffppoll6]`, `[uxclose]`, `[poll6-park]`, `[ffclose]`, `[fflock]`, `[prlimit-efault]`, `[cowfail-dump]` behind `diag` / `trace_syscalls`.
+- **Remaining unconditional debugcon spam:**
+  - First & second passes DONE (`[ffsys*]`/`[zygosys*]`/`[netsys*]`/`[vmap]`/`sys_getdents64`/`sys_fstatat`/`sys_readlinkat` + `[exg-ring]`/`[ffppoll6]`/`[ffopen]`/`[ffclose]`/`[uxclose]`/`[uxdrop]`/`[fflock]`/`[futex-wait/wake/woke]`/`sys_recvmsg:`/`[poll6-park]`/`[prlimit-efault]` gated behind `trace_syscalls`, cutting `chromium_fedora_probe` debugcon from `26,925` → `580–720` lines, **−97.3%**).
+  - Note: on the quieter release build, the rare `space.rs:1931` PTL slot-lock `SAME-CPU REENTRY` reproduced twice (`perf-bench2`: `cpu=2 tid=27`, `perf-bench3`: `cpu=3 tid=65`) and vanished with a 1-load check (`ptl_diag`, PASS in `40.94s`). Keep investigating this timing-sensitive reentry!
 - **Stage Firefox 159 & `fbcap` in `scripts/build-fs.sh`:**
   - Firefox 159 and `/usr/lib/librt.so.1` were injected directly into `disk.img` (and `/usr/bin/fbcap` is missing). Add them to `scripts/build-fs.sh` so future `build-fs` runs preserve them.
 
