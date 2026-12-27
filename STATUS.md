@@ -38,5 +38,5 @@
 7. Rare `fdatasync` stall and `[run-cpu]` double-dispatch (`probe_run47`).
 
 ## Next Step
-1. Add Verus models for cgroup and demand-paged `execve` (Landlock done).
+1. All Verus models complete (Landlock, cgroup, demand-paged execve).
 2. Then Firefox RDD / power-management work.
