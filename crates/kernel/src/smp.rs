@@ -4388,22 +4388,27 @@ pub(crate) fn cpu_idle_loop_inner(my_id: usize) -> ! {
         }
         crate::drivers::drm::kms::check_hotplug();
 
-        // Enable interrupts so that hlt can retire, then park.
+        // Enable interrupts so that C-state entry can retire, then park.
         // The LAPIC timer fires every ~1 ms, guaranteeing we re-check the
         // queue even if no other wakeup IPI is delivered.
         crate::sched::IDLE_CPUS.fetch_or(1u64 << my_id, Ordering::SeqCst);
         crate::arch::x86_64::cpu::sti();
-        while RUNNABLE_COUNT.load(Ordering::Acquire) == baseline {
-            // IF must be 1 at EVERY hlt: a halted CPU with IF=0 can only be
-            // woken by NMI, so a fixed shootdown IPI (and even the 1 ms
-            // timer) is never delivered and the CPU freezes until the
-            // shootdown initiator panics. Re-asserting sti here closes any
-            // window where an interrupt/iretq path restored IF=0 into this
-            // context between the check and the halt.
-            Current::wait_irq();
+        if RUNNABLE_COUNT.load(Ordering::Acquire) == baseline {
+            // No runnable work appeared during the background pass —
+            // enter a C-state whose depth scales with idle duration.
+            let iterations =
+                crate::arch::x86_64::power::cpuidle_inc_iterations(my_id);
+            let cstate = crate::arch::x86_64::power::cpuidle_select_cstate(iterations);
+            unsafe {
+                crate::arch::x86_64::power::cpuidle_enter_cstate(cstate);
+            }
+        } else {
+            // Work became available — reset the idle-depth counter so the
+            // next idle period starts at C1.
+            crate::arch::x86_64::power::cpuidle_reset_iterations(my_id);
         }
         crate::sched::IDLE_CPUS.fetch_and(!(1u64 << my_id), Ordering::AcqRel);
-        // An interrupt changed RUNNABLE_COUNT; loop to re-check the queue.
+        // Loop re-checks the run queue after C-state exit.
     }
 }
 

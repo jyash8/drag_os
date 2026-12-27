@@ -272,6 +272,9 @@ pub fn init(boot_info: *const BootInfo) {
         crate::arch::x86_64::acpi::init(rdsp as usize);
     }
 
+    // Probe CPU idle features (MONITOR/MWAIT, Enhanced SpeedStep).
+    crate::arch::x86_64::power::cpuidle_probe_features();
+
     crate::smp::detect_cpu_count();
 
     // LinuxKPI stage-1: register the C virtio-net oracle driver BEFORE

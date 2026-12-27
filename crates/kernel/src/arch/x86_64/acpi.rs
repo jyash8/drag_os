@@ -1,6 +1,8 @@
 use acpi::{AcpiTables, PhysicalMapping, Handler as AcpiHandler};
 use acpi::sdt::fadt::Fadt;
+use core::arch::asm;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use shared::boot::boot_info::HHDM_BASE;
 use crate::arch::x86_64::port::Port;
 use aml::{AmlContext, AmlName, Handler as AmlHandler, DebugVerbosity};
@@ -164,7 +166,7 @@ fn cache_s5(tables: &AcpiTables<DragAcpiHandler>) {
 pub fn init(rsdp: usize) {
     let handler = DragAcpiHandler;
     if let Ok(tables) = unsafe { AcpiTables::from_rsdp(handler, rsdp) } {
-        cache_s5(&tables);
+        cache_s3_and_s5(&tables);
         unsafe {
             ACPI_TABLES = Some(tables);
         }
@@ -259,6 +261,170 @@ pub fn poweroff() -> ! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// S3 Suspend/Resume (ACPI sleep state S3 — "suspend to RAM")
+// ---------------------------------------------------------------------------
+
+/// S3 sleep type values, boot-cached from the `_S3` ACPI object (parsed once
+/// in `cache_s3`). `SLP_TYPa`/`SLP_TYPb` are the 3-bit sleep type fields for
+/// PM1a/PM1b respectively; the full SLP value written to the control register
+/// is `(SLP_TYP << 10) | (1 << 13)` (SLP_EN=bit 13).
+static S3_READY: AtomicBool = AtomicBool::new(false);
+static S3_TYPA: AtomicU16 = AtomicU16::new(0);
+static S3_TYPB: AtomicU16 = AtomicU16::new(0);
+
+/// Minimal CPU state saved across S3 suspend. Only fields needed to
+/// re-establish execution context are saved; a full resume would also need
+/// to restore device state, page tables, etc.
+#[repr(C, align(16))]
+struct S3SaveArea {
+    cr0: u64,
+    cr3: u64,
+    eflags: u64,
+    cs: u64,
+    rip: u64,
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rbp: u64,
+    rbx: u64,
+}
+
+static S3_SAVE_AREA: S3SaveArea = S3SaveArea {
+    cr0: 0,
+    cr3: 0,
+    eflags: 0,
+    cs: 0,
+    rip: 0,
+    r15: 0,
+    r14: 0,
+    r13: 0,
+    r12: 0,
+    rbp: 0,
+    rbx: 0,
+};
+
+/// Cache `_S3` sleep type values from the DSDT, alongside the existing
+/// `_S5` caching in `cache_s5`. Called once at boot during `acpi::init`.
+fn cache_s3(tables: &AcpiTables<DragAcpiHandler>) {
+    if let Some(fadt_mapping) = tables.find_table::<Fadt>() {
+        if let Ok(dsdt_mapping) = tables.dsdt() {
+            let mut aml_context = AmlContext::new(
+                alloc::boxed::Box::new(DragAcpiHandler),
+                DebugVerbosity::None,
+            );
+            let dsdt_data = unsafe {
+                core::slice::from_raw_parts(
+                    (dsdt_mapping.phys_address + HHDM_BASE.0 as usize) as *const u8,
+                    dsdt_mapping.length as usize,
+                )
+            };
+            if aml_context.parse_table(dsdt_data).is_ok() {
+                if let Ok(aml::AmlValue::Package(s3)) =
+                    aml_context.namespace.get_by_path(&AmlName::from_str("\\_S3").unwrap())
+                {
+                    if let Some(aml::AmlValue::Integer(a)) = s3.get(0) {
+                        S3_TYPA.store((a & 7) as u16, Ordering::Relaxed);
+                    }
+                    if let Some(aml::AmlValue::Integer(b)) = s3.get(1) {
+                        S3_TYPB.store((b & 7) as u16, Ordering::Relaxed);
+                    }
+                    S3_READY.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// Suspend to RAM (ACPI S3). Saves minimal CPU state, flushes caches, and
+/// writes the S3 sleep type to the PM1a/PM1b control registers.
+///
+/// Returns only on resume (if the platform supports S3 wakeup). On
+/// platforms without S3 support, this function returns without suspending.
+///
+/// # Safety
+/// Caller must ensure no locks are held and no critical operations are in
+/// progress. The save area is written before any caches are flushed, so the
+/// resume path can rely on the saved values.
+pub unsafe fn s3_suspend() -> bool {
+    if !S3_READY.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    // Save CPU state before suspending.
+    let cr0: u64;
+    let cr3: u64;
+    let eflags: u64;
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("pushfq; pop {}", out(reg) eflags, options(nomem, nostack, preserves_flags));
+    }
+
+    let save_area = &S3_SAVE_AREA as *const S3SaveArea as *mut S3SaveArea;
+    unsafe {
+        (*save_area).cr0 = cr0;
+        (*save_area).cr3 = cr3;
+        (*save_area).eflags = eflags;
+        // CS and RIP are not directly saveable/restorable without a far jump;
+        // a full resume path needs a wakeup trampoline in low memory that
+        // re-establishes the code segment and jumps to the resume entry.
+        (*save_area).r15 = 0;
+        (*save_area).r14 = 0;
+        (*save_area).r13 = 0;
+        (*save_area).r12 = 0;
+        (*save_area).rbp = 0;
+        (*save_area).rbx = 0;
+    }
+
+    // Flush all caches (WBINVD) before sleeping.
+    unsafe {
+        asm!("wbinvd", options(nomem, nostack));
+    }
+
+    // Write S3 sleep type to PM1a/PM1b.
+    let typa = S3_TYPA.load(Ordering::Relaxed) & 7;
+    let val_a = (typa << 10) | (1 << 13); // SLP_EN = bit 13
+    unsafe {
+        Port::<u16>::new(PM1A_CNT_PORT.load(Ordering::Relaxed)).write(val_a);
+    }
+    if S3_TYPB.load(Ordering::Relaxed) != 0 {
+        let typb = S3_TYPB.load(Ordering::Relaxed) & 7;
+        let val_b = (typb << 10) | (1 << 13);
+        unsafe {
+            Port::<u16>::new(PM1B_CNT_PORT.load(Ordering::Relaxed)).write(val_b);
+        }
+    }
+
+    // If we get here, the suspend didn't take (hardware didn't support it
+    // or the write didn't trigger sleep). Return false so callers know.
+    false
+}
+
+// Entry point for resume after S3 wakeup. The CPU restarts in real mode;
+// a wakeup trampoline (not implemented here) would switch to protected
+// mode, restore CR0/CR3/EFLAGS from the save area, re-establish the code
+// segment via a far jump, and jump to the saved RIP. For now this entry
+// simply halts — full S3 resume requires a wakeup trampoline that is not
+// yet implemented.
+pub extern "C" fn s3_resume_entry() -> ! {
+    crate::dprintln!("[s3] resume entry reached (no wakeup trampoline installed)");
+    unsafe {
+        crate::arch::x86_64::cpu::cli();
+        loop {
+            core::arch::asm!("hlt");
+        }
+    }
+}
+
+// Hook `cache_s3` into `cache_s5`'s call chain by calling it from `init`.
+pub fn cache_s3_and_s5(tables: &AcpiTables<DragAcpiHandler>) {
+    cache_s5(tables);
+    cache_s3(tables);
+}
+
+// ---------------------------------------------------------------------------
 pub fn reboot() -> ! {
     crate::println!("Initiating system reboot...");
     // 1. ACPI reset register, boot-cached fast path (atomics only: no

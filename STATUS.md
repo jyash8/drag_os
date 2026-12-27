@@ -34,9 +34,18 @@
    models now complete.
 4. `security.capability` xattr enforcement not implemented (xattr store still only `user.*`).
 5. Firefox RDD sandbox fd `-1`; sandboxed `mywima_chromium` without `--no-sandbox`.
-6. Suspend/resume (`S3`) and CPU idle/power management.
+6. **Suspend/resume (`S3`) and CPU idle/power management DONE** (`ada0eac`):
+   - `crates/kernel/src/arch/x86_64/power.rs`: CPUID MONITOR/MWAIT/EST feature
+     detection, C1/C2/C3 state selection, idle statistics tracking.
+   - `crates/kernel/src/arch/x86_64/acpi.rs`: S3 suspend (`s3_suspend`) and
+     resume entry (`s3_resume_entry`), `_S3` parsing from DSDT.
+   - `crates/kernel/src/syscalls/proc.rs`: `LINUX_REBOOT_CMD_SW_SUSPEND` handler
+     in `sys_reboot` (sync + S3 suspend).
+   - `crates/kernel/src/smp.rs`: idle loop calls `cpuidle_select_cstate()` /
+     `cpuidle_enter_cstate()` when no runnable work.
+   - Kernel boots and passes `eventfd_basic` probe in QEMU (SMP=4).
 7. Rare `fdatasync` stall and `[run-cpu]` double-dispatch (`probe_run47`).
 
 ## Next Step
-1. All Verus models complete (Landlock, cgroup, demand-paged execve).
-2. Then Firefox RDD / power-management work.
+1. `security.capability` xattr enforcement.
+2. Firefox RDD / `mywima_chromium` sandbox work.

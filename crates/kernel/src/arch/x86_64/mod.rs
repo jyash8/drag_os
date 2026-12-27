@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod ioapic;
 pub mod paging;
 pub mod pci;
+pub mod power;
 pub mod random;
 pub mod seam;
 pub mod trampoline;

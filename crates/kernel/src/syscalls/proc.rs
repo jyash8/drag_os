@@ -3201,6 +3201,7 @@ pub(super) fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) 
     const LINUX_REBOOT_CMD_CAD_OFF: usize = 0x00000000;
     const LINUX_REBOOT_CMD_POWER_OFF: usize = 0x4321FEDC;
     const LINUX_REBOOT_CMD_RESTART2: usize = 0xA1B2C3D4;
+    const LINUX_REBOOT_CMD_SW_SUSPEND: usize = 0xD000FCE2;
 
     crate::tprintln!("sys_reboot: magic1={:#x}, magic2={:#x}, cmd={:#x}", magic1, magic2, cmd);
 
@@ -3241,6 +3242,15 @@ pub(super) fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) 
             crate::arch::Current::reboot();
         }
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => 0,
+        LINUX_REBOOT_CMD_SW_SUSPEND => {
+            // S3 suspend-to-RAM: sync filesystems, then suspend via ACPI.
+            // On resume, execution returns here (s3_resume_entry is the
+            // wakeup entry, but no wakeup trampoline is installed yet, so
+            // resume is a cold boot for now).
+            crate::fs::sync_all();
+            let _ = unsafe { crate::arch::x86_64::acpi::s3_suspend() };
+            0
+        }
         _ => EINVAL,
     }
 }
