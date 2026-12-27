@@ -3,22 +3,20 @@
 //! Provides Linux-verbatim UAPI constants, ABI-pinned structs, argument
 //! validation, and pure `LandlockRuleset` policy evaluation logic.
 //!
-//! # Honest enforcement status (AGENTS.md §0)
-//!
-//! Ruleset file descriptors and VFS enforcement hooks (`open`, `unlink`,
-//! `rename`, etc.) are not yet wired into the kernel. The syscall entry
-//! points therefore:
-//! - answer `LANDLOCK_CREATE_RULESET_VERSION` with `LANDLOCK_ABI_VERSION`,
-//! - validate flags, sizes, user pointers, and access masks using
-//!   Linux-verbatim errno values (`EINVAL`, `E2BIG`, `EFAULT`, `EBADF`),
-//! - return `ENOSYS` instead of faking a no-op sandbox when asked to
-//!   instantiate a ruleset, add a rule, or restrict the calling thread.
+//! Ruleset file descriptors are real kernel fds backed by
+//! `LandlockRulesetNode`, and `restrict_self(2)` installs a stacked domain
+//! on the current process. VFS hooks in `syscalls/fsio.rs` call
+//! `check_current_path_access` for open/create/unlink/mkdir/rename.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
-use super::{E2BIG, EBADF, EFAULT, EINVAL, ENOSYS};
+use super::{E2BIG, EACCES, EBADF, EFAULT, EINVAL, EPERM};
+use crate::fs::vfs::{FileNode, OpenFile, VNode, vnode_cache_id};
 use crate::memory::uaccess;
+use crate::sync::spinlock::SpinLock;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Linux UAPI constants (<linux/landlock.h>, ABI v1)
@@ -290,6 +288,221 @@ pub fn domain_allows(
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Ruleset fd object and per-task domain runtime
+// ────────────────────────────────────────────────────────────────────────────
+
+/// File node backing a Landlock ruleset fd (`open` returns it as an
+/// `O_RDONLY` descriptor; read/write are EINVAL like anon_inode objects).
+pub struct LandlockRulesetNode {
+    pub ruleset: Arc<SpinLock<LandlockRuleset>>,
+}
+
+impl FileNode for LandlockRulesetNode {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize, u64> {
+        Err(EINVAL)
+    }
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize, u64> {
+        Err(EINVAL)
+    }
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
+        Err(crate::errno::sys::ENOTDIR)
+    }
+    fn create(&self, _name: &str, _is_dir: bool, _mode: u32, _uid: u32, _gid: u32) -> Result<Arc<dyn FileNode>, u64> {
+        Err(crate::errno::sys::EPERM)
+    }
+    fn truncate(&self, _size: usize) -> Result<(), u64> {
+        Err(EINVAL)
+    }
+    fn stat(&self) -> crate::syscalls::Stat {
+        let mut st = crate::syscalls::Stat::default();
+        st.st_mode = 0o100_600;
+        st.st_nlink = 1;
+        st.st_blksize = 4096;
+        st
+    }
+    fn is_dir(&self) -> bool {
+        false
+    }
+    fn size(&self) -> usize {
+        0
+    }
+    fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
+        Err(crate::errno::sys::ENOTDIR)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+fn fnv_path_key(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | (1u64 << 63)
+}
+
+fn push_vnode_keys(v: &VNode, path: &str, out: &mut Vec<u64>) {
+    if let Some(id) = vnode_cache_id(v) {
+        out.push(id);
+    }
+    out.push(fnv_path_key(path));
+}
+
+fn canonical_abs_for_landlock(path: &str) -> String {
+    if path.starts_with('/') {
+        return String::from(path);
+    }
+    let cwd = match crate::tasks::current_thread() {
+        Some(t) => crate::tasks::thread_process(&t).lock().cwd.clone(),
+        None => String::from("/"),
+    };
+    crate::fs::canonicalize_path(&cwd, path)
+}
+
+/// Build the inode/path-key chain for an absolute (or relative) path:
+/// root, each existing prefix, and the final component when it exists.
+/// Missing final components (create/rename destination) contribute their
+/// existing parent prefixes so directory rules match them.
+pub fn path_inode_chain(path: &str) -> Vec<u64> {
+    let abs = canonical_abs_for_landlock(path);
+    let mut out = Vec::new();
+    if let Some(v) = crate::fs::lookup("/") {
+        push_vnode_keys(&v, "/", &mut out);
+    }
+    let mut prefix = String::new();
+    for comp in abs.split('/').filter(|c| !c.is_empty()) {
+        if comp == "." {
+            continue;
+        }
+        prefix.push('/');
+        prefix.push_str(comp);
+        match crate::fs::lookup(&prefix) {
+            Some(v) => push_vnode_keys(&v, &prefix, &mut out),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Fetch the current process's Landlock domain when it is active.
+/// Returns `None` when no layer has been installed (fast path).
+/// Do not call while holding `process.lock()` or `CPUS[k]`.
+pub fn current_landlock_domain() -> Option<Arc<SpinLock<LandlockDomain>>> {
+    let thread = crate::tasks::current_thread()?;
+    let proc_arc = thread.lock().process.clone();
+    drop(thread);
+    let p = proc_arc.lock();
+    let active = p.landlock_active.load(Ordering::Relaxed);
+    let dom = p.landlock.clone();
+    drop(p);
+    if active {
+        Some(dom)
+    } else {
+        None
+    }
+}
+
+fn current_fd_open(fd: i32) -> Option<Arc<SpinLock<OpenFile>>> {
+    if fd < 0 {
+        return None;
+    }
+    let thread = crate::tasks::current_thread()?;
+    let proc_arc = thread.lock().process.clone();
+    drop(thread);
+    let p = proc_arc.lock();
+    let file = p.fd_table.get(fd as usize).cloned().flatten();
+    drop(p);
+    file
+}
+
+fn ruleset_from_vnode(v: &VNode) -> Option<Arc<SpinLock<LandlockRuleset>>> {
+    let VNode::FsNode { node, .. } = v else {
+        return None;
+    };
+    node.as_any()
+        .downcast_ref::<LandlockRulesetNode>()
+        .map(|n| n.ruleset.clone())
+}
+
+fn install_ruleset_fd(ruleset: Arc<SpinLock<LandlockRuleset>>) -> Result<u64, u64> {
+    let thread = crate::tasks::current_thread().ok_or(EBADF)?;
+    let proc_arc = thread.lock().process.clone();
+    drop(thread);
+    let node = Arc::new(LandlockRulesetNode { ruleset });
+    let vnode = VNode::FsNode { node, cursor: 0 };
+    let open = Arc::new(SpinLock::new(OpenFile {
+        vnode,
+        flags: 0o2000000, // O_CLOEXEC
+        path: String::from("anon_inode:[landlock-ruleset]"),
+    }));
+    let mut p = proc_arc.lock();
+    for (i, slot) in p.fd_table.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(open);
+            p.fd_cloexec[i] = true;
+            return Ok(i as u64);
+        }
+    }
+    p.fd_table.push(Some(open));
+    p.fd_cloexec.push(true);
+    Ok((p.fd_table.len() - 1) as u64)
+}
+
+/// Check the current task's Landlock domain for `bits` on `path`.
+/// Returns `Ok(())` when no domain is active or the access is allowed.
+pub fn check_current_path_access(path: &str, bits: u64) -> Result<(), u64> {
+    if bits == 0 {
+        return Ok(());
+    }
+    let Some(domain) = current_landlock_domain() else {
+        return Ok(());
+    };
+    if domain.lock().is_empty() {
+        return Ok(());
+    }
+    let chain = path_inode_chain(path);
+    let dom = domain.lock();
+    if dom.allows_access(&chain, bits) {
+        Ok(())
+    } else {
+        Err(EACCES)
+    }
+}
+
+/// Landlock check for an open(2) of an existing vnode.
+pub fn check_current_open(
+    path: &str,
+    vnode: &VNode,
+    flags: u64,
+    is_path: bool,
+) -> Result<(), u64> {
+    if is_path {
+        return Ok(());
+    }
+    let is_dir = matches!(vnode, VNode::FsNode { node, .. } if node.is_dir());
+    let bits = access_bits_for_open(flags, is_dir, false);
+    check_current_path_access(path, bits)
+}
+
+/// Landlock check for creating a new entry under `path` (open O_CREAT).
+pub fn check_current_create(path: &str, flags: u64) -> Result<(), u64> {
+    let bits = LANDLOCK_ACCESS_FS_MAKE_REG | access_bits_for_open(flags, false, false);
+    check_current_path_access(path, bits)
+}
+
+/// Landlock check for rename: removing `old_path` and creating `new_path`.
+pub fn check_current_rename(old_path: &str, new_path: &str, is_dir: bool) -> Result<(), u64> {
+    if current_landlock_domain().is_none() {
+        return Ok(());
+    }
+    let (rm_bits, mk_bits) = access_bits_for_rename(is_dir);
+    check_current_path_access(old_path, rm_bits)?;
+    check_current_path_access(new_path, mk_bits)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Pure validation helpers
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -440,12 +653,14 @@ pub(super) fn sys_landlock_create_ruleset(attr_ptr: u64, size: usize, flags: u32
                 }
             }
             let attr = decode_ruleset_attr(&raw);
-            if let Err(e) = validate_handled_access_fs(attr.handled_access_fs) {
-                return e;
+            let ruleset = match LandlockRuleset::new(attr.handled_access_fs) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            match install_ruleset_fd(Arc::new(SpinLock::new(ruleset))) {
+                Ok(fd) => fd,
+                Err(e) => e,
             }
-            // Honest ENOSYS until ruleset fds and VFS open/unlink/rename hooks
-            // are wired (do not hand out a no-op sandbox fd).
-            ENOSYS
         }
     }
 }
@@ -465,11 +680,38 @@ pub(super) fn sys_landlock_add_rule(
         return e;
     }
     let attr = decode_path_beneath_attr(&raw);
-    if let Err(e) = validate_path_beneath_attr(LANDLOCK_ACCESS_FS_MASK_V1, &attr) {
-        return e;
+    let ruleset_file = match current_fd_open(ruleset_fd) {
+        Some(f) => f,
+        None => return EBADF,
+    };
+    let ruleset_arc = {
+        let open = ruleset_file.lock();
+        match ruleset_from_vnode(&open.vnode) {
+            Some(r) => r,
+            None => return EBADF,
+        }
+    };
+    let handled = ruleset_arc.lock().handled_access_fs();
+    let allowed = match validate_path_beneath_attr(handled, &attr) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let parent_fd = attr.parent_fd;
+    let parent_file = match current_fd_open(parent_fd) {
+        Some(f) => f,
+        None => return EBADF,
+    };
+    let (parent_vnode, parent_path) = {
+        let open = parent_file.lock();
+        (open.vnode.clone(), open.path.clone())
+    };
+    let parent_key = vnode_cache_id(&parent_vnode)
+        .unwrap_or_else(|| fnv_path_key(&canonical_abs_for_landlock(&parent_path)));
+    let r = ruleset_arc.lock().add_path_beneath(parent_key, allowed);
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
     }
-    // Honest ENOSYS: no ruleset fds exist yet until VFS enforcement is wired.
-    ENOSYS
 }
 
 /// `landlock_restrict_self(2)` — syscall 446.
@@ -477,8 +719,37 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> u64 {
     if let Err(e) = validate_restrict_self_args(ruleset_fd, flags) {
         return e;
     }
-    // Honest ENOSYS: task Landlock domain enforcement is not yet wired.
-    ENOSYS
+    let ruleset_file = match current_fd_open(ruleset_fd) {
+        Some(f) => f,
+        None => return EBADF,
+    };
+    let ruleset_arc = {
+        let open = ruleset_file.lock();
+        match ruleset_from_vnode(&open.vnode) {
+            Some(r) => r,
+            None => return EBADF,
+        }
+    };
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EBADF,
+    };
+    let proc_arc = thread.lock().process.clone();
+    drop(thread);
+    let domain = {
+        let p = proc_arc.lock();
+        if !p.no_new_privs {
+            return EPERM;
+        }
+        p.landlock.clone()
+    };
+    {
+        let layer = Arc::new(ruleset_arc.lock().clone());
+        let mut d = domain.lock();
+        d.push_layer(layer);
+    }
+    proc_arc.lock().landlock_active.store(true, Ordering::Relaxed);
+    0
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -657,7 +928,8 @@ mod tests {
             sys_landlock_create_ruleset(0x1000, 0, LANDLOCK_CREATE_RULESET_VERSION),
             EINVAL
         );
-        assert_eq!(sys_landlock_restrict_self(3, 0), ENOSYS);
+        // No current process in host unit tests: an invalid fd is EBADF.
+        assert_eq!(sys_landlock_restrict_self(3, 0), EBADF);
     }
 
     #[test]

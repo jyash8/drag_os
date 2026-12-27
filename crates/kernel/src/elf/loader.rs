@@ -188,7 +188,6 @@ pub fn read_up_to(vnode: &VNode, off: u64, buf: &mut [u8]) -> Result<usize, Imag
             let mut full = buf;
             let mut cur = off;
             while !full.is_empty() {
-                let mut ok = false;
                 match vnode {
                     VNode::BlockFile { start_sector, size, .. } => {
                         let c = cur as usize;
@@ -206,16 +205,12 @@ pub fn read_up_to(vnode: &VNode, off: u64, buf: &mut [u8]) -> Result<usize, Imag
                                 done += n;
                                 cur += n as u64;
                                 full = &mut full[n..];
-                                ok = true;
                             }
                             Ok(_) => break,
                             Err(_) => return Err(ImageError::Unreadable),
                         }
                     }
                     _ => return Err(ImageError::Unreadable),
-                }
-                if !ok {
-                    break;
                 }
             }
         }

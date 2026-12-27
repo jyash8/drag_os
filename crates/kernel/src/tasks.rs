@@ -926,6 +926,12 @@ pub struct Process {
     pub cgroup: alloc::sync::Arc<crate::fs::cgroup::Cgroup>,
     /// `PR_SET_NO_NEW_PRIVS` — once set, cannot be cleared.
     pub no_new_privs: bool,
+    /// Stacked Landlock domain (shared across fork/clone of this process).
+    pub landlock: alloc::sync::Arc<SpinLock<crate::syscalls::landlock::LandlockDomain>>,
+    /// Fast-path flag: true once any Landlock layer is active.
+    pub landlock_active: core::sync::atomic::AtomicBool,
+    /// Linux `/proc/<pid>/oom_score_adj` (`-1000..=1000`). Inherited on fork.
+    pub oom_score_adj: i16,
     /// `PR_SET_PDEATHSIG` — signal sent when the parent dies.
     pub pdeath_sig: i32,
     /// `PR_SET_CHILD_SUBREAPER` — orphaned descendants are reparented here
@@ -1076,6 +1082,11 @@ impl Process {
             namespaces: crate::fs::ns::NamespaceSet::new_root(),
             cgroup: crate::fs::cgroup::global_root(),
             no_new_privs: false,
+            landlock: alloc::sync::Arc::new(SpinLock::new(
+                crate::syscalls::landlock::LandlockDomain::new(),
+            )),
+            landlock_active: core::sync::atomic::AtomicBool::new(false),
+            oom_score_adj: 0,
             pdeath_sig: 0,
             is_child_subreaper: false,
             mm_lock: alloc::sync::Arc::new(MmLock::new()),
@@ -1179,6 +1190,11 @@ impl Process {
             namespaces: crate::fs::ns::NamespaceSet::fork_from(&self.namespaces),
             cgroup: self.cgroup.clone(),
             no_new_privs: self.no_new_privs,
+            landlock: self.landlock.clone(),
+            landlock_active: core::sync::atomic::AtomicBool::new(
+                self.landlock_active.load(core::sync::atomic::Ordering::Relaxed),
+            ),
+            oom_score_adj: self.oom_score_adj,
             pdeath_sig: self.pdeath_sig,
             // Children do not inherit the subreaper flag (Linux semantics).
             is_child_subreaper: false,
@@ -2824,7 +2840,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
     // a tracer blocked in waitpid on a traced *descendant* (whose real
     // parent is the tracee, not the tracer) must also be woken when the
     // descendant finally exits, or it sleeps forever.
-    let mut exit_tracer_pid: u64 = 0;
+    let exit_tracer_pid: u64;
     {
         let (tracer, opts) = {
             let p = old_proc.lock();
@@ -4965,6 +4981,8 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
     } else {
         (0, false)
     };
+    #[cfg(not(feature = "diag"))]
+    let _ = (rip, in_range);
     // Journal write is diag-gated (try_lock per dispatch).
     #[cfg(feature = "diag")]
     if let Some(mut g) = DISPATCH_J[cpu].try_lock() {

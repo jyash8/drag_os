@@ -1099,6 +1099,9 @@ impl CgroupFileNode {
                     return Err(crate::errno::sys::EINVAL);
                 }
                 cg.subtree_control.store(mask, Ordering::Relaxed);
+                // Invalidate cached cgroup controller dentries so disabling a
+                // controller immediately yields ENOENT on subsequent stat/open.
+                crate::fs::dentry_remove_prefix("/sys/fs/cgroup/");
             }
             CgFile::Procs => {
                 let pid = parse_u64(trimmed.split_whitespace().next().unwrap_or(""))

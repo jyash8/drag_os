@@ -54,6 +54,11 @@ pub fn spin_wait_name(cpu: usize) -> &'static str {
 
 pub struct SpinLock<T> {
     is_locked: AtomicBool,
+    /// True once the new holder has published its metadata. Contenders must
+    /// not run the SAME-CPU reentry check until this is set; otherwise a
+    /// previous holder's stale `holder_cpu`/`holder_line` can fire a false
+    /// reentry panic in the window between the CAS and the metadata stores.
+    holder_ready: AtomicBool,
     holder_cpu: AtomicU8,
     holder_tid: AtomicU64,
     holder_rip: AtomicU64,
@@ -75,6 +80,7 @@ impl<T> SpinLock<T> {
     pub const fn new(data: T) -> Self {
         Self {
             is_locked: AtomicBool::new(false),
+            holder_ready: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_tid: AtomicU64::new(0),
             holder_rip: AtomicU64::new(0),
@@ -102,6 +108,7 @@ impl<T> SpinLock<T> {
     pub const fn named(name: &'static str, data: T) -> Self {
         Self {
             is_locked: AtomicBool::new(false),
+            holder_ready: AtomicBool::new(false),
             holder_cpu: AtomicU8::new(u8::MAX),
             holder_tid: AtomicU64::new(0),
             holder_rip: AtomicU64::new(0),
@@ -170,7 +177,7 @@ impl<T> SpinLock<T> {
                 // this CPU after we started spinning (release+reacquire by
                 // an outer frame of this same thread) is the same deadlock
                 // and must not degrade into a late generic RAW SPIN panic.
-                {
+                if self.holder_ready.load(Ordering::Acquire) {
                     let holder = self.holder_cpu.load(Ordering::Relaxed);
                     if holder == my_cpu {
                         let mut end = 0;
@@ -182,11 +189,15 @@ impl<T> SpinLock<T> {
                         let h_rip = self.holder_rip.load(Ordering::Relaxed);
                         // arch-seam: no `Arch` method for reading raw stack words.
                         let stack_words = hooks::stack_words();
+                        let my_tid = hooks::tid();
+                        let saved_if = (saved_flags & 0x200) != 0;
                         panic!(
-                            "SAME-CPU REENTRY on {:#x} ({}) my_cpu={} holder_tid={} caller={}:{} holder_line={} holder_rip={:#x} stk={:#x?}",
+                            "SAME-CPU REENTRY on {:#x} ({}) my_cpu={} my_tid={} saved_if={} holder_tid={} caller={}:{} holder_line={} holder_rip={:#x} stk={:#x?}",
                             self as *const _ as usize,
                             name_str,
                             my_cpu,
+                            my_tid,
+                            saved_if,
                             self.holder_tid.load(Ordering::Relaxed),
                             caller_loc.file(),
                             caller_loc.line(),
@@ -354,6 +365,7 @@ impl<T> SpinLock<T> {
             self.holder_file_len
                 .store(caller_loc.file().len() as u32, Ordering::Relaxed);
         }
+        self.holder_ready.store(true, Ordering::Release);
         let acquired_cpu = hooks::cpu_id() as usize;
         if acquired_cpu < SPIN_WAIT_ON.len() {
             SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
@@ -391,7 +403,9 @@ impl<T> SpinLock<T> {
 
     pub fn is_locked_by_current_cpu(&self) -> bool {
         let cpu_id = hooks::cpu_id() as u8;
-        self.is_locked.load(Ordering::Acquire) && self.holder_cpu.load(Ordering::Relaxed) == cpu_id
+        self.is_locked.load(Ordering::Acquire)
+            && self.holder_ready.load(Ordering::Acquire)
+            && self.holder_cpu.load(Ordering::Relaxed) == cpu_id
     }
 
     pub fn holder_tid(&self) -> u64 {
@@ -448,6 +462,7 @@ impl<T> SpinLock<T> {
                 self.holder_file_len
                     .store(tloc.file().len() as u32, Ordering::Relaxed);
             }
+            self.holder_ready.store(true, Ordering::Release);
             let acquired_cpu = hooks::cpu_id() as usize;
             if acquired_cpu < SPIN_WAIT_ON.len() {
                 SPIN_WAIT_ON[acquired_cpu].store(0, Ordering::Relaxed);
@@ -484,6 +499,7 @@ impl<T> SpinLock<T> {
         // REENTRY and lose the original panic message (observed on a
         // simultaneous two-CPU panic in chromium_fedora_probe). RawSpinLock
         // already clears all four.
+        self.holder_ready.store(false, Ordering::Release);
         self.holder_cpu.store(u8::MAX, Ordering::Relaxed);
         self.holder_line.store(0, Ordering::Relaxed);
         self.holder_rip.store(0, Ordering::Relaxed);
@@ -526,6 +542,9 @@ impl<'a, T> Drop for SpinLockGuard<'a, T> {
         );
         // Clear holder metadata before releasing the lock so that any check by
         // this CPU (or any other CPU once unlocked) sees holder as MAX.
+        // Drop marks metadata not-ready before clearing it, so a contender
+        // cannot read a half-cleared holder or the next holder's partial state.
+        self.lock.holder_ready.store(false, Ordering::Release);
         // holder_tid FIRST: a re-acquire racing this drop (holder
         // preempted mid-drop, rescheduled, re-locks) must not read a
         // stale tid==me and false-fire the reentry panic (v104dem).

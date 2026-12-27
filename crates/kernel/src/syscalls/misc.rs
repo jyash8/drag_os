@@ -2601,16 +2601,17 @@ pub(super) fn sys_ptrace(request: i32, pid_arg: i64, addr: u64, data: u64) -> u6
             // in the capability model yet — ancestor/creds only.
             {
                 let permitted = {
-                    let (my_euid, my_egid) = {
+                    let (my_euid, my_egid, my_caps) = {
                         let t = crate::tasks::current_thread().expect("ptrace: no current thread");
                         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                        (p.euid, p.egid)
+                        (p.euid, p.egid, p.cap_effective)
                     };
                     let (t_suid, t_sgid, mut cur_ppid) = {
                         let p = target.lock();
                         (p.suid, p.sgid, p.ppid)
                     };
-                    let mut ok = my_euid == t_suid && my_egid == t_sgid;
+                    let mut ok = (my_caps & crate::fs::perm::CAP_SYS_PTRACE) != 0
+                        || (my_euid == t_suid && my_egid == t_sgid);
                     let mut hops = 0;
                     while !ok && cur_ppid != 0 && hops < 64 {
                         hops += 1;
@@ -3404,6 +3405,7 @@ const PTRACE_SETFPREGS: i32 = 15;
 /// Valid PTRACE_O_* bits (Ferrite/Linux mask).
 const PTRACE_O_MASK: u32 = 0x0030_00ff;
 /// PTRACE_O_TRACESYSGOOD: syscall stops report SIGTRAP|0x80 in wait4.
+#[allow(dead_code)]
 const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
 
 const NT_PRSTATUS: u64 = 1;

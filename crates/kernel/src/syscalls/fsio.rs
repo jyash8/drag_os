@@ -1187,6 +1187,12 @@ fn open_path_inner(
     // unresolvably (mfbt TemporaryFile, used by Firefox's
     // SharedStringMap builder, hits exactly this).
     if flags & 0x400000 != 0 {
+        if let Err(e) = crate::syscalls::landlock::check_current_path_access(
+            &path,
+            crate::syscalls::landlock::LANDLOCK_ACCESS_FS_MAKE_REG,
+        ) {
+            return e;
+        }
         return open_tmpfile_fd(&path, flags, _mode, &creds, cloexec);
     }
 
@@ -1335,6 +1341,9 @@ fn open_path_inner(
                     }
                 }
             }
+            if let Err(e) = crate::syscalls::landlock::check_current_open(&path, &v, flags, is_path) {
+                return e;
+            }
             // Named-FIFO translation: replace the persistent FIFO inode with a
             // live pipe endpoint. The rendezvous IS the open (Linux), so this
             // must happen after the inode access check above and before
@@ -1410,6 +1419,9 @@ fn open_path_inner(
                     if check_create_dir(&path, creds) != 0 {
                         return EACCES;
                     }
+                }
+                if let Err(e) = crate::syscalls::landlock::check_current_create(&path, flags) {
+                    return e;
                 }
                 match crate::fs::create(&path, false, _mode as u32 & 0o7777) {
                     Some(v) => {
@@ -2713,9 +2725,9 @@ pub(super) fn sys_chroot(path_ptr: u64) -> u64 {
     if !vnode_is_dir(&vnode) {
         return ENOTDIR;
     }
-    // chroot must be a no-op unless CAP_SYS_ADMIN (Linux behavior).
+    // chroot requires CAP_SYS_CHROOT (Linux behavior).
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+    if p.cap_effective & crate::fs::perm::CAP_SYS_CHROOT == 0 {
         return EPERM;
     }
     drop(p);
@@ -2756,10 +2768,9 @@ pub(super) fn sys_fchroot(fd: i32, flags: u32) -> u64 {
         Some(t) => t,
         None => return ESRCH,
     };
-    // Same capability model as chroot(161) above (this tree has no
-    // CAP_SYS_CHROOT bit; Linux checks CAP_SYS_CHROOT here).
+    // Same capability check as chroot(161) above: CAP_SYS_CHROOT.
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    if p.cap_effective & crate::fs::perm::CAP_SYS_ADMIN == 0 {
+    if p.cap_effective & crate::fs::perm::CAP_SYS_CHROOT == 0 {
         return EPERM;
     }
     drop(p);
@@ -3703,6 +3714,13 @@ fn renameat_full_inner(old_full: &str, new_full: &str, noreplace: bool) -> u64 {
             return EPERM;
         }
     }
+    let old_is_dir = match &old_vn {
+        crate::fs::vfs::VNode::FsNode { node, .. } => node.is_dir(),
+        _ => false,
+    };
+    if let Err(e) = crate::syscalls::landlock::check_current_rename(old_full, new_full, old_is_dir) {
+        return e;
+    }
     // Renaming a path onto itself is a successful no-op on Linux (the
     // existence checks above already passed); without this the generic
     // link/unlink fallback would unlink the source as its own
@@ -4233,6 +4251,20 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> u64 {
             if !crate::fs::perm::check_sticky(&parent_perms, entry_owner, &creds).is_allow() {
                 return EPERM;
             }
+            let parent_path = if parent_rel.is_empty() {
+                alloc::string::String::from("/")
+            } else {
+                alloc::format!("/{}", parent_rel)
+            };
+            let entry_is_dir = must_be_dir
+                || final_node.as_ref().map_or(false, |f| f.is_dir())
+                || matches!(&target_vn, Some(VNode::FsNode { node, .. }) if node.is_dir());
+            if let Err(e) = crate::syscalls::landlock::check_current_path_access(
+                &parent_path,
+                crate::syscalls::landlock::access_bits_for_unlink(entry_is_dir),
+            ) {
+                return e;
+            }
             // The entry that unlink actually removes is the final one, not a
             // symlink's target: capture it before the removal for the xattr
             // cleanup below (which is keyed by inode identity). Skipped when
@@ -4450,6 +4482,12 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> u64 {
     };
     if crate::fs::lookup(&full_path).is_some() {
         return EEXIST;
+    }
+    if let Err(e) = crate::syscalls::landlock::check_current_path_access(
+        &full_path,
+        crate::syscalls::landlock::access_bits_for_mkdir(),
+    ) {
+        return e;
     }
     // The parent directory needs w+x on it; the umask and the new entry's
     // owner are applied inside fs::create.

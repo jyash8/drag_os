@@ -925,6 +925,15 @@ pub fn dentry_remove(path: &str) {
     }
 }
 
+/// Remove all cached dentries under `prefix` (e.g. when cgroup
+/// `subtree_control` hides/shows controller files dynamically).
+pub fn dentry_remove_prefix(prefix: &str) {
+    let mut cache = DENTRY_CACHE.lock();
+    let mut order = DENTRY_CACHE_ORDER.lock();
+    cache.retain(|k, _| !k.starts_with(prefix));
+    order.retain(|k| !k.starts_with(prefix));
+}
+
 /// Clear the entire dentry cache (called when root filesystem changes).
 pub fn dentry_clear() {
     let mut cache = DENTRY_CACHE.lock();

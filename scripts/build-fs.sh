@@ -1807,7 +1807,7 @@ if [ -f "$ROOT/initrd/webkit_mini.c" ] && command -v gcc >/dev/null 2>&1 \
     echo "[build-fs] WARNING: could not build webkit_mini" >&2
   fi
 fi
-for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
+for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe oom_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe fbcap; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -pthread -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -2164,25 +2164,49 @@ if [ -f /tmp/cppthread ] && [ ! -f /home/jyash8/Projects/drag_os/initrd/cppthrea
     cp -p /tmp/cppthread "$STAGING"/cppthread
 fi
 
-# Firefox browser (official tarball extracted to /tmp/opencode/firefox_extract;
-# self-contained tree under usr/lib/firefox + system libs via ldd closure).
-if [ -f /tmp/opencode/firefox_extract/firefox-bin ]; then
+# Firefox browser (official tarball extracted to /tmp/opencode/firefox_extract
+# or artifacts/firefox_extract; a firefox-*.tar.* in artifacts or /tmp/opencode
+# is extracted when needed; self-contained tree under usr/lib/firefox + system
+# libs via ldd closure).
+FIREFOX_EXTRACT=/tmp/opencode/firefox_extract
+if [ ! -f "$FIREFOX_EXTRACT/firefox-bin" ] && [ -f "$ROOT/artifacts/firefox_extract/firefox-bin" ]; then
+    FIREFOX_EXTRACT="$ROOT/artifacts/firefox_extract"
+fi
+if [ ! -f "$FIREFOX_EXTRACT/firefox-bin" ]; then
+    for _fftar in /tmp/opencode/firefox-*.tar.xz /tmp/opencode/firefox-*.tar.bz2 /tmp/opencode/firefox-*.tar.gz \
+                 "$ROOT"/artifacts/firefox-*.tar.xz "$ROOT"/artifacts/firefox-*.tar.bz2 "$ROOT"/artifacts/firefox-*.tar.gz; do
+        if [ -f "$_fftar" ]; then
+            mkdir -p "$FIREFOX_EXTRACT"
+            tar -xf "$_fftar" -C "$FIREFOX_EXTRACT" --strip-components=1 2>/dev/null && break || true
+        fi
+    done
+fi
+if [ -f "$FIREFOX_EXTRACT/firefox-bin" ]; then
     mkdir -p "$STAGING/usr/bin" "$STAGING/usr/lib/firefox"
-    cp -a /tmp/opencode/firefox_extract/. "$STAGING/usr/lib/firefox/"
+    cp -a "$FIREFOX_EXTRACT"/. "$STAGING/usr/lib/firefox/"
     # Symlink (not a shell wrapper: shebang script exec hangs in the
     # guest shell; ld.so $ORIGIN follows the link to the real dir).
     ln -sf ../lib/firefox/firefox-bin "$STAGING/usr/bin/firefox"
     chmod +x "$STAGING/usr/lib/firefox/firefox-bin"
-    stage_bin_with_libs /tmp/opencode/firefox_extract/firefox-bin
+    stage_bin_with_libs "$FIREFOX_EXTRACT/firefox-bin"
     # libmozsandbox is dlopen'd at runtime (not in firefox-bin's ldd
     # closure): without its deps (librt.so.1 et al.) XPCOM glue load
     # fails with "Couldn't load XPCOM" before any window appears.
     stage_bin_with_libs "$STAGING/usr/lib/firefox/libmozsandbox.so"
+    # librt.so.1 was injected directly into disk.img before; copy it
+    # explicitly at the guest path (host multiarch location included).
+    for _librt in /usr/lib/librt.so.1 /lib/x86_64-linux-gnu/librt.so.1 /usr/lib/x86_64-linux-gnu/librt.so.1; do
+        if [ -f "$_librt" ]; then
+            cp -L "$_librt" "$STAGING/usr/lib/librt.so.1" 2>/dev/null || true
+            cp -L "$_librt" "$STAGING/lib/librt.so.1" 2>/dev/null || true
+            break
+        fi
+    done
     ln -sf usr/lib/firefox/firefox-bin "$STAGING/firefox"
     # libxul.so is dlopen'd by the stub at runtime: its closure (gtk3,
     # atk, epoxy, X11, ...) is not in firefox-bin's ldd output. Stage
     # it explicitly (closure only, not another copy of libxul itself).
-    for lib in $(ldd /tmp/opencode/firefox_extract/libxul.so 2>/dev/null | grep -o '/[^ ]*'); do
+    for lib in $(ldd "$FIREFOX_EXTRACT/libxul.so" 2>/dev/null | grep -o '/[^ ]*'); do
         if [ -f "$lib" ]; then cp -L "$lib" "$STAGING/usr/lib/$(basename "$lib")" 2>/dev/null || true; fi
     done
     # GLib TLS backend + CA bundle (HTTPS clients; Epiphany's filter
@@ -2228,7 +2252,7 @@ if [ -f /tmp/opencode/firefox_extract/firefox-bin ]; then
     fi
     echo "[build-fs] firefox staged in /usr/lib/firefox"
 else
-    echo "[build-fs] WARNING: /tmp/opencode/firefox_extract missing — firefox will NOT be staged (35-firefox unit will fail at exec)" >&2
+    echo "[build-fs] WARNING: firefox_extract missing — firefox will NOT be staged (35-firefox unit will fail at exec)" >&2
 fi
 
 # Root compatibility symlinks/copies
@@ -2677,7 +2701,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe syncfile_probe vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test mountapi_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe alsa_core_probe shebang_probe.sh nginx tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
+           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe oom_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe alsa_core_probe shebang_probe.sh nginx tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)

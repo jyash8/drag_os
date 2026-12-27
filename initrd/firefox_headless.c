@@ -122,12 +122,17 @@ int main(void) {
     /* Sandboxes off (same set as niri_probe): seccomp USER_NOTIF broker
      * stalls under the emulator; we are proving load+render, not the
      * sandbox. */
-    setenv("MOZ_DISABLE_CONTENT_SANDBOX", "1", 1);
-    setenv("MOZ_DISABLE_GPU_SANDBOX", "1", 1);
-    setenv("MOZ_DISABLE_RDD_SANDBOX", "1", 1);
-    setenv("MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "1", 1);
-    setenv("MOZ_DISABLE_UTILITY_SANDBOX", "1", 1);
-    setenv("MOZ_DISABLE_GMP_SANDBOX", "1", 1);
+    if (!getenv("FFH_SANDBOX") || strcmp(getenv("FFH_SANDBOX"), "1") != 0) {
+        setenv("MOZ_DISABLE_CONTENT_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_GPU_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_RDD_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_UTILITY_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_GMP_SANDBOX", "1", 1);
+    } else {
+        printf("FFH_SANDBOX_ENABLED=1\n");
+        fflush(stdout);
+    }
     /* Single-process FF: every child process is a fork+exec morph,
      * the workload the kernel's frame-corruption class tracks. */
     setenv("MOZ_FORCE_DISABLE_E10S", "1", 1);

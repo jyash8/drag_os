@@ -363,12 +363,15 @@ pub(crate) extern "C" fn finish_switch() {
 /// tick's own pushes. Delete after the FF frame-corruption audit.
 static WP_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+#[allow(dead_code)]
 static WP_SP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[allow(dead_code)]
 static WP_PROG: [core::sync::atomic::AtomicBool; MAX_CPUS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
 
 /// Whether the framezero TEMP-DIAG watchpoint currently owns the debug
 /// registers (see WP_ARMED). PF-SNAP must not arm while it does.
+#[allow(dead_code)]
 pub(crate) fn framezero_wp_armed() -> bool {
     WP_ARMED.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -896,6 +899,7 @@ fn try_print_serial(args: core::fmt::Arguments) {
 /// User address-space end for whole-Mm shootdowns.
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 /// Pages flushed per-page by the IPI handler before a full reload.
+#[allow(dead_code)]
 const TLB_SINGLE_PAGE_CEILING: u64 = 32;
 
 // ── TLB shootdown instrumentation (measurement; see docs/TODO.md / systematic-debugging) ──
@@ -1320,6 +1324,7 @@ where
         cpu_id,
         depth
     );
+    let _ = depth;
     // Safety: CPU_STATES is per-CPU, only accessed by the current CPU, with
     // IRQs masked for the closure's duration. Callers must not invoke
     // `with_cpu_state*` (directly or via a lock/callee) inside `f`.
@@ -1346,6 +1351,7 @@ where
         cpu_id,
         depth
     );
+    let _ = depth;
     // Safety: CPU_STATES is per-CPU, accessed only by the current CPU with
     // IRQs masked. Shared reference only; never mutates CpuState.
     let r = f(unsafe { &*CPU_STATES.0[cpu_id].get() });
@@ -4910,6 +4916,7 @@ fn sched_on_cpu_name(st: u32) -> &'static str {
 ///    slot is free (atomic word; decoded state,on_cpu),
 ///  - `cr3`: the PML4 mirrored in `CpuLocal.active_proc`, if both the
 ///    CPUS slot and the process lock are free.
+#[allow(unused_assignments)]
 fn dump_shootdown_targets(
     targets: u64,
     acked: u64,

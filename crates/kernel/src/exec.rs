@@ -194,6 +194,23 @@ fn read_whole<'a>(
     }
 }
 
+fn mount_noexec_error(path: &str) -> Option<(LoadError, u64)> {
+    let mount_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        let cwd = crate::tasks::current_thread()
+            .map(|t| crate::tasks::thread_process(&t).lock().cwd.clone())
+            .unwrap_or_else(|| alloc::string::String::from("/"));
+        crate::fs::canonicalize_path(&cwd, path)
+    };
+    if let Some((mnt, _)) = crate::fs::mount::resolve_mount_current(&mount_path) {
+        if mnt.flags & crate::fs::mount::MS_NOEXEC != 0 {
+            return Some((LoadError::PermissionDenied, crate::syscalls::EACCES));
+        }
+    }
+    None
+}
+
 /// TEMP-DIAG (OOM owner attribution): refine the vmalloc owner tag of a
 /// loader scratch buffer to `VmallocTag::ExecScratch`.
 ///
@@ -286,6 +303,9 @@ pub fn load_image(
 ) -> Result<(LoadedImage, ExecScratch), (LoadError, u64)> {
     let vnode = crate::fs::lookup(path).ok_or((LoadError::NoSuchFile, 0))?;
     let file_inode = crate::fs::vfs::vnode_cache_id(&vnode);
+    if let Some(err) = mount_noexec_error(path) {
+        return Err(err);
+    }
 
     // Only an executable file may be run: the caller needs `x` in its class
     // (root bypasses via CAP_DAC_READ_SEARCH). A directory, a device, or a
@@ -343,6 +363,9 @@ pub fn load_image(
                                 return Err((LoadError::MissingInterpreter, 0));
                             }
                         };
+                        if let Some(err) = mount_noexec_error(ip) {
+                            return Err(err);
+                        }
                         if let crate::fs::vfs::VNode::FsNode { node, .. } = &inode_node {
                             if let Some(creds) = crate::fs::perm::current_creds() {
                                 let perms = crate::fs::perm::perms_of(&**node);
@@ -492,6 +515,10 @@ pub fn load_image(
                     return Err((LoadError::MissingInterpreter, 0));
                 }
             };
+            if let Some(err) = mount_noexec_error(&ip) {
+                unsafe { Current::set_root(old_cr3) };
+                return Err(err);
+            }
             // The interpreter is executed on the process's behalf, so it needs
             // `x` too, exactly like the main binary.
             if let crate::fs::vfs::VNode::FsNode { node, .. } = &inode_node {

@@ -1205,6 +1205,9 @@ pub enum ProcNode {
     PidMaps { pid: u64 },
     PidStatm { pid: u64 },
     PidLimits { pid: u64 },
+    PidOomScore { pid: u64 },
+    PidOomScoreAdj { pid: u64 },
+    PidOomAdj { pid: u64 },
     MountsFile { pid: Option<u64>, info: bool },
     PidTaskDir { pid: u64 },
     PidTaskStat { pid: u64, tid: u64 },
@@ -1316,6 +1319,15 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
             } else if parts[1] == "limits" && parts.len() == 2 {
                 let pid = crate::tasks::get_current_pid();
                 Some(ProcFile { node: ProcNode::PidLimits { pid } })
+            } else if parts[1] == "oom_score" && parts.len() == 2 {
+                let pid = crate::tasks::get_current_pid();
+                Some(ProcFile { node: ProcNode::PidOomScore { pid } })
+            } else if parts[1] == "oom_score_adj" && parts.len() == 2 {
+                let pid = crate::tasks::get_current_pid();
+                Some(ProcFile { node: ProcNode::PidOomScoreAdj { pid } })
+            } else if parts[1] == "oom_adj" && parts.len() == 2 {
+                let pid = crate::tasks::get_current_pid();
+                Some(ProcFile { node: ProcNode::PidOomAdj { pid } })
             } else if parts[1] == "mounts" && parts.len() == 2 {
                 let pid = crate::tasks::get_current_pid();
                 Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: false } })
@@ -1416,6 +1428,12 @@ pub fn resolve_proc(clean: &str) -> Option<ProcFile> {
                 Some(ProcFile { node: ProcNode::PidStatm { pid } })
             } else if parts[1] == "limits" && parts.len() == 2 {
                 Some(ProcFile { node: ProcNode::PidLimits { pid } })
+            } else if parts[1] == "oom_score" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidOomScore { pid } })
+            } else if parts[1] == "oom_score_adj" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidOomScoreAdj { pid } })
+            } else if parts[1] == "oom_adj" && parts.len() == 2 {
+                Some(ProcFile { node: ProcNode::PidOomAdj { pid } })
             } else if parts[1] == "mounts" && parts.len() == 2 {
                 Some(ProcFile { node: ProcNode::MountsFile { pid: Some(pid), info: false } })
             } else if parts[1] == "mountinfo" && parts.len() == 2 {
@@ -1774,6 +1792,28 @@ impl FileNode for ProcNode {
             ProcNode::PidMaps { pid } => maps_content(*pid).unwrap_or_default(),
             ProcNode::PidStatm { pid } => statm_content(*pid).unwrap_or_default(),
             ProcNode::PidLimits { pid } => limits_content(*pid).unwrap_or_default(),
+            ProcNode::PidOomScore { pid } => {
+                let score = proc_by_pid(*pid)
+                    .and_then(|t| t.try_lock().map(|p| {
+                        let mem = crate::memory::oom::process_mem_pages(&p);
+                        let total = crate::memory::oom::usable_pages();
+                        crate::memory::oom::compute_oom_score(p.pid, mem, p.oom_score_adj, total)
+                    }))
+                    .unwrap_or(0);
+                format!("{}\n", score)
+            }
+            ProcNode::PidOomScoreAdj { pid } => {
+                let adj = proc_by_pid(*pid)
+                    .and_then(|t| t.try_lock().map(|p| p.oom_score_adj))
+                    .unwrap_or(0);
+                format!("{}\n", adj)
+            }
+            ProcNode::PidOomAdj { pid } => {
+                let adj = proc_by_pid(*pid)
+                    .and_then(|t| t.try_lock().map(|p| crate::memory::oom::score_adj_to_oom_adj(p.oom_score_adj)))
+                    .unwrap_or(0);
+                format!("{}\n", adj)
+            }
             ProcNode::MountsFile { pid, info } => {
                 let target = match pid {
                     Some(p) => proc_by_pid(*p),
@@ -1967,6 +2007,45 @@ impl FileNode for ProcNode {
                 Ok(buf.len())
             }
             // /proc/prof: any write resets the cycle counters.
+            ProcNode::PidOomScoreAdj { pid } => {
+                let text = core::str::from_utf8(buf).map_err(|_| crate::errno::sys::EINVAL)?;
+                let val: i16 = text.trim_matches(|c: char| c == '\n' || c == '\r' || c == '\0' || c == ' ')
+                    .parse()
+                    .map_err(|_| crate::errno::sys::EINVAL)?;
+                if !(crate::memory::oom::OOM_SCORE_ADJ_MIN..=crate::memory::oom::OOM_SCORE_ADJ_MAX).contains(&val) {
+                    return Err(crate::errno::sys::EINVAL);
+                }
+                let target = proc_by_pid(*pid).ok_or(crate::errno::sys::ESRCH)?;
+                let cur_euid = crate::tasks::current_thread()
+                    .map(|t| crate::tasks::thread_process(&t).lock().euid)
+                    .unwrap_or(0);
+                let mut p = target.lock();
+                if val < p.oom_score_adj && cur_euid != 0 {
+                    return Err(crate::errno::sys::EACCES);
+                }
+                p.oom_score_adj = val;
+                Ok(buf.len())
+            }
+            ProcNode::PidOomAdj { pid } => {
+                let text = core::str::from_utf8(buf).map_err(|_| crate::errno::sys::EINVAL)?;
+                let val: i16 = text.trim_matches(|c: char| c == '\n' || c == '\r' || c == '\0' || c == ' ')
+                    .parse()
+                    .map_err(|_| crate::errno::sys::EINVAL)?;
+                if !(crate::memory::oom::OOM_ADJ_DISABLE..=crate::memory::oom::OOM_ADJ_MAX).contains(&val) {
+                    return Err(crate::errno::sys::EINVAL);
+                }
+                let score_adj = crate::memory::oom::oom_adj_to_score_adj(val);
+                let target = proc_by_pid(*pid).ok_or(crate::errno::sys::ESRCH)?;
+                let cur_euid = crate::tasks::current_thread()
+                    .map(|t| crate::tasks::thread_process(&t).lock().euid)
+                    .unwrap_or(0);
+                let mut p = target.lock();
+                if score_adj < p.oom_score_adj && cur_euid != 0 {
+                    return Err(crate::errno::sys::EACCES);
+                }
+                p.oom_score_adj = score_adj;
+                Ok(buf.len())
+            }
             ProcNode::TopProf => {
                 crate::prof::reset();
                 Ok(buf.len())
@@ -2068,7 +2147,7 @@ impl FileNode for ProcNode {
             ProcNode::SelfFd { .. } | ProcNode::PidFd { .. } => 0o120000 | 0o777, // symlink
             ProcNode::SelfNsEntry { .. } | ProcNode::PidNsEntry { .. } => 0o120000 | 0o777, // symlink
             ProcNode::UidMap | ProcNode::GidMap | ProcNode::SetGroups | ProcNode::UserWatch => 0o100000 | 0o644,
-            ProcNode::PidUidMap { .. } | ProcNode::PidGidMap { .. } | ProcNode::PidSetGroups { .. } => 0o100000 | 0o644,
+            ProcNode::PidUidMap { .. } | ProcNode::PidGidMap { .. } | ProcNode::PidSetGroups { .. } | ProcNode::PidOomScoreAdj { .. } | ProcNode::PidOomAdj { .. } => 0o100000 | 0o644,
             ProcNode::ProcStat { .. } => 0o100000 | 0o444,
             ProcNode::SelfCgroup | ProcNode::PidCgroup { .. } => 0o100000 | 0o444,
             ProcNode::SysKernelFile { .. } | ProcNode::TopProf => 0o100000 | 0o644,
@@ -2092,6 +2171,7 @@ impl FileNode for ProcNode {
             | ProcNode::PidMaps { .. }
             | ProcNode::PidStatm { .. }
             | ProcNode::PidLimits { .. }
+            | ProcNode::PidOomScore { .. }
             | ProcNode::MountsFile { .. }
             | ProcNode::SelfFdInfo { .. }
             | ProcNode::PidFdInfo { .. }
@@ -2122,7 +2202,9 @@ impl FileNode for ProcNode {
             }
             ProcNode::PidUidMap { pid }
             | ProcNode::PidGidMap { pid }
-            | ProcNode::PidSetGroups { pid } => Some(pid_owner_ids(*pid)),
+            | ProcNode::PidSetGroups { pid }
+            | ProcNode::PidOomScoreAdj { pid }
+            | ProcNode::PidOomAdj { pid } => Some(pid_owner_ids(*pid)),
             _ => None,
         };
         if let Some((u, g)) = owner {

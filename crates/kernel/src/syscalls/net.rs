@@ -1508,6 +1508,16 @@ fn user_str(ptr: u64) -> Option<String> {
 
 const AF_NETLINK: u64 = 16;
 
+fn current_has_cap(bit: u32) -> bool {
+    if let Some(t) = crate::tasks::current_thread() {
+        let proc_arc = t.lock().process.clone();
+        let eff = proc_arc.lock().cap_effective;
+        eff & bit != 0
+    } else {
+        true
+    }
+}
+
 /// 41
 pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
     // TEMP-DIAG (gai-trace): v6/netlink socket creation trace.
@@ -1556,11 +1566,17 @@ pub fn sys_socket(domain: u64, sock_type: u64, _protocol: u64) -> u64 {
     // sockaddr formatting that glibc's getaddrinfo relies on.
     if domain == AF_INET || domain == AF_INET6 {
         let stype = sock_type & 0xF;
+        if stype == SOCK_RAW && !current_has_cap(crate::fs::perm::CAP_NET_RAW) {
+            return super::EPERM;
+        }
         // Raw ICMP (ping): SOCK_RAW, or the Linux "ping socket"
         // (SOCK_DGRAM), with IPPROTO_ICMP(1) / IPPROTO_ICMPV6(58).
         // smoltcp's ICMP socket shares the UDP fd plumbing through
         // UdpInner::icmp - every downcast site branches on that flag.
         if (stype == SOCK_RAW || stype == SOCK_DGRAM) && (_protocol == 1 || _protocol == 58) {
+            if !current_has_cap(crate::fs::perm::CAP_NET_RAW) {
+                return super::EPERM;
+            }
             use smoltcp::socket::icmp::{
                 PacketBuffer as IcmpBuffer, PacketMetadata as IcmpMetadata,
                 Socket as IcmpSocket,
@@ -1891,6 +1907,9 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
         // inet_csk_get_port), so a second bind of the same port fails
         // EADDRINUSE and a bind-then-close releases it.
         if let Ok((_ip, port)) = parse_sockaddr_udp(addr, len) {
+            if port != 0 && port < 1024 && !current_has_cap(crate::fs::perm::CAP_NET_BIND_SERVICE) {
+                return super::EACCES;
+            }
             let (reuse, netns) = {
                 let g = inet.lock();
                 if g.is_listener || g.bound_port.is_some() {
@@ -1932,6 +1951,9 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> u64 {
             return EINVAL;
         }
         if let Ok((ip, port)) = parse_sockaddr_udp(addr, len) {
+            if port != 0 && port < 1024 && !current_has_cap(crate::fs::perm::CAP_NET_BIND_SERVICE) {
+                return super::EACCES;
+            }
             let (handle, icmp, netns) = {
                 let u = udp.lock();
                 (u.handle, u.icmp, Arc::clone(&u.netns))
@@ -2160,6 +2182,7 @@ pub fn sys_listen(fd: u64, backlog: i32) -> u64 {
 }
 
 /// 42
+#[allow(unused_assignments)]
 pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
     // TEMP-DIAG (ffspin): rate-limited connect trace; REMOVE after diagnosis.
     #[cfg(feature = "trace_syscalls")]
@@ -2959,6 +2982,9 @@ pub fn interface_ioctl(fd: i32, cmd: u64, argp: u64) -> Option<u64> {
         }
         0x8914 => {
             // SIOCSIFFLAGS
+            if !current_has_cap(crate::fs::perm::CAP_NET_ADMIN) {
+                return Some(super::EPERM);
+            }
             let name = read_name()?;
             match resolve(&name) {
                 Some(_) => {
@@ -2993,6 +3019,9 @@ pub fn interface_ioctl(fd: i32, cmd: u64, argp: u64) -> Option<u64> {
         }
         0x8916 => {
             // SIOCSIFADDR (accepted, recorded nowhere — v1)
+            if !current_has_cap(crate::fs::perm::CAP_NET_ADMIN) {
+                return Some(super::EPERM);
+            }
             let name = read_name()?;
             if resolve(&name).is_some() {
                 Some(0)
@@ -5585,6 +5614,7 @@ fn alloc_fd_for_shared(of: Arc<SpinLock<OpenFile>>, cloexec: bool) -> Result<i32
     Ok((p.fd_table.len() - 1) as i32)
 }
 
+#[allow(unused_assignments)]
 fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     // Inet path
     if let Some(inet) = get_inet(fd as i32) {

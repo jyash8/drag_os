@@ -972,6 +972,7 @@ pub(crate) fn sys_open_tree(dfd: i32, path: u64, flags: u32) -> u64 {
 }
 
 /// `move_mount(int from_dfd, const char *from_path, int to_dfd, const char *to_path, unsigned int flags)`.
+#[allow(unused_assignments)]
 pub(crate) fn sys_move_mount(
     from_dfd: i32,
     from_path: u64,

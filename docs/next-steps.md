@@ -1,38 +1,50 @@
-# DragOS — Remaining Kernel Work (Next Steps)
+# DragOS — Remaining Work (Next Steps)
 
-Snapshot saved: 2026-12-26 (after `mywima_chromium` fullscreen pixel-verified pass, `chromium_fedora_probe` `15.97s` release bench, and `DSO_CACHE`/`FRAME_TO_KEY` IRQ-masking `SpinLock` fix).
+Snapshot updated: **2026-12-27** (kernel MD5 `2e33d56a7adf70c2ad16b46cfe6e1280`, default release build **0 warnings**).
 
-> **Completed (2026-12-26):** Demand-paged `execve` (`3cdfdc52...`), `FRAME_ALLOCATOR` IRQ-safety (`SpinLock`), and unified `pid`/`tid` (`NEXT_TID`) — verified with **`LOCKDEP COUNT = 0`** on `chromium_fedora_probe` (`diag lockdep`, `20.00s`, kernel `ee137c9e4a7a2267970a8731417d11ae`).
-
-## 1. Core Correctness & Reliability
-- **`FRAME_ALLOCATOR` IRQ-safety (`LOCKDEP`):**
-  - `DSO_CACHE` and `FRAME_TO_KEY` are now IRQ-masking `SpinLock`s and `DSO_HITS` is `AtomicU64`.
-  - `FRAME_ALLOCATOR` (`crates/kernel/src/memory/mod.rs`) is still a `RawSpinLock` leaving `IF=1` during holds. Convert to `RawSpinLock::lock_irq` (or `SpinLock`) and clear the `FRAME_ALLOCATOR`/`CPUS`/`SCHEDULER` lockdep cycles documented in `artifacts/LOCKDEP-IRQ-AUDIT.md`.
-- **Remaining rare SMP/scheduler flakes:**
-  - `space.rs:1932` PTL slot-lock `SAME-CPU REENTRY` (seen in `mp17`, not reproduced since).
-  - Intermittent `fdatasync` sleep stall and rare `[run-cpu]` double-dispatch (`probe_run47`).
-  - Timer/`IF=0` liveness: verify the `cpu0` silent-tick path (`mp12`) cannot recur.
-
-## 2. Performance & Staging Hygiene
-- **Remaining unconditional debugcon spam:**
-  - First & second passes DONE (`[ffsys*]`/`[zygosys*]`/`[netsys*]`/`[vmap]`/`sys_getdents64`/`sys_fstatat`/`sys_readlinkat` + `[exg-ring]`/`[ffppoll6]`/`[ffopen]`/`[ffclose]`/`[uxclose]`/`[uxdrop]`/`[fflock]`/`[futex-wait/wake/woke]`/`sys_recvmsg:`/`[poll6-park]`/`[prlimit-efault]` gated behind `trace_syscalls`, cutting `chromium_fedora_probe` debugcon from `26,925` → `580–720` lines, **−97.3%**).
-  - Note: on the quieter release build, the rare `space.rs:1931` PTL slot-lock `SAME-CPU REENTRY` reproduced twice (`perf-bench2`: `cpu=2 tid=27`, `perf-bench3`: `cpu=3 tid=65`) and vanished with a 1-load check (`ptl_diag`, PASS in `40.94s`). Keep investigating this timing-sensitive reentry!
-- **Stage Firefox 159 & `fbcap` in `scripts/build-fs.sh`:**
-  - Firefox 159 and `/usr/lib/librt.so.1` were injected directly into `disk.img` (and `/usr/bin/fbcap` is missing). Add them to `scripts/build-fs.sh` so future `build-fs` runs preserve them.
-
-## 3. Linux Parity & Sandbox Completion
-- **Unify `pid` and `tid` ID spaces:** single task ID space matching Linux (`getpid() == gettid()` for single-threaded processes), fixing `/proc/<pid>/task`, `wait4`, signals, and `seccomp` `USER_NOTIF`.
-- **Landlock VFS enforcement:** policy core (`LandlockDomain` + helpers) is in `crates/kernel/src/syscalls/landlock.rs`. Still needs ruleset fds, per-task domain storage, and wiring into `fsio.rs` (`open`/`unlink`/`rename`/`mkdir`/`rmdir`) per `artifacts/landlock-vfs-hooks.md`.
-- **Capability & mount-flag enforcement:** enforce `CapabilitySet` in remaining privileged syscalls (`net`, `chroot`, `ptrace`, `kill`) + `security.capability` xattrs; verify `MS_RDONLY`/`MS_NOEXEC`/`MS_NOSUID` and sealed `memfd` enforcement.
-- **Real `vfat`/FAT32 mount support** (currently a shim).
-- **Proper shutdown, reboot & power management:** clean process stop + buffer sync + unmount before ACPI poweroff/reset (`reboot(2)`), plus suspend/resume (`S3`) and CPU C-state/frequency idling.
-- **Firefox 159 follow-ups:** investigate why RDD child (`pid=12`) sees reporter fd `-1` in `SetRemoteDataDecoderSandbox`, and test `firefox_headless --gl` with a longer timeout / `mywima` Wayland launch.
-- **Sandboxed `mywima_chromium`:** run without `--no-sandbox` (requires `/run/user/0` socket permissions or a `uid=1000` `mywima` session).
-
-## 4. Verification & Code Hygiene
-- **Runtime-test new `cgroup_probe`** (`subtree_control` visibility gating, `io`/`cpuset`, `cpu.max` unthrottle tick) and execute Landlock/cgroup unit tests.
-- **Verus specs:** install the `1.99.1-x86_64-unknown-linux-gnu` toolchain to unblock adding new models in `crates/kernel-spec/`.
-- **Clean up remaining ~35–38 compiler warnings** (down from 188).
+> **Completed & verified since 2026-12-26:**
+> - **OOM killer:** `crates/kernel/src/memory/oom.rs` (`oom_badness`, PID 1 / `-1000` immunity, lock-safe `try_lock()` victim scan + `SIGKILL`), `Process.oom_score_adj` (inherited on fork), `/proc/<pid>/oom_score{,_adj}` & `oom_adj` (plus `/proc/self/*`), `filemmap.rs` fallback wiring, `initrd/oom_probe.c` (**12/12 PASS**, `6.84s`).
+> - **`SECCOMP_RET_TRAP` `REG_RAX` fix:** `crates/kernel/src/syscalls/mod.rs:973-975` now passes `sys_no` (matching Linux `syscall_rollback`) instead of `-ENOSYS` — eliminated all Firefox `syscall 18446744073709551578` seccomp violations (`seccomp_probe` **PASS**, `7.22s`).
+> - **Sandboxed Chromium:** `chromium_fedora_probe` **PASS** in `13.92s` (full sandbox, `uid=1000:1000`).
+> - **Sandboxed Firefox (partial):** `firefox_sandbox` (`FFH_SANDBOX=1 --gl`, all 6 sandboxes ON) launches full process tree + **HTTP/2 200** with **0** `seccomp sandbox violation` lines (screenshot/exit still exceeds `FFH_WAIT_SECS=60`).
+> - **cgroup fix:** `dentry_remove_prefix("/sys/fs/cgroup/")` clears stale `DENTRY_CACHE` entries on `subtree_control` writes; `cgroup_probe` **PASS (13/13, `6.85s`)**.
+> - **Landlock VFS enforcement, capabilities & mount flags:** wired into `syscalls/fsio.rs`, `exec.rs`, `net.rs`, `proc.rs`, `signal.rs`, `tasks.rs`.
+> - **Earlier verified:** demand-paged `execve`, `FRAME_ALLOCATOR`/`DSO_CACHE`/`FRAME_TO_KEY` IRQ-safe `SpinLock`s (`LOCKDEP COUNT = 0`), unified `pid`/`tid`, `fbcap.c` + Firefox/`librt.so.1` staging in `scripts/build-fs.sh`, Verus `0.2026.12.23.ee52eac` (`1.100.1`, `shootdown.rs` `34 verified, 0 errors`, pins `54/54`), 0 release compiler warnings.
 
 ---
-**See also:** [`README.md`](README.md) · [`kernel-roadmap.md`](kernel-roadmap.md) · [`debugging-and-audits.md`](debugging-and-audits.md) · [`tooling.md`](tooling.md) · [`../STATUS.md`](../STATUS.md)
+
+## 1. Immediate / Uncommitted Hygiene
+- [ ] **Commit & push the verified batch** (~30 modified/new source files: Landlock VFS, caps/mount flags, `SpinLock` `holder_ready` + `my_tid`/`saved_if` reentry diag, `cgroup` `dentry_remove_prefix`, OOM killer + `/proc/<pid>/oom_score*`, `SECCOMP_RET_TRAP` `REG_RAX` fix, `fbcap.c`, `oom_probe.c`, `firefox_sandbox`, 0-warning cleanup). **Exclude** untracked `esp/efi/boot/test_mode` (test-harness flag file).
+- [ ] **Add `initrd/landlock_probe.c`** + a `test_runner.rs` case, add it to both probe lists in `scripts/build-fs.sh`, and verify Landlock VFS enforcement in QEMU.
+- [ ] **Run Landlock/cgroup unit tests** on host/guest.
+
+## 2. Browser & Sandbox Follow-ups
+- [ ] **`firefox_sandbox` screenshot/exit tail:** raise `FFH_WAIT_SECS` and diagnose why headless screenshot/exit still exceeds 60s under emulation with all 6 sandboxes enabled.
+- [ ] **Firefox RDD sandbox fd `-1`:** investigate why the RDD child sees reporter fd `-1` in `libmozsandbox.so` `SetRemoteDataDecoderSandbox` (`MOZ_CRASH(98)`).
+- [ ] **Sandboxed `mywima_chromium`:** run without `--no-sandbox` (needs `/run/user/0` socket permissions or a `uid=1000` `mywima` session).
+- [ ] **Chromium `Unexpected SIGSYS received.` flake:** seen once during a stalled `chromium_fedora_probe` run (subsequent clean run passed in `13.92s`). Also check Chromium's non-fatal `Failed to adjust OOM score ... Input/output error (5)`.
+- [ ] **CJK/Arabic fonts in `scripts/build-fs.sh`:** currently render as tofu boxes on `example.com`.
+
+## 3. Reliability, SMP & Daily-Driver Kernel Work
+- [ ] **Monitor `space.rs:1933` `SAME-CPU REENTRY`:** diagnostic (`my_tid` + `saved_if`) is armed in `crates/kernel-sync/src/spinlock.rs:192-209`. Wait for any future hit to classify nested reentry vs CPU migration (`chromium_fedora_probe` passed 4/4 after adding the diagnostic, ruling out stale-holder metadata earlier).
+- [ ] **Rare scheduler/IO flakes:**
+  - Intermittent `fdatasync` sleep stall.
+  - Rare `[run-cpu]` double-dispatch (`probe_run47`; diag armed in `smp.rs`).
+  - Confirm `cpu0` silent-tick path (`mp12`) cannot recur.
+- [ ] **OOM killer runtime stress & swap:** `/proc` + scoring API is verified (`oom_probe` 12/12 PASS), but actual RAM-exhaustion kill + recovery has not yet been stress-tested in QEMU. Swap is not implemented.
+- [ ] **`security.capability` xattrs:** xattr store still only supports `user.*`.
+- [ ] **Filesystem durability & FAT32:**
+  - Real `vfat`/FAT32 mount support (currently a shim returning an empty directory).
+  - Verify ext4 journal replay / crash recovery and idle dirty writeback.
+- [ ] **Suspend/resume & power management:** implement `S3` suspend/resume and CPU C-state/frequency idling (full shutdown/sync/ACPI poweroff already works via `sys_reboot`).
+
+## 4. Formal Verification (Verus)
+- [ ] **Add new Verus models** in `crates/kernel-spec/` (Verus `0.2026.12.23.ee52eac` + toolchain `1.100.1-x86_64-unknown-linux-gnu` is installed and working):
+  - Landlock domain stacking & path-restriction enforcement.
+  - cgroup v2 `subtree_control` / `pids.max` / `memory.max` accounting.
+  - OOM killer victim selection & immunity invariants (PID 1, `-1000`).
+  - Demand-paged `execve` mapping/fault lifetime.
+- [ ] Keep `scripts/verify-verus-pins.sh` (`54/54`) and `scripts/verify-drm-pins.sh` green whenever pinned constants change.
+
+---
+**See also:** [`README.md`](README.md) · [`handoff-next-agent.md`](handoff-next-agent.md) · [`kernel-roadmap.md`](kernel-roadmap.md) · [`debugging-and-audits.md`](debugging-and-audits.md) · [`tooling.md`](tooling.md) · [`../STATUS.md`](../STATUS.md)

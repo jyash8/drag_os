@@ -98,6 +98,7 @@ fn cow_put_page(frame_pfn: u64) -> bool {
     crate::memory::frame::put_page(frame_pfn)
 }
 
+#[allow(dead_code)]
 fn cow_oob(frame: u64, len: usize) -> bool {
     if (frame as usize) < len {
         return false;
@@ -150,6 +151,7 @@ fn table_has_copyable_entries(t: &PageTable) -> bool {
     (0..512).any(|i| t.entry(i).is_present())
 }
 
+#[allow(unused_assignments)]
 pub fn fork_address_space_with_vmas(
     parent_pml4: PhysAddr,
     phys_offset: u64,
@@ -4433,6 +4435,7 @@ pub fn stack_demand_fault(
 /// sibling threads faulting concurrently releases in microseconds,
 /// while a same-CPU holder (resume_with_signals window) never will
 /// — the budget distinguishes the two without deadlocking.
+#[allow(dead_code)]
 pub(crate) fn try_lock_spin<T>(
     lock: &SpinLock<T>,
 ) -> Option<crate::sync::spinlock::SpinLockGuard<'_, T>> {

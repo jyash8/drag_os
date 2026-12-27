@@ -31,9 +31,12 @@ const BPF_B: u16 = 0x10;
 // ld/lld addressing modes
 const BPF_IMM: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
+#[allow(dead_code)]
 const BPF_IND: u16 = 0x40;
 const BPF_MEM: u16 = 0x60;
+#[allow(dead_code)]
 const BPF_LEN: u16 = 0x80;
+#[allow(dead_code)]
 const BPF_MSH: u16 = 0xa0;
 
 // alu ops
@@ -112,8 +115,11 @@ pub(crate) const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 0x8;
 /// RECV  = _IOWR('!',0,struct seccomp_notif)      size 80
 /// SEND  = _IOWR('!',1,struct seccomp_notif_resp) size 24
 /// ID_VALID = _IOWR('!',2,__u64)                  size 8
+#[allow(dead_code)]
 pub(crate) const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xC050_2100;
+#[allow(dead_code)]
 pub(crate) const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xC018_2101;
+#[allow(dead_code)]
 pub(crate) const SECCOMP_IOCTL_NOTIF_ID_VALID: u64 = 0xC008_2102;
 
 /// `struct seccomp_data` (64 bytes), Linux UAPI layout.
@@ -159,7 +165,9 @@ pub(crate) const SECCOMP_RET_DATA_MASK: u32 = 0x0000_ffff;
 // struct seccomp_data field offsets (from <linux/seccomp.h>)
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
+#[allow(dead_code)]
 const OFFSET_INSTRUCTION_POINTER: u32 = 8;
+#[allow(dead_code)]
 const OFFSET_ARGS: u32 = 16;
 // AUDIT_ARCH_X86_64 = EM_X86_64 | (__AUDIT_ARCH_LE << 16) = 0x3e | 0x80000000.
 pub(crate) const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;

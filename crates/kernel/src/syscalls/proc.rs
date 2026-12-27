@@ -1590,6 +1590,7 @@ pub(super) fn sys_waitid_rusage(
     options: u32,
     rusage_ptr: u64,
 ) -> u64 {
+    #[allow(dead_code)]
     const P_ALL: u32 = 0;
     const P_PID: u32 = 1;
     const P_PGID: u32 = 2;
@@ -2073,15 +2074,17 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
     if let Some(vnode) = crate::fs::lookup(&path) {
         if let crate::fs::vfs::VNode::FsNode { node, .. } = &vnode {
             let perms = crate::fs::perm::perms_of(&**node);
+            let nosuid = crate::fs::mount::resolve_mount_current(&path)
+                .map_or(false, |(mnt, _)| mnt.flags & crate::fs::mount::MS_NOSUID != 0);
             let thread = crate::tasks::current_thread().expect("sys_execve: no current thread");
             let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-            if perms.mode & 0o4000 != 0 {
+            if !nosuid && perms.mode & 0o4000 != 0 {
                 p.uid = perms.uid;
                 p.euid = perms.uid;
                 p.suid = perms.uid;
                 p.fsuid = p.euid; // fsuid follows euid across exec
             }
-            if perms.mode & 0o2000 != 0 {
+            if !nosuid && perms.mode & 0o2000 != 0 {
                 p.gid = perms.gid;
                 p.egid = perms.gid;
                 p.sgid = perms.gid;
@@ -2592,6 +2595,7 @@ pub(crate) fn sys_kill(pid: i64, sig: i32) -> u64 {
 /// The pre-existing global-pid delivery path, shared by the syscall entry
 /// (after translation) and kernel-internal senders, which already hold
 /// global ids.
+#[allow(unused_assignments)]
 fn kill_global(pid: i64, sig: i32) -> u64 {
     if sig < 0 || sig > crate::tasks::NSIG {
         return EINVAL;
@@ -2606,7 +2610,14 @@ fn kill_global(pid: i64, sig: i32) -> u64 {
     let sender = crate::tasks::current_thread().map(|t| {
         let proc = t.lock().process.clone();
         let g = proc.lock();
-        (g.pid, g.pgid, Arc::clone(&g.namespaces.pidns))
+        (
+            g.pid,
+            g.pgid,
+            Arc::clone(&g.namespaces.pidns),
+            g.uid,
+            g.euid,
+            g.cap_effective,
+        )
     });
     if pid < 0 {
         if pid == -1 {
@@ -2684,6 +2695,23 @@ fn kill_global(pid: i64, sig: i32) -> u64 {
             let p = proc.lock();
             if p.status == ProcessStatus::Zombie {
                 return 0;
+            }
+        }
+        // Linux signal permission: same uid/euid as the target, or
+        // CAP_KILL. Kernel-internal senders (None) are always allowed.
+        if let Some(s) = sender.as_ref() {
+            let target_creds = {
+                let p = proc.lock();
+                (p.uid, p.euid, p.suid)
+            };
+            let same_user = s.3 == target_creds.0
+                || s.4 == target_creds.0
+                || s.3 == target_creds.1
+                || s.4 == target_creds.1
+                || s.3 == target_creds.2
+                || s.4 == target_creds.2;
+            if !same_user && (s.5 & crate::fs::perm::CAP_KILL) == 0 {
+                return EPERM;
             }
         }
         // PID-1 protection (spec §4): after the zombie check, before
@@ -2939,6 +2967,7 @@ fn queue_signal_ptrace(
     false
 }
 
+#[allow(dead_code)]
 pub(super) fn sys_sigqueue(pid: i64, sig: i32, value: i64) -> u64 {
     if sig < 1 || sig > crate::tasks::NSIG {
         return EINVAL;

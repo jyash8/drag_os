@@ -552,6 +552,13 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        TestCase {
+            name: "oom_probe",
+            command: "/usr/bin/oom_probe; echo OOM_RC=$?",
+            expected: &["OOM_DONE failures=0", "OOM_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // /proc + /sys completeness: top-level files, per-process
         // status/cmdline/maps/statm/limits/fd/task, sysctl kernel
         // files, /sys kernel/power/cpu/net/drm/input/pci additions.
@@ -2151,6 +2158,13 @@ TestCase {
             command: "FFH_WAIT_SECS=90 /usr/bin/firefox_headless; echo FFH_RC=$?",
             expected: &["FFH_SCREENSHOT_OK", "FFH_RC=0"],
             timeout_secs: 1200,
+            gl_only: true,
+        },
+        TestCase {
+            name: "firefox_sandbox",
+            command: "FFH_SANDBOX=1 FFH_WAIT_SECS=60 /usr/bin/firefox_headless; echo FFS_RC=$?",
+            expected: &["FFH_SANDBOX_ENABLED=1", "FFH_SCREENSHOT_OK", "FFS_RC=0"],
+            timeout_secs: 300,
             gl_only: true,
         },
         TestCase {

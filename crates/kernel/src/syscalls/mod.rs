@@ -970,8 +970,13 @@ pub extern "C" fn syscall_rust_handler(
             // custom SIGSYS handler; DFL already died above.
             // IF=1 here: pass the entry snapshot explicitly instead of
             // letting delivery read a possibly-foreign CpuState.
+            // Linux kernel/seccomp.c SECCOMP_RET_TRAP calls
+            // syscall_rollback(current, regs) so the SIGSYS handler sees
+            // the original syscall number in uc_mcontext.gregs[REG_RAX]
+            // (not -ENOSYS). Both Firefox and Chromium sandbox trap
+            // handlers rely on this.
             crate::tasks::deliver_self_signal_sync_at(
-                (-38i64) as u64, user_rip, user_stack, user_rflags,
+                sys_no, user_rip, user_stack, user_rflags,
             );
             return (-38i64) as u64; // -ENOSYS
         }

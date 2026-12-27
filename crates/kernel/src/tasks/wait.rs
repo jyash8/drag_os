@@ -1346,6 +1346,7 @@ pub(crate) fn wake_syncoff_waiters(handle: u32, pid: u64) -> usize {
 /// Wake virtio-gpu execbuffer waiters whose fence id is <= `max_id`.
 /// Same queue/lock discipline as `wake_syncoff_waiters`: SCHEDULER ->
 /// SYNCOBJ_WAIT_QUEUE, mid-park currents cleared without enqueue.
+#[allow(dead_code)]
 pub(crate) fn wake_virtgpu_fence_waiters_up_to(max_id: u64) -> usize {
     let _sched = SCHEDULER.lock();
     let mut woken = 0;

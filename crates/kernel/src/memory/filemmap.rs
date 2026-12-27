@@ -937,6 +937,10 @@ fn preload_file_page(snap: &FileSnap, cr2: u64) -> Preloaded {
                                 alloc2.free_frames(),
                                 alloc2.memory_map().len()
                             );
+                            // Drop FRAME_ALLOCATOR before invoking the OOM
+                            // killer (AGENTS.md §1 lock ordering).
+                            drop(alloc2);
+                            let _ = crate::memory::oom::try_oom_kill();
                             // Graceful (Ferrite shape): fail the
                             // fault -> SIGSEGV to the guest thread
                             // instead of panicking the kernel on
@@ -1186,6 +1190,7 @@ pub enum DispatchRes {
 /// `preload_file_page`); while held it excludes every VMA mutator, so
 /// snapshots/reverification read the table under only the brief
 /// `Mm.vmas` spinlock — no `process.lock()` on the fault path.
+#[allow(unused_assignments)]
 pub fn dispatch_demand_fault(
     mm_opt: Option<&Arc<crate::memory::vma::Mm>>,
     cr2: u64,

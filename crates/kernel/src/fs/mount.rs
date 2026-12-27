@@ -1069,6 +1069,7 @@ pub static ROOT_NS_MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new())
 /// trivially guarantees.
 static NEXT_LAYER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
+#[allow(dead_code)]
 fn is_pseudo(fstype: &str) -> bool {
     matches!(fstype, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "cgroup2")
 }

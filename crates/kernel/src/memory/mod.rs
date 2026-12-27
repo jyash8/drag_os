@@ -7,6 +7,7 @@ pub mod mmio;
 pub mod space;
 pub mod vma;
 pub mod filemmap;
+pub mod oom;
 pub mod vmalloc;
 pub mod uaccess;
 

@@ -343,6 +343,7 @@ pub fn resolve(clean: &str, create_dirs: bool, create_file: bool) -> Option<Arc<
     resolve_with_depth(clean, create_dirs, create_file, 0)
 }
 
+#[allow(unused_assignments)]
 fn resolve_with_depth(
     clean: &str,
     create_dirs: bool,

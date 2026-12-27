@@ -1464,14 +1464,14 @@ fn core_dump_inner(sig: i32, t: &ThreadHandle, proc: &alloc::sync::Arc<SpinLock<
         return;
     }
     let mut seg_off = data_off;
-    for (idx, &(start, len)) in runs.iter().enumerate() {
+    for (_idx, &(start, len)) in runs.iter().enumerate() {
         build_core_phdr(&mut ph, PT_LOAD, PF_R | PF_W, seg_off, start, len, CORE_PAGE);
         if !core_write_all(&mut v, &ph) {
             #[cfg(feature = "diag")]
             if core_diag_slot() {
                 crate::dprintln!(
                     "[core-skip] gate=write-phdr-load pid={} sig={} idx={}",
-                    pid, sig, idx
+                    pid, sig, _idx
                 );
             }
             return;
