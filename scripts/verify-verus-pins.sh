@@ -60,14 +60,17 @@ def read(rel):
 def num(tok):
     return int(tok.replace("_", ""), 0)
 
+def fmt(v):
+    return f"{v:#x}" if isinstance(v, int) else str(v)
+
 def check(label, where, got, want):
     """One pinned constant. `got` is the verus-side value, `want` kernel-side."""
     global checked
     checked += 1
     if got is None:
-        failures.append(f"{label}: missing/unparseable in {where} (kernel value {want:#x})")
+        failures.append(f"{label}: missing/unparseable in {where} (kernel value {fmt(want)})")
     elif got != want:
-        failures.append(f"{label}: verus value {got:#x} != kernel value {want:#x} ({where})")
+        failures.append(f"{label}: verus value {fmt(got)} != kernel value {fmt(want)} ({where})")
 
 # ---- signals: abi.rs vs verus/signals.rs -----------------------------------
 abi = read("crates/kernel-arch/src/abi.rs")
@@ -388,6 +391,33 @@ for name in ("MQ_MSG_MAX", "MQ_MSGSIZE_MAX"):
     else:
         failures.append(f"{name}: missing from kernel-ipc/src/mqueue.rs")
         checked += 1
+
+# ---- landlock: crates/kernel/src/syscalls/landlock.rs vs verus/landlock.rs ---
+kll = read("crates/kernel/src/syscalls/landlock.rs")
+vll = read("crates/kernel-spec/src/landlock.rs")
+vll_map = {n: num(v) for n, v in re.findall(
+    r"pub const (\w+):\s*\w+\s*=\s*(0x[0-9a-fA-F_]+|[0-9][0-9_]*)\s*;", vll)}
+
+# Kernel writes LANDLOCK_ACCESS_FS_* as `1 << N`; resolve the shift.
+for m in re.finditer(
+    r"pub const (LANDLOCK_ACCESS_FS_\w+):\s*u64\s*=\s*1 << (\d+)\s*;", kll):
+    name = m.group(1)
+    want = 1 << int(m.group(2))
+    check(name, "crates/kernel-spec/src/landlock.rs vs syscalls/landlock.rs",
+          vll_map.get(name), want)
+
+# LANDLOCK_ABI_VERSION (plain literal on both sides).
+km = re.search(r"pub const LANDLOCK_ABI_VERSION:\s*u64\s*=\s*(\d+)\s*;", kll)
+check("LANDLOCK_ABI_VERSION",
+      "crates/kernel-spec/src/landlock.rs vs syscalls/landlock.rs",
+      vll_map.get("LANDLOCK_ABI_VERSION"),
+      int(km.group(1)) if km else None)
+
+# LANDLOCK_ACCESS_FS_MASK_V1: kernel `(1u64 << 13) - 1` = 8191 = 0x1fff.
+check("LANDLOCK_ACCESS_FS_MASK_V1",
+      "crates/kernel-spec/src/landlock.rs vs syscalls/landlock.rs",
+      vll_map.get("LANDLOCK_ACCESS_FS_MASK_V1"),
+      (1 << 13) - 1)
 
 # ---- report ------------------------------------------------------------------
 print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")

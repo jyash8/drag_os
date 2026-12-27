@@ -858,17 +858,23 @@ fi
 if [ -f "$ROOT/initrd/sdl_vulkan_test.c" ]; then
     SDL_CFLAGS_LIBS=$(sdl2-config --cflags --libs 2>/dev/null || echo "-lSDL2")
     SDL_TEST_BIN="/tmp/sdl_vulkan_test"
-    gcc -O2 -o "$SDL_TEST_BIN" "$ROOT/initrd/sdl_vulkan_test.c" \
+    if gcc -O2 -o "$SDL_TEST_BIN" "$ROOT/initrd/sdl_vulkan_test.c" \
         $SDL_CFLAGS_LIBS -lvulkan -lm \
-        || gcc -O2 -o "$SDL_TEST_BIN" "$ROOT/initrd/sdl_vulkan_test.c" -lSDL2 -lvulkan -lm
-    stage_bin_with_libs "$SDL_TEST_BIN"
+        || gcc -O2 -o "$SDL_TEST_BIN" "$ROOT/initrd/sdl_vulkan_test.c" -lSDL2 -lvulkan -lm; then
+        stage_bin_with_libs "$SDL_TEST_BIN"
+    else
+        echo "[build-fs] WARNING: could not build sdl_vulkan_test (missing host vulkan/SDL2 headers), skipping" >&2
+    fi
 fi
 
 if [ -f "$ROOT/initrd/pure_vulkan_test.c" ]; then
     PVK_TEST_BIN="/tmp/pure_vulkan_test"
-    gcc -O2 -o "$PVK_TEST_BIN" "$ROOT/initrd/pure_vulkan_test.c" -lvulkan \
-        || gcc -O2 -o "$PVK_TEST_BIN" "$ROOT/initrd/pure_vulkan_test.c" -lvulkan
-    stage_bin_with_libs "$PVK_TEST_BIN"
+    if gcc -O2 -o "$PVK_TEST_BIN" "$ROOT/initrd/pure_vulkan_test.c" -lvulkan \
+        || gcc -O2 -o "$PVK_TEST_BIN" "$ROOT/initrd/pure_vulkan_test.c" -lvulkan; then
+        stage_bin_with_libs "$PVK_TEST_BIN"
+    else
+        echo "[build-fs] WARNING: could not build pure_vulkan_test (missing vulkan headers), skipping" >&2
+    fi
 fi
 
 if [ -f /usr/bin/seatd ]; then
@@ -1516,10 +1522,21 @@ if command -v gcc >/dev/null 2>&1; then
 fi
 
 if [ -f "$ROOT/initrd/mesarepro.c" ] && command -v gcc >/dev/null 2>&1; then
-  gcc -Wall -O2 -pthread -o "$ROOT/initrd/mesarepro" "$ROOT/initrd/mesarepro.c" -lgbm || exit 1
-  gcc -Wall -O2 -rdynamic -o "$ROOT/initrd/vkprobe" "$ROOT/initrd/vkprobe.c" -lvulkan || exit 1
-  gcc -Wall -O2 -I/usr/include/libdrm -o "$ROOT/initrd/drmprobe" "$ROOT/initrd/drmprobe.c" -ldrm || exit 1
-  echo "[build-fs] mesarepro/vkprobe/drmprobe built from source (host gcc)"
+  if gcc -Wall -O2 -pthread -o "$ROOT/initrd/mesarepro" "$ROOT/initrd/mesarepro.c" -lgbm 2>/dev/null; then
+    echo "[build-fs] mesarepro built from source (host gcc)"
+  else
+    echo "[build-fs] WARNING: could not build mesarepro (missing libgbm), skipping" >&2
+  fi
+  if gcc -Wall -O2 -rdynamic -o "$ROOT/initrd/vkprobe" "$ROOT/initrd/vkprobe.c" -lvulkan 2>/dev/null; then
+    echo "[build-fs] vkprobe built from source (host gcc)"
+  else
+    echo "[build-fs] WARNING: could not build vkprobe (missing libvulkan headers), skipping" >&2
+  fi
+  if gcc -Wall -O2 -I/usr/include/libdrm -o "$ROOT/initrd/drmprobe" "$ROOT/initrd/drmprobe.c" -ldrm 2>/dev/null; then
+    echo "[build-fs] drmprobe built from source (host gcc)"
+  else
+    echo "[build-fs] WARNING: could not build drmprobe (missing libdrm), skipping" >&2
+  fi
   # virglprobe and gbmprobe only need libc. Prefer the musl toolchain for a
   # static binary (it runs before any dynamic loader is up); fall back to the
   # host gcc, which the guest can also run since the image carries glibc.
