@@ -715,7 +715,30 @@ pub(super) fn sys_landlock_add_rule(
 }
 
 /// `landlock_restrict_self(2)` — syscall 446.
+///
+/// Error-precedence order matches Linux exactly: flags (EINVAL), then
+/// the `no_new_privs` gate (EPERM), then the fd lookup (EBADF). A bad
+/// fd therefore reports EPERM, not EBADF, when `no_new_privs` is unset
+/// (verified against a live Linux kernel: fd999 with NNP unset → EPERM,
+/// with NNP set → EBADF).
 pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    let thread = match crate::tasks::current_thread() {
+        Some(t) => t,
+        None => return EBADF,
+    };
+    let proc_arc = thread.lock().process.clone();
+    drop(thread);
+    let domain = {
+        let p = proc_arc.lock();
+        if !p.no_new_privs {
+            return EPERM;
+        }
+        p.landlock.clone()
+    };
+    // fd validation/lookup only after the no_new_privs gate (Linux order).
     if let Err(e) = validate_restrict_self_args(ruleset_fd, flags) {
         return e;
     }
@@ -729,19 +752,6 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> u64 {
             Some(r) => r,
             None => return EBADF,
         }
-    };
-    let thread = match crate::tasks::current_thread() {
-        Some(t) => t,
-        None => return EBADF,
-    };
-    let proc_arc = thread.lock().process.clone();
-    drop(thread);
-    let domain = {
-        let p = proc_arc.lock();
-        if !p.no_new_privs {
-            return EPERM;
-        }
-        p.landlock.clone()
     };
     {
         let layer = Arc::new(ruleset_arc.lock().clone());

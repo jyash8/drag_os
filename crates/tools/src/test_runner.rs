@@ -559,6 +559,17 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // Landlock ABI v1: version query, argument validation errno
+        // mapping, ruleset fds, path-beneath rules, no_new_privs gate
+        // (EPERM before EBADF, Linux order), EACCES VFS enforcement of
+        // open/create/unlink/mkdir/rmdir/rename, fork inheritance.
+        TestCase {
+            name: "landlock_probe",
+            command: "/usr/bin/landlock_probe; echo LL_RC=$?",
+            expected: &["LL_DONE failures=0", "LL_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // /proc + /sys completeness: top-level files, per-process
         // status/cmdline/maps/statm/limits/fd/task, sysctl kernel
         // files, /sys kernel/power/cpu/net/drm/input/pci additions.
