@@ -293,7 +293,7 @@ fn stage_probes(staging: &Path, root: &Path) -> Result<(), String> {
         "unix2conn_probe", "pid1_reap_probe", "seccomp_probe",
         "inotify_storm_probe", "inotify_probe", "vdso_probe",
         "bwrap_stage_probe", "bwrap_accept", "firefox_headless",
-        "io_uring_probe", "cgroup_probe", "oom_probe", "landlock_probe",
+        "io_uring_probe", "cgroup_probe", "oom_probe", "oom_stress_probe", "landlock_probe",
         "fdatasync_probe", "proc_sys_probe", "gfxtest_probe", "demand_probe",
         "mmap_probe", "mseal_probe", "cachestat_probe", "proc_madvise_probe",
         "vmstress_probe", "pty_probe", "niri_probe", "ferrite_probe",

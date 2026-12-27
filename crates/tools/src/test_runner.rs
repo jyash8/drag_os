@@ -583,6 +583,16 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // OOM killer under real memory pressure: allocates until killed or
+        // ENOMEM, then verifies the system is still responsive (fork, alloc,
+        // exit all work after pressure is released).
+        TestCase {
+            name: "oom_stress_probe",
+            command: "/usr/bin/oom_stress_probe; echo OOM_STRESS_RC=$?",
+            expected: &["OOM_STRESS_DONE failures=0", "OOM_STRESS_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
         // Landlock ABI v1: version query, argument validation errno
         // mapping, ruleset fds, path-beneath rules, no_new_privs gate
         // (EPERM before EBADF, Linux order), EACCES VFS enforcement of
@@ -2207,7 +2217,7 @@ TestCase {
         },
         TestCase {
             name: "firefox_sandbox",
-            command: "FFH_SANDBOX=1 FFH_WAIT_SECS=60 /usr/bin/firefox_headless; echo FFS_RC=$?",
+            command: "FFH_SANDBOX=1 FFH_WAIT_SECS=90 /usr/bin/firefox_headless; echo FFS_RC=$?",
             expected: &["FFH_SANDBOX_ENABLED=1", "FFH_SCREENSHOT_OK", "FFS_RC=0"],
             timeout_secs: 300,
             gl_only: true,

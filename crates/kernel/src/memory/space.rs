@@ -4769,9 +4769,21 @@ pub fn demand_paging_fault_with_source(
     let demand_leaf = leaf_entry_current(VirtAddr(cr2), phys_offset)
         .map_or(false, |e| e.flags().contains(PageTableFlags::DEMAND_PAGING));
     if demand_leaf {
-        let new_frame = match FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE) {
-            Ok(f) => f,
-            Err(_) => return false,
+        let new_frame = {
+            let mut alloc = FRAME_ALLOCATOR.lock();
+            match alloc.alloc_pages(1, PAGE_SIZE) {
+                Ok(f) => f,
+                Err(_) => {
+                    // Drop FRAME_ALLOCATOR before invoking the OOM killer
+                    // (AGENTS.md §1 lock ordering). try_oom_kill() kills a
+                    // victim process to free memory; the fault then fails
+                    // with SIGSEGV to the faulting thread instead of
+                    // panicking the kernel on guest memory pressure.
+                    drop(alloc);
+                    let _ = crate::memory::oom::try_oom_kill();
+                    return false;
+                }
+            }
         };
         let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
         unsafe {
