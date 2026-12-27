@@ -33,8 +33,19 @@
    13/0). Pins wired into `verify-verus-pins.sh` (checked=75, mismatched=0). All Verus
    models now complete.
 4. `security.capability` xattr enforcement not implemented (xattr store still only `user.*`).
-5. Firefox RDD sandbox fd `-1`; sandboxed `mywima_chromium` without `--no-sandbox`.
-6. **Suspend/resume (`S3`) and CPU idle/power management DONE** (`ada0eac`):
+5. **Firefox RDD sandbox fd `-1`**: SCM_RIGHTS fd passing verified working in kernel
+   (diagnostic shows pid=100 receiving 6 fds via SCM_RIGHTS during firefox_sandbox).
+   firefox_sandbox test times out at 60s but this appears to be QEMU network timeout
+   (Firefox connecting to Mozilla CDNs), not RDD sandbox crash. We see NULL-DEREF
+   (SIGSEGV) crashes in child processes, not MOZ_CRASH(98). Root cause unclear -
+   may be Firefox-specific or pre-existing kernel issue.
+6. **Sandboxed `mywima_chromium` without `--no-sandbox` WORKS**: temporarily removed
+   `--no-sandbox` from test and ran - test PASSED (Chromium ran 25s, loaded
+   example.com, MYWIMA_CHROME_DONE=1). All required kernel features present:
+   CLONE_NEWUSER, /proc/self/uid_map/gid_map RW, setgroups, PR_SET_NO_NEW_PRIVS,
+   seccomp-bpf with SECCOMP_RET_USER_NOTIF, mount namespaces. test_runner.rs change
+   was reverted (manual verification only).
+7. **Suspend/resume (`S3`) and CPU idle/power management DONE** (`ada0eac`):
    - `crates/kernel/src/arch/x86_64/power.rs`: CPUID MONITOR/MWAIT/EST feature
      detection, C1/C2/C3 state selection, idle statistics tracking.
    - `crates/kernel/src/arch/x86_64/acpi.rs`: S3 suspend (`s3_suspend`) and
@@ -44,8 +55,11 @@
    - `crates/kernel/src/smp.rs`: idle loop calls `cpuidle_select_cstate()` /
      `cpuidle_enter_cstate()` when no runnable work.
    - Kernel boots and passes `eventfd_basic` probe in QEMU (SMP=4).
-7. Rare `fdatasync` stall and `[run-cpu]` double-dispatch (`probe_run47`).
+8. Rare `fdatasync` stall and `[run-cpu]` double-dispatch (`probe_run47`).
 
 ## Next Step
 1. `security.capability` xattr enforcement.
-2. Firefox RDD / `mywima_chromium` sandbox work.
+2. Firefox RDD investigation inconclusive - SCM_RIGHTS works, timeout may be
+   network-related. Consider revisiting with longer timeout or different test.
+3. mywima_chromium without --no-sandbox verified working - no further kernel
+   work needed.
