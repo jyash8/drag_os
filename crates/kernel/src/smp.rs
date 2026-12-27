@@ -1239,7 +1239,11 @@ pub(crate) fn install_current_atomic(
                     tid, owner, cpu, old_tid_diag, sstate, loc.file(), loc.line()
                 );
             }
-            rc.store(cpu as u8, Ordering::Release);
+            // DO NOT store cpu here: the thread is already running on
+            // another CPU. Abandon this dispatch; the caller must pick a
+            // different thread. Leaving running_cpu unchanged prevents
+            // both CPUs from thinking they own the same thread.
+            return;
         }
     }
     // TEMP-DIAG stack-write watchdog disabled for normal dispatches:

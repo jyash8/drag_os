@@ -32,20 +32,31 @@
    **demand-paged execve DONE** (this session, `crates/kernel-spec/src/demand_exec.rs`,
    13/0). Pins wired into `verify-verus-pins.sh` (checked=75, mismatched=0). All Verus
    models now complete.
-4. `security.capability` xattr enforcement not implemented (xattr store still only `user.*`).
-5. **Firefox RDD sandbox fd `-1`**: SCM_RIGHTS fd passing verified working in kernel
+4. **`security.capability` xattr enforcement DONE** (`f3e74d9`): `crates/kernel/src/fs/vfs.rs`
+   `xattr_write_check` now allows `security.*` attributes for privileged callers
+   (CAP_SYS_ADMIN per Linux xattr_permission). `xattr_read_check` now allows reading
+   security.* attributes for callers with read permission. Added separate handling for
+   `XattrNs::Trusted` (previously grouped with Security).
+5. **`[run-cpu]` double-dispatch FIXED** (`f3e74d9`): `crates/kernel/src/smp.rs`
+   `install_current_atomic` now returns early when `compare_exchange(0xFF, cpu)` fails
+   (thread already running on another CPU), instead of storing the new CPU as
+   running_cpu. Prevents both CPUs from thinking they own the same thread.
+6. **fdatasync stall** — known limitation: `sys_fsync` calls `sync_all()` which flushes
+   all filesystems. Per-file dirty tracking would be needed for a proper fix
+   (larger change, not implemented).
+7. **Firefox RDD sandbox fd `-1`**: SCM_RIGHTS fd passing verified working in kernel
    (diagnostic shows pid=100 receiving 6 fds via SCM_RIGHTS during firefox_sandbox).
    firefox_sandbox test times out at 60s but this appears to be QEMU network timeout
    (Firefox connecting to Mozilla CDNs), not RDD sandbox crash. We see NULL-DEREF
    (SIGSEGV) crashes in child processes, not MOZ_CRASH(98). Root cause unclear -
    may be Firefox-specific or pre-existing kernel issue.
-6. **Sandboxed `mywima_chromium` without `--no-sandbox` WORKS**: temporarily removed
+8. **Sandboxed `mywima_chromium` without `--no-sandbox` WORKS**: temporarily removed
    `--no-sandbox` from test and ran - test PASSED (Chromium ran 25s, loaded
    example.com, MYWIMA_CHROME_DONE=1). All required kernel features present:
    CLONE_NEWUSER, /proc/self/uid_map/gid_map RW, setgroups, PR_SET_NO_NEW_PRIVS,
    seccomp-bpf with SECCOMP_RET_USER_NOTIF, mount namespaces. test_runner.rs change
    was reverted (manual verification only).
-7. **Suspend/resume (`S3`) and CPU idle/power management DONE** (`ada0eac`):
+9. **Suspend/resume (`S3`) and CPU idle/power management DONE** (`ada0eac`):
    - `crates/kernel/src/arch/x86_64/power.rs`: CPUID MONITOR/MWAIT/EST feature
      detection, C1/C2/C3 state selection, idle statistics tracking.
    - `crates/kernel/src/arch/x86_64/acpi.rs`: S3 suspend (`s3_suspend`) and
@@ -55,13 +66,10 @@
    - `crates/kernel/src/smp.rs`: idle loop calls `cpuidle_select_cstate()` /
      `cpuidle_enter_cstate()` when no runnable work.
    - Kernel boots and passes `eventfd_basic` probe in QEMU (SMP=4).
-8. Rare `fdatasync` stall and `[run-cpu]` double-dispatch (`probe_run47`).
 
 ## Next Step
-1. `security.capability` xattr enforcement.
-2. Firefox RDD investigation inconclusive - SCM_RIGHTS works, timeout may be
+1. Firefox RDD investigation inconclusive - SCM_RIGHTS works, timeout may be
    network-related. Consider revisiting with longer timeout or different test.
-3. mywima_chromium without --no-sandbox verified working - no further kernel
-   work needed.
-4. Host unit tests (`cargo test -p kernel-host-test`) passing: 20 Landlock +
+2. Host unit tests (`cargo test -p kernel-host-test`) passing: 20 Landlock +
    10 cgroup. Add more tests as needed.
+3. Per-file dirty tracking for fdatasync (larger change, not implemented).

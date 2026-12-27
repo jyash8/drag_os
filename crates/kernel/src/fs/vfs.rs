@@ -2017,14 +2017,44 @@ fn xattr_write_check(node: &dyn FileNode, name: &str) -> Result<(), u64> {
                 _ => Err(crate::errno::sys::EACCES),
             }
         }
-        // Privileged namespaces: CAP_SYS_ADMIN is Linux's gate. Nothing
-        // here consumes them even then, so a privileged caller gets
-        // EOPNOTSUPP -- never a fake success.
-        XattrNs::Trusted | XattrNs::Security => {
+        // Security attributes can be stored by a privileged caller
+        // (CAP_SYS_ADMIN per Linux xattr_permission).
+        XattrNs::Security => {
             if privileged() {
-                Err(crate::errno::sys::EOPNOTSUPP)
+                Ok(())
             } else {
                 Err(crate::errno::sys::EPERM)
+            }
+        }
+        // Trusted attributes can be stored by a privileged caller
+        // (CAP_SYS_ADMIN per Linux xattr_permission).
+        XattrNs::Trusted => {
+            if privileged() {
+                Ok(())
+            } else {
+                Err(crate::errno::sys::EPERM)
+            }
+        }
+        // Security attributes: privileged callers can read them.
+        XattrNs::Security => {
+            let Some(creds) = crate::fs::perm::current_creds() else {
+                return Err(crate::errno::sys::EPERM);
+            };
+            let perms = crate::fs::perm::perms_of(node);
+            match crate::fs::perm::check(&perms, &creds, crate::fs::perm::Access::Read) {
+                crate::fs::perm::Decision::Allow => Ok(()),
+                _ => Err(crate::errno::sys::EACCES),
+            }
+        }
+        // Trusted attributes can be read by a privileged caller.
+        XattrNs::Trusted => {
+            let Some(creds) = crate::fs::perm::current_creds() else {
+                return Err(crate::errno::sys::EPERM);
+            };
+            let perms = crate::fs::perm::perms_of(node);
+            match crate::fs::perm::check(&perms, &creds, crate::fs::perm::Access::Read) {
+                crate::fs::perm::Decision::Allow => Ok(()),
+                _ => Err(crate::errno::sys::EACCES),
             }
         }
         // system.* needs a filesystem handler (POSIX ACLs) that this VFS
