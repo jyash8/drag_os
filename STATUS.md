@@ -28,14 +28,14 @@
    framework; tracked docs/virgl-vs-linux.md #70). Guest PROBE execution works
    (landlock_probe + cgroup_probe both PASS). Host `cargo test` for kernel test
    modules is not a supported path.
-3. Verus models for Landlock, cgroup, and demand-paged `execve`.
+3. **Verus Landlock model DONE** (`6194a96`): `crates/kernel-spec/src/landlock.rs`
+   verifies 16/0; pins wired into `verify-verus-pins.sh` (checked=69, mismatched=0).
+   Remaining Verus models: cgroup, demand-paged `execve`.
 4. `security.capability` xattr enforcement not implemented (xattr store still only `user.*`).
 5. Firefox RDD sandbox fd `-1`; sandboxed `mywima_chromium` without `--no-sandbox`.
 6. Suspend/resume (`S3`) and CPU idle/power management.
 7. Rare `fdatasync` stall and `[run-cpu]` double-dispatch (`probe_run47`).
 
 ## Next Step
-1. Verify the full build is clean & committed (DONE: 71d73e5 + bad49d5 pushed).
-2. Address the E0463 unit-test build blocker OR add Verus models for Landlock
-   (policy core is pure logic — a good Verus fit), then Firefox RDD /
-   power-management work.
+1. Add Verus models for cgroup and demand-paged `execve` (Landlock done).
+2. Then Firefox RDD / power-management work.
