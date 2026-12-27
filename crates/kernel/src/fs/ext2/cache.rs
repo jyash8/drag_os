@@ -1,4 +1,4 @@
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -152,6 +152,75 @@ impl BlockCache {
             .into_iter()
             .map(|(block, (_generation, data))| (block, data))
             .collect()
+    }
+
+    /// [`drain_dirty_versioned`] restricted to a block subset: the
+    /// per-file fsync/fdatasync path drains exactly the blocks one file's
+    /// durability depends on and leaves every other dirty block parked
+    /// for the global sync. Same revalidation rules (newest copy wins,
+    /// limbo copies adopted into the cache), same clean-marking.
+    pub fn drain_dirty_subset(&self, blocks: &BTreeSet<u32>) -> BTreeMap<u32, (u64, Vec<u8>)> {
+        let mut out: BTreeMap<u32, (u64, Vec<u8>)> = BTreeMap::new();
+        let mut from_limbo: BTreeMap<u32, (u64, Vec<u8>)> = BTreeMap::new();
+        {
+            let mut limbo = self.limbo.lock();
+            // Only the requested subset leaves limbo; the rest stays
+            // parked for the journal/global sync.
+            for b in blocks {
+                if let Some(l) = limbo.remove(b) {
+                    from_limbo.insert(*b, (l.generation, l.data));
+                }
+            }
+        }
+        {
+            let mut cache = self.inner.lock();
+            // Revalidate limbo copies against the resident copy, exactly
+            // as drain_dirty_versioned does (a limbo copy that is not
+            // strictly newer must not reach the commit's home writes).
+            for (block, (generation, data)) in core::mem::take(&mut from_limbo) {
+                match cache.blocks.get_mut(&block) {
+                    Some(entry) if entry.generation < generation => {
+                        entry.data = data.clone();
+                        entry.generation = generation;
+                        entry.dirty = false;
+                        out.insert(block, (generation, data));
+                    }
+                    Some(_) => {}
+                    None => {
+                        out.insert(block, (generation, data));
+                    }
+                }
+            }
+            for block in blocks {
+                if let Some(entry) = cache.blocks.get_mut(block) {
+                    if entry.dirty {
+                        entry.dirty = false;
+                        match out.get(block).map(|(g, _)| *g) {
+                            // A newer limbo copy supersedes this cache copy.
+                            Some(g) if g > entry.generation => {
+                                let data = out.get(block).unwrap().1.clone();
+                                entry.data = data;
+                                entry.generation = g;
+                            }
+                            _ => {
+                                out.insert(*block, (entry.generation, entry.data.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Re-dirty blocks whose journal commit failed after [`drain_dirty_subset`]
+    /// took their data: the drain marked the cache copies clean, so without
+    /// this the dirt (and the data) would be lost. Never shadows a newer or
+    /// equally-new resident copy — same rule as [`restore_dirty`], batched.
+    pub fn undrain(&self, map: BTreeMap<u32, (u64, Vec<u8>)>) {
+        for (block, (generation, data)) in map {
+            self.restore_dirty(block, generation, data);
+        }
     }
 
     /// [`drain_dirty`] keeping each block's generation: the journal must
@@ -396,7 +465,9 @@ impl BlockCache {
             self.collect_evictions(&mut cache)
         };
 
-        self.flush_blocks(&to_flush);
+        // Eviction write-back is best-effort: a failed block stays dirty
+        // (restore_dirty) for the next sync to retry.
+        let _ = self.flush_blocks(&to_flush);
         Ok(())
     }
 
@@ -515,7 +586,9 @@ impl BlockCache {
             cache.last_block = Some(first + nblocks - 1);
             self.collect_evictions(&mut cache)
         };
-        self.flush_blocks(&to_flush);
+        // Eviction write-back is best-effort: a failed block stays dirty
+        // (restore_dirty) for the next sync to retry.
+        let _ = self.flush_blocks(&to_flush);
         Ok(())
     }
 
@@ -544,7 +617,9 @@ impl BlockCache {
             self.collect_evictions(&mut cache)
         };
 
-        self.flush_blocks(&to_flush);
+        // Eviction write-back is best-effort: a failed block stays dirty
+        // (restore_dirty) for the next sync to retry.
+        let _ = self.flush_blocks(&to_flush);
         Ok(())
     }
 
@@ -587,17 +662,23 @@ impl BlockCache {
     /// location. Serialised by `writeback`, and the copy written is chosen
     /// under the cache/limbo locks: an older version is never written after
     /// a newer one.
-    fn flush_blocks(&self, blocks: &[u32]) {
+    ///
+    /// Returns `Err(())` if any block's write failed (its dirt is kept via
+    /// [`restore_dirty`] for the next sync). Eviction callers ignore the
+    /// result — a failed eviction write-back is retried by the next sync;
+    /// the per-file fsync path ([`sync_blocks`]) reports it to the caller.
+    fn flush_blocks(&self, blocks: &[u32]) -> Result<(), ()> {
         if blocks.is_empty() {
-            return;
+            return Ok(());
         }
         let _wb = self.writeback.lock();
         let sectors_per_block = (self.block_size / 512) as u64;
+        let mut failed = false;
         for &block in blocks {
             if self.defer_dirty() {
                 // The journal took ownership of home writes: leave the rest
                 // parked in limbo for drain_dirty/checkpoint.
-                return;
+                return Ok(());
             }
             // Durable device generation for this block (survives eviction).
             // Taken on its own, never while holding inner/limbo.
@@ -640,11 +721,30 @@ impl BlockCache {
                     // and never shadow a newer copy: `restore_dirty` keeps the
                     // newest version per block in cache or limbo.
                     self.restore_dirty(block, generation, data);
+                    failed = true;
                 } else {
                     self.written.lock().insert(block, generation);
                 }
             }
         }
+        if failed {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Write the newest dirty copy of each listed block straight home: the
+    /// per-file fsync/fdatasync path on a non-journaled filesystem. In
+    /// defer mode the journal layer owns home writes, so this is a no-op
+    /// there (the journaled per-file path in `Ext4Fs::sync_blocks` handles
+    /// that case). Blocks with no dirty copy are already durable and cost
+    /// nothing.
+    pub fn sync_blocks(&self, blocks: &[u32]) -> Result<(), ()> {
+        if self.defer_dirty() {
+            return Ok(());
+        }
+        self.flush_blocks(blocks)
     }
 
     pub fn sync(&self) -> Result<(), ()> {

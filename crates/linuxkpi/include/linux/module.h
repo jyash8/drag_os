@@ -26,4 +26,12 @@ struct module;
 #define MODULE_AUTHOR(author_str)
 #define MODULE_DESCRIPTION(desc_str)
 
+#ifndef MODULE_PARM_DESC
+#define MODULE_PARM_DESC(parm, desc)
+#define module_param_named(name, value, type, perm)
+#define module_param(name, type, perm)
+#endif
+#ifndef MODULE_DEVICE_TABLE
+#define MODULE_DEVICE_TABLE(type, name)
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_MODULE_H_ */

@@ -396,6 +396,56 @@ impl Journal {
         if dirty.is_empty() && revokes.is_empty() {
             return Ok(false);
         }
+        let entries: Vec<(u64, &(u64, Vec<u8>))> =
+            dirty.iter().map(|(&k, v)| (k, v)).collect();
+        self.commit_entries(fs, &entries, revokes)
+    }
+
+    /// Commit a block set that may exceed one ring transaction: split it
+    /// into chunks that fit the ring (commit_tx refuses a transaction at or
+    /// past half the ring and auto-checkpoints at a quarter), commit each
+    /// chunk, then checkpoint everything committed. This is the per-file
+    /// fsync path's entry point — a large file's durability set can span
+    /// more blocks than one transaction holds. The caller keeps ownership
+    /// of `dirty` (chunks borrow it), so a mid-way failure leaves the full
+    /// set available for its own dirt-restore retry.
+    pub fn commit_subset(
+        &mut self,
+        fs: &Ext4Fs,
+        dirty: &BTreeMap<u64, (u64, Vec<u8>)>,
+    ) -> Result<(), ()> {
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let ring_cap = (self.map.maxlen - self.map.first) as usize;
+        if ring_cap == 0 {
+            return Err(());
+        }
+        // ring_cap/4 blocks per commit keeps `needed = descs + blocks + 1`
+        // well under the ring_cap/2 refusal threshold; commit_entries
+        // checkpoints on its own once a quarter ring is uncheckpointed.
+        let chunk = (ring_cap / 4).max(1);
+        let all: Vec<(u64, &(u64, Vec<u8>))> =
+            dirty.iter().map(|(&k, v)| (k, v)).collect();
+        for part in all.chunks(chunk) {
+            self.commit_entries(fs, part, &[])?;
+        }
+        self.checkpoint(fs)?;
+        Ok(())
+    }
+
+    /// The transaction body of [`commit_tx`]/[`commit_subset`]: one
+    /// descriptor+payload+commit sequence for `entries`. See commit_tx for
+    /// the durability contract.
+    fn commit_entries(
+        &mut self,
+        fs: &Ext4Fs,
+        entries: &[(u64, &(u64, Vec<u8>))],
+        revokes: &[u64],
+    ) -> Result<bool, ()> {
+        if entries.is_empty() && revokes.is_empty() {
+            return Ok(false);
+        }
         let bs = self.map.block_size;
         if bs < 512 {
             return Err(());
@@ -406,7 +456,7 @@ impl Journal {
             return Err(());
         }
         let max_tags_per_desc = 1 + (bs - 12 - base_sz - 16) / base_sz;
-        let num_blks = dirty.len();
+        let num_blks = entries.len();
         let num_descs = if num_blks > 0 { num_blks.div_ceil(max_tags_per_desc) } else { 0 };
         let revoke_entry_sz = if self.map.is_64bit() { 8 } else { 4 };
         let max_revokes_per_blk = (bs - 16) / revoke_entry_sz;
@@ -439,7 +489,6 @@ impl Journal {
         }
         let seq = self.sequence;
         let mut cursor = self.head;
-        let entries: Vec<(u64, &(u64, Vec<u8>))> = dirty.iter().map(|(&k, v)| (k, v)).collect();
         let mut desc_buf = alloc::vec![0u8; bs];
         // 1. Descriptor block(s) + payload copies into the ring.
         for chunk in entries.chunks(max_tags_per_desc) {
@@ -529,7 +578,7 @@ impl Journal {
         }
         self.head = cursor;
         self.uncheckpointed += needed;
-        for &(fs_blk, data) in &entries {
+        for &(fs_blk, data) in entries {
             // A late commit of an older drain must not overwrite a newer
             // pending image for the same home block.
             match self.uncheckpointed_home.get(&fs_blk) {

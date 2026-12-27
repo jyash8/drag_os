@@ -100,6 +100,23 @@ export GLYCIN_DISABLE_SANDBOX=1
 export LP_NATIVE_VECTOR_WIDTH=128
 export MYWIMA_DAMAGE_LOG=1
 
+# Session identity for every Wayland client in the session (foot, chromium,
+# portals, toolkits). mywima sets these with setenv() in ITS OWN process, which
+# only its children see; sibling processes (and anything they spawn) never do.
+# XDG_SESSION_TYPE=wayland is also what toolkit ozone/platform auto-detection
+# keys off, so clients pick the Wayland backend without --ozone-platform flags.
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=mywima
+export XDG_SESSION_DESKTOP=mywima
+# USER/LOGNAME: login(1) exports both, but start-session can also be started
+# directly (test shell, ssh). Chromium derives its profile dir name from $USER;
+# when unset, recover it from /etc/passwd by uid instead of leaving it blank.
+if [ -z "${USER:-}" ] && [ -r /etc/passwd ]; then
+    USER=$(sed -n "s/^\\([^:]*\\):[^:]*:$uid:.*/\\1/p" /etc/passwd | head -n 1)
+    export USER
+fi
+[ -n "${USER:-}" ] && export LOGNAME=${LOGNAME:-$USER}
+
 # Start the compositor. The subshell exec's it, so mywima replaces that shell
 # and $compositor_pid is the compositor itself (kill works directly).
 ( exec /usr/bin/mywima --kms ) &

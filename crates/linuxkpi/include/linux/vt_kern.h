@@ -1,0 +1,3 @@
+#ifndef _DRAGOS_LINUX_VT_KERN_H
+#define _DRAGOS_LINUX_VT_KERN_H
+#endif

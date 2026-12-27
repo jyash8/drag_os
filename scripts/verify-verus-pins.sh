@@ -439,6 +439,18 @@ check("CONTROLLERS_ALL",
       vcg_map.get("CONTROLLERS_ALL"),
       31)
 
+# ---- oom: crates/kernel/src/memory/oom.rs vs verus/oom.rs ----------------
+kom = read("crates/kernel/src/memory/oom.rs")
+vom = read("crates/kernel-spec/src/oom.rs")
+vom_map = {n: num(v) for n, v in re.findall(
+    r"pub spec const (\w+):\s*\w+\s*=\s*(0x[0-9a-fA-F_]+|-?[0-9][0-9_]*)\s*;", vom)}
+for name in ("OOM_SCORE_ADJ_MIN", "OOM_SCORE_ADJ_MAX",
+             "OOM_ADJ_DISABLE", "OOM_ADJ_MIN", "OOM_ADJ_MAX"):
+    km = re.search(rf"pub const {name}:\s*i16\s*=\s*(-?\d+)\s*;", kom)
+    check(name, "crates/kernel-spec/src/oom.rs vs memory/oom.rs",
+          vom_map.get(name),
+          int(km.group(1)) if km else None)
+
 # ---- report ------------------------------------------------------------------
 print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")
 for n in notes:

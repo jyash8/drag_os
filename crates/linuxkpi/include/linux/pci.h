@@ -196,4 +196,30 @@ static __inline__ struct pci_dev *to_pci_dev(struct device *dev)
 	return container_of(dev, struct pci_dev, dev);
 }
 
+#ifndef PCI_DEVICE
+#define PCI_DEVICE(vend, dev) .vendor = (vend), .device = (dev)
+#endif
+#ifndef to_pci_dev
+#define to_pci_dev(d) ((struct pci_dev *)((char *)(d) - offsetof(struct pci_dev, dev)))
+#endif
+static inline int devm_arch_phys_wc_add(struct device *dev, unsigned long base, unsigned long size) {
+    (void)dev; (void)base; (void)size; return 0;
+}
+#ifndef PCI_D0
+#define PCI_D0 0
+#define PCI_D3hot 3
+#endif
+static inline int pci_save_state(struct pci_dev *pdev) { (void)pdev; return 0; }
+static inline int pci_restore_state(struct pci_dev *pdev) { (void)pdev; return 0; }
+static inline int pci_set_power_state(struct pci_dev *pdev, int state) { (void)pdev; (void)state; return 0; }
+#ifndef SIMPLE_DEV_PM_OPS
+#define SIMPLE_DEV_PM_OPS(name, suspend, resume) const struct { int (*s)(struct device *); int (*r)(struct device *); } name = { (suspend), (resume) }
+#endif
+#ifndef DEFINE_DRM_GEM_FOPS
+#define DEFINE_DRM_GEM_FOPS(name) static const int name = 0
+#endif
+static inline void pci_disable_device(struct pci_dev *pdev) { (void)pdev; }
+#ifndef pm_sleep_ptr
+#define pm_sleep_ptr(ptr) ((const struct dev_pm_ops *)(ptr))
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_PCI_H_ */

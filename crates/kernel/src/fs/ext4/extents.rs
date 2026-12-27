@@ -361,6 +361,99 @@ where
     Err(())
 }
 
+/// Collect every physical block backing the file whose extent tree is
+/// rooted in `inode_block_data`: leaf data blocks (clamped to `max_logical`
+/// logical blocks; uninitialized extents contribute nothing — they have no
+/// data on disk yet) plus every interior index and leaf node block.
+/// `read_block_fn` reads the node blocks the tree points at.
+///
+/// Used by the per-file fsync path to build the file's durability set. A
+/// corrupt node stops that branch (the entry walk cannot continue safely);
+/// the caller treats the collection as best-effort — the same tree made
+/// every read/write of this inode fail long before a sync could observe it.
+pub fn collect_mapped_blocks<F>(
+    inode_block_data: &[u8; 60],
+    max_logical: u64,
+    mut read_block_fn: F,
+    out_data: &mut Vec<u64>,
+    out_index: &mut Vec<u64>,
+) where
+    F: FnMut(u64) -> Result<alloc::vec::Vec<u8>, ()>,
+{
+    let root_hdr = match checked_header(inode_block_data, 0) {
+        Some(h) => h,
+        None => return,
+    };
+    if root_hdr.magic != EXT4_EXT_MAGIC
+        || root_hdr.entries > root_hdr.max
+        || root_hdr.depth > EXT4_EXT_MAX_DEPTH
+    {
+        return;
+    }
+    if HEADER_SIZE + root_hdr.max as usize * ENTRY_SIZE > inode_block_data.len() {
+        return;
+    }
+
+    // Worklist of (node bytes, depth). The root is embedded in the inode;
+    // every child pointer found at depth > 0 is collected as structural and
+    // pushed for the next level down (depth-0 nodes on the stack contribute
+    // their leaf extents).
+    let mut stack: Vec<(alloc::vec::Vec<u8>, u16)> =
+        alloc::vec![(inode_block_data.to_vec(), root_hdr.depth)];
+    while let Some((node_data, depth)) = stack.pop() {
+        let hdr = match checked_header(&node_data, 0) {
+            Some(h) => h,
+            None => continue,
+        };
+        if hdr.magic != EXT4_EXT_MAGIC || hdr.entries > hdr.max {
+            continue;
+        }
+        if HEADER_SIZE + hdr.max as usize * ENTRY_SIZE > node_data.len() {
+            continue;
+        }
+        let entries = hdr.entries as usize;
+        if depth == 0 {
+            // Leaf node: collect the data blocks of each extent, clamped to
+            // the file's current size (an extent past EOF holds no file data
+            // and must not extend the durability set past it).
+            for i in 0..entries {
+                let ext = match checked_extent(&node_data, HEADER_SIZE + i * ENTRY_SIZE) {
+                    Some(e) => e,
+                    None => break,
+                };
+                if ext.is_uninit() {
+                    continue;
+                }
+                let start = ext.block as u64;
+                let count = ext.block_count() as u64;
+                if count == 0 || start >= max_logical {
+                    continue;
+                }
+                let covered = core::cmp::min(start + count, max_logical) - start;
+                let phys = ext.start();
+                for k in 0..covered {
+                    out_data.push(phys + k);
+                }
+            }
+        } else {
+            // Internal node: every child is structural; read it for the
+            // next level (a depth-1 child is a leaf node block whose extent
+            // entries still have to be collected).
+            for i in 0..entries {
+                let idx = match checked_idx(&node_data, HEADER_SIZE + i * ENTRY_SIZE) {
+                    Some(x) => x,
+                    None => break,
+                };
+                let child = idx.leaf();
+                out_index.push(child);
+                if let Ok(child_data) = read_block_fn(child) {
+                    stack.push((child_data, depth - 1));
+                }
+            }
+        }
+    }
+}
+
 /// Collect all physical block numbers allocated to interior index or leaf blocks
 /// in the extent tree (excluding the root node embedded in the inode).
 pub fn collect_structural_blocks<F>(

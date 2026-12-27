@@ -859,6 +859,56 @@ fn drain_deferred_writebacks(max: usize) {
     }
 }
 
+/// Write back and dequeue every deferred FILE_CACHE page belonging to
+/// `cache_id` (the per-file fdatasync/fsync path): a page queued by unmap
+/// must be durable before fdatasync returns, not merely before the next
+/// idle drain. Runs with no mm lock held (syscall context); each queued
+/// entry owns one frame reference, dropped here exactly as
+/// [`drain_deferred_writebacks`] drops it.
+///
+/// Lock order: DEFERRED_WRITEBACK -> FRAME_TO_KEY (nested, read-only).
+/// No path takes DEFERRED_WRITEBACK while holding FRAME_TO_KEY or
+/// DSO_CACHE (queue pushers hold only the mm lock; the idle drain holds
+/// nothing), so this cannot close a cycle. A queued frame carries its
+/// queue reference, so its DSO entry cannot be evicted — and its
+/// FRAME_TO_KEY entry removed — while it is queued: the key match is
+/// reliable. An entry processed here is removed from the queue before its
+/// writeback, so each entry is written exactly once even if a concurrent
+/// per-file drain races (worst case: this drain writes an entry whose key
+/// matched a different inode — still correct, `writeback_file_page`
+/// resolves the node from the entry's own key).
+pub fn drain_deferred_writebacks_for(cache_id: u64) {
+    loop {
+        let idx = {
+            let q = DEFERRED_WRITEBACK.lock();
+            (0..q.len()).find(|&i| {
+                crate::memory::dsocache::FRAME_TO_KEY
+                    .lock()
+                    .get(&q[i].0)
+                    .map_or(false, |(ino, _)| *ino == cache_id)
+            })
+        };
+        let Some(i) = idx else { break };
+        let (pfn, dirty) = {
+            let mut q = DEFERRED_WRITEBACK.lock();
+            if i < q.len() {
+                q.swap_remove(i)
+            } else {
+                continue;
+            }
+        };
+        crate::memory::filemmap::writeback_file_page(pfn, dirty);
+        if crate::memory::frame::page_ref_sub(pfn) {
+            // Same unreachable branch as drain_deferred_writebacks: the
+            // residency reference should survive this drop.
+            crate::dprintln!(
+                "[writeback] per-file queued frame {:#x} dropped to zero (leaked)",
+                pfn
+            );
+        }
+    }
+}
+
 /// Deferred FILE_CACHE PTE puts, one `(as_id, frame pfn, dirty)` per
 /// page (coherence audit F4; PML4-ABA fix: artifacts/oom-fixes/PML4-KEY-FIX.md).
 ///

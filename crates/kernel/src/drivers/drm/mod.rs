@@ -8977,3 +8977,15 @@ mod drm_leftover_tests {
         assert_eq!(GEM_NAMES.lock().names.get(&name), None);
     }
 }
+
+/// Return true if a LinuxKPI-registered DRM device owns `minor`
+/// (primary cardN or renderD128+N). Non-breaking bridge for future
+/// `/dev/dri/*` dispatch of KPI-driven drivers (e.g. `vboxvideo`).
+pub fn kpi_minor_registered(minor: u32) -> bool {
+    crate::linuxkpi::drm::lookup_minor(minor as core::ffi::c_int).is_some()
+}
+
+/// Number of currently registered LinuxKPI DRM minors.
+pub fn kpi_minor_count() -> usize {
+    crate::linuxkpi::drm::registered_minor_count()
+}

@@ -238,6 +238,30 @@ fn all_tests() -> Vec<TestCase> {
             timeout_secs: 40,
             gl_only: false,
         },
+        // KMS login end-to-end (initrd/login_kms_probe.c). Part 1 drives the
+        // raw modeset sequence (GETRESOURCES/GETCONNECTOR/CREATE_DUMB/
+        // MAP_DUMB/ADDFB/SETCRTC/PAGE_FLIP) against /dev/dri/card0 and
+        // asserts framebuffer mapping (pattern write + readback) and two
+        // page flips. Part 2 runs /usr/bin/login under a pty (tty stdin ->
+        // KMS backend), waits for login's "LOGIN_KMS active" marker,
+        // authenticates root/dragos, and proves the exec'd /bin/sh session
+        // answers on the same pty. The shell marker is typed ''-quoted so
+        // the echoed input line never matches the expected literal (same
+        // trick as login_probe above).
+        TestCase {
+            name: "login_kms_probe",
+            command: "/usr/bin/login_kms_probe; echo LKMS_RC=$?",
+            expected: &[
+                "LKMS_FB_MAP_OK",
+                "LKMS_FLIP_OK",
+                "LOGIN_KMS active",
+                "LKMS_PTY=OK",
+                "LKMS_DONE failures=0",
+                "LKMS_RC=0",
+            ],
+            timeout_secs: 60,
+            gl_only: false,
+        },
         // R4 input probe: enumerates /dev/input/eventN (name, minor, key
         // shadows, non-blocking read, poll revents). Compared against the
         // kernel's [input-open]/[nest-probe] lines it decides whether an
@@ -568,6 +592,16 @@ TestCase {
             command: "/usr/bin/landlock_probe; echo LL_RC=$?",
             expected: &["LL_DONE failures=0", "LL_RC=0"],
             timeout_secs: 60,
+            gl_only: false,
+        },
+        // Per-file fdatasync/fsync: ext4 Ext4Node::sync_file durability
+        // (DSO shared-page writeback + deferred drain + per-inode block
+        // set + JBD2 subset commit), reopen-and-verify, clean-file timing.
+        TestCase {
+            name: "fdatasync_probe",
+            command: "/usr/bin/fdatasync_probe; echo FDS_RC=$?",
+            expected: &["FD_DONE failures=0", "FDS_RC=0"],
+            timeout_secs: 120,
             gl_only: false,
         },
         // /proc + /sys completeness: top-level files, per-process

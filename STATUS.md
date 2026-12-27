@@ -29,9 +29,9 @@
    kernel-host-test`. No longer blocked by the `no_std` guest test build
    issue (`E0463 can't find crate test`).
 3. **Verus models: Landlock DONE** (`6194a96`, 16/0), **cgroup DONE** (`30b197f`, 15/0),
-   **demand-paged execve DONE** (this session, `crates/kernel-spec/src/demand_exec.rs`,
-   13/0). Pins wired into `verify-verus-pins.sh` (checked=75, mismatched=0). All Verus
-   models now complete.
+   **demand-paged execve DONE** (`crates/kernel-spec/src/demand_exec.rs`, 13/0),
+   **OOM killer DONE** (`crates/kernel-spec/src/oom.rs`, 29/0). Pins wired into
+   `verify-verus-pins.sh` (checked=80, mismatched=0).
 4. **`security.capability` xattr enforcement DONE** (`f3e74d9`): `crates/kernel/src/fs/vfs.rs`
    `xattr_write_check` now allows `security.*` attributes for privileged callers
    (CAP_SYS_ADMIN per Linux xattr_permission). `xattr_read_check` now allows reading

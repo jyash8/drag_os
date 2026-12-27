@@ -297,6 +297,13 @@ name = "kernel-hal"
 version = "0.1.0"
 
 [[package]]
+name = "kernel-host-test"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+]
+
+[[package]]
 name = "kernel-ipc"
 version = "0.1.0"
 dependencies = [

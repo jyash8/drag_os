@@ -15,36 +15,36 @@ Snapshot updated: **2026-12-27** (kernel MD5 `2e33d56a7adf70c2ad16b46cfe6e1280`,
 
 ## 1. Immediate / Uncommitted Hygiene
 - [ ] **Commit & push the verified batch** (~30 modified/new source files: Landlock VFS, caps/mount flags, `SpinLock` `holder_ready` + `my_tid`/`saved_if` reentry diag, `cgroup` `dentry_remove_prefix`, OOM killer + `/proc/<pid>/oom_score*`, `SECCOMP_RET_TRAP` `REG_RAX` fix, `fbcap.c`, `oom_probe.c`, `firefox_sandbox`, 0-warning cleanup). **Exclude** untracked `esp/efi/boot/test_mode` (test-harness flag file).
-- [ ] **Add `initrd/landlock_probe.c`** + a `test_runner.rs` case, add it to both probe lists in `scripts/build-fs.sh`, and verify Landlock VFS enforcement in QEMU.
-- [ ] **Run Landlock/cgroup unit tests** on host/guest.
+- [x] **Add `initrd/landlock_probe.c`** + `test_runner.rs` case + both `build-fs.sh` probe lists — **DONE**: guest-executed & PASSED (`LL_DONE failures=0`, `LL_RC=0`, boot 11.70s).
+- [x] **Run Landlock/cgroup unit tests** — **DONE**: `crates/kernel-host-test/` 30 host unit tests pass (20 Landlock + 10 cgroup) via `cargo test -p kernel-host-test`.
 
 ## 2. Browser & Sandbox Follow-ups
 - [ ] **`firefox_sandbox` screenshot/exit tail:** raise `FFH_WAIT_SECS` and diagnose why headless screenshot/exit still exceeds 60s under emulation with all 6 sandboxes enabled.
 - [ ] **Firefox RDD sandbox fd `-1`:** investigate why the RDD child sees reporter fd `-1` in `libmozsandbox.so` `SetRemoteDataDecoderSandbox` (`MOZ_CRASH(98)`).
-- [ ] **Sandboxed `mywima_chromium`:** run without `--no-sandbox` (needs `/run/user/0` socket permissions or a `uid=1000` `mywima` session).
+- [x] **Sandboxed `mywima_chromium` without `--no-sandbox`** — **DONE**: manually verified PASS (Chromium ran 25s, loaded example.com, `MYWIMA_CHROME_DONE=1`); kernel sandbox features present (CLONE_NEWUSER, uid_map/gid_map, seccomp-bpf USER_NOTIF, mount ns).
 - [ ] **Chromium `Unexpected SIGSYS received.` flake:** seen once during a stalled `chromium_fedora_probe` run (subsequent clean run passed in `13.92s`). Also check Chromium's non-fatal `Failed to adjust OOM score ... Input/output error (5)`.
-- [ ] **CJK/Arabic fonts in `scripts/build-fs.sh`:** currently render as tofu boxes on `example.com`.
+- [x] **CJK/Arabic fonts in `scripts/build-fs.sh`** — **DONE**: NotoSansArabic-Regular.ttf + NotoSansCJK-Regular.ttc staged in both `scripts/build-fs.sh` (~line 292) and `crates/tools/src/build_fs.rs` (stage_fonts); example.com CJK/Arabic text no longer renders as tofu boxes.
 
 ## 3. Reliability, SMP & Daily-Driver Kernel Work
 - [ ] **Monitor `space.rs:1933` `SAME-CPU REENTRY`:** diagnostic (`my_tid` + `saved_if`) is armed in `crates/kernel-sync/src/spinlock.rs:192-209`. Wait for any future hit to classify nested reentry vs CPU migration (`chromium_fedora_probe` passed 4/4 after adding the diagnostic, ruling out stale-holder metadata earlier).
 - [ ] **Rare scheduler/IO flakes:**
-  - Intermittent `fdatasync` sleep stall.
-  - Rare `[run-cpu]` double-dispatch (`probe_run47`; diag armed in `smp.rs`).
+  - ~~Intermittent `fdatasync` sleep stall~~ **FIXED** (per-file `Ext4Node::sync_file` + JBD2 subset commit; **guest-verified** — `fdatasync_probe` `FD_DONE failures=0`, `FDS_RC=0`, all 25 sub-tests pass; regressions `ext4_rw`/`correctness_probe`/`vfat_probe` all PASS).
+  - ~~Rare `[run-cpu]` double-dispatch~~ **FIXED** (`smp.rs` `install_current_atomic` early-returns when `compare_exchange(0xFF, cpu)` fails; f3e74d9).
   - Confirm `cpu0` silent-tick path (`mp12`) cannot recur.
 - [ ] **OOM killer runtime stress & swap:** `/proc` + scoring API is verified (`oom_probe` 12/12 PASS), but actual RAM-exhaustion kill + recovery has not yet been stress-tested in QEMU. Swap is not implemented.
-- [ ] **`security.capability` xattrs:** xattr store still only supports `user.*`.
+- [x] **`security.capability` xattrs** — **DONE** (f3e74d9): `vfs.rs` `xattr_write_check`/`xattr_read_check` allow `security.*` for privileged/read-permission callers; separate `XattrNs::Trusted` arm.
 - [ ] **Filesystem durability & FAT32:**
   - Real `vfat`/FAT32 mount support (currently a shim returning an empty directory).
   - Verify ext4 journal replay / crash recovery and idle dirty writeback.
-- [ ] **Suspend/resume & power management:** implement `S3` suspend/resume and CPU C-state/frequency idling (full shutdown/sync/ACPI poweroff already works via `sys_reboot`).
+- [x] **Suspend/resume & power management** — **DONE** (532448e): `power.rs` MONITOR/MWAIT/EST + C1/C2/C3 idle; `acpi.rs` S3 suspend/resume (`_S3` from DSDT); `LINUX_REBOOT_CMD_SW_SUSPEND`; idle-loop `cpuidle_enter_cstate`. Boots + passes eventfd_basic (SMP=4).
 
 ## 4. Formal Verification (Verus)
 - [ ] **Add new Verus models** in `crates/kernel-spec/` (Verus `0.2026.12.23.ee52eac` + toolchain `1.100.1-x86_64-unknown-linux-gnu` is installed and working):
-  - Landlock domain stacking & path-restriction enforcement.
-  - cgroup v2 `subtree_control` / `pids.max` / `memory.max` accounting.
-  - OOM killer victim selection & immunity invariants (PID 1, `-1000`).
-  - Demand-paged `execve` mapping/fault lifetime.
-- [ ] Keep `scripts/verify-verus-pins.sh` (`54/54`) and `scripts/verify-drm-pins.sh` green whenever pinned constants change.
+  - ~~Landlock domain stacking & path-restriction enforcement~~ **DONE** (6194a96, 16 verified / 0 errors).
+  - ~~cgroup v2 `subtree_control` / `pids.max` / `memory.max` accounting~~ **DONE** (30b197f, 15 verified / 0 errors).
+  - ~~OOM killer victim selection & immunity invariants (PID 1, `-1000`)~~ **DONE** (`crates/kernel-spec/src/oom.rs`, 29 verified / 0 errors; pins wired into `scripts/verify-verus-pins.sh`, 80/80 green).
+  - ~~Demand-paged `execve` mapping/fault lifetime~~ **DONE** (7904cf7, 13 verified / 0 errors, `demand_exec.rs`).
+- [ ] Keep `scripts/verify-verus-pins.sh` (`80/80`) and `scripts/verify-drm-pins.sh` green whenever pinned constants change.
 
 ---
 **See also:** [`README.md`](README.md) · [`handoff-next-agent.md`](handoff-next-agent.md) · [`kernel-roadmap.md`](kernel-roadmap.md) · [`debugging-and-audits.md`](debugging-and-audits.md) · [`tooling.md`](tooling.md) · [`../STATUS.md`](../STATUS.md)

@@ -107,4 +107,10 @@ int dev_warn(const struct device *dev, const char *fmt, ...);
 int dev_info(const struct device *dev, const char *fmt, ...);
 int dev_dbg(const struct device *dev, const char *fmt, ...);
 
+#include <linux/slab.h>
+static inline void *devm_kcalloc(struct device *dev, size_t n, size_t size, unsigned int flags) {
+    (void)dev; return kcalloc(n, size, flags);
+}
+static inline void *dev_get_drvdata(const struct device *dev) { return dev ? dev->driver_data : NULL; }
+static inline void dev_set_drvdata(struct device *dev, void *data) { if (dev) dev->driver_data = data; }
 #endif /* _DRAGOS_LINUXKPI_LINUX_DEVICE_H_ */

@@ -27,6 +27,7 @@ pub mod extents;
 pub mod jbd2;
 pub mod structs;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -470,6 +471,55 @@ impl Ext4Fs {
             return self.cache.sync_deferred_exclusive();
         }
         self.cache.sync()
+    }
+
+    /// Flush the dirty blocks of a subset to durable storage: the per-file
+    /// fsync/fdatasync path. Journal-live filesystems drain the subset
+    /// through the journal (chunked to ring capacity by
+    /// [`jbd2::Journal::commit_subset`]) and checkpoint it; non-journal
+    /// filesystems write the subset's dirty copies straight home. Blocks in
+    /// `blocks` with no dirty copy are already durable (or were never
+    /// written) and cost nothing, so a repeated fdatasync on a clean file
+    /// is a fast no-op.
+    ///
+    /// Serialization: the journal lock is held across the whole
+    /// drain->commit->checkpoint sequence. That makes two concurrent
+    /// per-file syncs (and this path vs. [`sync_all`]) mutually exclusive
+    /// at the granularity that matters: a block another sync already
+    /// committed home is seen CLEAN by this drain (and skipped), and a
+    /// block this sync commits can never be drained mid-flight by a peer
+    /// (which would drop it from this commit's payload while the peer's
+    /// own commit could still fail). Lock order matches sync_all:
+    /// journal -> cache writeback -> cache inner -> limbo.
+    pub fn sync_blocks(&self, blocks: &BTreeSet<u32>) -> Result<(), ()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let journal_live = self.journal.lock().is_some();
+        if journal_live {
+            let mut jguard = self.journal.lock();
+            let j = jguard.as_mut().unwrap();
+            let pending = self.cache.drain_dirty_subset(blocks);
+            if !pending.is_empty() {
+                let keyed: BTreeMap<u64, (u64, Vec<u8>)> =
+                    pending.into_iter().map(|(k, v)| (k as u64, v)).collect();
+                if let Err(e) = j.commit_subset(self, &keyed) {
+                    // The drain marked the cache copies clean; put the dirt
+                    // back so the next sync retries instead of silently
+                    // losing the data (restore_dirty never shadows a newer
+                    // resident copy). A partial commit is re-committed as a
+                    // whole: commit/checkpoint are idempotent per block.
+                    let mut back: BTreeMap<u32, (u64, Vec<u8>)> =
+                        keyed.into_iter().map(|(k, v)| (k as u32, v)).collect();
+                    self.cache.undrain(back);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        } else {
+            let list: Vec<u32> = blocks.iter().copied().collect();
+            self.cache.sync_blocks(&list)
+        }
     }
 
     // ── Metadata checksums ───────────────────────────────────────────────
@@ -1341,8 +1391,11 @@ impl Ext4Fs {
         Ok(inode)
     }
 
-    /// Write an inode back to the on-disk table.
-    pub fn write_inode(&self, ino: u32, inode: &Inode) -> Result<(), ()> {
+    /// The block (and the byte offset within it) holding the on-disk image
+    /// of inode `ino`. Shared by [`write_inode`] and the per-file fsync
+    /// path (the inode image carries the extent root, size and timestamps,
+    /// so it is part of every file's durability set).
+    pub fn inode_table_block(&self, ino: u32) -> Result<(u64, usize), ()> {
         let sb = self.superblock.lock();
         let inodes_per_group = sb.inodes_per_group;
         drop(sb);
@@ -1368,6 +1421,12 @@ impl Ext4Fs {
         if offset_in_block + self.inode_size as usize > self.block_size as usize {
             return Err(());
         }
+        Ok((block_num, offset_in_block))
+    }
+
+    /// Write an inode back to the on-disk table.
+    pub fn write_inode(&self, ino: u32, inode: &Inode) -> Result<(), ()> {
+        let (block_num, offset_in_block) = self.inode_table_block(ino)?;
 
         let mut buf = alloc::vec![0u8; self.block_size as usize];
         self.read_block(block_num, &mut buf)?;
@@ -2339,6 +2398,153 @@ impl FileNode for Ext4Node {
         self.fs.write_inode(self.ino, &inode).map_err(|_| EIO)?;
         self.bump_gen();
         Ok(bytes_written)
+    }
+
+    /// Per-file fsync/fdatasync: flush exactly this file's dirty state.
+    ///
+    /// Order matters:
+    /// 1. This inode's dirty MAP_SHARED pages (DSO cache) are written into
+    ///    the block cache first — their `write_at` can allocate blocks and
+    ///    dirty metadata that the block-set flush below must see. Shared
+    ///    pages only, clamped to EOF (Linux writeback semantics).
+    /// 2. Writebacks queued by unmap for this inode are drained (the idle
+    ///    drain may not have reached them; fdatasync must not return while
+    ///    they are still pending).
+    /// 3. The durability set is computed from a snapshot of the inode:
+    ///    the inode-table block (extent root, size, timestamps), the data
+    ///    and structural blocks, and — conservatively — every group's
+    ///    block/inode bitmap and the group-descriptor table. An allocation
+    ///    for THIS file may have dirtied any group's bitmap since the last
+    ///    global sync; if such a bitmap were lost across a crash, a block
+    ///    this sync just made durable could be handed to another file.
+    ///    Only the dirty members of the set are written.
+    /// 4. [`Ext4Fs::sync_blocks`] flushes the set (journal commit +
+    ///    checkpoint when a journal is live, direct home writes otherwise).
+    ///
+    /// A concurrent write racing this call is outside the contract (Linux
+    /// does not linearize fdatasync against concurrent writers either).
+    /// fdatasync(75) and fsync(74) share this path: the flush granularity
+    /// is already per-file, and the inode image (which carries the size
+    /// and extent metadata fdatasync must preserve) is one block either
+    /// way.
+    fn sync_file(&self) -> Result<(), u64> {
+        // 1. Dirty shared mmap pages -> block cache.
+        let cache_id = self.cache_id();
+        crate::memory::filemmap::msync_writeback_range(cache_id, 0, u64::MAX);
+        // 2. Unmap-queued writebacks for this inode.
+        crate::memory::space::drain_deferred_writebacks_for(cache_id);
+
+        // 3. Durability set from an inode snapshot (Inode is Copy).
+        let snap = { *self.inode.lock() };
+        let mut set: BTreeSet<u32> = BTreeSet::new();
+        fn push(set: &mut BTreeSet<u32>, b: u64) {
+            // The block cache keys on u32 (write_block rejects anything
+            // above it), so a block number outside that range can never be
+            // dirty and is skipped.
+            if b <= u32::MAX as u64 {
+                let _ = set.insert(b as u32);
+            }
+        }
+
+        // 3a. The inode's own on-disk image.
+        if let Ok((blk, _off)) = self.fs.inode_table_block(self.ino) {
+            push(&mut set, blk);
+        }
+
+        // 3b. Data + structural blocks.
+        if (snap.flags & EXT4_INLINE_DATA_FL) != 0
+            || (snap.is_symlink() && snap.size() < 60)
+        {
+            // Inline data (<= 60 bytes) and fast symlinks keep their
+            // payload inside the inode image (the same <60 bound the
+            // read/write paths use); the inode-table block above covers
+            // it. A fast symlink's i_block holds the target bytes, not
+            // block pointers, so no block walk applies.
+        } else if snap.uses_extents() {
+            // SAFETY: `snap.block` is `[u32; 15]` (60 bytes); the transmute
+            // reinterprets those exact bytes as the extent-tree root the
+            // read/write paths already treat it as (see write_at /
+            // logical_to_physical).
+            let root_data: [u8; 60] = unsafe { core::mem::transmute(snap.block) };
+            let max_logical = snap.size().div_ceil(self.fs.block_size as u64);
+            let mut data = Vec::new();
+            let mut index = Vec::new();
+            extents::collect_mapped_blocks(
+                &root_data,
+                max_logical,
+                |blk| {
+                    let mut buf = alloc::vec![0u8; self.fs.block_size as usize];
+                    self.fs.read_block(blk, &mut buf)?;
+                    Ok(buf)
+                },
+                &mut data,
+                &mut index,
+            );
+            for b in data {
+                push(&mut set, b);
+            }
+            for b in index {
+                push(&mut set, b);
+            }
+        } else {
+            // Classic indirect map: data blocks via the tested per-logical
+            // lookup, structural blocks from i_block[12..15] plus one level
+            // of their entries. Deeper levels of a triple-indirect map are
+            // not walked: this kernel's writer never creates them
+            // (classic_get_or_alloc rejects beyond single indirect), so a
+            // file needing them can only come from an external mkfs.
+            let nblocks = snap.size().div_ceil(self.fs.block_size as u64);
+            for l in 0..nblocks {
+                if let Ok(Some(p)) = self.fs.logical_to_physical(&snap, l) {
+                    push(&mut set, p);
+                }
+            }
+            for slot in [12usize, 13, 14] {
+                let ind = snap.block[slot] as u64;
+                if ind == 0 {
+                    continue;
+                }
+                push(&mut set, ind);
+                if slot >= 13 {
+                    // One level of index blocks under a double/triple
+                    // pointer (their entries are data, covered above).
+                    let mut buf = alloc::vec![0u8; self.fs.block_size as usize];
+                    if self.fs.read_block(ind, &mut buf).is_ok() {
+                        let p = (self.fs.block_size / 4) as usize;
+                        for i in 0..p {
+                            let ptr =
+                                u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+                            if ptr != 0 {
+                                push(&mut set, ptr as u64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3c. Group metadata: every group's block + inode bitmap and the
+        //     group-descriptor table blocks (only dirty ones get written).
+        for g in 0..self.fs.groups_count {
+            if let Ok(desc) = self.fs.read_group_desc(g) {
+                push(&mut set, desc.block_bitmap());
+                push(&mut set, desc.inode_bitmap());
+            }
+        }
+        let gdt_block: u64 = if self.fs.block_size == 1024 { 2 } else { 1 };
+        let gdt_blocks = ((self.fs.groups_count as u64) * (self.fs.desc_size as u64))
+            .div_ceil(self.fs.block_size as u64);
+        for i in 0..gdt_blocks {
+            push(&mut set, gdt_block + i);
+        }
+        // 3d. Superblock block (written only if dirty; the in-memory free
+        //     counts are not part of this contract — Linux fdatasync does
+        //     not persist the superblock either).
+        push(&mut set, if self.fs.block_size == 1024 { 1 } else { 0 });
+
+        // 4. Flush the set's dirty blocks.
+        self.fs.sync_blocks(&set).map_err(|_| EIO)?;
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn FileNode>, u64> {

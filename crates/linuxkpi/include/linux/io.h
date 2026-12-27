@@ -67,4 +67,9 @@ void outb(u8 value, unsigned short port);
 void outw(u16 value, unsigned short port);
 void outl(u32 value, unsigned short port);
 
+#ifndef mb
+#define mb()  __asm__ __volatile__("mfence" ::: "memory")
+#define rmb() __asm__ __volatile__("lfence" ::: "memory")
+#define wmb() __asm__ __volatile__("sfence" ::: "memory")
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_IO_H_ */

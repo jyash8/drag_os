@@ -6700,8 +6700,16 @@ pub(super) fn sys_sync() -> u64 {
     0
 }
 
-/// `fsync(fd)` / `fdatasync(fd)`: validate the fd, then flush filesystems.
-/// ponytail: no per-file dirty tracking — flush everything (correct, coarse).
+/// `fsync(fd)` / `fdatasync(fd)`: validate the fd, then flush the file's
+/// dirty state. Filesystems with per-file tracking (ext4) flush only that
+/// file's blocks + metadata; every other kind keeps the coarse global
+/// flush (a superset of Linux's per-file semantics, never less).
+///
+/// fdatasync (75) and fsync (74) share this path: the per-file flush is
+/// already at fdatasync granularity (the file's data plus the inode image
+/// that carries it); distinguishing the two would need per-field dirty
+/// tracking the block layer does not have, and the shared answer is a
+/// conservative superset of both.
 pub(super) fn sys_fsync(fd: usize) -> u64 {
     let thread = match crate::tasks::current_thread() {
         Some(t) => t,
@@ -6710,13 +6718,22 @@ pub(super) fn sys_fsync(fd: usize) -> u64 {
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
     match p.fd_table.get(fd).cloned().flatten() {
         Some(f) => {
+            // Clone the vnode out under the fd lock (the flush parks on
+            // block I/O; the OpenFile lock must not be held across it),
+            // then drop the process lock before flushing.
+            let (is_path, vnode) = {
+                let g = f.lock();
+                (g.is_path_handle(), g.vnode.clone())
+            };
             drop(p);
             // O_PATH handles cannot be synced (Linux fsync EBADF).
-            if f.lock().is_path_handle() {
+            if is_path {
                 return EBADF;
             }
-            crate::fs::sync_all();
-            0
+            match vnode.sync_file() {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
         }
         None => EBADF,
     }

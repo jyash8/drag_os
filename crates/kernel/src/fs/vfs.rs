@@ -182,6 +182,15 @@ pub fn fifo_forget(key: u64) {
 pub trait FileNode: Send + Sync {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64>;
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64>;
+    /// Flush this file's dirty state to durable storage (the fsync /
+    /// fdatasync path). The default is the coarse global flush — every
+    /// mounted filesystem's dirty blocks — which is a superset of Linux's
+    /// per-file semantics, never less. Filesystems with per-file dirty
+    /// tracking (ext4) override this to flush only the file's blocks.
+    fn sync_file(&self) -> Result<(), u64> {
+        super::sync_all();
+        Ok(())
+    }
     fn lookup(&self, name: &str) -> Result<Arc<dyn FileNode>, u64>;
     /// Create a child entry. `mode` holds the permission bits (the caller's
     /// request, already umasked by the syscall layer); `uid`/`gid` are the
@@ -742,6 +751,20 @@ pub fn vnode_cache_id(v: &VNode) -> Option<u64> {
 }
 
 impl VNode {
+    /// fsync/fdatasync for this descriptor: dispatch to the file's
+    /// per-file flush when the filesystem supports one (ext4), otherwise
+    /// the coarse global flush. Non-file kinds (sockets, devices, tty)
+    /// keep the global flush too — the same conservative answer the
+    /// syscall gave before per-file tracking existed.
+    pub fn sync_file(&self) -> Result<(), u64> {
+        match self {
+            VNode::FsNode { node, .. } => node.sync_file(),
+            _ => {
+                super::sync_all();
+                Ok(())
+            }
+        }
+    }
     pub fn rename(&self, new_name: &str) -> Result<(), u64> {
         match self {
             VNode::FsNode { node, .. } => node.rename(new_name),

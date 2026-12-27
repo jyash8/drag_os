@@ -1,9 +1,10 @@
 # DragOS LinuxKPI — kernel-side hooks (`crates/kernel/src/linuxkpi/`)
 
 Definitions for the `extern "C"` hooks that `crates/linuxkpi/src/lib.rs`
-only declares, written against DragOS primitives. This directory is
-**not yet linked into the kernel**: the parent integration session adds
-the module line (steps below). Nothing here modifies existing files.
+only declares, written against DragOS primitives. This directory **is
+linked into the kernel** (`pub mod linuxkpi;` in `crates/kernel/src/lib.rs:24`,
+workspace dependency `linuxkpi = { path = "../linuxkpi" }` in
+`crates/kernel/Cargo.toml:20`).
 
 Companion docs: `crates/linuxkpi/README.md` (the foundation crate),
 `docs/superpowers/plans/2026-12-05-linuxkpi-support-list.md` and
@@ -39,7 +40,7 @@ Declared signatures are from `crates/linuxkpi/src/lib.rs` unless marked
 | `void kpi_spin_unlock_irqrestore(KpiSpinLock *, usize)` | release, sti iff `flags & 1`, else cli | Flags authoritative (slot copy ignored). |
 | `c_int kpi_spin_trylock(KpiSpinLock *)` | slot `try_lock` → 1/0 | Success = held with IF masked; failure = IF unchanged, never spins. |
 | `void kpi_mutex_init(KpiMutex *)` | claim slot, assert free, word = 0 | Zero-init mutexes also work without init (slot claimed on first use). |
-| `void kpi_mutex_lock(KpiMutex *)` | preemptible busy-retry on slot `try_lock` | **M0 placeholder, not a sleeping mutex** (see "Mutex" below). Mutually exclusive; IF restored to caller's for the hold. |
+| `void kpi_mutex_lock(KpiMutex *)` | atomic CAS + `PendingBlock::KpiMutex { addr }` park on `MUTEX_WAIT_QUEUE` | Real sleeping mutex (see "Mutex" below). Falls back to preemptible spinning only if entered with IF masked (logs a warning). |
 | `void kpi_mutex_unlock(KpiMutex *)` | masked `force_unlock` + saved-IF restore | Double-unlock panics. |
 | `c_int kpi_mutex_trylock(KpiMutex *)` | single `try_lock` → 1/0 | 0 immediately when contended (never parks — preserved from the crate contract; do not copy the old always-blocks stub noted in `crates/linuxkpi/README.md`). |
 | `void kpi_udelay(u32)` | spin loop, `us * 5` `spin_loop()` | Same uncalibrated basis as `time::busy_wait_ms` (5000 spins ≈ 1 ms assumed). Order-of-magnitude only; see Delays below. |
@@ -52,20 +53,15 @@ Declared signatures are from `crates/linuxkpi/src/lib.rs` unless marked
 
 Not implemented here (declared elsewhere, deliberately or by scope):
 
-- **`int printk(const char *fmt, ...)`** (`linux/kernel.h`): variadic
-  C definitions need `#![feature(c_variadic)]` in the *kernel crate
-  root* (parent-owned `crates/kernel/src/lib.rs`) plus `va_list`
-  plumbing. Left undefined on purpose — a fixed-arity placeholder
-  would link but silently drop format arguments, violating the
-  foundation crate's "fail loudly at link time" rule. C drivers
-  calling `printk` will not link until the parent adds it (sketch:
-  feature-gate in `lib.rs`, then
-  `#[no_mangle] pub unsafe extern "C" fn printk(fmt: *const c_char, mut args: ...) -> c_int`
-  forwarding the formatted result to `kpi_print(LOG_INFO, …)`).
-- `request_irq`/`free_irq` (`interrupt.h`), `pci_register_driver`
-  (`pci.h`), DMA helpers: declared as shapes in headers only; no
-  `kpi_*` externs exist for them in the crate, so they are M0
-  kernel-side registry work for later milestones, not this slice.
+- **`int printk(const char *fmt, ...)`** (`linux/kernel.h`): **implemented**
+  as a true C variadic (`mut ap: ...`) at `hooks.rs:1064`, anchored in
+  `anchors.rs:181-184`, formatting via `format_args_into` → `kpi_print`
+  (debugcon `0x402`, not COM1). `dev_*` variadic wrappers and
+  `print_hex_dump` are also defined in `hooks.rs`. `c_variadic` is stable
+  on the current toolchain (`rustc 1.100.0-nightly`); `#![feature(c_variadic)]`
+  is no longer needed or present in `crates/kernel/src/lib.rs`.
+- `request_irq`/`free_irq` (`irq.rs`), `pci_register_driver` (`pci.rs`),
+  DMA helpers (`dma.rs`): implemented in their sibling modules.
 - `kmalloc` family: already *defined* in the linuxkpi crate
   (`#[no_mangle]`), no kernel-side hook needed.
 
@@ -124,30 +120,17 @@ a real `SpinLock<()>`. Properties:
   embed the real primitive, delete the tables, pin with
   `abi_pin!`-style asserts (§0 discipline).
 
-## Mutex: what M0 does and does not promise
+## Mutex semantics (current implementation)
 
-`kpi_mutex_lock` busy-retries `try_lock`. Failed attempts restore
-entry IF, so the timer can preempt and run a same-CPU holder — no
-masked-spin livelock. On success the caller's IF is restored for the
-hold (sleeping-lock shape), and unlock re-masks across the release.
-
-It is **not** a Linux mutex yet: no parking, no FIFO/fairness,
-burns CPU under contention, no owner tracking, and entry with IF
-masked only *warns* (`[kpi] WARNING … sleep-in-atomic shape`) instead
-of asserting — there is no preempt-count infrastructure to assert
-against yet. Callers must still never call it in IRQ context or
-while holding a spinlock/`FRAME_ALLOCATOR`/`process.lock()` (§1
-corollary); with IF masked and a same-CPU holder it can spin until
-preempted becomes impossible (holder on another CPU still works).
-
-Real sleeping semantics need (parent-owned files): a
-`PendingBlock::Mutex { addr }` (or similar) variant in
-`crates/kernel/src/tasks/wait.rs`, its park branch alongside the
-existing queues in `smp.rs`, and a wake path on unlock — mirroring
-the `Futex` park/wake shape but keyed on the kernel mutex address,
-with the §1 order `SCHEDULER → … → wait queue` and the data-queue
-try-lock discipline from §1. Do not shoehorn the futex queue
-(user-address keyed) for this.
+`kpi_mutex_lock` (`hooks.rs:69-84`) is now a **real sleeping mutex**:
+ownership is one atomic CAS on the side slot, and contenders park via
+`PendingBlock::KpiMutex { addr }` on `MUTEX_WAIT_QUEUE` (`tasks/wait.rs`;
+park/wake wired in `smp.rs`). `kpi_mutex_unlock` releases the word and
+wakes every waiter on that address; `kpi_mutex_trylock` never blocks.
+If entered with IF masked, it logs a warning and falls back to
+preemptible spinning (parking would enable interrupts and break irqsave
+discipline, §2). Callers must still never call it in IRQ context or
+while holding a spinlock/`FRAME_ALLOCATOR`/`process.lock()` (§1 corollary).
 
 ## Delays: calibration limits
 
@@ -187,21 +170,17 @@ TSC Hz from `vdso.rs`, then reimplement both as TSC-deadline loops.
    `linuxkpi::{KpiSpinLock, KpiMutex}` aliases — note their fields
    are private to the crate, so the word access in `hooks.rs`
    (raw-pointer offset-0 view) would be unchanged.
-4. **`printk` variadic (only if a C driver needs it):** add
-   `#![feature(c_variadic)]` to `crates/kernel/src/lib.rs` and
-   implement `printk` as sketched above. Until then C `printk`
-   callers fail at link time — intended.
+4. ~~**`printk` variadic**~~: **DONE** (`hooks.rs:1064`, anchored in
+   `anchors.rs:181-184`; `#![feature(c_variadic)]` removed from `lib.rs`).
 5. **Pin the layouts** (§0 discipline): C `_Static_assert` ↔ Rust
    const assert for `spinlock_t`/`struct mutex` (already asserted
    Rust-side here), errno/GFP/log-level check script, and confirm
    the libdrm-vintage caveat pattern from `verify-drm-pins.sh`. The
    side tables should be deleted once the pinned layout embeds the
    real `SpinLock` (crate + header change in the same commit).
-6. **Mutex parking + sleep-in-atomic assert** (see Mutex section):
-   `tasks/wait.rs` variant + `smp.rs` park branch + wake on unlock,
-   then replace the busy-retry loop. Add a preempt-count-based assert
-   when that infrastructure exists; the IF-masked warning stays until
-   then.
+6. ~~**Mutex parking**~~: **DONE** (`PendingBlock::KpiMutex { addr }` on
+   `MUTEX_WAIT_QUEUE`). A preempt-count-based sleep-in-atomic assert is
+   still optional future work; the IF-masked warning stays until then.
 7. **Delay calibration:** expose TSC Hz from `vdso.rs` (pub getter),
    switch `kpi_udelay`/`kpi_mdelay` to TSC deadlines.
 8. **Smoke test after linking:** boot log line via

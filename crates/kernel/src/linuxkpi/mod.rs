@@ -38,6 +38,7 @@
 
 pub mod anchors;
 pub mod dma;
+pub mod drm;
 pub mod e1000;
 pub mod genalloc;
 pub mod hooks;

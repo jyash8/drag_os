@@ -17,6 +17,7 @@ pub fn build_fs(root: &Path) -> Result<(), String> {
     stage_dirs(&staging)?;
     stage_configs(&staging, root)?;
     stage_fonts(&staging)?;
+    stage_probes(&staging, root)?;
     stage_netsurf(&staging, root)?;
     stage_epiphany(&staging)?;
     stage_sshd(&staging, root)?;
@@ -221,15 +222,24 @@ fn stage_configs(staging: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Stage fonts (.ttf files) and fontconfig .uuid markers.
+/// Stage fonts (.ttf/.ttc files) and fontconfig .uuid markers.
 fn stage_fonts(staging: &Path) -> Result<(), String> {
     let fonts_dir = staging.join("usr/share/fonts");
     fs::create_dir_all(&fonts_dir).map_err(|e| format!("Failed to create fonts dir: {}", e))?;
 
+    // Base Latin + mono, then CJK + Arabic coverage so example.com / general
+    // web text stops rendering as tofu boxes (docs/next-steps.md §2). The CJK
+    // font is the FULL regular-weight Noto Sans CJK collection (~19 MB;
+    // JP/KR/SC/TC/HK faces) -- a subset was considered and rejected because
+    // any curated CJK subset risks missing glyphs (tofu is the bug being
+    // fixed) and subsetting needs a host fontTools/pyftsubset dependency.
+    // Mirrors scripts/build-fs.sh; keep the two lists in sync.
     let font_files = [
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFontPropo-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     ];
     for f in font_files {
         let src = Path::new(f);
@@ -263,6 +273,79 @@ fn stage_fonts(staging: &Path) -> Result<(), String> {
         fs::copy(locale_alias_src, &locale_dst).map_err(|e| format!("Failed to copy locale.alias: {}", e))?;
     }
 
+    Ok(())
+}
+
+/// Stage guest test probes compiled from `initrd/*.c`.
+///
+/// Mirrors the probe loop in `scripts/build-fs.sh`: each `initrd/<name>.c`
+/// is compiled with host gcc (`-O2 -D_GNU_SOURCE -pthread -static`) and
+/// staged at both `$STAGING/usr/bin/<name>` and `$STAGING/<name>` so the
+/// guest can run it whether its rootfs is initrd or disk.img.
+fn stage_probes(staging: &Path, root: &Path) -> Result<(), String> {
+    let probe_names = [
+        "ltp_mmap", "ltp_mremap", "ltp_mprotect", "ltp_sem", "ltp_preadv2",
+        "ltp_msgshm", "ltp_memadv", "ltp_futex", "ltp_pipe", "ltp_epoll",
+        "ltp_eventfd", "ltp_fcntl", "ltp_mq", "ltp_signal", "ltp_proc",
+        "ltp_time", "ltp_fs", "ltp_socket", "ltp_cred", "mq_probe",
+        "v2shoot_probe", "cloexec_probe", "exec_cloexec_probe",
+        "wait_status_probe", "abi_probe", "sendfile_probe", "sigsuspend_probe",
+        "unix2conn_probe", "pid1_reap_probe", "seccomp_probe",
+        "inotify_storm_probe", "inotify_probe", "vdso_probe",
+        "bwrap_stage_probe", "bwrap_accept", "firefox_headless",
+        "io_uring_probe", "cgroup_probe", "oom_probe", "landlock_probe",
+        "fdatasync_probe", "proc_sys_probe", "gfxtest_probe", "demand_probe",
+        "mmap_probe", "mseal_probe", "cachestat_probe", "proc_madvise_probe",
+        "vmstress_probe", "pty_probe", "niri_probe", "ferrite_probe",
+        "niri_support_probe", "correctness_probe", "fuzz_probe",
+        "ptrace_probe", "signalfd_probe", "clone3_probe", "mountapi_test",
+        "login_kms_probe", "fbdev_probe", "reboot_magic_probe",
+        "input_ts_probe", "fifo_probe", "hda_probe", "uaudio_probe",
+        "ipv6_probe", "camera_probe", "vfat_probe", "regs_canary",
+        "wifi_probe", "coh_probe", "coh_lifetime_probe", "dlchurn_probe",
+        "pipe_raw_probe", "mmap_fixed_probe", "bwrap_sec_probe",
+        "tmpfs_ts_probe", "sync_range_probe", "xattr_probe", "core_probe",
+        "singlestep_probe", "tcp_keepalive_probe", "spec_sig_probe",
+        "spec_misc_probe", "spec_time_probe", "eventfd_poll_probe",
+        "signalfd_poll_probe", "exe_probe", "xul_probe", "fbcap",
+    ];
+    let usr_bin = staging.join("usr/bin");
+    fs::create_dir_all(&usr_bin).map_err(|e| format!("Failed to create usr/bin: {}", e))?;
+    for name in &probe_names {
+        let src = root.join("initrd").join(format!("{name}.c"));
+        if !src.exists() {
+            continue;
+        }
+        let bin = root.join("initrd").join(*name);
+        let status = std::process::Command::new("gcc")
+            .args([
+                "-O2",
+                "-D_GNU_SOURCE",
+                "-pthread",
+                "-static",
+                "-o",
+                bin.to_str().expect("initrd path must be UTF-8"),
+                src.to_str().expect("initrd path must be UTF-8"),
+            ])
+            .status()
+            .map_err(|e| format!("Failed to run gcc for {name}: {e}"))?;
+        if !status.success() {
+            eprintln!("[build-fs] WARNING: could not build {name} (host gcc), skipping");
+            continue;
+        }
+        // Stage at usr/bin/<name> and /<name> (root, like other test binaries).
+        let dst_usr = usr_bin.join(name);
+        fs::copy(&bin, &dst_usr)
+            .map_err(|e| format!("Failed to copy {name} to usr/bin: {e}"))?;
+        fs::set_permissions(&dst_usr, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(|e| format!("Failed to chmod {name} usr/bin: {e}"))?;
+        let dst_root = staging.join(name);
+        fs::copy(&bin, &dst_root)
+            .map_err(|e| format!("Failed to copy {name} to root: {e}"))?;
+        fs::set_permissions(&dst_root, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(|e| format!("Failed to chmod {name} root: {e}"))?;
+        println!("[build-fs] {name} built from source");
+    }
     Ok(())
 }
 
@@ -738,7 +821,7 @@ LD_LIBRARY_PATH = "/lib:/usr/lib"
 LIBGL_DEBUG = "verbose"
 MESA_DEBUG = "1"
 XDG_RUNTIME_DIR = "/run/user/1000"
-WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+WAYLAND_DISPLAY = "wayland-1"
 DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus"
 "#,
     ).map_err(|e| format!("Failed to write 20-mywima.toml: {}", e))?;
@@ -756,8 +839,15 @@ delay_ms = 0
 restart = "never"
 
 [daemon.env]
-WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+# NAME not path: libwayland joins XDG_RUNTIME_DIR/$WAYLAND_DISPLAY itself.
+WAYLAND_DISPLAY = "wayland-1"
 XDG_RUNTIME_DIR = "/run/user/1000"
+# foot renders via EGL/GLES: same Mesa/GBM discovery the mywima unit declares.
+LIBGL_DRIVERS_PATH = "/usr/lib/dri"
+GBM_BACKEND = "dri"
+GBM_BACKENDS_PATH = "/usr/lib/gbm"
+LD_LIBRARY_PATH = "/lib:/usr/lib"
+XDG_SESSION_TYPE = "wayland"
 "#,
     ).map_err(|e| format!("Failed to write 25-foot.toml: {}", e))?;
 
@@ -775,7 +865,7 @@ restart = "never"
 args = ["/test.html"]
 
 [daemon.env]
-WAYLAND_DISPLAY = "/run/user/1000/wayland-1"
+WAYLAND_DISPLAY = "wayland-1"
 XDG_RUNTIME_DIR = "/run/user/1000"
 XDG_CURRENT_DESKTOP = "DragOS"
 GDK_BACKEND = "wayland"

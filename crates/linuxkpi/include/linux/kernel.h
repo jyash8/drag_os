@@ -42,6 +42,9 @@
  */
 #ifndef min_t
 #define min_t(type, a, b)	((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#ifndef WARN_ON_ONCE
+#define WARN_ON_ONCE(cond) WARN_ON(cond)
+#endif
 #endif
 #ifndef max_t
 #define max_t(type, a, b)	((type)(a) > (type)(b) ? (type)(a) : (type)(b))

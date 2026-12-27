@@ -1,0 +1,6 @@
+#ifndef _DRAGOS_DRM_FOURCC_H
+#define _DRAGOS_DRM_FOURCC_H
+#include <linux/types.h>
+#define DRM_FORMAT_XRGB8888 0x34325258U
+#define DRM_FORMAT_ARGB8888 0x34325241U
+#endif
