@@ -28,9 +28,10 @@
    framework; tracked docs/virgl-vs-linux.md #70). Guest PROBE execution works
    (landlock_probe + cgroup_probe both PASS). Host `cargo test` for kernel test
    modules is not a supported path.
-3. **Verus Landlock model DONE** (`6194a96`): `crates/kernel-spec/src/landlock.rs`
-   verifies 16/0; pins wired into `verify-verus-pins.sh` (checked=69, mismatched=0).
-   Remaining Verus models: cgroup, demand-paged `execve`.
+3. **Verus models: Landlock DONE** (`6194a96`, 16/0), **cgroup DONE** (this
+   session, `crates/kernel-spec/src/cgroup.rs`, 15/0). Pins wired into
+   `verify-verus-pins.sh` (checked=75, mismatched=0). Remaining Verus model:
+   demand-paged `execve`.
 4. `security.capability` xattr enforcement not implemented (xattr store still only `user.*`).
 5. Firefox RDD sandbox fd `-1`; sandboxed `mywima_chromium` without `--no-sandbox`.
 6. Suspend/resume (`S3`) and CPU idle/power management.

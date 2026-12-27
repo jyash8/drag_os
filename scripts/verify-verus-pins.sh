@@ -419,6 +419,26 @@ check("LANDLOCK_ACCESS_FS_MASK_V1",
       vll_map.get("LANDLOCK_ACCESS_FS_MASK_V1"),
       (1 << 13) - 1)
 
+# ---- cgroup: crates/kernel/src/fs/cgroup.rs vs verus/cgroup.rs ---
+kcg = read("crates/kernel/src/fs/cgroup.rs")
+vcg = read("crates/kernel-spec/src/cgroup.rs")
+vcg_map = {n: num(v) for n, v in re.findall(
+    r"pub const (\w+):\s*\w+\s*=\s*(0x[0-9a-fA-F_]+|[0-9][0-9_]*)\s*;", vcg)}
+
+# Kernel writes controller bits as `1 << N`; resolve the shift.
+for m in re.finditer(
+    r"pub const (CONTROLLER_\w+):\s*u32\s*=\s*1 << (\d+)\s*;", kcg):
+    name = m.group(1)
+    want = 1 << int(m.group(2))
+    check(name, "crates/kernel-spec/src/cgroup.rs vs fs/cgroup.rs",
+          vcg_map.get(name), want)
+
+# CONTROLLERS_ALL is the OR of all controller bits = 31.
+check("CONTROLLERS_ALL",
+      "crates/kernel-spec/src/cgroup.rs vs fs/cgroup.rs",
+      vcg_map.get("CONTROLLERS_ALL"),
+      31)
+
 # ---- report ------------------------------------------------------------------
 print(f"verus-pins: checked={checked}  mismatched={len(failures)}  notes={len(notes)}")
 for n in notes:
