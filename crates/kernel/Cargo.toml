@@ -71,6 +71,10 @@ diag = ["kernel-sync/diag", "kernel-sched/diag"]
 # spinlock paths gain lockdep hooks only when this is enabled.
 # Enable with `DRAGOS_KERNEL_FEATURES=lockdep cargo run -p tools -- build`.
 lockdep = ["kernel-sync/lockdep"]
+# Disable all print!/println!/dprint!/dprintln! output for raw performance
+# measurement. Use with `DRAGOS_KERNEL_FEATURES=quiet cargo run -p tools
+# -- build-kernel` then launch QEMU with a GUI display (no --no-gl).
+quiet = []
 
 [profile.dev]
 panic = "abort"

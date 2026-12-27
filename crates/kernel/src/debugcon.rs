@@ -81,9 +81,17 @@ pub fn _dprint(args: fmt::Arguments) {
     Current::irq_restore(saved);
 }
 
+/// Compile-time flag: true when the `quiet` Cargo feature is enabled.
+/// All `dprint!`/`dprintln!` output is suppressed when this is true.
+pub const QUIET: bool = cfg!(feature = "quiet");
+
 #[macro_export]
 macro_rules! dprint {
-    ($($arg:tt)*) => ($crate::debugcon::_dprint(format_args!($($arg)*)));
+    ($($arg:tt)*) => {
+        if !$crate::debugcon::QUIET {
+            $crate::debugcon::_dprint(format_args!($($arg)*));
+        }
+    };
 }
 
 #[macro_export]

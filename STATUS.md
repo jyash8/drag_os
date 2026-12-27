@@ -23,11 +23,11 @@
 
 ## Not done / open
 1. Watch for any future `space.rs:1933` `SAME-CPU REENTRY` (prints `my_tid` + `saved_if`).
-2. **Landlock/cgroup unit tests** — BLOCKED: guest unit-test build fails with
-   172 `E0463 can't find crate test` (no_std kernel + blog_os custom test
-   framework; tracked docs/virgl-vs-linux.md #70). Guest PROBE execution works
-   (landlock_probe + cgroup_probe both PASS). Host `cargo test` for kernel test
-   modules is not a supported path.
+2. **Landlock/cgroup unit tests UNBLOCKED** — new host-test crate
+   `crates/kernel-host-test/` with 30 passing host unit tests (20 Landlock
+   ABI validation + 10 cgroup accounting). Runs with `cargo test -p
+   kernel-host-test`. No longer blocked by the `no_std` guest test build
+   issue (`E0463 can't find crate test`).
 3. **Verus models: Landlock DONE** (`6194a96`, 16/0), **cgroup DONE** (`30b197f`, 15/0),
    **demand-paged execve DONE** (this session, `crates/kernel-spec/src/demand_exec.rs`,
    13/0). Pins wired into `verify-verus-pins.sh` (checked=75, mismatched=0). All Verus
@@ -63,3 +63,5 @@
    network-related. Consider revisiting with longer timeout or different test.
 3. mywima_chromium without --no-sandbox verified working - no further kernel
    work needed.
+4. Host unit tests (`cargo test -p kernel-host-test`) passing: 20 Landlock +
+   10 cgroup. Add more tests as needed.

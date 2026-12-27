@@ -20,9 +20,17 @@ pub fn _print(args: fmt::Arguments) {
     let _ = crate::fs::kmsg::CaptureWriter(&mut *port).write_fmt(args);
 }
 
+/// Compile-time flag: true when the `quiet` Cargo feature is enabled.
+/// All `print!`/`println!` output is suppressed when this is true.
+pub const QUIET: bool = cfg!(feature = "quiet");
+
 #[macro_export]
 macro_rules! print {
-    ($($arg:tt)*) => ($crate::serial_macro::_print(format_args!($($arg)*)));
+    ($($arg:tt)*) => {
+        if !$crate::serial_macro::QUIET {
+            $crate::serial_macro::_print(format_args!($($arg)*));
+        }
+    };
 }
 
 #[macro_export]

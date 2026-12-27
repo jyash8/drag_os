@@ -13,6 +13,7 @@ members = [
     "crates/hwmon",
     "crates/drivers-net",
     "crates/linuxkpi",
+    "crates/kernel-host-test",
 ]
 
 resolver = "2"
