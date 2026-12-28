@@ -805,7 +805,7 @@ fn status_content(pid: u64, ns: Option<&PidNamespace>) -> Option<String> {
         p.egid,
         p.sgid,
         p.egid,
-        p.fd_table.len(),
+        p.files.lock().fd_table.len(),
         groups.join(" "),
         total * 4,
         total * 4,
@@ -963,7 +963,7 @@ fn fdinfo_content(pid: u64, fd: i32) -> Option<String> {
     let target = proc_by_pid(pid)?;
     let slot = {
         let p = target.lock();
-        p.fd_table.get(fd as usize).cloned().flatten()?
+        p.files.lock().fd_table.get(fd as usize).cloned().flatten()?
     };
     let of = slot.lock();
     let pos = match &of.vnode {
@@ -1655,7 +1655,7 @@ impl FileNode for ProcNode {
                     None => return Ok(0),
                 };
                 let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                if let Some(Some(slot)) = p.fd_table.get(*fd) {
+                if let Some(Some(slot)) = p.files.lock().fd_table.get(*fd) {
                     let vnode = slot.lock().clone_vnode();
                     // Use a simple identifier instead of Debug
                     match vnode {
@@ -2276,7 +2276,7 @@ impl FileNode for ProcNode {
                 let proc = thread.lock().process.clone();
                 Ok(proc
                     .lock()
-                    .fd_table
+                    .files.lock().fd_table
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.is_some())
@@ -2286,7 +2286,7 @@ impl FileNode for ProcNode {
             ProcNode::PidFdDir { pid } => match proc_by_pid(*pid) {
                 Some(t) => Ok(t
                     .lock()
-                    .fd_table
+                    .files.lock().fd_table
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.is_some())
@@ -2410,7 +2410,7 @@ impl FileNode for ProcNode {
             ProcNode::SelfFd { fd } => {
                 if let Some(thread) = crate::tasks::current_thread() {
                     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                    if let Some(Some(slot)) = p.fd_table.get(*fd) {
+                    if let Some(Some(slot)) = p.files.lock().fd_table.get(*fd) {
                         let file = slot.lock();
                         if !file.path.is_empty() {
                             return Ok(file.path.clone());
@@ -2423,7 +2423,7 @@ impl FileNode for ProcNode {
                 let t = proc_by_pid(*pid)
                     .ok_or(crate::errno::sys::ENOENT)?;
                 let p = t.lock();
-                match p.fd_table.get(*fd) {
+                match p.files.lock().fd_table.get(*fd) {
                     Some(Some(slot)) => {
                         let file = slot.lock();
                         if !file.path.is_empty() {

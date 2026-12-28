@@ -212,7 +212,7 @@ fn mq_lookup_fd(mqdes: i32) -> Result<(Arc<SpinLock<MQueue>>, u64), u64> {
     let proc = thread_process(&t);
     let of = {
         let p = proc.lock();
-        p.fd_table.get(mqdes as usize).cloned().flatten()
+        p.files.lock().fd_table.get(mqdes as usize).cloned().flatten()
     }
     .ok_or(sys::EBADF)?;
     let (queue, flags) = {
@@ -238,7 +238,7 @@ fn mq_set_nonblock(mqdes: i32, nonblock: bool) -> Result<(), u64> {
     let proc = thread_process(&t);
     let of = {
         let p = proc.lock();
-        p.fd_table.get(mqdes as usize).cloned().flatten()
+        p.files.lock().fd_table.get(mqdes as usize).cloned().flatten()
     }
     .ok_or(sys::EBADF)?;
     let mut g = of.lock();
@@ -258,7 +258,7 @@ fn mq_get_flags(mqdes: i32) -> Result<u64, u64> {
     let proc = thread_process(&t);
     let of = {
         let p = proc.lock();
-        p.fd_table.get(mqdes as usize).cloned().flatten()
+        p.files.lock().fd_table.get(mqdes as usize).cloned().flatten()
     }
     .ok_or(sys::EBADF)?;
     let f = of.lock().flags;

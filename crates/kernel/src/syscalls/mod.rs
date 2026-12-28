@@ -615,7 +615,7 @@ pub fn tty_write_permitted(vt: u16) -> bool {
 /// so a program holding /dev/tty3 drains VT 3's keystrokes and no one else's.
 pub fn read_tty_vt(vt: u16, slice: &mut [u8]) -> Result<usize, u64> {
     let nonblock = match crate::tasks::current_thread() {
-        Some(t) => { let proc = t.lock().process.clone(); proc.lock().stdin_nonblock }
+        Some(t) => { let proc = t.lock().process.clone(); proc.lock().files.lock().stdin_nonblock }
         None => false,
     };
     // Background read attempt: the process is marked stopped above. Park, so the
@@ -744,7 +744,7 @@ fn video_node_from_fd(fd: u32) -> Option<crate::drivers::media::videodev::VideoF
     let t = crate::tasks::current_thread()?;
     let proc = t.lock().process.clone();
     let p = proc.lock();
-    let of = p.fd_table.get(fd as usize).cloned().flatten()?;
+    let of = p.files.lock().fd_table.get(fd as usize).cloned().flatten()?;
     drop(p);
     let g = of.lock();
     let VNode::FsNode { node, .. } = &g.vnode else {
@@ -1230,7 +1230,7 @@ pub extern "C" fn syscall_rust_handler(
                     if let Some(t) = t {
                         let proc = t.lock().process.clone();
                         let p = proc.lock();
-                        p.fd_table.get(fd as usize).cloned().flatten().map(|of| {
+                        p.files.lock().fd_table.get(fd as usize).cloned().flatten().map(|of| {
                             let node = of.lock();
                             matches!(node.vnode, crate::fs::vfs::VNode::DrmDevice { .. } | crate::fs::vfs::VNode::FbDevice { .. })
                         }).unwrap_or(false)
@@ -1334,7 +1334,7 @@ pub extern "C" fn syscall_rust_handler(
                         if let Some(t) = t {
                             let proc = t.lock().process.clone();
                             let p = proc.lock();
-                            let of_opt = p.fd_table.get(fd as usize).cloned().flatten();
+                            let of_opt = p.files.lock().fd_table.get(fd as usize).cloned().flatten();
                             drop(p);
                             match of_opt {
                                 Some(of) => {

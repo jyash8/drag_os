@@ -78,7 +78,7 @@ fn get_inotify_state(fd: i32) -> Option<Arc<SpinLock<InotifyState>>> {
     if fd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let vnode_arc = p.fd_table.get(fd as usize).cloned().flatten()?;
+    let vnode_arc = p.files.lock().fd_table.get(fd as usize).cloned().flatten()?;
     drop(p);
     let open_file = vnode_arc.lock();
     match &open_file.vnode {
@@ -171,16 +171,19 @@ pub fn alloc_fd_for_vnode(vnode: VNode, flags: u64) -> Result<(u64, usize), u64>
     // on a reused slot, so every allocation writes the flag, not just pushes.
     let cloexec = (flags & 0x80000) != 0;
 
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(arc_vnode);
-            p.fd_cloexec[i] = cloexec;
-            return Ok((pid, i));
+    {
+        let mut files = p.files.lock();
+        for i in 0..files.fd_table.len() {
+            if files.fd_table[i].is_none() {
+                files.fd_table[i] = Some(arc_vnode.clone());
+                files.fd_cloexec[i] = cloexec;
+                return Ok((pid, i));
+            }
         }
     }
-    p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(cloexec);
-    let fd = p.fd_table.len() - 1;
+    p.files.lock().fd_table.push(Some(arc_vnode));
+    p.files.lock().fd_cloexec.push(cloexec);
+    let fd = p.files.lock().fd_table.len() - 1;
     Ok((pid, fd))
 }
 
@@ -204,7 +207,7 @@ fn get_epoll_instance(epfd: i32) -> Option<Arc<SpinLock<EpollInstance>>> {
     if epfd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let vnode_arc = p.fd_table.get(epfd as usize).cloned().flatten()?;
+    let vnode_arc = p.files.lock().fd_table.get(epfd as usize).cloned().flatten()?;
     let open_file = vnode_arc.lock();
     match &open_file.vnode {
         VNode::Epoll(ep) => Some(ep.clone()),
@@ -222,7 +225,7 @@ fn get_open_file(fd: i32) -> Option<Arc<SpinLock<OpenFile>>> {
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone();
     let p = proc_tmp.lock();
-    p.fd_table.get(fd as usize).cloned().flatten()
+    p.files.lock().fd_table.get(fd as usize).cloned().flatten()
 }
 
 /// Absolute timerfd expiry in ticks (0 when disarmed), for poll's park
@@ -243,7 +246,7 @@ fn get_timerfd_state(fd: i32) -> Option<Arc<SpinLock<TimerFdState>>> {
     if fd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let vnode_arc = p.fd_table.get(fd as usize).cloned().flatten()?;
+    let vnode_arc = p.files.lock().fd_table.get(fd as usize).cloned().flatten()?;
     let open_file = vnode_arc.try_lock()?;
     match &open_file.vnode {
         VNode::TimerFd(t) => Some(t.clone()),
@@ -312,7 +315,7 @@ fn is_nested_epoll_fd(fd: i32) -> bool {
     let Some(thread) = crate::tasks::current_thread() else { return false };
     let proc_tmp = thread.lock().process.clone();
     let p = proc_tmp.lock();
-    let Some(of) = p.fd_table.get(fd.max(0) as usize).cloned().flatten() else { return false };
+    let Some(of) = p.files.lock().fd_table.get(fd.max(0) as usize).cloned().flatten() else { return false };
     let Some(g) = of.try_lock() else { return false };
     matches!(g.vnode, VNode::Epoll(_))
 }
@@ -321,7 +324,7 @@ fn get_eventfd_state(fd: i32) -> Option<Arc<SpinLock<EventFdState>>> {
     if fd < 0 { return None; }
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let vnode_arc = p.fd_table.get(fd as usize).cloned().flatten()?;
+    let vnode_arc = p.files.lock().fd_table.get(fd as usize).cloned().flatten()?;
     let open_file = vnode_arc.try_lock()?;
     match &open_file.vnode {
         VNode::EventFd(e) => Some(e.clone()),
@@ -684,7 +687,7 @@ pub fn note_accept_drained(listener_fd: i32) {
     let instances: Vec<alloc::sync::Arc<SpinLock<EpollInstance>>> = {
         let Some(t) = crate::tasks::current_thread() else { return };
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table
+        p.files.lock().fd_table
             .iter()
             .filter_map(|slot| slot.as_ref())
             .filter_map(|arc| {
@@ -725,7 +728,7 @@ fn check_fd_readiness_depth(_pid: u64, fd: i32, depth: u32) -> Option<u32> {
     };
     let vnode_opt = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.get(ufd).cloned().flatten()
+        p.files.lock().fd_table.get(ufd).cloned().flatten()
     };
 
     // fd 0/1/2 shortcuts are only valid when the descriptor is empty or a
@@ -963,7 +966,7 @@ fn fd_edge_gens(fd: i32) -> Option<(u64, u64)> {
     let vnode_opt = {
         let proc_tmp = thread.lock().process.clone();
         let p = proc_tmp.lock();
-        p.fd_table.get(fd.max(0) as usize).cloned().flatten()
+        p.files.lock().fd_table.get(fd.max(0) as usize).cloned().flatten()
     };
     let v = vnode_opt?;
     enum G {
@@ -1768,7 +1771,7 @@ fn get_signalfd_state(fd: i32) -> Option<Arc<SpinLock<SignalFdState>>> {
     let vnode_arc = {
         let proc_tmp = thread.lock().process.clone();
         let p = proc_tmp.lock();
-        p.fd_table.get(fd as usize).cloned().flatten()?
+        p.files.lock().fd_table.get(fd as usize).cloned().flatten()?
     };
     let open_file = vnode_arc.try_lock()?;
     match &open_file.vnode {

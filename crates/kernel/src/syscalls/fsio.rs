@@ -575,10 +575,10 @@ fn vnode_key_of_fd(fd: usize) -> Option<LockKey> {
     let proc = crate::tasks::current_process()?;
     let open_file = {
         let p = proc.lock();
-        if fd >= p.fd_table.len() {
+        if fd >= p.files.lock().fd_table.len() {
             return None;
         }
-        p.fd_table[fd].clone()?
+        p.files.lock().fd_table[fd].clone()?
     };
     let of = open_file.lock();
     Some(vnode_lock_key(&of.vnode))
@@ -634,10 +634,10 @@ fn fd_lock_info(fd: usize) -> Option<(LockKey, i64, i64)> {
     let proc = crate::tasks::current_process()?;
     let open_file = {
         let p = proc.lock();
-        if fd >= p.fd_table.len() {
+        if fd >= p.files.lock().fd_table.len() {
             return None;
         }
-        p.fd_table[fd].clone()?
+        p.files.lock().fd_table[fd].clone()?
     };
     let of = open_file.lock();
     let crate::fs::vfs::VNode::FsNode { node, cursor } = &of.vnode else {
@@ -652,10 +652,10 @@ fn ofd_id_of_fd(fd: usize) -> Option<usize> {
     let proc = crate::tasks::current_process()?;
     let open_file = {
         let p = proc.lock();
-        if fd >= p.fd_table.len() {
+        if fd >= p.files.lock().fd_table.len() {
             return None;
         }
-        p.fd_table[fd].clone()?
+        p.files.lock().fd_table[fd].clone()?
     };
     Some(alloc::sync::Arc::as_ptr(&open_file) as *const () as usize)
 }
@@ -812,7 +812,7 @@ pub(super) fn sys_read(fd: usize, buf_ptr: *mut u8, count: usize) -> u64 {
     };
     let vnode_opt = {
         let p = proc.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
 
     if let Some(vnode_arc) = vnode_opt {
@@ -822,7 +822,7 @@ pub(super) fn sys_read(fd: usize, buf_ptr: *mut u8, count: usize) -> u64 {
         }
     } else if fd == 0 && {
         let p = proc.lock();
-        p.fd_table.first().cloned().flatten().is_none()
+        p.files.lock().fd_table.first().cloned().flatten().is_none()
     } {
         match read_stdin_internal(slice) {
             Ok(n) => n as u64,
@@ -849,8 +849,8 @@ pub(super) fn sys_write(fd: usize, buf_ptr: *const u8, count: usize) -> u64 {
             None => return EBADF,
         };
         let p = proc.lock();
-        if fd < p.fd_table.len() {
-            p.fd_table[fd].clone()
+        if fd < p.files.lock().fd_table.len() {
+            p.files.lock().fd_table[fd].clone()
         }
         else {
             None
@@ -1095,16 +1095,19 @@ fn open_tmpfile_fd(
         None => return EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(arc_vnode);
-            p.fd_cloexec[i] = cloexec;
-            return i as u64;
+    {
+        let mut files = p.files.lock();
+        for i in 0..files.fd_table.len() {
+            if files.fd_table[i].is_none() {
+                files.fd_table[i] = Some(arc_vnode.clone());
+                files.fd_cloexec[i] = cloexec;
+                return i as u64;
+            }
         }
     }
-    p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(cloexec);
-    (p.fd_table.len() - 1) as u64
+    p.files.lock().fd_table.push(Some(arc_vnode));
+    p.files.lock().fd_cloexec.push(cloexec);
+    (p.files.lock().fd_table.len() - 1) as u64
 }
 
 pub(super) fn open_path(path: alloc::string::String, flags: u64, mode: u64) -> u64 {
@@ -1270,7 +1273,7 @@ fn open_path_inner(
                         None => return ENOENT,
                     };
                     let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                    match p.fd_table.get(fd).and_then(|s| s.as_ref()) {
+                    match p.files.lock().fd_table.get(fd).and_then(|s| s.as_ref()) {
                         Some(f) => f.lock().clone_vnode(),
                         None => return ENOENT,
                     }
@@ -1281,7 +1284,7 @@ fn open_path_inner(
                         None => return ENOENT,
                     };
                     let p = proc.lock();
-                    match p.fd_table.get(fd).and_then(|s| s.as_ref()) {
+                    match p.files.lock().fd_table.get(fd).and_then(|s| s.as_ref()) {
                         Some(f) => f.lock().clone_vnode(),
                         None => return ENOENT,
                     }
@@ -1495,23 +1498,26 @@ fn open_path_inner(
     let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
 
     let _pid_dbg = p.pid;
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
+    let mut files = p.files.lock();
+    for (i, slot) in files.fd_table.iter_mut().enumerate() {
         if slot.is_none() {
             if path.contains("iou_test") {
             }
             *slot = Some(arc_vnode);
             // A reused slot can carry a stale O_CLOEXEC from an earlier fd;
             // write the caller's flag, don't inherit the old one.
-            p.fd_cloexec[i] = cloexec;
+            files.fd_cloexec[i] = cloexec;
             let pid = p.pid;
+            drop(files);
             drop(p);
             if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: pid={} '{}' -> fd={}", pid, path, i); }
             return i as u64;
         }
     }
-    p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(cloexec);
-    let fd = (p.fd_table.len() - 1) as u64;
+    files.fd_table.push(Some(arc_vnode));
+    files.fd_cloexec.push(cloexec);
+    let fd = (files.fd_table.len() - 1) as u64;
+    drop(files);
     drop(p);
     if cfg!(feature = "dsp_verbose") { crate::dprintln!("sys_open: '{}' -> fd={}", path, fd); }
     fd
@@ -1532,7 +1538,10 @@ pub(crate) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<alloc::string
     }
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let slot = p.fd_table.get(dirfd as usize)?.as_ref()?;
+    let slot = {
+        let files_guard = p.files.lock();
+        files_guard.fd_table.get(dirfd as usize)?.as_ref()?.clone()
+    };
     let file = slot.lock();
     let base = file.path.clone();
     let fd_node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>> = match &file.vnode {
@@ -1756,8 +1765,8 @@ pub(super) fn sys_close(fd: usize) -> u64 {
     let (vnode_arc, fd_entries, closer_pid) = {
         let mut p = proc.lock();
         let pid = p.pid;
-        if fd < p.fd_table.len() {
-            let taken = p.fd_table[fd].take();
+        if fd < p.files.lock().fd_table.len() {
+            let taken = p.files.lock().fd_table[fd].take();
             // Linux removes epoll interests when the watched open file
             // description is finally closed, not when a forked child closes
             // its inherited descriptor while the parent still holds the
@@ -1770,7 +1779,7 @@ pub(super) fn sys_close(fd: usize) -> u64 {
             // taking any OpenFile.lock() (AGENTS.md §1: prevents AB-BA with
             // release_open_file / check_fd_readiness_depth paths).
             let entries: Vec<Arc<SpinLock<crate::fs::vfs::OpenFile>>> = if last_ref {
-                p.fd_table.iter().flatten().cloned().collect()
+                p.files.lock().fd_table.iter().flatten().cloned().collect()
             } else {
                 Vec::new()
             };
@@ -1981,7 +1990,7 @@ pub(super) fn sys_lseek(fd: usize, offset: isize, whence: usize) -> u64 {
             None => return EBADF,
         };
         let p = proc.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
 
     match vnode_opt {
@@ -2005,7 +2014,7 @@ fn fd_open_flags(fd: usize) -> Option<u64> {
     let thread = crate::tasks::current_thread()?;
     let file = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
     file.map(|f| f.lock().flags)
 }
@@ -2050,30 +2059,34 @@ pub(super) fn sys_pipe(pipefd: *mut i32, nonblock: bool, cloexec: bool) -> u64 {
 
         let mut fd0 = None;
         let mut fd1 = None;
-        for i in 0..p.fd_table.len() {
-            if p.fd_table[i].is_none() {
-                if fd0.is_none() {
-                    fd0 = Some(i);
-                    p.fd_table[i] = Some(read_arc.clone());
-                    p.fd_cloexec[i] = cloexec;
-                } else {
-                    fd1 = Some(i);
-                    p.fd_table[i] = Some(write_arc.clone());
-                    p.fd_cloexec[i] = cloexec;
-                    break;
+        let fd_len = p.files.lock().fd_table.len();
+        {
+            let mut files = p.files.lock();
+            for i in 0..fd_len {
+                if files.fd_table[i].is_none() {
+                    if fd0.is_none() {
+                        fd0 = Some(i);
+                        files.fd_table[i] = Some(read_arc.clone());
+                        files.fd_cloexec[i] = cloexec;
+                    } else {
+                        fd1 = Some(i);
+                        files.fd_table[i] = Some(write_arc.clone());
+                        files.fd_cloexec[i] = cloexec;
+                        break;
+                    }
                 }
             }
         }
 
         if fd0.is_none() {
-            p.fd_table.push(Some(read_arc.clone()));
-            p.fd_cloexec.push(cloexec);
-            fd0 = Some(p.fd_table.len() - 1);
+            p.files.lock().fd_table.push(Some(read_arc.clone()));
+            p.files.lock().fd_cloexec.push(cloexec);
+            fd0 = Some(p.files.lock().fd_table.len() - 1);
         }
         if fd1.is_none() {
-            p.fd_table.push(Some(write_arc));
-            p.fd_cloexec.push(cloexec);
-            fd1 = Some(p.fd_table.len() - 1);
+            p.files.lock().fd_table.push(Some(write_arc));
+            p.files.lock().fd_cloexec.push(cloexec);
+            fd1 = Some(p.files.lock().fd_table.len() - 1);
         }
         (fd0, fd1)
     };
@@ -2092,28 +2105,32 @@ pub(super) fn sys_dup(oldfd: usize) -> u64 {
     let result = {
         let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
 
-        if oldfd >= p.fd_table.len() || p.fd_table[oldfd].is_none() {
+        if oldfd >= p.files.lock().fd_table.len() || p.files.lock().fd_table[oldfd].is_none() {
             EBADF
         } else {
-            let vnode = p.fd_table[oldfd].clone();
+            let vnode = p.files.lock().fd_table[oldfd].clone();
             let mut result = None;
-            for (i, slot) in p.fd_table.iter_mut().enumerate() {
-                if slot.is_none() {
-                    *slot = vnode.clone();
-                    // Linux dup(2): "the close-on-exec flag for the new
-                    // descriptor is off". A reused slot may still carry the
-                    // previous occupant's FD_CLOEXEC.
-                    p.fd_cloexec[i] = false;
-                    result = Some(i as u64);
-                    break;
+            let fd_len = p.files.lock().fd_table.len();
+            {
+                let mut files = p.files.lock();
+                for i in 0..fd_len {
+                    if files.fd_table[i].is_none() {
+                        files.fd_table[i] = vnode.clone();
+                        // Linux dup(2): "the close-on-exec flag for the new
+                        // descriptor is off". A reused slot may still carry the
+                        // previous occupant's FD_CLOEXEC.
+                        files.fd_cloexec[i] = false;
+                        result = Some(i as u64);
+                        break;
+                    }
                 }
             }
             if let Some(r) = result {
                 r
             } else {
-                p.fd_table.push(vnode);
-                p.fd_cloexec.push(false);
-                (p.fd_table.len() - 1) as u64
+                p.files.lock().fd_table.push(vnode);
+                p.files.lock().fd_cloexec.push(false);
+                (p.files.lock().fd_table.len() - 1) as u64
             }
         }
     };
@@ -2147,24 +2164,24 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
-                if fd >= p.fd_table.len() || p.fd_table[fd].is_none() {
+                if fd >= p.files.lock().fd_table.len() || p.files.lock().fd_table[fd].is_none() {
                     EBADF
                 } else {
-                    let vnode = p.fd_table[fd].clone();
+                    let vnode = p.files.lock().fd_table[fd].clone();
                     let mut i = min_fd.max(3);
-                    while i < p.fd_table.len() {
-                        if p.fd_table[i].is_none() {
+                    while i < p.files.lock().fd_table.len() {
+                        if p.files.lock().fd_table[i].is_none() {
                             break;
                         }
                         i += 1;
                     }
-                    if i >= p.fd_table.len() {
-                        p.fd_table.push(vnode);
-                        p.fd_cloexec.push(cloexec);
-                        (p.fd_table.len() - 1) as u64
+                    if i >= p.files.lock().fd_table.len() {
+                        p.files.lock().fd_table.push(vnode);
+                        p.files.lock().fd_cloexec.push(cloexec);
+                        (p.files.lock().fd_table.len() - 1) as u64
                     } else {
-                        p.fd_table[i] = vnode;
-                        p.fd_cloexec[i] = cloexec;
+                        p.files.lock().fd_table[i] = vnode;
+                        p.files.lock().fd_cloexec[i] = cloexec;
                         i as u64
                     }
                 }
@@ -2177,10 +2194,10 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                if fd >= p.fd_table.len() || p.fd_table[fd].is_none() {
+                if fd >= p.files.lock().fd_table.len() || p.files.lock().fd_table[fd].is_none() {
                     EBADF
                 } else {
-                    if p.fd_cloexec.get(fd).copied().unwrap_or(false) {
+                    if p.files.lock().fd_cloexec.get(fd).copied().unwrap_or(false) {
                         1 // FD_CLOEXEC
                     } else {
                         0
@@ -2195,11 +2212,11 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
-                if fd >= p.fd_table.len() || p.fd_table[fd].is_none() {
+                if fd >= p.files.lock().fd_table.len() || p.files.lock().fd_table[fd].is_none() {
                     EBADF
                 } else {
-                    if fd < p.fd_cloexec.len() {
-                        p.fd_cloexec[fd] = (arg & 1) != 0;
+                    if fd < p.files.lock().fd_cloexec.len() {
+                        p.files.lock().fd_cloexec[fd] = (arg & 1) != 0;
                     }
                     0
                 }
@@ -2222,16 +2239,16 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             // Only treat fd 0 as the raw console stdin when slot 0 is empty;
             // a real fd 0 (dropped-down stdin, or dropbear's signal pipe
             // allocated there) is an ordinary fd and must report its flags.
-            let fd0_slot_empty = fd == 0 && p.fd_table.first().cloned().flatten().is_none();
+            let fd0_slot_empty = fd == 0 && p.files.lock().fd_table.first().cloned().flatten().is_none();
             if fd0_slot_empty {
                 let mut flags = 0o2; // O_RDWR
-                if p.stdin_nonblock {
+                if p.files.lock().stdin_nonblock {
                     flags |= O_NONBLOCK;
                 }
                 return flags;
             }
-            if fd < p.fd_table.len() {
-                if let Some(v) = &p.fd_table[fd] {
+            if fd < p.files.lock().fd_table.len() {
+                if let Some(v) = &p.files.lock().fd_table[fd] {
                     let of = v.lock();
                     return of.flags;
                 }
@@ -2243,12 +2260,12 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
-                let fd0_slot_empty = fd == 0 && p.fd_table.first().cloned().flatten().is_none();
+                let fd0_slot_empty = fd == 0 && p.files.lock().fd_table.first().cloned().flatten().is_none();
                 if fd0_slot_empty {
-                    p.stdin_nonblock = nonblock;
+                    p.files.lock().stdin_nonblock = nonblock;
                     0
-                } else if fd < p.fd_table.len() {
-                    if let Some(v) = &p.fd_table[fd] {
+                } else if fd < p.files.lock().fd_table.len() {
+                    if let Some(v) = &p.files.lock().fd_table[fd] {
                         let mut of = v.lock();
                         // Linux fcntl(2) F_SETFL: only O_APPEND, O_ASYNC,
                         // O_DIRECT, O_NOATIME and O_NONBLOCK are changeable.
@@ -2295,7 +2312,7 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
+                if fd < p.files.lock().fd_table.len() && p.files.lock().fd_table[fd].is_some() {
                     0
                 } else {
                     EBADF
@@ -2311,7 +2328,7 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let t = crate::tasks::current_thread().expect("sys_fcntl: no current thread");
             let result = {
                 let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                if fd < p.fd_table.len() && p.fd_table[fd].is_some() {
+                if fd < p.files.lock().fd_table.len() && p.files.lock().fd_table[fd].is_some() {
                     0
                 } else {
                     EBADF
@@ -2333,8 +2350,8 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             };
             let file = {
                 let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                if fd < p.fd_table.len() {
-                    p.fd_table[fd].clone()
+                if fd < p.files.lock().fd_table.len() {
+                    p.files.lock().fd_table[fd].clone()
                 } else {
                     None
                 }
@@ -2367,8 +2384,8 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             };
             let file = {
                 let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                if fd < p.fd_table.len() {
-                    p.fd_table[fd].clone()
+                if fd < p.files.lock().fd_table.len() {
+                    p.files.lock().fd_table[fd].clone()
                 } else {
                     None
                 }
@@ -2404,8 +2421,8 @@ pub(super) fn sys_fcntl(fd: usize, cmd: u64, arg: u64) -> u64 {
             let file = {
                 let proc_tmp = thread.lock().process.clone();
                 let p = proc_tmp.lock();
-                if fd < p.fd_table.len() {
-                    p.fd_table[fd].clone()
+                if fd < p.files.lock().fd_table.len() {
+                    p.files.lock().fd_table[fd].clone()
                 } else {
                     None
                 }
@@ -2681,7 +2698,7 @@ pub(super) fn sys_fchdir(fd: usize) -> u64 {
     };
     let file_path = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        match p.fd_table.get(fd).and_then(|s| s.as_ref().cloned()) {
+        match p.files.lock().fd_table.get(fd).and_then(|s| s.as_ref().cloned()) {
             Some(of) => {
                 let of = of.lock();
                 if !vnode_is_dir(&of.vnode) {
@@ -2905,13 +2922,16 @@ fn sys_getdents_impl(fd: usize, dirp: *mut u8, count: usize, is64: bool) -> u64 
         None => return EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let slot = match p.fd_table.get(fd) {
-        Some(s) => s,
-        None => return EBADF,
-    };
-    let vnode = match slot.as_ref() {
-        Some(v) => Arc::clone(v),
-        None => return EBADF,
+    let vnode = {
+        let files_guard = p.files.lock();
+        let slot = match files_guard.fd_table.get(fd) {
+            Some(s) => s,
+            None => return EBADF,
+        };
+        match slot.as_ref() {
+            Some(v) => Arc::clone(v),
+            None => return EBADF,
+        }
     };
     drop(p);
 
@@ -3055,8 +3075,8 @@ pub(super) fn sys_readv(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
     let vnode_opt = {
         let thread = crate::tasks::current_thread().expect("sys_readv: no current thread");
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        if fd < p.fd_table.len() {
-            p.fd_table[fd].clone()
+        if fd < p.files.lock().fd_table.len() {
+            p.files.lock().fd_table[fd].clone()
         } else {
             None
         }
@@ -3122,8 +3142,8 @@ pub(super) fn sys_writev(fd: usize, iov: *const [u64; 2], iovcnt: u64) -> u64 {
     let vnode_opt = {
         let thread = crate::tasks::current_thread().expect("sys_writev: no current thread");
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        if fd < p.fd_table.len() {
-            p.fd_table[fd].clone()
+        if fd < p.files.lock().fd_table.len() {
+            p.files.lock().fd_table[fd].clone()
         } else {
             None
         }
@@ -3191,21 +3211,21 @@ pub(super) fn sys_dup2(oldfd: usize, newfd: usize) -> u64 {
     let (result, old_vnode) = {
         let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
 
-        if oldfd >= p.fd_table.len() || p.fd_table[oldfd].is_none() {
+        if oldfd >= p.files.lock().fd_table.len() || p.files.lock().fd_table[oldfd].is_none() {
             (EBADF, None)
         } else if oldfd == newfd {
             (newfd as u64, None)
         } else {
-            let vnode = p.fd_table[oldfd].clone();
+            let vnode = p.files.lock().fd_table[oldfd].clone();
             let mut old = None;
-            if newfd >= p.fd_table.len() {
-                p.fd_table.resize(newfd + 1, None);
-                p.fd_cloexec.resize(newfd + 1, false);
+            if newfd >= p.files.lock().fd_table.len() {
+                p.files.lock().fd_table.resize(newfd + 1, None);
+                p.files.lock().fd_cloexec.resize(newfd + 1, false);
             } else {
-                old = p.fd_table[newfd].take();
+                old = p.files.lock().fd_table[newfd].take();
             }
-            p.fd_table[newfd] = vnode;
-            p.fd_cloexec[newfd] = false;
+            p.files.lock().fd_table[newfd] = vnode;
+            p.files.lock().fd_cloexec[newfd] = false;
             (newfd as u64, old)
         }
     };
@@ -3243,19 +3263,19 @@ pub(super) fn sys_dup3(oldfd: usize, newfd: usize, flags: i32) -> u64 {
     let t = crate::tasks::current_thread().expect("sys_dup3: no current thread");
     let (result, old_vnode) = {
         let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
-        if oldfd >= p.fd_table.len() || p.fd_table[oldfd].is_none() {
+        if oldfd >= p.files.lock().fd_table.len() || p.files.lock().fd_table[oldfd].is_none() {
             (EBADF, None)
         } else {
-            let vnode = p.fd_table[oldfd].clone();
+            let vnode = p.files.lock().fd_table[oldfd].clone();
             let mut old = None;
-            if newfd >= p.fd_table.len() {
-                p.fd_table.resize(newfd + 1, None);
-                p.fd_cloexec.resize(newfd + 1, false);
+            if newfd >= p.files.lock().fd_table.len() {
+                p.files.lock().fd_table.resize(newfd + 1, None);
+                p.files.lock().fd_cloexec.resize(newfd + 1, false);
             } else {
-                old = p.fd_table[newfd].take();
+                old = p.files.lock().fd_table[newfd].take();
             }
-            p.fd_table[newfd] = vnode;
-            p.fd_cloexec[newfd] = cloexec;
+            p.files.lock().fd_table[newfd] = vnode;
+            p.files.lock().fd_cloexec[newfd] = cloexec;
             (newfd as u64, old)
         }
     };
@@ -3380,7 +3400,7 @@ fn do_utimensat(dirfd: i32, path_ptr: u64, times: [UtimeSpec; 2], flags: u32) ->
                 None => return EBADF,
             };
             let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-            match p.fd_table.get(dirfd as usize).cloned().flatten() {
+            match p.files.lock().fd_table.get(dirfd as usize).cloned().flatten() {
                 Some(f) => {
                     let g = f.lock();
                     match &g.vnode {
@@ -4347,12 +4367,12 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> u64 {
     if flags & CLOSE_RANGE_CLOEXEC != 0 {
         let proc_tmp = thread.lock().process.clone();
         let mut p = proc_tmp.lock();
-        let max_fd = (last as usize).min(p.fd_table.len().saturating_sub(1));
+        let max_fd = (last as usize).min(p.files.lock().fd_table.len().saturating_sub(1));
         if (first as usize) <= max_fd {
             for fd in (first as usize)..=max_fd {
                 // Linux marks open descriptors only (fd_is_open).
-                if p.fd_table[fd].is_some() {
-                    if let Some(ce) = p.fd_cloexec.get_mut(fd) {
+                if p.files.lock().fd_table[fd].is_some() {
+                    if let Some(ce) = p.files.lock().fd_cloexec.get_mut(fd) {
                         *ce = true;
                     }
                 }
@@ -4363,10 +4383,10 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> u64 {
     let mut to_close = alloc::vec::Vec::new();
     {
         let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-        let max_fd = (last as usize).min(p.fd_table.len().saturating_sub(1));
+        let max_fd = (last as usize).min(p.files.lock().fd_table.len().saturating_sub(1));
         if (first as usize) <= max_fd {
             for fd in (first as usize)..=max_fd {
-                if let Some(v) = p.fd_table[fd].take() {
+                if let Some(v) = p.files.lock().fd_table[fd].take() {
                     to_close.push(v);
                 }
             }
@@ -4530,11 +4550,11 @@ pub(super) fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: 
     };
     let (in_file, out_file) = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        let i = match p.fd_table.get(in_fd).cloned().flatten() {
+        let i = match p.files.lock().fd_table.get(in_fd).cloned().flatten() {
             Some(f) => f,
             None => return EBADF,
         };
-        let o = match p.fd_table.get(out_fd).cloned().flatten() {
+        let o = match p.files.lock().fd_table.get(out_fd).cloned().flatten() {
             Some(f) => f,
             None => return EBADF,
         };
@@ -4735,7 +4755,7 @@ fn io_fd_precheck(fd: usize, write: bool) -> u64 {
     let file = {
         let proc_tmp = thread.lock().process.clone();
         let p = proc_tmp.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
     let Some(file) = file else { return EBADF };
     let f = file.lock();
@@ -4772,7 +4792,11 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
     };
     let file = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        match p.fd_table.get(fd).cloned().flatten() {
+        let fd_entry = {
+        let files_guard = p.files.lock();
+        files_guard.fd_table.get(fd).cloned().flatten()
+    };
+    match fd_entry {
             Some(f) => f,
             None => return EBADF,
         }
@@ -4878,7 +4902,11 @@ pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -
     };
     let file = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        match p.fd_table.get(fd).cloned().flatten() {
+        let fd_entry = {
+        let files_guard = p.files.lock();
+        files_guard.fd_table.get(fd).cloned().flatten()
+    };
+    match fd_entry {
             Some(f) => f,
             None => return EBADF,
         }
@@ -4997,7 +5025,7 @@ pub(super) fn sys_fadvise64(fd: usize, _offset: u64, _len: u64, advice: i32) -> 
         None => return EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    match p.fd_table.get(fd) {
+    match p.files.lock().fd_table.get(fd) {
         Some(Some(_)) => 0,
         _ => EBADF,
     }
@@ -5132,7 +5160,7 @@ fn sys_preadv_impl(
                     Some(t) => {
                         let vnode_arc = {
                             let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                            p.fd_table.get(fd).cloned().flatten()
+                            p.files.lock().fd_table.get(fd).cloned().flatten()
                         };
                         match vnode_arc {
                             Some(v) => {
@@ -5156,7 +5184,7 @@ fn sys_preadv_impl(
                     Some(t) => {
                         let vnode_arc = {
                             let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                            p.fd_table.get(fd).cloned().flatten()
+                            p.files.lock().fd_table.get(fd).cloned().flatten()
                         };
                         match vnode_arc {
                             Some(v) => {
@@ -5234,7 +5262,7 @@ pub(super) fn sys_copy_file_range(
     };
     let (in_arc, out_arc) = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        let get = |fd: usize| p.fd_table.get(fd).cloned().flatten();
+        let get = |fd: usize| p.files.lock().fd_table.get(fd).cloned().flatten();
         (get(fd_in), get(fd_out))
     };
     let (in_arc, out_arc) = match (in_arc, out_arc) {
@@ -5350,7 +5378,7 @@ fn splice_resolve(fd: i32) -> Result<SpliceEnd, u64> {
     let thread = crate::tasks::current_thread().ok_or(EBADF)?;
     let file = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.get(fd as usize).cloned().flatten().ok_or(EBADF)?
+        p.files.lock().fd_table.get(fd as usize).cloned().flatten().ok_or(EBADF)?
     };
     let node = {
         let g = file.lock();
@@ -5733,7 +5761,7 @@ pub(super) fn sys_readlinkat(dirfd: i32, pathname_ptr: u64, buf_ptr: *mut u8, bu
         };
         let fd_arc = {
             let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-            p.fd_table.get(dirfd as usize).cloned().flatten()
+            p.files.lock().fd_table.get(dirfd as usize).cloned().flatten()
         };
         let target = match fd_arc {
             Some(f) => match f.lock().vnode.read_link() {
@@ -6057,7 +6085,7 @@ pub(super) fn sys_fchmodat2(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) ->
             };
             let fd_arc = {
                 let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                p.fd_table.get(dirfd as usize).cloned().flatten()
+                p.files.lock().fd_table.get(dirfd as usize).cloned().flatten()
             };
             match fd_arc {
                 Some(f) => f.lock().vnode.clone(),
@@ -6128,7 +6156,7 @@ pub(super) fn sys_fchownat(dirfd: i32, path_ptr: u64, uid: u32, gid: u32, flags:
             };
             let fd_arc = {
                 let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                p.fd_table.get(dirfd as usize).cloned().flatten()
+                p.files.lock().fd_table.get(dirfd as usize).cloned().flatten()
             };
             match fd_arc {
                 Some(f) => f.lock().vnode.clone(),
@@ -6213,7 +6241,7 @@ pub(super) fn sys_fchmod(fd: usize, mode: u32) -> u64 {
     // chmod (and the inotify notify, which wakes waiters).
     let (vnode_opt, is_path) = {
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-        match p.fd_table.get(fd).and_then(|s| s.as_ref()) {
+        match p.files.lock().fd_table.get(fd).and_then(|s| s.as_ref()) {
             Some(a) => {
                 let g = a.lock();
                 (Some(g.vnode.clone()), g.is_path_handle())
@@ -6302,7 +6330,7 @@ pub(super) fn sys_fchown(fd: usize, uid: u32, gid: u32) -> u64 {
     };
     let (vnode_opt, is_path) = {
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-        match p.fd_table.get(fd).and_then(|s| s.as_ref()) {
+        match p.files.lock().fd_table.get(fd).and_then(|s| s.as_ref()) {
             Some(a) => {
                 let g = a.lock();
                 (Some(g.vnode.clone()), g.is_path_handle())
@@ -6446,7 +6474,7 @@ fn link_fd_to_path(olddfd: i32, newpath: &str) -> u64 {
     };
     let fd_arc = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.get(olddfd as usize).cloned().flatten()
+        p.files.lock().fd_table.get(olddfd as usize).cloned().flatten()
     };
     let target_node = match fd_arc {
         Some(f) => match &f.lock().vnode {
@@ -6559,7 +6587,7 @@ pub(super) fn sys_ftruncate(fd: usize, length: u64) -> u64 {
     };
     let vnode_arc = {
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
     match vnode_arc {
         Some(vnode_arc) => {
@@ -6635,7 +6663,7 @@ pub(super) fn sys_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> u64 
     };
     let vnode_arc = {
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
     let Some(vnode_arc) = vnode_arc else {
         return EBADF;
@@ -6715,7 +6743,11 @@ pub(super) fn sys_fsync(fd: usize) -> u64 {
         None => return EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    match p.fd_table.get(fd).cloned().flatten() {
+    let fd_entry = {
+        let files_guard = p.files.lock();
+        files_guard.fd_table.get(fd).cloned().flatten()
+    };
+    match fd_entry {
         Some(f) => {
             // Clone the vnode out under the fd lock (the flush parks on
             // block I/O; the OpenFile lock must not be held across it),
@@ -6753,7 +6785,7 @@ pub(super) fn sys_syncfs(fd: i32) -> u64 {
         None => return EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let open = p.fd_table.get(fd as usize).cloned().flatten().is_some();
+    let open = p.files.lock().fd_table.get(fd as usize).cloned().flatten().is_some();
     drop(p);
     if !open {
         return EBADF;
@@ -6795,30 +6827,33 @@ pub(super) fn sys_memfd_create(name_ptr: u64, flags: u32) -> u64 {
     let fd = {
         let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
         let mut found = None;
-        for (i, slot) in p.fd_table.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(arc_vnode.clone());
-                // A reused slot may carry a stale FD_CLOEXEC from its
-                // previous occupant; MFD_CLOEXEC is applied below.
-                p.fd_cloexec[i] = false;
-                found = Some(i as u64);
-                break;
+        {
+            let mut files = p.files.lock();
+            for i in 0..files.fd_table.len() {
+                if files.fd_table[i].is_none() {
+                    files.fd_table[i] = Some(arc_vnode.clone());
+                    // A reused slot may carry a stale FD_CLOEXEC from its
+                    // previous occupant; MFD_CLOEXEC is applied below.
+                    files.fd_cloexec[i] = false;
+                    found = Some(i as u64);
+                    break;
+                }
             }
         }
         match found {
             Some(i) => i,
             None => {
-                p.fd_table.push(Some(arc_vnode));
-                p.fd_cloexec.push(false);
-                (p.fd_table.len() - 1) as u64
+                p.files.lock().fd_table.push(Some(arc_vnode));
+                p.files.lock().fd_cloexec.push(false);
+                (p.files.lock().fd_table.len() - 1) as u64
             }
         }
     };
     if flags & 0x1 != 0 {
         // MFD_CLOEXEC
         let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-        if (fd as usize) < p.fd_cloexec.len() {
-            p.fd_cloexec[fd as usize] = true;
+        if (fd as usize) < p.files.lock().fd_cloexec.len() {
+            p.files.lock().fd_cloexec[fd as usize] = true;
         }
     }
     crate::dprintln!("sys_memfd_create: '{}' -> fd={}", name, fd);
@@ -6868,7 +6903,7 @@ fn xattr_fd_target(fd: usize) -> Result<Arc<dyn crate::fs::vfs::FileNode>, u64> 
     let fd_arc = {
         let proc_tmp = t.lock().process.clone();
         let p = proc_tmp.lock();
-        p.fd_table.get(fd).cloned().flatten()
+        p.files.lock().fd_table.get(fd).cloned().flatten()
     };
     let of = match fd_arc {
         Some(f) => f,

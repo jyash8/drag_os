@@ -454,7 +454,7 @@ fn eventfd_state(
     let t = crate::tasks::current_thread()?;
     let proc = t.lock().process.clone();
     let p = proc.lock();
-    let of = p.fd_table.get(fd as usize)?.clone()?;
+    let of = p.files.lock().fd_table.get(fd as usize)?.clone()?;
     let of = of.lock();
     match &of.vnode {
         crate::fs::vfs::VNode::EventFd(e) => Some(e.clone()),

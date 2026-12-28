@@ -397,7 +397,7 @@ fn get_sock(fd: i32) -> Option<Arc<SpinLock<SockInner>>> {
         let thread = crate::tasks::current_thread()?;
         let proc_tmp = thread.lock().process.clone();
         let p = proc_tmp.lock();
-        (*p.fd_table.get(fd.max(0) as usize)?).clone()?
+        (*p.files.lock().fd_table.get(fd.max(0) as usize)?).clone()?
     };
     match &open_file.lock().vnode {
         VNode::UnixSocket(s) => Some(s.clone()),
@@ -413,7 +413,7 @@ fn get_sock_and_file(fd: i32) -> Option<(Arc<SpinLock<SockInner>>, Arc<SpinLock<
         let thread = crate::tasks::current_thread()?;
         let proc_tmp = thread.lock().process.clone();
         let p = proc_tmp.lock();
-        (*p.fd_table.get(fd.max(0) as usize)?).clone()?
+        (*p.files.lock().fd_table.get(fd.max(0) as usize)?).clone()?
     };
     let sock = match &open_file.lock().vnode {
         VNode::UnixSocket(s) => s.clone(),
@@ -721,7 +721,7 @@ impl Drop for UdpInner {
 fn get_udp(fd: i32) -> Option<Arc<SpinLock<UdpInner>>> {
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
+    let open_file = (*p.files.lock().fd_table.get(fd.max(0) as usize)?).clone()?;
     match &open_file.lock().vnode {
         VNode::UdpSocket(s) => Some(s.clone()),
         _ => None,
@@ -793,7 +793,7 @@ fn tcp_tsval() -> u32 {
 fn get_inet(fd: i32) -> Option<Arc<SpinLock<InetInner>>> {
     let thread = crate::tasks::current_thread()?;
     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-    let open_file = (*p.fd_table.get(fd.max(0) as usize)?).clone()?;
+    let open_file = (*p.files.lock().fd_table.get(fd.max(0) as usize)?).clone()?;
     match &open_file.lock().vnode {
         VNode::InetSocket(s) => Some(s.clone()),
         _ => None,
@@ -2398,8 +2398,8 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> u64 {
 fn set_fd_cloexec(fd: usize, val: bool) {
     if let Some(t) = crate::tasks::current_thread() {
         let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
-        if fd < p.fd_cloexec.len() {
-            p.fd_cloexec[fd] = val;
+        if fd < p.files.lock().fd_cloexec.len() {
+            p.files.lock().fd_cloexec[fd] = val;
         }
     }
 }
@@ -5279,7 +5279,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
     let sender_table: Vec<Option<Arc<SpinLock<OpenFile>>>> = {
         let t = crate::tasks::current_thread().unwrap();
         let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-        p.fd_table.clone()
+        p.files.lock().fd_table.clone()
     };
     let mut c = control;
     let cend = control.wrapping_add(controllen);
@@ -5602,16 +5602,19 @@ fn alloc_fd_for_shared(of: Arc<SpinLock<OpenFile>>, cloexec: bool) -> Result<i32
     };
     let proc_tmp = thread.lock().process.clone();
     let mut p = proc_tmp.lock();
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(of);
-            p.fd_cloexec[i] = cloexec;
-            return Ok(i as i32);
+    {
+        let mut files = p.files.lock();
+        for i in 0..files.fd_table.len() {
+            if files.fd_table[i].is_none() {
+                files.fd_table[i] = Some(of.clone());
+                files.fd_cloexec[i] = cloexec;
+                return Ok(i as i32);
+            }
         }
     }
-    p.fd_table.push(Some(of));
-    p.fd_cloexec.push(cloexec);
-    Ok((p.fd_table.len() - 1) as i32)
+    p.files.lock().fd_table.push(Some(of));
+    p.files.lock().fd_cloexec.push(cloexec);
+    Ok((p.files.lock().fd_table.len() - 1) as i32)
 }
 
 #[allow(unused_assignments)]
@@ -5841,7 +5844,7 @@ fn sys_recvmsg_inner(fd: u64, msg_ptr: u64, flags: u64) -> u64 {
             let bad = crate::tasks::current_thread()
                 .map(|t| {
                     let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-                    match p.fd_table.get(fd as usize) {
+                    match p.files.lock().fd_table.get(fd as usize) {
                         Some(slot) => slot.is_none(),
                         None => true,
                     }
@@ -6579,7 +6582,7 @@ fn sockopt_fd_err(fd: i32) -> u64 {
     };
     let proc_tmp = thread.lock().process.clone();
     let p = proc_tmp.lock();
-    match p.fd_table.get(fd.max(0) as usize) {
+    match p.files.lock().fd_table.get(fd.max(0) as usize) {
         Some(Some(_)) => ENOTSOCK,
         _ => EBADF,
     }

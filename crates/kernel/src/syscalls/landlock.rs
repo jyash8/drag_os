@@ -412,7 +412,7 @@ fn current_fd_open(fd: i32) -> Option<Arc<SpinLock<OpenFile>>> {
     let proc_arc = thread.lock().process.clone();
     drop(thread);
     let p = proc_arc.lock();
-    let file = p.fd_table.get(fd as usize).cloned().flatten();
+    let file = p.files.lock().fd_table.get(fd as usize).cloned().flatten();
     drop(p);
     file
 }
@@ -438,16 +438,19 @@ fn install_ruleset_fd(ruleset: Arc<SpinLock<LandlockRuleset>>) -> Result<u64, u6
         path: String::from("anon_inode:[landlock-ruleset]"),
     }));
     let mut p = proc_arc.lock();
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(open);
-            p.fd_cloexec[i] = true;
-            return Ok(i as u64);
+    {
+        let mut files = p.files.lock();
+        for i in 0..files.fd_table.len() {
+            if files.fd_table[i].is_none() {
+                files.fd_table[i] = Some(open.clone());
+                files.fd_cloexec[i] = true;
+                return Ok(i as u64);
+            }
         }
     }
-    p.fd_table.push(Some(open));
-    p.fd_cloexec.push(true);
-    Ok((p.fd_table.len() - 1) as u64)
+    p.files.lock().fd_table.push(Some(open));
+    p.files.lock().fd_cloexec.push(true);
+    Ok((p.files.lock().fd_table.len() - 1) as u64)
 }
 
 /// Check the current task's Landlock domain for `bits` on `path`.

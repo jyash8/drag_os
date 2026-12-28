@@ -1168,14 +1168,27 @@ unsafe fn format_args_into(
                 // SAFETY: `%p` promises an object-pointer vararg; any
                 // pointer occupies the same SysV slot as `*const c_void`.
                 let ptr: *const core::ffi::c_void = unsafe { ap.next_arg() };
-                if ptr.is_null() {
-                    // Linux kernel convention for a NULL `%p` (chosen
-                    // here and documented; headers are silent).
-                    out.push_bytes(b"(null)");
+                if fmt_bytes.get(i + 2).copied() == Some(b'a') {
+                    // Linux `%pa`: print the dereferenced `resource_size_t`/`phys_addr_t`.
+                    if ptr.is_null() {
+                        out.push_bytes(b"(null)");
+                    } else {
+                        // SAFETY: caller contract for `%pa` guarantees a valid `*const u64`.
+                        let addr = unsafe { *(ptr as *const u64) };
+                        out.push_bytes(b"0x");
+                        out.push_hex(addr, false);
+                    }
+                    i += 3;
                 } else {
-                    out.push_hex(ptr as usize as u64, false);
+                    if ptr.is_null() {
+                        // Linux kernel convention for a NULL `%p` (chosen
+                        // here and documented; headers are silent).
+                        out.push_bytes(b"(null)");
+                    } else {
+                        out.push_hex(ptr as usize as u64, false);
+                    }
+                    i += 2;
                 }
-                i += 2;
             }
             b'l' => match fmt_bytes.get(i + 2).copied() {
                 Some(b'd' | b'i') => {
@@ -1206,12 +1219,72 @@ unsafe fn format_args_into(
                     out.push_hex(value, true);
                     i += 3;
                 }
+                Some(b'l') => match fmt_bytes.get(i + 3).copied() {
+                    Some(b'd' | b'i') => {
+                        // SAFETY: `%lld`/`%lli` promise a `long long` (`i64`).
+                        let value: i64 = unsafe { ap.next_arg() };
+                        out.push_i64_dec(value);
+                        i += 4;
+                    }
+                    Some(b'u') => {
+                        // SAFETY: `%llu` promises an `unsigned long long` (`u64`).
+                        let value: u64 = unsafe { ap.next_arg() };
+                        out.push_u64_dec(value);
+                        i += 4;
+                    }
+                    Some(b'x') => {
+                        // SAFETY: `%llx` promises an `unsigned long long` (`u64`).
+                        let value: u64 = unsafe { ap.next_arg() };
+                        out.push_hex(value, false);
+                        i += 4;
+                    }
+                    Some(b'X') => {
+                        // SAFETY: `%llX` promises an `unsigned long long` (`u64`).
+                        let value: u64 = unsafe { ap.next_arg() };
+                        out.push_hex(value, true);
+                        i += 4;
+                    }
+                    _ => {
+                        out.push_bytes(b"%ll");
+                        i += 3;
+                    }
+                },
                 // `%l` not followed by a supported conversion (or at
                 // end of string): unknown-conversion rule — emit
                 // literally, consume no vararg; the following byte is
                 // then processed as ordinary format text.
                 _ => {
                     out.push_bytes(b"%l");
+                    i += 2;
+                }
+            },
+            b'z' => match fmt_bytes.get(i + 2).copied() {
+                Some(b'd' | b'i') => {
+                    // SAFETY: `%zd`/`%zi` promise a `ssize_t` (`i64` on LP64).
+                    let value: i64 = unsafe { ap.next_arg() };
+                    out.push_i64_dec(value);
+                    i += 3;
+                }
+                Some(b'u') => {
+                    // SAFETY: `%zu` promises a `size_t` (`u64` on LP64).
+                    let value: u64 = unsafe { ap.next_arg() };
+                    out.push_u64_dec(value);
+                    i += 3;
+                }
+                Some(b'x') => {
+                    // SAFETY: `%zx` promises a `size_t` (`u64` on LP64).
+                    let value: u64 = unsafe { ap.next_arg() };
+                    out.push_hex(value, false);
+                    i += 3;
+                }
+                Some(b'X') => {
+                    // SAFETY: `%zX` promises a `size_t` (`u64` on LP64).
+                    let value: u64 = unsafe { ap.next_arg() };
+                    out.push_hex(value, true);
+                    i += 3;
+                }
+                _ => {
+                    out.push_bytes(b"%z");
                     i += 2;
                 }
             },

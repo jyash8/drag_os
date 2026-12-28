@@ -632,22 +632,26 @@ pub fn register_master_fd(id: u32, flags: u32, pty: Arc<SpinLock<PtyPair>>) -> u
         None => return crate::errno::sys::EBADF,
     };
     let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-    for (i, slot) in p.fd_table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(arc_vnode);
-            return i as u64;
+    {
+        let mut files = p.files.lock();
+        for i in 0..files.fd_table.len() {
+            if files.fd_table[i].is_none() {
+                files.fd_table[i] = Some(arc_vnode.clone());
+                return i as u64;
+            }
         }
     }
-    p.fd_table.push(Some(arc_vnode));
-    p.fd_cloexec.push(false);
-    (p.fd_table.len() - 1) as u64
+    p.files.lock().fd_table.push(Some(arc_vnode));
+    p.files.lock().fd_cloexec.push(false);
+    (p.files.lock().fd_table.len() - 1) as u64
 }
 
 /// The pty id behind an open master fd, or `None` if it is not one.
 pub fn master_id(fd: u32) -> Option<u32> {
     let proc = crate::tasks::current_process()?;
     let p = proc.lock();
-    let f = p.fd_table.get(fd as usize)?.as_ref()?;
+    let files_guard = p.files.lock();
+    let f = files_guard.fd_table.get(fd as usize)?.as_ref()?;
     let g = f.lock();
     match &g.vnode {
         crate::fs::vfs::VNode::PtyMaster(pty) => Some(pty.lock().id),
@@ -663,7 +667,7 @@ pub fn unlock_master(fd: u32) -> u64 {
     };
     let vnode_arc = {
         let p = proc.lock();
-        match p.fd_table.get(fd as usize) {
+        match p.files.lock().fd_table.get(fd as usize) {
             Some(Some(f)) => f.clone(),
             _ => return crate::errno::sys::EBADF,
         }

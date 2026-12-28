@@ -2462,12 +2462,15 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> u64 {
     // and process locks in the documented order (AGENTS.md §1).
     let target_kind = {
         let proc = thread.lock().process.clone(); let p = proc.lock();
-        if fd < 0 || fd as usize >= p.fd_table.len() {
+        if fd < 0 || fd as usize >= p.files.lock().fd_table.len() {
             return EBADF;
         }
-        let slot = match p.fd_table[fd as usize].as_ref() {
-            Some(s) => s,
-            None => return EBADF,
+        let slot = {
+            let files_guard = p.files.lock();
+            match files_guard.fd_table[fd as usize].as_ref() {
+                Some(s) => s.clone(),
+                None => return EBADF,
+            }
         };
         let file = slot.lock();
         let vnode = file.vnode.clone();
@@ -3870,7 +3873,7 @@ pub(super) fn sys_sync_file_range(fd: i32, offset: u64, nbytes: u64, flags: u32)
     let file = {
         let proc_tmp = thread.lock().process.clone();
         let p = proc_tmp.lock();
-        p.fd_table.get(fd as usize).cloned().flatten()
+        p.files.lock().fd_table.get(fd as usize).cloned().flatten()
     };
     let file = match file {
         Some(f) => f,

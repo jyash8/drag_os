@@ -811,7 +811,7 @@ fn lookup_relative_to_checked_inner(
             if let Ok(fd_num) = fd_str.parse::<usize>() {
                 if let Some(thread) = crate::tasks::current_thread() {
                     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                    if let Some(Some(slot)) = p.fd_table.get(fd_num) {
+                    if let Some(Some(slot)) = p.files.lock().fd_table.get(fd_num) {
                         return Ok(slot.lock().clone_vnode());
                     }
                 }

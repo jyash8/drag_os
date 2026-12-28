@@ -506,7 +506,7 @@ pub fn scan() {
     #[cfg(feature = "oracle-vmwgfx")]
     {
         let rc = crate::linuxkpi::vmwgfx::register();
-        crate::tprintln!("[linuxkpi] vmwgfx register rc={rc}");
+        crate::dprintln!("[linuxkpi] vmwgfx register rc={rc}");
     }
     scan_domain_range(0, 0, MAX_BUSES);
     // Secondary domains: ACPI MCFG segments != 0 and VMD domains registered
@@ -660,6 +660,31 @@ fn scan_domain_range(segment: u16, bus_start: u8, bus_end: u8) {
                         bdf,
                     );
                     crate::tprintln!("[linuxkpi] vboxvideo probe dispatch claimed={claimed}");
+                }
+
+                // VMware SVGA II / SVGA3 (15ad:0405 / 15ad:0406) is owned by
+                // the LinuxKPI vmwgfx PCI driver when `oracle-vmwgfx` is enabled.
+                #[cfg(feature = "oracle-vmwgfx")]
+                if f.vendor_id() == 0x15AD && matches!(f.device_id(), 0x0405 | 0x0406) {
+                    let class_code =
+                        ((base as u32) << 16) | ((sub as u32) << 8) | prog_if as u32;
+                    let bdf = ((f.bus as u32) << 16)
+                        | ((f.device as u32) << 8)
+                        | f.function as u32;
+                    crate::dprintln!(
+                        "[linuxkpi] vmwgfx probing {:04x}:{:04x} bdf={:#x} class={:#x}",
+                        f.vendor_id(),
+                        f.device_id(),
+                        bdf,
+                        class_code
+                    );
+                    let claimed = crate::linuxkpi::pci::probe_registered_drivers(
+                        f.vendor_id(),
+                        f.device_id(),
+                        class_code,
+                        bdf,
+                    );
+                    crate::dprintln!("[linuxkpi] vmwgfx probe dispatch claimed={claimed}");
                 }
 
                 // Detect VirtIO-GPU (vendor 0x1AF4, device 0x1050)

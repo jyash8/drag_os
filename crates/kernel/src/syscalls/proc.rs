@@ -274,8 +274,8 @@ pub(super) fn sys_pidfd_open(pid: i64, flags: u32) -> u64 {
         Ok((_pid, nfd)) => {
             if let Some(t) = crate::tasks::current_thread() {
                 let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
-                if nfd < p.fd_cloexec.len() {
-                    p.fd_cloexec[nfd] = true;
+                if nfd < p.files.lock().fd_cloexec.len() {
+                    p.files.lock().fd_cloexec[nfd] = true;
                 }
                 drop(p);
                 crate::tasks::set_current_thread(Some(t));
@@ -297,7 +297,7 @@ pub(super) fn pidfd_target(pidfd: i32) -> Result<u64, u64> {
     let of = {
         let proc_tmp = t.lock().process.clone();
         let p = proc_tmp.lock();
-        p.fd_table.get(pidfd as usize).cloned().flatten()
+        p.files.lock().fd_table.get(pidfd as usize).cloned().flatten()
     }
     .ok_or(EBADF)?;
     let g = of.lock();
@@ -491,6 +491,7 @@ pub(super) fn sys_clone(
     const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
     const CLONE_VM: u64 = 0x0000_0100;
     const CLONE_FS: u64 = 0x0000_0200;
+    const CLONE_FILES: u64 = 0x0000_0400;
     const CLONE_VFORK: u64 = 0x0000_4000;
 
     // clone3 (syscall 435) passes arguments via `struct clone_args` in userspace:
@@ -762,6 +763,9 @@ pub(super) fn sys_clone(
         let child_process_obj = {
             let proc_tmp = parent.lock().process.clone(); let p = proc_tmp.lock();
             let mut child = p.fork_from_with_vmas(new_pid, child_cr3, vmas_snap);
+            if flags & CLONE_FILES != 0 || flags & CLONE_THREAD != 0 {
+                child.files = p.files.clone();
+            }
             if let Some(tlb) = &shared_tlb {
                 // One address space, two Processes: share the VMA table,
                 // its mm RW-lock and the TLB metadata so both sides
@@ -2152,23 +2156,24 @@ fn sys_execve_path(path: &str, arg2: u64, arg3: u64) -> u64 {
             flags: 2,
             path: alloc::string::String::from("/dev/tty"),
         }));
-        if old_p.fd_table.len() < 3 {
-            old_p.fd_table.resize(3, None);
-            old_p.fd_cloexec.resize(3, false);
+        if old_p.files.lock().fd_table.len() < 3 {
+            old_p.files.lock().fd_table.resize(3, None);
+            old_p.files.lock().fd_cloexec.resize(3, false);
         }
-        for fd in 0..old_p.fd_table.len() {
-            if old_p.fd_cloexec.get(fd).copied().unwrap_or(false) {
+        let fd_count = old_p.files.lock().fd_table.len();
+        for fd in 0..fd_count {
+            if old_p.files.lock().fd_cloexec.get(fd).copied().unwrap_or(false) {
                 // fd_cloexec is never true on 0/1/2 here: exec preserves
                 // those, and a dup2 onto them clears the flag.
-                if let Some(v) = old_p.fd_table[fd].take() {
+                if let Some(v) = old_p.files.lock().fd_table[fd].take() {
                     cloexec_fds.push(v);
                 }
-                old_p.fd_cloexec[fd] = false;
+                old_p.files.lock().fd_cloexec[fd] = false;
             }
         }
-        if old_p.fd_table[0].is_none() { old_p.fd_table[0] = Some(tty_vnode()); }
-        if old_p.fd_table[1].is_none() { old_p.fd_table[1] = Some(tty_vnode()); }
-        if old_p.fd_table[2].is_none() { old_p.fd_table[2] = Some(tty_vnode()); }
+        if old_p.files.lock().fd_table[0].is_none() { old_p.files.lock().fd_table[0] = Some(tty_vnode()); }
+        if old_p.files.lock().fd_table[1].is_none() { old_p.files.lock().fd_table[1] = Some(tty_vnode()); }
+        if old_p.files.lock().fd_table[2].is_none() { old_p.files.lock().fd_table[2] = Some(tty_vnode()); }
         old_p.sigactions = [SigAction::default(); crate::tasks::NSIG_SLOTS];
         old_p.pending = 0;
         old_p.sigqueue.clear();
@@ -4073,11 +4078,11 @@ pub(super) fn sys_kcmp(pid1: i32, pid2: i32, typ: i32, idx1: u64, idx2: u64) -> 
         KCMP_FILE => {
             let f1 = {
                 let p = t1.lock();
-                p.fd_table.get(idx1 as usize).cloned().flatten()
+                p.files.lock().fd_table.get(idx1 as usize).cloned().flatten()
             };
             let f2 = {
                 let p = t2.lock();
-                p.fd_table.get(idx2 as usize).cloned().flatten()
+                p.files.lock().fd_table.get(idx2 as usize).cloned().flatten()
             };
             let (f1, f2) = match (f1, f2) {
                 (Some(a), Some(b)) => (a, b),
@@ -4139,7 +4144,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> u64 {
     }
     let of = {
         let p = target.lock();
-        p.fd_table.get(target_fd as usize).cloned().flatten()
+        p.files.lock().fd_table.get(target_fd as usize).cloned().flatten()
     };
     let Some(of) = of else { return EBADF };
     let t = match crate::tasks::current_thread() {
@@ -4150,22 +4155,25 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> u64 {
         let proc_tmp = t.lock().process.clone();
         let mut p = proc_tmp.lock();
         let mut slot = None;
-        for (i, s) in p.fd_table.iter_mut().enumerate() {
-            if s.is_none() {
-                *s = Some(of.clone());
-                // pidfd_getfd(2): "the close-on-exec flag is set on the file
-                // descriptor returned" (man page; Linux uses O_CLOEXEC).
-                p.fd_cloexec[i] = true;
-                slot = Some(i as u64);
-                break;
+        {
+            let mut files = p.files.lock();
+            for i in 0..files.fd_table.len() {
+                if files.fd_table[i].is_none() {
+                    files.fd_table[i] = Some(of.clone());
+                    // pidfd_getfd(2): "the close-on-exec flag is set on the file
+                    // descriptor returned" (man page; Linux uses O_CLOEXEC).
+                    files.fd_cloexec[i] = true;
+                    slot = Some(i as u64);
+                    break;
+                }
             }
         }
         match slot {
             Some(fd) => fd,
             None => {
-                p.fd_table.push(Some(of));
-                p.fd_cloexec.push(true);
-                (p.fd_table.len() - 1) as u64
+                p.files.lock().fd_table.push(Some(of));
+                p.files.lock().fd_cloexec.push(true);
+                (p.files.lock().fd_table.len() - 1) as u64
             }
         }
     };

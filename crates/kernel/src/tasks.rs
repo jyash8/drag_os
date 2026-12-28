@@ -787,6 +787,15 @@ pub fn default_rlimits() -> [RLimit; RLIM_NLIMITS] {
     limits
 }
 
+/// Shared file-descriptor table (CLONE_FILES).
+#[derive(Clone)]
+pub struct FilesStruct {
+    pub fd_table: Vec<Option<Arc<SpinLock<OpenFile>>>>,
+    /// Per-fd close-on-exec flag, parallel to `fd_table` (index == fd).
+    pub fd_cloexec: Vec<bool>,
+    pub stdin_nonblock: bool,
+}
+
 pub struct Process {
     pub pid: u64,
     pub ppid: u64,
@@ -805,12 +814,9 @@ pub struct Process {
     /// tracked so `nattch` is decremented when the process exits without
     /// calling `shmdt`.
     pub shm_attachments: Vec<i32>,
-    pub fd_table: Vec<Option<Arc<SpinLock<OpenFile>>>>,
-    /// Per-fd close-on-exec flag, parallel to `fd_table` (index == fd).
-    /// `dup()`/`fork()`/execve preserve it; `dup2`/`dup3` may set it. Kept in
-    /// sync with `fd_table` at every push/resize site.
-    pub fd_cloexec: Vec<bool>,
-    pub stdin_nonblock: bool,
+    /// File descriptor table. Wrapped in Arc<SpinLock> so CLONE_FILES can
+    /// share it between parent and child. Access via `p.files.lock()`.
+    pub files: Arc<SpinLock<FilesStruct>>,
     pub status: ProcessStatus,
     /// Atomic flag for quick stopped check without locking (avoids deadlock with scheduler).
     pub stopped: core::sync::atomic::AtomicBool,
@@ -1037,9 +1043,11 @@ impl Process {
             as_tlb: crate::memory::space::AsTlb::new(),
             heap_brk: VirtAddr(0),
             mmap_base: VirtAddr(0x0000_7000_0000_0000),
-            fd_table: alloc::vec![Some(tty_arc.clone()), Some(tty_arc.clone()), Some(tty_arc)], // 0: stdin, 1: stdout, 2: stderr
-            fd_cloexec: alloc::vec![false, false, false],
-            stdin_nonblock: false,
+            files: Arc::new(SpinLock::new(FilesStruct {
+                fd_table: alloc::vec![Some(tty_arc.clone()), Some(tty_arc.clone()), Some(tty_arc)], // 0: stdin, 1: stdout, 2: stderr
+                fd_cloexec: alloc::vec![false, false, false],
+                stdin_nonblock: false,
+            })),
             status: ProcessStatus::Running,
             stop_signal: 0,
             continued: false,
@@ -1128,7 +1136,14 @@ impl Process {
         vmas_snap: crate::memory::vma::VmaList,
     ) -> Self {
         diag_add!(FORK_CREATED, 1);
-        let new_fd_table = self.fd_table.clone();
+        let new_files = {
+            let g = self.files.lock();
+            Arc::new(SpinLock::new(FilesStruct {
+                fd_table: g.fd_table.clone(),
+                fd_cloexec: g.fd_cloexec.clone(),
+                stdin_nonblock: g.stdin_nonblock,
+            }))
+        };
         for &shmid in &self.shm_attachments {
             crate::ipc::sysv::shm_inc_nattch(shmid);
         }
@@ -1141,9 +1156,7 @@ impl Process {
             as_tlb: crate::memory::space::AsTlb::new(),
             heap_brk: self.heap_brk,
             mmap_base: self.mmap_base,
-            fd_table: new_fd_table,
-            fd_cloexec: self.fd_cloexec.clone(),
-            stdin_nonblock: self.stdin_nonblock,
+            files: new_files,
             status: ProcessStatus::Running,
             stop_signal: 0,
             continued: false,
@@ -2629,7 +2642,7 @@ pub fn signalfd_deposit(proc: &Arc<SpinLock<Process>>, info: &SigInfo) {
     let bit = 1u64 << (info.signo - 1);
     let fds: Vec<Arc<SpinLock<OpenFile>>> = {
         let p = proc.lock();
-        p.fd_table.iter().flatten().cloned().collect()
+        p.files.lock().fd_table.iter().flatten().cloned().collect()
     };
     if fds.is_empty() {
         return;
@@ -2996,7 +3009,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             p.threads_count = 0;
             is_last_thread = true;
             ppid = p.ppid;
-            old_fds = core::mem::take(&mut p.fd_table);
+            old_fds = core::mem::take(&mut p.files.lock().fd_table);
         } else if p.threads_count > 1 || was_purged {
             // Purge-killed sibling: never last-thread teardown (see
             // was_purged above), even if the morph reset the count.
@@ -3012,7 +3025,7 @@ fn exit_thread_internal(exit_code: i32, is_group_exit: bool) -> ! {
             p.threads_count = 0;
             is_last_thread = true;
             ppid = p.ppid;
-            old_fds = core::mem::take(&mut p.fd_table);
+            old_fds = core::mem::take(&mut p.files.lock().fd_table);
         }
     }
 

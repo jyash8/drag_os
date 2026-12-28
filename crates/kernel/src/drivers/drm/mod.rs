@@ -6624,17 +6624,17 @@ fn handle_create_lease(argp: u64, file_id: u64, minor: u32) -> u64 {
     let fd = {
         let proc_tmp = t.lock().process.clone();
         let mut p = proc_tmp.lock();
-        let fd = p.fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-            p.fd_table.push(None);
-            p.fd_cloexec.push(false);
-            p.fd_table.len() - 1
+        let fd = p.files.lock().fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+            p.files.lock().fd_table.push(None);
+            p.files.lock().fd_cloexec.push(false);
+            p.files.lock().fd_table.len() - 1
         });
-        p.fd_table[fd] = Some(open_file);
-        if fd >= p.fd_cloexec.len() {
-            p.fd_cloexec.resize(fd + 1, false);
+        p.files.lock().fd_table[fd] = Some(open_file);
+        if fd >= p.files.lock().fd_cloexec.len() {
+            p.files.lock().fd_cloexec.resize(fd + 1, false);
         }
         // Linux: get_unused_fd_flags(O_CLOEXEC).
-        p.fd_cloexec[fd] = true;
+        p.files.lock().fd_cloexec[fd] = true;
         fd
     };
     set_current_thread(Some(t));
@@ -7668,17 +7668,17 @@ fn handle_prime_handle_to_fd(argp: u64, file_id: u64) -> u64 {
         flags: file_flags,
         path: alloc::string::String::from("/dev/dri/prime"),
     }));
-    let fd = p.fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-        p.fd_table.push(None);
-        p.fd_cloexec.push(false);
-        p.fd_table.len() - 1
+    let fd = p.files.lock().fd_table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+        p.files.lock().fd_table.push(None);
+        p.files.lock().fd_cloexec.push(false);
+        p.files.lock().fd_table.len() - 1
     });
-    p.fd_table[fd] = Some(open_file);
+    p.files.lock().fd_table[fd] = Some(open_file);
     // Honor DRM_CLOEXEC: the fd is installed close-on-exec only when asked.
-    if fd >= p.fd_cloexec.len() {
-        p.fd_cloexec.resize(fd + 1, false);
+    if fd >= p.files.lock().fd_cloexec.len() {
+        p.files.lock().fd_cloexec.resize(fd + 1, false);
     }
-    p.fd_cloexec[fd] = fd_cloexec;
+    p.files.lock().fd_cloexec[fd] = fd_cloexec;
     let fd_num = fd as i32;
     drop(p);
     crate::tasks::set_current_thread(Some(t));
@@ -7710,10 +7710,10 @@ fn handle_prime_fd_to_handle(argp: u64, file_id: u64) -> u64 {
     let of = {
         let proc_tmp = t.lock().process.clone();
         let p = proc_tmp.lock();
-        if fd >= p.fd_table.len() {
+        if fd >= p.files.lock().fd_table.len() {
             return EBADF;
         }
-        match &p.fd_table[fd] {
+        match &p.files.lock().fd_table[fd] {
             Some(of) => of.clone(),
             None => return EBADF,
         }

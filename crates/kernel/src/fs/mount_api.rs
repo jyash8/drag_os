@@ -268,7 +268,7 @@ pub fn fd_open_file(fd: i32) -> Result<Arc<SpinLock<OpenFile>>, u64> {
         .ok_or(crate::errno::sys::ESRCH)?;
     let proc_tmp = thread.lock().process.clone();
     let p = proc_tmp.lock();
-    let file = p.fd_table.get(fd as usize).cloned().flatten();
+    let file = p.files.lock().fd_table.get(fd as usize).cloned().flatten();
     drop(p);
     file.ok_or(crate::errno::sys::EBADF)
 }

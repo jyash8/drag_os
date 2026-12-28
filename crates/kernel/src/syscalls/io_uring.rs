@@ -688,15 +688,15 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> u64 {
     };
     let proc_tmp = t.lock().process.clone(); let mut p = proc_tmp.lock();
     let fd = p
-        .fd_table
+        .files.lock().fd_table
         .iter()
         .position(|e| e.is_none())
-        .unwrap_or(p.fd_table.len());
-    if fd >= p.fd_table.len() {
-        p.fd_table.resize(fd + 1, None);
-        p.fd_cloexec.resize(fd + 1, false);
+        .unwrap_or(p.files.lock().fd_table.len());
+    if fd >= p.files.lock().fd_table.len() {
+        p.files.lock().fd_table.resize(fd + 1, None);
+        p.files.lock().fd_cloexec.resize(fd + 1, false);
     }
-    p.fd_table[fd] = Some(Arc::new(SpinLock::new(OpenFile {
+    p.files.lock().fd_table[fd] = Some(Arc::new(SpinLock::new(OpenFile {
         vnode: VNode::IoUring { slot },
         flags: IORING_FD_FLAG,
         path: alloc::string::String::from("io_uring"),
@@ -744,7 +744,7 @@ pub(super) fn is_ring_fd(fd: usize) -> bool {
         None => return false,
     };
     let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-    match p.fd_table.get(fd).cloned().flatten() {
+    match p.files.lock().fd_table.get(fd).cloned().flatten() {
         Some(of) => of.lock().flags & IORING_FD_FLAG != 0,
         None => false,
     }
@@ -754,7 +754,7 @@ pub(super) fn is_ring_fd(fd: usize) -> bool {
 fn ring_from_fd(fd: usize) -> Option<Arc<RingContext>> {
     let t = crate::tasks::current_thread()?;
     let proc_tmp = t.lock().process.clone(); let p = proc_tmp.lock();
-    let open = p.fd_table.get(fd).cloned().flatten()?;
+    let open = p.files.lock().fd_table.get(fd).cloned().flatten()?;
     drop(p);
     let vnode = open.lock().clone_vnode();
     if let VNode::IoUring { slot } = vnode {
@@ -1299,7 +1299,7 @@ fn resolve_open_file(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingCon
         return None;
     }
     let p = owner.lock();
-    let r = p.fd_table.get(target_fd as usize).cloned().flatten();
+    let r = p.files.lock().fd_table.get(target_fd as usize).cloned().flatten();
     r
 }
 
@@ -1452,8 +1452,8 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
             }
             let taken = {
                 let mut po = owner.lock();
-                if (target as usize) < po.fd_table.len() {
-                    po.fd_table[target as usize].take()
+                if (target as usize) < po.files.lock().fd_table.len() {
+                    po.files.lock().fd_table[target as usize].take()
                 } else {
                     None
                 }
@@ -1839,7 +1839,7 @@ fn execute_sqe(owner: &Arc<SpinLock<crate::tasks::Process>>, ctx: &RingContext, 
             }
             {
                 let p = owner.lock();
-                if p.fd_table.get(src as usize).cloned().flatten().is_none() {
+                if p.files.lock().fd_table.get(src as usize).cloned().flatten().is_none() {
                     return EBADF as i64;
                 }
             }
@@ -1874,7 +1874,7 @@ fn open_file_by_num(
         return None;
     }
     let p = owner.lock();
-    p.fd_table.get(fd as usize).cloned().flatten()
+    p.files.lock().fd_table.get(fd as usize).cloned().flatten()
 }
 
 fn fs_node_of(arc: &Arc<SpinLock<OpenFile>>) -> Option<Arc<dyn crate::fs::vfs::FileNode>> {
@@ -2525,7 +2525,7 @@ fn signal_eventfd(ctx: &RingContext) {
     let Some(efd) = efd else { return };
     let open = {
         let p = ctx.owner.lock();
-        p.fd_table.get(efd as usize).cloned().flatten()
+        p.files.lock().fd_table.get(efd as usize).cloned().flatten()
     };
     let Some(open) = open else { return };
     let mut of = open.lock();

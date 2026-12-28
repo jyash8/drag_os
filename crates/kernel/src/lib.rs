@@ -317,7 +317,7 @@ pub fn init(boot_info: *const BootInfo) {
     #[cfg(feature = "oracle-vmwgfx")]
     {
         let rc = crate::linuxkpi::vmwgfx::register();
-        crate::tprintln!("[linuxkpi] vmwgfx register rc={rc}");
+        crate::dprintln!("[linuxkpi] vmwgfx register rc={rc}");
     }
 
     // Scan PCI bus to discover VirtIO-GPU, block devices, audio, xHCI

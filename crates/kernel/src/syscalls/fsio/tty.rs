@@ -379,7 +379,7 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
     let arc_opt = {
         if let Some(proc) = crate::tasks::current_process() {
             let p = proc.lock();
-            p.fd_table.get(fd).cloned().flatten()
+            p.files.lock().fd_table.get(fd).cloned().flatten()
         } else {
             None
         }
@@ -746,16 +746,19 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
             None => return super::EBADF,
         };
         let proc_tmp = thread.lock().process.clone(); let mut p = proc_tmp.lock();
-        for (i, slot) in p.fd_table.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(slave);
-                p.fd_cloexec[i] = cloexec;
-                return i as u64;
+        {
+            let mut files = p.files.lock();
+            for i in 0..files.fd_table.len() {
+                if files.fd_table[i].is_none() {
+                    files.fd_table[i] = Some(slave.clone());
+                    files.fd_cloexec[i] = cloexec;
+                    return i as u64;
+                }
             }
         }
-        p.fd_table.push(Some(slave));
-        p.fd_cloexec.push(cloexec);
-        return (p.fd_table.len() - 1) as u64;
+        p.files.lock().fd_table.push(Some(slave));
+        p.files.lock().fd_cloexec.push(cloexec);
+        return (p.files.lock().fd_table.len() - 1) as u64;
     }
     // TIOCPKT = 0x5420 / TIOCGPKT = 0x80045438
     if cmd == 0x5420 || cmd == 0x80045438 {
@@ -788,7 +791,8 @@ fn current_tty_vt_of(fd: usize) -> Option<u16> {
     let t = crate::tasks::current_thread()?;
     let proc_arc = t.lock().process.clone();
     let proc = proc_arc.lock();
-    let f = proc.fd_table.get(fd)?.as_ref()?;
+    let files_guard = proc.files.lock();
+    let f = files_guard.fd_table.get(fd)?.as_ref()?;
     let g = f.lock();
     match &g.vnode {
         VNode::TtyDevice { vt } => Some(if *vt == 0 {

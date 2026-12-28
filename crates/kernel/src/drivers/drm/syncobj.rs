@@ -302,7 +302,7 @@ fn eventfd_state(fd: i32) -> Option<Arc<SpinLock<EventFdState>>> {
     let t = crate::tasks::current_thread()?;
     let proc = t.lock().process.clone();
     let p = proc.lock();
-    let of = p.fd_table.get(fd as usize)?.clone()?;
+    let of = p.files.lock().fd_table.get(fd as usize)?.clone()?;
     // Bound the guard: never lock in a match scrutinee (AGENTS §16.12).
     let of = of.lock();
     match &of.vnode {

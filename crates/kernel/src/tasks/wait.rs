@@ -476,7 +476,7 @@ pub(crate) fn dump_thread_states(reason: &str) {
             let Some(g) = p.try_lock() else { continue };
             let pid = g.pid;
             let mut out: Vec<String> = Vec::new();
-            for (i, slot) in g.fd_table.iter().enumerate() {
+            for (i, slot) in g.files.lock().fd_table.iter().enumerate() {
                 let Some(of) = slot else { continue };
                 let d = match of.try_lock() {
                     None => "<busy>".to_string(),

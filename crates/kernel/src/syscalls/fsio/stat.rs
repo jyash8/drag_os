@@ -341,8 +341,8 @@ pub(crate) fn fstat_internal(fd: usize, st: &mut Stat) -> u64 {
     };
     let arc_opt = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        if fd < p.fd_table.len() {
-            p.fd_table[fd].clone()
+        if fd < p.files.lock().fd_table.len() {
+            p.files.lock().fd_table[fd].clone()
         } else {
             None
         }
@@ -552,8 +552,8 @@ pub(crate) fn sys_fstatfs(fd: usize, buf_ptr: *mut Statfs) -> u64 {
     };
     let file_opt = {
         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-        if fd < p.fd_table.len() {
-            p.fd_table[fd].clone()
+        if fd < p.files.lock().fd_table.len() {
+            p.files.lock().fd_table[fd].clone()
         } else {
             None
         }

@@ -144,7 +144,7 @@ pub fn sys_finit_module(fd: i32, _uargs: u64, _flags: i32) -> u64 {
         if p.euid != 0 {
             return EPERM;
         }
-        let Some(slot) = p.fd_table.get(fd as usize).cloned().flatten() else {
+        let Some(slot) = p.files.lock().fd_table.get(fd as usize).cloned().flatten() else {
             return EBADF;
         };
         (p.pid, slot)

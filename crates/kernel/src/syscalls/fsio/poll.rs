@@ -152,12 +152,12 @@ fn poll_core(fds: &mut [PollFd], timeout: i32, mask_override: Option<u64>) -> u6
             } else {
                 let vnode_opt = {
                     let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                    p.fd_table.get(efd).cloned().flatten()
+                    p.files.lock().fd_table.get(efd).cloned().flatten()
                 };
                  match vnode_opt {
                     None => {
                         let fd0_slot_empty =
-                            efd == 0 && crate::tasks::thread_process(&thread).lock().fd_table.first().cloned().flatten().is_none();
+                            efd == 0 && crate::tasks::thread_process(&thread).lock().files.lock().fd_table.first().cloned().flatten().is_none();
                         if fd0_slot_empty {
                             if entry.events & POLLIN != 0 {
                                 watch_stdin = true;

@@ -39,7 +39,7 @@ pub fn fence_from_fd(fd: i32) -> Option<Arc<DmaFence>> {
     let t = crate::tasks::current_thread()?;
     let proc = t.lock().process.clone();
     let p = proc.lock();
-    let of = p.fd_table.get(fd as usize)?.clone()?;
+    let of = p.files.lock().fd_table.get(fd as usize)?.clone()?;
     match &of.lock().vnode {
         VNode::SyncFile { fence } => Some(fence.clone()),
         _ => None,
@@ -54,7 +54,7 @@ pub fn syncobj_from_fd(fd: i32) -> Option<Arc<crate::sync::spinlock::SpinLock<cr
     let t = crate::tasks::current_thread()?;
     let proc = t.lock().process.clone();
     let p = proc.lock();
-    let of = p.fd_table.get(fd as usize)?.clone()?;
+    let of = p.files.lock().fd_table.get(fd as usize)?.clone()?;
     match &of.lock().vnode {
         VNode::SyncObjFile { obj } => Some(obj.clone()),
         _ => None,

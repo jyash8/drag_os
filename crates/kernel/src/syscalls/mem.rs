@@ -1624,7 +1624,7 @@ pub(super) fn sys_cachestat(fd: u32, range_ptr: u64, cstat_ptr: u64, flags: u32)
     }
     // Resolve the fd under process.lock, then inspect the vnode only after
     // dropping it (no OpenFile lock nested inside process.lock here).
-    let of = match with_current_process(|p| p.fd_table.get(fd as usize).cloned().flatten()) {
+    let of = match with_current_process(|p| p.files.lock().fd_table.get(fd as usize).cloned().flatten()) {
         Some(f) => f,
         None => return EBADF,
     };

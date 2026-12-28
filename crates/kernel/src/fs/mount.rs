@@ -679,7 +679,7 @@ impl Mount {
                             None => return MountResolve::NotFound,
                         };
                         let proc_tmp = thread.lock().process.clone(); let p = proc_tmp.lock();
-                        if let Some(Some(slot)) = p.fd_table.get(*fd) {
+                        if let Some(Some(slot)) = p.files.lock().fd_table.get(*fd) {
                             let vnode = slot.lock().clone_vnode();
                             MountResolve::Found(vnode)
                         } else {

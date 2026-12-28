@@ -59,7 +59,7 @@ fn openfile_from_fd(fd: u32) -> Option<alloc::sync::Arc<SpinLock<OpenFile>>> {
     let t = crate::tasks::current_thread()?;
     let proc = t.lock().process.clone();
     let p = proc.lock();
-    p.fd_table.get(fd as usize)?.clone()
+    p.files.lock().fd_table.get(fd as usize)?.clone()
 }
 
 /// Full POSIX mmap signature: `mmap(addr, len, prot, flags, fd, offset)`.
