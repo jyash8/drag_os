@@ -1700,6 +1700,7 @@ pub(super) fn sys_futex_waitv(
 
 pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
     const PR_SET_NAME: i32 = 15;
+    const PR_GET_NAME: i32 = 16;
     const PR_SET_SECCOMP: i32 = 22;
     // PR_GET_SECCOMP is 21. It was 23, which is PR_CAPBSET_READ, so every
     // capbset query silently answered with the seccomp-filter count.
@@ -1722,6 +1723,10 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
             if !validate_user_read_range(arg2, 16) {
                 return super::EFAULT;
             }
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
             let mut name = [0u8; 16];
             let mut i = 0;
             while i < 15 {
@@ -1729,6 +1734,24 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, arg3: u64, _arg4: u64, _arg5: u6
                 if b == 0 { break; }
                 name[i] = b;
                 i += 1;
+            }
+            thread.lock().name = name;
+            crate::tasks::set_current_thread(Some(thread));
+            return 0;
+        }
+        PR_GET_NAME => {
+            // PR_GET_NAME
+            if !validate_user_write_range(arg2, 16) {
+                return super::EFAULT;
+            }
+            let thread = match crate::tasks::current_thread() {
+                Some(t) => t,
+                None => return super::ESRCH,
+            };
+            let name = thread.lock().name;
+            crate::tasks::set_current_thread(Some(thread));
+            unsafe {
+                core::ptr::copy_nonoverlapping(name.as_ptr(), arg2 as *mut u8, 16);
             }
             return 0;
         }

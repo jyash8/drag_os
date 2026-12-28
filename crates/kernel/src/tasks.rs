@@ -1459,6 +1459,7 @@ pub type ThreadHandle = alloc::sync::Arc<SpinLock<Thread>>;
 
 pub struct Thread {
     pub id: u64,
+    pub name: [u8; 16],
     pub process: Arc<SpinLock<Process>>, // Multiple threads can share one process
     /// A PTRACE_SINGLESTEP resume is pending: arm RFLAGS.TF on the next
     /// user-return frame (consumed by resume_with_signals).
@@ -1652,6 +1653,7 @@ impl Clone for Thread {
     fn clone(&self) -> Thread {
         Thread {
             id: self.id,
+            name: self.name,
             process: self.process.clone(),
             ptrace_single_step: false, // fresh thread: never inherit a pending step
             dr: [0; 5], // clone: debug registers are per-thread, never inherited
@@ -1779,6 +1781,7 @@ impl Thread {
         }
         Self {
             id,
+            name: [0; 16],
             process,
             ptrace_single_step: false,
             dr: [0; 5],
