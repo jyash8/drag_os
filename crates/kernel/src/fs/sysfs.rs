@@ -484,6 +484,18 @@ fn gen_energy_now() -> alloc::vec::Vec<u8> {
 fn gen_battery_present() -> alloc::vec::Vec<u8> {
     b"1\n".to_vec()
 }
+fn gen_battery_model() -> alloc::vec::Vec<u8> {
+    b"DragOS Battery\n".to_vec()
+}
+fn gen_battery_manufacturer() -> alloc::vec::Vec<u8> {
+    b"DragOS\n".to_vec()
+}
+fn gen_battery_technology() -> alloc::vec::Vec<u8> {
+    b"Li-ion\n".to_vec()
+}
+fn gen_battery_cycle_count() -> alloc::vec::Vec<u8> {
+    b"0\n".to_vec()
+}
 fn gen_battery_type() -> alloc::vec::Vec<u8> {
     b"Battery\n".to_vec()
 }
@@ -897,6 +909,10 @@ pub fn root() -> Arc<dyn FileNode> {
                             ("current_now", dynfile(gen_battery_current)),
                             ("power_now", dynfile(gen_power_now)),
                             ("energy_now", dynfile(gen_energy_now)),
+                            ("model_name", dynfile(gen_battery_model)),
+                            ("manufacturer", dynfile(gen_battery_manufacturer)),
+                            ("technology", dynfile(gen_battery_technology)),
+                            ("cycle_count", dynfile(gen_battery_cycle_count)),
                         ]),
                     ),
                 ]),
