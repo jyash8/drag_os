@@ -515,6 +515,22 @@ fn decode_report(layout: &ReportLayout, minor: usize, report: &[u8], max_len: us
                     // Contact count (informational; stored, no event).
                     let _ = raw_i;
                 }
+                (0x0d, 0x51) => {
+                    // Contact identifier (multi-touch). Emit as a separate
+                    // event on a high code so userspace can track contacts.
+                    push_event(minor, 0x03 /* EV_ABS */, 47 /* ABS_MT_SLOT */, raw_i);
+                    any = true;
+                }
+                (0x0d, 0x44) => {
+                    // In-range (touch active). Treat as a button.
+                    push_event(minor, 0x01 /* EV_KEY */, 330 /* BTN_TOUCH */, if raw_i != 0 { 1 } else { 0 });
+                    any = true;
+                }
+                (0x0d, 0x45) => {
+                    // Touch (contact present).
+                    push_event(minor, 0x01 /* EV_KEY */, 330 /* BTN_TOUCH */, if raw_i != 0 { 1 } else { 0 });
+                    any = true;
+                }
                 (0x0d, 0x30) => {
                     // Digitizer tip switch -> primary button.
                     push_event(minor, 0x01 /* EV_KEY */, 272, if raw_i != 0 { 1 } else { 0 });
