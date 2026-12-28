@@ -496,6 +496,11 @@ fn decode_report(layout: &ReportLayout, minor: usize, report: &[u8], max_len: us
                     }
                     any = true;
                 }
+                (0x01, 0x38) => {
+                    // Scroll wheel (relative).
+                    push_event(minor, 0x02 /* EV_REL */, 8 /* REL_WHEEL */, raw_i);
+                    any = true;
+                }
                 (0x09, 1..=3) => {
                     let code = match field.usage {
                         1 => 272, // BTN_LEFT

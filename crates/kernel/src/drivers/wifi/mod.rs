@@ -191,6 +191,49 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
+/// APM / MAC-access handshake (iwlwifi transport, step 1).
+///
+/// Performs the documented GP_CNTRL handshake: wait for the MAC clock,
+/// request MAC access, wait for init-done, then release. Uses only the
+/// GP_CNTRL bits already decoded by [`csr`]. Returns `EOPNOTSUPP` until
+/// the remaining transport (FH DMA, firmware load, ALIVE) exists, so
+/// callers never observe a half-initialised device. The handshake is
+/// deliberately not wired into [`open`]: it is exposed for bring-up and
+/// testing only.
+pub fn apm_init(csr: &csr::Csr) -> Result<(), Errno> {
+    // 1. MAC clock must be ready before any access.
+    let gp = csr.read(csr::REG_GP_CNTRL);
+    if gp & csr::GP_CNTRL_MAC_CLOCK_READY == 0 {
+        return Err(EOPNOTSUPP);
+    }
+    // 2. Request MAC access.
+    csr.write(csr::REG_GP_CNTRL, gp | csr::GP_CNTRL_MAC_ACCESS_REQ);
+    // 3. Wait for init-done (bounded).
+    let mut spins = 0u32;
+    while spins < 1_000_000 {
+        let v = csr.read(csr::REG_GP_CNTRL);
+        if v & csr::GP_CNTRL_INIT_DONE != 0 {
+            break;
+        }
+        if v & csr::GP_CNTRL_GOING_TO_SLEEP != 0 {
+            // Release and report unsupported.
+            csr.write(csr::REG_GP_CNTRL, v & !csr::GP_CNTRL_MAC_ACCESS_REQ);
+            return Err(EOPNOTSUPP);
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    }
+    let final_v = csr.read(csr::REG_GP_CNTRL);
+    // 4. Release MAC access.
+    csr.write(csr::REG_GP_CNTRL, final_v & !csr::GP_CNTRL_MAC_ACCESS_REQ);
+    if final_v & csr::GP_CNTRL_INIT_DONE == 0 {
+        return Err(EOPNOTSUPP);
+    }
+    // Transport beyond this point (FH DMA, firmware, ALIVE) is not
+    // implemented, so honestly refuse to claim the device is up.
+    Err(EOPNOTSUPP)
+}
+
 /// The interface MAC, once known. `None` until firmware/NVM reads it.
 pub fn mac() -> Option<[u8; 6]> {
     let guard = DEVICE.lock();

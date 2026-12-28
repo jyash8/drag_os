@@ -465,6 +465,12 @@ fn gen_lid_state() -> alloc::vec::Vec<u8> {
     // 1 = open, 0 = closed (matches ACPI _LID return).
     alloc::format!("{}\n", acpi_ec::lid_state()).into_bytes()
 }
+fn gen_backlight_brightness() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::backlight_brightness()).into_bytes()
+}
+fn gen_backlight_max() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::backlight_max()).into_bytes()
+}
 
 fn net_iface(
     addr: &str,
@@ -772,6 +778,19 @@ pub fn root() -> Arc<dyn FileNode> {
                     (
                         "lid0",
                         dir(vec![("state", dynfile(gen_lid_state))]),
+                    ),
+                ]),
+            ),
+            (
+                "backlight",
+                dir(vec![
+                    (
+                        "acpi_video0",
+                        dir(vec![
+                            ("brightness", dynfile(gen_backlight_brightness)),
+                            ("max_brightness", dynfile(gen_backlight_max)),
+                            ("actual_brightness", dynfile(gen_backlight_brightness)),
+                        ]),
                     ),
                 ]),
             ),

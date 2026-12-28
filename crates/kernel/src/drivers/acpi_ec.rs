@@ -7,7 +7,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::ToString;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use crate::arch::x86_64::acpi::DragAcpiHandler;
 use crate::arch::x86_64::port::Port;
@@ -22,11 +22,20 @@ static BATTERY_VOLTAGE: AtomicU32 = AtomicU32::new(0);
 static THERMAL_TEMP: AtomicI32 = AtomicI32::new(0);
 static LID_STATE: AtomicU8 = AtomicU8::new(1);
 static LAST_QUERY: AtomicU8 = AtomicU8::new(0);
+static EC_SCI_GSI: AtomicU32 = AtomicU32::new(u32::MAX);
+static EC_SCI_ROUTED: AtomicBool = AtomicBool::new(false);
+static EC_SCI_DIRTY: AtomicBool = AtomicBool::new(false);
+static EC_SCI_DEV_ID: u8 = 0;
+static EC_SCI_LOCK: crate::sync::spinlock::SpinLock<()> =
+    crate::sync::spinlock::SpinLock::named("EC_SCI", ());
 static LAST_POLL_TICK: AtomicU32 = AtomicU32::new(0);
 
 static BATTERY_PATH: crate::sync::spinlock::SpinLock<Option<alloc::string::String>> = crate::sync::spinlock::SpinLock::new(None);
 static THERMAL_PATH: crate::sync::spinlock::SpinLock<Option<alloc::string::String>> = crate::sync::spinlock::SpinLock::new(None);
 static LID_PATH: crate::sync::spinlock::SpinLock<Option<alloc::string::String>> = crate::sync::spinlock::SpinLock::new(None);
+static BACKLIGHT_PATH: crate::sync::spinlock::SpinLock<Option<alloc::string::String>> = crate::sync::spinlock::SpinLock::new(None);
+static BACKLIGHT_BRIGHTNESS: AtomicU32 = AtomicU32::new(0);
+static BACKLIGHT_MAX: AtomicU32 = AtomicU32::new(100);
 static EC_PATH: crate::sync::spinlock::SpinLock<Option<alloc::string::String>> = crate::sync::spinlock::SpinLock::new(None);
 
 fn wait_ibf() {
@@ -70,6 +79,63 @@ pub fn ec_query() -> u8 {
     unsafe { Port::<u8>::new(EC_CMD).write(0x84); }
     wait_obf();
     unsafe { Port::<u8>::new(EC_DATA).read() }
+}
+
+/// Read the SCI interrupt GSI from the FADT (if ACPI tables are up).
+fn fadt_sci_gsi() -> Option<u32> {
+    let tables = unsafe { (*core::ptr::addr_of!(crate::arch::x86_64::acpi::ACPI_TABLES)).as_ref()? };
+    let fadt = tables.find_table::<acpi::sdt::fadt::Fadt>()?;
+    Some(u32::from(fadt.sci_interrupt))
+}
+
+extern "C" fn ec_sci_handler(_irq: core::ffi::c_int, _dev_id: *mut core::ffi::c_void) -> core::ffi::c_int {
+    EC_SCI_DIRTY.store(true, Ordering::Release);
+    crate::linuxkpi::irq::IRQ_HANDLED
+}
+
+/// Route the EC SCI line to a free KPI vector. Returns true on success.
+/// Polling remains the fallback when no line or vector is available.
+pub fn route_sci() -> bool {
+    if EC_SCI_ROUTED.load(Ordering::Acquire) {
+        return true;
+    }
+    let gsi = match fadt_sci_gsi() {
+        Some(g) if g != 0 && g != u32::MAX => g,
+        _ => return false,
+    };
+    EC_SCI_GSI.store(gsi, Ordering::Relaxed);
+    if !crate::arch::x86_64::ioapic::init_ioapic() {
+        return false;
+    }
+    let _guard = EC_SCI_LOCK.lock();
+    if EC_SCI_ROUTED.load(Ordering::Acquire) {
+        return true;
+    }
+    let maxr = crate::arch::x86_64::ioapic::ioapic_max_redirection_entries();
+    if gsi >= maxr {
+        return false;
+    }
+    let current = crate::arch::x86_64::ioapic::ioapic_get_redirection(gsi as u8);
+    if !current.masked && current.vector != 0 {
+        return false;
+    }
+    let Some(vector) = crate::linuxkpi::irq::alloc_irq_vector() else {
+        return false;
+    };
+    let dev_id = core::ptr::addr_of!(EC_SCI_DEV_ID) as *mut core::ffi::c_void;
+    let rc = crate::linuxkpi::irq::request_irq(
+        vector,
+        Some(ec_sci_handler),
+        0,
+        b"acpi-ec\0".as_ptr() as *const core::ffi::c_char,
+        dev_id,
+    );
+    if rc != 0 {
+        crate::linuxkpi::irq::free_irq_vector(vector);
+        return false;
+    }
+    EC_SCI_ROUTED.store(true, Ordering::Release);
+    true
 }
 
 fn dsdt_bytes() -> Option<&'static [u8]> {
@@ -116,6 +182,9 @@ pub fn init() {
     if let Some(p) = find_method_path(dsdt, "_LID") {
         *LID_PATH.lock() = Some(p);
     }
+    if let Some(p) = find_method_path(dsdt, "_BCL") {
+        *BACKLIGHT_PATH.lock() = Some(p);
+    }
     // EC device usually has _HID "PNP0C09"; fall back to a device with _Q00.
     if let Some(p) = find_method_path(dsdt, "_Q00") {
         // Strip the method name to get the device scope.
@@ -129,6 +198,7 @@ pub fn init() {
         LID_PATH.lock().clone(),
         EC_PATH.lock().clone()
     );
+    let _ = route_sci();
 }
 
 fn eval_method(dsdt: &[u8], path: &str, method: &str) -> Option<aml::AmlValue> {
@@ -143,9 +213,10 @@ fn eval_method(dsdt: &[u8], path: &str, method: &str) -> Option<aml::AmlValue> {
 }
 
 pub fn poll() {
+    let dirty = EC_SCI_DIRTY.swap(false, Ordering::AcqRel);
     let now = crate::time::TICKS.load(Ordering::Relaxed) as u32;
     let last = LAST_POLL_TICK.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 50 {
+    if !dirty && now.saturating_sub(last) < 50 {
         return;
     }
     LAST_POLL_TICK.store(now, Ordering::Relaxed);
@@ -194,6 +265,30 @@ pub fn poll() {
             LID_STATE.store(v as u8, Ordering::Relaxed);
         }
     }
+
+    if let Some(path) = BACKLIGHT_PATH.lock().clone() {
+        // _BQC returns the current brightness level (if supported).
+        if let Some(aml::AmlValue::Integer(v)) = eval_method(&dsdt, &path, "_BQC") {
+            BACKLIGHT_BRIGHTNESS.store(v as u32, Ordering::Relaxed);
+        }
+        // _BCL returns a package of supported levels; take the max as the
+        // upper bound when present.
+        if let Some(aml::AmlValue::Package(pkg)) = eval_method(&dsdt, &path, "_BCL") {
+            let mut max = 0u32;
+            let mut i = 0usize;
+            while i < pkg.len() {
+                if let Some(aml::AmlValue::Integer(n)) = pkg.get(i) {
+                    if *n as u32 > max {
+                        max = *n as u32;
+                    }
+                }
+                i += 1;
+            }
+            if max > 0 {
+                BACKLIGHT_MAX.store(max, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 pub fn battery_state() -> u32 { BATTERY_STATE.load(Ordering::Relaxed) }
@@ -203,3 +298,7 @@ pub fn battery_voltage() -> u32 { BATTERY_VOLTAGE.load(Ordering::Relaxed) }
 pub fn thermal_temp() -> i32 { THERMAL_TEMP.load(Ordering::Relaxed) }
 pub fn lid_state() -> u8 { LID_STATE.load(Ordering::Relaxed) }
 pub fn last_query() -> u8 { LAST_QUERY.load(Ordering::Relaxed) }
+pub fn backlight_brightness() -> u32 { BACKLIGHT_BRIGHTNESS.load(Ordering::Relaxed) }
+pub fn backlight_max() -> u32 { BACKLIGHT_MAX.load(Ordering::Relaxed) }
+pub fn sci_dirty() -> bool { EC_SCI_DIRTY.swap(false, Ordering::AcqRel) }
+pub fn sci_routed() -> bool { EC_SCI_ROUTED.load(Ordering::Acquire) }
