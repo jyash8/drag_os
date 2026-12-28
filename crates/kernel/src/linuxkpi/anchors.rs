@@ -127,7 +127,7 @@ use super::workqueue::{WorkStruct, WorkqueueStruct};
 /// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
 /// `jiffies` and `system_state` statics. Keep in sync with the table
 /// below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 375;
+pub const KPI_ANCHOR_COUNT: usize = 377;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -607,6 +607,8 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::drm::ttm::ttm_bo_kmap as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, usize, usize, *mut super::drm::ttm::TtmBoKmapObj) -> c_int) as *const (),
     (super::drm::ttm::ttm_bo_kunmap as extern "C" fn(*mut super::drm::ttm::TtmBoKmapObj)) as *const (),
     (super::drm::ttm::ttm_bo_wait as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, bool, bool) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_get as extern "C" fn(*mut super::drm::ttm::TtmBufferObject) -> *mut super::drm::ttm::TtmBufferObject) as *const (),
+    (super::drm::ttm::ttm_bo_wait_ctx as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut super::drm::ttm::TtmOperationCtx) -> c_int) as *const (),
     (super::drm::ttm::ttm_bo_move_to_lru_tail as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
     (super::drm::ttm::ttm_resource_manager_evict_all as extern "C" fn(*mut super::drm::ttm::TtmDevice, u32) -> c_int) as *const (),
     // --- drm/dma_fence.rs (include/linux/dma-fence.h, dma-resv.h)

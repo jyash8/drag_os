@@ -4,11 +4,15 @@
 
 #include <drm/drm_device.h>
 
+struct dma_resv;
+
 struct drm_gem_object {
     struct kref refcount;
     struct drm_device *dev;
     size_t size;
     u32 handle_count;
+    u32 _pad;
+    struct dma_resv *resv;
 };
 
 int drm_gem_private_object_init(struct drm_device *dev, struct drm_gem_object *obj, size_t size);

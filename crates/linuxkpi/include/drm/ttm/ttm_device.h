@@ -20,6 +20,7 @@ struct ttm_resource_manager {
     u64 size;
     u64 usage;
     struct ttm_range_man_state *state;
+    const void *func;
 };
 
 struct ttm_resource {
@@ -54,7 +55,7 @@ struct ttm_device {
     u8 _pad[6];
 };
 
-_Static_assert(sizeof(struct ttm_resource_manager) == 32, "ttm_resource_manager size mismatch");
+_Static_assert(sizeof(struct ttm_resource_manager) == 40, "ttm_resource_manager size mismatch");
 _Static_assert(sizeof(struct ttm_resource) == 48, "ttm_resource size mismatch");
 _Static_assert(sizeof(struct ttm_device_funcs) == 40, "ttm_device_funcs size mismatch");
 _Static_assert(sizeof(struct ttm_device) == 96, "ttm_device size mismatch");

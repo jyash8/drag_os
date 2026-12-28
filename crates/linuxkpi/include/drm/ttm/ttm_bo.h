@@ -24,6 +24,12 @@ struct ttm_operation_ctx {
     u64 bytes_moved;
 };
 
+#ifndef TTM_MAX_BO_PRIORITY
+#define TTM_MAX_BO_PRIORITY 4U
+#endif
+
+struct ttm_tt;
+
 struct ttm_buffer_object {
     struct drm_gem_object base;
     struct ttm_device *bdev;
@@ -43,7 +49,9 @@ struct ttm_buffer_object {
     void (*destroy)(struct ttm_buffer_object *bo);
     struct dma_resv *resv;
     bool owns_resv;
-    u8 _pad_resv[7];
+    u8 _pad_resv[3];
+    u32 priority;
+    struct ttm_tt *ttm;
 };
 
 struct ttm_bo_kmap_obj {
@@ -77,7 +85,11 @@ int ttm_bo_kmap(struct ttm_buffer_object *bo,
                 size_t num_pages,
                 struct ttm_bo_kmap_obj *map);
 void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map);
+struct ttm_buffer_object *ttm_bo_get(struct ttm_buffer_object *bo);
+int ttm_bo_wait_ctx(struct ttm_buffer_object *bo, struct ttm_operation_ctx *ctx);
+#ifndef TTM_NO_DECL_BO_WAIT
 int ttm_bo_wait(struct ttm_buffer_object *bo, bool interruptible, bool no_wait);
+#endif
 void ttm_bo_move_to_lru_tail(struct ttm_buffer_object *bo);
 int ttm_resource_manager_evict_all(struct ttm_device *bdev, u32 mem_type);
 

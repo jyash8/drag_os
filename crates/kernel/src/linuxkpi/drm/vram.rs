@@ -71,6 +71,8 @@ pub extern "C" fn drm_gem_vram_create(
             dev: core::ptr::null_mut(),
             size: 0,
             handle_count: AtomicU32::new(0),
+            _pad: 0,
+            resv: core::ptr::null_mut(),
         },
         offset,
         pin_count: AtomicU32::new(0),

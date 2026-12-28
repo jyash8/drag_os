@@ -19,6 +19,8 @@ pub struct DrmGemObject {
     pub dev: *mut DrmDevice,
     pub size: usize,
     pub handle_count: AtomicU32,
+    pub _pad: u32,
+    pub resv: *mut crate::linuxkpi::drm::dma_fence::DmaResv,
 }
 
 // SAFETY: `DrmGemObject` uses atomic refcount and handle_count.
@@ -98,6 +100,8 @@ pub extern "C" fn drm_gem_private_object_init(
         (*obj).dev = dev;
         (*obj).size = size;
         (*obj).handle_count = AtomicU32::new(0);
+        (*obj)._pad = 0;
+        (*obj).resv = core::ptr::null_mut();
         kref_init(&mut (*obj).refcount);
     }
     0

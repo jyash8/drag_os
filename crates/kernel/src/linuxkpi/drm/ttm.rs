@@ -42,6 +42,7 @@ pub const TTM_PL_FLAG_CONTIGUOUS: u32 = 1 << 0;
 pub const TTM_PL_FLAG_TOPDOWN: u32 = 1 << 1;
 pub const TTM_PL_FLAG_DESIRED: u32 = 1 << 2;
 pub const TTM_PL_FLAG_FALLBACK: u32 = 1 << 3;
+pub const TTM_MAX_BO_PRIORITY: u32 = 4;
 
 // Linux `enum ttm_bo_type`.
 pub const TTM_BO_TYPE_DEVICE: u32 = 0;
@@ -187,6 +188,7 @@ pub struct TtmResourceManager {
     pub size: u64,
     pub usage: AtomicU64,
     pub state: *mut TtmRangeManState,
+    pub func: *const c_void,
 }
 
 // SAFETY: `state` wraps a leaf `SpinLock<RangeAllocator>`; `usage` is atomic.
@@ -260,7 +262,9 @@ pub struct TtmBufferObject {
     pub destroy: Option<extern "C" fn(*mut TtmBufferObject)>,
     pub resv: *mut DmaResv,
     pub owns_resv: bool,
-    pub _pad_resv: [u8; 7],
+    pub _pad_resv: [u8; 3],
+    pub priority: u32,
+    pub ttm: *mut c_void,
 }
 
 // SAFETY: embedded `DrmGemObject` uses atomic refcounting; pin/kmap counts are atomic.
@@ -281,7 +285,7 @@ const _: () = {
     assert!(core::mem::size_of::<TtmPlace>() == 16);
     assert!(core::mem::size_of::<TtmPlacement>() == 16);
     assert!(core::mem::size_of::<TtmOperationCtx>() == 16);
-    assert!(core::mem::size_of::<TtmResourceManager>() == 32);
+    assert!(core::mem::size_of::<TtmResourceManager>() == 40);
     assert!(core::mem::size_of::<TtmResource>() == 48);
     assert!(core::mem::size_of::<TtmDeviceFuncs>() == 40);
     assert!(core::mem::size_of::<TtmDevice>() == 96);
@@ -393,6 +397,7 @@ pub extern "C" fn ttm_range_man_init(
         size: pages.saturating_mul(PAGE_SIZE as u64),
         usage: AtomicU64::new(0),
         state,
+        func: core::ptr::null(),
     }));
     // SAFETY: `bdev` is valid and `mem_type < TTM_NUM_MEM_TYPES`.
     unsafe {
@@ -854,7 +859,9 @@ pub extern "C" fn ttm_bo_init_validate(
         } else {
             (*bo).owns_resv = false;
         }
-        (*bo)._pad_resv = [0; 7];
+        (*bo)._pad_resv = [0; 3];
+        (*bo).priority = 0;
+        (*bo).ttm = core::ptr::null_mut();
         if (*bo).base.refcount.refcount.load(Ordering::Relaxed) == 0 && !req_dev.is_null() {
             let _ = drm_gem_object_init(req_dev, &mut (*bo).base, bsize);
         } else {
@@ -1044,4 +1051,30 @@ pub extern "C" fn ttm_bo_wait(
     }
     let rem = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_WRITE, interruptible, 100_000);
     if rem <= 0 { -16 } else { 0 }
+}
+
+/// Increment reference count on `bo` (Linux v6.12 `ttm_bo_get`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ttm_bo_get(bo: *mut TtmBufferObject) -> *mut TtmBufferObject {
+    if bo.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `base` is at offset 0 of `TtmBufferObject`.
+    unsafe { crate::linuxkpi::drm::gem::drm_gem_object_get(&mut (*bo).base) };
+    bo
+}
+
+/// Wait for pending GPU work on `bo` honoring `ctx` flags (Linux v6.12 `ttm_bo_wait_ctx`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ttm_bo_wait_ctx(
+    bo: *mut TtmBufferObject,
+    ctx: *mut TtmOperationCtx,
+) -> c_int {
+    let (intr, no_wait) = if !ctx.is_null() {
+        // SAFETY: caller provides live `ctx`.
+        unsafe { ((*ctx).interruptible, (*ctx).no_wait_gpu) }
+    } else {
+        (false, false)
+    };
+    ttm_bo_wait(bo, intr, no_wait)
 }
