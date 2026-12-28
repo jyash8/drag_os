@@ -348,7 +348,9 @@ fn build_r8169() {
         .arg("-I")
         .arg(&canonical)
         .arg("-I")
-        .arg(&src);
+        .arg(&src)
+        .arg("-include")
+        .arg("linux/r8169_kpi_ext.h");
         if kernel_target {
             cmd.args([
                 "-m64",

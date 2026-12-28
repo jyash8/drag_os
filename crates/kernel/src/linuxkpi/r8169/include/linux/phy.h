@@ -120,13 +120,11 @@ static inline void phy_mac_interrupt(struct phy_device *p) { (void)p; }
 typedef int phy_interface_t;
 #define PHY_INTERFACE_MODE_MII  1
 #define PHY_INTERFACE_MODE_GMII 2
-static inline struct mii_bus *devm_mdiobus_alloc(struct device *d) { (void)d; return NULL; }
-static inline int devm_mdiobus_register(struct device *d, struct mii_bus *b) { (void)d; (void)b; return 0; }
-static inline struct phy_device *mdiobus_get_phy(struct mii_bus *b, int addr) { (void)b; (void)addr; return NULL; }
+struct mii_bus *devm_mdiobus_alloc(struct device *d);
+int devm_mdiobus_register(struct device *d, struct mii_bus *b);
+struct phy_device *mdiobus_get_phy(struct mii_bus *b, int addr);
 static inline void phy_print_status(struct phy_device *p) { (void)p; }
-static inline int phy_connect_direct(struct net_device *d, struct phy_device *p, void (*h)(struct net_device *), phy_interface_t iface) {
-    (void)d; (void)p; (void)h; (void)iface; return 0;
-}
+int phy_connect_direct(struct net_device *d, struct phy_device *p, void (*h)(struct net_device *), phy_interface_t iface);
 static inline void phy_set_max_speed(struct phy_device *p, u32 max) { (void)p; (void)max; }
 static inline void phy_attached_info(struct phy_device *p) { (void)p; }
 static inline int phy_init_hw(struct phy_device *p) { (void)p; return 0; }

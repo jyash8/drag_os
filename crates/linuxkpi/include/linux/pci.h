@@ -284,9 +284,9 @@ static inline int pci_alloc_irq_vectors(struct pci_dev *d, unsigned int min, uns
     (void)d; (void)min; (void)max; (void)flags; return 1;
 }
 static inline int pci_irq_vector(struct pci_dev *d, unsigned int nr) { (void)nr; return d ? (int)d->irq : 0; }
-static inline int pcim_iomap_regions(struct pci_dev *d, int mask, const char *name) { (void)d; (void)mask; (void)name; return 0; }
-static inline void **pcim_iomap_table(struct pci_dev *d) { (void)d; return NULL; }
-static inline int pcim_set_mwi(struct pci_dev *d) { (void)d; return 0; }
+int pcim_iomap_regions(struct pci_dev *d, int mask, const char *name);
+void **pcim_iomap_table(struct pci_dev *d);
+int pcim_set_mwi(struct pci_dev *d);
 #ifndef PCI_IRQ_ALL_TYPES
 #define PCI_IRQ_INTX      (1 << 0)
 #define PCI_IRQ_MSI       (1 << 1)

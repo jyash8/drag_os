@@ -9,17 +9,22 @@
 //! - [`gem`] — `drm_gem_object` refcounting and per-file handle tables.
 //! - [`modeset`] — `drm_mode_config` and CRTC/plane/encoder/connector/FB IDs.
 //! - [`atomic`] — `drm_atomic_state` transaction lifecycle and commit dispatch.
+//! - [`ttm`] — TTM memory manager (`ttm_device`, range allocator, `ttm_buffer_object`).
+//! - [`sched`] — GPU command-submission scheduler (`drm_gpu_scheduler`, entities, fences).
 //!
 //! # Lock ordering (`AGENTS.md §1`)
 //! All registry locks (`DRM_DEVICES`, per-device `ModeConfig`, per-file handle
-//! tables) are leaf `SpinLock`s. They are never held across driver callbacks
-//! (`load`, `unload`, `release`, `atomic_check`, `atomic_commit`), sleeping
+//! tables, TTM range allocators, scheduler queues) are leaf `SpinLock`s. They
+//! are never held across driver callbacks (`load`, `unload`, `release`,
+//! `atomic_check`, `atomic_commit`, `move`, `run_job`, `free_job`), sleeping
 //! paths, or other kernel locks.
 
 pub mod atomic;
 pub mod gem;
 pub mod helpers;
 pub mod modeset;
+pub mod sched;
+pub mod ttm;
 pub mod vram;
 
 use alloc::boxed::Box;

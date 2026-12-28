@@ -127,7 +127,7 @@ use super::workqueue::{WorkStruct, WorkqueueStruct};
 /// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
 /// `jiffies` and `system_state` statics. Keep in sync with the table
 /// below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 326;
+pub const KPI_ANCHOR_COUNT: usize = 329;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -324,6 +324,11 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::pci::pcim_iomap as extern "C" fn(*mut super::pci::PciDev, c_int, usize) -> *mut c_void)
         as *const (),
     (super::pci::pcim_iounmap as extern "C" fn(*mut super::pci::PciDev, *mut c_void)) as *const (),
+    (super::pci::pcim_iomap_regions
+        as extern "C" fn(*mut super::pci::PciDev, c_int, *const c_char) -> c_int) as *const (),
+    (super::pci::pcim_iomap_table
+        as extern "C" fn(*mut super::pci::PciDev) -> *mut *mut c_void) as *const (),
+    (super::pci::pcim_set_mwi as extern "C" fn(*mut super::pci::PciDev) -> c_int) as *const (),
     // --- io.rs (include/linux/io.h): MMIO accessors, mappings, port I/O
     (super::io::ioremap as extern "C" fn(u64, usize) -> *mut c_void) as *const (),
     (super::io::ioremap_wc as extern "C" fn(u64, usize) -> *mut c_void) as *const (),

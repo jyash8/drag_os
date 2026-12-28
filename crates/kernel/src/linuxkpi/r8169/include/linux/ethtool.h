@@ -312,17 +312,17 @@ int ethtool_op_get_ts_info(struct net_device *dev,
 #endif
 static inline u32 ethtool_op_get_link(struct net_device *dev) { (void)dev; return 0; }
 struct phy_device;
-static inline int phy_ethtool_get_eee(struct phy_device *p, struct ethtool_keee *e) { (void)p; (void)e; return 0; }
-static inline int phy_ethtool_set_eee(struct phy_device *p, struct ethtool_keee *e) { (void)p; (void)e; return 0; }
-static inline void phy_get_pause(struct phy_device *p, bool *tx, bool *rx) { (void)p; if (tx) *tx = false; if (rx) *rx = false; }
-static inline void phy_set_asym_pause(struct phy_device *p, bool rx, bool tx) { (void)p; (void)rx; (void)tx; }
-static inline int phy_ethtool_nway_reset(struct net_device *d) { (void)d; return 0; }
+int phy_ethtool_get_eee(struct phy_device *p, struct ethtool_keee *e);
+int phy_ethtool_set_eee(struct phy_device *p, struct ethtool_keee *e);
+void phy_get_pause(struct phy_device *p, bool *tx, bool *rx);
+void phy_set_asym_pause(struct phy_device *p, bool rx, bool tx);
+int phy_ethtool_nway_reset(struct net_device *d);
 #ifndef ETHTOOL_LINK_MODE_Pause_BIT
 #define ETHTOOL_LINK_MODE_Pause_BIT      13
 #define ETHTOOL_LINK_MODE_Asym_Pause_BIT 14
 #endif
-static inline int phy_ethtool_get_link_ksettings(struct net_device *dev, struct ethtool_link_ksettings *cmd) { (void)dev; (void)cmd; return 0; }
-static inline int phy_ethtool_set_link_ksettings(struct net_device *dev, const struct ethtool_link_ksettings *cmd) { (void)dev; (void)cmd; return 0; }
+int phy_ethtool_get_link_ksettings(struct net_device *dev, struct ethtool_link_ksettings *cmd);
+int phy_ethtool_set_link_ksettings(struct net_device *dev, const struct ethtool_link_ksettings *cmd);
 static inline void linkmode_clear_bit(int nr, unsigned long *addr) { (void)nr; (void)addr; }
 static inline void linkmode_set_bit(int nr, unsigned long *addr) { (void)nr; (void)addr; }
 static inline int linkmode_test_bit(int nr, const unsigned long *addr) { (void)nr; (void)addr; return 0; }

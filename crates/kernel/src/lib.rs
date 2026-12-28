@@ -307,6 +307,12 @@ pub fn init(boot_info: *const BootInfo) {
         crate::tprintln!("[linuxkpi] vboxvideo register rc={rc}");
     }
 
+    #[cfg(feature = "oracle-r8169")]
+    {
+        let rc = crate::linuxkpi::r8169::register();
+        crate::tprintln!("[linuxkpi] r8169 register rc={rc}");
+    }
+
     // Scan PCI bus to discover VirtIO-GPU, block devices, audio, xHCI
     crate::arch::x86_64::pci::init();
 

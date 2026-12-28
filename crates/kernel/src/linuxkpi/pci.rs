@@ -941,6 +941,92 @@ pub extern "C" fn pcim_iounmap(_pdev: *mut PciDev, addr: *mut c_void) {
     iounmap(addr)
 }
 
+/// Per-device BAR mapping tables returned by `pcim_iomap_table`.
+/// Key is the live PciDev address; value is a leaked `[*mut c_void; 6]`.
+static PCIM_IOMAP_TABLES: SpinLock<Vec<(usize, usize)>> =
+    SpinLock::named("KPI_PCIM_MAP", Vec::new());
+
+/// `int pcim_iomap_regions(struct pci_dev *pdev, int mask, const char *name)`
+/// (pci.h) — claim and map every memory BAR selected by `mask`. Returns 0
+/// on success or a negative errno; all claims/mappings are rolled back on
+/// failure. The mapping table is exposed through `pcim_iomap_table`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pcim_iomap_regions(
+    pdev: *mut PciDev,
+    mask: c_int,
+    name: *const c_char,
+) -> c_int {
+    if pdev.is_null() || mask == 0 {
+        return -EINVAL;
+    }
+    let mut table: [*mut c_void; 6] = [core::ptr::null_mut(); 6];
+    let mut claimed: c_int = 0;
+    for bar in 0..6 {
+        if mask & (1 << bar) == 0 {
+            continue;
+        }
+        let rc = request_region_impl(pdev, bar, name);
+        if rc != 0 {
+            pci_release_selected_regions(pdev, claimed);
+            return rc;
+        }
+        claimed |= 1 << bar;
+        let mapped = pcim_iomap(pdev, bar, 0);
+        if mapped.is_null() || (mapped as isize) < 0 {
+            let rc = if mapped.is_null() {
+                -ENOMEM
+            } else {
+                mapped as isize as c_int
+            };
+            pci_release_selected_regions(pdev, claimed);
+            return rc;
+        }
+        table[bar as usize] = mapped;
+    }
+    let boxed = alloc::boxed::Box::new(table);
+    let raw = alloc::boxed::Box::into_raw(boxed) as *mut c_void;
+    let key = pdev as usize;
+    let old = {
+        let mut tables = PCIM_IOMAP_TABLES.lock();
+        if let Some(slot) = tables.iter_mut().find(|(k, _)| *k == key) {
+            let old = slot.1;
+            slot.1 = raw as usize;
+            old
+        } else {
+            tables.push((key, raw as usize));
+            0
+        }
+    };
+    if old != 0 {
+        // SAFETY: old was a leaked `[*mut c_void; 6]` from this module.
+        unsafe { drop(alloc::boxed::Box::from_raw(old as *mut [*mut c_void; 6])) };
+    }
+    0
+}
+
+/// `void **pcim_iomap_table(struct pci_dev *pdev)` (pci.h) — mapping table
+/// filled by `pcim_iomap_regions`, or NULL when no call succeeded.
+#[unsafe(no_mangle)]
+pub extern "C" fn pcim_iomap_table(pdev: *mut PciDev) -> *mut *mut c_void {
+    if pdev.is_null() {
+        return core::ptr::null_mut();
+    }
+    let key = pdev as usize;
+    let tables = PCIM_IOMAP_TABLES.lock();
+    tables
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, ptr)| *ptr as *mut *mut c_void)
+        .unwrap_or(core::ptr::null_mut())
+}
+
+/// `int pcim_set_mwi(struct pci_dev *pdev)` (pci.h) — devres shape of
+/// `pci_set_mwi`; the command-register bit is enabled by the same helper.
+#[unsafe(no_mangle)]
+pub extern "C" fn pcim_set_mwi(pdev: *mut PciDev) -> c_int {
+    pci_set_mwi(pdev)
+}
+
 /// Kernel-side probe dispatch (not a C ABI entry): offer one enumerated
 /// PCI device to every registered driver whose id table matches, in
 /// registration order. The registry lock is dropped before any probe

@@ -199,6 +199,8 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         // (config 0x3C) and verifies it by readback; poll-only without it.
         #[cfg(feature = "oracle-net")]
         kernel::linuxkpi::e1000::route_irq();
+        #[cfg(feature = "oracle-r8169")]
+        kernel::linuxkpi::r8169::route_irq();
         kernel::drivers::virtio::blk::route_blk_interrupt();
     }
     kernel::arch::x86_64::apic::lapic_timer_start(
