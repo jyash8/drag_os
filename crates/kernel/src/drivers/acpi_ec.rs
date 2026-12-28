@@ -317,6 +317,18 @@ pub fn battery_voltage() -> u32 { BATTERY_VOLTAGE.load(Ordering::Relaxed) }
 pub fn thermal_temp() -> i32 { THERMAL_TEMP.load(Ordering::Relaxed) }
 pub fn thermal_crit() -> i32 { THERMAL_CRIT.load(Ordering::Relaxed) }
 pub fn thermal_hot() -> i32 { THERMAL_HOT.load(Ordering::Relaxed) }
+static THERMAL_TRIP0: AtomicI32 = AtomicI32::new(0);
+static THERMAL_TRIP1: AtomicI32 = AtomicI32::new(0);
+pub fn set_thermal_trip0(temp: i32) { THERMAL_TRIP0.store(temp, Ordering::Relaxed); }
+pub fn set_thermal_trip1(temp: i32) { THERMAL_TRIP1.store(temp, Ordering::Relaxed); }
+pub fn thermal_trip0() -> i32 {
+    let v = THERMAL_TRIP0.load(Ordering::Relaxed);
+    if v != 0 { v } else { thermal_crit() }
+}
+pub fn thermal_trip1() -> i32 {
+    let v = THERMAL_TRIP1.load(Ordering::Relaxed);
+    if v != 0 { v } else { thermal_hot() }
+}
 pub fn lid_state() -> u8 { LID_STATE.load(Ordering::Relaxed) }
 pub fn lid_event_count() -> u32 { LID_EVENT_COUNT.load(Ordering::Relaxed) }
 pub fn power_now() -> u32 { POWER_NOW.load(Ordering::Relaxed) }
