@@ -423,6 +423,13 @@ extern "C" fn ndo_open(_dev: *mut NetDevice) -> c_int {
 /// `ndo_open`: run the firmware state machine. Reaches `Validated` at
 /// best, then the missing transport refuses with `EOPNOTSUPP`.
 fn open() -> Result<(), Errno> {
+    // Run the APM/MAC-access handshake first; it is the transport's first
+    // step and is safe to attempt (returns EOPNOTSUPP on failure).
+    {
+        let guard = DEVICE.lock();
+        let dev = guard.as_ref().ok_or(ENODEV)?;
+        let _ = apm_init(&dev.csr);
+    }
     load_firmware()?;
     let mut guard = DEVICE.lock();
     let dev = guard.as_mut().ok_or(ENODEV)?;

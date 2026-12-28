@@ -24,6 +24,18 @@ pub const WINDOW_LEN: usize = 0x100;
 pub const REG_HW_IF_CONFIG: u32 = 0x000;
 /// General-purpose control: the MAC clock/access handshake.
 pub const REG_GP_CNTRL: u32 = 0x024;
+
+// -- Firmware Handler (FH) registers (iwl-trans-pcie.c) -----------------------
+// These live at offsets >= 0x1000 in BAR0 and are NOT covered by WINDOW_LEN
+// (0x100). Accessing them requires widening the mapped window; the
+// constants are recorded here for the transport implementation, which
+// does not exist yet.
+pub const REG_FH_TX_CONFIG: u32 = 0x1800;
+pub const REG_FH_RX_CONFIG: u32 = 0x1820;
+pub const REG_FH_TX_STATUS: u32 = 0x1840;
+pub const REG_FH_RX_STATUS: u32 = 0x1860;
+pub const REG_FH_INT_STATUS: u32 = 0x1880;
+pub const REG_FH_INT_MASK: u32 = 0x1884;
 /// Hardware revision (type/step fields are decoded by vendor macros).
 pub const REG_HW_REV: u32 = 0x028;
 
