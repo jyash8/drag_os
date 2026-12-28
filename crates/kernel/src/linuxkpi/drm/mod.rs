@@ -9,17 +9,20 @@
 //! - [`gem`] — `drm_gem_object` refcounting and per-file handle tables.
 //! - [`modeset`] — `drm_mode_config` and CRTC/plane/encoder/connector/FB IDs.
 //! - [`atomic`] — `drm_atomic_state` transaction lifecycle and commit dispatch.
-//! - [`ttm`] — TTM memory manager (`ttm_device`, range allocator, `ttm_buffer_object`).
-//! - [`sched`] — GPU command-submission scheduler (`drm_gpu_scheduler`, entities, fences).
+//! - [`dma_fence`] — `dma_fence` callback/wait primitives and `dma_resv`.
+//! - [`ttm`] — TTM memory manager (`ttm_device`, range allocator, LRU eviction, `ttm_buffer_object`).
+//! - [`sched`] — GPU command-submission scheduler (priority queues, credits, fences).
 //!
 //! # Lock ordering (`AGENTS.md §1`)
 //! All registry locks (`DRM_DEVICES`, per-device `ModeConfig`, per-file handle
-//! tables, TTM range allocators, scheduler queues) are leaf `SpinLock`s. They
-//! are never held across driver callbacks (`load`, `unload`, `release`,
-//! `atomic_check`, `atomic_commit`, `move`, `run_job`, `free_job`), sleeping
+//! tables, `dma_fence` callbacks, `dma_resv` lists, TTM range/LRU allocators,
+//! scheduler queues) are leaf `SpinLock`s. They are never held across driver
+//! callbacks (`load`, `unload`, `release`, `atomic_check`, `atomic_commit`,
+//! `move`, `evict_flags`, `run_job`, `timedout_job`, `free_job`), sleeping
 //! paths, or other kernel locks.
 
 pub mod atomic;
+pub mod dma_fence;
 pub mod gem;
 pub mod helpers;
 pub mod modeset;

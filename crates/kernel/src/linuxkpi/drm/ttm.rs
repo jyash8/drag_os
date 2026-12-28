@@ -19,6 +19,10 @@ use alloc::vec::Vec;
 use core::ffi::{c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::linuxkpi::drm::dma_fence::{
+    DMA_RESV_USAGE_WRITE, DmaResv, dma_resv_fini, dma_resv_init, dma_resv_test_signaled,
+    dma_resv_wait_timeout,
+};
 use crate::linuxkpi::drm::gem::{DrmGemObject, drm_gem_object_init, drm_gem_object_put};
 use crate::linuxkpi::drm::{EINVAL, ENOMEM, ENOSPC};
 use crate::linuxkpi::kref::Kref;
@@ -161,8 +165,18 @@ impl RangeAllocator {
 
 /// Opaque Rust state backing `TtmResourceManager`.
 pub struct TtmRangeManState {
-    alloc: SpinLock<RangeAllocator>,
+    inner: SpinLock<RangeManInner>,
 }
+
+struct RangeManInner {
+    alloc: RangeAllocator,
+    lru: Vec<*mut TtmBufferObject>,
+}
+
+// SAFETY: raw BO pointers in `lru` are guarded by the leaf SpinLock and removed
+// when the resource is freed.
+unsafe impl Send for RangeManInner {}
+unsafe impl Sync for RangeManInner {}
 
 /// Mirror of `struct ttm_resource_manager` (`include/drm/ttm/ttm_resource.h`).
 #[repr(C)]
@@ -244,6 +258,9 @@ pub struct TtmBufferObject {
     pub kmap_ref: AtomicU32,
     pub kmap_addr: *mut c_void,
     pub destroy: Option<extern "C" fn(*mut TtmBufferObject)>,
+    pub resv: *mut DmaResv,
+    pub owns_resv: bool,
+    pub _pad_resv: [u8; 7],
 }
 
 // SAFETY: embedded `DrmGemObject` uses atomic refcounting; pin/kmap counts are atomic.
@@ -361,7 +378,13 @@ pub extern "C" fn ttm_range_man_init(
     }
     let pages = size.saturating_add((PAGE_SIZE as u64) - 1) / (PAGE_SIZE as u64);
     let state = Box::into_raw(Box::new(TtmRangeManState {
-        alloc: SpinLock::named("KPI_TTM_RANGE_MAN", RangeAllocator::new(pages)),
+        inner: SpinLock::named(
+            "KPI_TTM_RANGE_MAN",
+            RangeManInner {
+                alloc: RangeAllocator::new(pages),
+                lru: Vec::new(),
+            },
+        ),
     }));
     let man = Box::into_raw(Box::new(TtmResourceManager {
         use_type: true,
@@ -439,7 +462,16 @@ pub extern "C" fn ttm_resource_alloc(
             return -EINVAL;
         }
         // SAFETY: `state` wraps a leaf SpinLock.
-        let pfn = unsafe { (*state).alloc.lock().alloc(pages, align, p.fpfn as u64, p.lpfn as u64) };
+        let pfn = unsafe {
+            let mut g = (*state).inner.lock();
+            let pfn = g.alloc.alloc(pages, align, p.fpfn as u64, p.lpfn as u64);
+            if pfn.is_some() {
+                if !g.lru.contains(&bo) {
+                    g.lru.push(bo);
+                }
+            }
+            pfn
+        };
         let Some(pfn) = pfn else {
             return -ENOSPC;
         };
@@ -486,7 +518,13 @@ pub extern "C" fn ttm_resource_free(bo: *mut TtmBufferObject, res_slot: *mut *mu
         // SAFETY: `man` outlives resources allocated from it.
         let state = unsafe { (*man).state };
         if !state.is_null() {
-            unsafe { (*state).alloc.lock().free(start, pages) };
+            unsafe {
+                let mut g = (*state).inner.lock();
+                g.alloc.free(start, pages);
+                if let Some(pos) = g.lru.iter().position(|&b| b == bo) {
+                    g.lru.remove(pos);
+                }
+            }
         }
         unsafe {
             (*man)
@@ -520,7 +558,154 @@ pub extern "C" fn ttm_bo_move_null(bo: *mut TtmBufferObject, new_mem: *mut TtmRe
     }
 }
 
+/// Move `bo` to the tail (most-recently-used) of its current manager's LRU list.
+#[unsafe(no_mangle)]
+pub extern "C" fn ttm_bo_move_to_lru_tail(bo: *mut TtmBufferObject) {
+    if bo.is_null() {
+        return;
+    }
+    // SAFETY: caller holds a live `bo`.
+    let res = unsafe { (*bo).resource };
+    if res.is_null() {
+        return;
+    }
+    let man = unsafe { (*res).man };
+    if man.is_null() {
+        return;
+    }
+    let state = unsafe { (*man).state };
+    if state.is_null() {
+        return;
+    }
+    unsafe {
+        let mut g = (*state).inner.lock();
+        if let Some(pos) = g.lru.iter().position(|&b| b == bo) {
+            let entry = g.lru.remove(pos);
+            g.lru.push(entry);
+        } else {
+            g.lru.push(bo);
+        }
+    }
+}
+
+/// Attempt to evict the oldest unpinned BO from `man` (skipping `exclude`).
+///
+/// Drops the manager lock before invoking driver `evict_flags`/`move_` hooks.
+fn evict_one_from_man(
+    bdev: *mut TtmDevice,
+    man: *mut TtmResourceManager,
+    exclude: *mut TtmBufferObject,
+) -> bool {
+    if bdev.is_null() || man.is_null() {
+        return false;
+    }
+    let state = unsafe { (*man).state };
+    if state.is_null() {
+        return false;
+    }
+    let victim = unsafe {
+        let mut g = (*state).inner.lock();
+        let pos = g
+            .lru
+            .iter()
+            .position(|&b| !b.is_null() && b != exclude && (*b).pin_count.load(Ordering::Acquire) == 0);
+        pos.map(|idx| g.lru.remove(idx))
+    };
+    let Some(victim) = victim else {
+        return false;
+    };
+
+    // Wait for any pending GPU work on the victim before moving its memory.
+    let _ = ttm_bo_wait(victim, false, false);
+
+    // Optional driver `evict_flags` + `move_` hooks (always invoked unlocked).
+    let (evict_fn, move_fn) = unsafe {
+        if !(*bdev).funcs.is_null() {
+            ((*(*bdev).funcs).evict_flags, (*(*bdev).funcs).move_)
+        } else {
+            (None, None)
+        }
+    };
+    let mut evict_place = TtmPlace {
+        fpfn: 0,
+        lpfn: 0,
+        mem_type: TTM_PL_SYSTEM,
+        flags: TTM_PL_FLAG_FALLBACK,
+    };
+    let mut evict_placement = TtmPlacement {
+        num_placement: 1,
+        _pad: 0,
+        placement: &evict_place,
+    };
+    if let Some(ev) = evict_fn {
+        ev(victim, &mut evict_placement);
+    }
+    // Allocate a fallback resource (usually SYSTEM) and commit the move.
+    let mut dst_res: *mut TtmResource = core::ptr::null_mut();
+    let target_place = unsafe {
+        if evict_placement.num_placement > 0 && !evict_placement.placement.is_null() {
+            *evict_placement.placement
+        } else {
+            evict_place
+        }
+    };
+    evict_place = target_place;
+    let rc = ttm_resource_alloc(victim, &evict_place, &mut dst_res);
+    if rc == 0 {
+        if let Some(move_cb) = move_fn {
+            let mut ctx = TtmOperationCtx {
+                interruptible: false,
+                no_wait_gpu: false,
+                gfp_retry_mayfail: false,
+                allow_res_evict: false,
+                force_alloc: false,
+                _pad: [0; 3],
+                bytes_moved: 0,
+            };
+            let mrc = move_cb(victim, true, &mut ctx, dst_res, &mut evict_place);
+            if mrc != 0 {
+                ttm_resource_free(victim, &mut dst_res);
+                return false;
+            }
+        }
+        if unsafe { (*victim).resource } != dst_res {
+            ttm_bo_move_null(victim, dst_res);
+        }
+        true
+    } else {
+        // Fallback: release the evicted resource cleanly so space is reclaimed.
+        let mut old = unsafe { (*victim).resource };
+        unsafe { (*victim).resource = core::ptr::null_mut() };
+        ttm_resource_free(victim, &mut old);
+        unsafe { (*victim).mem_type = TTM_PL_SYSTEM };
+        true
+    }
+}
+
+/// Evict all unpinned buffer objects currently residing in `mem_type`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ttm_resource_manager_evict_all(bdev: *mut TtmDevice, mem_type: u32) -> c_int {
+    if bdev.is_null() || (mem_type as usize) >= TTM_NUM_MEM_TYPES {
+        return -EINVAL;
+    }
+    let man = unsafe { (*bdev).man_drv[mem_type as usize] };
+    if man.is_null() {
+        return 0;
+    }
+    let mut evicted = 0usize;
+    while evict_one_from_man(bdev, man, core::ptr::null_mut()) {
+        evicted += 1;
+        if evicted > 4096 {
+            break;
+        }
+    }
+    0
+}
+
 /// Validate `bo` against `placement`, allocating a matching resource if needed.
+///
+/// On `-ENOSPC`, attempts LRU eviction of unpinned BOs from the target manager
+/// before failing.
 #[unsafe(no_mangle)]
 pub extern "C" fn ttm_bo_validate(
     bo: *mut TtmBufferObject,
@@ -543,21 +728,40 @@ pub extern "C" fn ttm_bo_validate(
     if !current.is_null() {
         let cur_type = unsafe { (*current).mem_type };
         if places.iter().any(|p| p.mem_type == cur_type) {
+            ttm_bo_move_to_lru_tail(bo);
             return 0;
         }
     }
 
+    let allow_evict = if !ctx.is_null() {
+        unsafe { (*ctx).allow_res_evict }
+    } else {
+        true
+    };
+    let bdev = unsafe { (*bo).bdev };
+
     let mut last_err = -ENOSPC;
     for place in places {
         let mut new_res: *mut TtmResource = core::ptr::null_mut();
-        let rc = ttm_resource_alloc(bo, place, &mut new_res);
+        let mut rc = ttm_resource_alloc(bo, place, &mut new_res);
+        if rc == -ENOSPC && allow_evict && !bdev.is_null() && (place.mem_type as usize) < TTM_NUM_MEM_TYPES {
+            let man = unsafe { (*bdev).man_drv[place.mem_type as usize] };
+            for _ in 0..16 {
+                if !evict_one_from_man(bdev, man, bo) {
+                    break;
+                }
+                rc = ttm_resource_alloc(bo, place, &mut new_res);
+                if rc == 0 {
+                    break;
+                }
+            }
+        }
         if rc != 0 {
             last_err = rc;
             continue;
         }
         // Check optional driver `move_` hook (always invoked outside locks).
         let move_fn = unsafe {
-            let bdev = (*bo).bdev;
             if !bdev.is_null() && !(*bdev).funcs.is_null() {
                 (*(*bdev).funcs).move_
             } else {
@@ -591,6 +795,7 @@ pub extern "C" fn ttm_bo_validate(
         } else {
             ttm_bo_move_null(bo, new_res);
         }
+        ttm_bo_move_to_lru_tail(bo);
         return 0;
     }
     last_err
@@ -638,6 +843,18 @@ pub extern "C" fn ttm_bo_init_validate(
         (*bo).kmap_ref = AtomicU32::new(0);
         (*bo).kmap_addr = backing as *mut c_void;
         (*bo).destroy = destroy;
+        if (*bo).resv.is_null() {
+            let resv = Box::into_raw(Box::new(DmaResv {
+                seq: AtomicU64::new(0),
+                state: core::ptr::null_mut(),
+            }));
+            dma_resv_init(resv);
+            (*bo).resv = resv;
+            (*bo).owns_resv = true;
+        } else {
+            (*bo).owns_resv = false;
+        }
+        (*bo)._pad_resv = [0; 7];
         if (*bo).base.refcount.refcount.load(Ordering::Relaxed) == 0 && !req_dev.is_null() {
             let _ = drm_gem_object_init(req_dev, &mut (*bo).base, bsize);
         } else {
@@ -701,6 +918,13 @@ pub extern "C" fn ttm_bo_put(bo: *mut TtmBufferObject) {
             (*bo).kmap_addr = core::ptr::null_mut();
             (*bo).owns_backing = false;
         }
+        if (*bo).owns_resv && !(*bo).resv.is_null() {
+            let r = (*bo).resv;
+            (*bo).resv = core::ptr::null_mut();
+            (*bo).owns_resv = false;
+            dma_resv_fini(r);
+            drop(Box::from_raw(r));
+        }
     }
     if let Some(d) = destroy_cb {
         d(bo);
@@ -719,19 +943,23 @@ pub extern "C" fn ttm_bo_pin(bo: *mut TtmBufferObject) {
     unsafe { (*bo).pin_count.fetch_add(1, Ordering::AcqRel) };
 }
 
-/// Unpin `bo`.
+/// Unpin `bo` and bump it to the LRU tail when pin count drops to 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn ttm_bo_unpin(bo: *mut TtmBufferObject) {
     if bo.is_null() {
         return;
     }
     // SAFETY: `bo` is live per caller contract.
-    unsafe {
-        let _ = (*bo)
+    let became_unpinned = unsafe {
+        (*bo)
             .pin_count
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 if c > 0 { Some(c - 1) } else { None }
-            });
+            })
+            .is_ok_and(|prev| prev == 1)
+    };
+    if became_unpinned {
+        ttm_bo_move_to_lru_tail(bo);
     }
 }
 
@@ -790,15 +1018,30 @@ pub extern "C" fn ttm_bo_kunmap(map: *mut TtmBoKmapObj) {
     }
 }
 
-/// Wait for pending GPU work on `bo` (synchronous in current scheduler model).
+/// Wait for pending GPU work recorded in `bo->resv`.
+///
+/// When `no_wait` is true, returns `-EBUSY` (`-16`) if any write/kernel fence
+/// is still unsignaled; otherwise waits via `dma_resv_wait_timeout`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ttm_bo_wait(
     bo: *mut TtmBufferObject,
-    _interruptible: bool,
-    _no_wait: bool,
+    interruptible: bool,
+    no_wait: bool,
 ) -> c_int {
     if bo.is_null() {
         return -EINVAL;
     }
-    0
+    // SAFETY: `bo` is live per caller contract.
+    let resv = unsafe { (*bo).resv };
+    if resv.is_null() {
+        return 0;
+    }
+    if no_wait {
+        if !dma_resv_test_signaled(resv, DMA_RESV_USAGE_WRITE) {
+            return -16; // -EBUSY
+        }
+        return 0;
+    }
+    let rem = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_WRITE, interruptible, 100_000);
+    if rem <= 0 { -16 } else { 0 }
 }

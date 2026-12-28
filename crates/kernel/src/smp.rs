@@ -4383,6 +4383,8 @@ pub(crate) fn cpu_idle_loop_inner(my_id: usize) -> ! {
         crate::drivers::drm::virtgpu::reap_gpu_fences();
         crate::drivers::drm::virtgpu::drain_deferred_submits();
         crate::drivers::usb::xhci::poll();
+        crate::drivers::i2c_hid::poll();
+        crate::drivers::acpi_ec::poll();
         crate::drivers::drm::periodic_flush();
         // IRQ-driven RX harvest (Ferrite-style): virtio-net INTx sets
         // the dirty flag; poll here in process context. Tick-cadence

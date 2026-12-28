@@ -127,7 +127,7 @@ use super::workqueue::{WorkStruct, WorkqueueStruct};
 /// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
 /// `jiffies` and `system_state` statics. Keep in sync with the table
 /// below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 329;
+pub const KPI_ANCHOR_COUNT: usize = 375;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -591,6 +591,55 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::drm::helpers::drm_vram_helper_mode_valid as extern "C" fn(*mut super::drm::DrmDevice, *const c_void) -> c_int) as *const (),
     (super::drm::helpers::drm_atomic_helper_shutdown as extern "C" fn(*mut super::drm::DrmDevice)) as *const (),
     (super::drm::helpers::drm_fbdev_ttm_setup as extern "C" fn(*mut super::drm::DrmDevice, u32)) as *const (),
+    // --- drm/ttm.rs (include/drm/ttm/*.h)
+    (super::drm::ttm::ttm_device_init as extern "C" fn(*mut super::drm::ttm::TtmDevice, *const super::drm::ttm::TtmDeviceFuncs, *mut c_void, *mut c_void, *mut c_void, bool, bool) -> c_int) as *const (),
+    (super::drm::ttm::ttm_device_fini as extern "C" fn(*mut super::drm::ttm::TtmDevice)) as *const (),
+    (super::drm::ttm::ttm_range_man_init as extern "C" fn(*mut super::drm::ttm::TtmDevice, u32, bool, u64) -> c_int) as *const (),
+    (super::drm::ttm::ttm_range_man_fini as extern "C" fn(*mut super::drm::ttm::TtmDevice, u32) -> c_int) as *const (),
+    (super::drm::ttm::ttm_resource_alloc as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *const super::drm::ttm::TtmPlace, *mut *mut super::drm::ttm::TtmResource) -> c_int) as *const (),
+    (super::drm::ttm::ttm_resource_free as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut *mut super::drm::ttm::TtmResource)) as *const (),
+    (super::drm::ttm::ttm_bo_move_null as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut super::drm::ttm::TtmResource)) as *const (),
+    (super::drm::ttm::ttm_bo_validate as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut super::drm::ttm::TtmPlacement, *mut super::drm::ttm::TtmOperationCtx) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_init_validate as extern "C" fn(*mut super::drm::ttm::TtmDevice, *mut super::drm::ttm::TtmBufferObject, u32, *mut super::drm::ttm::TtmPlacement, u32, *mut super::drm::ttm::TtmOperationCtx, Option<extern "C" fn(*mut super::drm::ttm::TtmBufferObject)>) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_put as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
+    (super::drm::ttm::ttm_bo_pin as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
+    (super::drm::ttm::ttm_bo_unpin as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
+    (super::drm::ttm::ttm_bo_kmap as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, usize, usize, *mut super::drm::ttm::TtmBoKmapObj) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_kunmap as extern "C" fn(*mut super::drm::ttm::TtmBoKmapObj)) as *const (),
+    (super::drm::ttm::ttm_bo_wait as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, bool, bool) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_move_to_lru_tail as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
+    (super::drm::ttm::ttm_resource_manager_evict_all as extern "C" fn(*mut super::drm::ttm::TtmDevice, u32) -> c_int) as *const (),
+    // --- drm/dma_fence.rs (include/linux/dma-fence.h, dma-resv.h)
+    (super::drm::dma_fence::dma_fence_context_alloc as extern "C" fn(u32) -> u64) as *const (),
+    (super::drm::dma_fence::dma_fence_init as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *const super::drm::dma_fence::DmaFenceOps, u64, u64)) as *const (),
+    (super::drm::dma_fence::dma_fence_get as extern "C" fn(*mut super::drm::dma_fence::DmaFence) -> *mut super::drm::dma_fence::DmaFence) as *const (),
+    (super::drm::dma_fence::dma_fence_put as extern "C" fn(*mut super::drm::dma_fence::DmaFence)) as *const (),
+    (super::drm::dma_fence::dma_fence_set_error as extern "C" fn(*mut super::drm::dma_fence::DmaFence, c_int)) as *const (),
+    (super::drm::dma_fence::dma_fence_is_signaled as extern "C" fn(*mut super::drm::dma_fence::DmaFence) -> bool) as *const (),
+    (super::drm::dma_fence::dma_fence_signal as extern "C" fn(*mut super::drm::dma_fence::DmaFence) -> c_int) as *const (),
+    (super::drm::dma_fence::dma_fence_add_callback as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *mut super::drm::dma_fence::DmaFenceCb, Option<super::drm::dma_fence::DmaFenceFuncT>) -> c_int) as *const (),
+    (super::drm::dma_fence::dma_fence_remove_callback as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *mut super::drm::dma_fence::DmaFenceCb) -> bool) as *const (),
+    (super::drm::dma_fence::dma_fence_wait_timeout as extern "C" fn(*mut super::drm::dma_fence::DmaFence, bool, core::ffi::c_long) -> core::ffi::c_long) as *const (),
+    (super::drm::dma_fence::dma_resv_init as extern "C" fn(*mut super::drm::dma_fence::DmaResv)) as *const (),
+    (super::drm::dma_fence::dma_resv_fini as extern "C" fn(*mut super::drm::dma_fence::DmaResv)) as *const (),
+    (super::drm::dma_fence::dma_resv_add_fence as extern "C" fn(*mut super::drm::dma_fence::DmaResv, *mut super::drm::dma_fence::DmaFence, u32) -> c_int) as *const (),
+    (super::drm::dma_fence::dma_resv_test_signaled as extern "C" fn(*mut super::drm::dma_fence::DmaResv, u32) -> bool) as *const (),
+    (super::drm::dma_fence::dma_resv_wait_timeout as extern "C" fn(*mut super::drm::dma_fence::DmaResv, u32, bool, core::ffi::c_long) -> core::ffi::c_long) as *const (),
+    // --- drm/sched.rs (include/drm/gpu_scheduler.h)
+    (super::drm::sched::drm_sched_check_timeout as extern "C" fn(*mut super::drm::sched::DrmGpuScheduler) -> u32) as *const (),
+    (super::drm::sched::drm_sched_fence_get as extern "C" fn(*mut super::drm::sched::DrmSchedFence) -> *mut super::drm::sched::DrmSchedFence) as *const (),
+    (super::drm::sched::drm_sched_fence_put as extern "C" fn(*mut super::drm::sched::DrmSchedFence)) as *const (),
+    (super::drm::sched::drm_sched_fence_is_signaled as extern "C" fn(*const super::drm::sched::DrmSchedFence) -> bool) as *const (),
+    (super::drm::sched::drm_sched_fence_signal as extern "C" fn(*mut super::drm::sched::DrmSchedFence, c_int)) as *const (),
+    (super::drm::sched::drm_sched_init as extern "C" fn(*mut super::drm::sched::DrmGpuScheduler, *const super::drm::sched::DrmSchedBackendOps, u32, u32, u32, core::ffi::c_long, *mut c_void, *const c_char, *mut c_void) -> c_int) as *const (),
+    (super::drm::sched::drm_sched_fini as extern "C" fn(*mut super::drm::sched::DrmGpuScheduler)) as *const (),
+    (super::drm::sched::drm_sched_entity_init as extern "C" fn(*mut super::drm::sched::DrmSchedEntity, u32, *const *mut super::drm::sched::DrmGpuScheduler, u32, *mut core::sync::atomic::AtomicI32) -> c_int) as *const (),
+    (super::drm::sched::drm_sched_entity_destroy as extern "C" fn(*mut super::drm::sched::DrmSchedEntity)) as *const (),
+    (super::drm::sched::drm_sched_job_init as extern "C" fn(*mut super::drm::sched::DrmSchedJob, *mut super::drm::sched::DrmSchedEntity, u32, *mut c_void) -> c_int) as *const (),
+    (super::drm::sched::drm_sched_job_arm as extern "C" fn(*mut super::drm::sched::DrmSchedJob)) as *const (),
+    (super::drm::sched::drm_sched_job_cleanup as extern "C" fn(*mut super::drm::sched::DrmSchedJob)) as *const (),
+    (super::drm::sched::drm_sched_process_job as extern "C" fn(*mut super::drm::sched::DrmGpuScheduler, *mut super::drm::sched::DrmSchedJob)) as *const (),
+    (super::drm::sched::drm_sched_entity_push_job as extern "C" fn(*mut super::drm::sched::DrmSchedJob)) as *const (),
     // --- firmware.rs (include/linux/firmware.h)
     (super::firmware::request_firmware as extern "C" fn(*mut *const super::firmware::Firmware, *const c_char, *mut c_void) -> c_int) as *const (),
     (super::firmware::release_firmware as extern "C" fn(*const super::firmware::Firmware)) as *const (),

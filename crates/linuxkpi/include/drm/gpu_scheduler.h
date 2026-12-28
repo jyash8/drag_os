@@ -110,5 +110,6 @@ int drm_sched_job_init(struct drm_sched_job *job,
 void drm_sched_job_arm(struct drm_sched_job *job);
 void drm_sched_job_cleanup(struct drm_sched_job *job);
 void drm_sched_process_job(struct drm_gpu_scheduler *sched, struct drm_sched_job *job);
+enum drm_gpu_sched_stat drm_sched_check_timeout(struct drm_gpu_scheduler *sched);
 
 #endif /* _DRAGOS_DRM_GPU_SCHEDULER_H */

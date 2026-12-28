@@ -16,7 +16,8 @@ needed for proper multi-disk and partition discovery.
   - True C-variadic `printk(fmt, ...)` (`hooks.rs:1064`, anchored in `anchors.rs:181-184`; `#![feature(c_variadic)]` removed from `lib.rs` on `rustc 1.100.0-nightly`).
   - Sleeping `kpi_mutex_lock` parked on `PendingBlock::KpiMutex { addr }` / `MUTEX_WAIT_QUEUE` (`hooks.rs:69-84`).
   - Full non-DRM `vboxvideo` surface: `io.rs`, `genalloc.rs`, `pci.rs`, `irq.rs`, `workqueue.rs`, `kref.rs`, `idr.rs`, `dma.rs`, `timer.rs`.
-  - Upstream Linux v6.12 `e1000` wired behind `oracle-net`; `r8169` vendored as M1 skeleton behind `oracle-r8169`.
+  - Upstream Linux v6.12 `e1000` wired behind `oracle-net`; `r8169` is wired behind `oracle-r8169` with runtime PM, PHY/ethtool, MDIO, `pcim_iomap_regions/table`, `module_pci_driver` build wrapper, PCI claim, `open()` and IRQ routing. Real hardware is not tested.
+- Intel VMD and ACPI MCFG multi-domain ECAM support is in `arch/x86_64/pci.rs` and `acpi.rs`; real VMD hardware is not tested.
   - Stale top notes in `crates/kernel/src/linuxkpi/README.md` updated to match the live tree.
 
 ---

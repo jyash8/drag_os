@@ -30,55 +30,167 @@ impl AcpiHandler for DragAcpiHandler {
 
     fn unmap_physical_region<T>(_region: &PhysicalMapping<Self, T>) {}
 
-    fn read_u8(&self, _: usize) -> u8 { 0 }
-    fn read_u16(&self, _: usize) -> u16 { 0 }
-    fn read_u32(&self, _: usize) -> u32 { 0 }
-    fn read_u64(&self, _: usize) -> u64 { 0 }
-    fn write_u8(&self, _: usize, _: u8) {}
-    fn write_u16(&self, _: usize, _: u16) {}
-    fn write_u32(&self, _: usize, _: u32) {}
-    fn write_u64(&self, _: usize, _: u64) {}
-    fn read_io_u8(&self, _: u16) -> u8 { 0 }
-    fn read_io_u16(&self, _: u16) -> u16 { 0 }
-    fn read_io_u32(&self, _: u16) -> u32 { 0 }
-    fn write_io_u8(&self, _: u16, _: u8) {}
-    fn write_io_u16(&self, _: u16, _: u16) {}
-    fn write_io_u32(&self, _: u16, _: u32) {}
-    fn read_pci_u8(&self, _: acpi::PciAddress, _: u16) -> u8 { 0 }
-    fn read_pci_u16(&self, _: acpi::PciAddress, _: u16) -> u16 { 0 }
-    fn read_pci_u32(&self, _: acpi::PciAddress, _: u16) -> u32 { 0 }
-    fn write_pci_u8(&self, _: acpi::PciAddress, _: u16, _: u8) {}
-    fn write_pci_u16(&self, _: acpi::PciAddress, _: u16, _: u16) {}
-    fn write_pci_u32(&self, _: acpi::PciAddress, _: u16, _: u32) {}
-    fn nanos_since_boot(&self) -> u64 { 0 }
-    fn stall(&self, _: u64) {}
-    fn sleep(&self, _: u64) {}
+    fn read_u8(&self, address: usize) -> u8 {
+        // SAFETY: ACPI memory op regions and table accesses are physical
+        // addresses; HHDM maps all physical memory.
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u8).read_volatile() }
+    }
+    fn read_u16(&self, address: usize) -> u16 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u16).read_volatile() }
+    }
+    fn read_u32(&self, address: usize) -> u32 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u32).read_volatile() }
+    }
+    fn read_u64(&self, address: usize) -> u64 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u64).read_volatile() }
+    }
+    fn write_u8(&self, address: usize, value: u8) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u8).write_volatile(value) }
+    }
+    fn write_u16(&self, address: usize, value: u16) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u16).write_volatile(value) }
+    }
+    fn write_u32(&self, address: usize, value: u32) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u32).write_volatile(value) }
+    }
+    fn write_u64(&self, address: usize, value: u64) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u64).write_volatile(value) }
+    }
+    fn read_io_u8(&self, port: u16) -> u8 {
+        unsafe { crate::arch::x86_64::port::Port::<u8>::new(port).read() }
+    }
+    fn read_io_u16(&self, port: u16) -> u16 {
+        unsafe { crate::arch::x86_64::port::Port::<u16>::new(port).read() }
+    }
+    fn read_io_u32(&self, port: u16) -> u32 {
+        unsafe { crate::arch::x86_64::port::Port::<u32>::new(port).read() }
+    }
+    fn write_io_u8(&self, port: u16, value: u8) {
+        unsafe { crate::arch::x86_64::port::Port::<u8>::new(port).write(value) }
+    }
+    fn write_io_u16(&self, port: u16, value: u16) {
+        unsafe { crate::arch::x86_64::port::Port::<u16>::new(port).write(value) }
+    }
+    fn write_io_u32(&self, port: u16, value: u32) {
+        unsafe { crate::arch::x86_64::port::Port::<u32>::new(port).write(value) }
+    }
+    fn read_pci_u8(&self, address: acpi::PciAddress, offset: u16) -> u8 {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(
+            address.segment(), address.bus(), address.device(), address.function(),
+        );
+        unsafe { p.read_config_u8(offset as u32) }
+    }
+    fn read_pci_u16(&self, address: acpi::PciAddress, offset: u16) -> u16 {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(
+            address.segment(), address.bus(), address.device(), address.function(),
+        );
+        unsafe { p.read_config_u16(offset as u32) }
+    }
+    fn read_pci_u32(&self, address: acpi::PciAddress, offset: u16) -> u32 {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(
+            address.segment(), address.bus(), address.device(), address.function(),
+        );
+        unsafe { p.read_config_u32(offset as u32) }
+    }
+    fn write_pci_u8(&self, address: acpi::PciAddress, offset: u16, value: u8) {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(
+            address.segment(), address.bus(), address.device(), address.function(),
+        );
+        unsafe { p.write_config_u8(offset as u32, value) }
+    }
+    fn write_pci_u16(&self, address: acpi::PciAddress, offset: u16, value: u16) {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(
+            address.segment(), address.bus(), address.device(), address.function(),
+        );
+        unsafe { p.write_config_u16(offset as u32, value) }
+    }
+    fn write_pci_u32(&self, address: acpi::PciAddress, offset: u16, value: u32) {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(
+            address.segment(), address.bus(), address.device(), address.function(),
+        );
+        unsafe { p.write_config_u32(offset as u32, value) }
+    }
+    fn nanos_since_boot(&self) -> u64 {
+        crate::time::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64 * 1_000_000
+    }
+    fn stall(&self, us: u64) {
+        for _ in 0..us.saturating_mul(100) { core::hint::spin_loop(); }
+    }
+    fn sleep(&self, ms: u64) {
+        crate::linuxkpi::hooks::mdelay(ms as u32);
+    }
     fn create_mutex(&self) -> acpi::Handle { todo!() }
     fn acquire(&self, _: acpi::Handle, _: u16) -> Result<(), acpi::aml::AmlError> { Ok(()) }
     fn release(&self, _: acpi::Handle) {}
 }
 
 impl AmlHandler for DragAcpiHandler {
-    fn read_u8(&self, _: usize) -> u8 { 0 }
-    fn read_u16(&self, _: usize) -> u16 { 0 }
-    fn read_u32(&self, _: usize) -> u32 { 0 }
-    fn read_u64(&self, _: usize) -> u64 { 0 }
-    fn write_u8(&mut self, _: usize, _: u8) {}
-    fn write_u16(&mut self, _: usize, _: u16) {}
-    fn write_u32(&mut self, _: usize, _: u32) {}
-    fn write_u64(&mut self, _: usize, _: u64) {}
-    fn read_io_u8(&self, _: u16) -> u8 { 0 }
-    fn read_io_u16(&self, _: u16) -> u16 { 0 }
-    fn read_io_u32(&self, _: u16) -> u32 { 0 }
-    fn write_io_u8(&self, _: u16, _: u8) {}
-    fn write_io_u16(&self, _: u16, _: u16) {}
-    fn write_io_u32(&self, _: u16, _: u32) {}
-    fn read_pci_u8(&self, _: u16, _: u8, _: u8, _: u8, _: u16) -> u8 { 0 }
-    fn read_pci_u16(&self, _: u16, _: u8, _: u8, _: u8, _: u16) -> u16 { 0 }
-    fn read_pci_u32(&self, _: u16, _: u8, _: u8, _: u8, _: u16) -> u32 { 0 }
-    fn write_pci_u8(&self, _: u16, _: u8, _: u8, _: u8, _: u16, _: u8) {}
-    fn write_pci_u16(&self, _: u16, _: u8, _: u8, _: u8, _: u16, _: u16) {}
-    fn write_pci_u32(&self, _: u16, _: u8, _: u8, _: u8, _: u16, _: u32) {}
+    fn read_u8(&self, address: usize) -> u8 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u8).read_volatile() }
+    }
+    fn read_u16(&self, address: usize) -> u16 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u16).read_volatile() }
+    }
+    fn read_u32(&self, address: usize) -> u32 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u32).read_volatile() }
+    }
+    fn read_u64(&self, address: usize) -> u64 {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *const u64).read_volatile() }
+    }
+    fn write_u8(&mut self, address: usize, value: u8) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u8).write_volatile(value) }
+    }
+    fn write_u16(&mut self, address: usize, value: u16) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u16).write_volatile(value) }
+    }
+    fn write_u32(&mut self, address: usize, value: u32) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u32).write_volatile(value) }
+    }
+    fn write_u64(&mut self, address: usize, value: u64) {
+        unsafe { ((address + shared::boot::boot_info::HHDM_BASE.0 as usize) as *mut u64).write_volatile(value) }
+    }
+    fn read_io_u8(&self, port: u16) -> u8 {
+        unsafe { crate::arch::x86_64::port::Port::<u8>::new(port).read() }
+    }
+    fn read_io_u16(&self, port: u16) -> u16 {
+        unsafe { crate::arch::x86_64::port::Port::<u16>::new(port).read() }
+    }
+    fn read_io_u32(&self, port: u16) -> u32 {
+        unsafe { crate::arch::x86_64::port::Port::<u32>::new(port).read() }
+    }
+    fn write_io_u8(&self, port: u16, value: u8) {
+        unsafe { crate::arch::x86_64::port::Port::<u8>::new(port).write(value) }
+    }
+    fn write_io_u16(&self, port: u16, value: u16) {
+        unsafe { crate::arch::x86_64::port::Port::<u16>::new(port).write(value) }
+    }
+    fn write_io_u32(&self, port: u16, value: u32) {
+        unsafe { crate::arch::x86_64::port::Port::<u32>::new(port).write(value) }
+    }
+    fn read_pci_u8(&self, seg: u16, bus: u8, dev: u8, func: u8, offset: u16) -> u8 {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(seg, bus, dev, func);
+        unsafe { p.read_config_u8(offset as u32) }
+    }
+    fn read_pci_u16(&self, seg: u16, bus: u8, dev: u8, func: u8, offset: u16) -> u16 {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(seg, bus, dev, func);
+        unsafe { p.read_config_u16(offset as u32) }
+    }
+    fn read_pci_u32(&self, seg: u16, bus: u8, dev: u8, func: u8, offset: u16) -> u32 {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(seg, bus, dev, func);
+        unsafe { p.read_config_u32(offset as u32) }
+    }
+    fn write_pci_u8(&self, seg: u16, bus: u8, dev: u8, func: u8, offset: u16, value: u8) {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(seg, bus, dev, func);
+        unsafe { p.write_config_u8(offset as u32, value) }
+    }
+    fn write_pci_u16(&self, seg: u16, bus: u8, dev: u8, func: u8, offset: u16, value: u16) {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(seg, bus, dev, func);
+        unsafe { p.write_config_u16(offset as u32, value) }
+    }
+    fn write_pci_u32(&self, seg: u16, bus: u8, dev: u8, func: u8, offset: u16, value: u32) {
+        let p = crate::arch::x86_64::pci::PciAddress::new_domain(seg, bus, dev, func);
+        unsafe { p.write_config_u32(offset as u32, value) }
+    }
 }
 
 pub static mut ACPI_TABLES: Option<AcpiTables<DragAcpiHandler>> = None;
@@ -167,6 +279,28 @@ pub fn init(rsdp: usize) {
     let handler = DragAcpiHandler;
     if let Ok(tables) = unsafe { AcpiTables::from_rsdp(handler, rsdp) } {
         cache_s3_and_s5(&tables);
+        // Parse ACPI MCFG so PCI config access can use ECAM for every segment.
+        if let Ok(regions) = acpi::platform::pci::PciConfigRegions::new(&tables) {
+            let entries: alloc::vec::Vec<crate::arch::x86_64::pci::McfgRegion> = regions
+                .regions
+                .iter()
+                .map(|entry| {
+                    let base = entry.base_address;
+                    let segment = entry.pci_segment_group;
+                    let start_bus = entry.bus_number_start;
+                    let end_bus = entry.bus_number_end;
+                    crate::arch::x86_64::pci::McfgRegion {
+                        base,
+                        segment,
+                        start_bus,
+                        end_bus,
+                    }
+                })
+                .collect();
+            if !entries.is_empty() {
+                crate::arch::x86_64::pci::register_mcfg(entries);
+            }
+        }
         unsafe {
             ACPI_TABLES = Some(tables);
         }

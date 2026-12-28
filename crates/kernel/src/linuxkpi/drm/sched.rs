@@ -103,13 +103,26 @@ unsafe impl Sync for DrmSchedEntity {}
 
 /// Opaque scheduler run-queue state owned by a `DrmGpuScheduler`.
 pub struct SchedulerState {
-    pending: SpinLock<VecDeque<*mut DrmSchedJob>>,
+    pending: SpinLock<[VecDeque<*mut DrmSchedJob>; DRM_SCHED_PRIORITY_COUNT as usize]>,
+    credits_in_flight: AtomicU32,
     completed: AtomicU64,
+    active_job: SpinLock<*mut DrmSchedJob>,
 }
 
-// SAFETY: raw job pointers are moved under the leaf SpinLock.
+// SAFETY: raw job pointers are moved under the leaf SpinLocks.
 unsafe impl Send for SchedulerState {}
 unsafe impl Sync for SchedulerState {}
+
+fn pop_highest_priority(
+    queues: &mut [VecDeque<*mut DrmSchedJob>; DRM_SCHED_PRIORITY_COUNT as usize],
+) -> Option<*mut DrmSchedJob> {
+    for q in queues.iter_mut() {
+        if let Some(job) = q.pop_front() {
+            return Some(job);
+        }
+    }
+    None
+}
 
 /// Mirror of `struct drm_gpu_scheduler` (`include/drm/gpu_scheduler.h`).
 #[repr(C)]
@@ -233,8 +246,18 @@ pub extern "C" fn drm_sched_init(
         return -EINVAL;
     }
     let state = Box::into_raw(Box::new(SchedulerState {
-        pending: SpinLock::named("KPI_DRM_SCHED_PENDING", VecDeque::new()),
+        pending: SpinLock::named(
+            "KPI_DRM_SCHED_PENDING",
+            [
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+            ],
+        ),
+        credits_in_flight: AtomicU32::new(0),
         completed: AtomicU64::new(0),
+        active_job: SpinLock::named("KPI_DRM_SCHED_ACTIVE", core::ptr::null_mut()),
     }));
     // SAFETY: caller provides writable `sched`.
     unsafe {
@@ -274,7 +297,14 @@ pub extern "C" fn drm_sched_fini(sched: *mut DrmGpuScheduler) {
         return;
     }
     // SAFETY: `state` was allocated with `Box::into_raw` in `drm_sched_init`.
-    let pending: Vec<*mut DrmSchedJob> = unsafe { (*state).pending.lock().drain(..).collect() };
+    let pending: Vec<*mut DrmSchedJob> = unsafe {
+        let mut queues = (*state).pending.lock();
+        let mut drained = Vec::new();
+        for q in queues.iter_mut() {
+            drained.extend(q.drain(..));
+        }
+        drained
+    };
     let free_cb = if !ops.is_null() {
         unsafe { (*ops).free_job }
     } else {
@@ -454,12 +484,17 @@ pub extern "C" fn drm_sched_process_job(sched: *mut DrmGpuScheduler, job: *mut D
         return;
     }
     // SAFETY: caller ensures `sched` and `job` remain valid for the duration of dispatch.
-    let (ops, sf) = unsafe { ((*sched).ops, (*job).s_fence) };
+    let (ops, sf, credits) = unsafe { ((*sched).ops, (*job).s_fence, (*job).credits) };
     let (run_cb, free_cb) = if !ops.is_null() {
         unsafe { ((*ops).run_job, (*ops).free_job) }
     } else {
         (None, None)
     };
+
+    if let Some(st) = unsafe { (*sched).state.as_ref() } {
+        st.credits_in_flight.fetch_add(credits, Ordering::AcqRel);
+        *st.active_job.lock() = job;
+    }
 
     let mut err: c_int = 0;
     if let Some(run) = run_cb {
@@ -474,11 +509,44 @@ pub extern "C" fn drm_sched_process_job(sched: *mut DrmGpuScheduler, job: *mut D
     drm_sched_fence_signal(sf, err);
 
     if let Some(st) = unsafe { (*sched).state.as_ref() } {
+        {
+            let mut active = st.active_job.lock();
+            if *active == job {
+                *active = core::ptr::null_mut();
+            }
+        }
+        let _ = st
+            .credits_in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(credits))
+            });
         st.completed.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(free) = free_cb {
         free(job);
     }
+}
+
+/// Check if an active job on `sched` has timed out and invoke `ops->timedout_job`
+/// outside all locks.
+#[unsafe(no_mangle)]
+pub extern "C" fn drm_sched_check_timeout(sched: *mut DrmGpuScheduler) -> u32 {
+    if sched.is_null() {
+        return DRM_GPU_SCHED_STAT_NONE;
+    }
+    let (state, ops) = unsafe { ((*sched).state, (*sched).ops) };
+    if state.is_null() || ops.is_null() {
+        return DRM_GPU_SCHED_STAT_NONE;
+    }
+    let active = unsafe { *(*state).active_job.lock() };
+    if active.is_null() {
+        return DRM_GPU_SCHED_STAT_NONE;
+    }
+    let timedout_cb = unsafe { (*ops).timedout_job };
+    if let Some(cb) = timedout_cb {
+        return cb(active);
+    }
+    DRM_GPU_SCHED_STAT_NOMINAL
 }
 
 /// Push an armed `DrmSchedJob` onto its entity queue and drain the scheduler.
@@ -509,6 +577,7 @@ pub extern "C" fn drm_sched_entity_push_job(job: *mut DrmSchedJob) {
     if !entity_q.is_null() {
         unsafe { (*entity_q).jobs.lock().push_back(job) };
     }
+    let prio = (unsafe { (*entity).priority } as usize).min(DRM_SCHED_PRIORITY_COUNT as usize - 1);
     let sched_state = unsafe { (*sched).state };
     if !sched_state.is_null() {
         if !entity_q.is_null() {
@@ -516,17 +585,19 @@ pub extern "C" fn drm_sched_entity_push_job(job: *mut DrmSchedJob) {
                 unsafe { (*entity_q).jobs.lock().drain(..).collect() };
             let mut pending = unsafe { (*sched_state).pending.lock() };
             for j in drained {
-                pending.push_back(j);
+                pending[prio].push_back(j);
             }
         } else {
-            unsafe { (*sched_state).pending.lock().push_back(job) };
+            unsafe { (*sched_state).pending.lock()[prio].push_back(job) };
         }
     }
 
-    // Drain scheduler FIFO with no lock held across `run_job` / `free_job`.
+    // Drain scheduler priority queues (KERNEL > HIGH > NORMAL > LOW) with no
+    // lock held across `run_job` / `free_job`.
     loop {
         let next = if !sched_state.is_null() {
-            unsafe { (*sched_state).pending.lock().pop_front() }
+            let mut queues = unsafe { (*sched_state).pending.lock() };
+            pop_highest_priority(&mut queues)
         } else {
             None
         };

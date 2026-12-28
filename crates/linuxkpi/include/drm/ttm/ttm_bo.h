@@ -5,6 +5,7 @@
 #include <drm/drm_gem.h>
 #include <drm/ttm/ttm_device.h>
 #include <drm/ttm/ttm_placement.h>
+#include <linux/dma-resv.h>
 #include <linux/types.h>
 
 enum ttm_bo_type {
@@ -40,6 +41,9 @@ struct ttm_buffer_object {
     u32 kmap_ref;
     void *kmap_addr;
     void (*destroy)(struct ttm_buffer_object *bo);
+    struct dma_resv *resv;
+    bool owns_resv;
+    u8 _pad_resv[7];
 };
 
 struct ttm_bo_kmap_obj {
@@ -74,5 +78,7 @@ int ttm_bo_kmap(struct ttm_buffer_object *bo,
                 struct ttm_bo_kmap_obj *map);
 void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map);
 int ttm_bo_wait(struct ttm_buffer_object *bo, bool interruptible, bool no_wait);
+void ttm_bo_move_to_lru_tail(struct ttm_buffer_object *bo);
+int ttm_resource_manager_evict_all(struct ttm_device *bdev, u32 mem_type);
 
 #endif /* _DRAGOS_TTM_BO_H */

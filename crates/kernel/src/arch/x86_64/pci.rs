@@ -1,8 +1,13 @@
-// PCI Configuration Space access via I/O ports 0xCF8/0xCFC.
+// PCI Configuration Space access via I/O ports 0xCF8/0xCFC, ACPI MCFG
+// ECAM, or an Intel VMD CFGBAR domain.
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU16, Ordering};
+
 use shared::memory::address::{PhysAddr, VirtAddr};
 
 use crate::memory::mmio::map_device_memory;
 use crate::println;
+use crate::sync::spinlock::SpinLock;
 
 use super::port::Port;
 
@@ -32,8 +37,73 @@ const MAX_BUSES: u8 = 255; // bus index 0..=255
 const MAX_DEVICES: u8 = 32;
 const MAX_FUNCTIONS: u8 = 8;
 
+/// One ACPI MCFG (PCIe ECAM) region.
+#[derive(Clone, Copy, Debug)]
+pub struct McfgRegion {
+    pub base: u64,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+#[derive(Clone, Copy)]
+struct EcamEntry {
+    region: McfgRegion,
+    mapped: u64,
+}
+
+static MCFG_REGIONS: SpinLock<Vec<EcamEntry>> = SpinLock::new(Vec::new());
+
+#[derive(Clone, Copy)]
+struct VmdDomain {
+    segment: u16,
+    cfg_virt: u64,
+    cfg_size: u64,
+    bus_start: u8,
+    bus_end: u8,
+}
+
+static VMD_DOMAINS: SpinLock<Vec<VmdDomain>> = SpinLock::new(Vec::new());
+static VMD_CFG_LOCK: SpinLock<()> = SpinLock::new(());
+static NEXT_VMD_SEGMENT: AtomicU16 = AtomicU16::new(0xF000);
+
+/// Register ACPI MCFG regions. Called from `acpi::init` after the tables are
+/// parsed and before `pci::init` scans the bus.
+pub fn register_mcfg(regions: Vec<McfgRegion>) {
+    let mut table = MCFG_REGIONS.lock();
+    table.clear();
+    for region in regions {
+        if region.end_bus >= region.start_bus {
+            table.push(EcamEntry { region, mapped: 0 });
+        }
+    }
+}
+
+fn mcfg_secondary_domains() -> Vec<(u16, u8, u8)> {
+    let table = MCFG_REGIONS.lock();
+    table
+        .iter()
+        .filter(|e| e.region.segment != 0)
+        .map(|e| (e.region.segment, e.region.start_bus, e.region.end_bus))
+        .collect()
+}
+
+/// Every PCI range to scan: the legacy segment-0 bus range plus all MCFG
+/// non-zero segments and all registered VMD domains.
+fn scan_domains() -> Vec<(u16, u8, u8)> {
+    let mut domains = alloc::vec![(0u16, 0u8, MAX_BUSES)];
+    for (seg, start, end) in mcfg_secondary_domains() {
+        domains.push((seg, start, end));
+    }
+    for d in VMD_DOMAINS.lock().iter() {
+        domains.push((d.segment, d.bus_start, d.bus_end));
+    }
+    domains
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PciAddress {
+    pub segment: u16,
     pub bus: u8,
     pub device: u8,
     pub function: u8,
@@ -42,6 +112,16 @@ pub struct PciAddress {
 impl PciAddress {
     pub const fn new(bus: u8, device: u8, function: u8) -> Self {
         Self {
+            segment: 0,
+            bus,
+            device,
+            function,
+        }
+    }
+
+    pub const fn new_domain(segment: u16, bus: u8, device: u8, function: u8) -> Self {
+        Self {
+            segment,
             bus,
             device,
             function,
@@ -56,7 +136,91 @@ impl PciAddress {
             | (register & 0xFC)
     }
 
+    fn ecam_mapped(&self) -> Option<u64> {
+        let reg = self.segment;
+        let bus = self.bus;
+        let (idx, region) = {
+            let table = MCFG_REGIONS.lock();
+            let idx = table.iter().position(|e| {
+                e.region.segment == reg
+                    && bus >= e.region.start_bus
+                    && bus <= e.region.end_bus
+            })?;
+            (idx, table[idx].region)
+        };
+        let mapped = {
+            let table = MCFG_REGIONS.lock();
+            table[idx].mapped
+        };
+        if mapped != 0 {
+            return Some(mapped);
+        }
+        let buses = (region.end_bus - region.start_bus) as usize + 1;
+        let len = buses.checked_mul(1 << 20)?;
+        if len == 0 || len > (1 << 30) {
+            return None;
+        }
+        let virt = map_device_memory(PhysAddr::new(region.base), len).ok()?.0;
+        let mut table = MCFG_REGIONS.lock();
+        table[idx].mapped = virt;
+        Some(virt)
+    }
+
+    fn vmd_for_segment(&self) -> Option<VmdDomain> {
+        VMD_DOMAINS
+            .lock()
+            .iter()
+            .copied()
+            .find(|d| d.segment == self.segment)
+    }
+
+    fn ecam_config_addr(&self, register: u32) -> Option<*mut u8> {
+        let mapped = self.ecam_mapped()?;
+        let region = {
+            let table = MCFG_REGIONS.lock();
+            table
+                .iter()
+                .find(|e| {
+                    e.region.segment == self.segment
+                        && self.bus >= e.region.start_bus
+                        && self.bus <= e.region.end_bus
+                })?
+                .region
+        };
+        let off = (u64::from(self.bus - region.start_bus) << 20)
+            | (u64::from(self.device) << 15)
+            | (u64::from(self.function) << 12)
+            | u64::from(register & 0xFFF);
+        Some((mapped + off) as *mut u8)
+    }
+
+    fn vmd_config_addr(&self, d: &VmdDomain, register: u32) -> Option<*mut u8> {
+        if self.bus < d.bus_start || self.bus > d.bus_end {
+            return None;
+        }
+        let off = (u64::from(self.bus - d.bus_start) << 20)
+            | (u64::from(self.device) << 15)
+            | (u64::from(self.function) << 12)
+            | u64::from(register & 0xFFF);
+        if off + 4 > d.cfg_size {
+            return None;
+        }
+        Some((d.cfg_virt + off) as *mut u8)
+    }
+
     unsafe fn read_u32(&self, register: u32) -> u32 {
+        if let Some(addr) = self.ecam_config_addr(register) {
+            return unsafe { core::ptr::read_volatile(addr as *const u32) };
+        }
+        if self.segment != 0 {
+            if let Some(d) = self.vmd_for_segment() {
+                if let Some(addr) = self.vmd_config_addr(&d, register) {
+                    let _guard = VMD_CFG_LOCK.lock();
+                    return unsafe { core::ptr::read_volatile(addr as *const u32) };
+                }
+            }
+            return 0xFFFF_FFFF;
+        }
         unsafe {
             let mut address = Port::<u32>::new(CONFIG_ADDRESS_PORT);
             let data = Port::<u32>::new(CONFIG_DATA_PORT);
@@ -66,6 +230,24 @@ impl PciAddress {
     }
 
     unsafe fn write_u32(&self, register: u32, value: u32) {
+        if let Some(addr) = self.ecam_config_addr(register) {
+            unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
+            return;
+        }
+        if self.segment != 0 {
+            if let Some(d) = self.vmd_for_segment() {
+                if let Some(addr) = self.vmd_config_addr(&d, register) {
+                    let _guard = VMD_CFG_LOCK.lock();
+                    unsafe {
+                        core::ptr::write_volatile(addr as *mut u32, value);
+                        // VMD config writes are posted; read back to force
+                        // completion before the next access.
+                        let _ = core::ptr::read_volatile(addr as *const u32);
+                    }
+                }
+            }
+            return;
+        }
         unsafe {
             let mut address = Port::<u32>::new(CONFIG_ADDRESS_PORT);
             let mut data = Port::<u32>::new(CONFIG_DATA_PORT);
@@ -222,6 +404,14 @@ impl PciAddress {
         unsafe { self.read_u32(register) }
     }
 
+    pub unsafe fn write_config_u8(&self, register: u32, value: u8) {
+        let aligned = register & !3;
+        let shift = (register & 3) * 8;
+        let current = unsafe { self.read_u32(aligned) };
+        let mask = !(0xffu32 << shift);
+        unsafe { self.write_u32(aligned, (current & mask) | (u32::from(value) << shift)) };
+    }
+
     pub unsafe fn write_config_u16(&self, register: u32, value: u16) {
         unsafe { self.write_u16(register, value) }
     }
@@ -232,17 +422,65 @@ impl PciAddress {
 }
 
 pub fn find_device(vendor: u16, device: u16) -> Option<PciAddress> {
-    for bus in 0..=MAX_BUSES {
-        for slot in 0..MAX_DEVICES {
-            for function in 0..MAX_FUNCTIONS {
-                let addr = PciAddress::new(bus, slot, function);
-                if addr.vendor_id() == vendor && addr.device_id() == device {
-                    return Some(addr);
+    for (segment, start, end) in scan_domains() {
+        for bus in start..=end {
+            for slot in 0..MAX_DEVICES {
+                for function in 0..MAX_FUNCTIONS {
+                    let addr = PciAddress::new_domain(segment, bus, slot, function);
+                    if addr.vendor_id() == vendor && addr.device_id() == device {
+                        return Some(addr);
+                    }
                 }
             }
         }
     }
     None
+}
+
+/// VMD CFGBAR exposes the hidden domain as ECAM: one 1 MiB window per bus,
+/// `offset = ((bus - bus_start) << 20) | (dev << 15) | (fn << 12) | reg`.
+fn register_vmd_device(f: &PciAddress) {
+    let Some((_phys, size)) = f.read_bar(0) else {
+        return;
+    };
+    if size < (1 << 20) || size > (1 << 30) {
+        return;
+    }
+    let Ok((cfg_virt, _)) = f.map_bar(0) else {
+        return;
+    };
+    // VMCAP bit 0 gates the bus-restriction field in VMCONFIG (bits 9:8).
+    let vmcap = unsafe { f.read_config_u32(0x40) } as u16;
+    let vmconfig = unsafe { f.read_config_u32(0x44) } as u16;
+    let mut bus_start = 0u8;
+    if vmcap & 1 != 0 {
+        bus_start = match (vmconfig >> 8) & 0x3 {
+            0 => 0,
+            1 => 128,
+            2 => 224,
+            _ => {
+                println!("VMD: unknown bus restriction in VMCONFIG={:#06x}", vmconfig);
+                return;
+            }
+        };
+    }
+    let bus_count = (size >> 20) as u16;
+    if bus_count == 0 {
+        return;
+    }
+    let bus_end = bus_start.saturating_add((bus_count - 1).min(255) as u8);
+    let segment = NEXT_VMD_SEGMENT.fetch_add(1, Ordering::Relaxed);
+    VMD_DOMAINS.lock().push(VmdDomain {
+        segment,
+        cfg_virt: cfg_virt.0,
+        cfg_size: size as u64,
+        bus_start,
+        bus_end,
+    });
+    println!(
+        "VMD: domain segment={:#06x} buses={}..={} CFGBAR={:#x} size={:#x}",
+        segment, bus_start, bus_end, cfg_virt.0, size
+    );
 }
 
 pub fn scan() {
@@ -260,9 +498,25 @@ pub fn scan() {
         let rc = crate::linuxkpi::vboxvideo::register();
         crate::tprintln!("[linuxkpi] vboxvideo register rc={rc}");
     }
-    for bus in 0..=MAX_BUSES {
+    #[cfg(feature = "oracle-r8169")]
+    {
+        let rc = crate::linuxkpi::r8169::register();
+        crate::tprintln!("[linuxkpi] r8169 register rc={rc}");
+    }
+    scan_domain_range(0, 0, MAX_BUSES);
+    // Secondary domains: ACPI MCFG segments != 0 and VMD domains registered
+    // while scanning the root bus.
+    for (segment, start, end) in scan_domains() {
+        if segment != 0 {
+            scan_domain_range(segment, start, end);
+        }
+    }
+}
+
+fn scan_domain_range(segment: u16, bus_start: u8, bus_end: u8) {
+    for bus in bus_start..=bus_end {
         for device in 0..MAX_DEVICES {
-            let addr = PciAddress::new(bus, device, 0);
+            let addr = PciAddress::new_domain(segment, bus, device, 0);
             if !addr.present() {
                 continue;
             }
@@ -272,17 +526,31 @@ pub fn scan() {
                 1
             };
             for function in 0..functions {
-                let f = PciAddress::new(bus, device, function);
+                let f = PciAddress::new_domain(segment, bus, device, function);
                 if !f.present() {
                     continue;
                 }
                 let (base, sub, prog_if) = f.class_code();
-                println!(
-                    "PCI {:02x}:{:02x}.{} {:04x}:{:04x} class {:02x}{:02x}{:02x}",
-                    bus, device, function,
-                    f.vendor_id(), f.device_id(),
-                    base, sub, prog_if,
-                );
+                if segment == 0 {
+                    println!(
+                        "PCI {:02x}:{:02x}.{} {:04x}:{:04x} class {:02x}{:02x}{:02x}",
+                        bus, device, function,
+                        f.vendor_id(), f.device_id(),
+                        base, sub, prog_if,
+                    );
+                } else {
+                    println!(
+                        "PCI [{:04x}] {:02x}:{:02x}.{} {:04x}:{:04x} class {:02x}{:02x}{:02x}",
+                        segment, bus, device, function,
+                        f.vendor_id(), f.device_id(),
+                        base, sub, prog_if,
+                    );
+                }
+                if f.vendor_id() == 0x8086
+                    && matches!(f.device_id(), 0x201d | 0x28c0 | 0x467f | 0x4c3d | 0xa77f | 0x7d0b | 0xad0b | 0x9a0b)
+                {
+                    register_vmd_device(&f);
+                }
 
                 // Intel AC'97 (ICH/82801): match explicit legacy IDs only so modern
                 // Intel SOF/DSP audio controllers (e.g. Alder Lake-P 8086:51c8,
@@ -303,11 +571,34 @@ pub fn scan() {
                     }
                 }
 
-                // Intel HD Audio (class 0x04, subclass 0x03)
-                if base == 0x04 && sub == 0x03 {
+                // Intel HD Audio (class 0x04, subclass 0x03), plus known
+                // Intel SOF-capable PCH controllers (8086:51c8 etc.) which
+                // expose the same HDA register interface as a fallback when
+                // the SOF DSP firmware path is not implemented.
+                let is_intel_sof_audio = f.vendor_id() == 0x8086
+                    && matches!(
+                        f.device_id(),
+                        0x51c8 | 0x51c9 | 0x51ca | 0x51cc | 0x54c8 | 0x7ad8 | 0x7e28 | 0x4dc8
+                    );
+                if (base == 0x04 && sub == 0x03) || is_intel_sof_audio {
                     if let Some(hda) = crate::drivers::audio::hda::HdaDriver::init_pci(bus, device, function) {
                         *crate::drivers::audio::hda::GLOBAL_HDA.lock() = Some(hda);
                         crate::drivers::audio::hda::HDA_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
+                        crate::tprintln!(
+                            "Intel HD Audio/SOF controller {:04x}:{:04x} initialised",
+                            f.vendor_id(), f.device_id()
+                        );
+                    }
+                }
+
+                // Intel I2C DesignWare controllers (Alder Lake PCH 8086:51e8/
+                // 51e9): probe an attached I2C-HID touchpad.
+                if f.vendor_id() == 0x8086 && matches!(f.device_id(), 0x51e8 | 0x51e9) {
+                    if crate::drivers::i2c_hid::init_pci(bus, device, function) {
+                        crate::tprintln!(
+                            "Intel I2C-HID touchpad initialised at {:04x}:{:04x}",
+                            f.vendor_id(), f.device_id()
+                        );
                     }
                 }
 
@@ -456,6 +747,28 @@ pub fn scan() {
                             crate::tprintln!("Intel PRO/1000 (e1000) initialised");
                         }
                     }
+                }
+
+                // Realtek r8169: KPI C driver owns the NIC when the
+                // oracle-r8169 feature built it. Claimed before any
+                // in-tree fallback (none exists yet).
+                #[cfg(feature = "oracle-r8169")]
+                if base == 0x02
+                    && crate::linuxkpi::r8169::matches(f.vendor_id(), f.device_id())
+                {
+                    let (cb, cs, cp) = f.class_code();
+                    let class_code =
+                        ((cb as u32) << 16) | ((cs as u32) << 8) | cp as u32;
+                    let bdf = ((f.bus as u32) << 16)
+                        | ((f.device as u32) << 8)
+                        | f.function as u32;
+                    let claimed = crate::linuxkpi::pci::probe_registered_drivers(
+                        f.vendor_id(),
+                        f.device_id(),
+                        class_code,
+                        bdf,
+                    );
+                    crate::tprintln!("[linuxkpi] r8169 probe dispatch claimed={claimed}");
                 }
 
                 // Intel I225 (igc): 2.5GbE. Compile-only for now (no QEMU

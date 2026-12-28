@@ -271,6 +271,7 @@ pub fn init(boot_info: *const BootInfo) {
     if let Some(rdsp) = boot_info.rdsp {
         crate::arch::x86_64::acpi::init(rdsp as usize);
     }
+    crate::drivers::acpi_ec::init();
 
     // Probe CPU idle features (MONITOR/MWAIT, Enhanced SpeedStep).
     crate::arch::x86_64::power::cpuidle_probe_features();

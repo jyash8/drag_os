@@ -5,6 +5,7 @@
 use crate::sync::spinlock::SpinLock;
 use crate::syscalls::Stat;
 use crate::drivers::sound;
+use crate::drivers::acpi_ec;
 use crate::fs::vfs::FileNode;
 use alloc::sync::Arc;
 #[allow(unused_imports)]
@@ -167,6 +168,49 @@ pub fn sysfs_init() {
 pub struct SysFile {
     pub data: Vec<u8>,
     pub writable: bool,
+}
+
+/// A sysfs file whose contents are generated on every read from a function,
+/// used for values that change at runtime (ACPI EC battery/thermal/lid).
+pub struct DynSysFile {
+    pub generator: fn() -> alloc::vec::Vec<u8>,
+}
+
+impl FileNode for DynSysFile {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        let data = (self.generator)();
+        if offset >= data.len() {
+            return Ok(0);
+        }
+        let n = (data.len() - offset).min(buf.len());
+        buf[..n].copy_from_slice(&data[offset..offset + n]);
+        Ok(n)
+    }
+    fn write_at(&self, _off: usize, _buf: &[u8]) -> Result<usize, u64> {
+        Err(0)
+    }
+    fn lookup(&self, _: &str) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+    fn create(&self, _: &str, _: bool, _: u32, _: u32, _: u32) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+    fn truncate(&self, _: usize) -> Result<(), u64> {
+        Err(0)
+    }
+    fn stat(&self) -> Stat {
+        let data = (self.generator)();
+        stat_node(false, data.len())
+    }
+    fn is_dir(&self) -> bool {
+        false
+    }
+    fn size(&self) -> usize {
+        (self.generator)().len()
+    }
+    fn list_dir(&self) -> Result<Vec<(Name, bool)>, u64> {
+        Err(0)
+    }
 }
 
 pub struct SysDir {
@@ -349,6 +393,77 @@ fn wfile(content: &str) -> Arc<dyn FileNode> {
         data: content.as_bytes().to_vec(),
         writable: true,
     })
+}
+
+fn dynfile(generator: fn() -> alloc::vec::Vec<u8>) -> Arc<dyn FileNode> {
+    Arc::new(DynSysFile { generator })
+}
+
+// --- ACPI EC dynamic file generators ---------------------------------------
+fn gen_battery_status() -> alloc::vec::Vec<u8> {
+    let state = acpi_ec::battery_state();
+    // Bit 0 of _BST state = discharging, bit 1 = charging, bit 2 = critical.
+    let status = if state & 0x04 != 0 {
+        "Critical\n"
+    } else if state & 0x02 != 0 {
+        "Charging\n"
+    } else if state & 0x01 != 0 {
+        "Discharging\n"
+    } else {
+        "Full\n"
+    };
+    status.as_bytes().to_vec()
+}
+fn gen_battery_capacity() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::battery_capacity()).into_bytes()
+}
+fn gen_battery_voltage() -> alloc::vec::Vec<u8> {
+    // _BST voltage is in mV; sysfs expects microvolts.
+    alloc::format!("{}\n", acpi_ec::battery_voltage() as u64 * 1000).into_bytes()
+}
+fn gen_battery_current() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::battery_rate()).into_bytes()
+}
+fn gen_battery_present() -> alloc::vec::Vec<u8> {
+    b"1\n".to_vec()
+}
+fn gen_battery_type() -> alloc::vec::Vec<u8> {
+    b"Battery\n".to_vec()
+}
+fn gen_battery_uevent() -> alloc::vec::Vec<u8> {
+    let state = acpi_ec::battery_state();
+    let status = if state & 0x04 != 0 {
+        "Critical"
+    } else if state & 0x02 != 0 {
+        "Charging"
+    } else if state & 0x01 != 0 {
+        "Discharging"
+    } else {
+        "Full"
+    };
+    alloc::format!(
+        "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS={}\nPOWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_CAPACITY={}\n",
+        status,
+        acpi_ec::battery_capacity()
+    )
+    .into_bytes()
+}
+fn gen_thermal_temp() -> alloc::vec::Vec<u8> {
+    // _TMP returns decidegrees Kelvin in ACPI; convert to millidegrees Celsius.
+    let raw = acpi_ec::thermal_temp();
+    let millideg_c = if raw > 2732 {
+        (raw as i64 - 2732) * 100
+    } else {
+        0
+    };
+    alloc::format!("{}\n", millideg_c).into_bytes()
+}
+fn gen_thermal_type() -> alloc::vec::Vec<u8> {
+    b"acpitz\n".to_vec()
+}
+fn gen_lid_state() -> alloc::vec::Vec<u8> {
+    // 1 = open, 0 = closed (matches ACPI _LID return).
+    alloc::format!("{}\n", acpi_ec::lid_state()).into_bytes()
 }
 
 fn net_iface(
@@ -651,6 +766,45 @@ pub fn root() -> Arc<dyn FileNode> {
                 dir(vec![("lo", net_lo), ("eth0", net_eth0)]),
             ),
             ("block", dir(vec![])),
+            (
+                "lid",
+                dir(vec![
+                    (
+                        "lid0",
+                        dir(vec![("state", dynfile(gen_lid_state))]),
+                    ),
+                ]),
+            ),
+            (
+                "power_supply",
+                dir(vec![
+                    (
+                        "BAT0",
+                        dir(vec![
+                            ("uevent", dynfile(gen_battery_uevent)),
+                            ("type", dynfile(gen_battery_type)),
+                            ("present", dynfile(gen_battery_present)),
+                            ("status", dynfile(gen_battery_status)),
+                            ("capacity", dynfile(gen_battery_capacity)),
+                            ("voltage_now", dynfile(gen_battery_voltage)),
+                            ("current_now", dynfile(gen_battery_current)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "thermal",
+                dir(vec![
+                    (
+                        "thermal_zone0",
+                        dir(vec![
+                            ("type", dynfile(gen_thermal_type)),
+                            ("temp", dynfile(gen_thermal_temp)),
+                            ("mode", file("enabled\n")),
+                        ]),
+                    ),
+                ]),
+            ),
         ])),
         ("devices", devices_dir),
         (

@@ -5,6 +5,8 @@ pub mod drm;
 pub use drivers_net::{e1000, igc};
 pub use hwmon;
 pub mod hooks_install;
+pub mod i2c_hid;
+pub mod acpi_ec;
 pub mod keyboard;
 pub mod linuxkpi;
 pub mod media;
