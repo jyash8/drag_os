@@ -1,6 +1,6 @@
 # DragOS — LinuxKPI DRM Core, `vboxvideo` Bring-up & Disk/Partition Discovery
 
-Updated: **2026-12-27**
+Updated: **2026-12-28**
 
 This document tracks the DragOS-side LinuxKPI DRM core implementation, the
 unmodified upstream Linux **v6.12** `vboxvideo` compile milestone, the
@@ -35,14 +35,20 @@ New modules under `crates/kernel/src/linuxkpi/drm/` (wired via `pub mod drm;` in
 | `helpers.rs` | 16 `vboxvideo` link-closure exports: 13 `drm_atomic_helper_*` state/plane/crtc/connector helpers (`Box`-backed state alloc/dup/free; `-EOPNOTSUPP` for unimplemented commit paths), `drm_gem_fb_create_with_dirty`, `drm_helper_probe_single_connector_modes`, `drm_vram_helper_mode_valid`. |
 
 Supporting integration:
-- **Symbol anchors:** `crates/kernel/src/linuxkpi/anchors.rs` updated (`KPI_ANCHOR_COUNT`: `237 → 290 → 306`).
+- **Symbol anchors:** `crates/kernel/src/linuxkpi/anchors.rs` updated (`KPI_ANCHOR_COUNT`: `237 → 290 → 306 → 326`).
+- **Runtime shims (2026-12-28):** replaced the inline header shims with runtime Rust exports:
+  - `linuxkpi/devres.rs`: `devm_kcalloc`, `devm_gen_pool_create`, `devm_arch_phys_wc_add`, `list_del`, `devm_release_all` (per-`struct device` resource tracking; released on PCI probe failure). Hardware MTRR/PAT programming does not exist in DragOS; WC ranges are tracked and released only.
+  - `linuxkpi/drm/mod.rs`: `drm_devm_alloc`.
+  - `linuxkpi/drm/helpers.rs`: `drm_fbdev_ttm_setup` (records bpp and logs; no kernel fbdev console backend exists), plus existing atomic helpers.
+  - `linuxkpi/drm/modeset.rs`: `ModeConfigState::disable_all_crtcs` for `drm_atomic_helper_shutdown`.
+  - Canonical headers `crates/linuxkpi/include/linux/{device,genalloc,pci,list}.h` and `crates/linuxkpi/include/drm/{drm_device,drm_aperture,drm_fbdev_ttm,drm_atomic_helper}.h` now declare the runtime functions instead of defining inline shims. `linux/interrupt.h` includes `linux/irqreturn.h` instead of redefining `enum irqreturn`.
 - **Clean-room C headers:** `crates/linuxkpi/include/drm/{drm_device,drm_gem,drm_gem_vram_helper,drm_modeset,drm_atomic}.h` plus 25 forwarding/shim headers for `vboxvideo`.
 - **`drivers/drm` bridge:** added non-breaking `kpi_minor_registered(minor)` and `kpi_minor_count()` helpers in `crates/kernel/src/drivers/drm/mod.rs`.
 - **Freestanding C smoke driver:** `artifacts/kpi_drm_smoke.c` compiled cleanly with exact `build.rs` flags; **16/16** referenced DRM symbols resolved in `esp/efi/boot/kernel.elf` (`missing=0`).
 
 ---
 
-## 3. Upstream Linux v6.12 `vboxvideo` Compile Milestone
+## 3. Upstream Linux v6.12 `vboxvideo` Compile & Link Milestone
 
 - Vendored unmodified upstream Linux **v6.12** `drivers/gpu/drm/vboxvideo/` into `crates/kernel/src/linuxkpi/vboxvideo/linux-src/` (never edit files under `linux-src/`).
 - **9 / 9 `.c` files compile cleanly** to freestanding kernel objects under `artifacts/vboxvideo-build/`:
@@ -65,9 +71,10 @@ Supporting integration:
 
 ### Remaining VirtualBox Graphics Work
 - [x] Fix unrelated `crates/kernel/src/fs/ext4/extents.rs:402` error, rebuild kernel, and re-run the `nm` audit across all 9 `vboxvideo` `.o` objects. (Done 2026-12-27: `extents.rs` already uses `alloc::vec![]`; re-audit passes **55/55 resolved, 0 missing**.)
-- [ ] Replace compile-time inline shims in `crates/linuxkpi/include/` (`devm_drm_dev_alloc`, `list_del`, `drm_fbdev_ttm_setup`, `drm_atomic_helper_shutdown`, `devm_arch_phys_wc_add`, `devm_gen_pool_create`, `devm_kcalloc`) with real runtime implementations before linking `vboxvideo` live.
-- [ ] Wire `vboxvideo` C build step behind a feature gate (mirroring `e1000` in `crates/kernel/build.rs`).
-- [ ] Note on 3D acceleration: VirtualBox **3D** uses **VMSVGA** (`vmwgfx`, PCI `15AD:0405`), which requires full TTM + SVGA3D command submission. `vboxvideo` (`80EE:BEEF`) covers 2D modesetting/HGSMI only.
+- [x] Replace compile-time inline shims in `crates/linuxkpi/include/` (`devm_drm_dev_alloc`, `list_del`, `drm_fbdev_ttm_setup`, `drm_atomic_helper_shutdown`, `devm_arch_phys_wc_add`, `devm_gen_pool_create`, `devm_kcalloc`) with real runtime implementations before linking `vboxvideo` live. Done 2026-12-28; symbols `devm_kcalloc`, `devm_gen_pool_create`, `devm_arch_phys_wc_add`, `drm_devm_alloc`, `drm_atomic_helper_shutdown`, `drm_fbdev_ttm_setup` are present in the default kernel ELF (`nm`).
+- [x] Wire `vboxvideo` C build step behind a feature gate (mirroring `e1000` in `crates/kernel/build.rs`). Done 2026-12-28: `oracle-vboxvideo` feature in `crates/kernel/Cargo.toml`, `build_vboxvideo()` compiles all 9 `.c` files into `libvboxvideo_kpi.a`; force-included adapter `crates/kernel/src/linuxkpi/vboxvideo/include/linux/vbox_kpi_ext.h` emits `__kpi_module_init_vbox_pci_driver`; Rust glue `crates/kernel/src/linuxkpi/vboxvideo/mod.rs` registers before the PCI scan, and `arch/x86_64/pci.rs` dispatches `80ee:beef`.
+  - Live-link audit: `DRAGOS_KERNEL_FEATURES=oracle-vboxvideo cargo run -p tools -- build-kernel` succeeded; `kernel.elf` contains all vboxvideo objects (`hgsmi_*`, `vbox_*`, `__kpi_module_init_vbox_pci_driver`, `vbox_pci_driver`); **87/87 archive undefined symbols resolved, 0 missing**. Boot smoke with the feature kernel passed `vfat_probe` (`VFAT_DONE failures=0`, `VFAT_RC=0`). No VirtualBox `80ee:beef` hardware is available in QEMU, so the actual vbox probe/modesetting path is not runtime-tested.
+- **Note on 3D acceleration:** VirtualBox **3D** uses **VMSVGA** (`vmwgfx`, PCI `15AD:0405`), which requires full TTM + SVGA3D command submission. `vboxvideo` (`80EE:BEEF`) covers 2D modesetting/HGSMI only.
 
 ---
 
@@ -77,13 +84,18 @@ Supporting integration:
 - `virtio::blk`, `ahci.rs` (SATA), and `nvme.rs` (NVMe) all implement the `BlockDevice` trait (`crates/kernel/src/drivers/block.rs`).
 - `crates/kernel/src/drivers/nvme.rs:317` already calls `policy::partition_fence(...)` for GPT PARTUUID grants.
 
-**What is missing:**
-- [ ] **Multi-disk registry:** `drivers/block.rs` only holds one global `BLOCK_DEVICE` plus `virtio::blk::BLK_DEV` (checked first, hard-coded). Replace with a deterministic `Vec<DiskEntry>` registry (`vda`, `vdb`, `sda`, `nvme0n1`, ...).
-- [ ] **Unified MBR + GPT scanner:** parse LBA 0 (MBR signature `0xAA55`, protective MBR `0xEE`, extended/logical partitions) and LBA 1 (`EFI PART` header, CRC32 check, partition entry array, backup GPT fallback at `last_lba`).
-- [ ] **Partition slice wrapper:** `PartitionDev { parent, start_lba, sector_count }` implementing `BlockDevice` with bounds checking and LBA translation (`start_lba + sector`).
-- [ ] **`/dev` block & partition nodes:** expose `/dev/vda`, `/dev/vda1`, `/dev/sda`, `/dev/sda1`, `/dev/nvme0n1`, `/dev/nvme0n1p1` with read/write + `BLKGETSIZE64` / `BLKSSZGET` ioctls.
-- [ ] **Root/mount resolution:** let `ext2`/`ext4`/`vfat` and boot/init mount by device path, `PARTUUID=`, or filesystem `UUID=` instead of assuming a single global `BLOCK_DEVICE`.
-- [ ] **Deterministic probe & rescan:** register disks in deterministic order during PCI/USB mass-storage enumeration and rescan partitions on attach.
+**Implemented (2026-12-28):**
+- [x] **Multi-disk registry:** `crates/kernel/src/drivers/block.rs` uses a deterministic `Vec<DiskEntry>` registry keyed by monotonic IDs (`vdX`, first-free shared `sdX` for AHCI/USB, `nvme0n1`, partitions). `DiskKind` covers owned devices, VirtIO, USB, and partitions; the registry lock is never held across I/O. Detached disks are removed so stale fds fail cleanly.
+- [x] **Unified MBR + GPT scanner:** parses MBR (signature `0xAA55`, extended/logical chain via EBRs, type `0x05`/`0x0f`), protective MBR (`0xEE`), primary GPT at LBA 1 (header + entry-array CRC32), and backup GPT at `last_lba` when the primary header is invalid.
+- [x] **Partition slice wrapper:** `PartitionDev { parent, start_lba, sector_count }` implements `BlockDevice` with bounds checking and LBA translation (`start_lba + sector`).
+- [x] **`/dev` block & partition nodes:** `/dev/vda`, `/dev/vda1`, `/dev/sda`, `/dev/sda1`, `/dev/nvme0n1`, `/dev/nvme0n1p1`, etc. are resolved from the registry. Read/write/pread/pwrite/seek route through registry byte helpers; `BLKGETSIZE64` (`0x80081272`) and `BLKSSZGET` (`0x1268`) ioctls are implemented; stat reports `S_IFBLK`.
+- [x] **Root/mount resolution:** `fs/mod.rs::mount_root` tries registry disks/partitions first (ext4/ext3/ext2/vfat), then legacy `Ext4Fs::new`/`Ext2Fs::new`. `Ext4Fs::open_rw(DiskReader)` supports the block root; `fs/mount.rs::mount_source_for` resolves `/dev/...`, `PARTUUID=...`, and `UUID=...` for `ext2`/`ext4`/`vfat`; `BlockDiskFile` mounts a block device as a file tree. Real FAT12/16/32 support (LFN, read/write, rename, truncate, sync, remount persistence) is wired through `VfatFilesystem` and is no longer a shim.
+- [x] **Deterministic probe & rescan:** VirtIO, AHCI (all active ports), NVMe, and USB MSC register in deterministic enumeration order; USB attach/detach rescans/removes partitions.
+
+**Verification (guest-verified 2026-12-28):**
+- `scripts/disk-rig.py` builds three test images: GPT (`gpt.img`), MBR with extended/logical partitions (`mbr.img`), and GPT with a destroyed primary header (`backup.img`).
+- `initrd/disk_probe.c` checks `/dev/vda`, `/dev/sda`, `/dev/sdb`, `/dev/sdc`, their partitions, `BLKGETSIZE64` sizes, `BLKSSZGET` = 512, FAT boot signatures, and mounts by device path, `UUID=`, and `PARTUUID=` for vfat and ext4. It also verifies the backup-GPT partition.
+- Run: `DRAGOS_DISK_RIG=1 cargo run -p tools -- test disk_probe --verbose` — **PASS**: all `/dev` checks, all 15 mount checks, `DISK_PASS`, `DISK_RC=0`. `vfat_probe` also passed with the default kernel and with the `oracle-vboxvideo` feature kernel.
 
 ---
 **See also:** [`next-steps.md`](next-steps.md) · [`../crates/kernel/src/linuxkpi/README.md`](../crates/kernel/src/linuxkpi/README.md) · [`superpowers/plans/2026-12-05-linuxkpi-drm-plan.md`](superpowers/plans/2026-12-05-linuxkpi-drm-plan.md) · [`../STATUS.md`](../STATUS.md)

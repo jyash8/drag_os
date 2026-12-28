@@ -14,10 +14,11 @@
 > - `449 futex_waitv` (`mod.rs:1446`), `454–456 futex_{wake,wait,requeue}` (`mod.rs:1656-1658`)
 > - `452 fchmodat2` (`mod.rs:1648`), `472 fchroot` (`mod.rs:1396`)
 >
-> **Deliberate divergences (not backlog):** `167/168 swapon/swapoff` (no swap),
-> `246/320 kexec_load/kexec_file_load` (project decision), `329–331 pkey_*` (no MPK,
-> `mod.rs:1639`), `334 rseq` (`CONFIG_RSEQ=n`, `mod.rs:1696`), `453 map_shadow_stack`
-> (no CET, `mod.rs:1655`), and the `aarch64` port scaffold (`arch/aarch64/mod.rs:128-331`).
+> **Deliberate divergences (not backlog):** `246/320 kexec_load/kexec_file_load`
+> (project decision), `329–331 pkey_*` (no MPK, `mod.rs:1639`), `334 rseq`
+> (`CONFIG_RSEQ=n`, `mod.rs:1696`), `453 map_shadow_stack` (no CET, `mod.rs:1655`),
+> and the `aarch64` port scaffold (`arch/aarch64/mod.rs:128-331`).
+> `167/168 swapon/swapoff` are implemented (`syscalls/fsio/mount.rs`).
 
 > Generated from the live dispatch table in
 > `crates/kernel/src/arch/x86_64/syscalls/mod.rs` diffed against the

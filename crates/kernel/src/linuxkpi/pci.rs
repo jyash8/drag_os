@@ -149,6 +149,12 @@ pub struct PciDev {
     /// Subsystem ids (config 0x2C).
     pub subsystem_vendor: u16,
     pub subsystem_device: u16,
+    /// PCI devfn packed as `(device << 3) | function` (Linux `pdev->devfn`).
+    pub devfn: u32,
+    /// Config space size in bytes (256 legacy PCI / 4096 PCIe).
+    pub cfg_size: i32,
+    pub bus: *mut c_void,
+    pub multifunction: u8,
 }
 
 /// Mirror of `struct pci_device_id` (pci.h), field-for-field.
@@ -195,7 +201,7 @@ const _: () = {
     // then the appended device/irq/identity fields. `struct device` is
     // 32 bytes (three pointers + 2 bools padded), so `dev` lands on the
     // first 8-aligned offset after `bdf` (16).
-    assert!(core::mem::size_of::<PciDev>() == 64);
+    assert!(core::mem::size_of::<PciDev>() == 88);
     assert!(core::mem::align_of::<PciDev>() == 8);
     assert!(core::mem::offset_of!(PciDev, vendor) == 0);
     assert!(core::mem::offset_of!(PciDev, device) == 2);
@@ -206,6 +212,10 @@ const _: () = {
     assert!(core::mem::offset_of!(PciDev, revision) == 52);
     assert!(core::mem::offset_of!(PciDev, subsystem_vendor) == 54);
     assert!(core::mem::offset_of!(PciDev, subsystem_device) == 56);
+    assert!(core::mem::offset_of!(PciDev, devfn) == 60);
+    assert!(core::mem::offset_of!(PciDev, cfg_size) == 64);
+    assert!(core::mem::offset_of!(PciDev, bus) == 72);
+    assert!(core::mem::offset_of!(PciDev, multifunction) == 80);
     // struct device / dev_pm_info (device.h).
     assert!(core::mem::size_of::<Device>() == 32);
     assert!(core::mem::align_of::<Device>() == 8);
@@ -996,6 +1006,10 @@ pub fn probe_registered_drivers(vendor: u16, device: u16, class_code: u32, bdf: 
         revision,
         subsystem_vendor,
         subsystem_device,
+        devfn: ((bdf >> 8) & 0x1f) << 3 | (bdf & 0x07),
+        cfg_size: 256,
+        bus: core::ptr::null_mut(),
+        multifunction: 0,
     });
     let pdev_ptr = &mut *pdev_box as *mut PciDev;
     for driver in drivers {
@@ -1038,6 +1052,10 @@ pub fn probe_registered_drivers(vendor: u16, device: u16, class_code: u32, bdf: 
                     core::mem::forget(pdev_box);
                     return true;
                 }
+                // Failed probe: release devres resources bound to pdev->dev.
+                crate::linuxkpi::devres::devm_release_all(unsafe {
+                    core::ptr::addr_of_mut!((*pdev_ptr).dev) as *mut c_void
+                });
             }
         }
     }
@@ -1109,7 +1127,8 @@ pub extern "C" fn pci_disable_device(pdev: *mut PciDev) {
 ///
 /// # Safety (caller contract)
 /// `pdev` must be NULL or a live device.
-#[unsafe(no_mangle)]
+// The C symbol `pci_select_bars` is exported by `pcie_pm.rs` (real PCI
+// config-space implementation); keep this one as an internal Rust symbol.
 pub extern "C" fn pci_select_bars(pdev: *mut PciDev, flags: usize) -> c_int {
     if pdev.is_null() {
         return 0;
@@ -1240,7 +1259,7 @@ pub extern "C" fn pci_save_state(pdev: *mut PciDev) -> c_int {
 ///
 /// # Safety (caller contract)
 /// `pdev` must be a live device.
-#[unsafe(no_mangle)]
+// The C symbol is exported by `pcie_pm.rs` (real PCI PM capability).
 pub extern "C" fn pci_set_power_state(pdev: *mut PciDev, state: c_int) -> c_int {
     const EOPNOTSUPP: c_int = 95;
     if pdev.is_null() {

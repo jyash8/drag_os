@@ -130,7 +130,91 @@ pub fn clear_initrd() {
 /// be skipped entirely (ext2/ext4 is the only filesystem in use).
 pub fn mount_root() -> bool {
     crate::fs::mount::register_default_filesystems();
-    // Try Ext4 first (handles ext2/ext3/ext4 depending on features).
+
+    // Registry-first: mount the first disk/partition whose probed filesystem
+    // is ext4/ext3/ext2/vfat. This replaces the single-global-device
+    // assumption and enables root on partitions (`PARTUUID=`/`UUID=` select
+    // the same registry entries via mount(2)).
+    let disks = crate::drivers::block::list_disks();
+    for info in &disks {
+        let disk_id = info.id;
+        match info.fstype {
+            Some("ext4") | Some("ext3") | Some("ext2") => {
+                let reader = Arc::new(reader::DiskReader::new(disk_id));
+                if let Some(fs) = ext4::Ext4Fs::open_rw(reader.clone()) {
+                    if let Ok(root) = ext4::Ext4Node::new(fs.clone(), ext4::structs::EXT4_INODE_ROOT) {
+                        let root_arc = Arc::new(root);
+                        crate::tprintln!("Mounted Ext4 filesystem");
+                        crate::dprintln!("[mount] ROOT=ext4 disk={}", info.name);
+                        *ROOT_NODE.lock() = Some(root_arc.clone());
+                        *MOUNTED_EXT4.lock() = Some(fs);
+                        crate::fs::mount::mount_add(crate::fs::mount::Mount {
+                            mountpoint: String::from("/"),
+                            root: crate::fs::mount::MountRoot::Fs(root_arc),
+                            fstype: "ext4",
+                            source: Some(info.name.clone()),
+                            flags: 0,
+                            open_count: core::sync::atomic::AtomicUsize::new(0),
+                            layer: 0,
+                            id: 0,
+                        }).ok();
+                        dentry_clear();
+                        return true;
+                    }
+                }
+                if info.fstype == Some("ext2") {
+                    if let Some(fs) = ext2::Ext2Fs::open(reader) {
+                        if let Ok(root) = ext2::Ext2Node::new(fs.clone(), ext2::structs::EXT2_INODE_ROOT) {
+                            let root_arc = Arc::new(root);
+                            crate::tprintln!("Mounted Ext2 filesystem");
+                            crate::dprintln!("[mount] ROOT=ext2 disk={}", info.name);
+                            *ROOT_NODE.lock() = Some(root_arc.clone());
+                            *MOUNTED_EXT2.lock() = Some(fs);
+                            crate::fs::mount::mount_add(crate::fs::mount::Mount {
+                                mountpoint: String::from("/"),
+                                root: crate::fs::mount::MountRoot::Fs(root_arc),
+                                fstype: "ext2",
+                                source: Some(info.name.clone()),
+                                flags: 0,
+                                open_count: core::sync::atomic::AtomicUsize::new(0),
+                                layer: 0,
+                                id: 0,
+                            }).ok();
+                            dentry_clear();
+                            return true;
+                        }
+                    }
+                }
+            }
+            Some("vfat") => {
+                let node = Arc::new(crate::fs::mount::BlockDiskFile { disk_id });
+                if let Ok(root_arc) = crate::fs::mount::mount_fs(
+                    "vfat",
+                    crate::fs::mount::MountSource::File(node),
+                    0,
+                ) {
+                    crate::tprintln!("Mounted VFAT filesystem");
+                    crate::dprintln!("[mount] ROOT=vfat disk={}", info.name);
+                    *ROOT_NODE.lock() = Some(root_arc.clone());
+                    crate::fs::mount::mount_add(crate::fs::mount::Mount {
+                        mountpoint: String::from("/"),
+                        root: crate::fs::mount::MountRoot::Fs(root_arc),
+                        fstype: "vfat",
+                        source: Some(info.name.clone()),
+                        flags: 0,
+                        open_count: core::sync::atomic::AtomicUsize::new(0),
+                        layer: 0,
+                        id: 0,
+                    }).ok();
+                    dentry_clear();
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fallback: legacy single-device probe (the primary registry disk).
     if let Some(fs) = ext4::Ext4Fs::new() {
         crate::dprintln!("[mount] ext4 sb ok");
         let root_res = ext4::Ext4Node::new(fs.clone(), ext4::structs::EXT4_INODE_ROOT);
@@ -655,15 +739,15 @@ fn lookup_relative_to_checked_inner(
     if clean == "dev/ttyS0" || clean == "dev/ttyS1" || clean == "dev/serial0" {
         return Ok(VNode::SerialDevice);
     }
-    // USB mass-storage whole-disk nodes (/dev/sda, /dev/sdb, ...), gated
-    // on live registry entries (eventN pattern above).
-    if let Some(rest) = clean.strip_prefix("dev/sd") {
-        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
-            let idx = (rest.as_bytes()[0] - b'a') as usize;
-            if crate::drivers::usb::msc::exists(idx) {
-                return Ok(VNode::UsbBlockDevice { index: idx, cursor: 0 });
-            }
-            return Err(LookupError::NotFound);
+    // Registered block devices and partitions (/dev/vda, /dev/vda1,
+    // /dev/sda, /dev/sda1, /dev/nvme0n1, /dev/nvme0n1p1, ...).
+    if let Some(rest) = clean.strip_prefix("dev/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && crate::drivers::block::lookup_disk_by_name(rest).is_some()
+        {
+            let disk_id = crate::drivers::block::lookup_disk_by_name(rest).unwrap();
+            return Ok(VNode::BlockDevice { disk_id, cursor: 0 });
         }
     }
     if clean == "dev/dri" || clean == "dev/dri/" {

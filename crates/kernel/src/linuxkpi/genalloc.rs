@@ -184,7 +184,7 @@ fn alloc_locked(state: &mut PoolState, need: usize) -> Option<usize> {
     None
 }
 
-fn require_pool(pool: *mut GenPool, who: &str) {
+pub(crate) fn require_pool(pool: *mut GenPool, who: &str) {
     if pool.is_null() {
         panic!("linuxkpi: NULL gen_pool passed to {who}");
     }

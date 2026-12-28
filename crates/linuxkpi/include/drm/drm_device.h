@@ -116,5 +116,4 @@ typedef u8  uint8_t;
          &(pos)->member != (head); \
          (pos) = (n), (n) = container_of((n)->member.next, typeof(*(n)), member))
 #endif
-static inline void list_del(struct list_head *entry) { (void)entry; }
 #endif /* _DRAGOS_DRM_DEVICE_H */

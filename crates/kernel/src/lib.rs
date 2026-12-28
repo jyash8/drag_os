@@ -298,6 +298,15 @@ pub fn init(boot_info: *const BootInfo) {
         crate::tprintln!("[linuxkpi] e1000 register rc={rc}");
     }
 
+    // LinuxKPI vboxvideo: register the C PCI driver before enumeration.
+    // Default builds skip this: the C driver is not built without
+    // `oracle-vboxvideo`.
+    #[cfg(feature = "oracle-vboxvideo")]
+    {
+        let rc = crate::linuxkpi::vboxvideo::register();
+        crate::tprintln!("[linuxkpi] vboxvideo register rc={rc}");
+    }
+
     // Scan PCI bus to discover VirtIO-GPU, block devices, audio, xHCI
     crate::arch::x86_64::pci::init();
 

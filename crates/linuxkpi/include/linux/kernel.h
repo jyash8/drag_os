@@ -190,4 +190,113 @@ int kpi_warn_on(int condition, const char *file, int line, const char *expr);
 #define WARN_ON(condition) \
 	kpi_warn_on(!!(condition), __FILE__, __LINE__, #condition)
 
+#ifndef sizeof_field
+#define sizeof_field(t, m) sizeof(((t *)0)->m)
+#endif
+#ifndef WARN_ONCE
+#define WARN_ONCE(cond, ...) WARN_ON(cond)
+#endif
+#ifndef BUILD_BUG_ON
+#define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
+#endif
+#ifndef READ_ONCE
+#define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, val) do { *(volatile typeof(x) *)&(x) = (val); } while (0)
+#endif
+#ifndef DIV_ROUND_CLOSEST
+#define DIV_ROUND_CLOSEST(x, divisor) (((x) + ((divisor) / 2)) / (divisor))
+#endif
+#ifndef KBUILD_MODNAME
+#define KBUILD_MODNAME "r8169"
+#endif
+#ifndef UINT_MAX
+#define UINT_MAX (~0U)
+#define INT_MAX ((int)(~0U >> 1))
+#endif
+#include <linux/mutex.h>
+#include <linux/list.h>
+#ifndef DECLARE_BITMAP
+#define BITS_PER_LONG 64
+#define BITS_TO_LONGS(nr) (((nr) + BITS_PER_LONG - 1) / BITS_PER_LONG)
+#define DECLARE_BITMAP(name, bits) unsigned long name[BITS_TO_LONGS(bits)]
+#endif
+static inline void bitmap_zero(unsigned long *dst, unsigned int nbits) {
+    unsigned int n = BITS_TO_LONGS(nbits);
+    for (unsigned int i = 0; i < n; i++) dst[i] = 0;
+}
+#ifndef fallthrough
+#define fallthrough do {} while (0)
+#endif
+#ifndef IS_ENABLED
+#define IS_ENABLED(opt) (0)
+#endif
+#ifndef CONFIG_R8169_LEDS
+#define CONFIG_R8169_LEDS 0
+#endif
+#ifndef RUNTIME_PM_OPS
+#define RUNTIME_PM_OPS(s, r, i)
+#define SYSTEM_SLEEP_PM_OPS(s, r)
+#define EXPORT_GPL_DEV_PM_OPS(n)
+#endif
+#ifndef list_for_each_entry
+#define list_for_each_entry(pos, head, member) \
+    for ((pos) = container_of((head)->next, typeof(*(pos)), member); \
+         &(pos)->member != (head); \
+         (pos) = container_of((pos)->member.next, typeof(*(pos)), member))
+#endif
+static inline void fsleep(unsigned long usecs) { (void)usecs; }
+#ifndef WARN
+#define WARN(cond, ...) WARN_ON(cond)
+#endif
+#ifndef pm_ptr
+#define pm_ptr(ptr) NULL
+#endif
+#ifndef MODULE_AUTHOR
+#define MODULE_AUTHOR(x)
+#define MODULE_DESCRIPTION(x)
+#define MODULE_LICENSE(x)
+#define MODULE_DEVICE_TABLE(t, n)
+#endif
+#ifndef SET_NETDEV_DEV
+#define SET_NETDEV_DEV(net, pdev) ((net)->dev = (pdev))
+#endif
+#ifndef raw_spin_lock_init
+#define raw_spin_lock_init(l) spin_lock_init(l)
+#define raw_spin_lock_irqsave(l, f) ((f) = spin_lock_irqsave(l))
+#define raw_spin_unlock_irqrestore(l, f) spin_unlock_irqrestore(l, f)
+#endif
+#ifndef snprintf
+static inline int snprintf(char *buf, size_t size, const char *fmt, ...) { (void)buf; (void)size; (void)fmt; if (buf && size) buf[0] = '\0'; return 0; }
+#endif
+#include <linux/spinlock.h>
+#ifndef SZ_1K
+#define SZ_1K  1024UL
+#define SZ_16K 16384UL
+#endif
+#ifndef __DRAGOS_RAW_SPINLOCK_T
+#define __DRAGOS_RAW_SPINLOCK_T
+typedef spinlock_t raw_spinlock_t;
+#endif
+#ifndef SYSTEM_POWER_OFF
+#define SYSTEM_POWER_OFF 3
+extern int system_state;
+#endif
+#ifndef module_pci_driver
+#define module_pci_driver(drv)
+#endif
+#ifndef __aligned
+#define __aligned(x) __attribute__((aligned(x)))
+#endif
+#ifndef __packed
+#define __packed __attribute__((packed))
+#endif
+#ifndef __diag_ignore
+#define __diag_ignore(c, v, n, m)
+#endif
+#ifndef static_assert
+#define static_assert _Static_assert
+#endif
+#ifndef MODULE_SOFTDEP
+#define MODULE_SOFTDEP(x)
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_KERNEL_H_ */

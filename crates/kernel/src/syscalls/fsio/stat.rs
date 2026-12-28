@@ -50,17 +50,17 @@ pub(crate) fn fill_stat_from_vnode(statbuf: *mut Stat, vnode: &VNode) {
             st.st_ino = *start_sector | 2;
             st.st_dev = crate::fs::vfs::DEV_BLOCK;
         }
-        crate::fs::vfs::VNode::UsbBlockDevice { index, .. } => {
-            // Linux sd: major 8, whole-disk minor = 16 * index.
-            let size = crate::drivers::usb::msc::capacity_bytes(*index);
+        crate::fs::vfs::VNode::BlockDevice { disk_id, .. } => {
+            let size = crate::drivers::block::disk_capacity_bytes(*disk_id).unwrap_or(0);
             st.st_mode = 0o060000 | 0o660;
             st.st_nlink = 1;
             st.st_size = size as i64;
             st.st_blksize = 512;
             st.st_blocks = ((size + 511) / 512) as i64;
-            st.st_ino = 0x5344_0000 | (*index as u64);
-            st.st_dev = crate::fs::vfs::DEV_USB_BLOCK;
-            st.st_rdev = (8 << 8) | ((*index as u64) * 16);
+            st.st_ino = 0x424C_0000 | (*disk_id & 0xffff);
+            st.st_dev = crate::fs::vfs::DEV_BLOCK;
+            let (major, minor) = crate::drivers::block::disk_dev_t(*disk_id).unwrap_or((254, 0));
+            st.st_rdev = ((major as u64) << 8) | (minor as u64 & 0xff) | (((minor as u64) >> 8) << 12);
         }
         crate::fs::vfs::VNode::InputEventDevice { minor } => {
             // Char device 13:64+N — must match the sysfs entry so

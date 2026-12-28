@@ -1,0 +1,4 @@
+#ifndef _DRAGOS_R8169_ULEDS_H
+#define _DRAGOS_R8169_ULEDS_H
+#define LED_MAX_NAME_SIZE 64
+#endif

@@ -78,9 +78,18 @@ pub fn contains(inode: u64, page_offset: u64) -> bool {
 pub fn contains_mask(inode: u64, base_off: u64, n: u32) -> u64 {
     let cache = DSO_CACHE.lock();
     let mut mask = 0u64;
-    for i in 0..n {
-        if cache.contains_key(&(inode, base_off + i as u64 * PAGE_SIZE as u64)) {
-            mask |= 1 << i;
+    let pages = n.min(64) as u64;
+    let end_off = base_off.saturating_add(pages * PAGE_SIZE as u64);
+    // One ordered-tree seek for the whole block, then walk only the
+    // resident keys in [base_off, end_off). The old loop did 64 separate
+    // root-to-leaf lookups per primary file fault.
+    for (&(ino, off), _) in cache.range((inode, base_off)..) {
+        if ino != inode || off >= end_off {
+            break;
+        }
+        let i = ((off - base_off) / PAGE_SIZE as u64) as u32;
+        if i < 64 {
+            mask |= 1u64 << i;
         }
     }
     mask
@@ -208,6 +217,37 @@ pub fn evict_and_free(n: usize) {
     }
 }
 
+/// Insert a prefetched frame if no resident entry exists for the key.
+///
+/// Unlike [`retain`], the caller takes no reference: the buddy
+/// allocation ref becomes the cache residency ref directly. This
+/// removes the retain+release pair (two cache-lock acquisitions) from
+/// the fault-around prefetch loop. Returns the canonical frame: equal
+/// to `frame` if inserted, otherwise the already-resident frame (the
+/// caller frees its unused frame). If eviction runs after insertion it
+/// may reclaim the new page immediately; the caller must not touch
+/// `frame` afterwards.
+pub fn insert_prefetched(inode: u64, page_offset: u64, frame: PhysAddr, node: Option<alloc::sync::Arc<dyn crate::fs::vfs::FileNode>>) -> PhysAddr {
+    let (result, inserted, len) = {
+        let mut cache = DSO_CACHE.lock();
+        if let Some(entry) = cache.get_mut(&(inode, page_offset)) {
+            entry.access_count = entry.access_count.saturating_add(1);
+            (entry.frame, false, cache.len())
+        } else {
+            cache.insert(
+                (inode, page_offset),
+                CachedPage { frame, access_count: 1, dirty: false, shared: false, node },
+            );
+            FRAME_TO_KEY.lock().insert(frame.0 >> 12, (inode, page_offset));
+            (frame, true, cache.len())
+        }
+    };
+    if inserted && len > MAX_CACHED_ENTRIES {
+        evict_and_free(256);
+    }
+    result
+}
+
 /// Bumps the refcount of the cached page whose frame is `frame` (frame number,
 /// i.e. physical address >> 12). Used by fork to keep shared pages shared.
 pub fn retain_from_frame(frame: u64) {
@@ -333,6 +373,30 @@ pub fn stats_for_range(inode: u64, start: u64, end: u64) -> CachestatCounts {
 /// `access_count`). Returns the evicted frames; the caller must dealloc them
 /// with `FRAME_ALLOCATOR`. Entries with `refs > 0` are skipped — they are
 /// actively mapped and must not be reclaimed.
+/// Evict one clean, unreferenced cache page and free its frame without
+/// allocating. Used by the swap-in/alloc path when RAM is exhausted.
+pub fn evict_clean_and_free() -> bool {
+    let victim: Option<(PhysAddr, u64)> = {
+        let mut cache = DSO_CACHE.lock();
+        let key = cache
+            .iter()
+            .find(|(_, e)| {
+                !e.dirty && crate::memory::frame::page_refcount(e.frame.0 >> 12) == 1
+            })
+            .map(|(k, _)| *k);
+        match key {
+            Some(k) => cache.remove(&k).map(|e| (e.frame, e.frame.0 >> 12)),
+            None => None,
+        }
+    };
+    let Some((frame, pfn)) = victim else {
+        return false;
+    };
+    FRAME_TO_KEY.lock().remove(&pfn);
+    crate::memory::FRAME_ALLOCATOR.lock().dealloc_pages(frame, 1);
+    true
+}
+
 pub fn evict_lru(n: usize) -> Vec<PhysAddr> {
     if n == 0 {
         return Vec::new();

@@ -1,6 +1,74 @@
 use super::*;
 use crate::fs::mount_api as ma;
 
+/// `swapon(path, flags)`: enable a preallocated ext4 swap file.
+pub(crate) fn sys_swapon(path_ptr: u64, flags: u64) -> u64 {
+    if flags != 0 {
+        return crate::syscalls::EINVAL;
+    }
+    let euid = match crate::tasks::current_thread() {
+        Some(t) => {
+            let proc_tmp = t.lock().process.clone();
+            proc_tmp.lock().euid
+        }
+        None => return crate::syscalls::EPERM,
+    };
+    if euid != 0 {
+        return crate::syscalls::EPERM;
+    }
+    let path = match crate::memory::space::read_user_cstring(path_ptr) {
+        Some(p) => p,
+        None => return crate::syscalls::EFAULT,
+    };
+    let vnode = match crate::fs::lookup_checked(&path) {
+        Ok(v) => v,
+        Err(crate::fs::LookupError::NotFound) => return crate::syscalls::ENOENT,
+        Err(_) => return crate::syscalls::EACCES,
+    };
+    let node = match vnode {
+        crate::fs::vfs::VNode::FsNode { node, .. } => node,
+        _ => return crate::syscalls::EINVAL,
+    };
+    let Some(ext4) = node.as_any().downcast_ref::<crate::fs::ext4::Ext4Node>() else {
+        return crate::syscalls::EINVAL;
+    };
+    let (reader, blocks, block_size) = match ext4.swap_geometry() {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    let canonical = crate::fs::canonicalize_user(&path);
+    crate::memory::swap::enable(crate::memory::swap::SwapGeometry {
+        reader,
+        blocks,
+        block_size,
+        path: canonical,
+    })
+}
+
+/// `swapoff(path)` (NULL path accepted: swapoff all).
+pub(crate) fn sys_swapoff(path_ptr: u64) -> u64 {
+    let euid = match crate::tasks::current_thread() {
+        Some(t) => {
+            let proc_tmp = t.lock().process.clone();
+            proc_tmp.lock().euid
+        }
+        None => return crate::syscalls::EPERM,
+    };
+    if euid != 0 {
+        return crate::syscalls::EPERM;
+    }
+    if path_ptr != 0 {
+        let path = match crate::memory::space::read_user_cstring(path_ptr) {
+            Some(p) => p,
+            None => return crate::syscalls::EFAULT,
+        };
+        if crate::fs::lookup_checked(&path).is_err() {
+            return crate::syscalls::ENOENT;
+        }
+    }
+    crate::memory::swap::disable()
+}
+
 pub(crate) fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> u64 {
     let mut src = if source == 0 {
         alloc::string::String::new()

@@ -15,6 +15,9 @@
 
 #include <linux/types.h>
 #include <linux/skbuff.h>
+static inline bool skb_vlan_tag_present(const struct sk_buff *skb) { (void)skb; return false; }
+static inline u16 skb_vlan_tag_get(const struct sk_buff *skb) { (void)skb; return 0; }
+static inline void __vlan_hwaccel_put_tag(struct sk_buff *skb, __be16 proto, u16 tag) { (void)skb; (void)proto; (void)tag; }
 #include <linux/if_ether.h>
 #include <asm/byteorder.h>
 

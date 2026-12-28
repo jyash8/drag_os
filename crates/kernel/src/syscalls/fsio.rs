@@ -112,8 +112,8 @@ const LK_PTR: u16 = 1;
 const LK_INITRD: u16 = 2;
 /// Raw block device file: `a` = first sector, `b` = size.
 const LK_BLOCKFILE: u16 = 3;
-/// USB mass-storage disk: `a` = registry index.
-const LK_USB_BLOCK: u16 = 4;
+/// Registered block disk/partition: `a` = disk id.
+const LK_BLOCK_DEVICE: u16 = 4;
 /// Namespace object: `a` = namespace kind, `b` = namespace id.
 const LK_NAMESPACE: u16 = 5;
 /// Synthetic directory: `a` = FNV-1a hash of its name.
@@ -520,7 +520,7 @@ fn vnode_lock_key(vnode: &crate::fs::vfs::VNode) -> LockKey {
             size,
             ..
         } => lk2(LK_BLOCKFILE, *start_sector, *size as u64),
-        VNode::UsbBlockDevice { index, .. } => lk(LK_USB_BLOCK, *index as u64),
+        VNode::BlockDevice { disk_id, .. } => lk(LK_BLOCK_DEVICE, *disk_id),
         VNode::Namespace(kind) => match kind {
             crate::fs::ns::NamespaceKind::Mount(ns) => lk2(LK_NAMESPACE, NS_MOUNT, ns.id),
             crate::fs::ns::NamespaceKind::User(ns) => lk2(LK_NAMESPACE, NS_USER, ns.id),
@@ -4824,7 +4824,7 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
     enum PreadTarget {
         Initrd(&'static [u8]),
         Fs(alloc::sync::Arc<dyn crate::fs::vfs::FileNode>),
-        Usb(usize),
+        Block(u64),
         Unsupported,
     }
     let target = {
@@ -4832,7 +4832,7 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
         match &file_guard.vnode {
             VNode::InitrdFile { data, .. } => PreadTarget::Initrd(*data),
             VNode::FsNode { node, .. } => PreadTarget::Fs(node.clone()),
-            VNode::UsbBlockDevice { index, .. } => PreadTarget::Usb(*index),
+            VNode::BlockDevice { disk_id, .. } => PreadTarget::Block(*disk_id),
             _ => PreadTarget::Unsupported,
         }
     };
@@ -4859,9 +4859,8 @@ pub(super) fn sys_pread64(fd: usize, buf_ptr: u64, count: usize, offset: u64) ->
             Ok(bytes) => bytes as u64,
             Err(_) => EIO,
         },
-        PreadTarget::Usb(index) => {
-            // SAFETY: writable_prefix validated [buf_ptr, buf_ptr+count).
-            match crate::drivers::usb::msc::read_at(index, offset as usize, user_buf) {
+        PreadTarget::Block(disk_id) => {
+            match crate::drivers::block::read_disk_bytes(disk_id, offset, user_buf) {
                 Ok(bytes) => bytes as u64,
                 Err(_) => EIO,
             }
@@ -4918,14 +4917,14 @@ pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -
     // SpinLock -> RawSpinLock/sleeping deadlock fix as `sys_pread64` above).
     enum PwriteTarget {
         Fs(alloc::sync::Arc<dyn crate::fs::vfs::FileNode>),
-        Usb(usize),
+        Block(u64),
         Unsupported,
     }
     let target = {
         let file_guard = file.lock();
         match &file_guard.vnode {
             VNode::FsNode { node, .. } => PwriteTarget::Fs(node.clone()),
-            VNode::UsbBlockDevice { index, .. } => PwriteTarget::Usb(*index),
+            VNode::BlockDevice { disk_id, .. } => PwriteTarget::Block(*disk_id),
             _ => PwriteTarget::Unsupported,
         }
     };
@@ -4937,8 +4936,8 @@ pub(super) fn sys_pwrite64(fd: usize, buf_ptr: u64, count: usize, offset: u64) -
             };
             (r, Some(node))
         }
-        PwriteTarget::Usb(index) => {
-            let r = match crate::drivers::usb::msc::write_at(index, offset as usize, user_buf) {
+        PwriteTarget::Block(disk_id) => {
+            let r = match crate::drivers::block::write_disk_bytes(disk_id, offset, user_buf) {
                 Ok(bytes) => bytes as u64,
                 Err(_) => EIO,
             };

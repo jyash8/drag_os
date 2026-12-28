@@ -165,6 +165,13 @@ pub struct NetDeviceStats {
 /// net_device_ops` vtable (32 bytes: four function pointers) is
 /// not mirrored as a Rust vtable, and no kernel code here calls
 /// through it. See `MIRRORS.md`.
+/// Subset of Linux `struct net_device_ethtool` used by `r8169` (`wol_enabled`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetDeviceEthtool {
+    pub wol_enabled: u8,
+}
+
 #[repr(C)]
 pub struct NetDevice {
     pub name: [u8; 16],
@@ -206,6 +213,13 @@ pub struct NetDevice {
     /// heads (empty list); only the C iteration macros walk them.
     pub uc: NetdevHwAddrList,
     pub mc: NetdevHwAddrList,
+    /// Pointer to `ethtool_data` (Linux v6.12 `dev->ethtool->wol_enabled`).
+    pub ethtool: *mut NetDeviceEthtool,
+    pub ethtool_data: NetDeviceEthtool,
+    pub tstats: *mut core::ffi::c_void,
+    pub perm_addr: [u8; 6],
+    pub addr_assign_type: u8,
+    pub pcpu_stat_type: u8,
 }
 
 /// Mirror of `struct sk_buff` (skbuff.h), field-for-field.
@@ -238,6 +252,10 @@ pub struct Skb {
     pub data_len: u32,
     /// Total buffer charge for the packet.
     pub truesize: u32,
+    /// Tail offset relative to `head` (Linux `skb->tail`).
+    pub tail: u32,
+    /// Packet type (`PACKET_HOST`, `PACKET_MULTICAST`, ...).
+    pub pkt_type: u8,
 }
 
 /// Max scatter-gather fragments in the shared-info trailer: the value the
@@ -278,7 +296,13 @@ pub struct SkbSharedInfo {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<NetDevice>() == 384);
+    assert!(core::mem::size_of::<NetDevice>() == 416);
+    assert!(core::mem::offset_of!(NetDevice, ethtool) == 384);
+    assert!(core::mem::offset_of!(NetDevice, ethtool_data) == 392);
+    assert!(core::mem::offset_of!(NetDevice, tstats) == 400);
+    assert!(core::mem::offset_of!(NetDevice, perm_addr) == 408);
+    assert!(core::mem::offset_of!(NetDevice, addr_assign_type) == 414);
+    assert!(core::mem::offset_of!(NetDevice, pcpu_stat_type) == 415);
     assert!(core::mem::align_of::<NetDevice>() == 8);
     assert!(core::mem::offset_of!(NetDevice, name) == 0);
     assert!(core::mem::offset_of!(NetDevice, dev_addr) == 16);
@@ -315,7 +339,7 @@ const _: () = {
     assert!(core::mem::size_of::<NetdevQueue>() == 4);
     assert!(core::mem::align_of::<NetdevQueue>() == 4);
     assert!(core::mem::offset_of!(NetdevQueue, stopped) == 0);
-    assert!(core::mem::size_of::<Skb>() == 56);
+    assert!(core::mem::size_of::<Skb>() == 64);
     assert!(core::mem::align_of::<Skb>() == 8);
     assert!(core::mem::offset_of!(Skb, data) == 0);
     assert!(core::mem::offset_of!(Skb, len) == 8);
@@ -329,6 +353,8 @@ const _: () = {
     assert!(core::mem::offset_of!(Skb, csum_offset) == 44);
     assert!(core::mem::offset_of!(Skb, data_len) == 48);
     assert!(core::mem::offset_of!(Skb, truesize) == 52);
+    assert!(core::mem::offset_of!(Skb, tail) == 56);
+    assert!(core::mem::offset_of!(Skb, pkt_type) == 60);
     // skb_shared_info trailer: 4 one-byte fields, two u16, the frag_list
     // pointer, gso_type, then 17 x 16-byte frags. C pins the same total in
     // the e1000 adapter header (`_Static_assert(sizeof(...) == 296)`).
@@ -545,6 +571,7 @@ pub extern "C" fn alloc_etherdev(sizeof_priv: usize) -> *mut NetDevice {
         let mc = core::ptr::addr_of_mut!((*ptr).mc.list);
         (*mc).next = mc;
         (*mc).prev = mc;
+        (*ptr).ethtool = core::ptr::addr_of_mut!((*ptr).ethtool_data);
     }
     let mut registry = DEVICES.lock();
     match registry.free_slot() {

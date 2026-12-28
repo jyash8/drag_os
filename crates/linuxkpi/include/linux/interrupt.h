@@ -15,13 +15,10 @@
 #define _DRAGOS_LINUXKPI_LINUX_INTERRUPT_H_
 
 #include <linux/types.h>
+#include <linux/irqreturn.h>
 
-/* Handler return values (public Linux API values). */
-typedef enum irqreturn {
-	IRQ_NONE = 0,		/* nothing handled */
-	IRQ_HANDLED = 1,	/* interrupt handled */
-	IRQ_WAKE_THREAD = 2	/* threaded handler should run */
-} irqreturn_t;
+/* Handler return values: IRQ_NONE / IRQ_HANDLED / IRQ_WAKE_THREAD from
+ * <linux/irqreturn.h>. */
 
 typedef irqreturn_t (*irq_handler_t)(int irq, void *dev_id);
 
@@ -43,4 +40,7 @@ int request_irq(unsigned int irq, irq_handler_t handler,
  * quiesce any in-flight handler before returning. */
 void free_irq(unsigned int irq, void *dev_id);
 
+#ifndef IRQF_NO_THREAD
+#define IRQF_NO_THREAD 0x00010000
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_INTERRUPT_H_ */

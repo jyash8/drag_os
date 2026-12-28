@@ -82,4 +82,10 @@
 #ifndef ENOTSUPP
 #define ENOTSUPP 524
 #endif
+#ifndef ELNRNG
+#define ELNRNG 44
+#endif
+#ifndef EUNATCH
+#define EUNATCH 49
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_ERRNO_H_ */

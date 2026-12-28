@@ -72,6 +72,8 @@ struct sk_buff {
 	unsigned short csum_offset;
 	unsigned int data_len;
 	unsigned int truesize;
+	unsigned int tail;
+	unsigned char pkt_type;
 };
 
 /* Allocate a socket buffer with room for `size` bytes of packet
@@ -227,4 +229,80 @@ static __inline__ void skb_reserve(struct sk_buff *skb, unsigned int len)
 	skb->data += len;
 }
 
+#ifndef __DRAGOS_SKB_SHINFO
+#define __DRAGOS_SKB_SHINFO
+#ifndef MAX_SKB_FRAGS
+#define MAX_SKB_FRAGS 17
+#endif
+#ifndef CHECKSUM_PARTIAL
+#define CHECKSUM_NONE    0
+#define CHECKSUM_PARTIAL 3
+#define SKB_GSO_TCPV4    (1U << 0)
+#define SKB_GSO_TCPV6    (1U << 4)
+#endif
+struct bio_vec {
+    struct page *bv_page;
+    unsigned int bv_len;
+    unsigned int bv_offset;
+};
+typedef struct bio_vec skb_frag_t;
+struct skb_shared_info {
+    u8 nr_frags;
+    u16 gso_size;
+    u16 gso_segs;
+    u32 gso_type;
+    skb_frag_t frags[MAX_SKB_FRAGS];
+};
+struct udphdr {
+    __be16 source;
+    __be16 dest;
+    __be16 len;
+    __sum16 check;
+};
+static inline struct udphdr *udp_hdr(const struct sk_buff *skb) { (void)skb; return NULL; }
+static inline bool skb_transport_header_was_set(const struct sk_buff *skb) { (void)skb; return false; }
+static inline unsigned char *skb_transport_header(const struct sk_buff *skb) { return skb->data; }
+static inline int skb_transport_offset(const struct sk_buff *skb) { (void)skb; return 0; }
+static inline int skb_cow_head(struct sk_buff *skb, unsigned int headroom) { (void)skb; (void)headroom; return 0; }
+#endif
+#ifndef skb_shinfo
+static inline struct skb_shared_info *skb_shinfo(const struct sk_buff *skb) {
+    return (struct skb_shared_info *)(skb->head + skb->cap);
+}
+#endif
+#ifndef skb_frag_address
+static inline void *skb_frag_address(const skb_frag_t *frag) { (void)frag; return NULL; }
+static inline unsigned int skb_frag_size(const skb_frag_t *frag) { (void)frag; return 0; }
+static inline int skb_network_offset(const struct sk_buff *skb) { (void)skb; return 0; }
+static inline void *skb_header_pointer(const struct sk_buff *skb, int offset, int len, void *buffer) {
+    (void)skb; (void)offset; (void)len; return buffer;
+}
+#endif
+#ifndef CHECKSUM_UNNECESSARY
+#define CHECKSUM_UNNECESSARY 1
+#endif
+static inline int __skb_put_padto(struct sk_buff *skb, unsigned int len, bool free_on_error) {
+    (void)skb; (void)len; (void)free_on_error; return 0;
+}
+static inline void skb_tx_timestamp(struct sk_buff *skb) { (void)skb; }
+static inline bool skb_is_gso(const struct sk_buff *skb) { (void)skb; return false; }
+static inline void skb_checksum_none_assert(const struct sk_buff *skb) { (void)skb; }
+static inline void napi_consume_skb(struct sk_buff *skb, int budget) { (void)budget; consume_skb(skb); }
+#ifndef PACKET_MULTICAST
+#define PACKET_HOST      0
+#define PACKET_BROADCAST 1
+#define PACKET_MULTICAST 2
+#define PACKET_OTHERHOST 3
+#endif
+static inline void *page_address(const struct page *page) { (void)page; return NULL; }
+static inline void skb_copy_to_linear_data(struct sk_buff *skb, const void *from, const unsigned int len) {
+    (void)skb; (void)from; (void)len;
+}
+struct napi_struct;
+static inline struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int length) {
+    (void)napi; return dev_alloc_skb(length, 0);
+}
+static inline int napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb) {
+    (void)napi; consume_skb(skb); return 0;
+}
 #endif /* _DRAGOS_LINUXKPI_LINUX_SKBUFF_H_ */

@@ -154,6 +154,11 @@ impl Ext4Fs {
         Self::mount(reader, false)
     }
 
+    /// Open an ext4 filesystem read-write from a `SectorReader` (root disk).
+    pub fn open_rw(reader: Arc<dyn SectorReader>) -> Option<Arc<Self>> {
+        Self::mount(reader, true)
+    }
+
     /// Shared mount path for `new`/`open`: read + validate the
     /// superblock, then hand off to `finish_mount`. `writable` selects
     /// whether a live journal is kept for the write path.
@@ -2075,6 +2080,37 @@ impl Ext4Node {
             inode: SleepMutex::new(inode),
             mutation_gen: AtomicU64::new(0),
         })
+    }
+
+    /// Build the swap-file geometry for `swapon(2)`: a regular, 4 KiB-block
+    /// aligned file whose every page has a mapped (non-hole) physical block.
+    pub fn swap_geometry(
+        &self,
+    ) -> Result<(Arc<dyn SectorReader>, Vec<u64>, usize), u64> {
+        let inode = self.inode.lock();
+        if !inode.is_regular() {
+            return Err(crate::errno::sys::EINVAL);
+        }
+        let bs = self.fs.block_size as usize;
+        if bs != PAGE_SIZE as usize {
+            return Err(crate::errno::sys::EINVAL);
+        }
+        let size = inode.size() as usize;
+        if size == 0 || size % (PAGE_SIZE as usize) != 0 {
+            return Err(crate::errno::sys::EINVAL);
+        }
+        let pages = size / (PAGE_SIZE as usize);
+        if pages > 1_048_576 {
+            return Err(crate::errno::sys::EINVAL);
+        }
+        let mut blocks = Vec::with_capacity(pages);
+        for logical in 0..pages as u64 {
+            match self.fs.logical_to_physical(&inode, logical) {
+                Ok(Some(phys)) if phys < self.fs.total_blocks => blocks.push(phys),
+                _ => return Err(crate::errno::sys::EINVAL),
+            }
+        }
+        Ok((self.fs.reader.clone(), blocks, bs))
     }
 
     /// Advance the mutation generation. Mutators call this while holding

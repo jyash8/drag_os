@@ -34,4 +34,7 @@ struct module;
 #ifndef MODULE_DEVICE_TABLE
 #define MODULE_DEVICE_TABLE(type, name)
 #endif
+#ifndef MODULE_FIRMWARE
+#define MODULE_FIRMWARE(fw)
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_MODULE_H_ */

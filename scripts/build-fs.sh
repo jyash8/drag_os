@@ -1753,6 +1753,18 @@ if [ -f "$ROOT/initrd/msc_hotplug_probe.c" ] && command -v gcc >/dev/null 2>&1; 
   fi
 fi
 
+# disk_probe: multi-disk /dev, partition table and UUID/PARTUUID mount probe.
+if [ -f "$ROOT/initrd/disk_probe.c" ] && command -v gcc >/dev/null 2>&1; then
+  if gcc -O2 -D_GNU_SOURCE -static -o "$ROOT/initrd/disk_probe" "$ROOT/initrd/disk_probe.c" 2>/dev/null; then
+    chmod +x "$ROOT/initrd/disk_probe"
+    cp -p "$ROOT/initrd/disk_probe" "$STAGING/usr/bin/disk_probe" 2>/dev/null || true
+    cp -p "$ROOT/initrd/disk_probe" "$STAGING/disk_probe" 2>/dev/null || true
+    echo "[build-fs] disk_probe built from source"
+  else
+    echo "[build-fs] WARNING: could not build disk_probe" >&2
+  fi
+fi
+
 # nginx 1.26.3 (built on the host with --without-http_rewrite_module
 # --without-pcre --without-http_gzip_module; see handoff.md §1.6).
 #
@@ -1848,7 +1860,24 @@ if [ -f "$ROOT/initrd/webkit_mini.c" ] && command -v gcc >/dev/null 2>&1 \
     echo "[build-fs] WARNING: could not build webkit_mini" >&2
   fi
 fi
-for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe oom_probe oom_stress_probe landlock_probe fdatasync_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test login_kms_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe fbcap; do
+# Desktop workflow GTK clients: lightweight file manager and text editor.
+for dapp in fm_mini edit_mini; do
+  if [ -f "$ROOT/initrd/$dapp.c" ] && command -v gcc >/dev/null 2>&1 \
+     && pkg-config --exists gtk+-3.0 2>/dev/null; then
+    if gcc -O2 -o "/tmp/opencode/$dapp" "$ROOT/initrd/$dapp.c" \
+         $(pkg-config --cflags --libs gtk+-3.0) 2>/dev/null; then
+      chmod +x "/tmp/opencode/$dapp"
+      cp -p "/tmp/opencode/$dapp" "$ROOT/initrd/$dapp"
+      cp -p "/tmp/opencode/$dapp" "$STAGING/usr/bin/$dapp"
+      cp -p "/tmp/opencode/$dapp" "$STAGING/$dapp"
+      stage_bin_with_libs "/tmp/opencode/$dapp"
+      echo "[build-fs] $dapp built from source (host gcc, dynamic)"
+    else
+      echo "[build-fs] WARNING: could not build $dapp" >&2
+    fi
+  fi
+done
+for probe in ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe inotify_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe oom_probe oom_stress_probe swap_probe oom_swap_probe landlock_probe fdatasync_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe mountapi_test login_kms_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary disk_probe wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe fbcap; do
   # (shebang_probe.sh staged separately below)
   if [ -f "$ROOT/initrd/$probe.c" ] && command -v gcc >/dev/null 2>&1; then
     if gcc -O2 -D_GNU_SOURCE -pthread -static -o "$ROOT/initrd/$probe" "$ROOT/initrd/$probe.c" 2>/dev/null; then
@@ -2182,7 +2211,7 @@ if [ -f /tmp/inputtest ]; then
   chmod +x "$STAGING"/bin/inputtest 2>/dev/null || true
 fi
 # Standard tests and demo utilities into /usr/bin
-for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe tmux mounttest mntns_test mountapi_test bwrap_test ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe; do
+for b in hello test_musl fork_test clone_test dso_test drm_test flip_test fbtest test_write doom sig_test cpptest cppthread loop_test mmap_test eventfd_test epoll_test timerfd_test mprotect_fault_test fpu_concurrency_test efault_security_test wm test_tokio drm_event_test drm_cursor_test input_test libevdev_test libinput_test vfstest epoll_input_test ext4test privdrop netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbmscanout gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe disk_probe tmux mounttest mntns_test mountapi_test bwrap_test ptrace_test signalfd_probe clone3_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe; do
     if [ -f "/home/jyash8/Projects/drag_os/initrd/$b" ]; then
         cp -p "/home/jyash8/Projects/drag_os/initrd/$b" "$STAGING/usr/bin/$b"
         # Root compatibility alias
@@ -2742,7 +2771,7 @@ _manifest_sig_new() {
            ext4test privdrop gbmscanout rainbow drm_event_test netprobe dnstest dnsprobe2 inotify_probe nbprobe leakprobe virglprobe gbmprobe gbm_test_guest mesarepro ptyprobe pcm_test usb_storage_probe msc_hotplug_probe syncfile_probe vkprobe drmprobe \
            ptyrun socktest sleep player kms_player mkdirtest ptyposixtest jobctltest jobctltest_stop rawttytest tmpfsw procstress tmux mounttest mntns_test mountapi_test bwrap_test flip_test vulkansmoke ptrace_test \
            atomicprobe ctxprobe primeprobe propblobprobe abstract_unix getcpu_probe \
-           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe oom_probe oom_stress_probe landlock_probe fdatasync_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe login_kms_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe alsa_core_probe shebang_probe.sh nginx tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
+           ltp_mmap ltp_mremap ltp_mprotect ltp_sem ltp_preadv2 ltp_msgshm ltp_memadv ltp_futex ltp_pipe ltp_epoll ltp_eventfd ltp_fcntl ltp_mq ltp_signal ltp_proc ltp_time ltp_fs ltp_socket ltp_cred mq_probe v2shoot_probe timer_probe cloexec_probe exec_cloexec_probe wait_status_probe abi_probe sendfile_probe sigsuspend_probe unix2conn_probe pid1_reap_probe seccomp_probe inotify_storm_probe vdso_probe bwrap_stage_probe bwrap_accept firefox_headless io_uring_probe cgroup_probe oom_probe oom_stress_probe swap_probe oom_swap_probe landlock_probe fdatasync_probe proc_sys_probe gfxtest_probe demand_probe mmap_probe mseal_probe cachestat_probe proc_madvise_probe vmstress_probe pty_probe niri_probe ferrite_probe niri_support_probe correctness_probe fuzz_probe ptrace_probe signalfd_probe clone3_probe login_kms_probe fbdev_probe reboot_magic_probe input_ts_probe fifo_probe hda_probe uaudio_probe ipv6_probe camera_probe vfat_probe regs_canary disk_probe wifi_probe coh_probe coh_lifetime_probe dlchurn_probe pipe_raw_probe mmap_fixed_probe bwrap_sec_probe alsa_core_probe shebang_probe.sh nginx tmpfs_ts_probe sync_range_probe xattr_probe core_probe singlestep_probe tcp_keepalive_probe spec_sig_probe spec_misc_probe spec_time_probe eventfd_poll_probe signalfd_poll_probe exe_probe xul_probe; do
     [ -f "$ROOT/initrd/$f" ] && {
       _r="initrd/$f"
       _sig=$(awk -F '\t' -v p="$_r" '$1==p {print $2":"$3; exit}' "$MANIFEST_OLD" 2>/dev/null || true)
@@ -3101,6 +3130,20 @@ _manifest_sig_new() {
 fi
 
 # ── disk2.img: second ext4 image for mount(2) loopback testing ─────────────
+# Swap file for swapon/swapoff tests. Created once, non-sparse, so the
+# ext4 swap_geometry helper sees contiguous 4 KiB blocks.
+if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null 2>&1; then
+  if ! debugfs -R "stat /swap.img" "$ROOT/disk.img" 2>/dev/null | grep -q "Type: regular"; then
+    mkdir -p /tmp/opencode
+    SWAP_TMP=/tmp/opencode/swap.img
+    head -c 33554432 /dev/urandom > "$SWAP_TMP"
+    debugfs -w -R "rm /swap.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $SWAP_TMP /swap.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    rm -f "$SWAP_TMP"
+    echo "[build-fs] swap.img staged into disk.img"
+  fi
+fi
+
 DISK2="$ROOT/disk2.img"
 if [ ! -f "$DISK2" ] && command -v mke2fs >/dev/null 2>&1; then
   S2=$(mktemp -d)
@@ -3719,6 +3762,20 @@ for bin in curl wget ssh sshd ssh-keygen mpv openssl micropython mp_https_probe.
 fi
 
 # ── disk2.img: second ext4 image for mount(2) loopback testing ─────────────
+# Swap file for swapon/swapoff tests. Created once, non-sparse, so the
+# ext4 swap_geometry helper sees contiguous 4 KiB blocks.
+if [ -f "$ROOT/disk.img" ] && command -v debugfs >/dev/null 2>&1; then
+  if ! debugfs -R "stat /swap.img" "$ROOT/disk.img" 2>/dev/null | grep -q "Type: regular"; then
+    mkdir -p /tmp/opencode
+    SWAP_TMP=/tmp/opencode/swap.img
+    head -c 33554432 /dev/urandom > "$SWAP_TMP"
+    debugfs -w -R "rm /swap.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    debugfs -w -R "write $SWAP_TMP /swap.img" "$ROOT/disk.img" >/dev/null 2>&1 || true
+    rm -f "$SWAP_TMP"
+    echo "[build-fs] swap.img staged into disk.img"
+  fi
+fi
+
 DISK2="$ROOT/disk2.img"
 if [ ! -f "$DISK2" ] && command -v mke2fs >/dev/null 2>&1; then
   S2=$(mktemp -d)

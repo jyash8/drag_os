@@ -61,7 +61,7 @@ pub(crate) fn sys_readahead(fd: usize, offset: i64, count: usize) -> u64 {
         // cache id, so this classification is the whole gate.
         let is_file = match &of.vnode {
             VNode::FsNode { node, .. } => !node.is_dir(),
-            VNode::InitrdFile { .. } | VNode::BlockFile { .. } | VNode::UsbBlockDevice { .. } => {
+            VNode::InitrdFile { .. } | VNode::BlockFile { .. } | VNode::BlockDevice { .. } => {
                 true
             }
             _ => false,

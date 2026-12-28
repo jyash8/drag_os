@@ -79,4 +79,6 @@ bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
  */
 void flush_work(struct work_struct *work);
 
+static inline bool cancel_work(struct work_struct *w) { (void)w; return false; }
+static inline bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
 #endif /* _DRAGOS_LINUXKPI_LINUX_WORKQUEUE_H_ */

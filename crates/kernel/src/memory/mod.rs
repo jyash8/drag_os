@@ -5,6 +5,7 @@ pub mod frame;
 pub mod dsocache;
 pub mod mmio;
 pub mod space;
+pub mod swap;
 pub mod vma;
 pub mod filemmap;
 pub mod oom;

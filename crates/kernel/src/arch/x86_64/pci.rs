@@ -255,6 +255,11 @@ pub fn scan() {
         let rc = crate::linuxkpi::e1000::register();
         crate::tprintln!("[linuxkpi] e1000 register rc={rc}");
     }
+    #[cfg(feature = "oracle-vboxvideo")]
+    {
+        let rc = crate::linuxkpi::vboxvideo::register();
+        crate::tprintln!("[linuxkpi] vboxvideo register rc={rc}");
+    }
     for bus in 0..=MAX_BUSES {
         for device in 0..MAX_DEVICES {
             let addr = PciAddress::new(bus, device, 0);
@@ -279,7 +284,15 @@ pub fn scan() {
                     base, sub, prog_if,
                 );
 
-                if (f.vendor_id() == 0x8086 && f.device_id() == 0x2415) || (base == 0x04 && sub == 0x01) {
+                // Intel AC'97 (ICH/82801): match explicit legacy IDs only so modern
+                // Intel SOF/DSP audio controllers (e.g. Alder Lake-P 8086:51c8,
+                // which also advertise PCI class 04:01) are never mis-probed as AC'97.
+                let is_intel_ac97 = f.vendor_id() == 0x8086
+                    && matches!(
+                        f.device_id(),
+                        0x2415 | 0x2425 | 0x2445 | 0x2485 | 0x24c5 | 0x24d5 | 0x25a6 | 0x266e | 0x27de | 0x7195
+                    );
+                if is_intel_ac97 || (f.vendor_id() != 0x8086 && base == 0x04 && sub == 0x01) {
                     if let Some(ac97) = crate::drivers::audio::ac97::Ac97Driver::init_pci(bus, device, function) {
                         // ALSA card over the same controller (slice 0; the
                         // legacy /dev/dsp path keeps its own BDL — the two
@@ -310,24 +323,47 @@ pub fn scan() {
                 }
 
                 if base == 0x01 && sub == 0x06 {
-                    if let Some(mut ahci) = crate::drivers::ahci::AhciDriver::init_pci(&f) {
-                        if !ahci.ports.is_empty() {
-                            let port = ahci.ports.remove(0);
-                            let mut global_blk = crate::drivers::block::BLOCK_DEVICE.lock();
-                            if global_blk.is_none() {
-                                *global_blk = Some(alloc::boxed::Box::new(port));
-                            }
+                    if let Some(ahci) = crate::drivers::ahci::AhciDriver::init_pci(&f) {
+                        for port in ahci.ports {
+                            let cap = crate::drivers::block::BlockDevice::capacity(&port);
+                            let id = crate::drivers::block::register_ahci_port(port);
+                            crate::dprintln!(
+                                "[block] registered {} AHCI port cap={} sectors",
+                                crate::drivers::block::disk_name(id).unwrap_or_default(),
+                                cap
+                            );
                         }
                     }
                 }
 
                 if base == 0x01 && sub == 0x08 {
                     if let Some(nvme) = crate::drivers::nvme::NvmeDriver::init_pci(&f) {
-                        let mut global_blk = crate::drivers::block::BLOCK_DEVICE.lock();
-                        if global_blk.is_none() {
-                            *global_blk = Some(alloc::boxed::Box::new(nvme));
-                        }
+                        let cap = crate::drivers::block::BlockDevice::capacity(&nvme);
+                        let id = crate::drivers::block::register_nvme(nvme);
+                        crate::dprintln!(
+                            "[block] registered {} NVMe cap={} sectors",
+                            crate::drivers::block::disk_name(id).unwrap_or_default(),
+                            cap
+                        );
                     }
+                }
+
+                // VirtualBox VGA (80ee:beef) is owned by the LinuxKPI
+                // vboxvideo PCI driver when `oracle-vboxvideo` is enabled.
+                #[cfg(feature = "oracle-vboxvideo")]
+                if f.vendor_id() == 0x80EE && f.device_id() == 0xBEEF {
+                    let class_code =
+                        ((base as u32) << 16) | ((sub as u32) << 8) | prog_if as u32;
+                    let bdf = ((f.bus as u32) << 16)
+                        | ((f.device as u32) << 8)
+                        | f.function as u32;
+                    let claimed = crate::linuxkpi::pci::probe_registered_drivers(
+                        f.vendor_id(),
+                        f.device_id(),
+                        class_code,
+                        bdf,
+                    );
+                    crate::tprintln!("[linuxkpi] vboxvideo probe dispatch claimed={claimed}");
                 }
 
                 // Detect VirtIO-GPU (vendor 0x1AF4, device 0x1050)
@@ -451,6 +487,12 @@ pub fn scan() {
                     if let Some(blk) = crate::drivers::virtio::blk::VirtioBlk::init() {
                         crate::dprintln!("[virtio-blk] init ok cap={} sectors", blk.capacity());
                         *crate::drivers::virtio::blk::BLK_DEV.lock() = Some(blk);
+                        let id = crate::drivers::block::register_virtio_disk();
+                        crate::dprintln!(
+                            "[block] registered {} virtio cap={} sectors",
+                            id.and_then(crate::drivers::block::disk_name).unwrap_or_default(),
+                            id.and_then(crate::drivers::block::disk_capacity).unwrap_or(0)
+                        );
                     } else {
                         crate::dprintln!("[virtio-blk] init FAILED");
                     }

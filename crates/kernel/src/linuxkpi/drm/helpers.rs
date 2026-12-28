@@ -12,6 +12,55 @@ use core::ffi::{c_int, c_void};
 
 use crate::linuxkpi::drm::modeset::{DrmConnector, DrmCrtc, DrmFramebuffer, DrmPlane};
 use crate::linuxkpi::drm::{DrmDevice, DrmFile, EINVAL, EOPNOTSUPP};
+use crate::sync::spinlock::SpinLock;
+
+/// Per-device fbdev setup requests (`drm_fbdev_ttm_setup`), keyed by device
+/// address. No kernel fbdev console backend exists yet; the request is
+/// recorded and logged for the DRM device.
+static FBDEV_SETUP: SpinLock<alloc::vec::Vec<(usize, u32)>> =
+    SpinLock::named("KPI_DRM_FBDEV", alloc::vec::Vec::new());
+
+/// Preferred fbdev bpp recorded for `dev`, if `drm_fbdev_ttm_setup` ran.
+pub fn fbdev_bpp_for(dev: *mut DrmDevice) -> Option<u32> {
+    FBDEV_SETUP
+        .lock()
+        .iter()
+        .find(|(d, _)| *d == dev as usize)
+        .map(|(_, bpp)| *bpp)
+}
+
+/// `void drm_atomic_helper_shutdown(struct drm_device *dev)` — disable all
+/// CRTCs during driver shutdown.
+#[unsafe(no_mangle)]
+pub extern "C" fn drm_atomic_helper_shutdown(dev: *mut DrmDevice) {
+    if dev.is_null() {
+        return;
+    }
+    // SAFETY: caller holds a live `drm_device`.
+    let cfg = unsafe { (*dev).mode_config };
+    if !cfg.is_null() {
+        // SAFETY: `mode_config` is the boxed state created by modeset init.
+        unsafe { (*cfg).disable_all_crtcs() };
+    }
+}
+
+/// `void drm_fbdev_ttm_setup(struct drm_device *dev, unsigned int bpp)` —
+/// record a framebuffer-emulation request for the device.
+#[unsafe(no_mangle)]
+pub extern "C" fn drm_fbdev_ttm_setup(dev: *mut DrmDevice, preferred_bpp: u32) {
+    if dev.is_null() {
+        return;
+    }
+    let key = dev as usize;
+    let mut table = FBDEV_SETUP.lock();
+    if let Some(entry) = table.iter_mut().find(|(d, _)| *d == key) {
+        entry.1 = preferred_bpp;
+    } else {
+        table.push((key, preferred_bpp));
+    }
+    drop(table);
+    crate::dprintln!("[kpi-drm] fbdev setup bpp={}", preferred_bpp);
+}
 
 /// Opaque 64-byte state placeholder for helper duplicate/reset calls.
 /// Large enough to cover the fields touched by the C `drm_modeset.h` mirror.

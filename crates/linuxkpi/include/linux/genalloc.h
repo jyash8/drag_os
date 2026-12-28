@@ -51,8 +51,6 @@ size_t gen_pool_size(struct gen_pool *pool);
 size_t gen_pool_avail(struct gen_pool *pool);
 
 struct device;
-static inline struct gen_pool *devm_gen_pool_create(struct device *dev, int min_alloc_order, int nid, const char *name) {
-    (void)dev; (void)name;
-    return gen_pool_create(min_alloc_order, nid);
-}
+/* Runtime devres pool creation: the pool is destroyed with the device. */
+struct gen_pool *devm_gen_pool_create(struct device *dev, int min_alloc_order, int nid, const char *name);
 #endif /* _DRAGOS_LINUXKPI_LINUX_GENALLOC_H_ */

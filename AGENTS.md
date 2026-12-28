@@ -139,8 +139,10 @@ for shell prompt" — including tests that pass in isolation. That uniformity is
 the tell: a real kernel bug fails one test, a sink bug fails all of them.
 
 **Also note:** `mount(2)` is now dispatched (`165 => sys_mount`) and the pseudo mount table is consulted
-by the lookup path. Real FAT support is best-effort (`vfat` shim returns an empty directory), but the
-mount call itself no longer fails with ENOSYS and `/efi` is reached if a vfat child actually exists.
+by the lookup path. Real FAT12/16/32 support is implemented in `fs/vfat.rs` (read/write, LFN, sync,
+umount/remount). Disk/partition mounts resolve `/dev/...`, `PARTUUID=`, and `UUID=`
+through the block registry (`fs/mount.rs`, `drivers/block.rs`); `vfat_probe` and
+`disk_probe` cover these paths.
 (`/proc` only *appears* to mount — `/proc/self/fd/N` readlink is faked inside `sys_readlinkat`.)
 
 **Not every user-visible failure is a test failure.** The same sink problem

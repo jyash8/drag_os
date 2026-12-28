@@ -1665,6 +1665,32 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptSt
     // Check for Not Present (bit 0 is 0)
     if (error_code & 1) == 0 {
         let is_write = (error_code & (1 << 1)) != 0;
+        // Swap entry: non-present PTE carrying the SWAP marker and slot.
+        // Fault it back in before any COW/demand dispatch can overwrite it.
+        if crate::memory::space::leaf_entry_current(
+            shared::memory::address::VirtAddr(cr2),
+            HHDM_BASE.0,
+        )
+        .map_or(false, |e| {
+            !e.is_present() && e.flags().contains(shared::memory::flags::PageTableFlags::SWAP)
+        })
+        {
+            if crate::memory::swap::swap_in_fault(
+                fault_proc.as_ref(),
+                fault_mm.as_ref(),
+                cr2 & !4095u64,
+                is_write,
+                HHDM_BASE.0,
+            ) {
+                if from_user {
+                    unsafe { crate::arch::x86_64::cpu::swapgs() };
+                }
+                return;
+            }
+            // Do not fall through to anonymous demand dispatch over a
+            // swap PTE that failed to fault in: deliver SIGSEGV below.
+            file_failed = true;
+        }
         // COW clear-window sentinel: cow_write_fault's copy branch
         // clears PRESENT (addr+COW kept) before its TLB flush, then
         // installs the private copy. A sibling fault in that window
@@ -1875,8 +1901,18 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptSt
             let sigmask = crate::smp::CPUS[crate::smp::current_cpu_id() as usize].try_lock()
                 .and_then(|slot| slot.as_ref()?.current.as_ref().map(|t| t.lock().sigmask))
                 .unwrap_or(0);
+            let vmas_dump = {
+                let vg = proc.mm.vmas.lock();
+                let mut out = alloc::vec::Vec::new();
+                if out.try_reserve(vg.vmas.len()).is_ok() {
+                    for v in &vg.vmas {
+                        out.push(v.clone());
+                    }
+                }
+                out
+            };
             (
-                proc.mm.vmas.lock().vmas.clone(),
+                vmas_dump,
                 proc.cr3,
                 proc.pid,
                 proc.sigactions,
@@ -1946,6 +1982,13 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptSt
                     i, v.start, v.end, v.prot, v.kind, path
                 );
             }
+            // The exit calls below never return here, so this frame's Arc
+            // locals must be dropped explicitly (AGENTS §10/§16.16; an
+            // abandoned frame leaks one Process ref per fatal fault and
+            // pins the victim's address space).
+            drop(vmas_dump);
+            drop(fault_proc);
+            drop(fault_mm);
             // Exec-purged sibling faulting in the dying AS dies
             // thread-only (its group leader continues as the new
             // image); a group SIGSEGV here would kill the exec.
@@ -2435,6 +2478,13 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptSt
             stack_frame.instruction_pointer,
             error_code
         );
+        // The exit calls below never return here, so this frame's Arc
+        // locals must be dropped explicitly (same reason as the NULL-DEREF
+        // site): otherwise every fatal user fault leaks a Process ref and
+        // keeps the dead process's address space alive.
+        drop(vmas_dump);
+        drop(fault_proc);
+        drop(fault_mm);
         // Exec-purged sibling in the dying AS: thread-only death
         // (see the NULL-DEREF site above).
         if crate::tasks::current_thread()

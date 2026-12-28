@@ -49,6 +49,8 @@ pub struct DrmDriver {
     pub driver_features: u32,
     pub name: *const c_char,
     pub desc: *const c_char,
+    pub date: *const c_char,
+    pub fops: *const c_void,
     pub major: c_int,
     pub minor: c_int,
     pub patchlevel: c_int,
@@ -213,6 +215,43 @@ pub extern "C" fn drm_dev_alloc(driver: *const DrmDriver, parent: *mut c_void) -
         mode_config: core::ptr::null_mut(),
     });
     Box::into_raw(boxed)
+}
+
+/// `devm_drm_dev_alloc` runtime: allocate a zeroed driver object of `size`
+/// bytes whose embedded `drm_device` lives at `member_offset`, initialise
+/// that device, and register the container for release with `dev`.
+///
+/// Returns `ERR_PTR(-errno)` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn drm_devm_alloc(
+    dev: *mut c_void,
+    driver: *const DrmDriver,
+    size: usize,
+    member_offset: usize,
+) -> *mut c_void {
+    if driver.is_null() || size == 0 {
+        return (-EINVAL as isize) as *mut c_void;
+    }
+    let Some(end) = member_offset.checked_add(core::mem::size_of::<DrmDevice>()) else {
+        return (-EINVAL as isize) as *mut c_void;
+    };
+    if end > size {
+        return (-EINVAL as isize) as *mut c_void;
+    }
+    // SAFETY: kzalloc returns zeroed, 16-byte-aligned heap memory.
+    let base = unsafe { ::linuxkpi::kzalloc(size, ::linuxkpi::GFP_KERNEL) };
+    if base.is_null() {
+        return (-ENOMEM as isize) as *mut c_void;
+    }
+    let ddev = unsafe { base.add(member_offset) } as *mut DrmDevice;
+    let rc = drm_dev_init(ddev, driver, dev);
+    if rc != 0 {
+        // SAFETY: `base` was allocated above and has not been published.
+        unsafe { ::linuxkpi::kfree(base) };
+        return (rc as isize) as *mut c_void;
+    }
+    crate::linuxkpi::devres::record_mem(dev, base);
+    base as *mut c_void
 }
 
 /// Take a reference on `dev`.

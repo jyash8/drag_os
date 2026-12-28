@@ -127,7 +127,7 @@ use super::workqueue::{WorkStruct, WorkqueueStruct};
 /// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
 /// `jiffies` and `system_state` statics. Keep in sync with the table
 /// below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 306;
+pub const KPI_ANCHOR_COUNT: usize = 326;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -247,6 +247,11 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (::linuxkpi::kzmalloc as extern "C" fn(usize, u32) -> *mut u8) as *const (),
     (::linuxkpi::kfree as extern "C" fn(*mut u8)) as *const (),
     (::linuxkpi::kvfree as extern "C" fn(*mut u8)) as *const (),
+    // --- devres.rs (runtime device-managed allocations and list_del)
+    (super::devres::devm_kcalloc as extern "C" fn(*mut c_void, usize, usize, u32) -> *mut c_void) as *const (),
+    (super::devres::devm_gen_pool_create as extern "C" fn(*mut c_void, c_int, c_int, *const c_char) -> *mut super::genalloc::GenPool) as *const (),
+    (super::devres::devm_arch_phys_wc_add as extern "C" fn(*mut c_void, usize, usize) -> c_int) as *const (),
+    (super::devres::list_del as extern "C" fn(*mut c_void)) as *const (),
     // --- crate duplicate helpers (include/linux/slab.h): same allocator
     // family, anchored beside their kmalloc/kfree pair.
     (::linuxkpi::kmemdup as extern "C" fn(*const u8, usize, u32) -> *mut u8) as *const (),
@@ -510,6 +515,7 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     // --- drm/ (include/drm/drm_device.h, drm_gem.h, drm_gem_vram_helper.h, drm_modeset.h, drm_atomic.h)
     (super::drm::drm_dev_init as extern "C" fn(*mut super::drm::DrmDevice, *const super::drm::DrmDriver, *mut c_void) -> c_int) as *const (),
     (super::drm::drm_dev_alloc as extern "C" fn(*const super::drm::DrmDriver, *mut c_void) -> *mut super::drm::DrmDevice) as *const (),
+    (super::drm::drm_devm_alloc as extern "C" fn(*mut c_void, *const super::drm::DrmDriver, usize, usize) -> *mut c_void) as *const (),
     (super::drm::drm_dev_get as extern "C" fn(*mut super::drm::DrmDevice)) as *const (),
     (super::drm::drm_dev_put as extern "C" fn(*mut super::drm::DrmDevice)) as *const (),
     (super::drm::drm_dev_register as extern "C" fn(*mut super::drm::DrmDevice, usize) -> c_int) as *const (),
@@ -578,6 +584,23 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::drm::helpers::drm_gem_fb_create_with_dirty as extern "C" fn(*mut super::drm::DrmDevice, *mut super::drm::DrmFile, *const c_void) -> *mut super::drm::modeset::DrmFramebuffer) as *const (),
     (super::drm::helpers::drm_helper_probe_single_connector_modes as extern "C" fn(*mut super::drm::modeset::DrmConnector, u32, u32) -> c_int) as *const (),
     (super::drm::helpers::drm_vram_helper_mode_valid as extern "C" fn(*mut super::drm::DrmDevice, *const c_void) -> c_int) as *const (),
+    (super::drm::helpers::drm_atomic_helper_shutdown as extern "C" fn(*mut super::drm::DrmDevice)) as *const (),
+    (super::drm::helpers::drm_fbdev_ttm_setup as extern "C" fn(*mut super::drm::DrmDevice, u32)) as *const (),
+    // --- firmware.rs (include/linux/firmware.h)
+    (super::firmware::request_firmware as extern "C" fn(*mut *const super::firmware::Firmware, *const c_char, *mut c_void) -> c_int) as *const (),
+    (super::firmware::release_firmware as extern "C" fn(*const super::firmware::Firmware)) as *const (),
+    // --- pcie_pm.rs (real PCI/PCIe/PM config-space helpers)
+    (super::pcie_pm::pci_find_capability as extern "C" fn(*mut super::pci::PciDev, c_int) -> c_int) as *const (),
+    (super::pcie_pm::pci_write_config_word as extern "C" fn(*mut super::pci::PciDev, c_int, u16) -> c_int) as *const (),
+    (super::pcie_pm::pci_read_config_byte as extern "C" fn(*const super::pci::PciDev, c_int, *mut u8) -> c_int) as *const (),
+    (super::pcie_pm::pci_write_config_byte as extern "C" fn(*const super::pci::PciDev, c_int, u8) -> c_int) as *const (),
+    (super::pcie_pm::pci_clear_master as extern "C" fn(*mut super::pci::PciDev)) as *const (),
+    (super::pcie_pm::pci_is_pcie as extern "C" fn(*const super::pci::PciDev) -> c_int) as *const (),
+    (super::pcie_pm::pcie_capability_clear_word as extern "C" fn(*mut super::pci::PciDev, c_int, u16) -> c_int) as *const (),
+    (super::pcie_pm::pcie_capability_set_word as extern "C" fn(*mut super::pci::PciDev, c_int, u16) -> c_int) as *const (),
+    (super::pcie_pm::pci_status_get_and_clear_errors as extern "C" fn(*mut super::pci::PciDev) -> u16) as *const (),
+    (super::pcie_pm::pci_set_power_state as extern "C" fn(*mut super::pci::PciDev, c_int) -> c_int) as *const (),
+    (super::pcie_pm::pci_select_bars as extern "C" fn(*const super::pci::PciDev, core::ffi::c_ulong) -> c_int) as *const (),
     // --- C oracle archive (crates/linuxkpi/oracle/virtio_net.c)
     (virtio_net_driver_init as unsafe extern "C" fn() -> c_int) as *const (),
     (virtio_net_poll as unsafe extern "C" fn(*mut NetDevice, c_int) -> c_int) as *const (),

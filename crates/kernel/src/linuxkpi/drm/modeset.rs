@@ -102,6 +102,17 @@ struct ModeConfigInner {
 unsafe impl Send for ModeConfigInner {}
 
 impl ModeConfigState {
+    /// Disable every registered CRTC (display shutdown helper).
+    pub fn disable_all_crtcs(&self) {
+        let inner = self.inner.lock();
+        for &crtc in &inner.crtcs {
+            if !crtc.is_null() {
+                // SAFETY: CRTC pointers are registered live objects.
+                unsafe { (*crtc).enabled = false; }
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             inner: SpinLock::named(

@@ -795,10 +795,12 @@ pub fn write_at(index: usize, offset: usize, buf: &[u8]) -> Result<usize, &'stat
 /// `only_lun` restricts the match to one LUN, `None` covers every LUN of the
 /// slot (whole-device detach). Entries are never removed: open fds hold the
 /// index and compacting the Vec would alias a future device onto them.
-fn tombstone_locked(devs: &mut [MscBlock], slot: u8, only_lun: Option<u8>) {
+fn tombstone_locked(devs: &mut [MscBlock], slot: u8, only_lun: Option<u8>) -> Vec<usize> {
+    let mut removed = Vec::new();
     for (i, d) in devs.iter_mut().enumerate() {
         if d.slot == slot && !d.dead && only_lun.map(|l| l == d.lun).unwrap_or(true) {
             d.dead = true;
+            removed.push(i);
             crate::dprintln!(
                 "[USB-MSC] unregistered /dev/sd{} slot={} lun={} (disconnected)",
                 (b'a' + i as u8) as char,
@@ -807,23 +809,36 @@ fn tombstone_locked(devs: &mut [MscBlock], slot: u8, only_lun: Option<u8>) {
             );
         }
     }
+    removed
 }
 
 /// Tombstone one LUN of a device (targeted detach). Returns whether a live
 /// entry matched. Called with no locks held.
 pub fn unregister_lun(slot: u8, lun: u8) -> bool {
-    let mut devs = MSC_BLOCKS.lock();
-    let before = devs.iter().filter(|d| d.slot == slot && d.lun == lun && !d.dead).count();
-    tombstone_locked(&mut devs, slot, Some(lun));
-    before > 0
+    let removed = {
+        let mut devs = MSC_BLOCKS.lock();
+        let before = devs.iter().filter(|d| d.slot == slot && d.lun == lun && !d.dead).count();
+        let removed = tombstone_locked(&mut devs, slot, Some(lun));
+        if before == 0 { return false; }
+        removed
+    };
+    for idx in removed {
+        crate::drivers::block::remove_usb_disk(idx);
+    }
+    true
 }
 
 /// Tombstone every registry entry of a detached slot (all its LUNs).
 /// Called from `service_hotplug` AFTER the XHCI guard is dropped: the lock
 /// order is MSC_BLOCKS -> XHCI, so XHCI must never be held here.
 pub fn unregister_slot(slot: u8) {
-    let mut devs = MSC_BLOCKS.lock();
-    tombstone_locked(&mut devs, slot, None);
+    let removed = {
+        let mut devs = MSC_BLOCKS.lock();
+        tombstone_locked(&mut devs, slot, None)
+    };
+    for idx in removed {
+        crate::drivers::block::remove_usb_disk(idx);
+    }
 }
 
 /// Probe LUNs 1.. beyond LUN 0 of a freshly enumerated mass-storage device
@@ -961,6 +976,7 @@ pub fn register_pending_from_xhci() {
                 cap,
                 sec
             );
+            crate::drivers::block::register_usb_disk(idx, cap, sec);
         }
     }
 }

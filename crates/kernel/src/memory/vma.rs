@@ -177,7 +177,15 @@ impl VmaList {
     }
 
     pub fn find(&self, addr: u64) -> Option<&Vma> {
-        self.vmas.iter().find(|v| v.contains(addr))
+        // VMAs are kept sorted by start and disjoint (validate()
+        // enforces it on every mutation), so the only candidate is the
+        // last entry whose start is <= addr.
+        let pos = self.vmas.partition_point(|v| v.start <= addr);
+        if pos == 0 {
+            return None;
+        }
+        let v = &self.vmas[pos - 1];
+        if v.contains(addr) { Some(v) } else { None }
     }
 
     /// First free gap of `len` bytes at or after `start` (VMAs are

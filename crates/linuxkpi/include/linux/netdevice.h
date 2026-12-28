@@ -55,6 +55,9 @@
 struct device;
 struct ifreq;		/* for ndo_eth_ioctl */
 struct ethtool_ops;	/* for net_device.ethtool_ops */
+struct net_device_ethtool {
+	u8 wol_enabled;
+};
 
 /*
  * Netdevice feature bitmask (Linux netdev_features.h: u64). Defined here
@@ -154,6 +157,8 @@ struct rtnl_link_stats64 {
 	u64 tx_dropped;
 	u64 multicast;
 	u64 collisions;
+	u64 tx_aborted_errors;
+	u64 rx_missed_errors;
 };
 
 /*
@@ -266,6 +271,7 @@ struct net_device_ops {
 					     netdev_features_t features);
 	int (*ndo_set_features)(struct net_device *dev,
 				netdev_features_t features);
+	netdev_features_t (*ndo_features_check)(struct sk_buff *skb, struct net_device *dev, netdev_features_t features);
 };
 
 /*
@@ -307,6 +313,12 @@ struct net_device {
 	unsigned int max_mtu;
 	struct netdev_hw_addr_list uc;	/* unicast filter list */
 	struct netdev_hw_addr_list mc;	/* multicast filter list */
+	struct net_device_ethtool *ethtool;
+	struct net_device_ethtool ethtool_data;
+	void *tstats;
+	unsigned char perm_addr[6];
+	u8 addr_assign_type;
+	u8 pcpu_stat_type;
 };
 
 /*
@@ -435,4 +447,78 @@ static __inline__ void netif_wake_queue(struct net_device *dev)
 		dev->tx_queue.stopped = 0;
 }
 
+#ifndef IFF_PROMISC
+#define IFF_PROMISC   0x100
+#define IFF_ALLMULTI  0x200
+#define IFF_MULTICAST 0x1000
+#endif
+static inline bool netdev_mc_empty(struct net_device *dev) { (void)dev; return true; }
+static inline void netdev_update_features(struct net_device *dev) { (void)dev; }
+static inline void netdev_reset_queue(struct net_device *dev) { (void)dev; }
+static inline void synchronize_net(void) {}
+#ifndef __DRAGOS_NETDEV_TX_T
+#define __DRAGOS_NETDEV_TX_T
+typedef int netdev_tx_t;
+#endif
+static inline bool __netdev_sent_queue(struct net_device *d, unsigned int bytes, bool xmit_more) {
+    (void)d; (void)bytes; (void)xmit_more; return true;
+}
+static inline bool netdev_xmit_more(void) { return false; }
+static inline bool netif_subqueue_maybe_stop(struct net_device *d, u16 q, unsigned int desc_avail, unsigned int stop_th, unsigned int wake_th) {
+    (void)d; (void)q; (void)desc_avail; (void)stop_th; (void)wake_th; return false;
+}
+static inline void netif_subqueue_completed_wake(struct net_device *d, u16 q, unsigned int pkts, unsigned int bytes, unsigned int avail, unsigned int th) {
+    (void)d; (void)q; (void)pkts; (void)bytes; (void)avail; (void)th;
+}
+static inline void dev_sw_netstats_tx_add(struct net_device *d, unsigned int packets, unsigned int len) {
+    (void)d; (void)packets; (void)len;
+}
+static inline netdev_features_t vlan_features_check(struct sk_buff *skb, netdev_features_t features) {
+    (void)skb; return features;
+}
+#ifndef NETIF_F_RXFCS
+#define NETIF_F_RXFCS (1ULL << 30)
+#endif
+static inline void rtnl_lock(void) {}
+static inline void rtnl_unlock(void) {}
+static inline void netif_device_detach(struct net_device *d) { (void)d; }
+static inline void netif_device_attach(struct net_device *d) { (void)d; }
+static inline void dev_sw_netstats_rx_add(struct net_device *d, unsigned int len) { (void)d; (void)len; }
+#ifndef netdev_err
+#define netdev_err(dev, fmt, ...)         printk(KERN_ERR fmt, ##__VA_ARGS__)
+#define netdev_warn(dev, fmt, ...)        printk(KERN_WARNING fmt, ##__VA_ARGS__)
+#define netdev_warn_once(dev, fmt, ...)   printk(KERN_WARNING fmt, ##__VA_ARGS__)
+#define netdev_notice(dev, fmt, ...)      printk(KERN_NOTICE fmt, ##__VA_ARGS__)
+#define netdev_notice_once(dev, fmt, ...) printk(KERN_NOTICE fmt, ##__VA_ARGS__)
+#define netdev_info(dev, fmt, ...)        printk(KERN_INFO fmt, ##__VA_ARGS__)
+#endif
+static inline int net_ratelimit(void) { return 1; }
+static inline bool netif_running(const struct net_device *d) { (void)d; return false; }
+static inline void netif_start_queue(struct net_device *d) { netif_wake_queue(d); }
+static inline void netif_set_tso_max_segs(struct net_device *d, unsigned int segs) { (void)d; (void)segs; }
+static inline void netif_set_tso_max_size(struct net_device *d, unsigned int size) { (void)d; (void)size; }
+static inline void dev_fetch_sw_netstats(void *s, const void *t) { (void)s; (void)t; }
+static inline void netdev_stats_to_stats64(void *s64, const void *s) { (void)s64; (void)s; }
+static inline void netdev_sw_irq_coalesce_default_on(struct net_device *d) { (void)d; }
+static inline struct net_device *devm_alloc_etherdev(struct device *dev, int sizeof_priv) {
+    (void)dev; return alloc_etherdev((size_t)sizeof_priv);
+}
+#ifndef NETIF_F_SG
+#define NETIF_F_SG        (1ULL << 0)
+#define NETIF_F_IP_CSUM   (1ULL << 1)
+#define NETIF_F_IPV6_CSUM (1ULL << 3)
+#define NETIF_F_HIGHDMA   (1ULL << 5)
+#define NETIF_F_TSO       (1ULL << 16)
+#define NETIF_F_TSO6      (1ULL << 17)
+#endif
+#ifndef NET_ADDR_RANDOM
+#define NET_ADDR_RANDOM         1
+#define NETDEV_PCPU_STAT_TSTATS 1
+#endif
+#ifndef netif_napi_add
+#define _KPI_NAPI_ADD3(d, n, p) netif_napi_add((d), (n), (p), 64)
+#define _KPI_NAPI_ADD4(d, n, p, w) netif_napi_add((d), (n), (p), (w))
+#define _KPI_NAPI_SEL(_1,_2,_3,_4,NAME,...) NAME
+#define netif_napi_add(...) _KPI_NAPI_SEL(__VA_ARGS__, _KPI_NAPI_ADD4, _KPI_NAPI_ADD3)(__VA_ARGS__)
+#endif
 #endif /* _DRAGOS_LINUXKPI_LINUX_NETDEVICE_H_ */

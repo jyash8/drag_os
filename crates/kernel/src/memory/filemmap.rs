@@ -539,12 +539,19 @@ fn prefetch_block(
     cache_node: Option<Arc<dyn crate::fs::vfs::FileNode>>,
     block_off: u64,
     fsize: u64,
+    clip_end: u64,
 ) {
-    if block_off >= fsize {
+    let block_end = block_off
+        .saturating_add(0x40000)
+        .min(fsize)
+        .min(clip_end);
+    if block_off >= block_end {
         return;
     }
-    // One lock pass: which of the block's pages are missing?
-    let npages = (((fsize - block_off) / PAGE_SIZE as u64).min(64)) as u32;
+    // One lock pass: which of the block's pages are missing? Round up so
+    // a partial last page that lies inside the mapped range is included.
+    let npages = (((block_end - block_off + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64)
+        .min(64)) as u32;
     if npages == 0 {
         return;
     }
@@ -567,7 +574,7 @@ fn prefetch_block(
         }
     }
     let start = block_off + first_miss as u64 * PAGE_SIZE as u64;
-    let end = (block_off + (last_miss as u64 + 1) * PAGE_SIZE as u64).min(fsize);
+    let end = (block_off + (last_miss as u64 + 1) * PAGE_SIZE as u64).min(block_end);
     let len = (end - start) as usize;
     if len == 0 {
         return;
@@ -604,27 +611,23 @@ fn prefetch_block(
             let src_off = (page_off - start) as usize;
             let chunk = (PAGE_SIZE as usize).min(len - src_off);
             // SAFETY: chunk_base frames are freshly allocated; HHDM maps
-            // all phys (AGENTS §16.5). Zero-fill then copy the page slice.
+            // all phys (AGENTS §16.5). A full page is completely
+            // overwritten by the copy; only a partial tail needs zeroing.
             unsafe {
-                core::ptr::write_bytes(
-                    (frame.0 + HHDM_BASE.0) as *mut u8,
-                    0,
-                    PAGE_SIZE as usize,
-                );
+                let dst = (frame.0 + HHDM_BASE.0) as *mut u8;
                 core::ptr::copy_nonoverlapping(
                     buf.as_ptr().add(src_off),
-                    (frame.0 + HHDM_BASE.0) as *mut u8,
+                    dst,
                     chunk,
                 );
+                if chunk < PAGE_SIZE as usize {
+                    core::ptr::write_bytes(dst.add(chunk), 0, PAGE_SIZE as usize - chunk);
+                }
             }
-            let canonical = dsocache::retain(cache_id, page_off, frame, cache_node.clone());
+            let canonical = dsocache::insert_prefetched(cache_id, page_off, frame, cache_node.clone());
             if canonical != frame {
                 let mut alloc = crate::memory::LockedFrameAllocator;
                 alloc.dealloc_pages(frame, 1);
-            } else {
-                // Drop prefetcher ref: entry stays resident (reclaimable);
-                // the install path retains again on hit.
-                dsocache::release(cache_id, page_off);
             }
         }
     }
@@ -634,7 +637,7 @@ fn prefetch_block(
 /// ranged read fills the whole 256 KiB block's missing DSO-cache pages,
 /// so the per-neighbour installs below all take the cache-hit path
 /// instead of paying a device round-trip + ext4 walk per page.
-fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
+fn prefetch_fault_block(snap: &FileSnap, cr2: u64, vma_start: u64, vma_end: u64) {
     let (file, vma_off, page) = match snap {
         FileSnap::File { file, vma_off, page } => (file, *vma_off, *page),
         _ => return,
@@ -648,14 +651,47 @@ fn prefetch_fault_block(snap: &FileSnap, cr2: u64) {
             _ => None,
         };
     let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
+    // Fast path: the faulting page is already resident. It was either
+    // prefetched earlier or mapped by another process sharing this file;
+    // no block read is needed, and fault-around installs any cached
+    // neighbours. This skips a 64-entry cache scan on every hit.
+    if let Some(page_off) = page
+        .checked_mul(PAGE_SIZE as u64)
+        .and_then(|b| vma_off.checked_add(b))
+    {
+        if dsocache::contains(cache_id, page_off & !(PAGE_SIZE as u64 - 1)) {
+            return;
+        }
+    }
+    // Only prefetch pages that lie inside the VMA. A 256 KiB block can
+    // extend before the VMA start or past its end; reading unmapped pages
+    // wastes device bandwidth (and could pull in pages the process never
+    // maps). The file offset of VA x is vma_off + (x - vma_start).
     let block_base = fault_page & !0x3FFFFu64;
-    let back = (fault_page - block_base) / PAGE_SIZE as u64;
-    let Some(first_page) = page.checked_sub(back) else { return };
+    let va_start = block_base.max(vma_start);
+    let va_end = block_base
+        .saturating_add(0x40000)
+        .min(vma_end);
+    if va_start >= va_end || va_start < vma_start {
+        return;
+    }
+    let first_page = (va_start - vma_start) / PAGE_SIZE as u64;
     let block_off = match vma_off.checked_add(first_page.saturating_mul(PAGE_SIZE as u64)) {
         Some(v) => v,
         None => return,
     };
-    prefetch_block(file, cache_id, cache_node, block_off, file_size_of(file));
+    let clip_end = match vma_off.checked_add(va_end - vma_start) {
+        Some(v) => v,
+        None => return,
+    };
+    prefetch_block(
+        file,
+        cache_id,
+        cache_node,
+        block_off,
+        file_size_of(file),
+        clip_end,
+    );
 }
 
 /// Prefetch the DSO-cache pages of `file` covering [offset, offset+len)
@@ -682,7 +718,10 @@ pub fn prefetch_file_range(file: &Arc<SpinLock<OpenFile>>, offset: u64, len: u64
     }
     let mut block = offset & !0x3FFFFu64;
     while block < end {
-        prefetch_block(file, cache_id, cache_node.clone(), block, fsize);
+        let clip_end = block
+            .saturating_add(0x40000)
+            .min(end);
+        prefetch_block(file, cache_id, cache_node.clone(), block, fsize, clip_end);
         block += 0x40000;
     }
 }
@@ -1017,8 +1056,14 @@ fn file_demand_paging_fault(
         // RO+COW from the start; the first write takes cow_write_fault's
         // copy branch. MAP_SHARED keeps the writable install (its dirty
         // writeback is the point of sharing).
-        let flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
-        let flags = if is_private { flags & !PageTableFlags::WRITABLE } else { flags };
+        let cow_private = is_private && (prot & crate::memory::vma::PROT_WRITE) != 0;
+        let mut flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
+        if is_private {
+            flags &= !PageTableFlags::WRITABLE;
+        }
+        if cow_private {
+            flags |= PageTableFlags::COW;
+        }
 
         if let Some(frame) = dsocache::lookup_and_retain(*inode, page_offset) {
             // Reverify identity before installing on the hit path too:
@@ -1036,9 +1081,6 @@ fn file_demand_paging_fault(
                 1 => {
                     if !is_private {
                         dsocache::mark_shared(*inode, page_offset);
-                    }
-                    if is_private && (prot & crate::memory::vma::PROT_WRITE) != 0 {
-                        mark_cow(cr2, HHDM_BASE.0);
                     }
                     return FileFault::Handled;
                 }
@@ -1076,12 +1118,17 @@ fn file_demand_paging_fault(
     let cache_id = vnode_cache_id(&file.lock().vnode);
     let page_offset = align_down(file_off as u64, PAGE_SIZE);
     // See the Mapped arm above: never install MAP_PRIVATE writable on the
-    // shared cache frame, even briefly.
-    let flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
-    let flags = if is_private { flags & !PageTableFlags::WRITABLE } else { flags };
+    // shared cache frame, even briefly. COW is set in the same install.
+    let is_cow = is_private && (prot & crate::memory::vma::PROT_WRITE) != 0;
+    let mut flags = prot_to_flags(prot) | PageTableFlags::FILE_CACHE;
+    if is_private {
+        flags &= !PageTableFlags::WRITABLE;
+    }
+    if is_cow {
+        flags |= PageTableFlags::COW;
+    }
 
     if let Some(cache_id) = cache_id {
-        let is_cow = is_private && (prot & crate::memory::vma::PROT_WRITE) != 0;
 
         // Hit: map the cached frame. A preload reference for exactly this
         // identity is used as-is (no lookup window); otherwise look up.
@@ -1100,9 +1147,6 @@ fn file_demand_paging_fault(
                 1 => {
                     if !is_private {
                         dsocache::mark_shared(cache_id, page_offset);
-                    }
-                    if is_cow {
-                        mark_cow(cr2, HHDM_BASE.0);
                     }
                     return FileFault::Handled;
                 }
@@ -1227,7 +1271,7 @@ pub fn dispatch_demand_fault(
     }
     {
         let _pf_pre = crate::prof::span(crate::prof::P::Ext4Lookup);
-        prefetch_fault_block(&snap, cr2);
+        prefetch_fault_block(&snap, cr2, vma_start, vma_end);
         drop(_pf_pre);
     }
     // Load the faulting page into the DSO cache (or a direct buffer) with
@@ -1263,32 +1307,32 @@ pub fn dispatch_demand_fault(
     }
     if file_res == FileFault::Handled {
         // Fault-around (Linux filemap_fault / Ferrite): populate the rest
-        // of the 64 KiB block containing the faulting page. Sequential
-        // access (the common case) turns 16 faults + driver round-trips
+        // of the 256 KiB block containing the faulting page. Sequential
+        // access (the common case) turns 64 faults + driver round-trips
         // into one; each neighbour is identity-checked against the same
         // file snap and skipped if already present or outside the VMA.
         let _pf_around = crate::prof::span(crate::prof::P::FaultAround);
         let fault_page = cr2 & !(PAGE_SIZE as u64 - 1);
         let block_base = fault_page & !0x3FFFFu64;
+        let block_end = block_base + 0x40000;
+        let around_start = block_base.max(vma_start);
+        let around_end = block_end.min(vma_end);
+        // One 4-level walk for all 64 neighbours (the block lies inside
+        // one PMD). The old loop called probe_leaf_pte 64 times per
+        // primary fault, even when every neighbour was already present.
+        let present_mask = crate::memory::space::present_leaf_mask_256k(
+            <crate::arch::Current as crate::arch::Arch>::root(),
+            block_base,
+        );
         for i in 0..64u64 {
             let addr = block_base + i * PAGE_SIZE as u64;
-            if addr == fault_page {
+            if addr == fault_page || addr < around_start || addr >= around_end {
                 continue;
             }
-            // Present-probe skip (fault-around optimization): most
-            // neighbours in a sweep are already installed by earlier
-            // fault-around passes; probing the leaf (lock-free HHDM
-            // walk) avoids the full cache-retain + install-call +
-            // release round-trip per present neighbour. CR3 here is
-            // the faulting mm's by dispatch contract (PF context /
-            // fault stash), and the mm-read lock held across this
-            // install phase keeps prot/presence stable.
-            if crate::memory::space::probe_leaf_pte(
-                <crate::arch::Current as crate::arch::Arch>::root(),
-                addr,
-            )
-            .map_or(false, |(flags, _)| flags & 1 != 0)
-            {
+            // Present-probe skip: the mask was read once above under the
+            // same mm-read hold; a concurrent install after the mask read
+            // is handled by the resident-frame path in file_demand_paging_fault.
+            if present_mask & (1u64 << i) != 0 {
                 continue;
             }
             // Neighbour contention just skips this neighbour (the faulting
@@ -1341,14 +1385,11 @@ pub fn dispatch_demand_fault(
             if prot2 == 0 || !same_file {
                 continue;
             }
-            // Skip neighbours already present (a concurrent fault or an
-            // anon BSS overlay already installed the page) and pages
-            // at/past EOF: fault-around blocks straddling EOF otherwise
-            // manufactured beyond-EOF failures as pure noise. A later
-            // genuine touch faults again as a primary.
-            if crate::memory::space::frame_at(addr).is_some() {
-                continue;
-            }
+            // Skip pages at/past EOF: fault-around blocks straddling EOF
+            // otherwise manufactured beyond-EOF failures as pure noise. A
+            // later genuine touch faults again as a primary. Present
+            // neighbours were already skipped by the mask above; a racing
+            // install is handled by file_demand_paging_fault's resident path.
             let past_eof = match use_snap {
                 FileSnap::File { file, vma_off: off2, page: pg2 } => {
                     (*off2).saturating_add((*pg2).saturating_mul(PAGE_SIZE as u64))

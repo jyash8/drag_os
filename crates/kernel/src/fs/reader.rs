@@ -63,6 +63,67 @@ impl SectorReader for GlobalReader {
     }
 }
 
+/// A sector reader over a registered block disk or partition.
+pub struct DiskReader {
+    disk_id: u64,
+}
+
+impl DiskReader {
+    pub fn new(disk_id: u64) -> Self {
+        Self { disk_id }
+    }
+}
+
+impl SectorReader for DiskReader {
+    fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        if buf.len() != 512 {
+            return Err("bad sector buffer size");
+        }
+        let off = sector.checked_mul(512).ok_or("sector overflow")?;
+        let n = crate::drivers::block::read_disk_bytes(self.disk_id, off, buf)?;
+        if n != 512 {
+            return Err("short read");
+        }
+        Ok(())
+    }
+    fn read_sectors(&self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        if buf.len() % 512 != 0 {
+            return Err("buffer size not a multiple of sector size");
+        }
+        let off = sector.checked_mul(512).ok_or("sector overflow")?;
+        let n = crate::drivers::block::read_disk_bytes(self.disk_id, off, buf)?;
+        if n != buf.len() {
+            return Err("short read");
+        }
+        Ok(())
+    }
+    fn write_sector(&self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        if data.len() != 512 {
+            return Err("bad sector buffer size");
+        }
+        let off = sector.checked_mul(512).ok_or("sector overflow")?;
+        let n = crate::drivers::block::write_disk_bytes(self.disk_id, off, data)?;
+        if n != 512 {
+            return Err("short write");
+        }
+        Ok(())
+    }
+    fn write_sectors(&self, sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        if data.len() % 512 != 0 {
+            return Err("data size not a multiple of sector size");
+        }
+        let off = sector.checked_mul(512).ok_or("sector overflow")?;
+        let n = crate::drivers::block::write_disk_bytes(self.disk_id, off, data)?;
+        if n != data.len() {
+            return Err("short write");
+        }
+        Ok(())
+    }
+    fn capacity(&self) -> u64 {
+        crate::drivers::block::disk_capacity(self.disk_id).unwrap_or(0)
+    }
+}
+
 /// A block device backed by a regular file (loopback). Used to mount a
 /// pre-built ext4 image staged as `/disk2.img` without a second disk.
 pub struct FileReader {

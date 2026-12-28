@@ -63,11 +63,11 @@ impl PageTableEntry {
     /// keys SysV-segment and fork-shared frame lifetime on them.
     /// Bit 63: NX (Execute Disable)
     pub const VALID_HARDWARE_BITS: u64 =
-        0x8000_0000_0000_0FFF | (1 << 53) | (1 << 54);
-    /// Bits 52-62 except the OS markers above (53, 54): cleared on every
+        0x8000_0000_0000_0FFF | (1 << 53) | (1 << 54) | (1 << 55);
+    /// Bits 52-62 except the OS markers above (53, 54, 55): cleared on every
     /// `set_address`/`set_flags` write so stale reserved bits cannot
     /// survive a rewrite and fault with RSVD on access.
-    pub const RESERVED_BITS: u64 = 0x7FF0_0000_0000_0000 & !((1 << 53) | (1 << 54));
+    pub const RESERVED_BITS: u64 = 0x7FF0_0000_0000_0000 & !((1 << 53) | (1 << 54) | (1 << 55));
 
     pub const fn new() -> Self {
         Self(0)

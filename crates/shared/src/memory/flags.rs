@@ -29,6 +29,11 @@ impl PageTableFlags {
     // used to be used and silently shifted every MMIO mapping by one page.
     pub const MMIO: Self = Self(1 << 52);
 
+    /// Non-present swap entry (bit 55, ignored by hardware when present=0).
+    /// The address field holds the swap slot index (slot << 12). A present
+    /// PTE never carries this bit.
+    pub const SWAP: Self = Self(1 << 55);
+
     /// Shared-memory (System V shm) backing frame. Frames carrying this flag
     /// are owned by a SysV shm segment, not by any single process. `free_leaf`
     /// / `destroy_address_space` must not deallocate them — the segment frees

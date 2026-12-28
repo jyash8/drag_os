@@ -595,11 +595,14 @@ fn meminfo_content() -> String {
             }
         }
     }
+    let (swap_total, swap_free) = crate::memory::swap::stats();
     format!(
-        "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:        0 kB\nCached:         0 kB\nSwapCached:     0 kB\nActive:         0 kB\nInactive:       0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nDirty:          0 kB\nWriteback:      0 kB\nAnonPages:      {} kB\nMapped:         0 kB\nShmem:          0 kB\nSlab:           0 kB\nSReclaimable:   0 kB\nSUnreclaim:     0 kB\nPageTables:     0 kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\nVmallocTotal:   0 kB\n",
+        "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:        0 kB\nCached:         0 kB\nSwapCached:     0 kB\nActive:         0 kB\nInactive:       0 kB\nSwapTotal:      {} kB\nSwapFree:       {} kB\nDirty:          0 kB\nWriteback:      0 kB\nAnonPages:      {} kB\nMapped:         0 kB\nShmem:          0 kB\nSlab:           0 kB\nSReclaimable:   0 kB\nSUnreclaim:     0 kB\nPageTables:     0 kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\nVmallocTotal:   0 kB\n",
         total_kib,
         free_kib,
         free_kib,
+        swap_total * 4,
+        swap_free * 4,
         anon / 1024,
         total_kib,
         anon / 1024

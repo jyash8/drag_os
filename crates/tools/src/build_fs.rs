@@ -7,34 +7,10 @@ use std::fs;
 use std::path::Path;
 
 pub fn build_fs(root: &Path) -> Result<(), String> {
-    println!("==> [tools] Building filesystem (initrd.tar & disk.img)");
-
-    let staging = root.join("tmp").join("dragos-fs");
-    fs::remove_dir_all(&staging).ok();
-    fs::create_dir_all(&staging)
-        .map_err(|e| format!("Failed to create staging dir: {}", e))?;
-
-    stage_dirs(&staging)?;
-    stage_configs(&staging, root)?;
-    stage_fonts(&staging)?;
-    stage_probes(&staging, root)?;
-    stage_netsurf(&staging, root)?;
-    stage_epiphany(&staging)?;
-    stage_sshd(&staging, root)?;
-    stage_dropbear(&staging, root)?;
-    stage_draginit_tomls(&staging, root)?;
-    stage_init_sh(&staging)?;
-    stage_etc(&staging)?;
-
-    // Package initrd.tar (the bootloader loads esp/efi/boot/initrd.tar)
-    package_initrd(root, &staging)?;
-
-    // Create esp_fat32.img (FAT32 disk image) from the ESP directory,
-    // since the ESP is too large for QEMU's fat: backend (FAT16 limit ~516MB).
-    create_esp_fat32_img(root)?;
-
-    println!("==> [tools] Filesystem staging complete at {}", staging.display());
-    Ok(())
+    // Use the canonical build script (same path as `tools build`): it stages
+    // all guest apps and probes and syncs disk.img. The legacy Rust staging
+    // helpers below do not sync disk.img or the GTK workflow clients.
+    crate::builder::build_fs(root)
 }
 
 /// Create esp_fat32.img — a FAT32 disk image populated from esp/efi/boot/.
@@ -293,7 +269,7 @@ fn stage_probes(staging: &Path, root: &Path) -> Result<(), String> {
         "unix2conn_probe", "pid1_reap_probe", "seccomp_probe",
         "inotify_storm_probe", "inotify_probe", "vdso_probe",
         "bwrap_stage_probe", "bwrap_accept", "firefox_headless",
-        "io_uring_probe", "cgroup_probe", "oom_probe", "oom_stress_probe", "landlock_probe",
+        "io_uring_probe", "cgroup_probe", "oom_probe", "oom_stress_probe", "swap_probe", "oom_swap_probe", "landlock_probe",
         "fdatasync_probe", "proc_sys_probe", "gfxtest_probe", "demand_probe",
         "mmap_probe", "mseal_probe", "cachestat_probe", "proc_madvise_probe",
         "vmstress_probe", "pty_probe", "niri_probe", "ferrite_probe",

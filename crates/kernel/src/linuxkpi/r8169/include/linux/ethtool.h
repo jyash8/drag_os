@@ -148,6 +148,8 @@ struct ethtool_stats {
 };
 
 struct ethtool_coalesce {
+    u32 tx_max_coalesced_frames;
+    u32 rx_max_coalesced_frames;
 	__u32	cmd;
 	__u32	rx_coalesce_usecs;
 	__u32	rx_max_frames;
@@ -215,7 +217,19 @@ struct kernel_ethtool_ts_info {
 
 /* -- ethtool_ops (subset) ------------------------------------------------ */
 
+struct ethtool_keee {
+    u32 supported[2];
+    u32 advertised[2];
+    u32 lp_advertised[2];
+    u32 tx_lpi_timer;
+    bool tx_lpi_enabled;
+    bool eee_active;
+    bool eee_enabled;
+};
+
 struct ethtool_ops {
+    int (*get_eee)(struct net_device *dev, struct ethtool_keee *eee);
+    int (*set_eee)(struct net_device *dev, struct ethtool_keee *eee);
 	u32	supported_coalesce_params;
 	void	(*get_drvinfo)(struct net_device *, struct ethtool_drvinfo *);
 	int	(*get_regs_len)(struct net_device *);
@@ -284,4 +298,32 @@ static __inline__ void ethtool_convert_link_mode_to_legacy_u32(u32 *legacy_u32,
 int ethtool_op_get_ts_info(struct net_device *dev,
 			   struct kernel_ethtool_ts_info *info);
 
+#ifndef NETIF_F_RXCSUM
+#define NETIF_F_RXCSUM           (1ULL << 29)
+#define NETIF_F_RXALL            (1ULL << 31)
+#define NETIF_F_HW_VLAN_CTAG_RX  (1ULL << 19)
+#define NETIF_F_HW_VLAN_CTAG_TX  (1ULL << 18)
+#define NETIF_F_CSUM_MASK        (0x1fULL)
+#define NETIF_F_ALL_TSO          (0x7ULL << 16)
+#endif
+#ifndef ETHTOOL_COALESCE_USECS
+#define ETHTOOL_COALESCE_USECS      0x01
+#define ETHTOOL_COALESCE_MAX_FRAMES 0x02
+#endif
+static inline u32 ethtool_op_get_link(struct net_device *dev) { (void)dev; return 0; }
+struct phy_device;
+static inline int phy_ethtool_get_eee(struct phy_device *p, struct ethtool_keee *e) { (void)p; (void)e; return 0; }
+static inline int phy_ethtool_set_eee(struct phy_device *p, struct ethtool_keee *e) { (void)p; (void)e; return 0; }
+static inline void phy_get_pause(struct phy_device *p, bool *tx, bool *rx) { (void)p; if (tx) *tx = false; if (rx) *rx = false; }
+static inline void phy_set_asym_pause(struct phy_device *p, bool rx, bool tx) { (void)p; (void)rx; (void)tx; }
+static inline int phy_ethtool_nway_reset(struct net_device *d) { (void)d; return 0; }
+#ifndef ETHTOOL_LINK_MODE_Pause_BIT
+#define ETHTOOL_LINK_MODE_Pause_BIT      13
+#define ETHTOOL_LINK_MODE_Asym_Pause_BIT 14
+#endif
+static inline int phy_ethtool_get_link_ksettings(struct net_device *dev, struct ethtool_link_ksettings *cmd) { (void)dev; (void)cmd; return 0; }
+static inline int phy_ethtool_set_link_ksettings(struct net_device *dev, const struct ethtool_link_ksettings *cmd) { (void)dev; (void)cmd; return 0; }
+static inline void linkmode_clear_bit(int nr, unsigned long *addr) { (void)nr; (void)addr; }
+static inline void linkmode_set_bit(int nr, unsigned long *addr) { (void)nr; (void)addr; }
+static inline int linkmode_test_bit(int nr, const unsigned long *addr) { (void)nr; (void)addr; return 0; }
 #endif /* _DRAGOS_KPI_LINUX_ETHTOOL_H_ */

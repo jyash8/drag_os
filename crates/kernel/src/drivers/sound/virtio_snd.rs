@@ -1530,6 +1530,10 @@ fn kpi_pci_dev(bus: u8, device: u8, function: u8) -> PciDev {
         revision: 0,
         subsystem_vendor: 0,
         subsystem_device: 0,
+        devfn: (u32::from(device) << 3) | u32::from(function),
+        cfg_size: 256,
+        bus: core::ptr::null_mut(),
+        multifunction: 0,
     }
 }
 

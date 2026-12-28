@@ -37,9 +37,11 @@
 //! Symbol retention for all of the above lives in `anchors.rs`.
 
 pub mod anchors;
+pub mod devres;
 pub mod dma;
 pub mod drm;
 pub mod e1000;
+pub mod firmware;
 pub mod genalloc;
 pub mod hooks;
 pub mod idr;
@@ -50,7 +52,10 @@ pub mod mm;
 pub mod napi;
 pub mod netdevice;
 pub mod pci;
+pub mod pcie_pm;
+pub mod r8169;
 pub mod timer;
 pub mod virtio;
+pub mod vboxvideo;
 pub mod wait;
 pub mod workqueue;

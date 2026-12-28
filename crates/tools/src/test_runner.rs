@@ -47,6 +47,15 @@ fn all_tests() -> Vec<TestCase> {
             // cannot be captured).
             gl_only: false,
         },
+        // Standard desktop workflow: file manager + text editor + terminal
+        // under mywima, with /proc/prof counters and launch markers.
+        TestCase {
+            name: "mywima_workflow",
+            command: "export GLYCIN_DISABLE_SANDBOX=i-know-the-risks XDG_RUNTIME_DIR=/run/user/0 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKEND=dri GBM_BACKENDS_PATH=/usr/lib/gbm LD_LIBRARY_PATH=/lib:/usr/lib MESA_LOADER_DRIVER_OVERRIDE=swrast; read T0 _ </proc/uptime; echo WF_T0=$T0; echo 1 >/proc/prof 2>/dev/null; /usr/bin/mywima --kms & MW=$!; i=0; while [ $i -lt 100 ]; do [ -S $XDG_RUNTIME_DIR/mywima-wayland-1.sock ] && break; sleep 0.1; i=$((i+1)); done; read T1 _ </proc/uptime; echo WF_T_COMPOSITOR=$T1; WAYLAND_DISPLAY=wayland-1 /usr/bin/fm_mini & FM=$!; sleep 3; read T2 _ </proc/uptime; echo WF_T_FM=$T2; WAYLAND_DISPLAY=wayland-1 /usr/bin/edit_mini & ED=$!; sleep 3; read T3 _ </proc/uptime; echo WF_T_EDIT=$T3; WAYLAND_DISPLAY=wayland-1 /usr/bin/foot & FT=$!; sleep 4; read T4 _ </proc/uptime; echo WF_T_FOOT=$T4; /usr/bin/fbcap /workflow.ppm; cat /proc/prof; kill $FT $ED $FM $MW 2>/dev/null; sleep 1; printf 'WORKFLOW_%s=%d\\n' DONE 1",
+            expected: &["FM_MAPPED", "FM_DONE mapped=1", "EDIT_MAPPED", "EDIT_DONE mapped=1", "WORKFLOW_DONE=1"],
+            timeout_secs: 90,
+            gl_only: false,
+        },
         // Same apps run WITHOUT forcing swrast: on the default virgl
         // stack Mesa uses virtio_gpu (host GPU) instead of llvmpipe, so
         // this separates "llvmpipe-in-guest crash" from "kernel bug".
@@ -399,6 +408,15 @@ TestCase {
             timeout_secs: 60,
             gl_only: false,
         },
+        // Multi-disk registry + MBR/GPT discovery + UUID/PARTUUID mounts.
+        // Requires DRAGOS_DISK_RIG=1 (attaches the three AHCI rig images).
+        TestCase {
+            name: "disk_probe",
+            command: "/usr/bin/disk_probe; echo DISK_RC=$?",
+            expected: &["DISK_PASS", "DISK_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
         // USB mass-storage hotplug: also requires DRAGOS_USB_STORAGE=1.
         // The probe reads /dev/sda, then the harness unplugs the device via
         // QMP on MSC_HOTPLUG_FIRST_READ_OK and re-plugs it on
@@ -589,7 +607,29 @@ TestCase {
         TestCase {
             name: "oom_stress_probe",
             command: "/usr/bin/oom_stress_probe; echo OOM_STRESS_RC=$?",
-            expected: &["OOM_STRESS_DONE failures=0", "OOM_STRESS_RC=0"],
+            expected: &["OOM_STRESS_KILLED", "OOM_STRESS_DONE failures=0 killed=1", "OOM_STRESS_RC=0"],
+            timeout_secs: 120,
+            gl_only: false,
+        },
+        // Swap: swapon/swapoff, MADV_PAGEOUT, swap-in, sysinfo/meminfo.
+        TestCase {
+            name: "swap_probe",
+            command: "/usr/bin/swap_probe; echo SWAP_RC=$?",
+            expected: &["SWAP_DATA_OK", "SWAP_DONE failures=0", "SWAP_RC=0"],
+            timeout_secs: 60,
+            gl_only: false,
+        },
+        // OOM reclaim through swap: allocation failure swaps anonymous
+        // pages before the OOM killer, then teardown frees the slots.
+        TestCase {
+            name: "oom_swap_probe",
+            command: "/usr/bin/oom_swap_probe; echo OOM_SWAP_RC=$?",
+            expected: &[
+                "OOM_SWAP_USED",
+                "OOM_SWAP_FREED free=33554432 total=33554432",
+                "OOM_SWAP_DONE failures=0",
+                "OOM_SWAP_RC=0",
+            ],
             timeout_secs: 120,
             gl_only: false,
         },
@@ -2626,6 +2666,27 @@ pub fn run_all_tests(root: &Path, target: Option<&str>, verbose: bool, fast: boo
             println!("[SKIP] {} (requires DRAGOS_USB_STORAGE=1)", tc.name);
             skip_count += 1;
             continue;
+        }
+
+        if tc.name == "disk_probe"
+            && std::env::var("DRAGOS_DISK_RIG").ok().as_deref() != Some("1")
+        {
+            println!("[SKIP] {} (requires DRAGOS_DISK_RIG=1)", tc.name);
+            skip_count += 1;
+            continue;
+        }
+        if tc.name == "disk_probe" {
+            let script = root.join("scripts/disk-rig.py");
+            let out = root.join("artifacts/disk-rig");
+            let status = std::process::Command::new("python3")
+                .arg(&script)
+                .arg(&out)
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                println!("[FAIL] {} (disk-rig image generation failed)", tc.name);
+                fail_count += 1;
+                continue;
+            }
         }
 
         // uaudio_probe needs the usb-audio rig: DRAGOS_USB_AUDIO=1 attaches

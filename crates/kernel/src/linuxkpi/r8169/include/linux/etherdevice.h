@@ -74,4 +74,8 @@ int eth_validate_addr(struct net_device *dev);
  * skb when the padding cannot be stored (skb_pad frees on failure). */
 int eth_skb_pad(struct sk_buff *skb);
 
+static inline int eth_mac_addr(struct net_device *dev, void *p) { (void)dev; (void)p; return 0; }
+static inline void eth_random_addr(u8 *addr) { addr[0] = 0x52; addr[1] = 0x54; addr[2] = 0x00; addr[3] = 0x12; addr[4] = 0x34; addr[5] = 0x56; }
+static inline int eth_platform_get_mac_address(struct device *dev, u8 *mac_addr) { (void)dev; (void)mac_addr; return -1; }
+static inline u32 eth_hw_addr_crc(const void *ha) { (void)ha; return 0; }
 #endif /* _DRAGOS_KPI_LINUX_ETHERDEVICE_H_ */

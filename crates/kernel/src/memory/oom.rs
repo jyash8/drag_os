@@ -7,7 +7,6 @@
 //! never deadlocks from an allocation-failure or page-fault path.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::abi::SIGKILL;
@@ -131,17 +130,29 @@ pub fn usable_pages() -> u64 {
 pub fn try_oom_kill() -> bool {
     let total_pages = usable_pages();
 
-    // Snapshot candidate Arcs without blocking on PROCESS_TABLE.
-    let procs: Vec<Arc<SpinLock<Process>>> = match PROCESS_TABLE.try_lock() {
-        Some(table) => table.values().cloned().collect(),
-        None => return false,
-    };
+    // Snapshot candidate Arcs without blocking on PROCESS_TABLE, using
+    // fixed stack storage: OOM killer must not allocate heap to run.
+    const MAX_OOM_PROCS: usize = 64;
+    let mut procs: [Option<Arc<SpinLock<Process>>>; MAX_OOM_PROCS] =
+        core::array::from_fn(|_| None);
+    let mut n_procs = 0usize;
+    if let Some(table) = PROCESS_TABLE.try_lock() {
+        for proc in table.values() {
+            if n_procs >= MAX_OOM_PROCS {
+                break;
+            }
+            procs[n_procs] = Some(proc.clone());
+            n_procs += 1;
+        }
+    } else {
+        return false;
+    }
 
     let sigkill_bit = 1u64 << (SIGKILL - 1);
     let mut best: Option<(u64, u64, u64, i16, Arc<SpinLock<Process>>)> = None;
     let mut already_killing = false;
 
-    for proc_arc in procs {
+    for proc_arc in procs[..n_procs].iter().flatten() {
         let p = match proc_arc.try_lock() {
             Some(g) => g,
             None => continue,
@@ -174,7 +185,9 @@ pub fn try_oom_kill() -> bool {
         None => return already_killing,
     };
 
-    let comm: alloc::string::String = {
+    let mut comm_buf = [0u8; 32];
+    let mut comm_len = 0usize;
+    {
         let mut p = match victim_arc.try_lock() {
             Some(g) => g,
             None => return already_killing,
@@ -194,8 +207,15 @@ pub fn try_oom_kill() -> bool {
             p.stopped.store(false, Ordering::Release);
         }
         let name = p.exe_path.split('/').last().unwrap_or("");
-        alloc::string::String::from(name)
-    };
+        for &b in name.as_bytes() {
+            if comm_len >= comm_buf.len() {
+                break;
+            }
+            comm_buf[comm_len] = b;
+            comm_len += 1;
+        }
+    }
+    let comm = core::str::from_utf8(&comm_buf[..comm_len]).unwrap_or("?");
 
     OOM_KILLS.fetch_add(1, Ordering::Relaxed);
     crate::dprintln!(

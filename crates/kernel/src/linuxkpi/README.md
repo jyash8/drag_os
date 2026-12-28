@@ -551,12 +551,14 @@ source shows its *KPI-visible* (non-DRM) needs are:
   `DIV_ROUND_UP`, `__iomem`, `__force`, `__must_check`, `ERR_PTR`/`IS_ERR`.
 
 All of the above now exist (`io.rs`, `genalloc.rs`, `pci.rs`, `hooks.rs`,
-`kref.rs`, `idr.rs`, and the matching headers). **vboxvideo still cannot
-actually run**: the dominant remaining dependency is the Linux DRM core
-itself (`drm_dev_alloc`/`drm_dev_register`, `drm_gem_vram_helper` + TTM,
-atomic modeset helpers, fbdev client setup, `devm_drm_dev_alloc`), which does
-not exist in this kernel -- DragOS has its own Rust DRM/KMS implementation
-under `drivers/drm`, not a Linux DRM core. That is a separate, large
-milestone (`docs/superpowers/plans/2026-12-05-linuxkpi-drm-plan.md` items 4-6),
-not a symbol slice. vmwgfx (VMSVGA) would additionally need the whole TTM
-submission path and is *less* realistic than vboxvideo, not more.
+`kref.rs`, `idr.rs`, and the matching headers). The Linux DRM core surface
+(`linuxkpi/drm/`: `drm_dev_alloc`/`register`, GEM/VRAM helpers, atomic
+helpers, `drm_devm_alloc`) and runtime devres shims (`linuxkpi/devres.rs`)
+also exist. With the `oracle-vboxvideo` feature, all 9 upstream `vboxvideo`
+objects compile and live-link (87/87 archive undefined symbols resolved, 0
+missing); `linuxkpi/vboxvideo/mod.rs` registers the PCI driver before scan
+and `arch/x86_64/pci.rs` dispatches `80ee:beef`. The remaining work is runtime
+verification on real VirtualBox VBoxVGA/VBoxSVGA hardware: QEMU has no
+`80ee:beef` model, so mode-setting and HGSMI operation are not yet tested.
+vmwgfx (VMSVGA) would additionally need the whole TTM submission path and is
+*less* realistic than vboxvideo, not more.

@@ -418,6 +418,33 @@ pub(crate) fn sys_ioctl(fd: usize, cmd: u64, argp: u64) -> u64 {
                 drop(open_file);
                 return crate::drivers::drm::drm_ioctl_file(cmd, argp, minor, file_id);
             }
+            crate::fs::vfs::VNode::BlockDevice { disk_id, .. } => {
+                let disk_id = *disk_id;
+                drop(open_file);
+                // BLKGETSIZE64 = _IOR(0x12, 114, size_t) = 0x80081272
+                if cmd == 0x8008_1272 {
+                    if !validate_user_write_range(argp, 8) {
+                        return EFAULT;
+                    }
+                    let size = crate::drivers::block::disk_capacity_bytes(disk_id).unwrap_or(0) as u64;
+                    unsafe {
+                        core::ptr::write_unaligned(argp as *mut u64, size);
+                    }
+                    return 0;
+                }
+                // BLKSSZGET = 0x1268: logical sector size.
+                if cmd == 0x1268 {
+                    if !validate_user_write_range(argp, 4) {
+                        return EFAULT;
+                    }
+                    let ssz: u32 = crate::drivers::block::LOGICAL_SECTOR_SIZE as u32;
+                    unsafe {
+                        core::ptr::write_unaligned(argp as *mut u32, ssz);
+                    }
+                    return 0;
+                }
+                return super::ENOTTY;
+            }
             crate::fs::vfs::VNode::FsNode { node, .. } => {
                 // V4L2: /dev/video* is an FsNode wrapper over the media
                 // core. Clone the per-open state out, drop the guard

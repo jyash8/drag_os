@@ -511,6 +511,26 @@ impl QemuConfig {
             "usb-tablet",
             "-no-reboot",
         ]);
+        // DRAGOS_DISK_RIG=1: attach three SATA disks on one AHCI controller
+        // for the multi-disk / partition discovery test (scripts/disk-rig.py).
+        if std::env::var("DRAGOS_DISK_RIG").ok().as_deref() == Some("1") {
+            let rig_dir = root.join("artifacts/disk-rig");
+            cmd.args(["-device", "ahci,id=ahci0"]);
+            for (i, file) in ["gpt.img", "mbr.img", "backup.img"].iter().enumerate() {
+                let img = rig_dir.join(file);
+                cmd.args([
+                    "-drive",
+                    &format!(
+                        "file={},format=raw,if=none,id=rig{},snapshot=on",
+                        img.display(),
+                        i
+                    ),
+                    "-device",
+                    &format!("ide-hd,drive=rig{},bus=ahci0.{}", i, i),
+                ]);
+            }
+        }
+
         // DRAGOS_USB_STORAGE=1: attach a raw usb-storage image (MSC test rig).
         // Gate off => argv unchanged. The device carries an explicit qdev id
         // so the MSC hotplug test can unplug/replug it over QMP; the drive

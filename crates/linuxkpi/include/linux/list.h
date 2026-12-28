@@ -33,4 +33,7 @@ struct list_head {
 /* Recover the enclosing structure from a list node pointer. */
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 
+/* Unlink `entry` from its current list. */
+void list_del(struct list_head *entry);
+
 #endif /* _DRAGOS_LINUXKPI_LINUX_LIST_H_ */

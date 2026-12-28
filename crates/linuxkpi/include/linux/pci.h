@@ -30,6 +30,7 @@
 #define IORESOURCE_IO		0x00000100UL
 #define IORESOURCE_MEM		0x00000200UL
 
+struct pci_bus { unsigned char number; };
 struct pci_dev {
 	unsigned short vendor;
 	unsigned short device;
@@ -55,6 +56,10 @@ struct pci_dev {
 	u8 revision;
 	unsigned short subsystem_vendor;
 	unsigned short subsystem_device;
+	unsigned int devfn;
+	int cfg_size;
+	struct pci_bus *bus;
+	u8 multifunction;
 };
 
 /* One match-table entry: a driver probes when every field matches
@@ -202,9 +207,7 @@ static __inline__ struct pci_dev *to_pci_dev(struct device *dev)
 #ifndef to_pci_dev
 #define to_pci_dev(d) ((struct pci_dev *)((char *)(d) - offsetof(struct pci_dev, dev)))
 #endif
-static inline int devm_arch_phys_wc_add(struct device *dev, unsigned long base, unsigned long size) {
-    (void)dev; (void)base; (void)size; return 0;
-}
+int devm_arch_phys_wc_add(struct device *dev, unsigned long base, unsigned long size);
 #ifndef PCI_D0
 #define PCI_D0 0
 #define PCI_D3hot 3
@@ -222,4 +225,81 @@ static inline void pci_disable_device(struct pci_dev *pdev) { (void)pdev; }
 #ifndef pm_sleep_ptr
 #define pm_sleep_ptr(ptr) ((const struct dev_pm_ops *)(ptr))
 #endif
+#ifndef PCI_VDEVICE
+#define PCI_VDEVICE(vend, dev) .vendor = PCI_VENDOR_ID_##vend, .device = (dev)
+#endif
+#ifndef PCI_VENDOR_ID_REALTEK
+#define PCI_VENDOR_ID_REALTEK  0x10ec
+#define PCI_VENDOR_ID_NCUBE    0x10ff
+#define PCI_VENDOR_ID_DLINK    0x1186
+#define PCI_VENDOR_ID_LINKSYS  0x1737
+#define PCI_VENDOR_ID_ADAPTEC  0x9004
+#define PCI_VENDOR_ID_GIGABYTE 0x1458
+#endif
+static inline const char *pci_name(const struct pci_dev *pdev) { (void)pdev; return "0000:00:00.0"; }
+#ifndef PCI_LATENCY_TIMER
+#define PCI_LATENCY_TIMER   0x0d
+#define PCI_CACHE_LINE_SIZE 0x0c
+#endif
+int pci_write_config_byte(const struct pci_dev *d, int where, u8 val);
+int pci_read_config_byte(const struct pci_dev *d, int where, u8 *val);
+int pci_is_pcie(const struct pci_dev *d);
+static inline int pcie_set_readrq(struct pci_dev *d, int rq) { (void)d; (void)rq; return 0; }
+#ifndef PCIBIOS_SUCCESSFUL
+#define PCIBIOS_SUCCESSFUL       0
+#define PCI_EXP_LNKCTL           16
+#define PCI_EXP_LNKCTL_CLKREQ_EN 0x0100
+#endif
+#ifndef DMA_BIT_MASK
+#define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
+#endif
+int pcie_capability_clear_word(struct pci_dev *d, int pos, u16 clear);
+int pcie_capability_set_word(struct pci_dev *d, int pos, u16 set);
+#ifndef PCI_COMMAND
+#define PCI_COMMAND 0x04
+#endif
+static inline int pci_read_config_word(const struct pci_dev *d, int where, u16 *val) {
+    (void)d; (void)where; if (val) *val = 0; return 0;
+}
+int pci_write_config_word(struct pci_dev *d, int where, u16 val);
+u16 pci_status_get_and_clear_errors(struct pci_dev *d);
+#ifndef PCIE_LINK_STATE_L1
+#define PCIE_LINK_STATE_L0S (1 << 0)
+#define PCIE_LINK_STATE_L1  (1 << 1)
+#endif
+static inline int pci_reset_bus(struct pci_dev *d) { (void)d; return 0; }
+static inline int pci_disable_link_state(struct pci_dev *d, int state) { (void)d; (void)state; return 0; }
+#ifndef PCI_SLOT
+#define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
+#define PCI_FUNC(devfn) ((devfn) & 0x07)
+#endif
+static inline int pci_domain_nr(void *bus) { (void)bus; return 0; }
+static inline int pci_dev_id(const struct pci_dev *d) { return d ? (int)d->bdf : 0; }
+static inline bool pci_dev_msi_enabled(const struct pci_dev *d) { (void)d; return false; }
+static inline bool pci_dev_run_wake(struct pci_dev *d) { (void)d; return false; }
+static inline int pci_wake_from_d3(struct pci_dev *d, bool enable) { (void)d; (void)enable; return 0; }
+void pci_clear_master(struct pci_dev *d);
+int pci_select_bars(const struct pci_dev *d, unsigned long flags);
+static inline int pci_alloc_irq_vectors(struct pci_dev *d, unsigned int min, unsigned int max, unsigned int flags) {
+    (void)d; (void)min; (void)max; (void)flags; return 1;
+}
+static inline int pci_irq_vector(struct pci_dev *d, unsigned int nr) { (void)nr; return d ? (int)d->irq : 0; }
+static inline int pcim_iomap_regions(struct pci_dev *d, int mask, const char *name) { (void)d; (void)mask; (void)name; return 0; }
+static inline void **pcim_iomap_table(struct pci_dev *d) { (void)d; return NULL; }
+static inline int pcim_set_mwi(struct pci_dev *d) { (void)d; return 0; }
+#ifndef PCI_IRQ_ALL_TYPES
+#define PCI_IRQ_INTX      (1 << 0)
+#define PCI_IRQ_MSI       (1 << 1)
+#define PCI_IRQ_MSIX      (1 << 2)
+#define PCI_IRQ_ALL_TYPES (PCI_IRQ_INTX | PCI_IRQ_MSI | PCI_IRQ_MSIX)
+#endif
+#ifndef PCI_VENDOR_ID_AT
+#define PCI_VENDOR_ID_AT     0x1259
+#define PCI_VENDOR_ID_USR    0x16ec
+#define PCI_VENDOR_ID_EXAR   0x13a8
+#define PCI_VENDOR_ID_ASROCK 0x1849
+#define PCI_VENDOR_ID_SEAGATE 0x1bb1
+#endif
+int pci_find_capability(struct pci_dev *d, int cap);
+int pci_set_power_state(struct pci_dev *d, int state);
 #endif /* _DRAGOS_LINUXKPI_LINUX_PCI_H_ */

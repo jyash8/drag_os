@@ -148,7 +148,10 @@ fn is_device_vaddr(vmas: Option<&crate::memory::vma::VmaList>, vaddr: u64) -> bo
 /// the table through the demand path).
 #[inline]
 fn table_has_copyable_entries(t: &PageTable) -> bool {
-    (0..512).any(|i| t.entry(i).is_present())
+    (0..512).any(|i| {
+        let e = t.entry(i);
+        e.is_present() || e.flags().contains(PageTableFlags::SWAP)
+    })
 }
 
 #[allow(unused_assignments)]
@@ -386,7 +389,23 @@ pub fn fork_address_space_with_vmas(
                         continue;
                     }
                     if !pte.is_present() {
-                        if pte.flags().contains(PageTableFlags::DEMAND_PAGING) {
+                        if pte.flags().contains(PageTableFlags::SWAP) {
+                            // Swap entries have no frame refcount: duplicate the
+                            // backing slot so parent and child fault in
+                            // independently.
+                            let old_slot = pte.address().as_u64() >> 12;
+                            match crate::memory::swap::duplicate_slot(old_slot) {
+                                Some(new_slot) => {
+                                    let mut child_pte = pte;
+                                    child_pte.set_address(PhysAddr(new_slot << 12));
+                                    *child_pt.entry_mut(pti) = child_pte;
+                                }
+                                None => {
+                                    destroy_address_space_inner(child_pml4, vmas, false, false);
+                                    return Err(AllocError::OutOfMemory);
+                                }
+                            }
+                        } else if pte.flags().contains(PageTableFlags::DEMAND_PAGING) {
                             // Copy demand paging entry directly (no frame to refcount)
                             *child_pt.entry_mut(pti) = pte;
                         }
@@ -462,9 +481,29 @@ pub fn get_or_init_zero_frame(allocator: &mut impl FrameAllocator) -> Option<Phy
     Some(frame)
 }
 
-fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
-    if !entry.is_present() || entry.flags().contains(PageTableFlags::MMIO) {
-        return;
+trait FreeSink {
+    /// Queue one frame for release. Returns false when the frame was
+    /// rejected (corrupt batch / control block).
+    fn emit(&mut self, frame: PhysAddr) -> bool;
+}
+
+impl FreeSink for alloc::vec::Vec<PhysAddr> {
+    fn emit(&mut self, frame: PhysAddr) -> bool {
+        let before = self.len();
+        to_free_push(self, frame);
+        self.len() > before
+    }
+}
+
+fn free_leaf<S: FreeSink>(entry: PageTableEntry, sink: &mut S) -> bool {
+    if !entry.is_present() {
+        if entry.flags().contains(PageTableFlags::SWAP) {
+            crate::memory::swap::free_slot_by_slot(entry.address().as_u64() >> 12);
+        }
+        return false;
+    }
+    if entry.flags().contains(PageTableFlags::MMIO) {
+        return false;
     }
     // System V shared-memory frames are owned by the shm segment, not by any
     // single process. `destroy_address_space` / `unmap_user_range` clear the
@@ -472,7 +511,7 @@ fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
     // still be attached. The segment frees its own frames on IPC_RMID once the
     // attach count reaches zero.
     if entry.flags().contains(PageTableFlags::SHARED) {
-        return;
+        return false;
     }
     // Unified put_page (Linux): every installed PTE holds one
     // PageMeta refcount (anon, COW, shared-anon, FILE_CACHE alike --
@@ -483,7 +522,9 @@ fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
     // free list this way.
     let frame_pfn = entry.address().as_u64() >> 12;
     if cow_put_page(frame_pfn) {
-        to_free_push(to_free, PhysAddr(frame_pfn << 12));
+        sink.emit(PhysAddr(frame_pfn << 12))
+    } else {
+        false
     }
 }
 
@@ -492,18 +533,16 @@ fn free_leaf(entry: PageTableEntry, to_free: &mut alloc::vec::Vec<PhysAddr>) {
 /// A table page is never PTE-mapped, so it holds exactly one ref; a put
 /// that does not retire the page is a leaked ref (or a put skipped by
 /// `free_leaf`'s MMIO/SHARED early returns), recorded as AS_TABLES_HELD.
-fn free_table_level(
+fn free_table_level<S: FreeSink>(
     entry: PageTableEntry,
-    to_free: &mut alloc::vec::Vec<PhysAddr>,
+    sink: &mut S,
     pending: &mut u64,
 ) {
     if !entry.is_present() {
         return;
     }
     diag_add!(AS_TABLES_SEEN, 1);
-    let before = to_free.len();
-    free_leaf(entry, to_free);
-    if to_free.len() > before {
+    if free_leaf(entry, sink) {
         *pending += 1;
     } else {
         diag_add!(AS_TABLES_HELD, 1);
@@ -1444,6 +1483,54 @@ fn to_free_push(to_free: &mut alloc::vec::Vec<PhysAddr>, frame: PhysAddr) {
     to_free.push(frame);
 }
 
+/// Teardown collector. The flushed walk (exec) batches every frame in a Vec
+/// so the global TLB flush can run before any free. The unflushed walk
+/// (Process::drop / OOM victim teardown) must not grow a Vec: at OOM the
+/// victim still holds the last free RAM, so a 64 KiB Vec growth panics and
+/// pins the whole address space. In that mode frames stream through a fixed
+/// stack buffer and are freed in small chunks during the walk.
+struct DestroyFreeSink {
+    to_free: alloc::vec::Vec<PhysAddr>,
+    stream: [PhysAddr; 64],
+    stream_len: usize,
+    immediate: bool,
+}
+
+impl DestroyFreeSink {
+    fn new(immediate: bool) -> Self {
+        Self {
+            to_free: alloc::vec::Vec::new(),
+            stream: [PhysAddr(0); 64],
+            stream_len: 0,
+            immediate,
+        }
+    }
+
+    fn flush_stream(&mut self) {
+        if self.stream_len == 0 {
+            return;
+        }
+        free_frame_batch(&self.stream[..self.stream_len]);
+        self.stream_len = 0;
+    }
+}
+
+impl FreeSink for DestroyFreeSink {
+    fn emit(&mut self, frame: PhysAddr) -> bool {
+        if !self.immediate {
+            let before = self.to_free.len();
+            to_free_push(&mut self.to_free, frame);
+            return self.to_free.len() > before;
+        }
+        if self.stream_len == self.stream.len() {
+            self.flush_stream();
+        }
+        self.stream[self.stream_len] = frame;
+        self.stream_len += 1;
+        true
+    }
+}
+
 /// Gate for dereferencing a present NON-LEAF entry as a page table.
 ///
 /// Every walk in this file trusts `entry.address()`; nothing checks
@@ -1541,10 +1628,11 @@ fn destroy_address_space_inner(
     } else {
         as_id_take(pml4_phys.0).unwrap_or(0)
     };
-    // Frames are collected and freed in one batch AFTER the walk: never
-    // hold FRAME_ALLOCATOR across the loop (a fault taken mid-walk on
-    // this CPU reenters it via the COW/demand alloc paths).
-    let mut to_free: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
+    // Never hold FRAME_ALLOCATOR across the walk (a fault taken mid-walk on
+    // this CPU reenters it via the COW/demand alloc paths). The flushed walk
+    // batches into a Vec; the unflushed exit/OOM walk streams through a fixed
+    // stack buffer so an exhausted heap cannot fail a 64 KiB Vec growth.
+    let mut sink = DestroyFreeSink::new(!flush_before_free);
     // Page-table pages in `to_free`: counted as AS_TABLES_FREE once the
     // flush (if any) completed, or AS_TABLES_HELD when the batch leaks.
     let mut tables_pending: u64 = 0;
@@ -1590,7 +1678,7 @@ fn destroy_address_space_inner(
                     for i in 0..(1u64 << 30) / PAGE_SIZE as u64 {
                         let pfn = base_pfn + i;
                         if cow_put_page(pfn) {
-                            to_free_push(&mut to_free, PhysAddr(pfn << 12));
+                            let _ = sink.emit(PhysAddr(pfn << 12));
                         }
                     }
                     continue;
@@ -1651,7 +1739,7 @@ fn destroy_address_space_inner(
                             if flush_before_free && file_cache {
                                 defer_cache_put(as_id, pfn, false);
                             } else if cow_put_page(pfn) {
-                                to_free_push(&mut to_free, PhysAddr(pfn << 12));
+                                let _ = sink.emit(PhysAddr(pfn << 12));
                             }
                         }
                         continue;
@@ -1665,6 +1753,11 @@ fn destroy_address_space_inner(
                     for pti in 0..512 {
                         let pte = *pt.entry(pti);
                         if !pte.is_present() {
+                            if pte.flags().contains(PageTableFlags::SWAP) {
+                                crate::memory::swap::free_slot_by_slot(
+                                    pte.address().as_u64() >> 12,
+                                );
+                            }
                             continue;
                         }
                         let vaddr = ((pml4i as u64) << 39)
@@ -1698,20 +1791,20 @@ fn destroy_address_space_inner(
                                 defer_cache_put(as_id, fpfn, dirty);
                             } else if let Some(freed) = put_file_cache_page(fpfn, dirty)
                             {
-                                to_free_push(&mut to_free, freed);
+                                let _ = sink.emit(freed);
                             }
                             continue;
                         }
-                        free_leaf(pte, &mut to_free);
+                        let _ = free_leaf(pte, &mut sink);
                     }
-                    free_table_level(pde, &mut to_free, &mut tables_pending);
+                    free_table_level(pde, &mut sink, &mut tables_pending);
                 }
-                free_table_level(pdpte, &mut to_free, &mut tables_pending);
+                free_table_level(pdpte, &mut sink, &mut tables_pending);
             }
-            free_table_level(pml4e, &mut to_free, &mut tables_pending);
+            free_table_level(pml4e, &mut sink, &mut tables_pending);
         }
     }
-    to_free_push(&mut to_free, pml4_phys);
+    let _ = sink.emit(pml4_phys);
     diag_add!(AS_TABLES_SEEN, 1); // the PML4 root
     tables_pending += 1;
     if flush_before_free && !crate::smp::flush_tlb_all_cores() {
@@ -1723,13 +1816,13 @@ fn destroy_address_space_inner(
         // leak is measurable, not silent: `pages` = the collected
         // batch + the FILE_CACHE puts still queued for this PML4
         // (their PTE references are stranded too).
-        let stranded = to_free.len() + count_deferred_cache_puts(as_id);
+        let stranded = sink.to_free.len() + count_deferred_cache_puts(as_id);
         as_loss_event("flush-timeout", pml4_phys.0, stranded as u64, "");
         diag_add!(AS_TABLES_HELD, tables_pending);
         crate::dprintln!(
             "[destroy] TLB flush incomplete for pml4={:#x}: leaking {} frame(s)",
             pml4_phys.0,
-            to_free.len()
+            sink.to_free.len()
         );
         return;
     }
@@ -1737,24 +1830,28 @@ fn destroy_address_space_inner(
         // The global flush completed: release the FILE_CACHE puts this
         // walk deferred (audit F4). Appended to the same batch so the
         // chunked free below still bounds the FRAME_ALLOCATOR hold.
-        drain_deferred_cache_puts(as_id, &mut to_free);
+        drain_deferred_cache_puts(as_id, &mut sink.to_free);
     }
     diag_add!(AS_TABLES_FREE, tables_pending);
-    // Chunked batch-free: bounding each FRAME hold to 256 frees
-    // keeps a preemptible holder's starvation window tiny (the
-    // ffh_v38 phase=5 samples were single holds spanning this
-    // whole loop for large address spaces).
-    for chunk in to_free.chunks(256) {
-        // No-preempt across lock acquire + guard drop (the epilogue window;
-        // same shape as slab.rs buddy_alloc). Without it a timer tick can
-        // deschedule this holder mid-hold, and an IF=0 waiter on FRAME on
-        // the same CPU can never be preempted back -> holder starvation
-        // (proven tid6/tid47 cycle, artifacts/frame-pcp-rca F-A1).
-        let _np = crate::memory::frame::FrameNoPreempt::new();
-        let mut allocator = FRAME_ALLOCATOR.lock();
-        for f in chunk {
-            allocator.dealloc_pages(*f, 1);
+    if flush_before_free {
+        // Chunked batch-free: bounding each FRAME hold to 256 frees
+        // keeps a preemptible holder's starvation window tiny (the
+        // ffh_v38 phase=5 samples were single holds spanning this
+        // whole loop for large address spaces).
+        for chunk in sink.to_free.chunks(256) {
+            // No-preempt across lock acquire + guard drop (the epilogue window;
+            // same shape as slab.rs buddy_alloc). Without it a timer tick can
+            // deschedule this holder mid-hold, and an IF=0 waiter on FRAME on
+            // the same CPU can never be preempted back -> holder starvation
+            // (proven tid6/tid47 cycle, artifacts/frame-pcp-rca F-A1).
+            let _np = crate::memory::frame::FrameNoPreempt::new();
+            let mut allocator = FRAME_ALLOCATOR.lock();
+            for f in chunk {
+                allocator.dealloc_pages(*f, 1);
+            }
         }
+    } else {
+        sink.flush_stream();
     }
     AS_DESTROYED.fetch_add(1, Ordering::Relaxed);
     // Video capture buffers mapped by this dying address space: their PTEs
@@ -1829,6 +1926,44 @@ pub fn probe_leaf_pte(cr3: PhysAddr, vaddr: u64) -> Option<(u64, u64)> {
         unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
     let pte = leaf_entry_mut(pml4, VirtAddr(vaddr), HHDM_BASE.0)?;
     Some((pte.flags().bits(), pte.address().as_u64()))
+}
+
+/// Presence bitmask for the 64 pages of a 256 KiB block in `cr3`.
+/// `base` must be 256 KiB aligned. One page-table walk replaces 64
+/// independent `probe_leaf_pte` calls in the fault-around loop.
+pub fn present_leaf_mask_256k(cr3: PhysAddr, base: u64) -> u64 {
+    debug_assert!(base & 0x3FFFF == 0);
+    if let Some((_, flags)) = huge_pmd_cr3(cr3, base) {
+        return if flags.contains(PageTableFlags::PRESENT) { u64::MAX } else { 0 };
+    }
+    let pml4: &'static mut PageTable =
+        unsafe { &mut *(cr3 + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let idx = VirtAddr(base).indices();
+    // A 256 KiB block fits inside one PMD (2 MiB), so all 64 entries
+    // are contiguous in the same PT page.
+    let pml4e = *pml4.entry(idx.pml4);
+    if !pml4e.is_present() {
+        return 0;
+    }
+    let pdpt = unsafe { &mut *(pml4e.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let pdpte = *pdpt.entry(idx.pdpt);
+    if !pdpte.is_present() || pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return 0;
+    }
+    let pd = unsafe { &mut *(pdpte.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let pde = *pd.entry(idx.pd);
+    if !pde.is_present() || pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return 0;
+    }
+    let pt = unsafe { &mut *(pde.address() + HHDM_BASE.0).as_mut_ptr::<PageTable>() };
+    let mut mask = 0u64;
+    let first = idx.pt & !63;
+    for i in 0..64usize {
+        if pt.entry(first + i).is_present() {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
 }
 
 /// TEMP-DIAG page-table level probe for an unresolvable user fault:
@@ -2055,7 +2190,7 @@ fn ptl_lock_ancestors(cr3: PhysAddr, vaddr: u64, phys_offset: u64) -> PtlChain {
 /// the locked key, returning the guard with the fresh leaf entry.
 /// `None` when the leaf/intermediate is missing (incl. huge PMD) or
 /// the table kept changing under the walk (bounded retries).
-fn ptl_lock_leaf_entry(
+pub(crate) fn ptl_lock_leaf_entry(
     cr3: PhysAddr,
     vaddr: u64,
     phys_offset: u64,
@@ -3702,15 +3837,11 @@ pub fn cow_write_fault(cr2: u64, phys_offset: u64, rip: u64) -> CowOutcome {
     let expected_addr = entry.address();
     drop(pt_guard.take());
 
-    let new_frame = {
-        let mut alloc = FRAME_ALLOCATOR.lock();
-        // Ferrite shape: allocation failure fails the fault (guest
-        // SIGSEGV) instead of panicking the kernel — guest memory
-        // pressure must never wedge the host. pt_guard was dropped
-        // above; mm-read drops on return.
-        match alloc.alloc_pages(1, PAGE_SIZE) {
-            Ok(f) => f,
-            Err(_) => return CowOutcome::Failed,
+    let new_frame = match crate::memory::swap::alloc_one_or_reclaim() {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = crate::memory::oom::try_oom_kill();
+            return CowOutcome::Failed;
         }
     };
     let src = (expected_addr + phys_offset).as_ptr::<u8>();
@@ -4338,35 +4469,57 @@ pub fn stack_demand_fault(
         let g = mm.vmas.lock();
         if g.vmas
             .iter()
-            .any(|v| v.kind == crate::memory::vma::VmaKind::Stack && v.contains(cr2))
+            .find(|v| v.contains(cr2))
+            .map_or(false, |v| v.kind == crate::memory::vma::VmaKind::Stack)
         {
-            true
-        } else if let Some(v) = g.vmas.iter().find(|v| {
-            v.kind == crate::memory::vma::VmaKind::Anonymous
-                && v.flags & crate::memory::vma::MAP_GROWSDOWN != 0
-                && cr2 < v.start
-                && v.start - cr2 <= GROWSDOWN_BUDGET
-        }) {
-            grow_old_start = Some((v.start, page_vaddr));
-            true
-        } else if let Some(old_start) =
-            stack_grow_candidate(&g.vmas, cr2, page_vaddr, stack_rlim)
-        {
-            grow_old_start = Some((old_start, page_vaddr));
             true
         } else {
-            false
+            // VMAs are sorted and disjoint. Only entries above cr2 can
+            // be growth candidates; stop scanning once the start is
+            // beyond both budgets. Avoids a full scan per anon fault.
+            let pos = g.vmas.partition_point(|v| v.start <= cr2);
+            let above = &g.vmas[pos..];
+            let mut found = false;
+            for v in above {
+                if v.start - cr2 > GROWSDOWN_BUDGET
+                    && v.start.saturating_sub(page_vaddr) > STACK_GUARD_GAP
+                {
+                    break;
+                }
+                if v.kind == crate::memory::vma::VmaKind::Anonymous
+                    && v.flags & crate::memory::vma::MAP_GROWSDOWN != 0
+                    && cr2 < v.start
+                    && v.start - cr2 <= GROWSDOWN_BUDGET
+                {
+                    grow_old_start = Some((v.start, page_vaddr));
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                true
+            } else if let Some(old_start) =
+                stack_grow_candidate(above, cr2, page_vaddr, stack_rlim)
+            {
+                grow_old_start = Some((old_start, page_vaddr));
+                true
+            } else {
+                false
+            }
         }
     };
     if !is_stack_vma {
         return false;
     }
 
-    let mut allocator = FRAME_ALLOCATOR.lock();
-    let new_frame = match allocator.alloc_pages(1, PAGE_SIZE) {
+    let new_frame = match crate::memory::swap::alloc_one_or_reclaim() {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(_) => {
+            let _ = crate::memory::oom::try_oom_kill();
+            return false;
+        }
     };
+    let mut allocator = FRAME_ALLOCATOR.lock();
 
     let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
     unsafe {
@@ -4769,20 +4922,11 @@ pub fn demand_paging_fault_with_source(
     let demand_leaf = leaf_entry_current(VirtAddr(cr2), phys_offset)
         .map_or(false, |e| e.flags().contains(PageTableFlags::DEMAND_PAGING));
     if demand_leaf {
-        let new_frame = {
-            let mut alloc = FRAME_ALLOCATOR.lock();
-            match alloc.alloc_pages(1, PAGE_SIZE) {
-                Ok(f) => f,
-                Err(_) => {
-                    // Drop FRAME_ALLOCATOR before invoking the OOM killer
-                    // (AGENTS.md §1 lock ordering). try_oom_kill() kills a
-                    // victim process to free memory; the fault then fails
-                    // with SIGSEGV to the faulting thread instead of
-                    // panicking the kernel on guest memory pressure.
-                    drop(alloc);
-                    let _ = crate::memory::oom::try_oom_kill();
-                    return false;
-                }
+        let new_frame = match crate::memory::swap::alloc_one_or_reclaim() {
+            Ok(f) => f,
+            Err(_) => {
+                let _ = crate::memory::oom::try_oom_kill();
+                return false;
             }
         };
         let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
@@ -4902,9 +5046,12 @@ pub fn demand_paging_fault_with_source(
 
     // Allocate fresh frame and map via mapper, serialized against a
     // concurrent installer for the same VA (see demand_leaf above).
-    let new_frame = match FRAME_ALLOCATOR.lock().alloc_pages(1, PAGE_SIZE) {
+    let new_frame = match crate::memory::swap::alloc_one_or_reclaim() {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(_) => {
+            let _ = crate::memory::oom::try_oom_kill();
+            return false;
+        }
     };
     let dst = (new_frame + phys_offset).as_mut_ptr::<u8>();
     unsafe {
@@ -4963,8 +5110,15 @@ pub fn demand_paging_fault_with_source(
     }
     FRAME_ALLOCATOR.lock().dealloc_pages(new_frame, 1);
     // A racer may have installed the page meanwhile (finish_fault).
-    leaf_entry_current(VirtAddr(cr2), phys_offset)
-        .map_or(false, |e| e.is_present())
+    if leaf_entry_current(VirtAddr(cr2), phys_offset).map_or(false, |e| e.is_present()) {
+        return true;
+    }
+    // map_4k failed (normally while allocating an intermediate page
+    // table) after both the frame allocation above and the retry
+    // found no resident page. Trigger the OOM killer now that no
+    // allocator or page-table lock is held.
+    let _ = crate::memory::oom::try_oom_kill();
+    false
 }
 
 /// Fills the demand-paged PTE at `cr2` with an existing (cached) frame.
@@ -5659,7 +5813,9 @@ pub fn unmap_user_range(start: u64, end: u64, phys_offset: u64) -> alloc::vec::V
         let entry_copy = leaf_entry_current(VirtAddr(page), phys_offset).cloned();
         let should_unmap = entry_copy.is_some();
         if let Some(e) = entry_copy {
-            if e.is_present()
+            if !e.is_present() && e.flags().contains(PageTableFlags::SWAP) {
+                crate::memory::swap::free_slot_by_slot(e.address().as_u64() >> 12);
+            } else if e.is_present()
                 && !e.flags().contains(PageTableFlags::MMIO)
                 && !is_device_va(page)
             {

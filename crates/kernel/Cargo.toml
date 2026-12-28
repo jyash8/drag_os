@@ -60,6 +60,12 @@ net-dhcp = []
 # LinuxKPI C virtio-net oracle owns the NIC instead of the Rust driver
 # (stage-1 live bring-up; see crates/kernel/src/linuxkpi/). Off by default.
 oracle-net = []
+# LinuxKPI upstream C r8169 Realtek GbE driver (crates/kernel/src/linuxkpi/r8169/).
+# Off by default.
+oracle-r8169 = []
+# LinuxKPI upstream C vboxvideo DRM driver (crates/kernel/src/linuxkpi/vboxvideo/).
+# Off by default.
+oracle-vboxvideo = []
 # TEMP-DIAG hot-path instrumentation (spinlock holder rip/file/rsp
 # stores, RAWSPIN dump, tick/sched traces). Detector inputs
 # (holder_tid/cpu/line/name) are always-on and NOT gated by this.

@@ -85,4 +85,26 @@ void dma_sync_single_for_device(struct device *dev, dma_addr_t dma_addr,
 				size_t size,
 				enum dma_data_direction direction);
 
+#ifndef dma_mapping_error
+static inline int dma_mapping_error(struct device *dev, dma_addr_t addr) { (void)dev; return addr == 0; }
+static inline dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, int dir) {
+    (void)dev; (void)page; (void)offset; (void)size; (void)dir; return 0;
+}
+static inline void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, int dir) {
+    (void)dev; (void)addr; (void)size; (void)dir;
+}
+#endif
+static inline int get_order(unsigned long size) {
+    int order = 0; size = (size - 1) >> 12;
+    while (size > 0) { size >>= 1; order++; }
+    return order;
+}
+static inline struct page *alloc_pages_node(int nid, unsigned int gfp, unsigned int order) {
+    (void)nid; (void)gfp; (void)order; return NULL;
+}
+static inline void __free_pages(struct page *page, unsigned int order) { (void)page; (void)order; }
+static inline int dma_set_mask_and_coherent(struct device *d, u64 mask) { (void)d; (void)mask; return 0; }
+static inline void *dmam_alloc_coherent(struct device *d, size_t sz, dma_addr_t *h, gfp_t gfp) {
+    return dma_alloc_coherent(d, sz, h, gfp);
+}
 #endif /* _DRAGOS_LINUXKPI_LINUX_DMA_MAPPING_H_ */

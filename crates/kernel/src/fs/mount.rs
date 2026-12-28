@@ -1888,62 +1888,53 @@ pub fn filesystem_by_name(name: &str) -> Option<&'static str> {
 
 // ── Block devices as mount sources and on-disk fstype classification ──────
 
-/// `FileNode` view of a USB mass-storage device (`/dev/sd<a>`).
+/// `FileNode` view of a registered block disk or partition (`/dev/...`).
 ///
 /// The disk filesystems consume a `MountSource::File(node)` by wrapping it in
-/// a `SectorReader` (`fs/reader.rs:FileReader`), so a block device only needs
-/// the byte-stream surface: `read_at`/`write_at` forward to the USB MSC
-/// registry exactly like `VNode::UsbBlockDevice`'s read/write arms
-/// (`fs/vfs.rs`), and `stat` reports the same identity userspace sees for the
-/// device node (`fsio/stat.rs`). `MSC_BLOCKS` is a leaf lock held for one
-/// transfer (AGENTS §1); nothing else is held across these calls.
-struct UsbBlockFile {
-    index: usize,
+/// a `SectorReader` (`fs/reader.rs::FileReader`), so a block device only needs
+/// the byte-stream surface. `stat` reports the same identity userspace sees
+/// for the device node (`fsio/stat.rs`).
+pub struct BlockDiskFile {
+    pub disk_id: u64,
 }
 
-impl FileNode for UsbBlockFile {
+impl FileNode for BlockDiskFile {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
-        crate::drivers::usb::msc::read_at(self.index, offset, buf)
+        crate::drivers::block::read_disk_bytes(self.disk_id, offset as u64, buf)
             .map_err(|_| crate::errno::sys::EIO)
     }
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, u64> {
-        crate::drivers::usb::msc::write_at(self.index, offset, buf)
+        crate::drivers::block::write_disk_bytes(self.disk_id, offset as u64, buf)
             .map_err(|_| crate::errno::sys::EIO)
     }
-    // A block device is not a directory: it has no entries to resolve or
-    // create. (Linux's bdev inode has no ->lookup either.)
     fn lookup(&self, _name: &str) -> Result<Arc<dyn FileNode>, u64> {
         Err(crate::errno::sys::ENOTDIR)
     }
     fn create(&self, _name: &str, _is_dir: bool, _mode: u32, _uid: u32, _gid: u32) -> Result<Arc<dyn FileNode>, u64> {
         Err(crate::errno::sys::ENOTDIR)
     }
-    // The device has a fixed capacity; ftruncate(2) on a block device is
-    // EINVAL on Linux.
     fn truncate(&self, _size: usize) -> Result<(), u64> {
         Err(crate::errno::sys::EINVAL)
     }
     fn stat(&self) -> crate::syscalls::Stat {
         let mut st = crate::syscalls::Stat::default();
         let size = self.size();
-        st.st_mode = 0o060000 | 0o660; // S_IFBLK | 0660, as /dev/sda reports
+        st.st_mode = 0o060000 | 0o660; // S_IFBLK | 0660
         st.st_nlink = 1;
         st.st_size = size as i64;
         st.st_blksize = 512;
         st.st_blocks = ((size + 511) / 512) as i64;
-        // Same identity the device node carries: the VFAT mount guard keys a
-        // medium on (st_dev, st_ino), so remounting the same USB disk must
-        // collide and a different LUN must not.
-        st.st_ino = 0x5344_0000 | self.index as u64;
-        st.st_dev = crate::fs::vfs::DEV_USB_BLOCK;
-        st.st_rdev = (8 << 8) | (self.index as u64 * 16);
+        st.st_ino = 0x424C_0000 | (self.disk_id & 0xffff);
+        st.st_dev = crate::fs::vfs::DEV_BLOCK;
+        let (major, minor) = crate::drivers::block::disk_dev_t(self.disk_id).unwrap_or((254, 0));
+        st.st_rdev = ((major as u64) << 8) | (minor as u64 & 0xff) | (((minor as u64) >> 8) << 12);
         st
     }
     fn is_dir(&self) -> bool {
         false
     }
     fn size(&self) -> usize {
-        crate::drivers::usb::msc::capacity_bytes(self.index)
+        crate::drivers::block::disk_capacity_bytes(self.disk_id).unwrap_or(0)
     }
     fn list_dir(&self) -> Result<Vec<(String, bool)>, u64> {
         Err(crate::errno::sys::ENOTDIR)
@@ -1965,14 +1956,21 @@ pub fn mount_source_for(src: &str, fstype: &str) -> Result<MountSource, u64> {
             Ok(MountSource::None)
         }
     } else if takes_source {
+        // PARTUUID=<id> and UUID=<id> resolve through the disk registry.
+        if let Some(rest) = src.strip_prefix("PARTUUID=") {
+            return crate::drivers::block::lookup_disk_by_id_selector("PARTUUID", rest)
+                .map(|disk_id| MountSource::File(Arc::new(BlockDiskFile { disk_id })))
+                .ok_or(crate::errno::sys::ENOENT);
+        }
+        if let Some(rest) = src.strip_prefix("UUID=") {
+            return crate::drivers::block::lookup_disk_by_id_selector("UUID", rest)
+                .map(|disk_id| MountSource::File(Arc::new(BlockDiskFile { disk_id })))
+                .ok_or(crate::errno::sys::ENOENT);
+        }
         match crate::fs::lookup(src) {
             Some(VNode::FsNode { node, .. }) => Ok(MountSource::File(node)),
-            // /dev/sd<a>: a raw USB mass-storage block device. The disk
-            // filesystems want a byte source, so expose it as a FileNode
-            // over the MSC registry -- read_at/write_at is exactly what an
-            // open of the device node gives userspace (fs/vfs.rs).
-            Some(VNode::UsbBlockDevice { index, .. }) => {
-                Ok(MountSource::File(Arc::new(UsbBlockFile { index })))
+            Some(VNode::BlockDevice { disk_id, .. }) => {
+                Ok(MountSource::File(Arc::new(BlockDiskFile { disk_id })))
             }
             _ => Err(crate::errno::sys::ENOENT),
         }

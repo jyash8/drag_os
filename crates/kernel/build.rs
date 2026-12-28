@@ -160,6 +160,8 @@ fn main() {
     // Separate from the trampoline derivation above: the e1000 C driver is
     // an independent link input and never touches the nasm offsets.
     build_e1000();
+    build_r8169();
+    build_vboxvideo();
 }
 
 /// Compile the vendored, unmodified Linux e1000 driver
@@ -284,6 +286,211 @@ fn build_e1000() {
 /// Build the vDSO shared object (src/vdso_blob.rs) with the host
 /// rustc + GNU ld, mirroring Ferrite's vdso/build.sh. Emits
 /// `VDSO_BIN=<out>/vdso.so`; vdso.rs `include_bytes!`s it.
+
+/// Build the vendored upstream Linux v6.12 `r8169` driver
+/// (`src/linuxkpi/r8169/linux-src/`) against the DragOS KPI headers and
+/// link it as `libr8169_kpi.a`.
+///
+/// Only runs when the `oracle-r8169` feature is enabled. A default build
+/// neither compiles nor links the C driver.
+fn build_r8169() {
+    if std::env::var_os("CARGO_FEATURE_ORACLE_R8169").is_none() {
+        return;
+    }
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let kpi = manifest.join("src/linuxkpi/r8169");
+    let src = kpi.join("linux-src");
+    let include = kpi.join("include");
+    let canonical = manifest.join("../linuxkpi/include");
+
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", canonical.display());
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ORACLE_R8169");
+
+    // Optional `r8169_leds.c` is intentionally excluded (CONFIG_R8169_LEDS=0).
+    let files = ["r8169_firmware", "r8169_phy_config", "r8169_main"];
+    for f in files {
+        println!("cargo:rerun-if-changed={}", src.join(format!("{f}.c")).display());
+    }
+
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let kernel_target = target.contains("x86_64") && target.contains("none");
+
+    let gcc_include = String::from_utf8(
+        Command::new("gcc")
+            .arg("-print-file-name=include")
+            .output()
+            .expect("failed to run gcc for its include dir")
+            .stdout,
+    )
+    .expect("gcc include dir is not UTF-8");
+    let gcc_include = gcc_include.trim();
+    assert!(!gcc_include.is_empty(), "gcc reported an empty include dir");
+
+    let mut objects = Vec::new();
+    for f in files {
+        let obj = out.join(format!("{f}.o"));
+        let mut cmd = Command::new("gcc");
+        cmd.args([
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-common",
+            "-fno-strict-aliasing",
+            "-O2",
+            "-nostdinc",
+        ])
+        .arg("-isystem")
+        .arg(gcc_include)
+        .arg("-I")
+        .arg(&include)
+        .arg("-I")
+        .arg(&canonical)
+        .arg("-I")
+        .arg(&src);
+        if kernel_target {
+            cmd.args([
+                "-m64",
+                "-mcmodel=kernel",
+                "-fno-pic",
+                "-mno-red-zone",
+                "-mno-sse",
+                "-mno-mmx",
+                "-mno-avx",
+                "-fno-unwind-tables",
+                "-fno-asynchronous-unwind-tables",
+            ]);
+        }
+        cmd.arg("-c").arg("-o").arg(&obj).arg(src.join(format!("{f}.c")));
+        let status = cmd.status().expect("failed to run gcc for r8169");
+        assert!(status.success(), "r8169 C compilation failed for {f}.c");
+        objects.push(obj);
+    }
+
+    let lib = out.join("libr8169_kpi.a");
+    let status = Command::new("ar")
+        .arg("crsD")
+        .arg(&lib)
+        .args(&objects)
+        .status()
+        .expect("failed to run ar for r8169");
+    assert!(status.success(), "r8169 archive failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=r8169_kpi");
+}
+
+/// Build the vendored upstream Linux v6.12 `vboxvideo` driver
+/// (`src/linuxkpi/vboxvideo/linux-src/`) against the DragOS KPI headers and
+/// link it as `libvboxvideo_kpi.a`.
+///
+/// Only runs when the `oracle-vboxvideo` feature is enabled. A default build
+/// neither compiles nor links the C driver.
+fn build_vboxvideo() {
+    if std::env::var_os("CARGO_FEATURE_ORACLE_VBOXVIDEO").is_none() {
+        return;
+    }
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let kpi = manifest.join("src/linuxkpi/vboxvideo");
+    let src = kpi.join("linux-src");
+    let canonical = manifest.join("../linuxkpi/include");
+    let include = kpi.join("include");
+
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", canonical.display());
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ORACLE_VBOXVIDEO");
+
+    let files = [
+        "hgsmi_base",
+        "modesetting",
+        "vbva_base",
+        "vbox_drv",
+        "vbox_hgsmi",
+        "vbox_irq",
+        "vbox_main",
+        "vbox_mode",
+        "vbox_ttm",
+    ];
+    for f in files {
+        println!("cargo:rerun-if-changed={}", src.join(format!("{f}.c")).display());
+    }
+
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_os_none = std::env::var("CARGO_CFG_TARGET_OS")
+        .map(|value| value == "none")
+        .unwrap_or(false);
+    let kernel_target =
+        target.starts_with("x86_64") && (target.ends_with("-unknown-none") || target_os_none);
+
+    let gcc_include = String::from_utf8(
+        Command::new("gcc")
+            .arg("-print-file-name=include")
+            .output()
+            .expect("failed to run gcc for its include dir")
+            .stdout,
+    )
+    .expect("gcc include dir is not UTF-8");
+    let gcc_include = gcc_include.trim();
+    assert!(!gcc_include.is_empty(), "gcc reported an empty include dir");
+
+    let mut objects = Vec::new();
+    for f in files {
+        let obj = out.join(format!("vboxvideo_{f}.o"));
+        let mut cmd = Command::new("gcc");
+        cmd.args([
+            "-std=gnu11",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-common",
+            "-fno-strict-aliasing",
+            "-O2",
+            "-nostdinc",
+        ])
+        .arg("-isystem")
+        .arg(gcc_include)
+        .arg("-I")
+        .arg(&include)
+        .arg("-I")
+        .arg(&canonical)
+        .arg("-I")
+        .arg(&src)
+        .arg("-include")
+        .arg("linux/vbox_kpi_ext.h");
+        if kernel_target {
+            cmd.args([
+                "-m64",
+                "-mcmodel=kernel",
+                "-fno-pic",
+                "-mno-red-zone",
+                "-mno-sse",
+                "-mno-mmx",
+                "-mno-avx",
+                "-fno-unwind-tables",
+                "-fno-asynchronous-unwind-tables",
+            ]);
+        }
+        cmd.arg("-c").arg("-o").arg(&obj).arg(src.join(format!("{f}.c")));
+        let status = cmd.status().expect("failed to run gcc for vboxvideo");
+        assert!(status.success(), "vboxvideo C compilation failed for {f}.c");
+        objects.push(obj);
+    }
+
+    let lib = out.join("libvboxvideo_kpi.a");
+    let _ = std::fs::remove_file(&lib);
+    let status = Command::new("ar")
+        .arg("crsD")
+        .arg(&lib)
+        .args(&objects)
+        .status()
+        .expect("failed to run ar for vboxvideo");
+    assert!(status.success(), "vboxvideo archive failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=vboxvideo_kpi");
+}
+
 fn build_vdso() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));

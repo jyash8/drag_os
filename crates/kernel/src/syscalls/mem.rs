@@ -1303,6 +1303,7 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
     // Linux MADV_* values (uapi asm-generic/mman-common.h).
     const MADV_WILLNEED: i32 = 3;
     const MADV_DONTNEED: i32 = 4;
+    const MADV_PAGEOUT: i32 = 21;
     const MADV_POPULATE_READ: i32 = 22;
     const MADV_POPULATE_WRITE: i32 = 23;
     const MADV_DONTNEED_LOCKED: i32 = 24;
@@ -1401,6 +1402,10 @@ pub(super) fn sys_madvise(addr: u64, length: usize, advice: i32) -> u64 {
                 };
                 crate::memory::space::map_demand_range(cr3, s, e, pt_flags, &mut crate::memory::LockedFrameAllocator);
             }
+            0
+        }
+        MADV_PAGEOUT => {
+            crate::memory::swap::pageout_current_range(start, end);
             0
         }
         MADV_WILLNEED | MADV_POPULATE_READ | MADV_POPULATE_WRITE => {

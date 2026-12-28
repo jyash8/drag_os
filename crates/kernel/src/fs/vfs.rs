@@ -541,9 +541,9 @@ pub enum VNode {
         size: usize,
         cursor: usize,
     },
-    /// Raw USB mass-storage block device (`/dev/sd<a>`); `index` selects
-    /// the registry entry in `drivers::usb::msc::MSC_BLOCKS`.
-    UsbBlockDevice { index: usize, cursor: usize },
+    /// Registered block device or partition (`/dev/vda`, `/dev/sda1`, ...);
+    /// `disk_id` selects the entry in `drivers::block::REGISTRY`.
+    BlockDevice { disk_id: u64, cursor: usize },
     Namespace(crate::fs::ns::NamespaceKind),
     /// fs_context fd (`fsopen`/`fspick`): a filesystem being configured.
     FsContext(Arc<SpinLock<crate::fs::mount_api::FsContext>>),
@@ -838,8 +838,8 @@ impl VNode {
             VNode::FsNode { node, .. } => node.size(),
             VNode::InitrdFile { data, .. } => data.len(),
             VNode::BlockFile { size, .. } => *size,
-            VNode::UsbBlockDevice { index, .. } => {
-                crate::drivers::usb::msc::capacity_bytes(*index)
+            VNode::BlockDevice { disk_id, .. } => {
+                crate::drivers::block::disk_capacity_bytes(*disk_id).unwrap_or(0)
             }
             VNode::DmaBuf(db) => db.lock().size as usize,
             _ => 0,
@@ -955,8 +955,8 @@ impl VNode {
                     Err(crate::errno::sys::EIO)
                 }
             }
-            VNode::UsbBlockDevice { index, cursor } => {
-                match crate::drivers::usb::msc::read_at(*index, *cursor, buf) {
+            VNode::BlockDevice { disk_id, cursor } => {
+                match crate::drivers::block::read_disk_bytes(*disk_id, *cursor as u64, buf) {
                     Ok(n) => {
                         *cursor += n;
                         Ok(n)
@@ -1071,8 +1071,8 @@ impl VNode {
                 }
                 Err(e) => Err(e),
             },
-            VNode::UsbBlockDevice { index, cursor } => {
-                match crate::drivers::usb::msc::write_at(*index, *cursor, buf) {
+            VNode::BlockDevice { disk_id, cursor } => {
+                match crate::drivers::block::write_disk_bytes(*disk_id, *cursor as u64, buf) {
                     Ok(n) => {
                         *cursor += n;
                         Ok(n)
@@ -1253,8 +1253,8 @@ impl VNode {
                 *cursor = new_cursor as usize;
                 new_cursor
             }
-            VNode::UsbBlockDevice { index, cursor } => {
-                let s = crate::drivers::usb::msc::capacity_bytes(*index) as isize;
+            VNode::BlockDevice { disk_id, cursor } => {
+                let s = crate::drivers::block::disk_capacity_bytes(*disk_id).unwrap_or(0) as isize;
                 let new_cursor = match whence {
                     0 => offset,                    // SEEK_SET
                     1 => *cursor as isize + offset, // SEEK_CUR
@@ -1687,7 +1687,7 @@ impl OpenFile {
             VNode::FsNode { cursor, .. }
             | VNode::BlockFile { cursor, .. }
             | VNode::InitrdFile { cursor, .. }
-            | VNode::UsbBlockDevice { cursor, .. }
+            | VNode::BlockDevice { cursor, .. }
             | VNode::Directory { cursor, .. }
             | VNode::FbDevice { cursor } => Some(*cursor),
             _ => None,
@@ -1699,7 +1699,7 @@ impl OpenFile {
             VNode::FsNode { cursor, .. }
             | VNode::BlockFile { cursor, .. }
             | VNode::InitrdFile { cursor, .. }
-            | VNode::UsbBlockDevice { cursor, .. }
+            | VNode::BlockDevice { cursor, .. }
             | VNode::Directory { cursor, .. }
             | VNode::FbDevice { cursor } => *cursor = c,
             _ => {}

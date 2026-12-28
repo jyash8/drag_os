@@ -1399,16 +1399,53 @@ impl Drop for Process {
             crate::ipc::sysv::shm_dec_nattch(shmid);
         }
         if self.cr3.0 != 0 {
-            let snap = self.mm.vmas.lock().clone();
+            // Build the teardown VMA snapshot fallibly. This Drop can run
+            // under OOM (the exit path just freed the victim), where cloning
+            // a large VMA list would panic the kernel in the allocator.
+            let mut snap = crate::memory::vma::VmaList::default();
+            let mut have_snap = false;
+            {
+                let vg = self.mm.vmas.lock();
+                if snap.vmas.try_reserve(vg.vmas.len()).is_ok() {
+                    for v in &vg.vmas {
+                        snap.vmas.push(v.clone());
+                    }
+                    have_snap = true;
+                } else {
+                    // Retry with only Device VMAs: they are the only entries
+                    // the teardown needs for device-frame classification.
+                    let dev_n = vg
+                        .vmas
+                        .iter()
+                        .filter(|v| {
+                            matches!(v.kind, crate::memory::vma::VmaKind::Device { .. })
+                        })
+                        .count();
+                    if dev_n == 0 {
+                        have_snap = true;
+                    } else if snap.vmas.try_reserve(dev_n).is_ok() {
+                        for v in &vg.vmas {
+                            if matches!(v.kind, crate::memory::vma::VmaKind::Device { .. }) {
+                                snap.vmas.push(v.clone());
+                            }
+                        }
+                        have_snap = true;
+                    }
+                }
+            }
+            let snap_opt = if have_snap { Some(&snap) } else { None };
             // This Drop can run inside a fault path that still holds the mm
             // READ lock (the last reference drops there when a fault kills
             // the process). Taking mm-WRITE for the teardown then is the
             // READ->WRITE upgrade the lock detector panics on, so defer to
             // the idle loop when this thread holds the read lock.
             if self.mm_lock.self_holds_read() {
-                crate::memory::space::defer_address_space_destroy(self.cr3, Some(snap));
+                crate::memory::space::defer_address_space_destroy(
+                    self.cr3,
+                    if have_snap { Some(snap) } else { None },
+                );
             } else {
-                crate::memory::space::destroy_address_space_with_vmas(self.cr3, Some(&snap));
+                crate::memory::space::destroy_address_space_with_vmas(self.cr3, snap_opt);
             }
         }
     }
@@ -2451,6 +2488,26 @@ pub fn exit_signal(sig: i32) -> ! {
 /// the dump performs synchronous VFS I/O (which can park on BLK_DEV)
 /// and must never run in interrupt context (artifacts/blk-handler-rca).
 pub fn exit_signal_ctx(sig: i32, from_irq: bool) -> ! {
+    // A pending SIGKILL (for example from the OOM killer) overrides the
+    // fault that happened to kill this task. Otherwise a page fault on
+    // an OOM victim would report SIGSEGV and run a core-dump attempt
+    // instead of dying with SIGKILL.
+    let mut sig = sig;
+    if sig != SIGKILL {
+        if let Some(t) = current_thread() {
+            let kill_pending = {
+                let g = t.lock();
+                let proc = g.process.clone();
+                let tpending = g.pending;
+                drop(g);
+                let p = proc.lock();
+                (tpending | p.pending) & (1u64 << (SIGKILL - 1)) != 0
+            };
+            if kill_pending {
+                sig = SIGKILL;
+            }
+        }
+    }
     // Linux do_coredump() runs before the group exit for a fatal
     // core-dumping default action, with the mm still installed. Kept
     // outside the process-lock block below: the dumper takes process/VFS

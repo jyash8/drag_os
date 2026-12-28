@@ -63,8 +63,9 @@ pub(super) fn sys_sysinfo(info_ptr: *mut u8) -> u64 {
         *dst.add(5) = ((total_pages / 2) * page_size) as i64; // freeram
         *dst.add(6) = 0;      // sharedram
         *dst.add(7) = 0;      // bufferram
-        *dst.add(8) = 0;      // totalswap
-        *dst.add(9) = 0;      // freeswap
+        let (swap_total, swap_free) = crate::memory::swap::stats();
+        *dst.add(8) = (swap_total * page_size) as i64; // totalswap
+        *dst.add(9) = (swap_free * page_size) as i64;  // freeswap
         // struct sysinfo layout (linux/sysinfo.h, x86_64): uptime 0,
         // loads 8..32, totalram 32, freeram 40, sharedram 48, bufferram 56,
         // totalswap 64, freeswap 72, procs 80 (u16), pad 82, totalhigh 88,
@@ -3799,7 +3800,7 @@ fn sync_file_range_type_ok(v: &crate::fs::vfs::VNode) -> bool {
         | VNode::SyncFile { .. }
         | VNode::SyncObjFile { .. }
         | VNode::Directory { .. } => true,
-        VNode::UsbBlockDevice { .. } => true,
+        VNode::BlockDevice { .. } => true,
         _ => false,
     }
 }
