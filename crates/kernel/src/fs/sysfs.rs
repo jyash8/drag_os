@@ -518,6 +518,24 @@ fn gen_thermal_temp() -> alloc::vec::Vec<u8> {
 fn gen_thermal_type() -> alloc::vec::Vec<u8> {
     b"acpitz\n".to_vec()
 }
+fn gen_thermal_crit() -> alloc::vec::Vec<u8> {
+    let raw = acpi_ec::thermal_crit();
+    let millideg_c = if raw > 2732 {
+        (raw as i64 - 2732) * 100
+    } else {
+        0
+    };
+    alloc::format!("{}\n", millideg_c).into_bytes()
+}
+fn gen_thermal_hot() -> alloc::vec::Vec<u8> {
+    let raw = acpi_ec::thermal_hot();
+    let millideg_c = if raw > 2732 {
+        (raw as i64 - 2732) * 100
+    } else {
+        0
+    };
+    alloc::format!("{}\n", millideg_c).into_bytes()
+}
 fn gen_lid_state() -> alloc::vec::Vec<u8> {
     // 1 = open, 0 = closed (matches ACPI _LID return).
     alloc::format!("{}\n", acpi_ec::lid_state()).into_bytes()
@@ -891,6 +909,8 @@ pub fn root() -> Arc<dyn FileNode> {
                         dir(vec![
                             ("type", dynfile(gen_thermal_type)),
                             ("temp", dynfile(gen_thermal_temp)),
+                            ("trip_point_0_temp", dynfile(gen_thermal_crit)),
+                            ("trip_point_1_temp", dynfile(gen_thermal_hot)),
                             ("mode", file("enabled\n")),
                         ]),
                     ),

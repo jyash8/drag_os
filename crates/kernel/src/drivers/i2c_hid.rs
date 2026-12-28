@@ -506,14 +506,14 @@ fn decode_report(layout: &ReportLayout, minor: usize, report: &[u8], max_len: us
                     push_event(minor, 0x03 /* EV_ABS */, 24, raw_i);
                     any = true;
                 }
-                (0x09, 1..=3) => {
-                    let code = match field.usage {
-                        1 => 272, // BTN_LEFT
-                        2 => 273, // BTN_RIGHT
-                        _ => 274, // BTN_MIDDLE
-                    };
-                    push_event(minor, 0x01 /* EV_KEY */, code, if raw_i != 0 { 1 } else { 0 });
+                (0x09, 1..=8) => {
+                    let btn_code = 0x110 + (field.usage as i32 - 1); // BTN_LEFT..BTN_8
+                    push_event(minor, 0x01 /* EV_KEY */, btn_code as u16, if raw_i != 0 { 1 } else { 0 });
                     any = true;
+                }
+                (0x0d, 0x54) => {
+                    // Contact count (informational; stored, no event).
+                    let _ = raw_i;
                 }
                 (0x0d, 0x30) => {
                     // Digitizer tip switch -> primary button.

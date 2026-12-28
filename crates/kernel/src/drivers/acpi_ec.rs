@@ -20,6 +20,8 @@ static BATTERY_RATE: AtomicI32 = AtomicI32::new(0);
 static BATTERY_CAPACITY: AtomicU32 = AtomicU32::new(0);
 static BATTERY_VOLTAGE: AtomicU32 = AtomicU32::new(0);
 static THERMAL_TEMP: AtomicI32 = AtomicI32::new(0);
+static THERMAL_CRIT: AtomicI32 = AtomicI32::new(0);
+static THERMAL_HOT: AtomicI32 = AtomicI32::new(0);
 static LID_STATE: AtomicU8 = AtomicU8::new(1);
 static LID_EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static POWER_NOW: AtomicU32 = AtomicU32::new(0);
@@ -265,6 +267,12 @@ pub fn poll() {
         if let Some(aml::AmlValue::Integer(v)) = eval_method(&dsdt, &path, "_TMP") {
             THERMAL_TEMP.store(v as i32, Ordering::Relaxed);
         }
+        if let Some(aml::AmlValue::Integer(v)) = eval_method(&dsdt, &path, "_CRT") {
+            THERMAL_CRIT.store(v as i32, Ordering::Relaxed);
+        }
+        if let Some(aml::AmlValue::Integer(v)) = eval_method(&dsdt, &path, "_HOT") {
+            THERMAL_HOT.store(v as i32, Ordering::Relaxed);
+        }
     }
 
     if let Some(path) = LID_PATH.lock().clone() {
@@ -307,6 +315,8 @@ pub fn battery_rate() -> i32 { BATTERY_RATE.load(Ordering::Relaxed) }
 pub fn battery_capacity() -> u32 { BATTERY_CAPACITY.load(Ordering::Relaxed) }
 pub fn battery_voltage() -> u32 { BATTERY_VOLTAGE.load(Ordering::Relaxed) }
 pub fn thermal_temp() -> i32 { THERMAL_TEMP.load(Ordering::Relaxed) }
+pub fn thermal_crit() -> i32 { THERMAL_CRIT.load(Ordering::Relaxed) }
+pub fn thermal_hot() -> i32 { THERMAL_HOT.load(Ordering::Relaxed) }
 pub fn lid_state() -> u8 { LID_STATE.load(Ordering::Relaxed) }
 pub fn lid_event_count() -> u32 { LID_EVENT_COUNT.load(Ordering::Relaxed) }
 pub fn power_now() -> u32 { POWER_NOW.load(Ordering::Relaxed) }
