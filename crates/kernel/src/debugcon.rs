@@ -83,7 +83,11 @@ pub fn _dprint(args: fmt::Arguments) {
 
 /// Compile-time flag: true when the `quiet` Cargo feature is enabled.
 /// All `dprint!`/`dprintln!` output is suppressed when this is true.
-pub const QUIET: bool = cfg!(feature = "quiet");
+/// Compile-time flag: true when the `quiet` Cargo feature is enabled.
+/// All `dprint!`/`dprintln!` output is suppressed when this is true.
+/// Compile-time flag: true when debug output is suppressed.
+/// Default is true (quiet) for performance. Enable with `trace` or `dsp_verbose`.
+pub const QUIET: bool = !cfg!(feature = "trace") && !cfg!(feature = "dsp_verbose");
 
 #[macro_export]
 macro_rules! dprint {

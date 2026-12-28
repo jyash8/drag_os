@@ -5068,7 +5068,7 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
     // debugcon log contains a non-zero smash (see test_runner.rs).
     let kcan = unsafe { ((t.kernel_stack_top.wrapping_sub((KERNEL_STACK_SIZE + STACK_GUARD_SLACK) as u64)) as *const u64).read_volatile() };
     if kcan != STACK_CANARY && canary_report_once(t.id * 2 + 1) {
-        crate::dprintln!("CANARY-DEAD: tid={} kstack base smashed {:#x}", t.id, kcan);
+        crate::debugcon::_dprint(format_args!("CANARY-DEAD: tid={} kstack base smashed {:#x}\n", t.id, kcan));
     }
     let scan = if t.syscall_stack_top != 0 {
         unsafe { ((t.syscall_stack_top.wrapping_sub((SYSCALL_STACK_BYTES + STACK_GUARD_SLACK) as u64)) as *const u64).read_volatile() }
@@ -5076,7 +5076,7 @@ pub fn debug_journal_dispatch(t: &Thread, sp: u64) {
         STACK_CANARY // single-stack: no syscall stack to check
     };
     if scan != STACK_CANARY && canary_report_once(t.id * 2) {
-        crate::dprintln!("CANARY-DEAD: tid={} sstack base smashed {:#x}", t.id, scan);
+        crate::debugcon::_dprint(format_args!("CANARY-DEAD: tid={} sstack base smashed {:#x}\n", t.id, scan));
     }
 }
 
