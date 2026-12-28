@@ -521,6 +521,31 @@ fn decode_report(layout: &ReportLayout, minor: usize, report: &[u8], max_len: us
                     push_event(minor, 0x03 /* EV_ABS */, 47 /* ABS_MT_SLOT */, raw_i);
                     any = true;
                 }
+                (0x0d, 0x35) => {
+                    // ABS_MT_POSITION_X (code 53).
+                    push_event(minor, 0x03 /* EV_ABS */, 53, raw_i);
+                    any = true;
+                }
+                (0x0d, 0x36) => {
+                    // ABS_MT_POSITION_Y (code 54).
+                    push_event(minor, 0x03 /* EV_ABS */, 54, raw_i);
+                    any = true;
+                }
+                (0x0d, 0x3a) => {
+                    // ABS_MT_PRESSURE (code 58).
+                    push_event(minor, 0x03 /* EV_ABS */, 58, raw_i);
+                    any = true;
+                }
+                (0x0d, 0x48) => {
+                    // ABS_MT_TOUCH_MAJOR (code 48).
+                    push_event(minor, 0x03 /* EV_ABS */, 48, raw_i);
+                    any = true;
+                }
+                (0x0d, 0x49) => {
+                    // ABS_MT_TOUCH_MINOR (code 49).
+                    push_event(minor, 0x03 /* EV_ABS */, 49, raw_i);
+                    any = true;
+                }
                 (0x0d, 0x44) => {
                     // In-range (touch active). Treat as a button.
                     push_event(minor, 0x01 /* EV_KEY */, 330 /* BTN_TOUCH */, if raw_i != 0 { 1 } else { 0 });
