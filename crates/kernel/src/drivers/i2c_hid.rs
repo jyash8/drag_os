@@ -501,6 +501,11 @@ fn decode_report(layout: &ReportLayout, minor: usize, report: &[u8], max_len: us
                     push_event(minor, 0x02 /* EV_REL */, 8 /* REL_WHEEL */, raw_i);
                     any = true;
                 }
+                (0x0d, 0x42) => {
+                    // Tip pressure -> ABS_PRESSURE (code 24).
+                    push_event(minor, 0x03 /* EV_ABS */, 24, raw_i);
+                    any = true;
+                }
                 (0x09, 1..=3) => {
                     let code = match field.usage {
                         1 => 272, // BTN_LEFT

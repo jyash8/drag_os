@@ -176,6 +176,13 @@ pub struct DynSysFile {
     pub generator: fn() -> alloc::vec::Vec<u8>,
 }
 
+/// A writable sysfs file whose contents are generated on read and whose
+/// writes are dispatched to a handler (used for ACPI EC brightness).
+pub struct WritableDynSysFile {
+    pub generator: fn() -> alloc::vec::Vec<u8>,
+    pub writer: fn(&[u8]) -> Result<usize, u64>,
+}
+
 impl FileNode for DynSysFile {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
         let data = (self.generator)();
@@ -211,6 +218,50 @@ impl FileNode for DynSysFile {
     fn list_dir(&self) -> Result<Vec<(Name, bool)>, u64> {
         Err(0)
     }
+}
+
+impl FileNode for WritableDynSysFile {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, u64> {
+        let data = (self.generator)();
+        if offset >= data.len() {
+            return Ok(0);
+        }
+        let n = (data.len() - offset).min(buf.len());
+        buf[..n].copy_from_slice(&data[offset..offset + n]);
+        Ok(n)
+    }
+    fn write_at(&self, _off: usize, buf: &[u8]) -> Result<usize, u64> {
+        (self.writer)(buf)
+    }
+    fn lookup(&self, _: &str) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+    fn create(&self, _: &str, _: bool, _: u32, _: u32, _: u32) -> Result<Arc<dyn FileNode>, u64> {
+        Err(0)
+    }
+    fn truncate(&self, _: usize) -> Result<(), u64> {
+        Err(0)
+    }
+    fn stat(&self) -> Stat {
+        let data = (self.generator)();
+        stat_node(false, data.len())
+    }
+    fn is_dir(&self) -> bool {
+        false
+    }
+    fn size(&self) -> usize {
+        (self.generator)().len()
+    }
+    fn list_dir(&self) -> Result<Vec<(Name, bool)>, u64> {
+        Err(0)
+    }
+}
+
+fn wdynfile(
+    generator: fn() -> alloc::vec::Vec<u8>,
+    writer: fn(&[u8]) -> Result<usize, u64>,
+) -> Arc<dyn FileNode> {
+    Arc::new(WritableDynSysFile { generator, writer })
 }
 
 pub struct SysDir {
@@ -424,6 +475,12 @@ fn gen_battery_voltage() -> alloc::vec::Vec<u8> {
 fn gen_battery_current() -> alloc::vec::Vec<u8> {
     alloc::format!("{}\n", acpi_ec::battery_rate()).into_bytes()
 }
+fn gen_power_now() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::power_now()).into_bytes()
+}
+fn gen_energy_now() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::energy_now()).into_bytes()
+}
 fn gen_battery_present() -> alloc::vec::Vec<u8> {
     b"1\n".to_vec()
 }
@@ -465,8 +522,18 @@ fn gen_lid_state() -> alloc::vec::Vec<u8> {
     // 1 = open, 0 = closed (matches ACPI _LID return).
     alloc::format!("{}\n", acpi_ec::lid_state()).into_bytes()
 }
+fn gen_lid_event_count() -> alloc::vec::Vec<u8> {
+    alloc::format!("{}\n", acpi_ec::lid_event_count()).into_bytes()
+}
 fn gen_backlight_brightness() -> alloc::vec::Vec<u8> {
     alloc::format!("{}\n", acpi_ec::backlight_brightness()).into_bytes()
+}
+fn set_backlight_from_bytes(buf: &[u8]) -> Result<usize, u64> {
+    // Parse a leading integer (decimal).
+    let s = core::str::from_utf8(buf).unwrap_or("");
+    let v: u32 = s.trim().parse().unwrap_or(0);
+    let _ = acpi_ec::set_backlight(v);
+    Ok(buf.len())
 }
 fn gen_backlight_max() -> alloc::vec::Vec<u8> {
     alloc::format!("{}\n", acpi_ec::backlight_max()).into_bytes()
@@ -777,7 +844,10 @@ pub fn root() -> Arc<dyn FileNode> {
                 dir(vec![
                     (
                         "lid0",
-                        dir(vec![("state", dynfile(gen_lid_state))]),
+                        dir(vec![
+                            ("state", dynfile(gen_lid_state)),
+                            ("lid_event_count", dynfile(gen_lid_event_count)),
+                        ]),
                     ),
                 ]),
             ),
@@ -787,7 +857,7 @@ pub fn root() -> Arc<dyn FileNode> {
                     (
                         "acpi_video0",
                         dir(vec![
-                            ("brightness", dynfile(gen_backlight_brightness)),
+                            ("brightness", wdynfile(gen_backlight_brightness, set_backlight_from_bytes)),
                             ("max_brightness", dynfile(gen_backlight_max)),
                             ("actual_brightness", dynfile(gen_backlight_brightness)),
                         ]),
@@ -807,6 +877,8 @@ pub fn root() -> Arc<dyn FileNode> {
                             ("capacity", dynfile(gen_battery_capacity)),
                             ("voltage_now", dynfile(gen_battery_voltage)),
                             ("current_now", dynfile(gen_battery_current)),
+                            ("power_now", dynfile(gen_power_now)),
+                            ("energy_now", dynfile(gen_energy_now)),
                         ]),
                     ),
                 ]),

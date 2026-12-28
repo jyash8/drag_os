@@ -21,6 +21,9 @@ static BATTERY_CAPACITY: AtomicU32 = AtomicU32::new(0);
 static BATTERY_VOLTAGE: AtomicU32 = AtomicU32::new(0);
 static THERMAL_TEMP: AtomicI32 = AtomicI32::new(0);
 static LID_STATE: AtomicU8 = AtomicU8::new(1);
+static LID_EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
+static POWER_NOW: AtomicU32 = AtomicU32::new(0);
+static ENERGY_NOW: AtomicU32 = AtomicU32::new(0);
 static LAST_QUERY: AtomicU8 = AtomicU8::new(0);
 static EC_SCI_GSI: AtomicU32 = AtomicU32::new(u32::MAX);
 static EC_SCI_ROUTED: AtomicBool = AtomicBool::new(false);
@@ -243,12 +246,16 @@ pub fn poll() {
                 }
                 if let Some(aml::AmlValue::Integer(v)) = pkg.get(1) {
                     BATTERY_RATE.store(*v as i32, Ordering::Relaxed);
+                    POWER_NOW.store(*v as u32, Ordering::Relaxed);
                 }
                 if let Some(aml::AmlValue::Integer(v)) = pkg.get(2) {
                     BATTERY_CAPACITY.store(*v as u32, Ordering::Relaxed);
                 }
                 if let Some(aml::AmlValue::Integer(v)) = pkg.get(3) {
                     BATTERY_VOLTAGE.store(*v as u32, Ordering::Relaxed);
+                    // energy_now (mWh) approximated from capacity (mWh) * voltage (mV) / 1000.
+                    let energy = (BATTERY_CAPACITY.load(Ordering::Relaxed) as u64 * *v as u64) / 1000;
+                    ENERGY_NOW.store(energy as u32, Ordering::Relaxed);
                 }
             }
         }
@@ -262,7 +269,11 @@ pub fn poll() {
 
     if let Some(path) = LID_PATH.lock().clone() {
         if let Some(aml::AmlValue::Integer(v)) = eval_method(&dsdt, &path, "_LID") {
-            LID_STATE.store(v as u8, Ordering::Relaxed);
+            let new = v as u8;
+            let old = LID_STATE.swap(new, Ordering::Relaxed);
+            if old != new {
+                LID_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -297,8 +308,34 @@ pub fn battery_capacity() -> u32 { BATTERY_CAPACITY.load(Ordering::Relaxed) }
 pub fn battery_voltage() -> u32 { BATTERY_VOLTAGE.load(Ordering::Relaxed) }
 pub fn thermal_temp() -> i32 { THERMAL_TEMP.load(Ordering::Relaxed) }
 pub fn lid_state() -> u8 { LID_STATE.load(Ordering::Relaxed) }
+pub fn lid_event_count() -> u32 { LID_EVENT_COUNT.load(Ordering::Relaxed) }
+pub fn power_now() -> u32 { POWER_NOW.load(Ordering::Relaxed) }
+pub fn energy_now() -> u32 { ENERGY_NOW.load(Ordering::Relaxed) }
 pub fn last_query() -> u8 { LAST_QUERY.load(Ordering::Relaxed) }
 pub fn backlight_brightness() -> u32 { BACKLIGHT_BRIGHTNESS.load(Ordering::Relaxed) }
 pub fn backlight_max() -> u32 { BACKLIGHT_MAX.load(Ordering::Relaxed) }
+
+/// Evaluate `_BCM` (Brightness Control Method) with the given level.
+/// Returns true if the method exists and evaluated without error.
+pub fn set_backlight(brightness: u32) -> bool {
+    let Some(path) = BACKLIGHT_PATH.lock().clone() else {
+        return false;
+    };
+    let Some(dsdt) = dsdt_bytes() else { return false };
+    use aml::{AmlContext, AmlName, DebugVerbosity};
+    let mut ctx = AmlContext::new(Box::new(DragAcpiHandler), DebugVerbosity::None);
+    if ctx.parse_table(&dsdt).is_err() {
+        return false;
+    }
+    let full = alloc::format!("{}.{}", path, "_BCM");
+    let Ok(name) = AmlName::from_str(&full) else { return false };
+    let args = aml::value::Args::from_list(alloc::vec![aml::AmlValue::Integer(brightness as u64)]).unwrap_or_default();
+    if ctx.invoke_method(&name, args).is_ok() {
+        BACKLIGHT_BRIGHTNESS.store(brightness, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
 pub fn sci_dirty() -> bool { EC_SCI_DIRTY.swap(false, Ordering::AcqRel) }
 pub fn sci_routed() -> bool { EC_SCI_ROUTED.load(Ordering::Acquire) }
