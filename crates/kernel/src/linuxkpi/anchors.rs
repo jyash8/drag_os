@@ -127,7 +127,7 @@ use super::workqueue::{WorkStruct, WorkqueueStruct};
 /// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
 /// `jiffies` and `system_state` statics. Keep in sync with the table
 /// below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 378;
+pub const KPI_ANCHOR_COUNT: usize = 417;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -610,6 +610,8 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::drm::ttm::ttm_bo_wait as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, bool, bool) -> c_int) as *const (),
     (super::drm::ttm::ttm_bo_get as extern "C" fn(*mut super::drm::ttm::TtmBufferObject) -> *mut super::drm::ttm::TtmBufferObject) as *const (),
     (super::drm::ttm::ttm_bo_wait_ctx as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut super::drm::ttm::TtmOperationCtx) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_reserve as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, bool, bool, *mut c_void) -> c_int) as *const (),
+    (super::drm::ttm::ttm_bo_unreserve as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
     (super::drm::ttm::ttm_bo_move_to_lru_tail as extern "C" fn(*mut super::drm::ttm::TtmBufferObject)) as *const (),
     (super::drm::ttm::ttm_resource_manager_evict_all as extern "C" fn(*mut super::drm::ttm::TtmDevice, u32) -> c_int) as *const (),
     // --- drm/dma_fence.rs (include/linux/dma-fence.h, dma-resv.h)
@@ -623,11 +625,50 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::drm::dma_fence::dma_fence_add_callback as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *mut super::drm::dma_fence::DmaFenceCb, Option<super::drm::dma_fence::DmaFenceFuncT>) -> c_int) as *const (),
     (super::drm::dma_fence::dma_fence_remove_callback as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *mut super::drm::dma_fence::DmaFenceCb) -> bool) as *const (),
     (super::drm::dma_fence::dma_fence_wait_timeout as extern "C" fn(*mut super::drm::dma_fence::DmaFence, bool, core::ffi::c_long) -> core::ffi::c_long) as *const (),
+    (super::drm::dma_fence::dma_fence_wait as extern "C" fn(*mut super::drm::dma_fence::DmaFence, bool) -> c_int) as *const (),
     (super::drm::dma_fence::dma_resv_init as extern "C" fn(*mut super::drm::dma_fence::DmaResv)) as *const (),
     (super::drm::dma_fence::dma_resv_fini as extern "C" fn(*mut super::drm::dma_fence::DmaResv)) as *const (),
     (super::drm::dma_fence::dma_resv_add_fence as extern "C" fn(*mut super::drm::dma_fence::DmaResv, *mut super::drm::dma_fence::DmaFence, u32) -> c_int) as *const (),
     (super::drm::dma_fence::dma_resv_test_signaled as extern "C" fn(*mut super::drm::dma_fence::DmaResv, u32) -> bool) as *const (),
     (super::drm::dma_fence::dma_resv_wait_timeout as extern "C" fn(*mut super::drm::dma_fence::DmaResv, u32, bool, core::ffi::c_long) -> core::ffi::c_long) as *const (),
+    (super::drm::dma_fence::dma_resv_trylock as extern "C" fn(*mut super::drm::dma_fence::DmaResv) -> bool) as *const (),
+    (super::drm::dma_fence::dma_resv_lock as extern "C" fn(*mut super::drm::dma_fence::DmaResv, *mut c_void) -> c_int) as *const (),
+    (super::drm::dma_fence::dma_resv_unlock as extern "C" fn(*mut super::drm::dma_fence::DmaResv)) as *const (),
+    // --- drm/events.rs (pending events, vblank state, core ioctl flags)
+    (super::drm::events::drm_event_reserve_init as extern "C" fn(*mut c_void, *mut c_void, *mut super::drm::events::DrmPendingEvent, *mut c_void) -> c_int) as *const (),
+    (super::drm::events::drm_event_cancel_free as extern "C" fn(*mut c_void, *mut super::drm::events::DrmPendingEvent)) as *const (),
+    (super::drm::events::drm_send_event_locked as extern "C" fn(*mut c_void, *mut super::drm::events::DrmPendingEvent)) as *const (),
+    (super::drm::events::drm_crtc_vblank_on as extern "C" fn(*mut c_void)) as *const (),
+    (super::drm::events::drm_crtc_vblank_off as extern "C" fn(*mut c_void)) as *const (),
+    (super::drm::events::drm_crtc_vblank_get as extern "C" fn(*mut c_void) -> c_int) as *const (),
+    (super::drm::events::drm_crtc_vblank_put as extern "C" fn(*mut c_void)) as *const (),
+    (super::drm::events::drm_crtc_accurate_vblank_count as extern "C" fn(*mut c_void) -> u64) as *const (),
+    (super::drm::events::drm_crtc_send_vblank_event as extern "C" fn(*mut c_void, *mut super::drm::events::DrmPendingEvent)) as *const (),
+    (super::drm::events::drm_crtc_arm_vblank_event as extern "C" fn(*mut c_void, *mut super::drm::events::DrmPendingEvent)) as *const (),
+    (super::drm::events::drm_crtc_handle_vblank as extern "C" fn(*mut c_void) -> bool) as *const (),
+    (super::drm::events::drm_ioctl_flags as extern "C" fn(u32, *mut u32) -> bool) as *const (),
+    // --- drm/prime.rs & modeset.rs (PRIME/dma_buf, vmap, FB cleanup, CRTC find)
+    (super::drm::prime::ttm_bo_vmap as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut super::drm::prime::IosysMap) -> c_int) as *const (),
+    (super::drm::prime::ttm_bo_vunmap as extern "C" fn(*mut super::drm::ttm::TtmBufferObject, *mut super::drm::prime::IosysMap)) as *const (),
+    (super::drm::prime::dma_buf_vmap as extern "C" fn(*mut c_void, *mut super::drm::prime::IosysMap) -> c_int) as *const (),
+    (super::drm::prime::dma_buf_vunmap as extern "C" fn(*mut c_void, *mut super::drm::prime::IosysMap)) as *const (),
+    (super::drm::prime::drm_gem_prime_handle_to_fd as extern "C" fn(*mut super::drm::DrmDevice, *mut super::drm::DrmFile, u32, u32, *mut c_int) -> c_int) as *const (),
+    (super::drm::prime::drm_gem_prime_fd_to_handle as extern "C" fn(*mut super::drm::DrmDevice, *mut super::drm::DrmFile, c_int, *mut u32) -> c_int) as *const (),
+    (super::drm::prime::sg_alloc_table_from_pages_segment as extern "C" fn(*mut super::drm::prime::SgTable, *mut *mut c_void, u32, u32, core::ffi::c_ulong, u32, u32) -> c_int) as *const (),
+    (super::drm::prime::sg_free_table as extern "C" fn(*mut super::drm::prime::SgTable)) as *const (),
+    (super::drm::prime::drm_prime_pages_to_sg as extern "C" fn(*mut c_void, *mut *mut c_void, u32) -> *mut super::drm::prime::SgTable) as *const (),
+    (super::drm::prime::drm_prime_sg_to_page_array as extern "C" fn(*const super::drm::prime::SgTable, *mut *mut c_void, c_int) -> c_int) as *const (),
+    (super::drm::prime::drm_prime_sg_to_dma_addr_array as extern "C" fn(*const super::drm::prime::SgTable, *mut u64, c_int) -> c_int) as *const (),
+    (super::drm::prime::dma_buf_mmap as extern "C" fn(*mut c_void, *mut c_void, core::ffi::c_ulong) -> c_int) as *const (),
+    (super::drm::prime::__sg_page_iter_start as extern "C" fn(*mut super::drm::prime::SgDmaPageIter, *mut c_void, u32, core::ffi::c_ulong)) as *const (),
+    (super::drm::prime::__sg_page_iter_dma_next as extern "C" fn(*mut super::drm::prime::SgDmaPageIter) -> bool) as *const (),
+    (super::drm::prime::sg_page_iter_dma_address as extern "C" fn(*const super::drm::prime::SgDmaPageIter) -> u64) as *const (),
+    (super::drm::prime::dma_map_sgtable as extern "C" fn(*mut c_void, *mut super::drm::prime::SgTable, c_int, core::ffi::c_ulong) -> c_int) as *const (),
+    (super::drm::prime::dma_unmap_sgtable as extern "C" fn(*mut c_void, *mut super::drm::prime::SgTable, c_int, core::ffi::c_ulong)) as *const (),
+    (super::drm::prime::dma_set_max_seg_size as extern "C" fn(*mut c_void, u32) -> c_int) as *const (),
+    (super::drm::prime::dma_get_max_seg_size as extern "C" fn(*mut c_void) -> u32) as *const (),
+    (super::drm::modeset::drm_framebuffer_cleanup as extern "C" fn(*mut super::drm::modeset::DrmFramebuffer)) as *const (),
+    (super::drm::modeset::drm_crtc_find as extern "C" fn(*mut super::drm::DrmDevice, *mut c_void, u32) -> *mut super::drm::modeset::DrmCrtc) as *const (),
     // --- drm/sched.rs (include/drm/gpu_scheduler.h)
     (super::drm::sched::drm_sched_check_timeout as extern "C" fn(*mut super::drm::sched::DrmGpuScheduler) -> u32) as *const (),
     (super::drm::sched::drm_sched_fence_get as extern "C" fn(*mut super::drm::sched::DrmSchedFence) -> *mut super::drm::sched::DrmSchedFence) as *const (),

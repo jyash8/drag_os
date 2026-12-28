@@ -462,3 +462,37 @@ pub fn remove_mode_object(dev: *mut DrmDevice, id: u32) -> c_int {
         -ENOENT
     }
 }
+
+/// Remove a framebuffer from its device's mode_config registry
+/// (Linux `drm_framebuffer_cleanup`).
+#[unsafe(no_mangle)]
+pub extern "C" fn drm_framebuffer_cleanup(fb: *mut DrmFramebuffer) {
+    if fb.is_null() {
+        return;
+    }
+    // SAFETY: `fb` is live per caller contract.
+    let (dev, id) = unsafe { ((*fb).dev, (*fb).base.id) };
+    if dev.is_null() || id == 0 {
+        return;
+    }
+    let cfg = unsafe { (*dev).mode_config };
+    if cfg.is_null() {
+        return;
+    }
+    let state = unsafe { &*cfg };
+    let mut g = state.inner.lock();
+    g.objects.remove(&id);
+    if let Some(pos) = g.fbs.iter().position(|&p| p == fb) {
+        g.fbs.swap_remove(pos);
+    }
+}
+
+/// Look up a CRTC by object ID (Linux `drm_crtc_find`).
+#[unsafe(no_mangle)]
+pub extern "C" fn drm_crtc_find(
+    dev: *mut DrmDevice,
+    _file_priv: *mut c_void,
+    id: u32,
+) -> *mut DrmCrtc {
+    drm_mode_object_find(dev, id, DRM_MODE_OBJECT_CRTC) as *mut DrmCrtc
+}

@@ -65,5 +65,6 @@ int dma_fence_add_callback(struct dma_fence *fence,
                            dma_fence_func_t func);
 bool dma_fence_remove_callback(struct dma_fence *fence, struct dma_fence_cb *cb);
 long dma_fence_wait_timeout(struct dma_fence *fence, bool intr, long timeout);
+int dma_fence_wait(struct dma_fence *fence, bool intr);
 
 #endif /* _DRAGOS_LINUX_DMA_FENCE_H */

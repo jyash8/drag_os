@@ -20,8 +20,8 @@ use core::ffi::{c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::linuxkpi::drm::dma_fence::{
-    DMA_RESV_USAGE_WRITE, DmaResv, dma_resv_fini, dma_resv_init, dma_resv_test_signaled,
-    dma_resv_wait_timeout,
+    DMA_RESV_USAGE_WRITE, DmaResv, dma_resv_fini, dma_resv_init, dma_resv_lock,
+    dma_resv_test_signaled, dma_resv_trylock, dma_resv_unlock, dma_resv_wait_timeout,
 };
 use crate::linuxkpi::drm::gem::{DrmGemObject, drm_gem_object_init, drm_gem_object_put};
 use crate::linuxkpi::drm::{EINVAL, ENOMEM, ENOSPC};
@@ -1105,4 +1105,40 @@ pub extern "C" fn ttm_bo_wait_ctx(
         (false, false)
     };
     ttm_bo_wait(bo, intr, no_wait)
+}
+
+/// Reserve `bo`'s underlying `DmaResv` lock (Linux v6.12 `ttm_bo_reserve`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ttm_bo_reserve(
+    bo: *mut TtmBufferObject,
+    _interruptible: bool,
+    no_wait: bool,
+    ticket: *mut c_void,
+) -> c_int {
+    if bo.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: `bo` is live per caller contract.
+    let resv = unsafe { (*bo).resv };
+    if resv.is_null() {
+        return 0;
+    }
+    if no_wait {
+        if dma_resv_trylock(resv) { 0 } else { -16 } // -EBUSY
+    } else {
+        dma_resv_lock(resv, ticket)
+    }
+}
+
+/// Release `bo`'s underlying `DmaResv` lock (Linux v6.12 `ttm_bo_unreserve`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ttm_bo_unreserve(bo: *mut TtmBufferObject) {
+    if bo.is_null() {
+        return;
+    }
+    // SAFETY: `bo` is live per caller contract.
+    let resv = unsafe { (*bo).resv };
+    if !resv.is_null() {
+        dma_resv_unlock(resv);
+    }
 }

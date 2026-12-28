@@ -88,6 +88,8 @@ int ttm_bo_kmap(struct ttm_buffer_object *bo,
 void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map);
 struct ttm_buffer_object *ttm_bo_get(struct ttm_buffer_object *bo);
 int ttm_bo_wait_ctx(struct ttm_buffer_object *bo, struct ttm_operation_ctx *ctx);
+int ttm_bo_reserve(struct ttm_buffer_object *bo, bool interruptible, bool no_wait, void *ticket);
+void ttm_bo_unreserve(struct ttm_buffer_object *bo);
 #ifndef TTM_NO_DECL_BO_WAIT
 int ttm_bo_wait(struct ttm_buffer_object *bo, bool interruptible, bool no_wait);
 #endif

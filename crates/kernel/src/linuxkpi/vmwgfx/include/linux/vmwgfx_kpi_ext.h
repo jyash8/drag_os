@@ -62,11 +62,15 @@ static inline void *memdup_array_user(const void *src, size_t n, size_t size) {
 #define PFN_ALIGN(x) (((unsigned long)(x) + (PAGE_SIZE - 1)) & PAGE_MASK)
 #endif
 
-static inline int ttm_bo_reserve(void *bo, bool intr, bool no_wait, void *ticket) {
-    (void)bo; (void)intr; (void)no_wait; (void)ticket;
-    return 0;
-}
-static inline void ttm_bo_unreserve(void *bo) { (void)bo; }
+struct dma_resv;
+struct dma_fence;
+extern bool dma_resv_trylock(struct dma_resv *resv);
+extern int dma_resv_lock(struct dma_resv *resv, void *ctx);
+extern void dma_resv_unlock(struct dma_resv *resv);
+extern bool dma_fence_is_signaled(struct dma_fence *fence);
+extern int dma_fence_signal(struct dma_fence *fence);
+extern int dma_fence_wait(struct dma_fence *fence, bool intr);
+/* ttm_bo_reserve / ttm_bo_unreserve are real Rust exports in linuxkpi/drm/ttm.rs */
 static inline void *ttm_kmap_obj_virtual(void *map, bool *is_iomem) {
     struct __vmw_kmap_head { void *bo; void *virt; bool iomem; };
     struct __vmw_kmap_head *m = (struct __vmw_kmap_head *)map;
@@ -167,9 +171,7 @@ struct drm_file;
 struct drm_printer;
 struct vm_operations_struct;
 struct sg_table;
-static inline int dma_buf_vmap(void *dmabuf, struct iosys_map *map) {
-    (void)dmabuf; if (map) { map->vaddr = NULL; map->is_iomem = false; } return -95;
-}
+extern int dma_buf_vmap(void *dmabuf, struct iosys_map *map);
 static inline void ttm_bo_vm_open(struct vm_area_struct *vma) { (void)vma; }
 static inline void ttm_bo_vm_close(struct vm_area_struct *vma) { (void)vma; }
 struct drm_gem_object_funcs {
@@ -186,24 +188,18 @@ struct drm_gem_object_funcs {
     int (*mmap)(struct drm_gem_object *obj, struct vm_area_struct *vma);
     const struct vm_operations_struct *vm_ops;
 };
-static inline void dma_buf_vunmap(void *dmabuf, struct iosys_map *map) { (void)dmabuf; (void)map; }
+extern void dma_buf_vunmap(void *dmabuf, struct iosys_map *map);
 static inline bool ttm_tt_is_populated(const void *ttm) { (void)ttm; return false; }
 static inline void wake_up_process(void *task) { (void)task; }
-static inline bool __sg_page_iter_dma_next(void *it) { (void)it; return false; }
-static inline dma_addr_t sg_page_iter_dma_address(const void *it) { (void)it; return 0; }
-static inline void __sg_page_iter_start(void *it, void *sgl, unsigned int nents, unsigned long pgoff) {
-    (void)it; (void)sgl; (void)nents; (void)pgoff;
-}
-static inline int dma_map_sgtable(void *dev, void *sgt, int dir, unsigned long attrs) {
-    (void)dev; (void)sgt; (void)dir; (void)attrs; return 0;
-}
-static inline void dma_unmap_sgtable(void *dev, void *sgt, int dir, unsigned long attrs) {
-    (void)dev; (void)sgt; (void)dir; (void)attrs;
-}
-static inline int sg_alloc_table_from_pages_segment(void *sgt, void *pages, unsigned int n_pages, unsigned int offset, unsigned long size, unsigned int max_segment, gfp_t gfp) {
-    (void)sgt; (void)pages; (void)n_pages; (void)offset; (void)size; (void)max_segment; (void)gfp; return 0;
-}
-static inline unsigned int dma_get_max_seg_size(void *dev) { (void)dev; return 65536U; }
+struct sg_dma_page_iter;
+struct sg_table;
+extern bool __sg_page_iter_dma_next(struct sg_dma_page_iter *it);
+extern dma_addr_t sg_page_iter_dma_address(const struct sg_dma_page_iter *it);
+extern void __sg_page_iter_start(struct sg_dma_page_iter *it, void *sgl, unsigned int nents, unsigned long pgoff);
+extern int dma_map_sgtable(void *dev, struct sg_table *sgt, int dir, unsigned long attrs);
+extern void dma_unmap_sgtable(void *dev, struct sg_table *sgt, int dir, unsigned long attrs);
+extern int sg_alloc_table_from_pages_segment(struct sg_table *sgt, void *pages, unsigned int n_pages, unsigned int offset, unsigned long size, unsigned int max_segment, gfp_t gfp);
+extern unsigned int dma_get_max_seg_size(void *dev);
 typedef long long loff_t;
 typedef struct { unsigned long pte; } pte_t;
 #ifndef PAGE_KERNEL
@@ -230,10 +226,8 @@ typedef struct { unsigned long pte; } pte_t;
 static inline int ttm_bo_vm_fault_reserved(void *vmf, pgprot_t prot, unsigned long num_prefault) {
     (void)vmf; (void)prot; (void)num_prefault; return 0x0100;
 }
-static inline void sg_free_table(void *sgt) { (void)sgt; }
-static inline int drm_prime_sg_to_dma_addr_array(void *sgt, dma_addr_t *addrs, int max_pages) {
-    (void)sgt; (void)addrs; (void)max_pages; return 0;
-}
+extern void sg_free_table(struct sg_table *sgt);
+extern int drm_prime_sg_to_dma_addr_array(const struct sg_table *sgt, dma_addr_t *addrs, int max_pages);
 static inline int ttm_pool_alloc(void *pool, void *tt, void *ctx) {
     (void)pool; (void)tt; (void)ctx; return 0;
 }
@@ -241,11 +235,9 @@ static inline void ttm_pool_free(void *pool, void *tt) { (void)pool; (void)tt; }
 static inline int ttm_sg_tt_init(void *ttm, void *bo, u32 page_flags, u32 caching) {
     (void)ttm; (void)bo; (void)page_flags; (void)caching; return 0;
 }
-static inline void *drm_prime_pages_to_sg(void *dev, void *pages, unsigned int nr_pages) {
-    (void)dev; (void)pages; (void)nr_pages; return NULL;
-}
-static inline int ttm_bo_vmap(void *bo, void *map) { (void)bo; (void)map; return -95; }
-static inline void ttm_bo_vunmap(void *bo, void *map) { (void)bo; (void)map; }
+extern struct sg_table *drm_prime_pages_to_sg(void *dev, void *pages, unsigned int nr_pages);
+extern int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map);
+extern void ttm_bo_vunmap(struct ttm_buffer_object *bo, struct iosys_map *map);
 static inline void ttm_bo_assign_mem(void *bo, void *new_mem) { (void)bo; (void)new_mem; }
 struct ttm_buffer_object;
 struct ttm_place;
@@ -255,12 +247,10 @@ static inline bool ttm_bo_eviction_valuable(struct ttm_buffer_object *bo, const 
 static inline int ttm_bo_move_memcpy(void *bo, void *ctx, void *new_mem) {
     (void)bo; (void)ctx; (void)new_mem; return 0;
 }
-static inline void drm_crtc_vblank_off(void *crtc) { (void)crtc; }
+extern void drm_crtc_vblank_off(void *crtc);
 static inline void drm_gem_ttm_vunmap(void *gem, void *map) { (void)gem; (void)map; }
 static inline int drm_gem_ttm_mmap(void *gem, void *vma) { (void)gem; (void)vma; return 0; }
-static inline int dma_buf_mmap(void *dmabuf, void *vma, unsigned long pgoff) {
-    (void)dmabuf; (void)vma; (void)pgoff; return -95;
-}
+extern int dma_buf_mmap(void *dmabuf, void *vma, unsigned long pgoff);
 #ifndef drm_WARN_ON
 #define drm_WARN_ON(drm, x) ({ (void)(drm); !!(x); })
 #endif
@@ -307,8 +297,8 @@ static inline int drm_crtc_add_crc_entry(void *crtc, bool has_frame, u32 frame, 
 static inline u64 hrtimer_forward_now(void *timer, s64 interval) {
     (void)timer; (void)interval; return 0;
 }
-static inline bool drm_crtc_handle_vblank(void *crtc) { (void)crtc; return false; }
-static inline u64 drm_crtc_accurate_vblank_count(void *crtc) { (void)crtc; return 0; }
+extern bool drm_crtc_handle_vblank(void *crtc);
+extern u64 drm_crtc_accurate_vblank_count(void *crtc);
 static inline int kstrtobool(const char *s, bool *res) {
     (void)s; if (res) *res = false; return 0;
 }
@@ -329,11 +319,11 @@ static inline s64 ktime_to_ns(s64 kt) { return kt; }
 static inline void hrtimer_start(void *timer, s64 tim, int mode) { (void)timer; (void)tim; (void)mode; }
 static inline int hrtimer_cancel(void *timer) { (void)timer; return 0; }
 static inline bool work_pending(const void *work) { (void)work; return false; }
-static inline int drm_crtc_vblank_get(void *crtc) { (void)crtc; return 0; }
-static inline void drm_crtc_vblank_put(void *crtc) { (void)crtc; }
-static inline void drm_crtc_vblank_on(void *crtc) { (void)crtc; }
-static inline void drm_crtc_send_vblank_event(void *crtc, void *e) { (void)crtc; (void)e; }
-static inline void drm_crtc_arm_vblank_event(void *crtc, void *e) { (void)crtc; (void)e; }
+extern int drm_crtc_vblank_get(void *crtc);
+extern void drm_crtc_vblank_put(void *crtc);
+extern void drm_crtc_vblank_on(void *crtc);
+extern void drm_crtc_send_vblank_event(void *crtc, void *e);
+extern void drm_crtc_arm_vblank_event(void *crtc, void *e);
 static inline void ndelay(unsigned long nsecs) { (void)nsecs; }
 #ifndef DRM_RENDER_ALLOW
 #define DRM_RENDER_ALLOW (1U << 7)
@@ -350,12 +340,16 @@ struct file { void *private_data; struct { void *i_mapping; } *f_inode; };
 struct drm_minor { struct drm_device *dev; void *debugfs_root; };
 struct drm_mode_create_dumb;
 struct dma_buf_attachment;
+extern int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb);
+extern struct drm_framebuffer *drm_framebuffer_lookup(struct drm_device *dev, u32 id);
 static inline int vmw_drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb, const struct drm_framebuffer_funcs *funcs) {
-    (void)dev; (void)fb; (void)funcs; return 0;
+    (void)funcs;
+    return drm_framebuffer_init(dev, fb);
 }
 #define drm_framebuffer_init(dev, fb, funcs) vmw_drm_framebuffer_init((dev), (fb), (funcs))
 static inline struct drm_framebuffer *vmw_drm_framebuffer_lookup(struct drm_device *dev, struct drm_file *fp, u32 id) {
-    (void)dev; (void)fp; (void)id; return NULL;
+    (void)fp;
+    return drm_framebuffer_lookup(dev, id);
 }
 #define drm_framebuffer_lookup(dev, fp, id) vmw_drm_framebuffer_lookup((dev), (fp), (id))
 struct drm_modeset_acquire_ctx { int state; };
@@ -402,11 +396,9 @@ static inline void *devm_memremap(void *dev, u64 offset, size_t size, unsigned l
 #ifndef drm_warn_once
 #define drm_warn_once(drm, fmt, ...) do { (void)(drm); (void)(fmt); } while (0)
 #endif
-static inline int dma_set_max_seg_size(void *dev, unsigned int size) { (void)dev; (void)size; return 0; }
+extern int dma_set_max_seg_size(void *dev, unsigned int size);
 static inline bool capable(int cap) { (void)cap; return true; }
-static inline bool drm_ioctl_flags(unsigned int nr, unsigned int *flags) {
-    (void)nr; if (flags) *flags = 0; return true;
-}
+extern bool drm_ioctl_flags(unsigned int nr, unsigned int *flags);
 static inline long drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) { (void)filp; (void)cmd; (void)arg; return 0; }
 static inline int drm_open(void *inode, struct file *filp) { (void)inode; (void)filp; return 0; }
 static inline int drm_release(void *inode, struct file *filp) { (void)inode; (void)filp; return 0; }
@@ -421,14 +413,14 @@ static inline void __drm_atomic_helper_plane_reset(void *plane, void *state) { (
 static inline void __drm_atomic_helper_connector_duplicate_state(void *conn, void *state) { (void)conn; (void)state; }
 static inline void __drm_atomic_helper_connector_destroy_state(void *state) { (void)state; }
 static inline void __drm_atomic_helper_connector_reset(void *conn, void *state) { (void)conn; (void)state; }
-static inline void drm_framebuffer_cleanup(void *fb) { (void)fb; }
+extern void drm_framebuffer_cleanup(struct drm_framebuffer *fb);
 static inline int drm_atomic_helper_dirtyfb(struct drm_framebuffer *fb, struct drm_file *file_priv, unsigned flags, unsigned color, void *clips, unsigned num_clips) {
     (void)fb; (void)file_priv; (void)flags; (void)color; (void)clips; (void)num_clips; return 0;
 }
 static inline bool drm_any_plane_has_format(void *dev, u32 format, u64 modifier) { (void)dev; (void)format; (void)modifier; return true; }
 static inline void drm_helper_mode_fill_fb_struct(void *dev, void *fb, const void *mode_cmd) { (void)dev; (void)fb; (void)mode_cmd; }
 static inline void drm_atomic_helper_commit_tail(struct drm_atomic_state *state) { (void)state; }
-static inline void *drm_crtc_find(void *dev, void *file_priv, u32 id) { (void)dev; (void)file_priv; (void)id; return NULL; }
+extern void *drm_crtc_find(struct drm_device *dev, struct drm_file *file_priv, u32 id);
 static inline void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *ctx, u32 flags) { (void)ctx; (void)flags; }
 static inline void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *ctx) { (void)ctx; }
 static inline void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *ctx) { (void)ctx; }
@@ -510,9 +502,7 @@ struct drm_ioctl_desc {
 #define TTM_BO_VM_NUM_PREFAULT 16U
 #endif
 static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags) { return kcalloc(n, size, flags); }
-static inline int drm_prime_sg_to_page_array(void *sgt, void *pages, int max_pages) {
-    (void)sgt; (void)pages; (void)max_pages; return 0;
-}
+extern int drm_prime_sg_to_page_array(const struct sg_table *sgt, void *pages, int max_pages);
 static inline pgprot_t ttm_io_prot(void *bo, void *res, pgprot_t tmp) { (void)bo; (void)res; return tmp; }
 static inline void unmap_shared_mapping_range(void *mapping, loff_t holebegin, loff_t holelen) {
     (void)mapping; (void)holebegin; (void)holelen;
@@ -523,9 +513,9 @@ static inline unsigned long find_next_zero_bit(const unsigned long *addr, unsign
             return i;
     return size;
 }
-static inline int ttm_bo_vm_reserve(void *bo, void *vmf) { (void)bo; (void)vmf; return 0; }
-static inline void dma_resv_unlock(void *resv) { (void)resv; }
-static inline int dma_resv_lock(void *resv, void *ctx) { (void)resv; (void)ctx; return 0; }
+extern int ttm_bo_reserve(struct ttm_buffer_object *bo, bool interruptible, bool no_wait, void *ticket);
+static inline int ttm_bo_vm_reserve(struct ttm_buffer_object *bo, void *vmf) { (void)vmf; return ttm_bo_reserve(bo, true, true, NULL); }
+/* dma_resv_lock / dma_resv_unlock are real Rust exports in linuxkpi/drm/dma_fence.rs */
 #ifndef pr_err
 #define pr_err(fmt, ...) do { (void)(fmt); } while (0)
 #endif
@@ -542,26 +532,16 @@ struct drm_pending_event {
     struct list_head link;
     void (*destroy)(struct drm_pending_event *);
 };
-static inline void drm_send_event_locked(void *dev, void *e) { (void)dev; (void)e; }
-static inline int drm_event_reserve_init(void *dev, void *file_priv, void *p, void *e) {
-    (void)dev; (void)file_priv; (void)p; (void)e; return 0;
-}
-static inline void drm_event_cancel_free(void *dev, void *p) { (void)dev; (void)p; }
+extern void drm_send_event_locked(void *dev, struct drm_pending_event *e);
+extern int drm_event_reserve_init(void *dev, void *file_priv, struct drm_pending_event *p, void *e);
+extern void drm_event_cancel_free(void *dev, struct drm_pending_event *p);
 static inline pgprot_t vm_get_page_prot(unsigned long vm_flags) { (void)vm_flags; return PAGE_KERNEL; }
 static inline unsigned long wp_shared_mapping_range(void *mapping, unsigned long start, unsigned long nr) {
     (void)mapping; (void)start; (void)nr;
     return 0;
 }
-static inline int drm_gem_prime_fd_to_handle(void *dev, void *file_priv, int prime_fd, u32 *handle) {
-    (void)dev; (void)file_priv; (void)prime_fd;
-    if (handle) *handle = 0;
-    return -95;
-}
-static inline int drm_gem_prime_handle_to_fd(void *dev, void *file_priv, u32 handle, u32 flags, int *prime_fd) {
-    (void)dev; (void)file_priv; (void)handle; (void)flags;
-    if (prime_fd) *prime_fd = -1;
-    return -95;
-}
+extern int drm_gem_prime_fd_to_handle(struct drm_device *dev, struct drm_file *file_priv, int prime_fd, u32 *handle);
+extern int drm_gem_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file_priv, u32 handle, u32 flags, int *prime_fd);
 #define RB_CLEAR_NODE(node) ((node)->__rb_parent_color = (unsigned long)(node))
 #define RB_EMPTY_ROOT(root) ((root)->rb_node == NULL)
 static inline void idr_preload(gfp_t gfp) { (void)gfp; }
@@ -643,9 +623,13 @@ static inline void might_sleep(void) {}
 static inline void spin_lock_bh(spinlock_t *lock) { spin_lock(lock); }
 static inline void spin_unlock_bh(spinlock_t *lock) { spin_unlock(lock); }
 static inline void pci_free_irq_vectors(void *dev) { (void)dev; }
+#include <linux/interrupt.h>
 static inline int request_threaded_irq(unsigned int irq, void *handler, void *thread_fn, unsigned long flags, const char *name, void *dev) {
-    (void)irq; (void)handler; (void)thread_fn; (void)flags; (void)name; (void)dev;
-    return 0;
+    irq_handler_t fn = (irq_handler_t)(handler ? handler : thread_fn);
+    if (!fn)
+        return -22;
+    /* Strip IRQF_ONESHOT since LinuxKPI irq.rs runs handlers in interrupt-gate context. */
+    return request_irq(irq, fn, flags & ~(unsigned long)IRQF_ONESHOT, name, dev);
 }
 static inline int get_count_order(unsigned int count) {
     return count <= 1 ? 0 : (32 - __builtin_clz(count - 1));
@@ -679,7 +663,7 @@ static inline void fput(void *file) { (void)file; }
 static inline void fd_install(unsigned int fd, void *file) { (void)fd; (void)file; }
 static inline void idr_init_base(struct idr *idr, int base) { (void)base; idr_init(idr); }
 static inline void mutex_destroy(struct mutex *lock) { (void)lock; }
-static inline long dma_fence_wait(void *fence, bool intr) { (void)fence; (void)intr; return 0; }
+/* dma_fence_wait is a real Rust export in linuxkpi/drm/dma_fence.rs */
 static inline int ttm_bo_init_reserved(void *bdev, void *bo, int type, void *placement, u32 align, void *ctx, void *sg, void *resv, void *destroy) {
     (void)bdev; (void)bo; (void)type; (void)placement; (void)align; (void)ctx; (void)sg; (void)resv; (void)destroy;
     return 0;
@@ -808,8 +792,8 @@ static inline int test_bit(unsigned int nr, const volatile void *addr) {
     const volatile unsigned long *p = (const volatile unsigned long *)addr;
     return (p[nr / (sizeof(long) * 8)] & (1UL << (nr % (sizeof(long) * 8)))) != 0;
 }
-static inline bool dma_fence_is_signaled_locked(void *fence) { (void)fence; return false; }
-static inline int dma_fence_signal_locked(void *fence) { (void)fence; return 0; }
+static inline bool dma_fence_is_signaled_locked(struct dma_fence *fence) { return dma_fence_is_signaled(fence); }
+static inline int dma_fence_signal_locked(struct dma_fence *fence) { return dma_fence_signal(fence); }
 static inline void dma_fence_free(void *fence) { (void)fence; }
 static inline void __set_bit(unsigned int nr, unsigned long *addr) {
     addr[nr / (sizeof(long) * 8)] |= (1UL << (nr % (sizeof(long) * 8)));

@@ -1395,6 +1395,22 @@ pub fn drm_ioctl_file(cmd: u64, argp: u64, minor: u32, file_id: u64) -> u64 {
         DRM_IOCTL_SYNCOBJ_TRANSFER => handle_syncoff_transfer(file_id, argp),
         DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => handle_syncoff_timeline_signal(file_id, argp),
         other => {
+            // If a LinuxKPI DRM driver (e.g. vboxvideo, vmwgfx) is registered
+            // for this minor, let its ioctl table handle driver-private cmds
+            // before falling back to ENOTTY (AGENTS §0).
+            if let Some((kpi_dev, _is_render)) =
+                crate::linuxkpi::drm::lookup_minor(minor as core::ffi::c_int)
+            {
+                let rc = crate::linuxkpi::drm::dispatch_driver_ioctl(
+                    kpi_dev,
+                    core::ptr::null_mut(),
+                    other as u32,
+                    argp as *mut core::ffi::c_void,
+                );
+                if rc != -crate::linuxkpi::drm::ENOTTY {
+                    return rc as i64 as u64;
+                }
+            }
             // Unimplemented ioctl. Linux returns ENOTTY from drm_ioctl when the
             // request is valid but the driver has no handler, and EINVAL only
             // for a genuinely malformed request. Returning EINVAL here made

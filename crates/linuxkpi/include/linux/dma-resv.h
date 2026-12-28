@@ -26,6 +26,9 @@ void dma_resv_fini(struct dma_resv *resv);
 int dma_resv_add_fence(struct dma_resv *resv, struct dma_fence *fence, u32 usage);
 bool dma_resv_test_signaled(struct dma_resv *resv, u32 usage);
 long dma_resv_wait_timeout(struct dma_resv *resv, u32 usage, bool intr, long timeout);
+bool dma_resv_trylock(struct dma_resv *resv);
+int dma_resv_lock(struct dma_resv *resv, void *ctx);
+void dma_resv_unlock(struct dma_resv *resv);
 
 static inline void dma_resv_assert_held(struct dma_resv *resv) { (void)resv; }
 static inline int dma_resv_reserve_fences(struct dma_resv *resv, unsigned int num_fences) {

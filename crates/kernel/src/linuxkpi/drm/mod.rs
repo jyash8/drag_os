@@ -23,9 +23,11 @@
 
 pub mod atomic;
 pub mod dma_fence;
+pub mod events;
 pub mod gem;
 pub mod helpers;
 pub mod modeset;
+pub mod prime;
 pub mod sched;
 pub mod ttm;
 pub mod vram;
@@ -43,7 +45,17 @@ pub const ENOMEM: c_int = 12;
 pub const ENODEV: c_int = 19;
 pub const ENOENT: c_int = 2;
 pub const ENOSPC: c_int = 28;
+pub const ENOTTY: c_int = 25;
 pub const EOPNOTSUPP: c_int = 95;
+
+/// Mirror of `struct drm_ioctl_desc` (`include/drm/drm_ioctl.h`).
+#[repr(C)]
+pub struct DrmIoctlDesc {
+    pub cmd: c_uint,
+    pub flags: c_uint,
+    pub func: Option<extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) -> c_int>,
+    pub name: *const c_char,
+}
 
 // Linux `enum drm_driver_feature` bits (subset used by KMS/GEM drivers).
 pub const DRIVER_GEM: u32 = 1 << 0;
@@ -70,6 +82,8 @@ pub struct DrmDriver {
     pub gem_free_object: Option<extern "C" fn(*mut gem::DrmGemObject)>,
     pub atomic_check: Option<extern "C" fn(*mut DrmDevice, *mut atomic::DrmAtomicState) -> c_int>,
     pub atomic_commit: Option<extern "C" fn(*mut DrmDevice, *mut atomic::DrmAtomicState, bool) -> c_int>,
+    pub ioctls: *const DrmIoctlDesc,
+    pub num_ioctls: c_int,
 }
 
 /// Minimal mirror of `struct drm_file` (`include/drm/drm_file.h`).
@@ -428,4 +442,42 @@ pub fn registered_minor_count() -> usize {
 pub fn lookup_minor(minor: c_int) -> Option<(*mut DrmDevice, bool)> {
     let reg = DRM_DEVICES.lock();
     reg.minors.get(&minor).map(|e| (e.dev, e.is_render))
+}
+
+/// Dispatch a driver-private DRM ioctl against `dev->driver->ioctls`.
+///
+/// Matches the full 32-bit `cmd` (`AGENTS.md §0`) and returns `-ENOTTY` when
+/// no matching handler is registered (never `-EINVAL` or success).
+pub fn dispatch_driver_ioctl(
+    dev: *mut DrmDevice,
+    file: *mut DrmFile,
+    cmd: u32,
+    data: *mut c_void,
+) -> c_int {
+    if dev.is_null() {
+        return -ENODEV;
+    }
+    // SAFETY: `dev` is live per caller contract; `driver->ioctls` is a static
+    // driver table of length `num_ioctls`.
+    let (ioctls, num) = unsafe {
+        let drv = (*dev).driver;
+        if drv.is_null() {
+            return -ENOTTY;
+        }
+        ((*drv).ioctls, (*drv).num_ioctls)
+    };
+    if ioctls.is_null() || num <= 0 {
+        return -ENOTTY;
+    }
+    for i in 0..(num as usize) {
+        // SAFETY: index is bounded by `num_ioctls`.
+        let desc = unsafe { &*ioctls.add(i) };
+        if desc.cmd == cmd {
+            return match desc.func {
+                Some(f) => f(dev, data, file),
+                None => -ENOTTY,
+            };
+        }
+    }
+    -ENOTTY
 }

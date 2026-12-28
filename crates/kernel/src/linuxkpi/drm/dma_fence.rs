@@ -13,7 +13,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::linuxkpi::drm::{EINVAL, ENOMEM};
 use crate::linuxkpi::kref::{Kref, kref_get, kref_init, kref_put};
@@ -93,6 +93,10 @@ unsafe impl Sync for DmaFence {}
 /// Opaque fence vector backing a `DmaResv`.
 pub struct DmaResvState {
     entries: SpinLock<Vec<ResvEntry>>,
+    /// Cooperative reservation lock held across C driver critical sections
+    /// (atomic flag rather than `SpinLock` so interrupts remain enabled per
+    /// `AGENTS.md §2`).
+    locked: AtomicBool,
 }
 
 struct ResvEntry {
@@ -373,6 +377,7 @@ pub extern "C" fn dma_resv_init(resv: *mut DmaResv) {
     }
     let state = Box::into_raw(Box::new(DmaResvState {
         entries: SpinLock::named("KPI_DMA_RESV", Vec::new()),
+        locked: AtomicBool::new(false),
     }));
     // SAFETY: caller provides writable `resv`.
     unsafe {
@@ -512,4 +517,73 @@ pub extern "C" fn dma_resv_wait_timeout(
         dma_fence_put(f);
     }
     if timed_out { 0 } else { remaining }
+}
+
+/// Wait indefinitely for `fence` to signal (`0` = signaled, `-ETIMEDOUT` on spin budget).
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_fence_wait(fence: *mut DmaFence, intr: bool) -> c_int {
+    if dma_fence_wait_timeout(fence, intr, c_long::MAX) > 0 {
+        0
+    } else {
+        -ETIMEDOUT
+    }
+}
+
+/// Try to acquire the `DmaResv` reservation lock without blocking.
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_resv_trylock(resv: *mut DmaResv) -> bool {
+    if resv.is_null() {
+        return false;
+    }
+    // SAFETY: `resv` is live per caller contract.
+    let state = unsafe { (*resv).state };
+    if state.is_null() {
+        return false;
+    }
+    // SAFETY: `state` is valid while `resv` is live.
+    unsafe {
+        (*state)
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+/// Acquire the `DmaResv` reservation lock cooperatively (interrupts remain enabled).
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_resv_lock(resv: *mut DmaResv, _ctx: *mut c_void) -> c_int {
+    if resv.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: `resv` is live per caller contract.
+    let state = unsafe { (*resv).state };
+    if state.is_null() {
+        return -ENOMEM;
+    }
+    // SAFETY: `state` is valid while `resv` is live.
+    unsafe {
+        while (*state)
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+    0
+}
+
+/// Release the `DmaResv` reservation lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn dma_resv_unlock(resv: *mut DmaResv) {
+    if resv.is_null() {
+        return;
+    }
+    // SAFETY: `resv` is live per caller contract.
+    let state = unsafe { (*resv).state };
+    if state.is_null() {
+        return;
+    }
+    // SAFETY: `state` is valid while `resv` is live.
+    unsafe { (*state).locked.store(false, Ordering::Release) };
 }
