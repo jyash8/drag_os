@@ -21,4 +21,4 @@
 4. `vboxvideo` runtime probe/modesetting is not hardware-tested (QEMU has no `80ee:beef`).
 5. VMD and r8169 changes are not committed yet. Real hardware tests are still needed for both.
 6. Laptop drivers remain partial: iwlwifi binds `8086:51f0` but has no firmware transport; i2c-hid now routes IRQs and handles the I2C-HID length prefix; ACPI EC driver evaluates common methods and exposes battery/thermal/lid via /sys/class (read-only, polled).
-7. 3D acceleration remains future work: no vmwgfx, i915/xe, or nouveau driver in tree.
+7. 3D acceleration: `vmwgfx` v6.12 (`oracle-vmwgfx`) compiles all 38/38 C files into `libvmwgfx_kpi.a` (112/112 symbols resolved, 0 undefined) and live-links with TTM/`dma_fence`/`dma_resv`/`drm_sched` + `vmwgfx::register()`; runtime test on QEMU `-device vmware-svga` next. `i915`/`xe` and `nouveau` not started.

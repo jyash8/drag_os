@@ -1528,7 +1528,8 @@ struct drm_mode_revoke_lease {
  *
  * Currently used by drm_mode_atomic blob property FB_DAMAGE_CLIPS.
  */
-#ifndef _DRAGOS_DRM_MODESET_H
+#ifndef _DRAGOS_DRM_MODE_RECT_DEFINED
+#define _DRAGOS_DRM_MODE_RECT_DEFINED
 struct drm_mode_rect {
 	__s32 x1;
 	__s32 y1;

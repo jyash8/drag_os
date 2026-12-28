@@ -9,5 +9,8 @@ static inline void drm_gem_ttm_print_info(struct drm_printer *p, unsigned int in
                                           const struct drm_gem_object *gem) {
     (void)p; (void)indent; (void)gem;
 }
+static inline struct ttm_buffer_object *drm_gem_ttm_of_gem(struct drm_gem_object *gem_obj) {
+    return (struct ttm_buffer_object *)gem_obj;
+}
 
 #endif

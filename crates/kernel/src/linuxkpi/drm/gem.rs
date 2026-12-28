@@ -5,7 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use core::ffi::c_int;
+use core::ffi::{c_int, c_void};
 use core::sync::atomic::AtomicU32;
 
 use crate::linuxkpi::drm::{DrmDevice, DrmFile, EINVAL, ENOENT, ENOMEM};
@@ -21,6 +21,10 @@ pub struct DrmGemObject {
     pub handle_count: AtomicU32,
     pub _pad: u32,
     pub resv: *mut crate::linuxkpi::drm::dma_fence::DmaResv,
+    pub funcs: *const c_void,
+    pub vma_node: u64,
+    pub import_attach: *mut c_void,
+    pub dma_buf: *mut c_void,
 }
 
 // SAFETY: `DrmGemObject` uses atomic refcount and handle_count.
@@ -102,6 +106,10 @@ pub extern "C" fn drm_gem_private_object_init(
         (*obj).handle_count = AtomicU32::new(0);
         (*obj)._pad = 0;
         (*obj).resv = core::ptr::null_mut();
+        (*obj).funcs = core::ptr::null();
+        (*obj).vma_node = 0;
+        (*obj).import_attach = core::ptr::null_mut();
+        (*obj).dma_buf = core::ptr::null_mut();
         kref_init(&mut (*obj).refcount);
     }
     0

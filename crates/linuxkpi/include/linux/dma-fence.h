@@ -3,6 +3,7 @@
 #define _DRAGOS_LINUX_DMA_FENCE_H
 
 #include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/types.h>
 
 #define DMA_FENCE_FLAG_SIGNALED_BIT      (1ULL << 0)
@@ -18,6 +19,7 @@ typedef void (*dma_fence_func_t)(struct dma_fence *fence, struct dma_fence_cb *c
 struct dma_fence_cb {
     dma_fence_func_t func;
     struct dma_fence_cb *next;
+    struct list_head node;
 };
 
 struct dma_fence_ops {
@@ -25,6 +27,7 @@ struct dma_fence_ops {
     const char *(*get_timeline_name)(struct dma_fence *fence);
     bool (*enable_signaling)(struct dma_fence *fence);
     bool (*signaled)(struct dma_fence *fence);
+    long (*wait)(struct dma_fence *fence, bool intr, long timeout);
     void (*release)(struct dma_fence *fence);
 };
 
@@ -39,15 +42,17 @@ struct dma_fence {
     int error;
     u32 _pad1;
     struct dma_fence_cb_list *cb_list;
+    void *lock;
 };
 
-_Static_assert(sizeof(struct dma_fence_cb) == 16, "dma_fence_cb size mismatch");
-_Static_assert(sizeof(struct dma_fence_ops) == 40, "dma_fence_ops size mismatch");
-_Static_assert(sizeof(struct dma_fence) == 64, "dma_fence size mismatch");
+_Static_assert(sizeof(struct dma_fence_cb) == 32, "dma_fence_cb size mismatch");
+_Static_assert(sizeof(struct dma_fence_ops) == 48, "dma_fence_ops size mismatch");
+_Static_assert(sizeof(struct dma_fence) == 72, "dma_fence size mismatch");
 
 u64 dma_fence_context_alloc(u32 num);
 void dma_fence_init(struct dma_fence *fence,
                     const struct dma_fence_ops *ops,
+                    void *lock,
                     u64 context,
                     u64 seqno);
 struct dma_fence *dma_fence_get(struct dma_fence *fence);

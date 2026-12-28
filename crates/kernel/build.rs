@@ -162,6 +162,7 @@ fn main() {
     build_e1000();
     build_r8169();
     build_vboxvideo();
+    build_vmwgfx();
 }
 
 /// Compile the vendored, unmodified Linux e1000 driver
@@ -491,6 +492,148 @@ fn build_vboxvideo() {
     assert!(status.success(), "vboxvideo archive failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=vboxvideo_kpi");
+}
+
+/// Build the vendored upstream Linux v6.12 `vmwgfx` 3D DRM driver
+/// (`src/linuxkpi/vmwgfx/linux-src/`) against the DragOS KPI headers and
+/// archive it as `libvmwgfx_kpi.a`.
+///
+/// Only runs when the `oracle-vmwgfx` feature is enabled. A default build
+/// neither compiles nor links the C driver.
+fn build_vmwgfx() {
+    if std::env::var_os("CARGO_FEATURE_ORACLE_VMWGFX").is_none() {
+        return;
+    }
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let kpi = manifest.join("src/linuxkpi/vmwgfx");
+    let src = kpi.join("linux-src");
+    let canonical = manifest.join("../linuxkpi/include");
+    let include = kpi.join("include");
+
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", canonical.display());
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ORACLE_VMWGFX");
+
+    let files = [
+        "ttm_object",
+        "vmwgfx_binding",
+        "vmwgfx_blit",
+        "vmwgfx_bo",
+        "vmwgfx_cmd",
+        "vmwgfx_cmdbuf",
+        "vmwgfx_cmdbuf_res",
+        "vmwgfx_context",
+        "vmwgfx_cotable",
+        "vmwgfx_devcaps",
+        "vmwgfx_drv",
+        "vmwgfx_execbuf",
+        "vmwgfx_fence",
+        "vmwgfx_gem",
+        "vmwgfx_gmr",
+        "vmwgfx_gmrid_manager",
+        "vmwgfx_ioctl",
+        "vmwgfx_irq",
+        "vmwgfx_kms",
+        "vmwgfx_ldu",
+        "vmwgfx_mob",
+        "vmwgfx_msg",
+        "vmwgfx_overlay",
+        "vmwgfx_page_dirty",
+        "vmwgfx_prime",
+        "vmwgfx_resource",
+        "vmwgfx_scrn",
+        "vmwgfx_shader",
+        "vmwgfx_simple_resource",
+        "vmwgfx_so",
+        "vmwgfx_stdu",
+        "vmwgfx_streamoutput",
+        "vmwgfx_surface",
+        "vmwgfx_system_manager",
+        "vmwgfx_ttm_buffer",
+        "vmwgfx_va",
+        "vmwgfx_validation",
+        "vmwgfx_vkms",
+    ];
+    for f in files {
+        println!("cargo:rerun-if-changed={}", src.join(format!("{f}.c")).display());
+    }
+
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_os_none = std::env::var("CARGO_CFG_TARGET_OS")
+        .map(|value| value == "none")
+        .unwrap_or(false);
+    let kernel_target =
+        target.starts_with("x86_64") && (target.ends_with("-unknown-none") || target_os_none);
+
+    let gcc_include = String::from_utf8(
+        Command::new("gcc")
+            .arg("-print-file-name=include")
+            .output()
+            .expect("failed to run gcc for its include dir")
+            .stdout,
+    )
+    .expect("gcc include dir is not UTF-8");
+    let gcc_include = gcc_include.trim();
+    assert!(!gcc_include.is_empty(), "gcc reported an empty include dir");
+
+    let mut objects = Vec::new();
+    for f in files {
+        let obj = out.join(format!("vmwgfx_{f}.o"));
+        let mut cmd = Command::new("gcc");
+        cmd.args([
+            "-std=gnu11",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-common",
+            "-fno-strict-aliasing",
+            "-Wno-int-conversion",
+            "-Wno-incompatible-pointer-types",
+            "-O2",
+            "-nostdinc",
+        ])
+        .arg("-isystem")
+        .arg(gcc_include)
+        .arg("-I")
+        .arg(&include)
+        .arg("-I")
+        .arg(&canonical)
+        .arg("-I")
+        .arg(&src)
+        .arg("-include")
+        .arg("linux/vmwgfx_kpi_ext.h");
+        if kernel_target {
+            cmd.args([
+                "-m64",
+                "-mcmodel=kernel",
+                "-fno-pic",
+                "-mno-red-zone",
+                "-mno-sse",
+                "-mno-mmx",
+                "-mno-avx",
+                "-fno-unwind-tables",
+                "-fno-asynchronous-unwind-tables",
+            ]);
+        }
+        cmd.arg("-c").arg("-o").arg(&obj).arg(src.join(format!("{f}.c")));
+        let status = cmd.status().expect("failed to run gcc for vmwgfx");
+        assert!(status.success(), "vmwgfx C compilation failed for {f}.c");
+        objects.push(obj);
+    }
+
+    let lib = out.join("libvmwgfx_kpi.a");
+    let _ = std::fs::remove_file(&lib);
+    let status = Command::new("ar")
+        .arg("crsD")
+        .arg(&lib)
+        .args(&objects)
+        .status()
+        .expect("failed to run ar for vmwgfx");
+    assert!(status.success(), "vmwgfx archive failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=vmwgfx_kpi");
 }
 
 fn build_vdso() {

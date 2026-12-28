@@ -33,19 +33,30 @@ struct page {
     void *private;
     struct list_head lru;
 };
+struct vm_area_struct;
+struct vm_fault;
+typedef unsigned int vm_fault_t;
+struct vm_operations_struct {
+    void (*open)(struct vm_area_struct *area);
+    void (*close)(struct vm_area_struct *area);
+    vm_fault_t (*fault)(struct vm_fault *vmf);
+    vm_fault_t (*pfn_mkwrite)(struct vm_fault *vmf);
+    vm_fault_t (*page_mkwrite)(struct vm_fault *vmf);
+};
 struct vm_area_struct {
     unsigned long vm_start;
     unsigned long vm_end;
     unsigned long vm_flags;
     unsigned long vm_pgoff;
     void *vm_private_data;
+    const struct vm_operations_struct *vm_ops;
 };
 struct vm_fault {
     struct vm_area_struct *vma;
     unsigned long address;
     unsigned long pgoff;
+    unsigned int flags;
 };
-typedef unsigned int vm_fault_t;
 #define VM_FAULT_NOPAGE 0x0100
 #define VM_FAULT_SIGBUS 0x0002
 #define VM_FAULT_OOM    0x0001

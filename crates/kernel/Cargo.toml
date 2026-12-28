@@ -66,6 +66,9 @@ oracle-r8169 = []
 # LinuxKPI upstream C vboxvideo DRM driver (crates/kernel/src/linuxkpi/vboxvideo/).
 # Off by default.
 oracle-vboxvideo = []
+# LinuxKPI upstream C vmwgfx 3D DRM driver (crates/kernel/src/linuxkpi/vmwgfx/).
+# Off by default.
+oracle-vmwgfx = []
 # TEMP-DIAG hot-path instrumentation (spinlock holder rip/file/rsp
 # stores, RAWSPIN dump, tick/sched traces). Detector inputs
 # (holder_tid/cpu/line/name) are always-on and NOT gated by this.

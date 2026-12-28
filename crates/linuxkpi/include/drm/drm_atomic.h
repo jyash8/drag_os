@@ -12,6 +12,7 @@ struct drm_atomic_state {
     bool async_update;
     bool duplicated;
     void *driver_priv;
+    void *acquire_ctx;
 };
 
 struct drm_atomic_state *drm_atomic_state_alloc(struct drm_device *dev);

@@ -10,6 +10,7 @@ struct ttm_operation_ctx;
 struct ttm_resource_manager;
 struct ttm_resource;
 struct ttm_device;
+struct ttm_tt;
 
 struct ttm_range_man_state;
 
@@ -23,6 +24,13 @@ struct ttm_resource_manager {
     const void *func;
 };
 
+struct ttm_bus_placement {
+    u64 offset;
+    u32 caching;
+    bool is_iomem;
+    u8 _pad[3];
+};
+
 struct ttm_resource {
     u64 start;
     size_t size;
@@ -31,6 +39,7 @@ struct ttm_resource {
     u64 bus_addr;
     struct ttm_buffer_object *bo;
     struct ttm_resource_manager *man;
+    struct ttm_bus_placement bus;
 };
 
 struct ttm_device_funcs {
@@ -43,6 +52,12 @@ struct ttm_device_funcs {
     void (*delete_mem_notify)(struct ttm_buffer_object *bo);
     int (*io_mem_reserve)(struct ttm_device *bdev, struct ttm_resource *mem);
     void (*io_mem_free)(struct ttm_device *bdev, struct ttm_resource *mem);
+    int (*ttm_tt_populate)(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_operation_ctx *ctx);
+    struct ttm_tt *(*ttm_tt_create)(struct ttm_buffer_object *bo, u32 page_flags);
+    void (*ttm_tt_unpopulate)(struct ttm_device *bdev, struct ttm_tt *ttm);
+    void (*ttm_tt_destroy)(struct ttm_device *bdev, struct ttm_tt *ttm);
+    bool (*eviction_valuable)(struct ttm_buffer_object *bo, const struct ttm_place *place);
+    void (*swap_notify)(struct ttm_buffer_object *bo);
 };
 
 struct ttm_device {
@@ -53,12 +68,13 @@ struct ttm_device {
     bool use_dma_alloc;
     bool use_dma32;
     u8 _pad[6];
+    void *pool;
 };
 
 _Static_assert(sizeof(struct ttm_resource_manager) == 40, "ttm_resource_manager size mismatch");
-_Static_assert(sizeof(struct ttm_resource) == 48, "ttm_resource size mismatch");
-_Static_assert(sizeof(struct ttm_device_funcs) == 40, "ttm_device_funcs size mismatch");
-_Static_assert(sizeof(struct ttm_device) == 96, "ttm_device size mismatch");
+_Static_assert(sizeof(struct ttm_resource) == 64, "ttm_resource size mismatch");
+_Static_assert(sizeof(struct ttm_device_funcs) == 88, "ttm_device_funcs size mismatch");
+_Static_assert(sizeof(struct ttm_device) == 104, "ttm_device size mismatch");
 
 int ttm_device_init(struct ttm_device *bdev,
                     const struct ttm_device_funcs *funcs,

@@ -503,6 +503,11 @@ pub fn scan() {
         let rc = crate::linuxkpi::r8169::register();
         crate::tprintln!("[linuxkpi] r8169 register rc={rc}");
     }
+    #[cfg(feature = "oracle-vmwgfx")]
+    {
+        let rc = crate::linuxkpi::vmwgfx::register();
+        crate::tprintln!("[linuxkpi] vmwgfx register rc={rc}");
+    }
     scan_domain_range(0, 0, MAX_BUSES);
     // Secondary domains: ACPI MCFG segments != 0 and VMD domains registered
     // while scanning the root bus.

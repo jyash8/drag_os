@@ -127,7 +127,7 @@ use super::workqueue::{WorkStruct, WorkqueueStruct};
 /// genalloc 9, dma 8, mm 6, irq 2, workqueue 6), plus the `system_wq`,
 /// `jiffies` and `system_state` statics. Keep in sync with the table
 /// below (a length mismatch is a compile error).
-pub const KPI_ANCHOR_COUNT: usize = 377;
+pub const KPI_ANCHOR_COUNT: usize = 378;
 
 // SAFETY (`unsafe(link_section)` attribute, edition 2024): the
 // section name is an ordinary allocatable read-only-style name
@@ -500,6 +500,7 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
         as unsafe extern "C" fn(*const super::pci::Device, *const c_char, ...) -> c_int)
         as *const (),
     (super::hooks::strcpy as extern "C" fn(*mut c_char, *const c_char) -> *mut c_char) as *const (),
+    (super::hooks::strcmp as extern "C" fn(*const c_char, *const c_char) -> c_int) as *const (),
     (super::hooks::strscpy as extern "C" fn(*mut c_char, *const c_char, usize) -> isize)
         as *const (),
     (super::hooks::cond_resched as extern "C" fn() -> c_int) as *const (),
@@ -613,7 +614,7 @@ pub static KPI_ANCHORS: AnchorTable = AnchorTable([
     (super::drm::ttm::ttm_resource_manager_evict_all as extern "C" fn(*mut super::drm::ttm::TtmDevice, u32) -> c_int) as *const (),
     // --- drm/dma_fence.rs (include/linux/dma-fence.h, dma-resv.h)
     (super::drm::dma_fence::dma_fence_context_alloc as extern "C" fn(u32) -> u64) as *const (),
-    (super::drm::dma_fence::dma_fence_init as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *const super::drm::dma_fence::DmaFenceOps, u64, u64)) as *const (),
+    (super::drm::dma_fence::dma_fence_init as extern "C" fn(*mut super::drm::dma_fence::DmaFence, *const super::drm::dma_fence::DmaFenceOps, *mut c_void, u64, u64)) as *const (),
     (super::drm::dma_fence::dma_fence_get as extern "C" fn(*mut super::drm::dma_fence::DmaFence) -> *mut super::drm::dma_fence::DmaFence) as *const (),
     (super::drm::dma_fence::dma_fence_put as extern "C" fn(*mut super::drm::dma_fence::DmaFence)) as *const (),
     (super::drm::dma_fence::dma_fence_set_error as extern "C" fn(*mut super::drm::dma_fence::DmaFence, c_int)) as *const (),

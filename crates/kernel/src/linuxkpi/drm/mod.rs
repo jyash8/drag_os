@@ -77,6 +77,9 @@ pub struct DrmDriver {
 pub struct DrmFile {
     pub minor_id: c_int,
     pub master: bool,
+    pub atomic: bool,
+    pub authenticated: bool,
+    pub _pad: [u8; 1],
     pub driver_priv: *mut c_void,
     pub handles: *mut gem::GemHandleTable,
 }

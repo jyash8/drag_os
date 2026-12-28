@@ -1323,6 +1323,33 @@ pub static mut system_state: u32 = 1;
 /// including its NUL. Returns `dest`. NULL arguments return `dest`
 /// unchanged instead of faulting.
 ///
+/// Compare two NUL-terminated C strings (`include/linux/string.h`).
+///
+/// # Safety (caller contract, per the header)
+/// `s1` and `s2` are valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub extern "C" fn strcmp(s1: *const c_char, s2: *const c_char) -> c_int {
+    if s1 == s2 {
+        return 0;
+    }
+    if s1.is_null() {
+        return -1;
+    }
+    if s2.is_null() {
+        return 1;
+    }
+    let mut i = 0usize;
+    loop {
+        // SAFETY: caller guarantees `s1` and `s2` are valid NUL-terminated strings.
+        let a = unsafe { *s1.add(i) } as u8;
+        let b = unsafe { *s2.add(i) } as u8;
+        if a != b || a == 0 {
+            return (a as c_int) - (b as c_int);
+        }
+        i += 1;
+    }
+}
+
 /// # Safety (caller contract, per the header)
 /// `dest` is writable for `strlen(src) + 1` bytes and the two regions do
 /// not overlap.

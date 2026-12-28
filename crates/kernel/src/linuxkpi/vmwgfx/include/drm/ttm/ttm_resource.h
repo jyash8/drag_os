@@ -3,6 +3,7 @@
 #define _VMWGFX_SHIM_TTM_RESOURCE_H
 
 #include <drm/ttm/ttm_device.h>
+#include <drm/drm_print.h>
 
 struct ttm_resource_manager_func {
     int (*alloc)(struct ttm_resource_manager *man,
@@ -18,7 +19,7 @@ struct ttm_resource_manager_func {
                        struct ttm_resource *res,
                        const struct ttm_place *place,
                        size_t size);
-    void (*debug)(struct ttm_resource_manager *man, void *printer);
+    void (*debug)(struct ttm_resource_manager *man, struct drm_printer *printer);
 };
 
 static inline void ttm_resource_init(struct ttm_buffer_object *bo,
@@ -55,5 +56,7 @@ static inline int ttm_resource_manager_cleanup(struct ttm_resource_manager *man)
     (void)man;
     return 0;
 }
+#include <drm/ttm/ttm_bo.h>
+#define ttm_resource_manager_evict_all(bdev, man) ({ (void)(bdev); (void)(man); 0; })
 
 #endif

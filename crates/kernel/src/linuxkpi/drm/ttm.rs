@@ -78,6 +78,7 @@ pub struct TtmOperationCtx {
     pub force_alloc: bool,
     pub _pad: [u8; 3],
     pub bytes_moved: u64,
+    pub resv: *mut DmaResv,
 }
 
 /// Coalescing free-list range allocator operating in page units.
@@ -195,6 +196,16 @@ pub struct TtmResourceManager {
 unsafe impl Send for TtmResourceManager {}
 unsafe impl Sync for TtmResourceManager {}
 
+/// Mirror of `struct ttm_bus_placement` (`include/drm/ttm/ttm_resource.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TtmBusPlacement {
+    pub offset: u64,
+    pub caching: u32,
+    pub is_iomem: bool,
+    pub _pad: [u8; 3],
+}
+
 /// Mirror of `struct ttm_resource` (`include/drm/ttm/ttm_resource.h`).
 #[repr(C)]
 pub struct TtmResource {
@@ -205,6 +216,7 @@ pub struct TtmResource {
     pub bus_addr: u64,
     pub bo: *mut TtmBufferObject,
     pub man: *mut TtmResourceManager,
+    pub bus: TtmBusPlacement,
 }
 
 /// Mirror of `struct ttm_device_funcs` (`include/drm/ttm/ttm_device.h`).
@@ -223,6 +235,12 @@ pub struct TtmDeviceFuncs {
     pub delete_mem_notify: Option<extern "C" fn(*mut TtmBufferObject)>,
     pub io_mem_reserve: Option<extern "C" fn(*mut TtmDevice, *mut TtmResource) -> c_int>,
     pub io_mem_free: Option<extern "C" fn(*mut TtmDevice, *mut TtmResource)>,
+    pub ttm_tt_populate: Option<extern "C" fn(*mut TtmDevice, *mut c_void, *mut TtmOperationCtx) -> c_int>,
+    pub ttm_tt_create: Option<extern "C" fn(*mut TtmBufferObject, u32) -> *mut c_void>,
+    pub ttm_tt_unpopulate: Option<extern "C" fn(*mut TtmDevice, *mut c_void)>,
+    pub ttm_tt_destroy: Option<extern "C" fn(*mut TtmDevice, *mut c_void)>,
+    pub eviction_valuable: Option<extern "C" fn(*mut TtmBufferObject, *const TtmPlace) -> bool>,
+    pub swap_notify: Option<extern "C" fn(*mut TtmBufferObject)>,
 }
 
 /// Mirror of `struct ttm_device` (`include/drm/ttm/ttm_device.h`).
@@ -235,6 +253,7 @@ pub struct TtmDevice {
     pub use_dma_alloc: bool,
     pub use_dma32: bool,
     pub _pad: [u8; 6],
+    pub pool: *mut c_void,
 }
 
 // SAFETY: driver owns lifetime; resource managers use atomic counters and leaf locks.
@@ -284,11 +303,11 @@ pub struct TtmBoKmapObj {
 const _: () = {
     assert!(core::mem::size_of::<TtmPlace>() == 16);
     assert!(core::mem::size_of::<TtmPlacement>() == 16);
-    assert!(core::mem::size_of::<TtmOperationCtx>() == 16);
+    assert!(core::mem::size_of::<TtmOperationCtx>() == 24);
     assert!(core::mem::size_of::<TtmResourceManager>() == 40);
-    assert!(core::mem::size_of::<TtmResource>() == 48);
-    assert!(core::mem::size_of::<TtmDeviceFuncs>() == 40);
-    assert!(core::mem::size_of::<TtmDevice>() == 96);
+    assert!(core::mem::size_of::<TtmResource>() == 64);
+    assert!(core::mem::size_of::<TtmDeviceFuncs>() == 88);
+    assert!(core::mem::size_of::<TtmDevice>() == 104);
     assert!(core::mem::offset_of!(TtmBufferObject, base) == 0);
     assert!(core::mem::size_of::<TtmBoKmapObj>() == 24);
 };
@@ -352,6 +371,7 @@ pub extern "C" fn ttm_device_init(
                 use_dma_alloc,
                 use_dma32,
                 _pad: [0; 6],
+                pool: core::ptr::null_mut(),
             },
         );
     }
@@ -495,6 +515,12 @@ pub extern "C" fn ttm_resource_alloc(
         bus_addr: start_pfn.saturating_mul(PAGE_SIZE as u64),
         bo,
         man,
+        bus: TtmBusPlacement {
+            offset: start_pfn.saturating_mul(PAGE_SIZE as u64),
+            caching: 0,
+            is_iomem: false,
+            _pad: [0; 3],
+        },
     }));
     // SAFETY: caller provided writable `res_out`.
     unsafe { *res_out = res };
@@ -666,6 +692,7 @@ fn evict_one_from_man(
                 force_alloc: false,
                 _pad: [0; 3],
                 bytes_moved: 0,
+                resv: core::ptr::null_mut(),
             };
             let mrc = move_cb(victim, true, &mut ctx, dst_res, &mut evict_place);
             if mrc != 0 {
@@ -782,6 +809,7 @@ pub extern "C" fn ttm_bo_validate(
                 force_alloc: false,
                 _pad: [0; 3],
                 bytes_moved: 0,
+                resv: core::ptr::null_mut(),
             };
             let ctx_ptr = if ctx.is_null() {
                 &mut default_ctx as *mut TtmOperationCtx

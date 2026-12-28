@@ -57,5 +57,6 @@ pub mod r8169;
 pub mod timer;
 pub mod virtio;
 pub mod vboxvideo;
+pub mod vmwgfx;
 pub mod wait;
 pub mod workqueue;

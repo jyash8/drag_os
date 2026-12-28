@@ -12,7 +12,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, c_long};
+use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::linuxkpi::drm::{EINVAL, ENOMEM};
@@ -43,6 +43,7 @@ pub type DmaFenceFuncT = extern "C" fn(*mut DmaFence, *mut DmaFenceCb);
 pub struct DmaFenceCb {
     pub func: Option<DmaFenceFuncT>,
     pub next: *mut DmaFenceCb,
+    pub node: [*mut c_void; 2],
 }
 
 // SAFETY: callback nodes are owned by the caller or guarded by a fence leaf lock.
@@ -56,6 +57,7 @@ pub struct DmaFenceOps {
     pub get_timeline_name: Option<extern "C" fn(*mut DmaFence) -> *const c_char>,
     pub enable_signaling: Option<extern "C" fn(*mut DmaFence) -> bool>,
     pub signaled: Option<extern "C" fn(*mut DmaFence) -> bool>,
+    pub wait: Option<extern "C" fn(*mut DmaFence, bool, c_long) -> c_long>,
     pub release: Option<extern "C" fn(*mut DmaFence)>,
 }
 
@@ -81,6 +83,7 @@ pub struct DmaFence {
     pub error: AtomicI32,
     pub _pad1: u32,
     pub cb_list: *mut DmaFenceCbList,
+    pub lock: *mut core::ffi::c_void,
 }
 
 // SAFETY: `DmaFence` uses atomic refcount/flags/error and a leaf-locked cb list.
@@ -114,9 +117,9 @@ unsafe impl Sync for DmaResv {}
 
 // Compile-time layout assertions mirrored by `_Static_assert` in C headers.
 const _: () = {
-    assert!(core::mem::size_of::<DmaFenceCb>() == 16);
-    assert!(core::mem::size_of::<DmaFenceOps>() == 40);
-    assert!(core::mem::size_of::<DmaFence>() == 64);
+    assert!(core::mem::size_of::<DmaFenceCb>() == 32);
+    assert!(core::mem::size_of::<DmaFenceOps>() == 48);
+    assert!(core::mem::size_of::<DmaFence>() == 72);
     assert!(core::mem::size_of::<DmaResv>() == 16);
 };
 
@@ -154,6 +157,7 @@ extern "C" fn dma_fence_kref_release(kref: *mut Kref) {
 pub extern "C" fn dma_fence_init(
     fence: *mut DmaFence,
     ops: *const DmaFenceOps,
+    lock: *mut core::ffi::c_void,
     context: u64,
     seqno: u64,
 ) {
@@ -180,6 +184,7 @@ pub extern "C" fn dma_fence_init(
                 error: AtomicI32::new(0),
                 _pad1: 0,
                 cb_list,
+                lock,
             },
         );
         kref_init(&mut (*fence).refcount);

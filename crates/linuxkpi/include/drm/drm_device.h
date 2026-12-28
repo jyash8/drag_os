@@ -23,6 +23,11 @@ struct drm_gem_object;
 struct drm_atomic_state;
 struct drm_mode_config_state;
 
+struct drm_atomic_state;
+struct drm_mode_create_dumb;
+struct drm_gem_object;
+struct dma_buf_attachment;
+struct sg_table;
 struct drm_driver {
     u32 driver_features;
     const char *name;
@@ -40,13 +45,26 @@ struct drm_driver {
     void (*gem_free_object)(struct drm_gem_object *obj);
     int (*atomic_check)(struct drm_device *dev, struct drm_atomic_state *state);
     int (*atomic_commit)(struct drm_device *dev, struct drm_atomic_state *state, bool nonblock);
+    const void *ioctls;
+    int num_ioctls;
+    void (*master_set)(struct drm_device *dev, struct drm_file *file_priv, bool from_open);
+    void (*master_drop)(struct drm_device *dev, struct drm_file *file_priv);
+    int (*dumb_create)(struct drm_file *file_priv, struct drm_device *dev, struct drm_mode_create_dumb *args);
+    int (*dumb_map_offset)(struct drm_file *file_priv, struct drm_device *dev, u32 handle, u64 *offset);
+    int (*prime_fd_to_handle)(struct drm_device *dev, struct drm_file *file_priv, int prime_fd, u32 *handle);
+    int (*prime_handle_to_fd)(struct drm_device *dev, struct drm_file *file_priv, u32 handle, u32 flags, int *prime_fd);
+    struct drm_gem_object *(*gem_prime_import_sg_table)(struct drm_device *dev, struct dma_buf_attachment *attach, struct sg_table *sgt);
 };
 
 struct drm_file {
     int minor_id;
     bool master;
+    bool atomic;
+    bool authenticated;
+    u8 _pad[1];
     void *driver_priv;
     void *handles;
+    struct drm_minor *minor;
 };
 
 struct drm_device {
@@ -60,7 +78,8 @@ struct drm_device {
     u8 registered;
     u8 unplugged;
     u32 driver_features;
-    struct {
+    struct drm_mode_config {
+        struct mutex mutex;
         struct mutex connection_mutex;
         struct list_head crtc_list;
         struct list_head connector_list;
@@ -72,7 +91,14 @@ struct drm_device {
         const struct drm_mode_config_funcs *funcs;
         void *suggested_x_property;
         void *suggested_y_property;
+        int num_crtc;
+        const void *helper_private;
     } mode_config;
+    spinlock_t event_lock;
+    struct drm_vblank_crtc *vblank;
+    void *vma_offset_manager;
+    void *primary;
+    struct { void *i_mapping; } *anon_inode;
 };
 
 int drm_dev_init(struct drm_device *dev, const struct drm_driver *driver, void *parent);

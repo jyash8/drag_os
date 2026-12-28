@@ -22,6 +22,7 @@ struct ttm_operation_ctx {
     bool force_alloc;
     u8 _pad[3];
     u64 bytes_moved;
+    struct dma_resv *resv;
 };
 
 #ifndef TTM_MAX_BO_PRIORITY
@@ -33,7 +34,7 @@ struct ttm_tt;
 struct ttm_buffer_object {
     struct drm_gem_object base;
     struct ttm_device *bdev;
-    u32 bo_type;
+    u32 type;
     u32 page_alignment;
     struct ttm_resource *resource;
     u32 mem_type;
@@ -61,7 +62,7 @@ struct ttm_bo_kmap_obj {
     u8 _pad[7];
 };
 
-_Static_assert(sizeof(struct ttm_operation_ctx) == 16, "ttm_operation_ctx size mismatch");
+_Static_assert(sizeof(struct ttm_operation_ctx) == 24, "ttm_operation_ctx size mismatch");
 _Static_assert(__builtin_offsetof(struct ttm_buffer_object, base) == 0,
                "ttm_buffer_object.base must be at offset 0");
 _Static_assert(sizeof(struct ttm_bo_kmap_obj) == 24, "ttm_bo_kmap_obj size mismatch");

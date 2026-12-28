@@ -14,6 +14,10 @@
 #define DRM_MODE_OBJECT_PLANE     0xeeeeeeeeU
 
 struct drm_plane_funcs;
+struct drm_atomic_state;
+struct drm_mode_config_funcs;
+struct drm_mode_fb_cmd2;
+struct drm_mode_config_funcs_dummy;
 struct drm_crtc_funcs;
 struct drm_encoder_funcs;
 struct drm_connector_funcs;
@@ -28,11 +32,15 @@ struct drm_format_info {
     u32 format;
     u8 num_planes;
     u8 cpp[4];
+    u8 depth;
 };
 
+#ifndef _DRAGOS_DRM_MODE_RECT_DEFINED
+#define _DRAGOS_DRM_MODE_RECT_DEFINED
 struct drm_mode_rect {
     s32 x1, y1, x2, y2;
 };
+#endif
 
 struct drm_plane_state {
     struct drm_framebuffer *fb;
@@ -41,6 +49,8 @@ struct drm_plane_state {
     u32 crtc_w, crtc_h;
     u32 src_x, src_y, src_w, src_h;
     s32 hotspot_x, hotspot_y;
+    struct drm_atomic_state *state;
+    bool ignore_damage_clips;
 };
 
 struct drm_connector_list_iter {
@@ -48,7 +58,7 @@ struct drm_connector_list_iter {
     struct drm_connector *conn;
 };
 
-static inline void drm_modeset_lock(struct mutex *m, void *ctx) { (void)ctx; mutex_lock(m); }
+static inline int drm_modeset_lock(struct mutex *m, void *ctx) { (void)ctx; mutex_lock(m); return 0; }
 static inline void drm_modeset_unlock(struct mutex *m) { mutex_unlock(m); }
 
 struct drm_plane {
@@ -66,6 +76,7 @@ struct drm_display_mode {
     int hsync_start, hsync_end;
     int vsync_start, vsync_end;
     int clock;
+    int crtc_clock;
     unsigned int type;
     unsigned int flags;
     int width_mm, height_mm;
@@ -75,7 +86,17 @@ struct drm_display_mode {
 struct drm_crtc_state {
     bool enable;
     bool active;
+    bool mode_changed;
+    u32 connector_mask;
+    u32 plane_mask;
+    struct drm_crtc *crtc;
+    void *event;
     struct drm_display_mode mode;
+    struct drm_display_mode adjusted_mode;
+};
+
+struct drm_modeset_lock {
+    struct { struct { int base; } mutex; };
 };
 
 struct drm_crtc {
@@ -91,6 +112,9 @@ struct drm_crtc {
     struct list_head modes;
     bool interlace_allowed;
     bool doublescan_allowed;
+    struct drm_display_mode mode;
+    unsigned int index;
+    struct drm_modeset_lock mutex;
 };
 
 struct drm_encoder {
@@ -111,6 +135,8 @@ struct drm_connector {
     struct list_head modes;
     bool interlace_allowed;
     bool doublescan_allowed;
+    struct drm_connector_state *state;
+    int status;
 };
 
 struct drm_framebuffer {
@@ -135,10 +161,14 @@ int drm_connector_init(struct drm_device *dev, struct drm_connector *connector, 
 int drm_connector_attach_encoder(struct drm_connector *connector, struct drm_encoder *encoder);
 int drm_connector_register(struct drm_connector *connector);
 void drm_connector_unregister(struct drm_connector *connector);
+#ifndef drm_framebuffer_init
 int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb);
+#endif
 void drm_framebuffer_get(struct drm_framebuffer *fb);
 void drm_framebuffer_put(struct drm_framebuffer *fb);
+#ifndef drm_framebuffer_lookup
 struct drm_framebuffer *drm_framebuffer_lookup(struct drm_device *dev, u32 id);
+#endif
 
 static inline void drm_connector_list_iter_begin(struct drm_device *dev, struct drm_connector_list_iter *iter) {
     iter->dev = dev; iter->conn = NULL;
@@ -151,6 +181,9 @@ static inline struct drm_connector *drm_connector_list_iter_next(struct drm_conn
 }
 #define drm_for_each_connector_iter(connector, iter) \
     while (((connector) = drm_connector_list_iter_next(iter)) != NULL)
+struct drm_modeset_acquire_ctx;
+struct drm_connector_state;
+
 struct drm_crtc_funcs {
     void (*reset)(struct drm_crtc *crtc);
     void (*destroy)(struct drm_crtc *crtc);
@@ -158,12 +191,23 @@ struct drm_crtc_funcs {
     int (*page_flip)(struct drm_crtc *crtc, struct drm_framebuffer *fb, void *event, u32 flags, void *ctx);
     struct drm_crtc_state *(*atomic_duplicate_state)(struct drm_crtc *crtc);
     void (*atomic_destroy_state)(struct drm_crtc *crtc, struct drm_crtc_state *state);
+    int (*gamma_set)(struct drm_crtc *crtc, u16 *r, u16 *g, u16 *b, u32 size, struct drm_modeset_acquire_ctx *ctx);
+    int (*enable_vblank)(struct drm_crtc *crtc);
+    void (*disable_vblank)(struct drm_crtc *crtc);
+    bool (*get_vblank_timestamp)(struct drm_crtc *crtc, int *max_error, s64 *vblank_time, bool in_vblank_irq);
+    const char *const *(*get_crc_sources)(struct drm_crtc *crtc, size_t *count);
+    int (*set_crc_source)(struct drm_crtc *crtc, const char *source);
+    int (*verify_crc_source)(struct drm_crtc *crtc, const char *source, size_t *values_cnt);
 };
 
 struct drm_crtc_helper_funcs {
     void (*atomic_enable)(struct drm_crtc *crtc, struct drm_atomic_state *state);
     void (*atomic_disable)(struct drm_crtc *crtc, struct drm_atomic_state *state);
     void (*atomic_flush)(struct drm_crtc *crtc, struct drm_atomic_state *state);
+    void (*prepare)(struct drm_crtc *crtc);
+    void (*mode_set_nofb)(struct drm_crtc *crtc);
+    int (*atomic_check)(struct drm_crtc *crtc, struct drm_atomic_state *state);
+    void (*atomic_begin)(struct drm_crtc *crtc, struct drm_atomic_state *state);
 };
 
 struct drm_plane_funcs {
@@ -193,22 +237,29 @@ enum drm_connector_status {
     connector_status_unknown = 3,
 };
 
+enum drm_mode_status {
+    MODE_OK = 0,
+    MODE_MEM = 22,
+};
+
 struct drm_connector_funcs {
     enum drm_connector_status (*detect)(struct drm_connector *conn, bool force);
     int (*fill_modes)(struct drm_connector *conn, u32 max_width, u32 max_height);
     void (*destroy)(struct drm_connector *conn);
     void (*reset)(struct drm_connector *conn);
-    void *(*atomic_duplicate_state)(struct drm_connector *conn);
-    void (*atomic_destroy_state)(struct drm_connector *conn, void *state);
+    struct drm_connector_state *(*atomic_duplicate_state)(struct drm_connector *conn);
+    void (*atomic_destroy_state)(struct drm_connector *conn, struct drm_connector_state *state);
+    int (*dpms)(struct drm_connector *conn, int mode);
 };
 
 struct drm_connector_helper_funcs {
     int (*get_modes)(struct drm_connector *conn);
-    int (*mode_valid)(struct drm_connector *conn, struct drm_display_mode *mode);
+    enum drm_mode_status (*mode_valid)(struct drm_connector *conn, struct drm_display_mode *mode);
+    int (*atomic_check)(struct drm_connector *conn, struct drm_atomic_state *state);
 };
 
 struct drm_mode_config_funcs {
-    struct drm_framebuffer *(*fb_create)(struct drm_device *dev, struct drm_file *file_priv, const void *mode_cmd);
+    struct drm_framebuffer *(*fb_create)(struct drm_device *dev, struct drm_file *file_priv, const struct drm_mode_fb_cmd2 *mode_cmd);
     int (*atomic_check)(struct drm_device *dev, struct drm_atomic_state *state);
     int (*mode_valid)(struct drm_device *dev, const struct drm_display_mode *mode);
     int (*atomic_commit)(struct drm_device *dev, struct drm_atomic_state *state, bool nonblock);
@@ -258,8 +309,8 @@ void drm_atomic_helper_plane_destroy_state(struct drm_plane *plane, struct drm_p
 int drm_atomic_helper_update_plane(void);
 int drm_atomic_helper_disable_plane(void);
 void drm_atomic_helper_connector_reset(struct drm_connector *conn);
-void *drm_atomic_helper_connector_duplicate_state(struct drm_connector *conn);
-void drm_atomic_helper_connector_destroy_state(struct drm_connector *conn, void *state);
+struct drm_connector_state *drm_atomic_helper_connector_duplicate_state(struct drm_connector *conn);
+void drm_atomic_helper_connector_destroy_state(struct drm_connector *conn, struct drm_connector_state *state);
 int drm_helper_probe_single_connector_modes(struct drm_connector *conn, u32 max_x, u32 max_y);
 int drm_gem_vram_plane_helper_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state);
 void drm_gem_vram_plane_helper_cleanup_fb(struct drm_plane *plane, struct drm_plane_state *state);
@@ -298,6 +349,6 @@ static inline void drm_object_attach_property(struct drm_mode_object *o, void *p
 static inline int drm_connector_set_panel_orientation(struct drm_connector *c, int o) { (void)c; (void)o; return 0; }
 static inline void drm_connector_set_link_status_property(struct drm_connector *c, int s) { (void)c; (void)s; }
 static inline void drm_mode_destroy(struct drm_device *d, struct drm_display_mode *m) { (void)d; (void)m; }
-struct drm_framebuffer *drm_gem_fb_create_with_dirty(struct drm_device *dev, struct drm_file *file_priv, const void *mode_cmd);
+struct drm_framebuffer *drm_gem_fb_create_with_dirty(struct drm_device *dev, struct drm_file *file_priv, const struct drm_mode_fb_cmd2 *mode_cmd);
 int drm_vram_helper_mode_valid(struct drm_device *dev, const struct drm_display_mode *mode);
 #endif /* _DRAGOS_DRM_MODESET_H */

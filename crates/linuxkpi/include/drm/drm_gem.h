@@ -5,6 +5,8 @@
 #include <drm/drm_device.h>
 
 struct dma_resv;
+struct dma_buf_attachment;
+struct drm_gem_object_funcs;
 
 struct drm_gem_object {
     struct kref refcount;
@@ -13,6 +15,10 @@ struct drm_gem_object {
     u32 handle_count;
     u32 _pad;
     struct dma_resv *resv;
+    const struct drm_gem_object_funcs *funcs;
+    u64 vma_node;
+    struct dma_buf_attachment *import_attach;
+    void *dma_buf;
 };
 
 int drm_gem_private_object_init(struct drm_device *dev, struct drm_gem_object *obj, size_t size);
