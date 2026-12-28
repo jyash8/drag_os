@@ -16,9 +16,9 @@
 
 ## Not done / open
 1. Monitor `space.rs:1933` SAME-CPU REENTRY (diagnostic armed, 0 hits this session).
-2. Firefox RDD sandbox fd `-1`: kernel SCM_RIGHTS verified working; root cause is Firefox-side (ff159) or QEMU network timeout.
+2. Firefox RDD sandbox fd `-1`: CLONE_FILES and PR_GET_NAME now implemented; SCM_RIGHTS path reviewed. Still needs runtime verification with FFH_SANDBOX=1.
 3. Sandboxed `mywima_chromium` without `--no-sandbox` passed manually; test change was reverted.
 4. `vboxvideo` runtime probe/modesetting is not hardware-tested (QEMU has no `80ee:beef`).
 5. VMD and r8169 changes are not committed yet. Real hardware tests are still needed for both.
-6. Laptop drivers remain partial: iwlwifi binds `8086:51f0` but has no firmware transport; i2c-hid now routes IRQs and handles the I2C-HID length prefix; ACPI EC driver evaluates common methods and exposes battery/thermal/lid via /sys/class (read-only, polled).
-7. 3D acceleration: `vmwgfx` v6.12 (`oracle-vmwgfx`) compiles all 38/38 C files into `libvmwgfx_kpi.a` (112/112 symbols resolved, 0 undefined) and live-links with TTM/`dma_fence`/`dma_resv`/`drm_sched` + `vmwgfx::register()`; runtime test on QEMU `-device vmware-svga` next. `i915`/`xe` and `nouveau` not started.
+6. Laptop drivers remain partial: iwlwifi binds `8086:51f0` but has no firmware transport; i2c-hid now routes IRQs, handles the I2C-HID length prefix, and decodes multi-touch (ABS_MT_SLOT/POSITION_X/Y/PRESSURE/TOUCH_MAJOR/MINOR), scroll, pressure, and 8 buttons; ACPI EC driver evaluates common methods, exposes battery/thermal/lid/backlight via /sys/class, and supports writable brightness and trip points.
+7. 3D acceleration: `vmwgfx` v6.12 (`oracle-vmwgfx`) compiles all 38/38 C files into `libvmwgfx_kpi.a`, live-links with TTM/`dma_fence`/`dma_resv`/`drm_sched`/events/vblank/backdoor hypercalls/IRQ routing/FB init+cleanup/PRIME/`dma_buf` vmap (`KPI_ANCHOR_COUNT = 404`), and probes `15ad:0405` cleanly on QEMU (expected `-ENOSYS` on QEMU's missing pitchlock). `drivers/drm/mod.rs` dispatches unhandled minor ioctls to `linuxkpi::drm::dispatch_driver_ioctl`. Remaining: real VMware/VirtualBox hardware testing and full atomic state iteration/`drm_mode_duplicate`. `i915`/`xe` and `nouveau` not started.
